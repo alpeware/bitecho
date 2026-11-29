@@ -584,8 +584,11 @@
   "Prunes Streamlet state beyond retention epoch threshold to bound memory.
    Retains :head-hash, :latest-finalized-block-hash, and any unexecuted ancestor chain
    back to the executed root regardless of epoch.
-   Always prunes stale :future-votes (epoch <= finalized-epoch, S1.2) and finalized
-   :block-vote-proofs except :latest-finalized-block-hash (S1.3).
+   Always prunes stale :future-votes (epoch <= finalized-epoch, S1.2).
+   Note: In-memory :block-vote-proofs follow the bounded retention window so live peers
+   can serve BIP-019 ancestor-sync bundles (`collect-notarized-ancestors`), while hot
+   disk snapshots prune finalized :block-vote-proofs via `prune-block-vote-proofs`
+   in `core/mesh.cljc:strip-unserializable-state` (BIP-027 S1.3).
    Updates cumulative :pruned-notarized-count and :pruned-finalized-count."
   [state]
   (let [retention (or (get-in state [:config :streamlet-retention-epochs])
@@ -595,9 +598,7 @@
         cutoff (- current-epoch (long retention))
         head-hash (get state :head-hash "genesis")]
     (if (or (<= cutoff 0) (= head-hash "genesis"))
-      (-> state
-          prune-future-votes
-          prune-block-vote-proofs)
+      (prune-future-votes state)
       (let [blocks (:blocks state)
             state-with-depths (-> (reduce record-block-depth state (keys blocks))
                                   (record-executed-root-depths
@@ -627,8 +628,7 @@
                      :block-depths bounded-depths
                      :voted-epochs voted-epochs
                      :epoch-voters epoch-voters)
-              prune-future-votes
-              prune-block-vote-proofs)
+              prune-future-votes)
           (let [notarized (get state-with-depths :notarized-blocks #{})
                 finalized (get state-with-depths :finalized-blocks #{})
                 pruned-notarized (count (set/intersection notarized expired-hashes))
@@ -646,8 +646,7 @@
                        :epoch-voters epoch-voters
                        :pruned-notarized-count cum-pruned-notarized
                        :pruned-finalized-count cum-pruned-finalized)
-                prune-future-votes
-                prune-block-vote-proofs)))))))
+                prune-future-votes)))))))
 
 (defn extract-peer-hexes
   "Extracts a sorted vector of peer public key hex strings from state."

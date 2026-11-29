@@ -437,7 +437,7 @@
                                        :last-executed-finalized-epoch n-finalized
                                        :head-hash (last hashes)
                                        :block-vote-proofs proofs))
-                      pruned (streamlet/prune-streamlet-state state)
+                      pruned (streamlet/prune-block-vote-proofs (streamlet/prune-streamlet-state state))
                       pruned-proofs (:block-vote-proofs pruned)
                       checkpoint (sm/build-checkpoint-snapshot pruned)]
                   (and
