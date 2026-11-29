@@ -770,7 +770,9 @@
           err (assoc "error" err)))
 
       "petname-set"
-      (let [pn (extract-flag-value clean-tokens "--petname" nil)
+      (let [pn (or (extract-flag-value clean-tokens "--petname" nil)
+                   (extract-flag-value clean-tokens "--name" nil)
+                   (extract-flag-value clean-tokens "--nickname" nil))
             pk (extract-flag-value clean-tokens "--pubkey" nil)
             ow? (has-flag? clean-tokens "--overwrite")]
         {"cmd" "petname-set" "petname" pn "pubkey" pk "overwrite" ow?})
@@ -779,12 +781,16 @@
       {"cmd" "petname-list"}
 
       "petname-remove"
-      (let [pn (extract-flag-value clean-tokens "--petname" nil)
+      (let [pn (or (extract-flag-value clean-tokens "--petname" nil)
+                   (extract-flag-value clean-tokens "--name" nil)
+                   (extract-flag-value clean-tokens "--nickname" nil))
             pk (extract-flag-value clean-tokens "--pubkey" nil)]
         {"cmd" "petname-remove" "petname" pn "pubkey" pk})
 
       "petname-resolve"
-      (let [pn (extract-flag-value clean-tokens "--petname" nil)
+      (let [pn (or (extract-flag-value clean-tokens "--petname" nil)
+                   (extract-flag-value clean-tokens "--name" nil)
+                   (extract-flag-value clean-tokens "--nickname" nil))
             pk (extract-flag-value clean-tokens "--pubkey" nil)]
         {"cmd" "petname-resolve" "petname" pn "pubkey" pk})
 
@@ -2046,3 +2052,74 @@
             [lines new-off] (extract-lines active-str safe-off)]
         {:cursor' {:offset new-off :ino active-ino}
          :lines lines}))))
+
+;; =============================================================================
+;; BIP-027 Wave B (S6.2): Pure ctl timeout & wait-open ground-truth helpers
+;; =============================================================================
+
+(defn- parse-ctl-long
+  [v default-val]
+  (cond
+    (number? v) (long v)
+    (string? v) (try
+                  #?(:clj (Long/parseLong (str/trim v))
+                     :cljs (let [n (js/parseInt (str/trim v) 10)]
+                             (if (js/isNaN n) default-val (long n))))
+                  (catch #?(:clj Exception :cljs :default) _ default-val))
+    :else default-val))
+
+(defn compute-ctl-request-timeout-ms
+  "Pure helper computing the HTTP control-client timeout (ms) for a `ctl` subverb
+   and command map (BIP-027 S6.2). Ensures `--wait-open-ms` on `offer`/`connect`/
+   `rendezvous-offer` never triggers a premature 10s `control-request-timeout`."
+  [subverb cmd-map]
+  (let [v (str (or subverb (get cmd-map "cmd") (:cmd cmd-map) ""))
+        block? (boolean (or (get cmd-map "block") (get cmd-map :block)
+                            (get cmd-map "until_event") (get cmd-map "until-event")))
+        wait-open-ms (long (or (parse-ctl-long (or (get cmd-map "wait_open_ms")
+                                                   (get cmd-map "wait-open-ms")
+                                                   (:wait-open-ms cmd-map)
+                                                   (:wait_open_ms cmd-map))
+                                               nil)
+                               0))]
+    (cond
+      (= v "wait")
+      (if block?
+        0
+        (+ 5000 (long (or (parse-ctl-long (or (get cmd-map "timeout_ms")
+                                              (get cmd-map "timeout-ms"))
+                                          nil)
+                          30000))))
+
+      (and (contains? #{"offer" "connect" "rendezvous-offer"} v)
+           (pos? wait-open-ms))
+      (+ 5000 (max 10000 wait-open-ms))
+
+      (contains? #{"put" "artifact-put"} v)
+      60000
+
+      :else
+      10000)))
+
+(defn evaluate-wait-open-outcome
+  "Pure helper mapping the ground-truth session state at wait-open completion to
+   a wire response map (BIP-027 S6.2). Reports `state: \"open\"` and `wait_timed_out: false`
+   iff the session is actually open; reports `wait_timed_out: true` iff not open."
+  [base-resp actual-state timed-out?]
+  (if (= "open" (str actual-state))
+    (assoc (or base-resp {})
+           "state" "open"
+           "wait_timed_out" false)
+    (assoc (or base-resp {})
+           "state" (or (when (some? actual-state) (str actual-state)) "offered")
+           "wait_timed_out" (boolean timed-out?))))
+
+(defn control-channel-unobserved-response
+  "Pure helper building a distinct error payload when the HTTP control channel times out
+   before observing a session outcome (BIP-027 S6.2), distinct from a protocol wait timeout."
+  [timeout-ms]
+  {"ok" false
+   "error" "control-channel-unobserved"
+   "outcome_unobserved" true
+   "timeout_ms" (long (or timeout-ms 0))
+   "message" "Control channel timed out before observing session outcome; inspect `ctl status` for actual session state."})

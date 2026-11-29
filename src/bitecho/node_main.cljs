@@ -1313,6 +1313,8 @@
          relay-cli (extract-flag-value clean-args "--relay-url" nil)
          relay-url (resolve-relay-url relay-cli getenv-fn)
          subnet-id (extract-flag-value clean-args "--subnet-id" nil)
+         subscribe-subnets (or (extract-flag-value clean-args "--subscribe-subnets" nil)
+                               (extract-flag-value clean-args "--subnets" nil))
          keystore-passphrase-file (or (extract-flag-value clean-args "--keystore-passphrase-file" nil)
                                       (extract-flag-value clean-args "--passphrase-file" nil))
          backup-slot (extract-flag-value clean-args "--slot" nil)
@@ -1389,6 +1391,7 @@
        min-balance (assoc :min-balance min-balance)
        after-ts (assoc :after-ts after-ts)
        subnet-id (assoc :subnet-id subnet-id)
+       (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)
        keystore-passphrase-file (assoc :keystore-passphrase-file keystore-passphrase-file)
        backup-slot (assoc :slot backup-slot)
        reset-network-state? (assoc :reset-network-state? true)
@@ -4528,12 +4531,12 @@
             (let [st (get-in @state-atom [:sessions sid :state])]
               (cond
                 (= st "open")
-                (let [final-resp (assoc resp "state" "open")]
+                (let [final-resp (cli/evaluate-wait-open-outcome resp st false)]
                   (when emit! (emit! final-resp))
                   (done-cb final-resp))
 
                 (>= (.now js/Date) deadline)
-                (let [final-resp (assoc resp "state" (or st "offered") "wait_timed_out" true)]
+                (let [final-resp (cli/evaluate-wait-open-outcome resp st true)]
                   (when emit! (emit! final-resp))
                   (done-cb final-resp))
 
@@ -4753,7 +4756,7 @@
         finish-resp!
         (fn [res-map]
           (let [resp (:response res-map)]
-            (if (and (contains? #{"offer" "rendezvous-offer"} verb) (pos? wait-ms))
+            (if (and (contains? #{"offer" "connect" "rendezvous-offer"} verb) (pos? wait-ms))
               (let [sid (or (get resp "session_id") (get resp "session-id") (get resp :session-id))]
                 (maybe-wait-open! resp sid wait-ms state-atom conn-opts relay-url emit! done-cb))
               (do
@@ -5256,16 +5259,7 @@
           (let [cmd-map (build-one-shot-cmd-map subverb subargs)
                 body-json (write-json-str cmd-map)
                 body-buf (.from (.-Buffer js/globalThis) body-json "utf8")
-                block? (boolean (or (get cmd-map "block") (get cmd-map :block) (get cmd-map "until_event") (get cmd-map "until-event")))
-                timeout-ms (cond
-                             (= subverb "wait")
-                             (if block?
-                               0
-                               (+ 5000 (long (or (get cmd-map "timeout_ms") (get cmd-map "timeout-ms") 30000))))
-                             (contains? #{"put" "artifact-put"} subverb)
-                             60000
-                             :else
-                             10000)
+                timeout-ms (cli/compute-ctl-request-timeout-ms subverb cmd-map)
                 req-opts (cond-> #js {:hostname "127.0.0.1"
                                       :port (int port)
                                       :path "/ctl"
@@ -5294,7 +5288,7 @@
               (.on req "timeout"
                    (fn []
                      (.destroy req)
-                     (emit-json-line! {"ok" false "error" "control-request-timeout"})
+                     (emit-json-line! (cli/control-channel-unobserved-response timeout-ms))
                      (.exit js/process 1))))
             (.write req body-buf)
             (.end req)))))))
@@ -6005,6 +5999,7 @@
                                   (light-core/init-light-state identity (cond-> {:bootstrap bootstrap
                                                                                  :autonomous? (boolean (:autonomous? opts false))}
                                                                           (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
+                                                                          (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
                                                                           (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
                                                                           (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
                                                                           (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
@@ -6597,6 +6592,7 @@
                                      (light-core/init-light-state identity (cond-> {:bootstrap bootstrap
                                                                                     :autonomous? (boolean (:autonomous? opts false))}
                                                                              (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
+                                                                             (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
                                                                              (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
                                                                              (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
                                                                              (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))

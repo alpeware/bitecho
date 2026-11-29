@@ -658,12 +658,15 @@
          keypair (crypto/generate-keypair)
          x25519 (sealed/generate-x25519-keypair)
          pubkey-hex (fressian/bytes->hex (:public-key keypair))
+         subscribe-subnets (or (:subscribe-subnets opts-map) (:subscribeSubnets opts-map)
+                               (:subscribed-subnets opts-map) (:subscribedSubnets opts-map))
          init-light (light-core/init-light-state {:pubkey-hex pubkey-hex}
-                                                 {:subnet-id subnet-id
-                                                  :bootstrap custom-bootstrap
-                                                  :economy-enabled? true
-                                                  :burn-floor 100
-                                                  :autonomous? false})
+                                                 (cond-> {:subnet-id subnet-id
+                                                          :bootstrap custom-bootstrap
+                                                          :economy-enabled? true
+                                                          :burn-floor 100
+                                                          :autonomous? false}
+                                                   (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)))
          light-st (cond-> (assoc init-light :petnames default-petnames :petname-meta {} :max-epoch-skew 15)
                     relay-url (assoc :relay-url relay-url))
          conn-state (browser/initial-conn-state {:peer-id node-id :subnet-id subnet-id})
@@ -719,71 +722,101 @@
        (start-browser-auto-sync! node-atom))
      (when (:persist? opts-map)
        (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom)))
-     (when relay-url
-       (fetch-relay-chain-state! relay-url {:node-atom node-atom})
-       (let [saved-mseq (or (get-in @node-atom [:light-state :relay-since-seq])
-                            (when (exists? js/localStorage)
-                              (try (js/parseInt (.getItem js/localStorage "relay-since-seq")) (catch :default _ nil)))
-                            0)
-             saved-bseq (or (get-in @node-atom [:light-state :relay-since-broadcast-seq])
-                            (when (exists? js/localStorage)
-                              (try (js/parseInt (.getItem js/localStorage "relay-since-broadcast-seq")) (catch :default _ nil)))
-                            0)
-             since-mseq (atom (long (if (and saved-mseq (not (js/isNaN saved-mseq))) saved-mseq 0)))
-             since-bseq (atom (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0)))
-             polling? (atom false)
-             poll-tick!
-             (fn poll-tick! []
-               (when (and @node-atom
-                          (not= :secondary (get-in @node-atom [:instance-lock :role]))
-                          (compare-and-set! polling? false true))
-                 (let [st (:light-state @node-atom)
-                       pk-hex (or (:pubkey st) pubkey-hex)
-                       privkey (:private-key (:keypair @node-atom))]
-                   (-> (poll-relay-envelopes!
-                        relay-url pk-hex privkey
-                        {:since-seq @since-mseq
-                         :since-broadcast-seq @since-bseq
-                         :subnets (vec (sort (light-core/effective-subscribed-subnets st)))
-                         :timeout-ms 2000})
-                       (.then (fn [poll-res]
-                                (try
-                                  (let [msgs (or (:messages poll-res) [])
-                                        bcasts (or (:broadcasts poll-res) [])
-                                        all-items (concat msgs bcasts)]
-                                    (when (seq msgs)
-                                      (let [last-m (last msgs)
-                                            mseq (or (:relay_seq last-m) (:relay-seq last-m))]
-                                        (when mseq (reset! since-mseq (long mseq)))))
-                                    (when (seq bcasts)
-                                      (let [last-b (last bcasts)
-                                            bseq (or (:broadcast_seq last-b) (:broadcast-seq last-b))]
-                                        (when bseq (reset! since-bseq (long bseq)))))
-                                    (swap! node-atom (fn [n]
-                                                       (-> n
-                                                           (assoc-in [:light-state :relay-since-seq] @since-mseq)
-                                                           (assoc-in [:light-state :relay-since-broadcast-seq] @since-bseq))))
-                                    (when (or (seq msgs) (seq bcasts))
-                                      (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
-                                      (when (exists? js/localStorage)
-                                        (try
-                                          (.setItem js/localStorage "relay-since-seq" (str @since-mseq))
-                                          (.setItem js/localStorage "relay-since-broadcast-seq" (str @since-bseq))
-                                          (catch :default _ nil))))
-                                    (doseq [item all-items]
-                                      (let [env-raw (or (:envelope_hex item) (:envelope item))
-                                            wire-bytes (when env-raw
-                                                         (try (basalt/hex->bytes (str env-raw)) (catch :default _ nil)))]
-                                        (when wire-bytes
-                                          (handle-inbound-wire-envelope! node-atom wire-bytes))))
-                                    (when (seq msgs)
-                                      (ack-relay-envelopes! relay-url pk-hex privkey @since-mseq {:ack-broadcast-seq @since-bseq})))
-                                  (finally
-                                    (reset! polling? false)))))
-                       (.catch (fn [_]
-                                 (reset! polling? false)))))))]
-         (poll-tick!)
-         (js/setInterval poll-tick! 1000)))
+     (when (and (not (false? (:relay-poll? opts-map)))
+                (exists? js/fetch))
+       (let [relay-urls (browser/select-browser-relay-urls relay-url)
+             active-relay-idx (atom 0)
+             current-relay-url (fn [] (nth relay-urls (mod @active-relay-idx (count relay-urls))))]
+         (when relay-url
+           (fetch-relay-chain-state! relay-url {:node-atom node-atom}))
+         (let [saved-mseq (or (get-in @node-atom [:light-state :relay-since-seq])
+                              (when (exists? js/localStorage)
+                                (try (js/parseInt (.getItem js/localStorage "relay-since-seq")) (catch :default _ nil)))
+                              0)
+               saved-bseq (or (get-in @node-atom [:light-state :relay-since-broadcast-seq])
+                              (when (exists? js/localStorage)
+                                (try (js/parseInt (.getItem js/localStorage "relay-since-broadcast-seq")) (catch :default _ nil)))
+                              0)
+               since-mseq (atom (long (if (and saved-mseq (not (js/isNaN saved-mseq))) saved-mseq 0)))
+               since-bseq (atom (long (if (and saved-bseq (not (js/isNaN saved-bseq))) saved-bseq 0)))
+               polling? (atom false)
+               record-poll-failure!
+               (fn [r-url err-msg]
+                 (swap! active-relay-idx inc)
+                 (when (and node-atom @node-atom)
+                   (swap! node-atom
+                          (fn [curr]
+                            (-> curr
+                                (update-in [:light-state :diagnostics :broadcast-poll-failed] (fnil inc 0))
+                                (assoc-in [:light-state :diagnostics :last-error] (str "broadcast-poll-failed:" err-msg)))))
+                   (emit-browser-event! node-atom
+                                        {:type "diagnose"
+                                         :kind :broadcast-poll-failed
+                                         :reason :broadcast-poll-failed
+                                         :relay-url r-url
+                                         :error (str err-msg)
+                                         :timestamp-ms (.now js/Date)})))
+               poll-tick!
+               (fn poll-tick! []
+                 (when (and @node-atom
+                            (not= :secondary (get-in @node-atom [:instance-lock :role]))
+                            (compare-and-set! polling? false true))
+                   (let [st (:light-state @node-atom)
+                         pk-hex (or (:pubkey st) pubkey-hex)
+                         privkey (:private-key (:keypair @node-atom))
+                         r-url (current-relay-url)]
+                     (if-not privkey
+                       (reset! polling? false)
+                       (-> (poll-relay-envelopes!
+                            r-url pk-hex privkey
+                            {:since-seq @since-mseq
+                             :since-broadcast-seq @since-bseq
+                             :subnets (vec (sort (light-core/effective-subscribed-subnets st)))
+                             :timeout-ms 2000})
+                           (.then (fn [poll-res]
+                                    (try
+                                      (if (false? (:ok poll-res))
+                                        (record-poll-failure! r-url (or (:error poll-res) "relay-poll-failed"))
+                                        (let [msgs (or (:messages poll-res) [])
+                                              bcasts (or (:broadcasts poll-res) [])
+                                              all-items (concat msgs bcasts)]
+                                          (when (seq msgs)
+                                            (let [last-m (last msgs)
+                                                  mseq (or (:relay_seq last-m) (:relay-seq last-m))]
+                                              (when mseq (reset! since-mseq (long mseq)))))
+                                          (when (seq bcasts)
+                                            (let [last-b (last bcasts)
+                                                  bseq (or (:broadcast_seq last-b) (:broadcast-seq last-b))]
+                                              (when bseq (reset! since-bseq (long bseq)))))
+                                          (swap! node-atom (fn [n]
+                                                             (-> n
+                                                                 (assoc-in [:light-state :relay-since-seq] @since-mseq)
+                                                                 (assoc-in [:light-state :relay-since-broadcast-seq] @since-bseq))))
+                                          (when (or (seq msgs) (seq bcasts))
+                                            (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                                            (when (exists? js/localStorage)
+                                              (try
+                                                (.setItem js/localStorage "relay-since-seq" (str @since-mseq))
+                                                (.setItem js/localStorage "relay-since-broadcast-seq" (str @since-bseq))
+                                                (catch :default _ nil))))
+                                          (doseq [item all-items]
+                                            (let [env-raw (or (:envelope_hex item) (:envelope item))
+                                                  wire-bytes (when env-raw
+                                                               (try (basalt/hex->bytes (str env-raw)) (catch :default _ nil)))]
+                                              (when wire-bytes
+                                                (handle-inbound-wire-envelope! node-atom wire-bytes))))
+                                          (when (or (seq msgs) (seq bcasts))
+                                            (ack-relay-envelopes! r-url pk-hex privkey @since-mseq {:ack-broadcast-seq @since-bseq}))))
+                                      (finally
+                                        (reset! polling? false)))))
+                           (.catch (fn [err]
+                                     (record-poll-failure! r-url (or (when err (.-message err)) err "poll-exception"))
+                                     (reset! polling? false))))))))]
+           (poll-tick!)
+           (let [t (js/setInterval poll-tick! 1000)]
+             (when (and t (fn? (aget t "unref")))
+               (.call (aget t "unref") t))
+             (swap! node-atom assoc :relay-poll-timer t)))))
      (notify-ui-listeners!)
      node-atom)))
 
@@ -1818,30 +1851,39 @@
              (emit-err! :hardware-unlock-required {:action "open-channel"})
              (let [target-pub (resolve-peer-target node callee)
                    privkey (:private-key (:keypair node))
-                   cmd-res (light-core/handle-command (:light-state node)
-                                                      {"cmd" "offer"
-                                                       "callee" target-pub
-                                                       "price" (or price 10)
-                                                       "burn" (or burn 500)}
-                                                      privkey)
-                   new-st (:state cmd-res)
-                   out-envs (:net-envelopes cmd-res)
-                   resp (:response cmd-res)
-                   cmd-ok? (boolean (get resp "ok" true))]
-               (swap! na (fn [curr]
-                           (-> curr
-                               (assoc :light-state new-st)
-                               (assoc :sessions (:sessions new-st)))))
-               (doseq [env out-envs]
-                 (send-to-all-channels! na env))
-               (browser/persist-state! (browser/sanitize-state-for-persistence @na))
-               (notify-ui-listeners!)
-               (clj->js (cond-> {:ok cmd-ok?
-                                 :callee callee
-                                 :sessionId (get resp "session_id")
-                                 :envelopesSent (count out-envs)
-                                 :response resp}
-                          (not cmd-ok?) (assoc :error (get resp "error"))))))))))))
+                   existing-sid (browser/find-reusable-open-session (get-in node [:light-state :sessions]) target-pub)]
+               (if existing-sid
+                 (clj->js {:ok true
+                           :reused true
+                           :callee callee
+                           :sessionId existing-sid
+                           :envelopesSent 0
+                           :response {"ok" true "session_id" existing-sid "state" "open" "reused" true}})
+                 (let [cmd-res (light-core/handle-command (:light-state node)
+                                                          {"cmd" "offer"
+                                                           "callee" target-pub
+                                                           "price" (or price 10)
+                                                           "burn" (or burn 500)}
+                                                          privkey)
+                       new-st (:state cmd-res)
+                       out-envs (:net-envelopes cmd-res)
+                       resp (:response cmd-res)
+                       cmd-ok? (boolean (get resp "ok" true))]
+                   (swap! na (fn [curr]
+                               (-> curr
+                                   (assoc :light-state new-st)
+                                   (assoc :sessions (:sessions new-st)))))
+                   (doseq [env out-envs]
+                     (send-to-all-channels! na env))
+                   (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+                   (notify-ui-listeners!)
+                   (clj->js (cond-> {:ok cmd-ok?
+                                     :reused false
+                                     :callee callee
+                                     :sessionId (get resp "session_id")
+                                     :envelopesSent (count out-envs)
+                                     :response resp}
+                              (not cmd-ok?) (assoc :error (get resp "error"))))))))))))))
 
 (defn accept-channel-offer
   "Accepts a pending session offer by session-id over the live mesh DataChannel."
@@ -3150,6 +3192,8 @@
     (stop-browser-auto-sync! na)
     (release-browser-tab-lock! na)
     (when (and na @na)
+      (when-let [t (:relay-poll-timer @na)]
+        (try (js/clearInterval t) (catch :default _ nil)))
       (let [channels (:active-channels @na)]
         (doseq [[_id dc] channels]
           (when dc
@@ -3812,6 +3856,33 @@
          (js/Promise.resolve #js {"ok" true
                                   "subnetId" (or (:subnet-id node) (:subnet-id light-st) "global")
                                   "subnets" (clj->js eff-subs)}))))))
+
+(defn subscribe-subnets-v1
+  "BIP-027 S6.7: Subscribes the browser light-node to `subnets` (comma-separated string or array)
+   and persists the updated `:subscribed-subnets` set. Returns a Promise resolving to `{ ok, subnets }`."
+  ([subnets] (subscribe-subnets-v1 subnets nil))
+  ([subnets opts]
+   (let [opts-clj (js-params->clj-map opts)
+         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)]
+     (if-not (and na @na)
+       (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"})
+       (let [node @na
+             privkey (:private-key (:keypair node))
+             sub-vec (cond
+                       (string? subnets) (vec (remove str/blank? (map str/trim (str/split subnets #","))))
+                       (coll? subnets) (vec (remove str/blank? (map (comp str/trim str) subnets)))
+                       (array? subnets) (vec (remove str/blank? (map (comp str/trim str) (array-seq subnets))))
+                       :else [])
+             cmd-res (light-core/handle-command (:light-state node)
+                                                {"cmd" "subscribe-subnets" "subnets" sub-vec}
+                                                privkey)
+             new-st (:state cmd-res)
+             resp (:response cmd-res)]
+         (swap! na assoc :light-state new-st)
+         (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+         (notify-ui-listeners!)
+         (js/Promise.resolve #js {"ok" (boolean (get resp "ok" true))
+                                  "subnets" (clj->js (vec (sort (light-core/effective-subscribed-subnets new-st))))}))))))
 
 (defn send-message-v1
   "D40.4 v1.0.0: Multi-line UTF-8 safe sealed message sender accepting either
@@ -4733,6 +4804,7 @@
                  "setPetname" set-petname-v1
                  "listSessions" list-sessions-v1
                  "listSubnets" list-subnets-v1
+                 "subscribeSubnets" subscribe-subnets-v1
                  "sendMessage" send-message-v1
                  "sendBroadcast" send-broadcast-v1
                  "getArtifact" get-artifact-v1

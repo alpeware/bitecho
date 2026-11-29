@@ -2268,6 +2268,37 @@
     (cond-> (assoc st :subscribed-subnets merged-subs)
       (pos? best-ep) (assoc :epoch best-ep :epoch-initialized? true))))
 
+(def default-browser-relay-urls
+  "Default devnet HTTP relay pool used when a browser light-node has no explicit `:relay-url`
+   (BIP-027 S6.7: ensures subscribed subnet broadcasts are polled without requiring `?relay-url=`)."
+  ["https://ns1.bitecho.org"
+   "https://ns2.bitecho.org"
+   "https://ns3.bitecho.org"])
+
+(defn select-browser-relay-urls
+  "Pure helper selecting the ordered relay URLs for browser broadcast/envelope polling (BIP-027 S6.7)."
+  [explicit-relay-url]
+  (if (and (string? explicit-relay-url) (not (str/blank? explicit-relay-url)))
+    [(str/trim explicit-relay-url)]
+    default-browser-relay-urls))
+
+(defn find-reusable-open-session
+  "Pure helper (BIP-027 S6.8): returns the newest usable `'open'` session-id (with `:tx-key` present)
+   for `target-pub`, or `nil` when no reusable open session exists."
+  [sessions target-pub]
+  (when (and (map? sessions) (string? target-pub) (not (str/blank? target-pub)))
+    (let [open-candidates (->> sessions
+                               (filter (fn [[_sid s]]
+                                         (and (map? s)
+                                              (= (:peer s) target-pub)
+                                              (= (:state s) "open")
+                                              (some? (:tx-key s)))))
+                               (sort-by (fn [[sid s]]
+                                          [(long (or (:epoch s) 0))
+                                           (long (or (:tx-seq s) 0))
+                                           (str sid)])))]
+      (first (last open-candidates)))))
+
 
 
 

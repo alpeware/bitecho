@@ -600,16 +600,26 @@
    :economy-enabled? (boolean (get opts :economy-enabled? (get-in opts [:bootstrap :economy-enabled?] true)))
    :burn-floor (long (or (:burn-floor opts) (get-in opts [:bootstrap :burn-floor]) 0))
    :max-epoch-skew (max 1 (long (or (:max-epoch-skew opts) 15)))
-   :diagnostics (merge {:subnet-mismatch-dropped 0
-                        :network-replay-rejected 0
-                        :p2p-relayed 0
-                        :broadcast-duplicates-dropped 0
-                        :broadcast-rejected 0
-                        :p2p-signaling-rejected 0
-                        :p2p-dial-failed 0
-                        :p2p-answer-empty-candidates 0
-                        :governance-replication-rejected 0}
-                       (:diagnostics opts))
+   :diagnostics (let [explicit-sub-raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
+                                           (:subscribe-subnets opts) (:subscribe_subnets opts))
+                      explicit-sub-items (when (some? explicit-sub-raw)
+                                           (cond
+                                             (coll? explicit-sub-raw) explicit-sub-raw
+                                             (string? explicit-sub-raw) (str/split explicit-sub-raw #",")
+                                             :else []))
+                      invalid-sub? (and (some? explicit-sub-raw)
+                                        (empty? (remove str/blank? (map (comp str/trim str) explicit-sub-items))))]
+                  (cond-> (merge {:subnet-mismatch-dropped 0
+                                  :network-replay-rejected 0
+                                  :p2p-relayed 0
+                                  :broadcast-duplicates-dropped 0
+                                  :broadcast-rejected 0
+                                  :p2p-signaling-rejected 0
+                                  :p2p-dial-failed 0
+                                  :p2p-answer-empty-candidates 0
+                                  :governance-replication-rejected 0}
+                                 (:diagnostics opts))
+                    invalid-sub? (update :subscribe-subnets-invalid (fnil inc 0))))
    :governance (or (:governance opts) (gov/init-governance-state))
    :crypto-suites (or (:crypto-suites opts) sealed/default-crypto-suites)})
 
@@ -667,16 +677,26 @@
                          (map (comp str/trim str))
                          (remove str/blank?)
                          set)
+         invalid-sub-flag? (and (some? explicit-subscribe-subnets) (empty? extra-subs))
+         sub-diag (when invalid-sub-flag?
+                    {:effect :diagnose
+                     :type :diagnose
+                     :reason :subscribe-subnets-invalid
+                     :raw (str explicit-subscribe-subnets)})
+         sub-ev (when invalid-sub-flag?
+                  {"event" "subscribe-subnets-invalid"
+                   "raw" (str explicit-subscribe-subnets)})
          merged-subs (into (into #{} (map str (or (:subscribed-subnets state) #{}))) extra-subs)]
      (if (or (nil? trimmed-explicit) (= trimmed-explicit persisted-sub))
        {:ok? true
         :reconciled? false
         :blocked? false
-        :state (assoc state
-                      :subscribed-subnets merged-subs
-                      :subnet-id-overridden? (boolean (:subnet-id-overridden? state false)))
-        :effects []
-        :stdout-events []}
+        :state (cond-> (assoc state
+                              :subscribed-subnets merged-subs
+                              :subnet-id-overridden? (boolean (:subnet-id-overridden? state false)))
+                 invalid-sub-flag? (update-in [:diagnostics :subscribe-subnets-invalid] (fnil inc 0)))
+        :effects (if sub-diag [sub-diag] [])
+        :stdout-events (if sub-ev [sub-ev] [])}
        (let [old-net (or (canonical-network-uri-for-subnet (:network-uri state))
                          (canonical-network-uri-for-subnet persisted-sub)
                          "devnet.bitecho.org")
@@ -1959,10 +1979,11 @@
                        (:caller cmd-map) (:peer cmd-map))
             resolved (when target (resolve-counterparty state target))]
         (if (and resolved (:ok? resolved))
-          (let [matching (filter (fn [[_ offer]] (= (:caller offer) (:pubkey resolved)))
-                                 (:pending-offers state))]
-            (if (= 1 (count matching))
-              (first (first matching))
+          (let [matching (->> (:pending-offers state)
+                              (filter (fn [[_ offer]] (= (:caller offer) (:pubkey resolved))))
+                              (sort-by (fn [[sid offer]] [(long (or (:epoch offer) 0)) (str sid)])))]
+            (if (seq matching)
+              (first (last matching))
               raw-sid))
           raw-sid)))))
 
@@ -4962,9 +4983,12 @@
          :net-envelopes [voucher-env]
          :stdout-events []}))))
 
+(def ^:private petname-validation-reason
+  "Petname must be 1-64 chars matching ^[a-zA-Z0-9._-]+$ (optional leading @) and must not be a hex pubkey or ech1... address.")
+
 (defn- exec-petname-set [state cmd-map]
-  (let [raw-pname (or (get cmd-map "petname") (get cmd-map "name")
-                      (:petname cmd-map) (:name cmd-map))
+  (let [raw-pname (or (get cmd-map "petname") (get cmd-map "name") (get cmd-map "nickname")
+                      (:petname cmd-map) (:name cmd-map) (:nickname cmd-map))
         raw-pub (or (get cmd-map "pubkey") (:pubkey cmd-map))
         pname (normalize-petname raw-pname)
         pub (normalize-pubkey-hex raw-pub)
@@ -4976,7 +5000,7 @@
     (cond
       (nil? pname)
       {:state state
-       :response {"ok" false "error" "invalid-petname"}
+       :response {"ok" false "error" "invalid-petname" "reason" petname-validation-reason}
        :net-envelopes []
        :stdout-events []}
 
@@ -5026,8 +5050,8 @@
    :stdout-events []})
 
 (defn- exec-petname-remove [state cmd-map]
-  (let [raw-pname (or (get cmd-map "petname") (get cmd-map "name")
-                      (:petname cmd-map) (:name cmd-map))
+  (let [raw-pname (or (get cmd-map "petname") (get cmd-map "name") (get cmd-map "nickname")
+                      (:petname cmd-map) (:name cmd-map) (:nickname cmd-map))
         raw-pub (or (get cmd-map "pubkey") (:pubkey cmd-map))
         pname (or (when raw-pname (normalize-petname raw-pname))
                   (when raw-pub (pubkey->petname state raw-pub)))
@@ -5056,8 +5080,8 @@
        :stdout-events []})))
 
 (defn- exec-petname-resolve [state cmd-map]
-  (let [raw-pname (or (get cmd-map "petname") (get cmd-map "name")
-                      (:petname cmd-map) (:name cmd-map))
+  (let [raw-pname (or (get cmd-map "petname") (get cmd-map "name") (get cmd-map "nickname")
+                      (:petname cmd-map) (:name cmd-map) (:nickname cmd-map))
         raw-pub (or (get cmd-map "pubkey") (:pubkey cmd-map))
         raw-tgt (or (get cmd-map "target") (:target cmd-map))
         resolved (cond
@@ -7977,7 +8001,14 @@
         raw-min-balance (or (get effective-map "min_balance") (get effective-map "min-balance")
                             (:min-balance effective-map) (:min_balance effective-map))
         min-balance (when (some? raw-min-balance) (parse-long-safe raw-min-balance nil))
-        burn-bearing? (contains? #{"send" "broadcast" "offer" "rendezvous-offer" "transfer"} cmd-name)
+        offer-action (when (= cmd-name "offer")
+                       (let [raw-act (or (get effective-map "action") (:action effective-map))]
+                         (when (some? raw-act)
+                           (str/lower-case (str/trim (str raw-act))))))
+        burn-bearing? (and (contains? #{"send" "broadcast" "offer" "rendezvous-offer" "transfer"} cmd-name)
+                           (not (and (= cmd-name "offer")
+                                     (some? offer-action)
+                                     (not (contains? #{"" "offer" "create"} offer-action)))))
         spendable (long (or (get-in state [:account :spendable]) (get-in state [:account :balance]) 0))
         required-burn (long (cond
                               (= cmd-name "transfer")
@@ -8009,7 +8040,20 @@
                   "identity" (exec-identity state)
                   "discover" (exec-discover state)
                   "register-home-set" (exec-register-home-set state effective-map privkey-bytes)
-                  "offer" (exec-offer state effective-map privkey-bytes)
+                  "offer" (cond
+                            (or (nil? offer-action) (contains? #{"" "offer" "create"} offer-action))
+                            (exec-offer state effective-map privkey-bytes)
+
+                            (= "accept" offer-action)
+                            (exec-accept state effective-map privkey-bytes)
+
+                            :else
+                            {:state (update-in state [:diagnostics :invalid-offer-action] (fnil inc 0))
+                             :response {"ok" false
+                                        "error" "invalid-offer-action"
+                                        "action" offer-action}
+                             :net-envelopes []
+                             :stdout-events []})
                   "accept" (exec-accept state effective-map privkey-bytes)
                   "p2p-offer" (exec-p2p-offer state effective-map privkey-bytes)
                   "p2p-answer" (exec-p2p-answer state effective-map privkey-bytes)

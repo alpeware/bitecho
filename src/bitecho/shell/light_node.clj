@@ -387,6 +387,8 @@
          relay-cli (extract-flag-value clean-args "--relay-url" nil)
          relay-url (resolve-relay-url relay-cli getenv-fn)
          subnet-id (extract-flag-value clean-args "--subnet-id" nil)
+         subscribe-subnets (or (extract-flag-value clean-args "--subscribe-subnets" nil)
+                               (extract-flag-value clean-args "--subnets" nil))
          keystore-passphrase-file (extract-flag-value clean-args "--keystore-passphrase-file" nil)
          backup-slot (extract-flag-value clean-args "--slot" nil)
          reset-network-state? (boolean (some #(= % "--reset-network-state") clean-args))
@@ -455,6 +457,7 @@
                          (cond-> m
                            (and subnet-id (nil? (get m "subnet_id"))) (assoc "subnet_id" subnet-id)))}
        no-poll? (assoc :no-poll? true)
+       (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)
        control-port (assoc :control-port control-port)
        max-epoch-skew (assoc :max-epoch-skew max-epoch-skew)
        (or daemon? ctl-ensure? serve-daemon?)
@@ -4679,6 +4682,7 @@
                            (light-core/init-light-state identity (cond-> {:bootstrap bootstrap
                                                                           :autonomous? (boolean (:autonomous? opts false))}
                                                                    (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
+                                                                   (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
                                                                    (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
                                                                    (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
                                                                    (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
@@ -5223,6 +5227,7 @@
                            (light-core/init-light-state identity (cond-> {:bootstrap bootstrap
                                                                           :autonomous? (boolean (:autonomous? opts false))}
                                                                    (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
+                                                                   (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
                                                                    (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
                                                                    (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
                                                                    (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
