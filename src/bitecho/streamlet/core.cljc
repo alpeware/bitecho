@@ -454,8 +454,11 @@
                    :latest-finalized-block-hash new-latest))))))
 
 (def default-streamlet-retention-epochs
-  "Default number of historical epochs to retain before pruning state."
-  256)
+  "Default number of historical epochs to retain in :blocks before pruning state (BIP-027 S1.4).
+   Verified against catchup horizons: equals `max-epoch-catchup-delta` (64) and is 4x
+   `default-max-ancestor-sync-depth` (16); `protected-ancestor-chain-hashes` independently
+   retains unexecuted canonical ancestors across longer stalls."
+  64)
 
 (def default-max-ancestor-sync-depth
   "Default maximum number of notarized ancestors bundled in a :send-propose command."
@@ -509,10 +512,80 @@
               #{}
               roots))))
 
+(defn finalized-epoch
+  "Returns the highest finalized epoch known to Streamlet state (from :last-executed-finalized-epoch,
+   :finalized-epoch, and the epoch of :latest-finalized-block-hash in :blocks), or 0."
+  [state]
+  (let [exec-ep (long (or (:last-executed-finalized-epoch state) 0))
+        fin-ep (long (or (:finalized-epoch state) 0))
+        lfb-hash (:latest-finalized-block-hash state)
+        lfb-ep (long (or (when lfb-hash (get-in state [:blocks lfb-hash :epoch])) 0))]
+    (max exec-ep fin-ep lfb-ep)))
+
+(defn prune-future-votes
+  "Drops all buffered :future-votes entries whose vote epoch is <= finalized-epoch,
+   and removes empty block-hash buckets (BIP-027 S1.2)."
+  [state]
+  (let [fv (:future-votes state)]
+    (if (or (not (map? fv)) (empty? fv))
+      state
+      (let [fin-ep (finalized-epoch state)]
+        (if (<= fin-ep 0)
+          state
+          (let [pruned (reduce-kv
+                        (fn [acc b-hash entries]
+                          (let [kept (filterv (fn [entry]
+                                                (let [v-ep (or (get-in entry [:vote :epoch])
+                                                               (:epoch entry))]
+                                                  (and (integer? v-ep)
+                                                       (> (long v-ep) fin-ep))))
+                                              (or entries []))]
+                            (if (seq kept)
+                              (assoc acc b-hash kept)
+                              acc)))
+                        {}
+                        fv)]
+            (assoc state :future-votes pruned)))))))
+
+(defn prune-block-vote-proofs
+  "Prunes :block-vote-proofs for finalized blocks, retaining proofs only for
+   {non-finalized blocks} U {:latest-finalized-block-hash} so `build-state-checkpoint`
+   always has :notarization-proofs for the latest finalized block (BIP-027 S1.3)."
+  [state]
+  (let [proofs (:block-vote-proofs state)]
+    (if (or (not (map? proofs)) (empty? proofs))
+      state
+      (let [blocks (or (:blocks state) {})
+            finalized (or (:finalized-blocks state) #{})
+            executed (or (:executed-finalized-blocks state) #{})
+            all-finalized (if (seq executed) (set/union finalized executed) finalized)
+            latest-fin (or (:latest-finalized-block-hash state)
+                           (when (seq all-finalized)
+                             (reduce (fn [best h]
+                                       (if (or (nil? best)
+                                               (> (long (or (get-in blocks [h :epoch]) -1))
+                                                  (long (or (get-in blocks [best :epoch]) -1))))
+                                         h
+                                         best))
+                                     nil
+                                     all-finalized)))
+            pruned (reduce-kv
+                    (fn [acc b-hash v]
+                      (if (or (= b-hash latest-fin)
+                              (and (not (contains? all-finalized b-hash))
+                                   (or (empty? blocks) (contains? blocks b-hash))))
+                        (assoc acc b-hash v)
+                        acc))
+                    {}
+                    proofs)]
+        (assoc state :block-vote-proofs pruned)))))
+
 (defn prune-streamlet-state
   "Prunes Streamlet state beyond retention epoch threshold to bound memory.
    Retains :head-hash, :latest-finalized-block-hash, and any unexecuted ancestor chain
    back to the executed root regardless of epoch.
+   Always prunes stale :future-votes (epoch <= finalized-epoch, S1.2) and finalized
+   :block-vote-proofs except :latest-finalized-block-hash (S1.3).
    Updates cumulative :pruned-notarized-count and :pruned-finalized-count."
   [state]
   (let [retention (or (get-in state [:config :streamlet-retention-epochs])
@@ -522,7 +595,9 @@
         cutoff (- current-epoch (long retention))
         head-hash (get state :head-hash "genesis")]
     (if (or (<= cutoff 0) (= head-hash "genesis"))
-      state
+      (-> state
+          prune-future-votes
+          prune-block-vote-proofs)
       (let [blocks (:blocks state)
             state-with-depths (-> (reduce record-block-depth state (keys blocks))
                                   (record-executed-root-depths
@@ -548,10 +623,12 @@
                                             (disj (hash-set head-hash latest-finalized "genesis") nil))
             bounded-depths (select-keys (:block-depths state-with-depths {}) allowed-depth-hashes)]
         (if (empty? expired-hashes)
-          (assoc state-with-depths
-                 :block-depths bounded-depths
-                 :voted-epochs voted-epochs
-                 :epoch-voters epoch-voters)
+          (-> (assoc state-with-depths
+                     :block-depths bounded-depths
+                     :voted-epochs voted-epochs
+                     :epoch-voters epoch-voters)
+              prune-future-votes
+              prune-block-vote-proofs)
           (let [notarized (get state-with-depths :notarized-blocks #{})
                 finalized (get state-with-depths :finalized-blocks #{})
                 pruned-notarized (count (set/intersection notarized expired-hashes))
@@ -568,7 +645,9 @@
                        :voted-epochs voted-epochs
                        :epoch-voters epoch-voters
                        :pruned-notarized-count cum-pruned-notarized
-                       :pruned-finalized-count cum-pruned-finalized))))))))
+                       :pruned-finalized-count cum-pruned-finalized)
+                prune-future-votes
+                prune-block-vote-proofs)))))))
 
 (defn extract-peer-hexes
   "Extracts a sorted vector of peer public key hex strings from state."
@@ -796,28 +875,42 @@
     (assoc state :head-hash head-hash)))
 
 (defn- apply-future-votes
-  "Applies any votes buffered in :future-votes for block-hash."
+  "Applies any votes buffered in :future-votes for block-hash whose epoch > finalized-epoch,
+   and prunes stale :future-votes entries <= finalized-epoch (BIP-027 S1.2)."
   [state block-hash total-nodes]
-  (let [future-votes (get-in state [:future-votes block-hash] [])
+  (let [fin-ep (finalized-epoch state)
+        future-votes (filterv (fn [entry]
+                                (let [v-ep (or (get-in entry [:vote :epoch])
+                                               (:epoch entry))]
+                                  (or (<= fin-ep 0)
+                                      (and (integer? v-ep) (> (long v-ep) fin-ep)))))
+                              (get-in state [:future-votes block-hash] []))
         state-with-votes (reduce (fn [s {:keys [vote sender-pubkey-bytes]}]
                                    (accumulate-vote s vote sender-pubkey-bytes total-nodes))
                                  state
                                  future-votes)]
     (if (contains? state-with-votes :future-votes)
-      (update state-with-votes :future-votes dissoc block-hash)
+      (-> state-with-votes
+          (update :future-votes dissoc block-hash)
+          prune-future-votes)
       state-with-votes)))
 
 (defn- buffer-future-vote
-  "Buffers a vote whose block is not yet known in state."
+  "Buffers a vote whose block is not yet known in state.
+   Drops votes whose epoch is <= finalized-epoch (BIP-027 S1.2)."
   [state vote sender-pubkey-bytes]
-  (let [b-hash (:block-hash vote)
-        future-votes (get-in state [:future-votes b-hash] [])
-        sig (:voter-signature vote)
-        already? (some (fn [v] (= (:voter-signature (:vote v)) sig)) future-votes)]
-    (if (or already? (nil? sender-pubkey-bytes))
+  (let [fin-ep (finalized-epoch state)
+        v-ep (:epoch vote)]
+    (if (and (pos? fin-ep) (integer? v-ep) (<= (long v-ep) fin-ep))
       state
-      (assoc-in state [:future-votes b-hash]
-                (conj future-votes {:vote vote :sender-pubkey-bytes sender-pubkey-bytes})))))
+      (let [b-hash (:block-hash vote)
+            future-votes (get-in state [:future-votes b-hash] [])
+            sig (:voter-signature vote)
+            already? (some (fn [v] (= (:voter-signature (:vote v)) sig)) future-votes)]
+        (if (or already? (nil? sender-pubkey-bytes))
+          state
+          (assoc-in state [:future-votes b-hash]
+                    (conj future-votes {:vote vote :sender-pubkey-bytes sender-pubkey-bytes})))))))
 
 (defn extract-notarized-ancestors
   "Extracts a vector of up to max-depth notarized ancestor blocks walking back from parent-hash in state.

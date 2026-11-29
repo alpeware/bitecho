@@ -177,10 +177,12 @@
 
    ;; Sieve / Contagion signed control frames
    :require-signed-control-frames true
-   ;; Streamlet ancestor sync & propose wire budget (H-2)
+   ;; Streamlet ancestor sync & propose wire budget (H-2, BIP-027 S1)
    :max-ancestor-sync-depth       16
    :max-propose-wire-bytes        32768
    :max-receipts-per-block        32
+   :streamlet-retention-epochs    64
+   :receipt-replay-safety-epochs  72
    ;; BIP-024 Circles on Subnets defaults
    :root-multisig-threshold       2
    :validator-activation-lead-epochs 6

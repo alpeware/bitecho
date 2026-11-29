@@ -53,6 +53,18 @@
   "Maximum epoch age for executable/gossiped receipts before rejection as stale (F-D29-10, A-CARB-D29-1)."
   64)
 
+(def default-receipt-replay-safety-epochs
+  "Default number of finalized epochs to retain receipt dedup entries beyond finalization (BIP-027 S1.1).
+   Strictly exceeds `max-receipt-age-epochs` (64) and `gossip-ttl-epochs` (10/20) so no admissible
+   gossip or block replay can bypass deduplication."
+  72)
+
+(defn effective-finalized-epoch
+  "Returns the highest known finalized epoch for `state` from `:last-executed-finalized-epoch`,
+   `:finalized-epoch`, and the epoch of `:latest-finalized-block-hash` in `:blocks` (or 0)."
+  [state]
+  (streamlet/finalized-epoch state))
+
 (defn receipt-signing-bytes
   "Returns the canonical Fressian bytes of a receipt for signing/verification
    with :signature / \"signature\" omitted."
@@ -177,6 +189,7 @@
       :known-receipt-order []
       :executed-receipt-ids #{}
       :executed-receipt-order []
+      :receipt-epochs {}
       :executed-receipts-by-epoch {}
       :executed-finalized-blocks #{}
       :executed-finalized-blocks-order []
@@ -329,7 +342,11 @@
       (let [[next-known next-known-ord] (fifo-track (:known-receipt-ids state)
                                                     (:known-receipt-order state)
                                                     rid
-                                                    max-tracked)]
+                                                    max-tracked)
+            rec-ep (long (or (when (integer? (:epoch receipt)) (:epoch receipt))
+                             (:epoch state)
+                             (effective-finalized-epoch state)
+                             0))]
         {:ok? true
          :newly-staged? true
          :receipt receipt
@@ -337,6 +354,7 @@
                     (update :pending-receipts (fnil conj []) receipt)
                     (assoc :known-receipt-ids next-known
                            :known-receipt-order next-known-ord)
+                    (assoc-in [:receipt-epochs rid] rec-ep)
                     (update :receipt-seq (fnil inc 0)))}))))
 
 (defn- receipt-gossip-commands
@@ -766,7 +784,8 @@
                                    168))
         treasury-retention (long (max frozen-retention
                                       (or (:treasury-trailing-epochs cfg) 168)
-                                      (or (:streamlet-retention-epochs cfg) 256)))
+                                      (or (:streamlet-retention-epochs cfg)
+                                          streamlet/default-streamlet-retention-epochs)))
         treasury-cutoff (- (long new-epoch) treasury-retention)
         keep-epoch-kv (fn [m]
                         (reduce-kv (fn [acc ep v]
@@ -803,6 +822,108 @@
     (set? x) x
     (nil? x) #{}
     :else (set x)))
+
+(defn- prune-receipt-vector-by-horizon
+  "Prunes a bare-string receipt-order vector by epoch horizon (`ep <= cutoff`) and
+   secondary count cap `max-tracked`, returning `[next-ids next-ord evicted-set]`.
+   Entries lacking an integer epoch in `ep-map` are never treated as epoch 0 and are
+   preserved (to be stamped with `finalized-epoch` on load/prune)."
+  [ids-set ord ep-map cutoff max-tracked]
+  (let [base-ids (ensure-set ids-set)
+        base-ord (vec (or ord []))
+        [kept-ord evicted-horizon]
+        (reduce (fn [[acc-ord ev] rid]
+                  (let [ep (get ep-map rid)]
+                    (if (and (integer? ep) (<= (long ep) cutoff))
+                      [acc-ord (conj ev rid)]
+                      [(conj acc-ord rid) ev])))
+                [[] #{}]
+                base-ord)
+        [final-ord evicted-cap]
+        (if (> (count kept-ord) max-tracked)
+          (let [overflow (- (count kept-ord) max-tracked)]
+            [(subvec kept-ord overflow) (set (subvec kept-ord 0 overflow))])
+          [kept-ord #{}])
+        evicted-all (set/union evicted-horizon evicted-cap)
+        ;; Also evict any IDs in ids-set whose epoch in ep-map is <= cutoff
+        evicted-extra (reduce (fn [ev rid]
+                                (let [ep (get ep-map rid)]
+                                  (if (and (integer? ep) (<= (long ep) cutoff))
+                                    (conj ev rid)
+                                    ev)))
+                              evicted-all
+                              base-ids)
+        next-ids (reduce disj base-ids evicted-extra)]
+    [next-ids final-ord]))
+
+(defn stamp-legacy-receipt-epochs
+  "Stamps any epoch-less receipt IDs in :known-receipt-order / :executed-receipt-order
+   with `finalized-epoch` (never epoch 0 when finalized-epoch > 0) so legacy v0.23.24
+   snapshots survive the full replay safety window before aging out (BIP-027 S1.1 Preflight-6)."
+  [state]
+  (let [known-ord (:known-receipt-order state)
+        exec-ord (:executed-receipt-order state)]
+    (if (and (empty? known-ord) (empty? exec-ord))
+      state
+      (let [fin-ep (effective-finalized-epoch state)
+            ep-map (if (map? (:receipt-epochs state)) (:receipt-epochs state) {})
+            stamped (reduce (fn [m rid]
+                              (if (and (string? rid) (not (integer? (get m rid))))
+                                (assoc m rid fin-ep)
+                                m))
+                            ep-map
+                            (concat known-ord exec-ord))]
+        (assoc state :receipt-epochs stamped)))))
+
+(defn prune-receipt-tracking
+  "Prunes :known-receipt-order, :executed-receipt-order, :known-receipt-ids,
+   :executed-receipt-ids, and :receipt-epochs against `finalized_epoch - SAFETY`
+   with `max-tracked-receipts` as secondary cap (BIP-027 S1.1).
+   Preserves bare-string vector element shape for rollback compatibility."
+  ([state]
+   (prune-receipt-tracking state (:config state)))
+  ([state cfg]
+   (let [has-tracking? (or (seq (:known-receipt-order state))
+                           (seq (:executed-receipt-order state))
+                           (seq (:known-receipt-ids state))
+                           (seq (:executed-receipt-ids state))
+                           (seq (:receipt-epochs state)))]
+     (if-not has-tracking?
+       state
+       (let [cfg (or cfg (:config state) {})
+             safety (long (or (:receipt-replay-safety-epochs cfg)
+                              (get-in state [:config :receipt-replay-safety-epochs])
+                              default-receipt-replay-safety-epochs))
+             max-tracked (long (or (:max-tracked-receipts cfg)
+                                   (get-in state [:config :max-tracked-receipts])
+                                   10000))
+             fin-ep (effective-finalized-epoch state)
+             cutoff (- fin-ep safety)
+             ;; Stamp any un-stamped entries with fin-ep when fin-ep > 0 (never epoch 0)
+             st-stamped (if (pos? fin-ep)
+                          (stamp-legacy-receipt-epochs state)
+                          state)
+             ep-map (or (:receipt-epochs st-stamped) {})
+             [next-known next-known-ord]
+             (prune-receipt-vector-by-horizon (:known-receipt-ids st-stamped)
+                                              (:known-receipt-order st-stamped)
+                                              ep-map
+                                              cutoff
+                                              max-tracked)
+             [next-exec next-exec-ord]
+             (prune-receipt-vector-by-horizon (:executed-receipt-ids st-stamped)
+                                              (:executed-receipt-order st-stamped)
+                                              ep-map
+                                              cutoff
+                                              max-tracked)
+             live-ids (set/union next-known next-exec (set next-known-ord) (set next-exec-ord))
+             pruned-ep-map (select-keys ep-map live-ids)]
+         (assoc st-stamped
+                :known-receipt-ids next-known
+                :known-receipt-order next-known-ord
+                :executed-receipt-ids next-exec
+                :executed-receipt-order next-exec-ord
+                :receipt-epochs pruned-ep-map))))))
 
 (defn- prune-expired-tick-state
   "Prunes state message and role entries for epochs older than the TTL cutoff,
@@ -873,24 +994,12 @@
                                            {}
                                            (or (:peer-frozen-logs state) {}))
         max-tracked (long (or (:max-tracked-receipts cfg) 10000))
-        [pruned-tracked-known pruned-known-ord]
-        (let [k (or (:known-receipt-ids state) #{})
-              ord (or (:known-receipt-order state) [])]
-          (if (> (count ord) max-tracked)
-            (let [overflow (- (count ord) max-tracked)
-                  evicted (subvec ord 0 overflow)
-                  kept (subvec ord overflow)]
-              [(reduce disj k evicted) kept])
-            [k ord]))
-        [pruned-tracked-exec pruned-exec-ord]
-        (let [e (or (:executed-receipt-ids state) #{})
-              ord (or (:executed-receipt-order state) [])]
-          (if (> (count ord) max-tracked)
-            (let [overflow (- (count ord) max-tracked)
-                  evicted (subvec ord 0 overflow)
-                  kept (subvec ord overflow)]
-              [(reduce disj e evicted) kept])
-            [e ord]))
+        st-receipts-pruned (prune-receipt-tracking state cfg)
+        pruned-tracked-known (:known-receipt-ids st-receipts-pruned)
+        pruned-known-ord (:known-receipt-order st-receipts-pruned)
+        pruned-tracked-exec (:executed-receipt-ids st-receipts-pruned)
+        pruned-exec-ord (:executed-receipt-order st-receipts-pruned)
+        pruned-receipt-epochs (:receipt-epochs st-receipts-pruned)
         [pruned-exec-blocks pruned-exec-blocks-ord]
         (let [cutoff (- new-epoch frozen-retention)
               blocks (or (:blocks state) {})
@@ -998,6 +1107,7 @@
                :known-receipt-order pruned-known-ord
                :executed-receipt-ids pruned-tracked-exec
                :executed-receipt-order pruned-exec-ord
+               :receipt-epochs (or pruned-receipt-epochs {})
                :executed-finalized-blocks pruned-exec-blocks
                :executed-finalized-blocks-order pruned-exec-blocks-ord
                :escrows pruned-escrows
@@ -1668,6 +1778,7 @@
                                                   (assoc :ledger (:ledger burn-deduction))
                                                   (assoc :known-receipt-ids next-known
                                                          :known-receipt-order next-known-ord)
+                                                  (assoc-in [:receipt-epochs burn-rid] (long (or current-epoch 0)))
                                                   (update-in [:epoch-burns current-epoch] (fnil + 0) burn-amt)))
                                             state)]
                       (record-accepted-gossip state-with-burn message gossip-result new-message? current-epoch)))))))
@@ -2734,12 +2845,15 @@
                                      [next-known next-known-ord] (fifo-track (:known-receipt-ids s-effect)
                                                                              (:known-receipt-order s-effect)
                                                                              rid
-                                                                             max-tracked)]
+                                                                             max-tracked)
+                                     rec-ep (long (or (when (integer? (:epoch r)) (:epoch r))
+                                                      closing-ep))]
                                  (-> s-effect
                                      (assoc :executed-receipt-ids next-exec
                                             :executed-receipt-order next-exec-ord
                                             :known-receipt-ids next-known
                                             :known-receipt-order next-known-ord)
+                                     (assoc-in [:receipt-epochs rid] rec-ep)
                                      (update-in [:executed-receipts-by-epoch closing-ep] (fnil conj #{}) rid))))))
                          st-skipped
                          (let [reconfig-rcpts (filter #(= :reconfigure-membership (:type %)) receipts)

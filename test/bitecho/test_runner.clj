@@ -34,6 +34,7 @@
             [bitecho.d45-bip018-hardening-and-failover-test]
             [bitecho.d46-bip019-fepoch1-test]
             [bitecho.d47-bip020-delivery-telemetry-test]
+            [bitecho.d47-bip027-s1-state-diet-test]
             [bitecho.d48-bip021-subnet-session-updater-test]
             [bitecho.d49-bip022-stage-a-operator-safety-test]
             [bitecho.d50-bip022-stage-b-contracts-test]

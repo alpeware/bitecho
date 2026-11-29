@@ -114,7 +114,7 @@
 (def ^:private bulk-pure-snapshot-keys
   "Large pure-data validator state collections that never contain PRNGs or channels;
    skipping recursive walk over these keys avoids O(100k)-node deep copies on every snapshot."
-  #{:blocks :pending-receipts :known-receipt-order :executed-receipt-order
+  #{:blocks :pending-receipts :known-receipt-order :executed-receipt-order :receipt-epochs
     :ledger :genesis-ledger :block-vote-proofs :block-votes :future-votes
     :future-blocks :epoch-voters :expired-gossip-ids :expired-gossip-order
     :epoch-to-message-roles :notarized-blocks :finalized-blocks
@@ -191,16 +191,21 @@
 (defn strip-unserializable-state
   "Transforms the pure state map into a compact, serializable format without deep-walking
    10,000+ pure receipt/block entries (`D39` V8 hot-path fix).
-   Strips private key material, nested PRNG/channel instances, duplicate derived sets
-   (`:known-receipt-ids`, `:executed-receipt-ids` — reconstructed from `*-order` on load),
-   ephemeral Bracha/Sieve gossip caches, converts domain defrecords to plain maps,
-   and converts `:murmur-cache :queue` into a vector."
+   Applies BIP-027 S1 snapshot diet pruning (receipt-order replay horizon, stale :future-votes,
+   finalized :block-vote-proofs except :latest-finalized-block-hash), strips private key material,
+   nested PRNG/channel instances, duplicate derived sets (`:known-receipt-ids`,
+   `:executed-receipt-ids` — reconstructed from `*-order` on load), ephemeral Bracha/Sieve gossip
+   caches, converts domain defrecords to plain maps, and converts `:murmur-cache :queue` into a vector."
   [state]
   (if-not (map? state)
     state
-    (let [queue-handled (if (get-in state [:murmur-cache :queue])
-                          (update-in state [:murmur-cache :queue] vec)
-                          state)
+    (let [diet-state (-> state
+                         sm/prune-receipt-tracking
+                         streamlet/prune-future-votes
+                         streamlet/prune-block-vote-proofs)
+          queue-handled (if (get-in diet-state [:murmur-cache :queue])
+                          (update-in diet-state [:murmur-cache :queue] vec)
+                          diet-state)
           secrets-and-ephemeral-stripped
           (-> (apply dissoc queue-handled
                      :keypair :keys :node-private-key :treasury-privkey :custody-privkey
@@ -398,7 +403,12 @@
                          %)))
 
         (contains? s :basalt-view)
-        (update :basalt-view restore-basalt-view)))))
+        (update :basalt-view restore-basalt-view)
+
+        ;; BIP-027 S1.1 Preflight-6 Addendum: stamp epoch-less legacy receipt-order entries
+        ;; with finalized-epoch (never 0) so they survive the full replay safety window.
+        (or (seq (:known-receipt-order s)) (seq (:executed-receipt-order s)))
+        (sm/stamp-legacy-receipt-epochs)))))
 
 (defn encode-snapshot-bytes
   "Pure helper: strips unserializable state, normalizes for wire, and encodes into Fressian bytes."
