@@ -71,6 +71,19 @@
 (def ^:private status-snapshot-cache-atom (atom {:json nil :updated-at-ms 0}))
 (def ^:private poll-telemetry-atom (atom {:poll-count 0 :last-sample-ms 0 :last-heap-used 0}))
 (def ^:private validator-event-error-count (atom 0))
+(def ^:private shutting-down-global?
+  "BIP-027 S2: Set to true on SIGTERM/SIGINT/shutdown so in-flight cooperative chunked encodes abort immediately."
+  (atom false))
+
+(def ^:private peer-http-agent
+  "BIP-027 S6.4: Dedicated bounded outbound `http.Agent` for peer replication & heartbeats."
+  (let [AgentCtor (.-Agent ^js node-http)
+        cfg core-infra/default-peer-http-agent-config]
+    (new AgentCtor #js {:keepAlive (:keep-alive? cfg)
+                        :maxSockets (:max-sockets cfg)
+                        :maxFreeSockets (:max-free-sockets cfg)
+                        :timeout (:timeout-ms cfg)})))
+
 (def ^:private runtime-metrics-atom
   (atom {:loop-lag-samples []
          :snapshot-encode-samples []
@@ -80,8 +93,14 @@
          :http-5xx-count 0
          :heap-samples []
          :loop-sampler-started? false
+         :os-telemetry nil
+         :os-prev-cpu nil
+         :os-threshold-state (status-core/init-os-threshold-state)
          :diagnostics {:event-loop-lag-high 0
-                       :snapshot-encode-slow 0}}))
+                       :snapshot-encode-slow 0
+                       :snapshot-shutdown-flush-skipped-fresh 0
+                       :snapshot-orphan-tmp-cleaned 0
+                       :agent-conn-idle-reaped 0}}))
 (def ^:private running-bundle-sha256-atom (atom nil))
 
 (defn- running-bundle-sha256
@@ -174,56 +193,160 @@
 
 (declare apply-shell-event! fetch-validator-chain-state-snapshots! forward-gossip-to-agents! start-validator-mesh-node! step-validator-event!)
 
+(defn- sample-v8-max-old-space-mb
+  "BIP-027 S5: Returns effective V8 heap_size_limit in MiB from `v8.getHeapStatistics()`."
+  []
+  (try
+    (let [v8 (js/require "v8")
+          stats (.getHeapStatistics v8)
+          limit (double (.-heap_size_limit stats))]
+      (when (pos? limit)
+        (js/Math.round (/ limit 1048576.0))))
+    (catch :default _ nil)))
+
+(defn- apply-server-hardening!
+  "BIP-027 S3: Closure `:advanced`-safe shared server hardening helper applied to ALL 6
+   `createServer` listeners (`:http`, `:https`, `:validator-http`, `:diag-http`,
+   `:tcp-passthrough`, `:tcp-smtp`)."
+  [^js srv kind opts]
+  (when srv
+    (let [cfg (core-infra/server-hardening-config kind opts)]
+      (gobj/set srv "maxConnections" (:max-connections cfg))
+      (when-let [ka (:keep-alive-timeout-ms cfg)]
+        (gobj/set srv "keepAliveTimeout" ka))
+      (when-let [hdr (:headers-timeout-ms cfg)]
+        (gobj/set srv "headersTimeout" hdr))
+      (when-let [req (:request-timeout-ms cfg)]
+        (gobj/set srv "requestTimeout" req))))
+  srv)
+
+(defn- sample-os-telemetry-async!
+  "BIP-027 S4: Async telemetry-tick host OS sampler (zero hot-path sync I/O).
+   Reads `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/stat`, `/proc/meminfo`, `/proc/self/fd`,
+   and `statfsSync` for `state-dir`, updating `runtime-metrics-atom` and emitting counted
+   loud threshold diagnostics (`close_wait_high`, `open_fds_high`, `disk_free_low`,
+   `cpu_steal_high`, `swap_used_high`)."
+  [state-dir shell-atom]
+  (let [read-opt (fn [p]
+                   (-> (.readFile node-fsp p "utf8")
+                       (.catch (fn [_] nil))))
+        read-fds (fn []
+                   (-> (.readdir node-fsp "/proc/self/fd")
+                       (.then (fn [arr] (alength arr)))
+                       (.catch (fn [_] nil))))]
+    (-> (js/Promise.all
+         #js [(read-opt "/proc/net/tcp")
+              (read-opt "/proc/net/tcp6")
+              (read-opt "/proc/stat")
+              (read-opt "/proc/meminfo")
+              (read-fds)])
+        (.then
+         (fn [results]
+           (try
+             (let [tcp4 (aget results 0)
+                   tcp6 (aget results 1)
+                   stat-txt (aget results 2)
+                   mem-txt (aget results 3)
+                   open-fds (aget results 4)
+                   sockets (status-core/parse-proc-net-tcp tcp4 tcp6)
+                   curr-cpu (status-core/parse-proc-stat-cpu stat-txt)
+                   prev-cpu (:os-prev-cpu @runtime-metrics-atom)
+                   cpu-pct (if (and prev-cpu curr-cpu)
+                             (status-core/compute-cpu-usage-pct prev-cpu curr-cpu)
+                             {:usage_pct 0.0 :steal_pct 0.0})
+                   meminfo (status-core/parse-proc-meminfo mem-txt)
+                   disk (try
+                          (let [dir (or state-dir ".")
+                                stfs (.statfsSync node-fs dir)
+                                bsize (double (or (.-bsize stfs) 0))
+                                bavail (double (or (.-bavail stfs) 0))
+                                blocks (double (or (.-blocks stfs) 0))]
+                            {:free_bytes (long (* bavail bsize))
+                             :total_bytes (long (* blocks bsize))})
+                          (catch :default _ {:free_bytes nil :total_bytes nil}))
+                   os-sample {:sockets sockets
+                              :cpu cpu-pct
+                              :memory {:total_bytes (:total_bytes meminfo)
+                                       :free_bytes (:free_bytes meminfo)
+                                       :available_bytes (:available_bytes meminfo)}
+                              :swap {:total_bytes (:swap_total_bytes meminfo)
+                                     :used_bytes (:swap_used_bytes meminfo)}
+                              :disk disk
+                              :open_fds open-fds
+                              :close_wait (:close_wait sockets)
+                              :cpu_steal_pct (:steal_pct cpu-pct)
+                              :disk_free_bytes (:free_bytes disk)
+                              :swap_used_bytes (:swap_used_bytes meminfo)}
+                   effs-box (atom [])]
+               (swap! runtime-metrics-atom
+                      (fn [m]
+                        (let [[t-st effs] (status-core/evaluate-os-thresholds
+                                           (:os-threshold-state m)
+                                           os-sample)]
+                          (reset! effs-box effs)
+                          (assoc m
+                                 :os-prev-cpu (or curr-cpu (:os-prev-cpu m))
+                                 :os-threshold-state t-st
+                                 :os-telemetry (assoc os-sample :thresholds (:active t-st))))))
+               (when shell-atom
+                 (doseq [eff @effs-box]
+                   (apply-shell-event! shell-atom (assoc eff :type :diagnose)))))
+             (catch :default _ nil))))
+        (.catch (fn [_] nil)))))
+
 (defn- start-offheap-gc-monitor!
-  "BIP-025 §4.2: Hysteresis + exponential-backoff off-heap ArrayBuffer/external GC monitor
-   for Node.js v26 (V8 14.6). Gated by pure `core-infra/should-trigger-offheap-gc?` and
-   `core-infra/record-offheap-gc-result` (32 MiB arrayBuffers / 64 MiB external, 120s base cooldown,
-   up to 600s backoff on <10% reclaim), emitting Rule 5 `:offheap-gc-triggered` and
-   `:offheap-gc-ineffective-backoff` with measured `gc_pause_ms`."
-  [shell-atom]
-  (let [gc-state-atom (atom (core-infra/init-offheap-gc-state))
-        read-mem (fn []
-                   (let [raw-mem (.memoryUsage js/process)]
-                     (core-infra/normalize-memory-telemetry
-                      {:rss (.-rss raw-mem)
-                       :heapUsed (.-heapUsed raw-mem)
-                       :heapTotal (.-heapTotal raw-mem)
-                       :external (.-external raw-mem)
-                       :arrayBuffers (.-arrayBuffers raw-mem)})))
-        timer (js/setInterval
-               (fn []
-                 (try
-                   (let [gc-fn (aget js/globalThis "gc")
-                         now-ms (.now js/Date)
-                         pre-mem (read-mem)
-                         gst @gc-state-atom]
-                     (when (core-infra/should-trigger-offheap-gc?
-                            {:memory pre-mem
-                             :last-gc-ms (:last-gc-ms gst)
-                             :now-ms now-ms
-                             :gc-available? (fn? gc-fn)
-                             :cooldown-ms (:effective-cooldown-ms gst)
-                             :max-array-buffers-bytes (:max-array-buffers-bytes gst)
-                             :max-external-bytes (:max-external-bytes gst)})
-                       (let [t0 (.now js/Date)
-                             _ (gc-fn)
-                             pause-ms (max 0 (- (.now js/Date) t0))
-                             post-mem (read-mem)
-                             [gst' effs] (core-infra/record-offheap-gc-result
-                                          gst
-                                          {:now-ms now-ms
-                                           :pre-memory pre-mem
-                                           :post-memory post-mem
-                                           :pause-ms pause-ms})]
-                         (reset! gc-state-atom gst')
-                         (swap! runtime-metrics-atom assoc :last-gc-pause-ms pause-ms)
-                         (doseq [eff effs]
-                           (apply-shell-event! shell-atom
-                                               (assoc eff :type :diagnose))))))
-                   (catch :default _ nil)))
-               30000)]
-    (when (.-unref timer) (.unref timer))
-    #(js/clearInterval timer)))
+  "BIP-025 §4.2 / BIP-027 S4: Hysteresis + exponential-backoff off-heap ArrayBuffer/external
+   GC monitor + OS telemetry sampler on the existing 30s tick (no new timers). Gated by pure
+   `core-infra/should-trigger-offheap-gc?` and `core-infra/record-offheap-gc-result`, emitting
+   Rule 5 `:offheap-gc-triggered` and `:offheap-gc-ineffective-backoff` with measured `gc_pause_ms`."
+  ([shell-atom]
+   (start-offheap-gc-monitor! shell-atom nil))
+  ([shell-atom state-dir]
+   (let [gc-state-atom (atom (core-infra/init-offheap-gc-state))
+         read-mem (fn []
+                    (let [raw-mem (.memoryUsage js/process)]
+                      (core-infra/normalize-memory-telemetry
+                       {:rss (.-rss raw-mem)
+                        :heapUsed (.-heapUsed raw-mem)
+                        :heapTotal (.-heapTotal raw-mem)
+                        :external (.-external raw-mem)
+                        :arrayBuffers (.-arrayBuffers raw-mem)})))
+         _ (sample-os-telemetry-async! state-dir shell-atom)
+         timer (js/setInterval
+                (fn []
+                  (try
+                    (sample-os-telemetry-async! state-dir shell-atom)
+                    (let [gc-fn (aget js/globalThis "gc")
+                          now-ms (.now js/Date)
+                          pre-mem (read-mem)
+                          gst @gc-state-atom]
+                      (when (core-infra/should-trigger-offheap-gc?
+                             {:memory pre-mem
+                              :last-gc-ms (:last-gc-ms gst)
+                              :now-ms now-ms
+                              :gc-available? (fn? gc-fn)
+                              :cooldown-ms (:effective-cooldown-ms gst)
+                              :max-array-buffers-bytes (:max-array-buffers-bytes gst)
+                              :max-external-bytes (:max-external-bytes gst)})
+                        (let [t0 (.now js/Date)
+                              _ (gc-fn)
+                              pause-ms (max 0 (- (.now js/Date) t0))
+                              post-mem (read-mem)
+                              [gst' effs] (core-infra/record-offheap-gc-result
+                                           gst
+                                           {:now-ms now-ms
+                                            :pre-memory pre-mem
+                                            :post-memory post-mem
+                                            :pause-ms pause-ms})]
+                          (reset! gc-state-atom gst')
+                          (swap! runtime-metrics-atom assoc :last-gc-pause-ms pause-ms)
+                          (doseq [eff effs]
+                            (apply-shell-event! shell-atom
+                                                (assoc eff :type :diagnose))))))
+                    (catch :default _ nil)))
+                30000)]
+     (when (.-unref timer) (.unref timer))
+     #(js/clearInterval timer))))
 
 ;; =============================================================================
 ;; 1. Byte / Buffer / Crypto / Diagnostic Helpers
@@ -1052,6 +1175,7 @@
                         :path endpoint
                         :method "POST"
                         :timeout 10000
+                        :agent peer-http-agent
                         :headers (clj->js (assoc headers "Content-Length" (.-length body-buf)))}
           req (.request node-http req-opts
                         (fn [res]
@@ -1361,9 +1485,18 @@
                      :array-buffers-bytes (.-arrayBuffers m)})
                   (catch :default _ nil))
         memory (core-infra/normalize-memory-telemetry mem-raw)
+        max-old-space-mb (sample-v8-max-old-space-mb)
         pt-reg @passthrough-registry-atom
         rt-metrics @runtime-metrics-atom
         blob-store (get-in sub [:data :blobs])
+        vnode (when-let [va (:validator-node-atom rt)] @va)
+        agent-conns-cnt (if (and vnode (:agent-conns vnode)) (count @(:agent-conns vnode)) 0)
+        ice-pwds-cnt (if (and vnode (:peer-ice-pwds vnode)) (count (:order @(:peer-ice-pwds vnode))) 0)
+        relay-q-bytes (long (or (when-let [ra (:relay-atom rt)]
+                                  (reduce + 0 (map #(long (or (:total-bytes %) 0))
+                                                   (vals (or (:mailboxes @ra) {})))))
+                                0))
+        os-thresh-counts (get-in rt-metrics [:os-threshold-state :counts])
         base {:ok true
               :runtime "nodejs"
               :version full-node-version
@@ -1376,7 +1509,11 @@
               :healthy (count (or (:healthy-nodes le) #{}))
               :egress_bytes egress
               :pointer_count (count (get-in sub [:data :pointers]))
-              :memory (assoc memory :gc_pause_ms (long (:last-gc-pause-ms rt-metrics 0)))
+              :memory (cond-> (assoc memory
+                                     :gc_pause_ms (long (:last-gc-pause-ms rt-metrics 0))
+                                     :array_buffers_bytes (:array-buffers-bytes memory)
+                                     :external_bytes (:external-bytes memory))
+                        (number? max-old-space-mb) (assoc :max_old_space_mb max-old-space-mb))
               :passthrough {:active_pairs (count (:active-pairs pt-reg))
                             :draining_pairs (count (:draining-order pt-reg))
                             :active_drain_timers (long (:active-timers pt-reg 0))
@@ -1397,11 +1534,24 @@
                             :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
                             :smtp (when smtp-shell-atom (core-infra/shell-status-summary @smtp-shell-atom))
                             :event_loop_lag_high (long (get-in rt-metrics [:diagnostics :event-loop-lag-high] 0))
-                            :snapshot_encode_slow (long (get-in rt-metrics [:diagnostics :snapshot-encode-slow] 0))}}]
+                            :snapshot_encode_slow (long (get-in rt-metrics [:diagnostics :snapshot-encode-slow] 0))
+                            :snapshot_shutdown_flush_skipped_fresh (long (get-in rt-metrics [:diagnostics :snapshot-shutdown-flush-skipped-fresh] 0))
+                            :snapshot_orphan_tmp_cleaned (long (get-in rt-metrics [:diagnostics :snapshot-orphan-tmp-cleaned] 0))
+                            :agent_conn_idle_reaped (long (get-in rt-metrics [:diagnostics :agent-conn-idle-reaped] 0))}}]
     (status-core/merge-full-node-statusz-contract
      base
      {:runtime :full-node
       :lock-state (:lock-state rt)
+      :max-old-space-mb max-old-space-mb
+      :os (:os-telemetry rt-metrics)
+      :os-threshold-counts os-thresh-counts
+      :off-heap-attribution {:agent-conns-count agent-conns-cnt
+                             :peer-ice-pwds-count ice-pwds-cnt
+                             :passthrough-active-pairs (count (:active-pairs pt-reg))
+                             :hot-blob-cache-bytes (long (or (:hot-bytes blob-store) 0))
+                             :relay-queue-bytes relay-q-bytes
+                             :array-buffers-bytes (:array-buffers-bytes memory)
+                             :external-bytes (:external-bytes memory)}
       :storage {:state-bytes (long (:last-snapshot-bytes rt-metrics 0))
                 :cache-bytes (long (or (:hot-bytes blob-store) 0))
                 :cache-entries (count (or (:entries blob-store) {}))
@@ -3052,16 +3202,23 @@
                                                                   (.destroy bsock)))
                                         on-bsock-dial-error (fn [^js e]
                                                               (.removeListener client-sock "close" on-client-early-close)
+                                                              (.removeListener client-sock "end" on-client-early-close)
                                                               (apply-shell-event! shell-atom {:type :drop :reason :http-connect-dial-failed :detail (.-message e)})
                                                               (when-not (.-destroyed client-sock)
                                                                 (.end client-sock "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")))]
                                     (.setNoDelay client-sock true)
                                     (.setNoDelay bsock true)
+                                    (.setTimeout bsock 120000
+                                                 (fn []
+                                                   (when-not (.-destroyed bsock)
+                                                     (.destroy bsock))))
                                     (.once client-sock "close" on-client-early-close)
+                                    (.once client-sock "end" on-client-early-close)
                                     (.once bsock "error" on-bsock-dial-error)
                                     (.once bsock "connect"
                                            (fn []
                                              (.removeListener client-sock "close" on-client-early-close)
+                                             (.removeListener client-sock "end" on-client-early-close)
                                              (.removeListener client-sock "error" on-pre-error)
                                              (.removeListener bsock "error" on-bsock-dial-error)
                                              (if (.-destroyed client-sock)
@@ -3080,16 +3237,23 @@
                                                               (.destroy bsock)))
                                     on-bsock-dial-error (fn [^js e]
                                                           (.removeListener client-sock "close" on-client-early-close)
+                                                          (.removeListener client-sock "end" on-client-early-close)
                                                           (apply-shell-event! shell-atom {:type :drop :reason :passthrough-dial-failed :detail (.-message e)})
                                                           (when-not (.-destroyed client-sock)
                                                             (.destroy client-sock)))]
                                 (.setNoDelay client-sock true)
                                 (.setNoDelay bsock true)
+                                (.setTimeout bsock 120000
+                                             (fn []
+                                               (when-not (.-destroyed bsock)
+                                                 (.destroy bsock))))
                                 (.once client-sock "close" on-client-early-close)
+                                (.once client-sock "end" on-client-early-close)
                                 (.once bsock "error" on-bsock-dial-error)
                                 (.once bsock "connect"
                                        (fn []
                                          (.removeListener client-sock "close" on-client-early-close)
+                                         (.removeListener client-sock "end" on-client-early-close)
                                          (.removeListener client-sock "error" on-pre-error)
                                          (.removeListener bsock "error" on-bsock-dial-error)
                                          (if (.-destroyed client-sock)
@@ -3198,6 +3362,7 @@
                                        (.destroy sock)))
                  (.on sock "error" (fn [e]
                                      (apply-shell-event! shell-atom {:type :drop :reason :smtp-socket-error :detail (.-message e)}))))))]
+    (apply-server-hardening! srv :tcp-smtp smtp-cfg)
     (.on srv "error" (fn [e]
                        (apply-shell-event! shell-atom {:type :diagnose :reason :smtp-server-error :detail (.-message e)})))
     (.listen srv port bind-ip
@@ -3277,6 +3442,76 @@
                       (when (= :diagnose (:effect d))
                         (log-diagnostic! d)))))))))
 
+(defn- encode-snapshot-chunked-async!
+  "BIP-027 S2: Cooperatively encodes `safe-state` to standard Fressian bytes using
+   `fressian/init-chunked-encode` + `fressian/encode-step`, yielding to `js/setImmediate`
+   after each ~8 ms work slice so event-loop lag stays within the BIP-014 <=50 ms budget.
+   Checks `(abort?)` and `deadline-ms` before every slice."
+  [safe-state {:keys [slice-budget-ms max-items-per-step deadline-ms abort?]} on-done on-abort on-error]
+  (let [budget (max 1 (long (or slice-budget-ms 8)))
+        t0 (.now js/Date)
+        enc-atom (atom (fressian/init-chunked-encode
+                        safe-state
+                        {:max-items-per-step (long (or max-items-per-step fressian/default-chunked-encode-max-items))}))]
+    (letfn [(run-slice! []
+              (js/setImmediate
+               (fn []
+                 (try
+                   (let [now (.now js/Date)]
+                     (cond
+                       (and (fn? abort?) (abort?))
+                       (do
+                         (swap! enc-atom fressian/abort-chunked-encode :aborted)
+                         (when on-abort (on-abort :aborted)))
+
+                       (and (number? deadline-ms) (> now (long deadline-ms)))
+                       (do
+                         (swap! enc-atom fressian/abort-chunked-encode :deadline-exceeded)
+                         (when on-abort (on-abort :deadline-exceeded)))
+
+                       :else
+                       (let [slice-t0 now
+                             st' (loop [st @enc-atom]
+                                   (if (or (:done? st)
+                                           (:aborted? st)
+                                           (>= (- (.now js/Date) slice-t0) budget))
+                                     st
+                                     (recur (fressian/encode-step st))))]
+                         (reset! enc-atom st')
+                         (cond
+                           (:done? st')
+                           (let [encoded-u8 (fressian/finalize-chunked-encode st')
+                                 encode-ms (max 0 (- (.now js/Date) t0))]
+                             (on-done encoded-u8 encode-ms))
+
+                           (:aborted? st')
+                           (when on-abort (on-abort (:abort-reason st')))
+
+                           :else
+                           (run-slice!)))))
+                   (catch :default e
+                     (swap! enc-atom fressian/abort-chunked-encode :encode-error)
+                     (when on-error (on-error e)))))))]
+      (run-slice!))))
+
+(defn- record-snapshot-encode-telemetry!
+  [encode-ms snap-bytes]
+  (let [warn-ms (long (or (some-> (aget (.-env js/process) "BITECHO_SNAPSHOT_ENCODE_WARN_MS") js/parseInt)
+                          (:snapshot-encode-ms status-core/default-latency-thresholds)))
+        [next-ring slow-effs] (status-core/record-latency-sample
+                               (:snapshot-encode-samples @runtime-metrics-atom)
+                               encode-ms
+                               {:max-samples status-core/default-latency-ring-max
+                                :warn-ms warn-ms
+                                :diag-reason :snapshot-encode-slow})]
+    (swap! runtime-metrics-atom
+           (fn [m]
+             (cond-> (assoc m
+                            :last-snapshot-encode-ms encode-ms
+                            :last-snapshot-bytes snap-bytes
+                            :snapshot-encode-samples next-ring)
+               (seq slow-effs) (update-in [:diagnostics :snapshot-encode-slow] (fnil inc 0)))))))
+
 (declare execute-validator-writer-effects!)
 
 (defn- execute-validator-writer-effects!
@@ -3294,90 +3529,73 @@
             ep (:epoch eff)
             fname (:filename eff)
             dest-path (.join node-path state-dir fname)
-            st-to-save (:payload eff)]
-        ;; Yield via setImmediate so active UDP/STUN/ICE keepalives & DataChannel callbacks run first
-        (js/setImmediate
-         (fn []
-           (try
-             (let [encode-t0 (.now js/Date)
-                   safe-state (core-mesh/strip-unserializable-state st-to-save)
-                   encoded-u8 (fressian/write-standard-fressian safe-state)
-                   encode-ms (max 0 (- (.now js/Date) encode-t0))
-                   snap-bytes (fressian/count-bytes encoded-u8)
-                   warn-ms (long (or (some-> (aget (.-env js/process) "BITECHO_SNAPSHOT_ENCODE_WARN_MS") js/parseInt)
-                                     (:snapshot-encode-ms status-core/default-latency-thresholds)))
-                   [next-ring slow-effs] (status-core/record-latency-sample
-                                          (:snapshot-encode-samples @runtime-metrics-atom)
-                                          encode-ms
-                                          {:max-samples status-core/default-latency-ring-max
-                                           :warn-ms warn-ms
-                                           :diag-reason :snapshot-encode-slow})
-                   _ (swap! runtime-metrics-atom
-                            (fn [m]
-                              (cond-> (assoc m
-                                             :last-snapshot-encode-ms encode-ms
-                                             :last-snapshot-bytes snap-bytes
-                                             :snapshot-encode-samples next-ring)
-                                (seq slow-effs) (update-in [:diagnostics :snapshot-encode-slow] (fnil inc 0)))))
-                   buf (u8->buf encoded-u8)]
-               (-> (atomic-write-file-async! dest-path buf 0600)
-                   (.then (fn [_]
-                            (let [now-ms (.now js/Date)
-                                  next-effs (atom [])]
-                              (swap! last-saved-snapshots
-                                     (fn [m]
-                                       (-> m
-                                           (assoc-in [path-key :saved-at-ms] now-ms)
-                                           (assoc-in [path-key :finalized-epoch] ep)
-                                           (assoc-in [path-key :filename] fname)
-                                           (update-in [path-key :saved-count] (fnil inc 0)))))
-                              (swap! writer-atom
-                                     (fn [wst]
-                                       (let [[wst' effs] (snap/transition-writer
-                                                          wst
-                                                          {:type :write-succeeded
-                                                           :generation gen
-                                                           :epoch ep
-                                                           :filename fname})]
-                                         (reset! next-effs effs)
-                                         wst')))
-                              (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs))))
-                   (.catch (fn [e]
-                             (let [next-effs (atom [])]
-                               (swap! writer-atom
-                                      (fn [wst]
-                                        (let [[wst' effs] (snap/transition-writer
-                                                           wst
-                                                           {:type :write-failed
-                                                            :generation gen
-                                                            :epoch ep
-                                                            :error (or (.-message e) (str e))})]
-                                          (reset! next-effs effs)
-                                          wst')))
-                               (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs))))))
-             (catch :default e
-               (let [next-effs (atom [])]
-                 (swap! writer-atom
-                        (fn [wst]
-                          (let [[wst' effs] (snap/transition-writer
-                                             wst
-                                             {:type :write-failed
-                                              :generation gen
-                                              :epoch ep
-                                              :error (or (.-message e) (str e))})]
-                            (reset! next-effs effs)
-                            wst')))
-                 (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs)))))))
+            st-to-save (:payload eff)
+            fail-writer! (fn [err-detail]
+                           (let [next-effs (atom [])]
+                             (swap! writer-atom
+                                    (fn [wst]
+                                      (let [[wst' effs] (snap/transition-writer
+                                                         wst
+                                                         {:type :write-failed
+                                                          :generation gen
+                                                          :epoch ep
+                                                          :error err-detail})]
+                                        (reset! next-effs effs)
+                                        wst')))
+                             (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs)))]
+        (try
+          (let [safe-state (core-mesh/strip-unserializable-state st-to-save)]
+            (encode-snapshot-chunked-async!
+             safe-state
+             {:slice-budget-ms 8
+              :abort? #(or @shutting-down-global?
+                           (not= gen (:generation @writer-atom)))}
+             (fn [encoded-u8 encode-ms]
+               (let [snap-bytes (fressian/count-bytes encoded-u8)
+                     _ (record-snapshot-encode-telemetry! encode-ms snap-bytes)
+                     buf (u8->buf encoded-u8)]
+                 (-> (atomic-write-file-async! dest-path buf 0600)
+                     (.then (fn [_]
+                              (let [now-ms (.now js/Date)
+                                    next-effs (atom [])]
+                                (swap! last-saved-snapshots
+                                       (fn [m]
+                                         (-> m
+                                             (assoc-in [path-key :saved-at-ms] now-ms)
+                                             (assoc-in [path-key :finalized-epoch] ep)
+                                             (assoc-in [path-key :filename] fname)
+                                             (update-in [path-key :saved-count] (fnil inc 0)))))
+                                (swap! writer-atom
+                                       (fn [wst]
+                                         (let [[wst' effs] (snap/transition-writer
+                                                            wst
+                                                            {:type :write-succeeded
+                                                             :generation gen
+                                                             :epoch ep
+                                                             :filename fname})]
+                                           (reset! next-effs effs)
+                                           wst')))
+                                (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs))))
+                     (.catch (fn [e]
+                               (fail-writer! (or (.-message e) (str e))))))))
+             (fn [reason]
+               (log-diagnostic! {:effect :diagnose :reason :snapshot-encode-aborted :abort-reason reason :generation gen :epoch ep})
+               (fail-writer! (name (or reason :aborted))))
+             (fn [e]
+               (fail-writer! (or (.-message e) (str e))))))
+          (catch :default e
+            (fail-writer! (or (.-message e) (str e))))))
 
       nil)))
 
 (defn- save-validator-state-to-disk!
   "Persists validator state to immutable epoch-addressed Fressian snapshots
    (`snapshot-<node>-epoch-<012d>.fressian`) via `bitecho.snapshot.core` coalescing async writer
-   (`fs.promises` + `setImmediate`, BIP-014 / P-ASYNC-2).
+   (`fs.promises` + cooperative chunked `setImmediate` encode, BIP-014 / BIP-027 S2).
    On runtime ticks (`force? false`), throttles via `obs/should-persist-validator-snapshot?` (60s)
    and performs zero synchronous disk I/O.
-   On shutdown (`force? true`), performs an explicit synchronous final flush (BIP-014 exception)."
+   On boot/SIGTERM (`force? true`), skips when disk is already fresh (`should-skip-shutdown-flush?`),
+   or encodes cooperatively with a hard `<= 5000 ms` abort deadline."
   ([filepath state]
    (save-validator-state-to-disk! filepath state false nil))
   ([filepath state force?]
@@ -3402,20 +3620,43 @@
              (swap! last-saved-snapshots update-in [path-key :skipped-clean] (fnil inc 0))
              true)
            (if force?
-             ;; Explicit boot/SIGTERM synchronous flush exception (BIP-014)
-             (let [fname (snap/snapshot-filename nid curr-fin-ep)
-                   dest-path (.join node-path state-dir fname)
-                   safe-state (core-mesh/strip-unserializable-state state)
-                   encoded-u8 (fressian/write-standard-fressian safe-state)]
-               (atomic-write-file! dest-path (u8->buf encoded-u8) 0600)
-               (swap! last-saved-snapshots
-                      (fn [m]
-                        (-> m
-                            (assoc-in [path-key :saved-at-ms] now-ms)
-                            (assoc-in [path-key :finalized-epoch] curr-fin-ep)
-                            (assoc-in [path-key :filename] fname)
-                            (update-in [path-key :saved-count] (fnil inc 0)))))
-               true)
+             ;; BIP-027 S2: Fresh-skip check + cooperative chunked encode with <= 5000 ms abort deadline
+             (let [skip-res (snap/should-skip-shutdown-flush?
+                             {:last-saved-entry prev-entry
+                              :current-epoch curr-fin-ep})]
+               (if (:skip? skip-res)
+                 (do
+                   (swap! runtime-metrics-atom update-in [:diagnostics :snapshot-shutdown-flush-skipped-fresh] (fnil inc 0))
+                   (doseq [eff (:effects skip-res)]
+                     (log-diagnostic! eff))
+                   true)
+                 (let [fname (snap/snapshot-filename nid curr-fin-ep)
+                       dest-path (.join node-path state-dir fname)
+                       safe-state (core-mesh/strip-unserializable-state state)
+                       deadline-ms (+ now-ms snap/default-shutdown-flush-deadline-ms)]
+                   (encode-snapshot-chunked-async!
+                    safe-state
+                    {:slice-budget-ms 8
+                     :deadline-ms deadline-ms}
+                    (fn [encoded-u8 encode-ms]
+                      (let [snap-bytes (fressian/count-bytes encoded-u8)]
+                        (record-snapshot-encode-telemetry! encode-ms snap-bytes)
+                        (-> (atomic-write-file-async! dest-path (u8->buf encoded-u8) 0600)
+                            (.then (fn [_]
+                                     (swap! last-saved-snapshots
+                                            (fn [m]
+                                              (-> m
+                                                  (assoc-in [path-key :saved-at-ms] (.now js/Date))
+                                                  (assoc-in [path-key :finalized-epoch] curr-fin-ep)
+                                                  (assoc-in [path-key :filename] fname)
+                                                  (update-in [path-key :saved-count] (fnil inc 0)))))))
+                            (.catch (fn [e]
+                                      (log-diagnostic! {:effect :diagnose :reason :validator-snapshot-save-failed :file dest-path :detail (.-message e)}))))))
+                    (fn [reason]
+                      (log-diagnostic! {:effect :diagnose :reason :snapshot-shutdown-flush-aborted :abort-reason reason :epoch curr-fin-ep}))
+                    (fn [e]
+                      (log-diagnostic! {:effect :diagnose :reason :validator-snapshot-save-failed :file dest-path :detail (.-message e)})))
+                   true)))
              ;; Zero-Sync-IO runtime coalesced async write + retention pruning
              (let [writer-atom (get-validator-writer-atom state-dir nid keep-epochs min-keep)
                    effs-box (atom [])]
@@ -3440,7 +3681,8 @@
   "Boot-time validator snapshot loader (explicit BIP-014 boot exception).
    Scans the state directory via `bitecho.snapshot.core/select-latest-snapshot` to load the
    highest-epoch immutable `snapshot-<node>-epoch-<012d>.fressian`, falling back seamlessly
-   to legacy `snapshot-<node>.edn` when present. Rejects legacy Nippy ('NPY') fail-closed."
+   to legacy `snapshot-<node>.edn` when present. Reaps stale `.tmp` snapshot orphans (BIP-027 S2).
+   Rejects legacy Nippy ('NPY') fail-closed."
   ([filepath]
    (load-validator-state-from-disk filepath nil))
   ([filepath node-id]
@@ -3450,6 +3692,16 @@
              legacy-name (.basename node-path (str filepath))
              selected-path (if (and node-id (.existsSync node-fs state-dir))
                              (let [entries (vec (array-seq (.readdirSync node-fs state-dir)))
+                                   orphans (snap/find-orphan-snapshot-tmp-files node-id entries)
+                                   _ (doseq [tmp-name orphans]
+                                       (try
+                                         (.unlinkSync node-fs (.join node-path state-dir tmp-name))
+                                         (swap! runtime-metrics-atom update-in [:diagnostics :snapshot-orphan-tmp-cleaned] (fnil inc 0))
+                                         (log-diagnostic! {:effect :diagnose
+                                                           :reason :snapshot-orphan-tmp-cleaned
+                                                           :node-id (snap/sanitize-node-id node-id)
+                                                           :file tmp-name})
+                                         (catch :default _ nil)))
                                    sel (snap/select-latest-snapshot node-id entries legacy-name)]
                                (when sel (.join node-path state-dir sel)))
                              (when (.existsSync node-fs filepath) filepath))]
@@ -3499,22 +3751,26 @@
     (get @agent-conns sender-hex)))
 
 (defn- reap-idle-anon-agent-conns!
+  "BIP-027 S6.4: Reaps BOTH idle anonymous (`>= 10s`) AND stale authenticated (`>= 300s`)
+   `agent-conns` via pure `core-infra/plan-idle-agent-reap`, closing/destroying each stale
+   connection outside the state transition and emitting counted `:agent-conn-idle-reaped`."
   ([agent-conns]
-   (reap-idle-anon-agent-conns! agent-conns 10000))
+   (reap-idle-anon-agent-conns! agent-conns core-infra/default-anon-agent-idle-ms))
   ([agent-conns max-age-ms]
    (when agent-conns
      (let [now-ms (.now js/Date)
-           max-age (long (or max-age-ms 10000))
-           stale-keys (->> @agent-conns
-                           (keep (fn [[k c]]
-                                   (when (and (core-mesh/anon-conn-key? k)
-                                              (not= :down (:phase c))
-                                              (not= :failed (:phase c)))
-                                     (let [ts (long (or (:last-rx-at c) (:connected-at c) (:created-at c) 0))]
-                                       (when (>= (- now-ms ts) max-age)
-                                         k))))))]
-       (doseq [k stale-keys]
-         (apply-mesh-conn-event! agent-conns k {:type :reap :now-ms now-ms}))))))
+           plan (core-infra/plan-idle-agent-reap
+                 @agent-conns
+                 now-ms
+                 {:anon-idle-ms (long (or max-age-ms core-infra/default-anon-agent-idle-ms))
+                  :auth-idle-ms core-infra/default-auth-agent-idle-ms})]
+       (doseq [k (:reap-keys plan)]
+         (apply-mesh-conn-event! agent-conns k {:type :reap :now-ms now-ms}))
+       (when (seq (:effects plan))
+         (swap! runtime-metrics-atom update-in [:diagnostics :agent-conn-idle-reaped]
+                (fnil + 0) (count (:effects plan)))
+         (doseq [eff (:effects plan)]
+           (log-diagnostic! eff)))))))
 
 (defn- forward-gossip-to-agents!
   [agent-conns frozen-evt exclude-sender]
@@ -3930,9 +4186,16 @@
                                                   (or (nil? owner) (= owner sender)))))]
                           (when can-set?
                             (when peer-ice-pwds
-                              (swap! peer-ice-pwds (fn [m]
-                                                     (-> (assoc m ufrag pwd)
-                                                         (assoc [:owner ufrag] sender)))))
+                              (let [evict-effs (atom [])]
+                                (swap! peer-ice-pwds
+                                       (fn [m]
+                                         (let [[m' effs] (core-infra/put-bounded-peer-ice-pwd
+                                                          m ufrag pwd sender
+                                                          core-infra/default-max-peer-ice-pwds)]
+                                           (reset! evict-effs effs)
+                                           m')))
+                                (doseq [eff @evict-effs]
+                                  (log-diagnostic! eff))))
                             (try
                               (api/set-remote-ice-credentials! agent-node ufrag pwd)
                               (catch :default _
@@ -4093,6 +4356,7 @@
 
                      :else
                      (send-text! res 404 "not found\n" method)))))]
+      (apply-server-hardening! srv :validator-http http-cfg)
       (.listen srv port host
                (fn []
                  (let [bound-port (.-port (.address srv))]
@@ -4841,6 +5105,7 @@
                            (start-validator-telemetry-publisher! node-id identity state-atom peer-conns state-dir))
          stop-updater-atom (atom nil)
          stop! (fn []
+                 (reset! shutting-down-global? true)
                  (when-let [su @stop-updater-atom] (try (su) (catch :default _ nil)))
                  (when stop-telemetry! (stop-telemetry!))
                  (js/clearTimeout init-timer)
@@ -4869,6 +5134,7 @@
       :snapshot-file snapshot-file
       :peer-conns peer-conns
       :agent-conns agent-conns
+      :peer-ice-pwds peer-ice-pwds
       :peer-snapshot-waiters peer-snapshot-waiters
       :agent-listener agent-listener
       :agent-tcp-listener agent-tcp-listener
@@ -5203,7 +5469,8 @@
                                           :port (:port peer)
                                           :path "/healthz"
                                           :method "GET"
-                                          :timeout 1500}
+                                          :timeout 1500
+                                          :agent peer-http-agent}
                                      (fn [res]
                                        (.resume res)
                                        (when (= 200 (.-statusCode res))
@@ -5603,8 +5870,8 @@
           (when-not (false? (:publish-telemetry? config))
             (swap! stop-fns conj (start-infra-telemetry-publisher! node-id rt waiters-atom)))
 
-      ;; BIP-018-SOAK-F1: 30s throttled off-heap ArrayBuffer GC monitor (active when --expose-gc is enabled)
-          (swap! stop-fns conj (start-offheap-gc-monitor! (:shell-atom rt)))
+      ;; BIP-018-SOAK-F1 / BIP-027 S4: 30s throttled off-heap ArrayBuffer GC + OS telemetry monitor
+          (swap! stop-fns conj (start-offheap-gc-monitor! (:shell-atom rt) (:state-dir rt)))
 
       ;; P-UPD-1 / D40.1: Optional pointer-driven self-update loop for infra nodes
           (when (:auto-update-pointer config)
@@ -5650,9 +5917,7 @@
                                      :dns-shell-atom (:shell-atom @dns-handle-atom)
                                      :smtp-shell-atom (:shell-atom @smtp-handle-atom)
                                      :https? true :bound-https-port (:https-port @ports-atom)})))]
-              (gobj/set https-srv "keepAliveTimeout" 65000)
-              (gobj/set https-srv "headersTimeout" 66000)
-              (gobj/set https-srv "requestTimeout" 120000)
+              (apply-server-hardening! https-srv :https (get config :http))
               (.listen https-srv 0 "127.0.0.1"
                        (fn []
                          (let [internal-port (.-port (.address https-srv))
@@ -5669,7 +5934,7 @@
                                               :connect-routes (get-in config [:http :connect-routes])
                                               :peek-timeout-ms (get-in config [:http :peek-timeout-ms] 2000)
                                               :shell-atom http-shell-atom})))]
-                           (gobj/set front-srv "maxConnections" 256)
+                           (apply-server-hardening! front-srv :tcp-passthrough (get config :http))
                            (.listen front-srv https-port bind-ip
                                     (fn []
                                       (let [bp (.-port (.address front-srv))]
@@ -5690,10 +5955,7 @@
                                 :dns-shell-atom (:shell-atom @dns-handle-atom)
                                 :smtp-shell-atom (:shell-atom @smtp-handle-atom)
                                 :https? false :bound-https-port (:https-port @ports-atom)})))]
-              (gobj/set http-srv "keepAliveTimeout" 65000)
-              (gobj/set http-srv "headersTimeout" 66000)
-              (gobj/set http-srv "requestTimeout" 120000)
-              (gobj/set http-srv "maxConnections" 256)
+              (apply-server-hardening! http-srv :http (get config :http))
               (.listen http-srv http-port bind-ip
                        (fn []
                          (let [bp (.-port (.address http-srv))]
@@ -5721,6 +5983,7 @@
 
                                :else
                                (send-json! res 404 {:ok false :error "not-found" :path u})))))]
+              (apply-server-hardening! d-srv :diag-http (get-in config [:validator :http]))
               (.listen d-srv d-port d-host
                        (fn []
                          (swap! ports-atom assoc :diag-port (.-port (.address d-srv)))
@@ -5744,6 +6007,7 @@
                 shutting-down? (atom false)
                 shutdown! (fn []
                             (when (compare-and-set! shutting-down? false true)
+                              (reset! shutting-down-global? true)
                               (let [wd (js/setTimeout
                                         (fn []
                                           (try

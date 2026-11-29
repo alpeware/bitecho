@@ -36,6 +36,7 @@
             [bitecho.d47-bip020-delivery-telemetry-test]
             [bitecho.d47-bip027-s1-state-diet-test]
             [bitecho.d48-bip021-subnet-session-updater-test]
+            [bitecho.d48-bip027-wave-a-runtime-test]
             [bitecho.d49-bip022-stage-a-operator-safety-test]
             [bitecho.d50-bip022-stage-b-contracts-test]
             [bitecho.d51-bip022-stage-c-state-identity-test]

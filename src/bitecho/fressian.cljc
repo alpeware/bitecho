@@ -314,3 +314,212 @@
     (decode-wire-strict ba)
     (catch #?(:clj Exception :cljs :default) _
       nil)))
+
+;; =============================================================================
+;; Cooperative Chunked Standard Fressian Encoder (BIP-027 S2, Pure Sans-IO)
+;; =============================================================================
+
+(def default-chunked-encode-max-items
+  "Default number of data items encoded per cooperative `encode-step` slice."
+  256)
+
+(defn- write-list-header!
+  [w cnt]
+  (if (< cnt 8)
+    (fcore/write-raw-byte w (+ fcore/tag-list-packed-length-start cnt))
+    (do
+      (fcore/write-raw-byte w fcore/tag-list)
+      (fcore/write-fressian-int w cnt))))
+
+(defn- write-cached-string!
+  [w pcache s]
+  (cond
+    (nil? s)
+    (do
+      (fcore/write-raw-byte w fcore/tag-null)
+      pcache)
+
+    (and (string? s) (zero? (count s)))
+    (do
+      (fcore/write-raw-bytes w (fcore/encode-canonical s))
+      pcache)
+
+    :else
+    (if-let [idx (get pcache s)]
+      (do
+        (if (< idx 32)
+          (fcore/write-raw-byte w (+ fcore/tag-priority-cache-packed-start idx))
+          (do
+            (fcore/write-raw-byte w fcore/tag-get-priority-cache)
+            (fcore/write-fressian-int w idx)))
+        pcache)
+      (let [new-idx (count pcache)]
+        (fcore/write-raw-byte w fcore/tag-put-priority-cache)
+        (fcore/write-raw-bytes w (fcore/encode-canonical s))
+        (assoc pcache s new-idx)))))
+
+(defn- encode-one-value!
+  [w pcache stack val]
+  (cond
+    (nil? val)
+    (do
+      (fcore/write-raw-byte w fcore/tag-null)
+      [pcache stack])
+
+    (true? val)
+    (do
+      (fcore/write-raw-byte w fcore/tag-true)
+      [pcache stack])
+
+    (false? val)
+    (do
+      (fcore/write-raw-byte w fcore/tag-false)
+      [pcache stack])
+
+    (keyword? val)
+    (do
+      (fcore/write-raw-byte w fcore/tag-key)
+      (let [pc1 (write-cached-string! w pcache (namespace val))
+            pc2 (write-cached-string! w pc1 (name val))]
+        [pc2 stack]))
+
+    (symbol? val)
+    (do
+      (fcore/write-raw-byte w fcore/tag-sym)
+      (let [pc1 (write-cached-string! w pcache (namespace val))
+            pc2 (write-cached-string! w pc1 (name val))]
+        [pc2 stack]))
+
+    (map? val)
+    (let [entries (vec val)
+          cnt (count entries)]
+      (fcore/write-raw-byte w fcore/tag-map)
+      (write-list-header! w (* 2 cnt))
+      [pcache (if (pos? cnt)
+                (conj stack {:kind :map :entries entries :idx 0 :len cnt :phase :key})
+                stack)])
+
+    (set? val)
+    (let [items (vec val)
+          cnt (count items)]
+      (fcore/write-raw-byte w fcore/tag-set)
+      (write-list-header! w cnt)
+      [pcache (if (pos? cnt)
+                (conj stack {:kind :seq :items items :idx 0 :len cnt})
+                stack)])
+
+    (sequential? val)
+    (let [items (vec val)
+          cnt (count items)]
+      (write-list-header! w cnt)
+      [pcache (if (pos? cnt)
+                (conj stack {:kind :seq :items items :idx 0 :len cnt})
+                stack)])
+
+    :else
+    (do
+      (fcore/write-raw-bytes w (fcore/encode-canonical val))
+      [pcache stack])))
+
+(defn init-chunked-encode
+  "BIP-027 S2: Initializes a pure cooperative chunked standard Fressian encoder state machine.
+   Encodes `val` in bounded work slices via `encode-step`, producing exact standard Fressian
+   bytes readable by `decode`, `read-standard-fressian`, and `core-mesh/decode-snapshot-bytes`."
+  ([val]
+   (init-chunked-encode val nil))
+  ([val opts]
+   {:stack [{:kind :val :value val}]
+    :priority-cache {}
+    :chunks []
+    :items-encoded 0
+    :steps 0
+    :done? false
+    :aborted? false
+    :abort-reason nil
+    :max-items-per-step (max 1 (long (or (:max-items-per-step opts)
+                                         default-chunked-encode-max-items)))}))
+
+(defn encode-step
+  "BIP-027 S2: Advances a cooperative chunked Fressian encoder by at most `max-items` items
+   (defaulting to `(:max-items-per-step state)`). Pure Sans-IO: returns updated encoder state."
+  ([state]
+   (encode-step state (:max-items-per-step state)))
+  ([state max-items]
+   (if (or (nil? state) (:done? state) (:aborted? state))
+     state
+     (let [limit (max 1 (long (or max-items (:max-items-per-step state) default-chunked-encode-max-items)))
+           w (fcore/make-byte-writer)]
+       (loop [stk (:stack state)
+              pc (:priority-cache state)
+              n 0]
+         (if (or (>= n limit) (empty? stk))
+           (let [chunk (fcore/get-result-bytes w)
+                 chunks' (if (pos? (count-bytes chunk))
+                           (conj (:chunks state) chunk)
+                           (:chunks state))]
+             (assoc state
+                    :stack stk
+                    :priority-cache pc
+                    :chunks chunks'
+                    :items-encoded (+ (long (:items-encoded state 0)) n)
+                    :steps (inc (long (:steps state 0)))
+                    :done? (empty? stk)))
+           (let [frame (peek stk)
+                 rest-stk (pop stk)]
+             (case (:kind frame)
+               :val
+               (let [[pc' stk'] (encode-one-value! w pc rest-stk (:value frame))]
+                 (recur stk' pc' (inc n)))
+
+               :seq
+               (let [items (:items frame)
+                     idx (:idx frame)
+                     len (:len frame)
+                     item (nth items idx)
+                     next-idx (inc idx)
+                     parent-stk (if (< next-idx len)
+                                  (conj rest-stk (assoc frame :idx next-idx))
+                                  rest-stk)
+                     [pc' stk'] (encode-one-value! w pc parent-stk item)]
+                 (recur stk' pc' (inc n)))
+
+               :map
+               (let [entries (:entries frame)
+                     idx (:idx frame)
+                     len (:len frame)
+                     [k v] (nth entries idx)]
+                 (if (= :key (:phase frame))
+                   (let [parent-stk (conj rest-stk (assoc frame :phase :val))
+                         [pc' stk'] (encode-one-value! w pc parent-stk k)]
+                     (recur stk' pc' (inc n)))
+                   (let [next-idx (inc idx)
+                         parent-stk (if (< next-idx len)
+                                      (conj rest-stk (assoc frame :idx next-idx :phase :key))
+                                      rest-stk)
+                         [pc' stk'] (encode-one-value! w pc parent-stk v)]
+                     (recur stk' pc' (inc n)))))
+
+               ;; Defensive fallback for unknown frame
+               (recur rest-stk pc (inc n))))))))))
+
+(defn abort-chunked-encode
+  "BIP-027 S2: Purely aborts an in-flight chunked encode, immediately releasing stack & chunks."
+  ([state]
+   (abort-chunked-encode state :aborted))
+  ([state reason]
+   (assoc (or state {})
+          :aborted? true
+          :done? false
+          :abort-reason (or reason :aborted)
+          :stack []
+          :chunks [])))
+
+(defn finalize-chunked-encode
+  "BIP-027 S2: Concatenates all encoded chunks into a single standard Fressian byte array
+   when `(:done? state)` is true and not aborted; otherwise returns `nil`."
+  [state]
+  (when (and (map? state) (:done? state) (not (:aborted? state)))
+    (let [chunks (:chunks state)]
+      (if (seq chunks)
+        (apply concat-bytes chunks)
+        (concat-bytes)))))

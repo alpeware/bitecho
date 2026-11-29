@@ -75,14 +75,14 @@ if [[ "${RUNTIME}" == "nodejs" ]]; then
   RESOLVED_NODE="$(resolve_node_bin)"
   if check_node_preflight "${RESOLVED_NODE}"; then
     check_unified_pointer "${RESOLVED_NODE}" || true
-    # P-OBS-5 / BIP-018-SOAK-F1: bound glibc arena/mmap retention so >=16 KiB Node.js TLS records,
+    # P-OBS-5 / BIP-013 / BIP-027 S5: bound glibc arena/mmap retention so >=16 KiB Node.js TLS records,
     # 64 KiB HTTP socket chunks, and 512 KiB chunk buffers return directly to Linux via munmap()
-    # instead of fragmenting glibc brk() [heap], cap V8 old-space to 128 MiB, and enable --expose-gc
-    # so Node 26 (V8 14.6) can reclaim uncounted off-heap ArrayBuffers via throttled GC.
+    # instead of fragmenting glibc brk() [heap], cap V8 old-space to 384 MiB (single-source fleet default),
+    # and enable --expose-gc so Node 26 (V8 14.6) can reclaim uncounted off-heap ArrayBuffers via throttled GC.
     export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
     export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-16384}"
     export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-16384}"
-    NODE_MAX_OLD_SPACE_MB="${BITECHO_NODE_MAX_OLD_SPACE_MB:-128}"
+    NODE_MAX_OLD_SPACE_MB="${BITECHO_NODE_MAX_OLD_SPACE_MB:-384}"
     # Exit 75 triggers OpenRC supervise-daemon respawn after unified pointer advance (P-HOST-6)
     exec "${RESOLVED_NODE}" --expose-gc "--max-old-space-size=${NODE_MAX_OLD_SPACE_MB}" "${NODE_BUNDLE}" infra-node "${CONFIG_FILE}"
   else

@@ -507,8 +507,8 @@
              fn-src (slurp (io/file "src/bitecho/full_node_main.cljs"))]
          (is (str/includes? sh-src "--expose-gc")
              "run-infra-node.sh must pass --expose-gc so Node 26 can reclaim uncounted ArrayBuffers")
-         (is (str/includes? sh-src "BITECHO_NODE_MAX_OLD_SPACE_MB:-128")
-             "run-infra-node.sh must cap V8 old-space to 128 MiB on e2-micro")
+         (is (str/includes? sh-src "BITECHO_NODE_MAX_OLD_SPACE_MB:-384")
+             "run-infra-node.sh must cap V8 old-space to 384 MiB (BIP-013 / BIP-027 S5 single-source fleet default)")
          (is (str/includes? fn-src "should-trigger-offheap-gc?")
              "full_node_main.cljs must gate off-heap GC via pure core-infra/should-trigger-offheap-gc?")
          (is (str/includes? fn-src ":offheap-gc-triggered")

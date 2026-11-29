@@ -508,11 +508,253 @@
            (or browser-extras {})
            canon)))
 
+(defn- parse-long-safe
+  [s]
+  (when (and (string? s) (re-matches #"[0-9]+" (str/trim s)))
+    #?(:clj (try (Long/parseLong (str/trim s)) (catch Exception _ nil))
+       :cljs (let [n (js/parseInt (str/trim s) 10)]
+               (when-not (js/isNaN n) (long n))))))
+
+;; =============================================================================
+;; BIP-027 S4: Pure OS Telemetry Parsers & Loud Threshold Hysteresis
+;; =============================================================================
+
+(defn parse-proc-net-tcp
+  "BIP-027 S4: Purely parses Linux `/proc/net/tcp` (and optional `/proc/net/tcp6`) text into
+   `{:established n :close_wait n :time_wait n :listen n :total n}`."
+  ([tcp-content]
+   (parse-proc-net-tcp tcp-content nil))
+  ([tcp-content tcp6-content]
+   (let [all-lines (concat (when (string? tcp-content) (str/split-lines tcp-content))
+                           (when (string? tcp6-content) (str/split-lines tcp6-content)))]
+     (reduce (fn [acc line]
+               (let [trimmed (str/trim (or line ""))]
+                 (if (or (str/blank? trimmed)
+                         (str/starts-with? trimmed "sl"))
+                   acc
+                   (let [cols (str/split trimmed #"\s+")]
+                     (if (>= (count cols) 4)
+                       (let [st (str/upper-case (nth cols 3))
+                             acc1 (update acc :total inc)]
+                         (case st
+                           "01" (update acc1 :established inc)
+                           "08" (update acc1 :close_wait inc)
+                           "06" (update acc1 :time_wait inc)
+                           "0A" (update acc1 :listen inc)
+                           acc1))
+                       acc)))))
+             {:established 0
+              :close_wait 0
+              :time_wait 0
+              :listen 0
+              :total 0}
+             all-lines))))
+
+(defn parse-proc-stat-cpu
+  "BIP-027 S4: Purely parses the aggregate `cpu ` line from `/proc/stat` into a map of jiffies
+   `{:user :nice :system :idle :iowait :irq :softirq :steal :total}` or `nil` if unparseable."
+  [content]
+  (when (string? content)
+    (when-let [cpu-line (first (filter #(str/starts-with? (str/trim %) "cpu ")
+                                       (str/split-lines content)))]
+      (let [parts (rest (str/split (str/trim cpu-line) #"\s+"))
+            nums (mapv #(or (parse-long-safe %) 0) parts)]
+        (when (>= (count nums) 4)
+          (let [u (nth nums 0 0)
+                ni (nth nums 1 0)
+                sy (nth nums 2 0)
+                id (nth nums 3 0)
+                io (nth nums 4 0)
+                irq (nth nums 5 0)
+                sirq (nth nums 6 0)
+                steal (nth nums 7 0)
+                total (reduce + 0 nums)]
+            {:user u
+             :nice ni
+             :system sy
+             :idle id
+             :iowait io
+             :irq irq
+             :softirq sirq
+             :steal steal
+             :total total}))))))
+
+(defn- round-2dp
+  [x]
+  (let [clamped (max 0.0 (min 100.0 (double x)))]
+    (/ (double #?(:clj (Math/round (* 100.0 clamped))
+                  :cljs (js/Math.round (* 100.0 clamped))))
+       100.0)))
+
+(defn compute-cpu-usage-pct
+  "BIP-027 S4: Purely computes `{:usage_pct x :steal_pct y}` in `[0.0..100.0]` from two
+   `/proc/stat` CPU samples (either raw strings or parsed maps from `parse-proc-stat-cpu`)."
+  [prev-sample curr-sample]
+  (let [p (if (string? prev-sample) (parse-proc-stat-cpu prev-sample) prev-sample)
+        c (if (string? curr-sample) (parse-proc-stat-cpu curr-sample) curr-sample)]
+    (if (and (map? p) (map? c))
+      (let [d-total (- (long (:total c 0)) (long (:total p 0)))
+            d-idle (+ (- (long (:idle c 0)) (long (:idle p 0)))
+                      (- (long (:iowait c 0)) (long (:iowait p 0))))
+            d-steal (max 0 (- (long (:steal c 0)) (long (:steal p 0))))]
+        (if (pos? d-total)
+          {:usage_pct (round-2dp (* 100.0 (/ (double (max 0 (- d-total d-idle))) (double d-total))))
+           :steal_pct (round-2dp (* 100.0 (/ (double d-steal) (double d-total))))}
+          {:usage_pct 0.0 :steal_pct 0.0}))
+      {:usage_pct 0.0 :steal_pct 0.0})))
+
+(defn parse-proc-meminfo
+  "BIP-027 S4: Purely parses `/proc/meminfo` into host RAM & swap byte metrics:
+   `{:total_bytes n :free_bytes n :available_bytes n :swap_total_bytes n :swap_used_bytes n}`."
+  [content]
+  (let [kv (reduce (fn [acc line]
+                     (let [trimmed (str/trim (or line ""))
+                           parts (str/split trimmed #"\s+")]
+                       (if (>= (count parts) 2)
+                         (let [k (first parts)
+                               v (parse-long-safe (second parts))]
+                           (if (some? v)
+                             (assoc acc k (* (long v) 1024))
+                             acc))
+                         acc)))
+                   {}
+                   (when (string? content) (str/split-lines content)))
+        swap-total (long (get kv "SwapTotal:" 0))
+        swap-free (long (get kv "SwapFree:" 0))]
+    {:total_bytes (long (get kv "MemTotal:" 0))
+     :free_bytes (long (get kv "MemFree:" 0))
+     :available_bytes (long (get kv "MemAvailable:" 0))
+     :swap_total_bytes swap-total
+     :swap_used_bytes (max 0 (- swap-total swap-free))}))
+
+(def default-os-thresholds
+  "BIP-027 S4: Default loud threshold values & hysteresis window for host OS telemetry."
+  {:close-wait-high 100
+   :open-fds-high 512
+   :disk-free-low-bytes (* 512 1024 1024)
+   :cpu-steal-high-pct 20.0
+   :swap-used-high-bytes (* 256 1024 1024)
+   :hysteresis-ticks 2})
+
+(defn init-os-threshold-state
+  "BIP-027 S4: Initializes pure OS threshold hysteresis & diagnostic counter state."
+  []
+  {:streaks {:close_wait_high 0
+             :cpu_steal_high 0}
+   :counts {:close_wait_high 0
+            :open_fds_high 0
+            :disk_free_low 0
+            :cpu_steal_high 0
+            :swap_used_high 0}
+   :active {:close_wait_high false
+            :open_fds_high false
+            :disk_free_low false
+            :cpu_steal_high false
+            :swap_used_high false}})
+
+(defn evaluate-os-thresholds
+  "BIP-027 S4: Purely evaluates OS telemetry sample against loud thresholds with sustained-2-tick
+   hysteresis for `:close_wait_high` and `:cpu_steal_high`, and immediate breach detection for
+   `:open_fds_high`, `:disk_free_low`, and `:swap_used_high`.
+   Returns `[new-state effects]`."
+  ([prev-state os-sample]
+   (evaluate-os-thresholds prev-state os-sample nil))
+  ([prev-state os-sample thresholds]
+   (let [st (merge (init-os-threshold-state) prev-state)
+         cfg (merge default-os-thresholds thresholds)
+         hyst (max 1 (long (:hysteresis-ticks cfg 2)))
+         s (or os-sample {})
+         cw (long (or (safe-map-get s :close_wait)
+                      (safe-map-get (safe-map-get s :sockets) :close_wait)
+                      0))
+         steal (double (or (safe-map-get s :cpu_steal_pct)
+                           (safe-map-get (safe-map-get s :cpu) :steal_pct)
+                           0.0))
+         fds (or (safe-map-get s :open_fds) (safe-map-get s "open_fds"))
+         disk-free (or (safe-map-get s :disk_free_bytes)
+                       (safe-map-get (safe-map-get s :disk) :free_bytes))
+         swap-used (or (safe-map-get s :swap_used_bytes)
+                       (safe-map-get (safe-map-get s :swap) :used_bytes))
+         cw-breach? (> cw (long (:close-wait-high cfg)))
+         cw-streak (if cw-breach? (inc (long (get-in st [:streaks :close_wait_high] 0))) 0)
+         cw-fire? (>= cw-streak hyst)
+         steal-breach? (> steal (double (:cpu-steal-high-pct cfg)))
+         steal-streak (if steal-breach? (inc (long (get-in st [:streaks :cpu_steal_high] 0))) 0)
+         steal-fire? (>= steal-streak hyst)
+         fds-fire? (and (number? fds) (> (long fds) (long (:open-fds-high cfg))))
+         disk-fire? (and (number? disk-free) (< (long disk-free) (long (:disk-free-low-bytes cfg))))
+         swap-fire? (and (number? swap-used) (> (long swap-used) (long (:swap-used-high-bytes cfg))))
+         effs (cond-> []
+                cw-fire? (conj {:effect :diagnose :reason :close_wait_high :value cw :threshold (:close-wait-high cfg)})
+                fds-fire? (conj {:effect :diagnose :reason :open_fds_high :value (long fds) :threshold (:open-fds-high cfg)})
+                disk-fire? (conj {:effect :diagnose :reason :disk_free_low :value (long disk-free) :threshold (:disk-free-low-bytes cfg)})
+                steal-fire? (conj {:effect :diagnose :reason :cpu_steal_high :value steal :threshold (:cpu-steal-high-pct cfg)})
+                swap-fire? (conj {:effect :diagnose :reason :swap_used_high :value (long swap-used) :threshold (:swap-used-high-bytes cfg)}))
+         st' (-> st
+                 (assoc-in [:streaks :close_wait_high] cw-streak)
+                 (assoc-in [:streaks :cpu_steal_high] steal-streak)
+                 (assoc :active {:close_wait_high cw-fire?
+                                 :open_fds_high fds-fire?
+                                 :disk_free_low disk-fire?
+                                 :cpu_steal_high steal-fire?
+                                 :swap_used_high swap-fire?})
+                 (cond-> cw-fire? (update-in [:counts :close_wait_high] (fnil inc 0)))
+                 (cond-> fds-fire? (update-in [:counts :open_fds_high] (fnil inc 0)))
+                 (cond-> disk-fire? (update-in [:counts :disk_free_low] (fnil inc 0)))
+                 (cond-> steal-fire? (update-in [:counts :cpu_steal_high] (fnil inc 0)))
+                 (cond-> swap-fire? (update-in [:counts :swap_used_high] (fnil inc 0))))]
+     [st' effs])))
+
+(defn build-os-telemetry
+  "BIP-027 S4: Normalizes host OS telemetry into canonical `bitecho.status/v1` `os` wire map."
+  [os-ctx]
+  (when (map? os-ctx)
+    (let [socks (or (safe-map-get os-ctx :sockets) (safe-map-get os-ctx "sockets") {})
+          cpu (or (safe-map-get os-ctx :cpu) (safe-map-get os-ctx "cpu") {})
+          mem (or (safe-map-get os-ctx :memory) (safe-map-get os-ctx "memory") {})
+          swp (or (safe-map-get os-ctx :swap) (safe-map-get os-ctx "swap") {})
+          dsk (or (safe-map-get os-ctx :disk) (safe-map-get os-ctx "disk") {})
+          fds (or (safe-map-get os-ctx :open_fds) (safe-map-get os-ctx "open_fds"))
+          thresh (or (safe-map-get os-ctx :thresholds) (safe-map-get os-ctx "thresholds"))
+          nn-long (fn [m k1 k2] (max 0 (long (or (safe-map-get m k1) (safe-map-get m k2) 0))))
+          nn-dbl (fn [m k1 k2] (max 0.0 (double (or (safe-map-get m k1) (safe-map-get m k2) 0.0))))]
+      (cond-> {"sockets" {"established" (nn-long socks :established "established")
+                          "close_wait" (nn-long socks :close_wait "close_wait")
+                          "time_wait" (nn-long socks :time_wait "time_wait")
+                          "listen" (nn-long socks :listen "listen")
+                          "total" (nn-long socks :total "total")}
+               "cpu" {"usage_pct" (nn-dbl cpu :usage_pct "usage_pct")
+                      "steal_pct" (nn-dbl cpu :steal_pct "steal_pct")}
+               "memory" {"total_bytes" (nn-long mem :total_bytes "total_bytes")
+                         "free_bytes" (nn-long mem :free_bytes "free_bytes")
+                         "available_bytes" (nn-long mem :available_bytes "available_bytes")}
+               "swap" {"total_bytes" (nn-long swp :total_bytes "total_bytes")
+                       "used_bytes" (nn-long swp :used_bytes "used_bytes")}
+               "disk" {"free_bytes" (let [v (or (safe-map-get dsk :free_bytes) (safe-map-get dsk "free_bytes"))]
+                                      (when (number? v) (max 0 (long v))))
+                       "total_bytes" (let [v (or (safe-map-get dsk :total_bytes) (safe-map-get dsk "total_bytes"))]
+                                       (when (number? v) (max 0 (long v))))}
+               "open_fds" (when (number? fds) (max 0 (long fds)))}
+        (map? thresh)
+        (assoc "thresholds" (map->snake-str-map thresh))))))
+
+(defn- normalize-off-heap-attribution-wire
+  [raw]
+  (when (map? raw)
+    (let [nn (fn [k1 k2] (max 0 (long (or (safe-map-get raw k1) (safe-map-get raw k2) 0))))]
+      {"agent_conns_count" (nn :agent-conns-count "agent_conns_count")
+       "peer_ice_pwds_count" (nn :peer-ice-pwds-count "peer_ice_pwds_count")
+       "passthrough_active_pairs" (nn :passthrough-active-pairs "passthrough_active_pairs")
+       "hot_blob_cache_bytes" (nn :hot-blob-cache-bytes "hot_blob_cache_bytes")
+       "relay_queue_bytes" (nn :relay-queue-bytes "relay_queue_bytes")
+       "array_buffers_bytes" (nn :array-buffers-bytes "array_buffers_bytes")
+       "external_bytes" (nn :external-bytes "external_bytes")})))
+
 (defn merge-full-node-statusz-contract
   "Merges canonical Stage B observability keys (`schema_version`, `security_flags`,
-   `instance_lock`, normalized `diagnostics`) into Full Node `/statusz` without
-   breaking existing fleet monitoring fields (`node_id`, `role`, `leader`, `term`,
-   `finalized_epoch`, `memory`, `passthrough`)."
+   `instance_lock`, normalized `diagnostics`, BIP-027 `:os`, off-heap `memory` detail,
+   and `off_heap_attribution`) into Full Node `/statusz` without breaking existing fleet
+   monitoring fields (`node_id`, `role`, `leader`, `term`, `finalized_epoch`, `memory`, `passthrough`)."
   [base-statusz runtime-ctx]
   (let [base (or base-statusz {})
         rctx (or runtime-ctx {})
@@ -534,30 +776,76 @@
                           (safe-map-get base "diagnostics")
                           {})
         lock-diags (or (safe-map-get (safe-map-get rctx :lock-state) :diagnostics) {})
-        merged-diag (merge existing-diag
-                           (if kw-keys?
-                             {:duplicate_serve_instance_rejected (long (or (safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
-                              :stale_serve_lock_reclaimed (long (or (safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))}
-                             {"duplicate_serve_instance_rejected" (long (or (safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
-                              "stale_serve_lock_reclaimed" (long (or (safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))}))
+        os-thresh-counts (safe-map-get rctx :os-threshold-counts)
+        merged-diag (cond-> (merge existing-diag
+                                   (if kw-keys?
+                                     {:duplicate_serve_instance_rejected (long (or (safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
+                                      :stale_serve_lock_reclaimed (long (or (safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))}
+                                     {"duplicate_serve_instance_rejected" (long (or (safe-map-get lock-diags :duplicate-serve-instance-rejected) 0))
+                                      "stale_serve_lock_reclaimed" (long (or (safe-map-get lock-diags :stale-serve-lock-reclaimed) 0))}))
+                      (map? os-thresh-counts)
+                      (merge (if kw-keys?
+                               {:close_wait_high (long (or (safe-map-get os-thresh-counts :close_wait_high) 0))
+                                :open_fds_high (long (or (safe-map-get os-thresh-counts :open_fds_high) 0))
+                                :disk_free_low (long (or (safe-map-get os-thresh-counts :disk_free_low) 0))
+                                :cpu_steal_high (long (or (safe-map-get os-thresh-counts :cpu_steal_high) 0))
+                                :swap_used_high (long (or (safe-map-get os-thresh-counts :swap_used_high) 0))}
+                               {"close_wait_high" (long (or (safe-map-get os-thresh-counts :close_wait_high) 0))
+                                "open_fds_high" (long (or (safe-map-get os-thresh-counts :open_fds_high) 0))
+                                "disk_free_low" (long (or (safe-map-get os-thresh-counts :disk_free_low) 0))
+                                "cpu_steal_high" (long (or (safe-map-get os-thresh-counts :cpu_steal_high) 0))
+                                "swap_used_high" (long (or (safe-map-get os-thresh-counts :swap_used_high) 0))})))
         storage-wire (build-storage-telemetry (or (safe-map-get rctx :storage)
                                                   (safe-map-get base :storage)
                                                   (safe-map-get base "storage")))
         latency-wire (build-latency-telemetry (or (safe-map-get rctx :latency)
                                                   (safe-map-get base :latency)
-                                                  (safe-map-get base "latency")))]
+                                                  (safe-map-get base "latency")))
+        os-wire (build-os-telemetry (or (safe-map-get rctx :os)
+                                        (safe-map-get base :os)
+                                        (safe-map-get base "os")))
+        off-heap-wire (normalize-off-heap-attribution-wire
+                       (or (safe-map-get rctx :off-heap-attribution)
+                           (safe-map-get base :off_heap_attribution)
+                           (safe-map-get base "off_heap_attribution")))
+        raw-mem (or (safe-map-get base :memory) (safe-map-get base "memory"))
+        enriched-mem (when (map? raw-mem)
+                       (let [ab (or (safe-map-get raw-mem :array_buffers_bytes)
+                                    (safe-map-get raw-mem :array-buffers-bytes)
+                                    (safe-map-get raw-mem "array_buffers_bytes"))
+                             ext (or (safe-map-get raw-mem :external_bytes)
+                                     (safe-map-get raw-mem :external-bytes)
+                                     (safe-map-get raw-mem "external_bytes"))
+                             max-old (or (safe-map-get raw-mem :max_old_space_mb)
+                                         (safe-map-get raw-mem "max_old_space_mb")
+                                         (safe-map-get rctx :max-old-space-mb))]
+                         (if kw-keys?
+                           (cond-> raw-mem
+                             (number? ab) (assoc :array_buffers_bytes (max 0 (long ab)))
+                             (number? ext) (assoc :external_bytes (max 0 (long ext)))
+                             (number? max-old) (assoc :max_old_space_mb (max 0 (long max-old))))
+                           (cond-> raw-mem
+                             (number? ab) (assoc "array_buffers_bytes" (max 0 (long ab)))
+                             (number? ext) (assoc "external_bytes" (max 0 (long ext)))
+                             (number? max-old) (assoc "max_old_space_mb" (max 0 (long max-old)))))))]
     (if kw-keys?
-      (assoc base
-             :schema_version status-schema-version
-             :security_flags sec-flags-norm
-             :instance_lock lock-wire
-             :diagnostics merged-diag
-             :storage storage-wire
-             :latency latency-wire)
-      (assoc base
-             "schema_version" status-schema-version
-             "security_flags" sec-flags-norm
-             "instance_lock" lock-wire
-             "diagnostics" merged-diag
-             "storage" storage-wire
-             "latency" latency-wire))))
+      (cond-> (assoc base
+                     :schema_version status-schema-version
+                     :security_flags sec-flags-norm
+                     :instance_lock lock-wire
+                     :diagnostics merged-diag
+                     :storage storage-wire
+                     :latency latency-wire)
+        (some? enriched-mem) (assoc :memory enriched-mem)
+        (some? os-wire) (assoc :os os-wire)
+        (some? off-heap-wire) (assoc :off_heap_attribution off-heap-wire))
+      (cond-> (assoc base
+                     "schema_version" status-schema-version
+                     "security_flags" sec-flags-norm
+                     "instance_lock" lock-wire
+                     "diagnostics" merged-diag
+                     "storage" storage-wire
+                     "latency" latency-wire)
+        (some? enriched-mem) (assoc "memory" enriched-mem)
+        (some? os-wire) (assoc "os" os-wire)
+        (some? off-heap-wire) (assoc "off_heap_attribution" off-heap-wire)))))

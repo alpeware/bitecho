@@ -317,3 +317,60 @@
                   :reason :unknown-writer-event
                   :event event}]
         [(assoc st :last-error :unknown-writer-event) [diag]]))))
+
+;; =============================================================================
+;; BIP-027 S2: Shutdown Fresh-Flush Skip & Stale `.tmp` Orphan Finder
+;; =============================================================================
+
+(def default-shutdown-flush-deadline-ms
+  "BIP-027 S2: Hard abort deadline (ms) for cooperative chunked snapshot encode during SIGTERM."
+  5000)
+
+(defn should-skip-shutdown-flush?
+  "BIP-027 S2: Purely determines whether a `force?` shutdown snapshot flush can be skipped
+   because `last-saved-entry` has already persisted `current-epoch` (or newer) to disk.
+   Returns `{:skip? bool :effects [...]}` with counted Rule 5 `:diagnose`
+   `:snapshot-shutdown-flush-skipped-fresh` when skipped."
+  [{:keys [last-saved-entry current-epoch]}]
+  (let [curr-ep (max 0 (long (or current-epoch 0)))
+        saved-ep (:finalized-epoch last-saved-entry)
+        saved-at (long (or (:saved-at-ms last-saved-entry) 0))
+        has-disk-save? (and (map? last-saved-entry)
+                            (number? saved-ep)
+                            (or (pos? saved-at)
+                                (string? (:filename last-saved-entry))))]
+    (if (and has-disk-save? (>= (long saved-ep) curr-ep))
+      {:skip? true
+       :effects [{:effect :diagnose
+                  :reason :snapshot-shutdown-flush-skipped-fresh
+                  :epoch curr-ep
+                  :saved-epoch (long saved-ep)
+                  :filename (:filename last-saved-entry)}]}
+      {:skip? false
+       :effects []})))
+
+(defn find-orphan-snapshot-tmp-files
+  "BIP-027 S2: Purely identifies stale `.tmp` snapshot orphans for `node-id` matching
+   `snapshot-<sanitized-nid>-epoch-<digits>.fressian.tmp-<suffix>` in `filenames`.
+   Never matches valid `.fressian` snapshots, foreign nodes, legacy `.edn`, or path traversals.
+   Returns a sorted vector of matching filenames."
+  [node-id filenames]
+  (let [nid (sanitize-node-id node-id)
+        prefix (str "snapshot-" nid "-epoch-")
+        marker ".fressian.tmp-"]
+    (->> (or filenames [])
+         (filter (fn [fname]
+                   (and (string? fname)
+                        (not (str/includes? fname "/"))
+                        (not (str/includes? fname "\\"))
+                        (str/starts-with? fname prefix)
+                        (let [idx (str/index-of fname marker)]
+                          (and (some? idx)
+                               (let [ep-str (subs fname (count prefix) idx)
+                                     suffix (subs fname (+ idx (count marker)))]
+                                 (and (seq ep-str)
+                                      (boolean (re-matches #"[0-9]+" ep-str))
+                                      (seq suffix))))))))
+         distinct
+         sort
+         vec)))

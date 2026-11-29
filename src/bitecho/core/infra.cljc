@@ -1042,3 +1042,162 @@
             [(assoc st :drain-timer-active? false) []])
 
           [st [{:effect :diagnose :reason :unknown-passthrough-event :event-type (:type event)}]])))))
+
+;; =============================================================================
+;; 12. BIP-027 S3: Shared Server Hardening Defaults & Pure Config Resolver
+;; =============================================================================
+
+(def default-http-server-hardening
+  "BIP-027 S3: Default socket/timeout bounds for all HTTP/HTTPS listeners."
+  {:keep-alive-timeout-ms 65000
+   :headers-timeout-ms 66000
+   :request-timeout-ms 120000
+   :max-connections 256})
+
+(def default-tcp-server-hardening
+  "BIP-027 S3: Default connection & idle timeout bounds for TCP passthrough listeners."
+  {:max-connections 256
+   :socket-timeout-ms 120000})
+
+(def default-smtp-server-hardening
+  "BIP-027 S3: Default connection & idle timeout bounds for inbound SMTP listeners."
+  {:max-connections 64
+   :socket-timeout-ms 30000})
+
+(defn server-hardening-config
+  "BIP-027 S3: Purely resolves bounded server hardening settings for `kind`
+   (`:http`, `:https`, `:validator-http`, `:diag-http`, `:tcp-passthrough`, `:tcp-smtp`)
+   with optional `overrides`, enforcing positive bounds and Node.js HTTP timeout ordering
+   (`1000 <= keep-alive-timeout-ms < headers-timeout-ms <= request-timeout-ms`)."
+  ([kind]
+   (server-hardening-config kind nil))
+  ([kind overrides]
+   (let [ov (or overrides {})
+         http-kind? (contains? #{:http :https :validator-http :diag-http} kind)
+         base (cond
+                http-kind? default-http-server-hardening
+                (= kind :tcp-smtp) default-smtp-server-hardening
+                :else default-tcp-server-hardening)
+         pos-long (fn [v fallback floor-val]
+                    (let [n (if (number? v) (long v) (long fallback))]
+                      (if (pos? n) (max (long floor-val) n) (max (long floor-val) (long fallback)))))
+         max-conns (pos-long (:max-connections ov) (:max-connections base) 1)]
+     (if http-kind?
+       (let [ka (pos-long (:keep-alive-timeout-ms ov) (:keep-alive-timeout-ms base) 1000)
+             hdr (max (inc ka) (pos-long (:headers-timeout-ms ov) (:headers-timeout-ms base) 1001))
+             req (max hdr (pos-long (:request-timeout-ms ov) (:request-timeout-ms base) hdr))]
+         {:keep-alive-timeout-ms ka
+          :headers-timeout-ms hdr
+          :request-timeout-ms req
+          :max-connections max-conns})
+       {:max-connections max-conns
+        :socket-timeout-ms (pos-long (:socket-timeout-ms ov) (:socket-timeout-ms base) 1000)}))))
+
+;; =============================================================================
+;; 13. BIP-027 S6.4 (P0): Off-Heap ArrayBuffer Leak Prevention & Attribution
+;; =============================================================================
+
+(def default-anon-agent-idle-ms
+  "BIP-027 S6.4: Max idle age (ms) for unauthenticated anonymous agent connections."
+  10000)
+
+(def default-auth-agent-idle-ms
+  "BIP-027 S6.4: Max idle age (ms) for authenticated agent connections with zero traffic/heartbeat."
+  300000)
+
+(def default-max-peer-ice-pwds
+  "BIP-027 S6.4: Bounded FIFO cap on `peer-ice-pwds` credential cache entries."
+  512)
+
+(def default-peer-http-agent-config
+  "BIP-027 S6.4: Bounded outbound `http.Agent` settings for peer replication & heartbeats."
+  {:keep-alive? true
+   :max-sockets 16
+   :max-free-sockets 4
+   :timeout-ms 15000})
+
+(defn plan-idle-agent-reap
+  "BIP-027 S6.4: Purely plans reaping of BOTH idle anonymous (`>= anon-idle-ms`, default 10s)
+   AND stale authenticated (`>= auth-idle-ms`, default 300s) `agent-conns` without touching
+   active or already-down/failed connections.
+   Returns `{:reap-keys [...] :effects [{:effect :diagnose :reason :agent-conn-idle-reaped ...} ...]}`."
+  ([agent-conns now-ms]
+   (plan-idle-agent-reap agent-conns now-ms nil))
+  ([agent-conns now-ms opts]
+   (let [now (long (or now-ms 0))
+         anon-max (max 1 (long (or (:anon-idle-ms opts) default-anon-agent-idle-ms)))
+         auth-max (max 1 (long (or (:auth-idle-ms opts) default-auth-agent-idle-ms)))
+         entries (for [[k c] (or agent-conns {})
+                       :when (and (map? c)
+                                  (not= :down (:phase c))
+                                  (not= :failed (:phase c)))
+                       :let [anon? (and (string? k) (str/starts-with? k "anon-"))
+                             ts (max (long (or (:last-rx-at c) 0))
+                                     (long (or (:last-tx-at c) 0))
+                                     (long (or (:connected-at c) 0))
+                                     (long (or (:created-at c) 0)))
+                             idle-ms (max 0 (- now ts))
+                             limit (if anon? anon-max auth-max)]
+                       :when (>= idle-ms limit)]
+                   {:key k
+                    :authenticated? (not anon?)
+                    :idle-ms idle-ms})]
+     {:reap-keys (mapv :key entries)
+      :effects (mapv (fn [{:keys [key authenticated? idle-ms]}]
+                       {:effect :diagnose
+                        :reason :agent-conn-idle-reaped
+                        :conn-key key
+                        :authenticated? authenticated?
+                        :idle-ms idle-ms})
+                     entries)})))
+
+(defn put-bounded-peer-ice-pwd
+  "BIP-027 S6.4: Purely inserts `ufrag -> pwd` and `[:owner ufrag] -> sender` into a bounded
+   FIFO map (capped at `max-entries`, default 512) while preserving direct `(get m ufrag)` and
+   `(get m [:owner ufrag])` lookup shape. Evicts oldest entries when capacity is exceeded.
+   Returns `[new-map effects]`."
+  ([m ufrag pwd sender]
+   (put-bounded-peer-ice-pwd m ufrag pwd sender default-max-peer-ice-pwds))
+  ([m ufrag pwd sender max-entries]
+   (let [cap (max 1 (long (or max-entries default-max-peer-ice-pwds)))
+         base (or m {})
+         prev-order (vec (remove #(= % ufrag) (or (:order base) [])))
+         order1 (conj prev-order ufrag)
+         m1 (-> base
+                (assoc ufrag pwd)
+                (assoc [:owner ufrag] sender))]
+     (if (> (count order1) cap)
+       (let [overflow (- (count order1) cap)
+             evicted (subvec order1 0 overflow)
+             kept (subvec order1 overflow)
+             m2 (reduce (fn [acc old-u]
+                          (dissoc acc old-u [:owner old-u]))
+                        m1
+                        evicted)
+             effs (mapv (fn [old-u]
+                          {:effect :diagnose
+                           :reason :peer-ice-pwds-evicted
+                           :evicted-ufrag old-u
+                           :max-entries cap})
+                        evicted)]
+         [(assoc m2 :order kept) effs])
+       [(assoc m1 :order order1) []]))))
+
+(defn build-off-heap-attribution
+  "BIP-027 S6.4: Normalizes off-heap attribution metrics into canonical snake_case wire map
+   so every off-heap retention class is explicitly named and observable in `/statusz`."
+  [raw]
+  (let [r (or raw {})
+        nn (fn [& ks]
+             (max 0 (long (or (some (fn [k]
+                                      (let [v (get r k)]
+                                        (when (number? v) v)))
+                                    ks)
+                              0))))]
+    {"agent_conns_count" (nn :agent-conns-count "agent_conns_count")
+     "peer_ice_pwds_count" (nn :peer-ice-pwds-count "peer_ice_pwds_count")
+     "passthrough_active_pairs" (nn :passthrough-active-pairs "passthrough_active_pairs")
+     "hot_blob_cache_bytes" (nn :hot-blob-cache-bytes "hot_blob_cache_bytes")
+     "relay_queue_bytes" (nn :relay-queue-bytes "relay_queue_bytes")
+     "array_buffers_bytes" (nn :array-buffers-bytes "array_buffers_bytes")
+     "external_bytes" (nn :external-bytes "external_bytes")}))
