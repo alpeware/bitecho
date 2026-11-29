@@ -1,0 +1,251 @@
+(ns bitecho.state.root
+  "BIP-028 Phase 1: Pure Sans-IO Unified Namespaced State Root (`{:core/* ... :shell/* ...}`),
+   Registered Persistence Sanitizer, 3-Question Resource Registry Contract (`{:bound :reaper :destroy!}`),
+   Fail-Visible Telemetry Reader (`nil` + `:telemetry-source-missing`, NEVER `0`),
+   Memory Accounting Delta (`unattributed_array_buffers_bytes` & `unattributed_rss_bytes_heuristic`),
+   and bounded HTTP waiter / SMTP line buffer guards.
+   Conforms strictly to AGENTS.md Rules 1, 2, 4, and 5.")
+
+(def default-max-waiters
+  "Default global maximum concurrent HTTP long-poll waiters."
+  512)
+
+(def default-max-waiters-per-pubkey
+  "Default per-pubkey maximum concurrent HTTP long-poll waiters."
+  8)
+
+(def default-max-smtp-line-bytes
+  "Default maximum buffered bytes per SMTP socket without a newline (64 KiB)."
+  65536)
+
+(def default-max-agent-conns
+  "Default hard cap on active concurrent agent connections."
+  256)
+
+(def default-max-chunk-handlers
+  "Default hard cap on in-flight mesh chunk handlers."
+  256)
+
+(def forbidden-persistence-keys
+  "Keys that MUST NEVER survive persistence sanitization (runtime liveness, sockets, secrets)."
+  #{:connected?
+    :connection-error
+    :node-privkey
+    :private-key
+    :privkey
+    :tls-secret
+    :key-pem
+    :socket
+    :channel
+    :node})
+
+(defn init-state-root
+  "Creates the canonical flat (2-3 level deep) namespaced Unified State Root map
+   separating `:core/*` (pure serializable state) from `:shell/*` (live handles,
+   registries, telemetry, timers, persistence sanitizer)."
+  ([]
+   (init-state-root nil))
+  ([opts]
+   {:core/validator {}
+    :core/subnet {}
+    :core/relay {}
+    :core/defense {}
+    :shell/meta {:node-id (:node-id opts)
+                 :runtime (or (:runtime opts) :full-node)}
+    :shell/http {:conn nil
+                 :waiters {}
+                 :passthrough-pairs {}
+                 :registries {}}
+    :shell/mesh {:agent-conns {}
+                 :peer-conns {}
+                 :peer-ice-pwds {}
+                 :chunk-handlers {}
+                 :registries {}}
+    :shell/persistence {:writers {}
+                        :last-saved {}
+                        :sanitizer nil}
+    :shell/telemetry {:metrics {}
+                      :os {}
+                      :diagnostics {:telemetry-source-missing 0
+                                    :missing-sources []}}
+    :shell/timers {}
+    :shell/registries {}}))
+
+(defn valid-registry-spec?
+  "Returns true iff `spec` answers all 3 mandatory resource-registry questions:
+   `:registry/name`, `:registry/bound` (with positive `:max-entries` or `:max-bytes`),
+   `:registry/reaper` (non-nil), and `:registry/destroy!` (non-nil)."
+  [spec]
+  (and (map? spec)
+       (keyword? (:registry/name spec))
+       (let [b (:registry/bound spec)]
+         (and (map? b)
+              (or (and (number? (:max-entries b)) (pos? (long (:max-entries b))))
+                  (and (number? (:max-bytes b)) (pos? (long (:max-bytes b)))))))
+       (some? (:registry/reaper spec))
+       (some? (:registry/destroy! spec))))
+
+(defn register-resource-registry
+  "Purely registers a `:shell/*` resource registry in `(:shell/registries root)` after
+   verifying the 3-question contract (`:registry/bound`, `:registry/reaper`, `:registry/destroy!`).
+   Returns `[new-root effects]` with a counted `:diagnose` effect on contract violation."
+  [root spec]
+  (if (valid-registry-spec? spec)
+    [(assoc-in root [:shell/registries (:registry/name spec)] spec) []]
+    [root [{:effect :diagnose
+            :reason :invalid-registry-spec
+            :registry-name (when (map? spec) (:registry/name spec))}]]))
+
+(defn register-persistence-sanitizer
+  "Registers a pure persistence sanitizer fn on `root` under `[:shell/persistence :sanitizer]`."
+  [root sanitize-fn]
+  (assoc-in root [:shell/persistence :sanitizer] sanitize-fn))
+
+(defn- strip-forbidden-recursive
+  "Recursively removes `forbidden-persistence-keys` from nested maps without probing
+   string-keyed `sorted-map`s with keyword lookups (CLJS `CompareError` safe)."
+  [x]
+  (cond
+    (map? x)
+    (reduce-kv
+     (fn [acc k v]
+       (if (and (keyword? k)
+                (or (= "shell" (namespace k))
+                    (contains? forbidden-persistence-keys k)))
+         acc
+         (assoc acc k (strip-forbidden-recursive v))))
+     (empty x)
+     x)
+
+    (vector? x)
+    (mapv strip-forbidden-recursive x)
+
+    (set? x)
+    (into (empty x) (map strip-forbidden-recursive) x)
+
+    (seq? x)
+    (doall (map strip-forbidden-recursive x))
+
+    :else x))
+
+(defn sanitize-state-root-for-persistence
+  "BIP-028 §2.3: Strips all `:shell/*` keys and forbidden runtime/secret keys from `root`,
+   then applies any registered `:shell/persistence :sanitizer` fn."
+  [root]
+  (let [custom-fn (get-in root [:shell/persistence :sanitizer])
+        base (strip-forbidden-recursive root)]
+    (if (fn? custom-fn)
+      (strip-forbidden-recursive (custom-fn base))
+      base)))
+
+(defn read-telemetry-source
+  "BIP-028 §3.1 (Fail-Visible Telemetry): Looks up `path` inside `root`.
+   When the source is missing or `nil`, returns `[nil updated-root [diagnose-eff]]`
+   incrementing `:telemetry-source-missing` and recording `path` in `:missing-sources` — NEVER `0`."
+  [root path]
+  (let [v (get-in root path ::missing)]
+    (if (or (= v ::missing) (nil? v))
+      (let [eff {:effect :diagnose
+                 :reason :telemetry-source-missing
+                 :source path}
+            prev-missing (vec (or (get-in root [:shell/telemetry :diagnostics :missing-sources]) []))
+            next-missing (if (some #{path} prev-missing)
+                           prev-missing
+                           (conj prev-missing path))
+            next-root (-> root
+                          (update-in [:shell/telemetry :diagnostics :telemetry-source-missing] (fnil inc 0))
+                          (assoc-in [:shell/telemetry :diagnostics :missing-sources] next-missing))]
+        [nil next-root [eff]])
+      [v root []])))
+
+(defn compute-memory-accounting
+  "BIP-028 §3.3 ('Every Memory Byte Accounted For'):
+   Computes exact `:unattributed-array-buffers-bytes` and `:unattributed-rss-bytes-heuristic`
+   (explicitly labeled heuristic for Layer 2 -> Layer 3 descent).
+   Returns `nil` (NEVER `0`) plus `:missing-sources` whenever a required source is absent."
+  [memory attribution]
+  (let [ab (:array-buffers-bytes memory)
+        rss (:rss-bytes memory)
+        heap-tot (:heap-total-bytes memory)
+        ext (:external-bytes memory)
+        hot (long (or (:hot-blob-cache-bytes attribution) 0))
+        relay (long (or (:relay-queue-bytes attribution) 0))
+        dc-q (long (or (:datachannel-queue-bytes attribution) 0))
+        missing (cond-> []
+                  (not (number? ab)) (conj :memory/array-buffers-bytes)
+                  (not (number? rss)) (conj :memory/rss-bytes)
+                  (not (number? heap-tot)) (conj :memory/heap-total-bytes)
+                  (not (number? ext)) (conj :memory/external-bytes))
+        unattr-ab (when (number? ab)
+                    (max 0 (- (long ab) (+ hot relay dc-q))))
+        unattr-rss (when (and (number? rss) (number? heap-tot) (number? ext))
+                     (- (long rss) (+ (long heap-tot) (long ext))))]
+    {:unattributed-array-buffers-bytes unattr-ab
+     :unattributed-rss-bytes-heuristic unattr-rss
+     :attributed-array-buffers-bytes (+ hot relay dc-q)
+     :missing-sources missing}))
+
+(defn admit-bounded-waiter
+  "BIP-028 Phase 1: Purely admits an HTTP long-poll waiter into `waiters-by-pk`
+   enforcing both `:max-waiters` (global) and `:max-per-pubkey` caps.
+   Returns `[new-waiters admitted? effects]`."
+  ([waiters-by-pk pk waiter-id entry]
+   (admit-bounded-waiter waiters-by-pk pk waiter-id entry nil))
+  ([waiters-by-pk pk waiter-id entry opts]
+   (let [max-global (max 1 (long (or (:max-waiters opts) default-max-waiters)))
+         max-pk (max 1 (long (or (:max-per-pubkey opts) default-max-waiters-per-pubkey)))
+         cur-map (or waiters-by-pk {})
+         pk-map (or (get cur-map pk) {})
+         total-cnt (reduce + 0 (map count (vals cur-map)))]
+     (cond
+       (>= (count pk-map) max-pk)
+       [cur-map false [{:effect :diagnose
+                        :reason :http-waiter-per-pubkey-cap-exceeded
+                        :pubkey pk
+                        :cap max-pk}]]
+
+       (>= total-cnt max-global)
+       [cur-map false [{:effect :diagnose
+                        :reason :http-waiter-global-cap-exceeded
+                        :total total-cnt
+                        :cap max-global}]]
+
+       :else
+       [(assoc-in cur-map [pk waiter-id] entry) true []]))))
+
+(defn check-smtp-line-buffer-bound
+  "BIP-028 Phase 1: Pure guard enforcing hard byte cap on per-socket SMTP line accumulation.
+   Returns `{:ok? bool :effects [...]}`."
+  ([cur-len add-len]
+   (check-smtp-line-buffer-bound cur-len add-len default-max-smtp-line-bytes))
+  ([cur-len add-len max-bytes]
+   (let [cap (max 1 (long (or max-bytes default-max-smtp-line-bytes)))
+         next-len (+ (long (or cur-len 0)) (long (or add-len 0)))]
+     (if (> next-len cap)
+       {:ok? false
+        :effects [{:effect :diagnose
+                   :reason :smtp-line-buffer-overflow
+                   :buffered-bytes next-len
+                   :max-bytes cap}]}
+       {:ok? true
+        :effects []}))))
+
+(defn audit-state-root
+  "Pure inventory audit of `root`: enumerates `:core/*` keys, `:shell/*` keys,
+   validates every registered resource registry against the 3-question contract,
+   and surfaces missing telemetry sources."
+  [root]
+  (let [ks (keys (or root {}))
+        core-ks (vec (sort-by str (filter #(= "core" (namespace %)) ks)))
+        shell-ks (vec (sort-by str (filter #(= "shell" (namespace %)) ks)))
+        regs (or (:shell/registries root) {})
+        invalid-regs (vec (for [[k spec] regs
+                                :when (not (valid-registry-spec? spec))]
+                            k))
+        missing-src (vec (or (get-in root [:shell/telemetry :diagnostics :missing-sources]) []))]
+    {:ok? (and (empty? invalid-regs) (empty? missing-src))
+     :core-keys core-ks
+     :shell-keys shell-ks
+     :registry-count (count regs)
+     :invalid-registries invalid-regs
+     :missing-telemetry-sources missing-src}))

@@ -44,6 +44,7 @@
             [bitecho.d53-bip025-cache-persistence-telemetry-test]
             [bitecho.d54-bip024-circles-on-subnets-test]
             [bitecho.d54-bip024-integration-test]
+            [bitecho.d55-bip028-phase1-state-root-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]

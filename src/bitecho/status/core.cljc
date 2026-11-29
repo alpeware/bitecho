@@ -741,14 +741,25 @@
 (defn- normalize-off-heap-attribution-wire
   [raw]
   (when (map? raw)
-    (let [nn (fn [k1 k2] (max 0 (long (or (safe-map-get raw k1) (safe-map-get raw k2) 0))))]
-      {"agent_conns_count" (nn :agent-conns-count "agent_conns_count")
-       "peer_ice_pwds_count" (nn :peer-ice-pwds-count "peer_ice_pwds_count")
-       "passthrough_active_pairs" (nn :passthrough-active-pairs "passthrough_active_pairs")
-       "hot_blob_cache_bytes" (nn :hot-blob-cache-bytes "hot_blob_cache_bytes")
-       "relay_queue_bytes" (nn :relay-queue-bytes "relay_queue_bytes")
-       "array_buffers_bytes" (nn :array-buffers-bytes "array_buffers_bytes")
-       "external_bytes" (nn :external-bytes "external_bytes")})))
+    (let [nn-opt (fn [k1 k2]
+                   (let [v (or (safe-map-get raw k1) (safe-map-get raw k2))]
+                     (when (number? v) (max 0 (long v)))))
+          signed-opt (fn [k1 k2]
+                       (let [v (or (safe-map-get raw k1) (safe-map-get raw k2))]
+                         (when (number? v) (long v))))
+          missing (or (safe-map-get raw :missing-sources) (safe-map-get raw "missing_sources"))]
+      (cond-> {"agent_conns_count" (nn-opt :agent-conns-count "agent_conns_count")
+               "peer_ice_pwds_count" (nn-opt :peer-ice-pwds-count "peer_ice_pwds_count")
+               "passthrough_active_pairs" (nn-opt :passthrough-active-pairs "passthrough_active_pairs")
+               "hot_blob_cache_bytes" (nn-opt :hot-blob-cache-bytes "hot_blob_cache_bytes")
+               "relay_queue_bytes" (nn-opt :relay-queue-bytes "relay_queue_bytes")
+               "datachannel_queue_bytes" (nn-opt :datachannel-queue-bytes "datachannel_queue_bytes")
+               "array_buffers_bytes" (nn-opt :array-buffers-bytes "array_buffers_bytes")
+               "external_bytes" (nn-opt :external-bytes "external_bytes")
+               "unattributed_array_buffers_bytes" (nn-opt :unattributed-array-buffers-bytes "unattributed_array_buffers_bytes")
+               "unattributed_rss_bytes_heuristic" (signed-opt :unattributed-rss-bytes-heuristic "unattributed_rss_bytes_heuristic")}
+        (seq missing)
+        (assoc "missing_sources" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) missing))))))
 
 (defn merge-full-node-statusz-contract
   "Merges canonical Stage B observability keys (`schema_version`, `security_flags`,
