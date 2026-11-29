@@ -331,6 +331,54 @@
       (fcore/write-raw-byte w fcore/tag-list)
       (fcore/write-fressian-int w cnt))))
 
+(defn- ascii-short-string?
+  [^String s]
+  (let [n #?(:clj (.length s) :cljs (.-length s))]
+    (and (<= n 65535)
+         (loop [i 0]
+           (if (>= i n)
+             true
+             (let [c #?(:clj (int (.charAt s (int i)))
+                        :cljs (.charCodeAt s i))]
+               (if (<= c 0x7f)
+                 (recur (inc i))
+                 false)))))))
+
+(defn- write-string-direct!
+  "Fast-path Fressian string writer into existing byte-writer `w` (avoids per-string
+   64 KiB scratch buffer allocation for ASCII strings <= 65535 bytes; falls back to
+   `fcore/encode-canonical` for non-ASCII or >64 KiB strings)."
+  [w s]
+  (if (ascii-short-string? s)
+    (let [n #?(:clj (.length ^String s) :cljs (.-length s))]
+      (if (< n 8)
+        (fcore/write-raw-byte w (+ fcore/tag-string-packed-length-start n))
+        (do
+          (fcore/write-raw-byte w fcore/tag-string)
+          (fcore/write-fressian-int w n)))
+      (dotimes [i n]
+        (fcore/write-raw-byte w #?(:clj (int (.charAt ^String s (int i)))
+                                   :cljs (.charCodeAt s i)))))
+    (fcore/write-raw-bytes w (fcore/encode-canonical s))))
+
+(defn- write-bytes-direct!
+  [w ba]
+  (let [n (fcore/count-bytes ba)]
+    (cond
+      (< n 8)
+      (do
+        (fcore/write-raw-byte w (+ fcore/tag-bytes-packed-length-start n))
+        (fcore/write-raw-bytes w ba))
+
+      (<= n 65535)
+      (do
+        (fcore/write-raw-byte w fcore/tag-bytes)
+        (fcore/write-fressian-int w n)
+        (fcore/write-raw-bytes w ba))
+
+      :else
+      (fcore/write-raw-bytes w (fcore/encode-canonical ba)))))
+
 (defn- write-cached-string!
   [w pcache s]
   (cond
@@ -341,7 +389,7 @@
 
     (and (string? s) (zero? (count s)))
     (do
-      (fcore/write-raw-bytes w (fcore/encode-canonical s))
+      (fcore/write-raw-byte w fcore/tag-string-packed-length-start)
       pcache)
 
     :else
@@ -355,7 +403,7 @@
         pcache)
       (let [new-idx (count pcache)]
         (fcore/write-raw-byte w fcore/tag-put-priority-cache)
-        (fcore/write-raw-bytes w (fcore/encode-canonical s))
+        (write-string-direct! w s)
         (assoc pcache s new-idx)))))
 
 (defn- encode-one-value!
@@ -416,6 +464,23 @@
                 (conj stack {:kind :seq :items items :idx 0 :len cnt})
                 stack)])
 
+    (string? val)
+    (do
+      (write-string-direct! w val)
+      [pcache stack])
+
+    (and (int? val)
+         #?(:clj (not (instance? clojure.lang.BigInt val))
+            :cljs (and (js/Number.isSafeInteger val))))
+    (do
+      (fcore/write-fressian-int w val)
+      [pcache stack])
+
+    (fcore/bytes? val)
+    (do
+      (write-bytes-direct! w val)
+      [pcache stack])
+
     :else
     (do
       (fcore/write-raw-bytes w (fcore/encode-canonical val))
@@ -453,7 +518,11 @@
               pc (:priority-cache state)
               n 0]
          (if (or (>= n limit) (empty? stk))
-           (let [chunk (fcore/get-result-bytes w)
+           (let [raw-chunk (fcore/get-result-bytes w)
+                 chunk #?(:clj raw-chunk
+                          :cljs (if (pos? (.-length raw-chunk))
+                                  (.slice raw-chunk)
+                                  raw-chunk))
                  chunks' (if (pos? (count-bytes chunk))
                            (conj (:chunks state) chunk)
                            (:chunks state))]

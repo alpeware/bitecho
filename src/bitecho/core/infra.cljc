@@ -1130,15 +1130,16 @@
          entries (for [[k c] (or agent-conns {})
                        :when (and (map? c)
                                   (not= :down (:phase c))
-                                  (not= :failed (:phase c)))
+                                  (not= :failed (:phase c))
+                                  (not (and (string? k) (str/starts-with? k "colocated-bridge-"))))
                        :let [anon? (and (string? k) (str/starts-with? k "anon-"))
                              ts (max (long (or (:last-rx-at c) 0))
                                      (long (or (:last-tx-at c) 0))
                                      (long (or (:connected-at c) 0))
                                      (long (or (:created-at c) 0)))
-                             idle-ms (max 0 (- now ts))
+                             idle-ms (if (pos? ts) (max 0 (- now ts)) 0)
                              limit (if anon? anon-max auth-max)]
-                       :when (>= idle-ms limit)]
+                       :when (and (pos? ts) (>= idle-ms limit))]
                    {:key k
                     :authenticated? (not anon?)
                     :idle-ms idle-ms})]

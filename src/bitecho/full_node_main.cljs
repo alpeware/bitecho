@@ -3199,7 +3199,9 @@
                                         hdr-end (or (find-header-end-idx buf) n)
                                         on-client-early-close (fn []
                                                                 (when-not (.-destroyed bsock)
-                                                                  (.destroy bsock)))
+                                                                  (.destroy bsock))
+                                                                (when-not (.-destroyed client-sock)
+                                                                  (.destroy client-sock)))
                                         on-bsock-dial-error (fn [^js e]
                                                               (.removeListener client-sock "close" on-client-early-close)
                                                               (.removeListener client-sock "end" on-client-early-close)
@@ -3221,8 +3223,11 @@
                                              (.removeListener client-sock "end" on-client-early-close)
                                              (.removeListener client-sock "error" on-pre-error)
                                              (.removeListener bsock "error" on-bsock-dial-error)
-                                             (if (.-destroyed client-sock)
-                                               (.destroy bsock)
+                                             (if (or (.-destroyed client-sock) (.-readableEnded client-sock))
+                                               (do
+                                                 (.destroy bsock)
+                                                 (when-not (.-destroyed client-sock)
+                                                   (.destroy client-sock)))
                                                (do
                                                  (.write client-sock "HTTP/1.1 200 Connection Established\r\n\r\n")
                                                  (when (< hdr-end n)
@@ -3234,7 +3239,9 @@
                                     ^js bsock (.createConnection node-net #js {:host (:host target) :port (long (:port target)) :allowHalfOpen true})
                                     on-client-early-close (fn []
                                                             (when-not (.-destroyed bsock)
-                                                              (.destroy bsock)))
+                                                              (.destroy bsock))
+                                                            (when-not (.-destroyed client-sock)
+                                                              (.destroy client-sock)))
                                     on-bsock-dial-error (fn [^js e]
                                                           (.removeListener client-sock "close" on-client-early-close)
                                                           (.removeListener client-sock "end" on-client-early-close)
@@ -3256,8 +3263,11 @@
                                          (.removeListener client-sock "end" on-client-early-close)
                                          (.removeListener client-sock "error" on-pre-error)
                                          (.removeListener bsock "error" on-bsock-dial-error)
-                                         (if (.-destroyed client-sock)
-                                           (.destroy bsock)
+                                         (if (or (.-destroyed client-sock) (.-readableEnded client-sock))
+                                           (do
+                                             (.destroy bsock)
+                                             (when-not (.-destroyed client-sock)
+                                               (.destroy client-sock)))
                                            (do
                                              (.write bsock buf)
                                              (splice-sockets! client-sock bsock shell-atom))))))))))))]
@@ -3444,17 +3454,19 @@
 
 (defn- encode-snapshot-chunked-async!
   "BIP-027 S2: Cooperatively encodes `safe-state` to standard Fressian bytes using
-   `fressian/init-chunked-encode` + `fressian/encode-step`, yielding to `js/setImmediate`
-   after each ~8 ms work slice so event-loop lag stays within the BIP-014 <=50 ms budget.
+   `fressian/init-chunked-encode` + `fressian/encode-step`, yielding via `js/setTimeout`
+   (giving libuv's poll phase a guaranteed I/O window between ~4 ms work slices) so
+   event-loop lag stays within the BIP-014 <=50 ms budget even on 0.25 vCPU e2-micro.
    Checks `(abort?)` and `deadline-ms` before every slice."
-  [safe-state {:keys [slice-budget-ms max-items-per-step deadline-ms abort?]} on-done on-abort on-error]
-  (let [budget (max 1 (long (or slice-budget-ms 8)))
+  [safe-state {:keys [slice-budget-ms yield-ms max-items-per-step deadline-ms abort?]} on-done on-abort on-error]
+  (let [budget (max 1 (long (or slice-budget-ms 4)))
+        gap-ms (max 1 (long (or yield-ms 8)))
         t0 (.now js/Date)
         enc-atom (atom (fressian/init-chunked-encode
                         safe-state
                         {:max-items-per-step (long (or max-items-per-step fressian/default-chunked-encode-max-items))}))]
     (letfn [(run-slice! []
-              (js/setImmediate
+              (js/setTimeout
                (fn []
                  (try
                    (let [now (.now js/Date)]
@@ -3491,7 +3503,8 @@
                            (run-slice!)))))
                    (catch :default e
                      (swap! enc-atom fressian/abort-chunked-encode :encode-error)
-                     (when on-error (on-error e)))))))]
+                     (when on-error (on-error e)))))
+               gap-ms))]
       (run-slice!))))
 
 (defn- record-snapshot-encode-telemetry!
@@ -3547,7 +3560,9 @@
           (let [safe-state (core-mesh/strip-unserializable-state st-to-save)]
             (encode-snapshot-chunked-async!
              safe-state
-             {:slice-budget-ms 8
+             {:slice-budget-ms 4
+              :yield-ms 12
+              :max-items-per-step 128
               :abort? #(or @shutting-down-global?
                            (not= gen (:generation @writer-atom)))}
              (fn [encoded-u8 encode-ms]

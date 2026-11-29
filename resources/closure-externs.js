@@ -272,6 +272,7 @@ NodeExterns.getPeerCertificate = function() {};
 NodeExterns.getHeader = function() {};
 NodeExterns.setHeader = function() {};
 NodeExterns.writableEnded = false;
+NodeExterns.readableEnded = false;
 NodeExterns.destroyed = false;
 NodeExterns.sep = "";
 NodeExterns.unref = function() {};
