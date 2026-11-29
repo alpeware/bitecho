@@ -168,7 +168,9 @@
      (cond
        (instance? js/Uint8Array x)
        (if (and (.-buffer x) (not= (.-byteLength x) (.-byteLength (.-buffer x))))
-         (.slice x)
+         (let [out (js/Uint8Array. (.-byteLength x))]
+           (.set out x)
+           out)
          x)
 
        (record? x)

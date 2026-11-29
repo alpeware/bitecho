@@ -399,6 +399,23 @@
       (is (= [1 2 3] (:b decoded)))
       (is (fressian/byte-array-equals? (:c sample) (:c decoded))))))
 
+(deftest test-bip028-phase0-static-audit
+  (testing "BIP-028 Phase 0: Node Buffer.prototype.slice true-copy, fail-closed :staged-unhashed-bytes-atom, telemetry :conn_dropped/:conn_stale, and (:config rt) security flags"
+    (let [fressian-src (slurp "src/bitecho/fressian.cljc")
+          full-src (slurp "src/bitecho/full_node_main.cljs")]
+      (is (str/includes? fressian-src "(let [out (js/Uint8Array. (.-byteLength x))]")
+          "compact-decoded-bytes must allocate a fresh js/Uint8Array (never Buffer.prototype.slice)")
+      (is (str/includes? full-src ":staged-unhashed-bytes-atom (atom 0)")
+          "rt must initialize :staged-unhashed-bytes-atom")
+      (is (str/includes? full-src "admission-control-source-missing")
+          "artifact admission control must fail closed when :staged-unhashed-bytes-atom is missing")
+      (is (str/includes? full-src "(:conn_dropped conn-diag)")
+          "telemetry publishers must read :conn_dropped from conn-diag")
+      (is (str/includes? full-src "(:conn_stale conn-diag)")
+          "telemetry publishers must read :conn_stale from conn-diag")
+      (is (str/includes? full-src "cfg (:config rt)")
+          "/statusz security_flags must read from (:config rt)"))))
+
 (defspec ^{:doc "S6.4: put-bounded-peer-ice-pwd bounds map entries to max-entries (default 512) and evicts oldest FIFO entries with counted diagnostics."}
   prop-bounded-peer-ice-pwds 60
   (prop/for-all [n (gen/choose 1 40)

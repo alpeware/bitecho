@@ -1523,16 +1523,23 @@
                             :active_drain_timers (long (:active-timers pt-reg 0))
                             :tcp_socket_wraps (count-tcp-socket-wraps)
                             :open_fds (count-proc-self-fds)}
-              :security_flags (flags/security-flags->wire
-                               (flags/build-security-flags-echo
-                                {:subnet-id (or (:subnet-id rt) (:subnet-id sub) "devnet.bitecho.org")
-                                 :subnet-id-overridden? false
-                                 :trusted-dac-anchors (:trusted-dac-anchors rt)
-                                 :trusted-dac-anchors-provenance (if (seq (:trusted-dac-anchors rt)) :config :default)
-                                 :trusted-deploy-authorities (:trusted-deploy-authorities rt)
-                                 :pin-version (:pin-version rt)
-                                 :auto-update-pointer (:auto-update-pointer rt)
-                                 :keystore-security-tier (or (:keystore-security-tier rt) :legacy-file-0600)}))
+              :security_flags (let [cfg (:config rt)
+                                    sid (or (:subnet-id cfg) (:subnet-id rt) (:subnet-id sub) "devnet.bitecho.org")
+                                    dac-anchors (or (:trusted-dac-anchors cfg) (:trusted-dac-anchors rt))
+                                    deploy-auths (or (:trusted-deploy-authorities cfg) (:trusted-deploy-authorities rt))
+                                    pin-ver (or (:pin-version cfg) (:pin-version rt))
+                                    auto-upd (or (:auto-update-pointer cfg) (:auto-update-pointer rt))]
+                                (flags/security-flags->wire
+                                 (flags/build-security-flags-echo
+                                  {:subnet-id sid
+                                   :subnet-id-overridden? (boolean (and (some? (:subnet-id cfg))
+                                                                        (not= (:subnet-id cfg) "devnet.bitecho.org")))
+                                   :trusted-dac-anchors dac-anchors
+                                   :trusted-dac-anchors-provenance (if (seq dac-anchors) :config :default)
+                                   :trusted-deploy-authorities deploy-auths
+                                   :pin-version pin-ver
+                                   :auto-update-pointer auto-upd
+                                   :keystore-security-tier (or (:keystore-security-tier rt) :legacy-file-0600)})))
               :diagnostics {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
                             :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
                             :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
@@ -1898,21 +1905,32 @@
                                                               0))))
                                            0
                                            blobs)
-                         staged (long (or (when (:staged-unhashed-bytes-atom rt) @(:staged-unhashed-bytes-atom rt))
-                                          0))
+                         staged-atom (:staged-unhashed-bytes-atom rt)
+                         staged (when staged-atom (long (or @staged-atom 0)))
                          max-quota (or (get-in (:config rt) [:http :max-chunk-store-bytes])
                                        (:max-chunk-store-bytes (:config rt))
                                        chunk-const/default-infra-chunk-quota-bytes)
-                         quota-res (chunk-const/evaluate-chunk-quota
-                                    {:committed-bytes committed
-                                     :staged-unhashed-bytes staged
-                                     :incoming-bytes blob-len
-                                     :max-quota-bytes max-quota})]
-                     (if-not (:ok? quota-res)
+                         quota-res (when staged-atom
+                                     (chunk-const/evaluate-chunk-quota
+                                      {:committed-bytes committed
+                                       :staged-unhashed-bytes staged
+                                       :incoming-bytes blob-len
+                                       :max-quota-bytes max-quota}))]
+                     (cond
+                       (nil? staged-atom)
+                       (do
+                         (when (:shell-atom rt)
+                           (swap! (:shell-atom rt) core-infra/record-shell-diagnostic
+                                  {:effect :diagnose :reason :admission-control-source-missing :source :staged-unhashed-bytes-atom}))
+                         (send-json! res 503 {:ok false :error "admission-control-source-missing"}))
+
+                       (not (:ok? quota-res))
                        (send-json! res 507 {:ok false
                                             :error "chunk-store-quota-exceeded"
                                             :bytes_at_rest (:bytes-at-rest quota-res)
                                             :quota_bytes (:quota-bytes quota-res)})
+
+                       :else
                        (let [sender (or (get-header req "x-bitecho-pubkey") (:default-sender rt))
                              adm (subnet/check-gate-admission (:policy inst) inst {:type :put-blob
                                                                                    :blob blob
@@ -4522,8 +4540,8 @@
                                                                  (long (or (:pruned-notarized-count st) 0)))
                                              :finalized-count (+ (count (:finalized-blocks st))
                                                                  (long (or (:pruned-finalized-count st) 0)))}
-                          :defense-counters {:conn-dropped (long (or (:dropped conn-diag) 0))
-                                             :conn-stale (long (or (:ignored-stale conn-diag) 0))
+                          :defense-counters {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) 0))
+                                             :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) 0))
                                              :corrupt-block-depth-repaired (long (or (get-in st [:diagnostics :corrupt-block-depth-repaired]) 0))}})
                     blob (data/make-blob (:edn-bytes pub) "application/edn")
                     next-seq (swap! seq-atom (fn [prev] (max (inc (long prev)) (quot now-ms 1000))))
@@ -5414,8 +5432,8 @@
                                                :validator-event-errors-last-60s verr-delta
                                                :failed-receipts failed-now
                                                :failed-receipts-last-60s failed-delta}
-                            :defense-counters {:conn-dropped (long (or (:dropped conn-diag) (:dropped rt-shell) 0))
-                                               :conn-stale (long (or (:ignored-stale conn-diag) (:ignored-stale rt-shell) 0))}})
+                            :defense-counters {:conn-dropped (long (or (:conn_dropped conn-diag) (:dropped conn-diag) (:dropped rt-shell) 0))
+                                               :conn-stale (long (or (:conn_stale conn-diag) (:ignored-stale conn-diag) (:ignored-stale rt-shell) 0))}})
                       existing (get-in inst [:data :pointers [(str sid) (:path pub)]])
                       prev-on-chain (long (or (:pointer/seq existing) 0))
                       next-seq (swap! seq-atom (fn [prev] (max (inc (long prev)) (inc prev-on-chain) (quot now-ms 1000))))
@@ -5750,6 +5768,7 @@
                 :lock-state lock-state
                 :shell-atom rt-shell-atom
                 :subnet-atom (atom inst0)
+                :staged-unhashed-bytes-atom (atom 0)
                 :app-release-atom (atom (app-release/init-release-state
                                          {:genesis-anchor-cid (or (:genesis-anchor-cid config)
                                                                   (get-in inst0 [:policy :subnet/genesis-policy-cid]))

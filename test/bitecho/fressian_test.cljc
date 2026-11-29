@@ -376,3 +376,29 @@
                             #"Corrupt LZ4"
                             (fressian/decode-wire-strict corrupt-lz4))))))
 
+#?(:cljs
+   (deftest test-bip028-phase0-compact-decoded-bytes-copies-node-buffer
+     (testing "BIP-028 Phase 0: compact-decoded-bytes & decode-wire copy Node.js Buffer views into independent exact-size ArrayBuffers (never Buffer.prototype.slice zero-copy)"
+       (when (exists? js/Buffer)
+         (let [slab (.alloc js/Buffer 65536 0x42)
+               sub (.subarray slab 100 132)
+               compacted (fressian/compact-decoded-bytes sub)]
+           (is (= 32 (.-byteLength compacted)))
+           (is (= 32 (.-byteLength (.-buffer compacted)))
+               "Compacted Buffer slice MUST have exact-size backing ArrayBuffer, not 64 KiB slab")
+           (is (not (identical? (.-buffer compacted) (.-buffer slab)))
+               "Compacted Buffer slice MUST NOT alias parent Buffer's ArrayBuffer")
+           ;; Also verify full decode-wire when input is a Node.js Buffer view over a 64 KiB slab
+           (let [payload {:sig (fressian/utf8->bytes "0123456789abcdef0123456789abcdef")}
+                 wire (fressian/encode-wire payload)
+                 wire-slab (.alloc js/Buffer 65536 0)
+                 _ (.set wire-slab wire 512)
+                 wire-buf (.subarray wire-slab 512 (+ 512 (.-byteLength wire)))
+                 decoded (fressian/decode-wire wire-buf)
+                 sig (:sig decoded)]
+             (is (= 32 (.-byteLength sig)))
+             (is (= 32 (.-byteLength (.-buffer sig)))
+                 "Decoded :sig from Node Buffer slab MUST have exact-size ArrayBuffer")
+             (is (not (identical? (.-buffer sig) (.-buffer wire-slab)))
+                 "Decoded :sig MUST NOT pin the 64 KiB wire slab ArrayBuffer")))))))
+
