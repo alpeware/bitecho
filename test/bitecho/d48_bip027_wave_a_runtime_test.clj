@@ -353,13 +353,16 @@
 ;; S6.4 (P0) — Off-Heap ArrayBuffer Leak Fixes & Attribution
 ;; =============================================================================
 
-(defspec ^{:doc "S6.4: plan-idle-agent-reap reaps both idle anon (>10s) and stale authenticated (>300s) agent-conns without touching active or already-down conns."}
+(defspec ^{:doc "S6.4: plan-idle-agent-reap reaps both idle anon (vector [:anon N] & string \"anon-\" >10s) and stale authenticated (>300s) agent-conns while protecting active, down, and colocated-bridge-* (keyword & string) conns."}
   prop-plan-idle-agent-reap 100
   (prop/for-all [anon-age (gen/choose 0 25000)
                  auth-stale-age (gen/choose 0 500000)
                  auth-active-age (gen/choose 0 100000)]
                 (let [now-ms 1000000
                       conns {"anon-1" {:phase :open :created-at (- now-ms anon-age)}
+                             [:anon 7] {:phase :open :created-at (- now-ms anon-age)}
+                             :colocated-bridge-ns1 {:phase :open :created-at 1}
+                             "colocated-bridge-ns2" {:phase :open :created-at 1}
                              "pk-stale" {:phase :open :last-rx-at (- now-ms auth-stale-age)}
                              "pk-active" {:phase :open :last-rx-at (- now-ms auth-active-age)}
                              "pk-down" {:phase :down :last-rx-at 0}}
@@ -368,11 +371,33 @@
                       expect-anon? (>= anon-age core-infra/default-anon-agent-idle-ms)
                       expect-stale? (>= auth-stale-age core-infra/default-auth-agent-idle-ms)]
                   (and (= expect-anon? (contains? reap-set "anon-1"))
+                       (= expect-anon? (contains? reap-set [:anon 7]))
                        (= expect-stale? (contains? reap-set "pk-stale"))
+                       (not (contains? reap-set :colocated-bridge-ns1))
+                       (not (contains? reap-set "colocated-bridge-ns2"))
                        (not (contains? reap-set "pk-active"))
                        (not (contains? reap-set "pk-down"))
                        (= (count (:reap-keys plan)) (count (:effects plan)))
                        (every? #(= :agent-conn-idle-reaped (:reason %)) (:effects plan))))))
+
+(deftest test-s64-attribution-wiring-and-fressian-compact-audit
+  (testing "full_node_main.cljs wires :validator-node and :relay-atom (relay/total-queued-bytes) into /statusz off_heap_attribution"
+    (let [src (slurp "src/bitecho/full_node_main.cljs")]
+      (is (not (str/includes? src "(:validator-node-atom rt)"))
+          "must not read non-existent :validator-node-atom from rt")
+      (is (str/includes? src "vnode (:validator-node rt)")
+          "must read :validator-node directly from rt")
+      (is (str/includes? src "(swap! rt-atom assoc :relay-atom relay-atom)")
+          "must store :relay-atom on rt-atom")
+      (is (str/includes? src "(relay/total-queued-bytes @ra)")
+          "must compute relay_queue_bytes via relay/total-queued-bytes")))
+  (testing "fressian/compact-decoded-bytes preserves nested data roundtrip"
+    (let [sample {:a "hello" :b [1 2 3] :c (fressian/utf8->bytes "deadbeef")}
+          encoded (fressian/encode-wire sample)
+          decoded (fressian/decode-wire encoded)]
+      (is (= "hello" (:a decoded)))
+      (is (= [1 2 3] (:b decoded)))
+      (is (fressian/byte-array-equals? (:c sample) (:c decoded))))))
 
 (defspec ^{:doc "S6.4: put-bounded-peer-ice-pwd bounds map entries to max-entries (default 512) and evicts oldest FIFO entries with counted diagnostics."}
   prop-bounded-peer-ice-pwds 60

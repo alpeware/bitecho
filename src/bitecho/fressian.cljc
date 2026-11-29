@@ -157,13 +157,57 @@
   [val]
   (fcore/encode-canonical (fcore/normalize-for-wire val)))
 
+(defn compact-decoded-bytes
+  "BIP-027 S6.4: On CLJS, copies any decoded `Uint8Array` `.subarray` view whose
+   underlying `ArrayBuffer` is larger than its `byteLength` so retained 32B/64B hashes,
+   pubkeys, or signatures never pin entire decoded wire packets or snapshot `ArrayBuffer`s.
+   On JVM, `Arrays/copyOfRange` already returns exact-size arrays (no-op)."
+  [x]
+  #?(:clj x
+     :cljs
+     (cond
+       (instance? js/Uint8Array x)
+       (if (and (.-buffer x) (not= (.-byteLength x) (.-byteLength (.-buffer x))))
+         (.slice x)
+         x)
+
+       (record? x)
+       (reduce-kv (fn [acc k v]
+                    (let [v' (compact-decoded-bytes v)]
+                      (if (identical? v v') acc (assoc acc k v'))))
+                  x
+                  x)
+
+       (map? x)
+       (reduce-kv (fn [acc k v]
+                    (let [k' (compact-decoded-bytes k)
+                          v' (compact-decoded-bytes v)]
+                      (if (and (identical? k k') (identical? v v'))
+                        acc
+                        (-> acc (dissoc k) (assoc k' v')))))
+                  x
+                  x)
+
+       (vector? x)
+       (mapv compact-decoded-bytes x)
+
+       (set? x)
+       (into (empty x) (map compact-decoded-bytes) x)
+
+       (seq? x)
+       (doall (map compact-decoded-bytes x))
+
+       :else x)))
+
 (defn decode
   "Decodes a Fressian byte array into Clojure persistent data structures
    and recursively strips untrusted shell-boundary crypto tags.
+   Compacts decoded CLJS `Uint8Array` views so no slice pins a parent `ArrayBuffer`.
    Rejects legacy Nippy ('NPY') payloads fail-closed (returns nil)."
   [ba]
   (when-not (nippy-payload? ba)
-    (strip-untrusted-crypto-tags (fcore/normalize-decoded-wire (fcore/decode ba)))))
+    (compact-decoded-bytes
+     (strip-untrusted-crypto-tags (fcore/normalize-decoded-wire (fcore/decode ba))))))
 
 (defn decode-canonical
   "Decodes a canonical Fressian byte array into Clojure persistent data structures."
@@ -176,9 +220,9 @@
   (apply fcore/write val opts))
 
 (defn read-standard-fressian
-  "Reads bytes using pure-CLJC `fressian.core/read`."
+  "Reads bytes using pure-CLJC `fressian.core/read` and compacts CLJS `Uint8Array` slices."
   [ba & opts]
-  (apply fcore/read ba opts))
+  (compact-decoded-bytes (apply fcore/read ba opts)))
 
 ;; =============================================================================
 ;; Canonical Signing & N/N-1 Rolling Verification Helpers (Standing Constraint 4)
@@ -305,7 +349,7 @@
                           ba)
           decoded (decode-fressian-or-nippy-bytes payload-bytes)]
       (when-not (identical? decoded decode-error-sentinel)
-        decoded))))
+        (compact-decoded-bytes decoded)))))
 
 (defn decode-wire
   "Decodes wire bytes into Clojure persistent data structures."

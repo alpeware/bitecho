@@ -1489,12 +1489,16 @@
         pt-reg @passthrough-registry-atom
         rt-metrics @runtime-metrics-atom
         blob-store (get-in sub [:data :blobs])
-        vnode (when-let [va (:validator-node-atom rt)] @va)
+        vnode (:validator-node rt)
         agent-conns-cnt (if (and vnode (:agent-conns vnode)) (count @(:agent-conns vnode)) 0)
-        ice-pwds-cnt (if (and vnode (:peer-ice-pwds vnode)) (count (:order @(:peer-ice-pwds vnode))) 0)
+        ice-pwds-cnt (if (and vnode (:peer-ice-pwds vnode))
+                       (let [pwds @(:peer-ice-pwds vnode)]
+                         (if (and (map? pwds) (contains? pwds :order))
+                           (count (:order pwds))
+                           (count pwds)))
+                       0)
         relay-q-bytes (long (or (when-let [ra (:relay-atom rt)]
-                                  (reduce + 0 (map #(long (or (:total-bytes %) 0))
-                                                   (vals (or (:mailboxes @ra) {})))))
+                                  (relay/total-queued-bytes @ra))
                                 0))
         os-thresh-counts (get-in rt-metrics [:os-threshold-state :counts])
         base {:ok true
@@ -5777,6 +5781,7 @@
                     (apply-shell-event! rt-shell-atom {:type :diagnose :reason :tls-init-failed :detail (.-message e)}))))
             _ (apply-shell-event! rt-shell-atom {:type :started :generation rt-gen :resources {:state-dir state-dir}})
             relay-atom (atom (relay/init-relay-state (get-in config [:http :relay])))
+            _ (swap! rt-atom assoc :relay-atom relay-atom)
             waiters-atom (atom {})
             faucet-atom (atom (faucet/init-faucet-state (or (:faucet config) {})))
             limiter-atom (atom (dns-proto/init-limiter {:capacity 100.0
