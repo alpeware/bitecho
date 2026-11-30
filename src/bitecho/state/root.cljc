@@ -64,7 +64,11 @@
    (let [max-peers (max 1 (long (or (:max-peers opts) default-max-p2p-peers)))
          reg-name (or (:registry-name opts) :shell/peers)
          entries (or (:entries reg) {})
-         order (vec (or (:order reg) []))]
+         ;; Filter stale IDs left behind by external `dissoc` (Lumen/Axiom L1) and append any
+         ;; untracked live keys so `order` is always a bijection with `(keys entries)`.
+         live-order (filterv #(contains? entries %) (or (:order reg) []))
+         tracked-set (set live-order)
+         order (into live-order (remove tracked-set (keys entries)))]
      (if (contains? entries peer-id)
        (let [old-entry (get entries peer-id)
              order' (conj (filterv #(not= % peer-id) order) peer-id)]

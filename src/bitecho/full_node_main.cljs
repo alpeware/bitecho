@@ -5899,7 +5899,7 @@
                                       {:registry/name :shell/mesh-peer-ice-pwds
                                        :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
                                        :registry/reaper {:on-insert-evict true}
-                                       :registry/destroy! (fn [m k] (dissoc m k))}
+                                       :registry/destroy! (fn [entry] (when (fn? (:evict! entry)) (try ((:evict! entry)) (catch :default _ nil))))}
                                       {:registry/name :shell/mesh-chunk-handlers
                                        :registry/bound {:max-entries state-root/default-max-chunk-handlers :max-bytes nil :eviction :timeout}
                                        :registry/reaper {:timeout-ms 15000}

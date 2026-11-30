@@ -63,6 +63,18 @@
                        (map-indexed vector ops))]
                   (:ok? final))))
 
+(deftest test-admit-bounded-peer-stale-order-after-external-dissoc
+  (testing "L1 regression: external dissoc leaving stale IDs at front of :order still evicts a live peer and enforces max-peers"
+    (let [reg {:entries {"p2" {:close-fn :c2} "p3" {:close-fn :c3}}
+               :order ["p1-dead" "p2" "p3"]}
+          [reg' effs] (state-root/admit-bounded-peer reg "p4" {:close-fn :c4} {:max-peers 2})
+          close-eff (first (filter #(= :close-peer (:effect %)) effs))]
+      (is (= 2 (count (:entries reg'))))
+      (is (= #{"p3" "p4"} (set (keys (:entries reg')))))
+      (is (= ["p3" "p4"] (:order reg')))
+      (is (= "p2" (:peer-id close-eff)))
+      (is (= {:close-fn :c2} (:entry close-eff))))))
+
 (deftest test-utf8-byte-length-cross-runtime
   (testing "utf8-byte-length counts true UTF-8 bytes rather than UTF-16 code units"
     (is (= 0 (state-root/utf8-byte-length "")))
