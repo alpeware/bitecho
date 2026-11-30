@@ -169,14 +169,18 @@
              "handle-passthrough-socket! must extract attach-idle-timeout! to a top-level fn so timeout closures never capture buf/u8 in a shared V8 Context")
          (is (not (str/includes? src "(.setTimeout bsock 120000"))
              "handle-passthrough-socket! must not allocate inline bsock .setTimeout closures inside the buf/u8 let scope")
+         (is (not (str/includes? src "(.setTimeout client-sock 120000"))
+             "handle-passthrough-socket! must not allocate inline client-sock .setTimeout closures inside dispatch!")
+         (is (not (str/includes? src "[_ admitted? w-effs]\n                                (state-root/admit-bounded-waiter"))
+             "/relay/v1/poll must use top-level check-bounded-waiter-admission instead of binding the waiter map to `_` in the waiter closure let scope")
          (is (str/includes? src "(.removeAllListeners client-sock)")
              "cleanup-pair! must remove all listeners from destroyed passthrough client sockets")
          (is (str/includes? src "(.removeAllListeners backend-sock)")
              "cleanup-pair! must remove all listeners from destroyed passthrough backend sockets")))))
 
 #?(:cljs
-   (deftest test-bip028-phase1-no-transitive-registry-chain-retention
-     (testing "Registering pair cleanup fns in a registry atom outside let bindings prevents transitive retention chains"
+   (deftest test-bip028-phase1-registry-body-registration-pattern-illustration
+     (testing "Pattern illustration: registering pair cleanup fns in a registry atom outside let bindings cleans up all closed pairs"
        (let [reg (atom {:next-id 0 :active-pairs {}})
              make-pair! (fn [pair-id payload-bytes]
                           (let [buf (js/Uint8Array. payload-bytes)

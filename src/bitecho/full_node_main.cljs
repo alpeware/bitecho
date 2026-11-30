@@ -2349,6 +2349,21 @@
                (:state r))))
     @res-box))
 
+(defn- check-bounded-waiter-admission
+  "Checks bounded long-poll waiter admission without binding the intermediate
+   waiter-map snapshot in the caller's lexical `let` Context (M1)."
+  [waiters-atom norm-pk wake-fn]
+  (let [[_ admitted? w-effs]
+        (state-root/admit-bounded-waiter
+         (reduce-kv (fn [acc k s]
+                      (if (= k :broadcast) acc (assoc acc k (into {} (map-indexed vector s)))))
+                    {}
+                    @waiters-atom)
+         norm-pk
+         (str (random-uuid))
+         wake-fn)]
+    [admitted? w-effs]))
+
 (defn- handle-relay-endpoint!
   [req res rt relay-atom waiters-atom clean-path query-str method]
   (cond
@@ -2516,15 +2531,8 @@
                                                     (finish!))]
                                             (reset! self-ref do-wake)
                                             do-wake))
-                                [_ admitted? w-effs]
-                                (state-root/admit-bounded-waiter
-                                 (reduce-kv (fn [acc k s]
-                                              (if (= k :broadcast) acc (assoc acc k (into {} (map-indexed vector s)))))
-                                            {}
-                                            @waiters-atom)
-                                 norm-pk
-                                 (str (random-uuid))
-                                 wake-fn)]
+                                [admitted? w-effs]
+                                (check-bounded-waiter-admission waiters-atom norm-pk wake-fn)]
                             (if-not admitted?
                               (do
                                 (when (:shell-atom rt)
@@ -3138,8 +3146,6 @@
                                (catch :default e (diag-cleanup-err! "unpipe-client" e)))
                           (try (.removeAllListeners client-sock "drain")
                                (catch :default e (diag-cleanup-err! "rm-drain-client" e)))
-                          (try (.removeAllListeners client-sock "timeout")
-                               (catch :default e (diag-cleanup-err! "rm-timeout-client" e)))
                           (when (.-destroyed client-sock)
                             (try (.removeAllListeners client-sock)
                                  (catch :default e (diag-cleanup-err! "rm-all-client" e)))))
@@ -3148,8 +3154,6 @@
                                (catch :default e (diag-cleanup-err! "unpipe-backend" e)))
                           (try (.removeAllListeners backend-sock "drain")
                                (catch :default e (diag-cleanup-err! "rm-drain-backend" e)))
-                          (try (.removeAllListeners backend-sock "timeout")
-                               (catch :default e (diag-cleanup-err! "rm-timeout-backend" e)))
                           (when (.-destroyed backend-sock)
                             (try (.removeAllListeners backend-sock)
                                  (catch :default e (diag-cleanup-err! "rm-all-backend" e)))))
