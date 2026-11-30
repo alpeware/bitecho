@@ -23,6 +23,7 @@
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.snapshot.core :as snap]
+            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.sync.core :as sync-core]
             [cljs.reader :as edn]
@@ -1539,8 +1540,8 @@
                     (when (fn? (.-statfsSync node-fs))
                       (let [st (.statfsSync node-fs state-dir)]
                         (when st
-                          (* (long (or (.-bavail st) (.-bfree st) 0))
-                             (long (or (.-bsize st) 0))))))
+                          (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
+                             (long (or (gobj/get st "bsize") 0))))))
                     (catch :default _ nil))]
     {:storage (cond-> (merge cs
                              {:state-bytes (long (or (:state-bytes t) 0))
@@ -1569,7 +1570,7 @@
          (fn []
            (try
              (let [t0 (.now js/Date)
-                   encoded (light-core/encode-light-state st-to-save)
+                   encoded (light-core/encode-light-state (state-root/sanitize-state-root-for-persistence st-to-save))
                    encoded-len (fressian/count-bytes encoded)]
                (-> (write-bytes-atomic-async! path-key encoded)
                    (.then (fn [_]
@@ -1660,7 +1661,7 @@
       (do
         (swap! light-runtime-telemetry-atom update-in [:diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
         false)
-      (let [encoded (light-core/encode-light-state state)]
+      (let [encoded (light-core/encode-light-state (state-root/sanitize-state-root-for-persistence state))]
         (write-bytes-atomic! (str state-file) encoded)
         true))))
 
@@ -1674,7 +1675,7 @@
   (if-not (and (some? state-file) (not (str/blank? (str state-file))))
     (js/Promise.resolve false)
     (let [path-key (str state-file)
-          encoded (light-core/encode-light-state state)
+          encoded (light-core/encode-light-state (state-root/sanitize-state-root-for-persistence state))
           buf (if (.isBuffer js/Buffer encoded)
                 encoded
                 (.from js/Buffer (.-buffer encoded) (.-byteOffset encoded) (.-byteLength encoded)))
@@ -1752,7 +1753,9 @@
   (try
     (when (fn? (.-statfsSync node-fs))
       (let [st (.statfsSync node-fs (str dir-path))]
-        (* (long (.-bavail st)) (long (.-bsize st)))))
+        (when st
+          (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
+             (long (or (gobj/get st "bsize") 0))))))
     (catch :default _ nil)))
 
 (defn write-cache-blob!
@@ -3965,7 +3968,7 @@
     (cond
       (:p2p-broadcast? env)
       (let [p2p-sends (keep :send-fn (vals (or (when p2p-peers-atom @p2p-peers-atom) {})))
-            ingress-sends (vals (or (when ingress-peers-atom @ingress-peers-atom) {}))
+            ingress-sends (keep #(if (map? %) (:send-fn %) %) (vals (or (when ingress-peers-atom @ingress-peers-atom) {})))
             all-sends (concat p2p-sends ingress-sends)
             p2p-sent (reduce
                       (fn [acc sfn]
@@ -3988,7 +3991,8 @@
       (:p2p-direct? env)
       (let [norm-target (light-core/normalize-pubkey-hex (:p2p-peer env))
             p2p-entry (when p2p-peers-atom (get @p2p-peers-atom norm-target))
-            ingress-send (when ingress-peers-atom (get @ingress-peers-atom norm-target))
+            ingress-entry (when ingress-peers-atom (get @ingress-peers-atom norm-target))
+            ingress-send (if (map? ingress-entry) (:send-fn ingress-entry) ingress-entry)
             direct-send (or (:send-fn p2p-entry) ingress-send)]
         (if direct-send
           (let [direct-ok? (try
@@ -4053,6 +4057,32 @@
      :p2p-peers-targeted p2p-peers
      :error (when-not (or mesh-ok? p2p-ok? (empty? envs))
               (or (some :error outcomes) "send-routed-failed"))}))
+
+(defn- admit-bounded-peer-entry!
+  "BIP-028 Phase 2: Purely admits `peer-id -> entry` into `peers-atom` via
+   `state-root/admit-bounded-peer`, invoking `:close-fn` on any overwritten or
+   cap-evicted entry and recording counted `:diagnose` effects."
+  [peers-atom peer-id entry {:keys [max-peers registry-name state-atom]}]
+  (let [effs-box (atom [])]
+    (swap! peers-atom
+           (fn [cur]
+             (let [order (or (::order (meta cur)) (vec (keys cur)))
+                   [reg' effs] (state-root/admit-bounded-peer
+                                {:entries (or cur {}) :order order}
+                                peer-id entry
+                                {:max-peers max-peers
+                                 :registry-name registry-name})]
+               (reset! effs-box effs)
+               (with-meta (:entries reg') {::order (:order reg')}))))
+    (doseq [eff @effs-box]
+      (case (:effect eff)
+        :close-peer
+        (when-let [close-fn (when (map? (:entry eff)) (:close-fn (:entry eff)))]
+          (try (close-fn) (catch :default _ nil)))
+        :diagnose
+        (when state-atom
+          (swap! state-atom update-in [:diagnostics (:reason eff)] (fnil inc 0)))
+        nil))))
 
 (defn dial-p2p-peer!
   "Dials a remote P2P candidate peer via WebRTC DataChannel (TCP/UDP/mDNS)."
@@ -4216,11 +4246,17 @@
                                                (let [my-gen (inc (long (or (get-in @p2p-peers-atom [peer-pk :generation]) 0)))]
                                                  (reset! assigned-gen my-gen)
                                                  (when p2p-peers-atom
-                                                   (swap! p2p-peers-atom assoc peer-pk (cond-> {:send-fn peer-send!
-                                                                                                :close-fn peer-close!
-                                                                                                :session-id sid
-                                                                                                :generation my-gen}
-                                                                                         https-leg? (assoc :transport "https" :relay-url @relay-base-url-atom))))
+                                                   (admit-bounded-peer-entry!
+                                                    p2p-peers-atom
+                                                    peer-pk
+                                                    (cond-> {:send-fn peer-send!
+                                                             :close-fn peer-close!
+                                                             :session-id sid
+                                                             :generation my-gen}
+                                                      https-leg? (assoc :transport "https" :relay-url @relay-base-url-atom))
+                                                    {:max-peers state-root/default-max-p2p-peers
+                                                     :registry-name :shell/p2p-peers
+                                                     :state-atom state-atom}))
                                                  (let [local-pub (or (:pubkey @state-atom) "")
                                                        bind-env (build-p2p-link-bind-envelope local-pub privkey-bytes sid)]
                                                    (peer-send! bind-env))
@@ -4395,7 +4431,13 @@
                                     (api/close! peer-node)
                                     (on-close-fn {:type :on-close})
                                     (catch :default _ nil)))]
-                (swap! ingress-peers-atom assoc peer-key peer-send!)
+                (admit-bounded-peer-entry!
+                 ingress-peers-atom
+                 peer-key
+                 {:send-fn peer-send! :close-fn peer-close!}
+                 {:max-peers state-root/default-max-ingress-peers
+                  :registry-name :shell/ingress-peers
+                  :state-atom state-atom})
                 (api/set-callbacks!
                  peer-node
                  {:on-open (fn [evt]
@@ -4428,10 +4470,16 @@
                                   (reset! bound-sender norm-sender)
                                   (reset! bound-gen my-gen)
                                   (when p2p-peers-atom
-                                    (swap! p2p-peers-atom assoc norm-sender {:send-fn peer-send!
-                                                                             :close-fn peer-close!
-                                                                             :session-id sid
-                                                                             :generation my-gen}))
+                                    (admit-bounded-peer-entry!
+                                     p2p-peers-atom
+                                     norm-sender
+                                     {:send-fn peer-send!
+                                      :close-fn peer-close!
+                                      :session-id sid
+                                      :generation my-gen}
+                                     {:max-peers state-root/default-max-p2p-peers
+                                      :registry-name :shell/p2p-peers
+                                      :state-atom state-atom}))
                                   (when state-atom
                                     (let [cmd-res (light-core/handle-command @state-atom
                                                                              {"cmd" "p2p-channel-state"
@@ -4954,7 +5002,7 @@
                                 (finish-resp! committed-res))
                               (let [sent-ingress? (boolean
                                                    (when (and ingress-peers-atom (seq @ingress-peers-atom))
-                                                     (some true? (mapv #(send-all-envelopes! % live-envs) (vals @ingress-peers-atom)))))
+                                                     (some true? (mapv #(send-all-envelopes! (if (map? %) (:send-fn %) %) live-envs) (vals @ingress-peers-atom)))))
                                     sent-val? (when currently-live?
                                                 (send-all-envelopes! (:send-fn @conn-atom) live-envs))
                                     _ (mirror-to-relay! live-envs)
@@ -5312,10 +5360,10 @@
                                                        :generation cur-gen
                                                        :now-ms (now-fn)
                                                        :active? true})
-        _ (reset! sync-atom tick-st)
-        _ (swap! state-atom assoc-in [:runtime-ctx :sync-state] tick-st)
         should-fetch? (boolean (some #(= :fetch-quorum-sync (:effect %)) tick-effs))
         sync-opts (assoc (or conn-opts {}) :identity identity)]
+    (reset! sync-atom tick-st)
+    (swap! state-atom assoc-in [:runtime-ctx :sync-state] tick-st)
     (when should-fetch?
       (maybe-sync-account-state!
        state-atom bootstrap pubkey privkey sync-opts
@@ -5333,25 +5381,24 @@
                                                                             :finalized-epoch fin-ep
                                                                             :head-epoch (:head-epoch res)
                                                                             :balance bal
-                                                                            :spendable spend})
-                                 _ (reset! sync-atom sync-st')
-                                 _ (swap! state-atom
-                                          (fn [s]
-                                            (let [tracker {:last-finalized-epoch (:last-finalized-epoch sync-st')
-                                                           :last-advanced-ms (:last-advanced-ms sync-st')
-                                                           :stalled? (:stalled? sync-st')
-                                                           :stall-started-ms (:stall-started-ms sync-st')
-                                                           :stall-duration-ms (:stall-duration-ms sync-st')}]
-                                              (cond-> (-> s
-                                                          (assoc :auto-sync-stall-tracker tracker
-                                                                 :auto-sync-last-error (:last-error sync-st'))
-                                                          (assoc-in [:runtime-ctx :sync-state] sync-st'))
-                                                (:stalled? sync-st')
-                                                (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
-                                                    (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0)))))))
-                                 st @state-atom]
+                                                                            :spendable spend})]
+                             (reset! sync-atom sync-st')
+                             (swap! state-atom
+                                    (fn [s]
+                                      (let [tracker {:last-finalized-epoch (:last-finalized-epoch sync-st')
+                                                     :last-advanced-ms (:last-advanced-ms sync-st')
+                                                     :stalled? (:stalled? sync-st')
+                                                     :stall-started-ms (:stall-started-ms sync-st')
+                                                     :stall-duration-ms (:stall-duration-ms sync-st')}]
+                                        (cond-> (-> s
+                                                    (assoc :auto-sync-stall-tracker tracker
+                                                           :auto-sync-last-error (:last-error sync-st'))
+                                                    (assoc-in [:runtime-ctx :sync-state] sync-st'))
+                                          (:stalled? sync-st')
+                                          (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
+                                              (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0)))))))
                              (when state-file
-                               (try (save-light-state-async! state-file st) (catch :default _ nil)))
+                               (try (save-light-state-async! state-file @state-atom) (catch :default _ nil)))
                              (doseq [eff effs]
                                (case (:effect eff)
                                  :diagnose
@@ -6108,19 +6155,36 @@
                                                                :stall-threshold-ms (or (:stall-threshold-ms opts)
                                                                                        sync-core/default-stall-threshold-ms)
                                                                :enabled? (boolean (:auto-sync? opts true))}))
-                   _ (swap! state-atom assoc
-                            :mdns-hostname mdns-host
-                            :lan-ip lan-ip
-                            :default-p2p-candidates default-cands
-                            :runtime-ctx {:runtime :nodejs
-                                          :lock-state lock-state
-                                          :sync-state @sync-atom})
+                   _ (do
+                       (swap! state-atom assoc
+                              :mdns-hostname mdns-host
+                              :lan-ip lan-ip
+                              :default-p2p-candidates default-cands
+                              :runtime-ctx {:runtime :nodejs
+                                            :lock-state lock-state
+                                            :sync-state @sync-atom})
+                       nil)
                    mdns-svc (try (mdns/start-mdns-service! {:initial-hosts {mdns-host lan-ip}}) (catch :default _ nil))
                    mdns-atom (or mdns-svc (atom (mdns/init-mdns-table)))
                    p2p-peers-atom (atom {})
                    ingress-peers-atom (atom {})
+                   state-root-atom (atom
+                                    (reduce (fn [r spec]
+                                              (first (state-root/register-resource-registry r spec)))
+                                            (state-root/register-persistence-sanitizer
+                                             (state-root/init-state-root {:node-id (:pubkey-hex identity) :runtime :light-node})
+                                             state-root/sanitize-state-root-for-persistence)
+                                            [{:registry/name :shell/p2p-peers
+                                              :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :oldest}
+                                              :registry/reaper {:on-close true :on-overwrite true}
+                                              :registry/destroy! (fn [entry] (when-let [cf (:close-fn entry)] (try (cf) (catch :default _ nil))))}
+                                             {:registry/name :shell/ingress-peers
+                                              :registry/bound {:max-entries state-root/default-max-ingress-peers :max-bytes nil :eviction :oldest}
+                                              :registry/reaper {:on-close true :on-overwrite true}
+                                              :registry/destroy! (fn [entry] (when-let [cf (when (map? entry) (:close-fn entry))] (try (cf) (catch :default _ nil))))}]))
                    conn-opts (assoc opts
                                     :state-atom state-atom
+                                    :state-root-atom state-root-atom
                                     :conn-atom conn-atom
                                     :sync-atom sync-atom
                                     :event-out event-out
@@ -6133,6 +6197,7 @@
                    _ (reset! conn-opts-atom conn-opts)
                    ingress-listener (start-ingress-tcp-listener! identity conn-opts)
                    ctx {:state-atom state-atom
+                        :state-root-atom state-root-atom
                         :conn-atom conn-atom
                         :events-out events-out
                         :state-file state-file
@@ -6149,6 +6214,12 @@
                                (when-let [su @stop-updater-atom] (try (su) (catch :default _ nil)))
                                (when @maint-timer (try (js/clearInterval @maint-timer) (catch :default _ nil)))
                                (when mdns-svc (try (mdns/stop-mdns-service! mdns-svc) (catch :default _ nil)))
+                               (doseq [[_ entry] @p2p-peers-atom]
+                                 (when-let [cf (:close-fn entry)] (try (cf) (catch :default _ nil))))
+                               (reset! p2p-peers-atom {})
+                               (doseq [[_ entry] @ingress-peers-atom]
+                                 (when-let [cf (when (map? entry) (:close-fn entry))] (try (cf) (catch :default _ nil))))
+                               (reset! ingress-peers-atom {})
                                (when-let [stop-fn (:stop! ingress-listener)]
                                  (try (stop-fn) (catch :default _ nil)))
                                (when-let [stop-ctrl (:stop! ctrl-svc)]

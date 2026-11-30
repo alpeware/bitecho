@@ -20,6 +20,7 @@
             [bitecho.d53-bip025-cache-persistence-telemetry-test]
             [bitecho.d54-bip024-circles-on-subnets-test]
             [bitecho.d55-bip028-phase1-state-root-test]
+            [bitecho.d56-bip028-phase2-shells-test]
             [bitecho.economy.account-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
@@ -89,6 +90,7 @@
              'bitecho.d53-bip025-cache-persistence-telemetry-test
              'bitecho.d54-bip024-circles-on-subnets-test
              'bitecho.d55-bip028-phase1-state-root-test
+             'bitecho.d56-bip028-phase2-shells-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

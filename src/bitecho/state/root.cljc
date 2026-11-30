@@ -26,6 +26,91 @@
   "Default hard cap on in-flight mesh chunk handlers."
   256)
 
+(def default-max-ingress-peers
+  "Default hard cap on concurrent light-node ingress peer connections."
+  128)
+
+(def default-max-p2p-peers
+  "Default hard cap on concurrent light-node / browser P2P peer connections."
+  128)
+
+(defn utf8-byte-length
+  "Returns the exact UTF-8 encoded byte length of string `s` across JVM, Node, and Browser
+   (never UTF-16 code-unit count, closing Axiom BIP-028 Phase 1 SMTP flag)."
+  [s]
+  (let [s-str (if (nil? s) "" (str s))]
+    #?(:clj (alength (.getBytes s-str java.nio.charset.StandardCharsets/UTF_8))
+       :cljs (if (exists? js/TextEncoder)
+               (.-length (.encode (js/TextEncoder.) s-str))
+               (.-byteLength (.from js/Buffer s-str "utf8"))))))
+
+(defn init-bounded-peer-registry
+  "Creates an empty pure bounded peer registry `{:entries {} :order []}`."
+  []
+  {:entries {}
+   :order []})
+
+(defn admit-bounded-peer
+  "BIP-028 Phase 2: Purely admits `peer-id` -> `entry` into bounded peer registry `reg`
+   enforcing `:max-peers`.
+   - If `peer-id` already exists, replaces it and emits `:close-peer` (`:peer-overwritten`)
+     + counted `:diagnose` (`:peer-registry-overwritten`) so old handles are never leaked.
+   - If `reg` is at `:max-peers`, evicts the oldest peer and emits `:close-peer`
+     (`:peer-cap-evicted`) + counted `:diagnose` (`:peer-registry-cap-evicted`).
+   Returns `[new-reg effects]`."
+  ([reg peer-id entry]
+   (admit-bounded-peer reg peer-id entry nil))
+  ([reg peer-id entry opts]
+   (let [max-peers (max 1 (long (or (:max-peers opts) default-max-p2p-peers)))
+         reg-name (or (:registry-name opts) :shell/peers)
+         entries (or (:entries reg) {})
+         order (vec (or (:order reg) []))]
+     (if (contains? entries peer-id)
+       (let [old-entry (get entries peer-id)
+             order' (conj (filterv #(not= % peer-id) order) peer-id)]
+         [{:entries (assoc entries peer-id entry)
+           :order order'}
+          [{:effect :close-peer
+            :peer-id peer-id
+            :entry old-entry
+            :reason :peer-overwritten}
+           {:effect :diagnose
+            :reason :peer-registry-overwritten
+            :registry-name reg-name
+            :peer-id peer-id}]])
+       (if (>= (count entries) max-peers)
+         (let [evicted-id (first order)
+               evicted-entry (get entries evicted-id)
+               entries' (-> entries
+                            (dissoc evicted-id)
+                            (assoc peer-id entry))
+               order' (conj (vec (rest order)) peer-id)]
+           [{:entries entries'
+             :order order'}
+            [{:effect :close-peer
+              :peer-id evicted-id
+              :entry evicted-entry
+              :reason :peer-cap-evicted}
+             {:effect :diagnose
+              :reason :peer-registry-cap-evicted
+              :registry-name reg-name
+              :peer-id evicted-id
+              :cap max-peers}]])
+         [{:entries (assoc entries peer-id entry)
+           :order (conj order peer-id)}
+          []])))))
+
+(defn remove-bounded-peer
+  "Purely removes `peer-id` from bounded peer registry `reg`.
+   Returns `[new-reg removed-entry]`."
+  [reg peer-id]
+  (let [entries (or (:entries reg) {})
+        order (vec (or (:order reg) []))
+        old-entry (get entries peer-id)]
+    [{:entries (dissoc entries peer-id)
+      :order (filterv #(not= % peer-id) order)}
+     old-entry]))
+
 (def forbidden-persistence-keys
   "Keys that MUST NEVER survive persistence sanitization (runtime liveness, sockets, secrets)."
   #{:connected?

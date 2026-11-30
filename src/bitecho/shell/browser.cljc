@@ -15,6 +15,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-node]
+            [bitecho.state.root :as state-root]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
 
@@ -1038,25 +1039,27 @@
 
 (defn sanitize-state-for-persistence
   "Sanitizes browser/light-node state recursively before storage in IndexedDB/disk using
-   allowlist-only structural persistence (`allowed-persistence-key?`) at every nesting depth per Rule 4."
+   BIP-028 `state-root/sanitize-state-root-for-persistence` plus allowlist-only structural
+   persistence (`allowed-persistence-key?`) at every nesting depth per Rule 4."
   [state]
-  (letfn [(sanitize-val [v]
-            (cond
-              (map? v)
-              (into (empty v)
-                    (keep (fn [[k sub-v]]
-                            (when (allowed-persistence-key? k)
-                              [k (sanitize-val sub-v)])))
-                    v)
-              (vector? v)
-              (mapv sanitize-val v)
-              (set? v)
-              (into #{} (map sanitize-val v))
-              (seq? v)
-              (mapv sanitize-val v)
-              :else v))]
-    (when (map? state)
-      (sanitize-val state))))
+  (let [state (if (map? state) (state-root/sanitize-state-root-for-persistence state) state)]
+    (letfn [(sanitize-val [v]
+              (cond
+                (map? v)
+                (into (empty v)
+                      (keep (fn [[k sub-v]]
+                              (when (allowed-persistence-key? k)
+                                [k (sanitize-val sub-v)])))
+                      v)
+                (vector? v)
+                (mapv sanitize-val v)
+                (set? v)
+                (into #{} (map sanitize-val v))
+                (seq? v)
+                (mapv sanitize-val v)
+                :else v))]
+      (when (map? state)
+        (sanitize-val state)))))
 
 (defn prune-ghost-sessions
   "Filters out ghost sessions (sessions missing required ephemeral/session keys)

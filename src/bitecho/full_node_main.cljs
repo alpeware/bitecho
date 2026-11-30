@@ -268,9 +268,9 @@
                    disk (try
                           (let [dir (or state-dir ".")
                                 stfs (.statfsSync node-fs dir)
-                                bsize (double (or (.-bsize stfs) 0))
-                                bavail (double (or (.-bavail stfs) 0))
-                                blocks (double (or (.-blocks stfs) 0))]
+                                bsize (double (or (gobj/get stfs "bsize") 0))
+                                bavail (double (or (gobj/get stfs "bavail") 0))
+                                blocks (double (or (gobj/get stfs "blocks") 0))]
                             {:free_bytes (long (* bavail bsize))
                              :total_bytes (long (* blocks bsize))})
                           (catch :default _ {:free_bytes nil :total_bytes nil}))
@@ -3456,7 +3456,9 @@
                  (.on sock "data"
                       (fn [chunk]
                         (let [chunk-str (.toString chunk "utf8")
-                              bound-res (state-root/check-smtp-line-buffer-bound (count @buf-atom) (count chunk-str))]
+                              bound-res (state-root/check-smtp-line-buffer-bound
+                                         (state-root/utf8-byte-length @buf-atom)
+                                         (state-root/utf8-byte-length chunk-str))]
                           (if-not (:ok? bound-res)
                             (do
                               (doseq [eff (:effects bound-res)]
@@ -3676,7 +3678,9 @@
                                         wst')))
                              (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs)))]
         (try
-          (let [safe-state (core-mesh/strip-unserializable-state st-to-save)]
+          (let [safe-state (-> st-to-save
+                               core-mesh/strip-unserializable-state
+                               state-root/sanitize-state-root-for-persistence)]
             (encode-snapshot-chunked-async!
              safe-state
              {:slice-budget-ms 4
@@ -3766,7 +3770,9 @@
                    true)
                  (let [fname (snap/snapshot-filename nid curr-fin-ep)
                        dest-path (.join node-path state-dir fname)
-                       safe-state (core-mesh/strip-unserializable-state state)
+                       safe-state (-> state
+                                      core-mesh/strip-unserializable-state
+                                      state-root/sanitize-state-root-for-persistence)
                        deadline-ms (+ now-ms snap/default-shutdown-flush-deadline-ms)]
                    (encode-snapshot-chunked-async!
                     safe-state
@@ -3927,15 +3933,20 @@
                                               {:type :send-failed :error (or (.-message e) "send-failed")})
                       nil))
                   (when-let [node (:node conn)]
-                    (when (= :established (try (api/get-state node) (catch :default _ nil)))
-                      (try
-                        (api/send! node wire-bytes cid)
-                        (when msg-id
-                          (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id msg-id}))
-                        (catch :default e
-                          (apply-mesh-conn-event! agent-conns pk
-                                                  {:type :send-failed :error (or (.-message e) "send-failed")})
-                          nil))))))))))
+                    (let [dc-st (try (api/get-state node) (catch :default _ nil))]
+                      (if (= :established dc-st)
+                        (try
+                          (api/send! node wire-bytes cid)
+                          (when msg-id
+                            (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id msg-id}))
+                          (catch :default e
+                            (apply-mesh-conn-event! agent-conns pk
+                                                    {:type :send-failed :error (or (.-message e) "send-failed")})
+                            nil))
+                        (apply-mesh-conn-event! agent-conns pk
+                                                {:type :send-failed
+                                                 :reason :agent-gossip-send-not-established
+                                                 :error (str "not-established:" (or dc-st "nil"))}))))))))))
       (doseq [[pk _] @agent-conns
               :when (not= pk exclude-sender)]
         (apply-mesh-conn-event! agent-conns pk
@@ -5876,31 +5887,31 @@
                                      [{:registry/name :shell/http-waiters
                                        :registry/bound {:max-entries state-root/default-max-waiters :max-bytes nil :eviction :reject-503}
                                        :registry/reaper {:timeout-ms 30000 :on-close true}
-                                       :registry/destroy! :clear-timeout-and-end-res}
+                                       :registry/destroy! (fn [wake-fn] (when (fn? wake-fn) (try (wake-fn) (catch :default _ nil))))}
                                       {:registry/name :shell/http-passthrough
                                        :registry/bound {:max-entries 256 :max-bytes nil :eviction :drain-oldest}
                                        :registry/reaper {:drain-timeout-ms 5000}
-                                       :registry/destroy! :force-destroy-both!}
+                                       :registry/destroy! (fn [destroy-fn] (when (fn? destroy-fn) (try (destroy-fn) (catch :default _ nil))))}
                                       {:registry/name :shell/mesh-agent-conns
                                        :registry/bound {:max-entries state-root/default-max-agent-conns :max-bytes nil :eviction :oldest-idle}
                                        :registry/reaper {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
-                                       :registry/destroy! :api-close!}
+                                       :registry/destroy! (fn [conn] (when-let [n (:node conn)] (try (api/close! n) (catch :default _ nil))))}
                                       {:registry/name :shell/mesh-peer-ice-pwds
                                        :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
                                        :registry/reaper {:on-insert-evict true}
-                                       :registry/destroy! :dissoc-owner-and-pwd}
+                                       :registry/destroy! (fn [m k] (dissoc m k))}
                                       {:registry/name :shell/mesh-chunk-handlers
                                        :registry/bound {:max-entries state-root/default-max-chunk-handlers :max-bytes nil :eviction :timeout}
                                        :registry/reaper {:timeout-ms 15000}
-                                       :registry/destroy! :clear-timer-and-dissoc}
+                                       :registry/destroy! (fn [h] (when-let [t (:timer h)] (try (js/clearTimeout t) (catch :default _ nil))))}
                                       {:registry/name :shell/smtp-line-buffer
                                        :registry/bound {:max-entries nil :max-bytes state-root/default-max-smtp-line-bytes :eviction :destroy-socket}
                                        :registry/reaper {:socket-timeout-ms 30000}
-                                       :registry/destroy! :sock-destroy}
+                                       :registry/destroy! (fn [^js s] (when s (try (.destroy s) (catch :default _ nil))))}
                                       {:registry/name :shell/persistence-writers
                                        :registry/bound {:max-entries 16 :max-bytes nil :eviction :coalesce}
                                        :registry/reaper {:on-flush-complete true}
-                                       :registry/destroy! :abort-and-unlink-tmp}]))
+                                       :registry/destroy! (fn [tmp-path] (when tmp-path (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))))}]))
             rt-atom (atom nil)
             rt {:config config
                 :node-id node-id

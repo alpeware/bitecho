@@ -21,6 +21,7 @@
             [bitecho.light-node.core :as light-core]
             [bitecho.net.relay-pool :as relay-pool]
             [bitecho.shell.browser :as browser]
+            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.storage.chunk-fetch :as chunk-fetch]
@@ -702,6 +703,23 @@
                           :chat-history []
                           :active-channels {}
                           :p2p-channels {}
+                          :state-root
+                          (reduce (fn [r spec]
+                                    (first (state-root/register-resource-registry r spec)))
+                                  (state-root/register-persistence-sanitizer
+                                   (state-root/init-state-root {:node-id (or (:pubkey light-st) "browser") :runtime :browser})
+                                   browser/sanitize-state-for-persistence)
+                                  [{:registry/name :shell/p2p-channels
+                                    :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :oldest}
+                                    :registry/reaper {:on-close true :on-overwrite true}
+                                    :registry/destroy! (fn [entry]
+                                                         (when-let [^js ch (:channel entry)]
+                                                           (try (.close ch) (catch :default _ nil))))}
+                                   {:registry/name :shell/active-channels
+                                    :registry/bound {:max-entries 32 :max-bytes nil :eviction :reconnect-reset}
+                                    :registry/reaper {:on-reconnect true}
+                                    :registry/destroy! (fn [^js ch]
+                                                         (when ch (try (.close ch) (catch :default _ nil))))}])
                           :sessions {}
                           :inbox []
                           :outbox []
@@ -1444,12 +1462,32 @@
                         :channel-label "bitecho-p2p"
                         :on-open
                         (fn [{:keys [channel]}]
-                          (let [my-gen (inc (long (or (get-in @node-atom [:p2p-channels peer-pk :generation]) 0)))]
-                            (swap! node-atom assoc-in [:p2p-channels peer-pk]
-                                   {:channel channel
-                                    :conn-atom p2p-conn-atom
-                                    :session-id sid
-                                    :generation my-gen})
+                          (let [my-gen (inc (long (or (get-in @node-atom [:p2p-channels peer-pk :generation]) 0)))
+                                new-entry {:channel channel
+                                           :conn-atom p2p-conn-atom
+                                           :session-id sid
+                                           :generation my-gen}
+                                effs-box (atom [])]
+                            (swap! node-atom
+                                   (fn [st]
+                                     (let [cur (or (:p2p-channels st) {})
+                                           order (or (::p2p-order (meta cur)) (vec (keys cur)))
+                                           [reg' effs] (state-root/admit-bounded-peer
+                                                        {:entries cur :order order}
+                                                        peer-pk
+                                                        new-entry
+                                                        {:max-peers state-root/default-max-p2p-peers
+                                                         :registry-name :shell/p2p-channels})]
+                                       (reset! effs-box effs)
+                                       (assoc st :p2p-channels (with-meta (:entries reg') {::p2p-order (:order reg')})))))
+                            (doseq [eff @effs-box]
+                              (case (:effect eff)
+                                :close-peer
+                                (when-let [^js old-ch (get-in eff [:entry :channel])]
+                                  (try (.close old-ch) (catch :default _ nil)))
+                                :diagnose
+                                (swap! node-atom update-in [:light-state :diagnostics (:reason eff)] (fnil inc 0))
+                                nil))
                             (try
                               (.addEventListener channel "close"
                                                  (fn [_]

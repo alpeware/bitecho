@@ -45,6 +45,7 @@
             [bitecho.d54-bip024-circles-on-subnets-test]
             [bitecho.d54-bip024-integration-test]
             [bitecho.d55-bip028-phase1-state-root-test]
+            [bitecho.d56-bip028-phase2-shells-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]
