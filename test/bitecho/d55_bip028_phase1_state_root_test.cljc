@@ -158,4 +158,42 @@
          (is (str/includes? src "state-root/check-smtp-line-buffer-bound")
              "SMTP socket line buffer must enforce hard byte cap")
          (is (str/includes? src "peer-https-agent")
-             "Outbound node-https must use bounded https.Agent (not unbounded globalAgent)")))))
+             "Outbound node-https must use bounded https.Agent (not unbounded globalAgent)")))
+     (testing "BIP-028 Phase 1 passthrough V8 Context leak guards (ns1 SIGUSR2 heap snapshot root cause)"
+       (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))]
+         (is (not (str/includes? src "_ (swap! passthrough-registry-atom"))
+             "splice-sockets! must NEVER bind (swap! passthrough-registry-atom ...) to `_` in a let binding (V8 shared Context chains every overlapping pair since boot)")
+         (is (not (str/includes? src "_ (swap! relay-atom"))
+             "relay handlers must NEVER bind (swap! relay-atom ...) to `_` in a let binding with long-lived waiter closures")
+         (is (str/includes? src "(defn- attach-idle-timeout!")
+             "handle-passthrough-socket! must extract attach-idle-timeout! to a top-level fn so timeout closures never capture buf/u8 in a shared V8 Context")
+         (is (not (str/includes? src "(.setTimeout bsock 120000"))
+             "handle-passthrough-socket! must not allocate inline bsock .setTimeout closures inside the buf/u8 let scope")
+         (is (str/includes? src "(.removeAllListeners client-sock)")
+             "cleanup-pair! must remove all listeners from destroyed passthrough client sockets")
+         (is (str/includes? src "(.removeAllListeners backend-sock)")
+             "cleanup-pair! must remove all listeners from destroyed passthrough backend sockets")))))
+
+#?(:cljs
+   (deftest test-bip028-phase1-no-transitive-registry-chain-retention
+     (testing "Registering pair cleanup fns in a registry atom outside let bindings prevents transitive retention chains"
+       (let [reg (atom {:next-id 0 :active-pairs {}})
+             make-pair! (fn [pair-id payload-bytes]
+                          (let [buf (js/Uint8Array. payload-bytes)
+                                cleanup! (fn []
+                                           (swap! reg update :active-pairs dissoc pair-id)
+                                           (.-byteLength buf))]
+                            ;; Side-effect in body (NOT `_ (swap! ...)` in let bindings)
+                            (swap! reg assoc-in [:active-pairs pair-id] cleanup!)
+                            cleanup!))
+             ;; Keep pair-0 alive across 100 overlapping short-lived pairs
+             close-0! (make-pair! "pt-0" 1024)]
+         (dotimes [i 100]
+           (let [c! (make-pair! (str "pt-" (inc i)) 65536)]
+             (c!)))
+         (is (= 1 (count (:active-pairs @reg)))
+             "Only the still-active pair-0 should remain in :active-pairs")
+         (is (contains? (:active-pairs @reg) "pt-0"))
+         (close-0!)
+         (is (empty? (:active-pairs @reg))
+             "All pairs cleaned up cleanly")))))

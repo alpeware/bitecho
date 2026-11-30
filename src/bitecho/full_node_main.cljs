@@ -2337,6 +2337,18 @@
             (swap! ra update-in [:diagnostics :relay-forward-unrecognized-envelope] (fnil inc 0)))))
       (catch :default _ nil))))
 
+(defn- reduce-relay-atom!
+  "Applies `relay/reduce-relay` to `relay-atom` and returns the reducer result map
+   without retaining the full `@relay-atom` snapshot in any caller `let` Context."
+  [relay-atom ev]
+  (let [res-box (atom nil)]
+    (swap! relay-atom
+           (fn [st]
+             (let [r (relay/reduce-relay st ev)]
+               (reset! res-box r)
+               (:state r))))
+    @res-box))
+
 (defn- handle-relay-endpoint!
   [req res rt relay-atom waiters-atom clean-path query-str method]
   (cond
@@ -2365,13 +2377,7 @@
                            :else (buf->u8 body-buf))
                          (catch :default _ (buf->u8 body-buf)))
                    now-ms (.now js/Date)
-                   res-box (atom nil)
-                   _ (swap! relay-atom
-                            (fn [st]
-                              (let [r (relay/reduce-relay st {:type :relay-submit :envelope env :now-ms now-ms})]
-                                (reset! res-box r)
-                                (:state r))))
-                   r @res-box]
+                   r (reduce-relay-atom! relay-atom {:type :relay-submit :envelope env :now-ms now-ms})]
                (if (:ok? r)
                  (do
                    (maybe-ingest-artifact-envelope! rt env now-ms)
@@ -2390,153 +2396,149 @@
                    (send-json! res status (:response r))))))))))
 
     (and (contains? #{"GET" "POST"} method) (= clean-path "/relay/v1/poll"))
-    (let [_ (swap! poll-telemetry-atom update :poll-count (fnil inc 0))
-          _ (sample-node-runtime-telemetry! (or (:node-id rt) "infra") (count @waiters-atom))
-          remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
-          [def-st def-dec _] (defense/evaluate-request
-                              @defense-state-atom
-                              {:source-id remote-ip
-                               :traffic-class :unauthenticated-ingress
-                               :authenticated? false
-                               :route "/relay/v1/poll"
-                               :now-ms (.now js/Date)})
-          _ (reset! defense-state-atom def-st)
-          process-poll!
-          (fn [body-buf exceeded?]
-            (if (contains? #{:ban :drop} (:action def-dec))
-              (send-json! res 429 {:ok false :error "rate-limited" :action (name (:action def-dec))})
-              (if exceeded?
-                (send-json! res 413 {:ok false :error "payload-too-large"})
-                (let [body-json (when (and body-buf (pos? (.-length body-buf)))
-                                  (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
-                      qparams (core-infra/parse-query-params query-str)
-                      pubkey (or (get body-json "pubkey") (get qparams "pubkey") (get-header req "x-bitecho-pubkey"))
-                      parse-int (fn [v d] (let [n (js/parseInt (str (or v d)) 10)] (long (if (js/isNaN n) d n))))
-                      since-seq (parse-int (or (get body-json "since_seq") (get body-json "since-seq")
-                                               (get qparams "since_seq") (get qparams "since-seq")
-                                               (get-header req "x-bitecho-since-seq")) 0)
-                      since-bseq (parse-int (or (get body-json "since_broadcast_seq") (get body-json "since-broadcast-seq")
-                                                (get qparams "since_broadcast_seq") (get qparams "since-broadcast-seq")
-                                                (get-header req "x-bitecho-since-broadcast-seq")) 0)
-                      ts-ms (parse-int (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
-                                           (get body-json "ts") (get-header req "x-bitecho-timestamp-ms")) 0)
-                      nonce (or (get body-json "nonce") (get-header req "x-bitecho-nonce"))
-                      sig (or (get body-json "signature") (get body-json "sig") (get-header req "x-bitecho-signature"))
-                      raw-wait (or (get body-json "wait_ms") (get body-json "wait-ms")
-                                   (get body-json "timeout_ms") (get body-json "timeout-ms")
-                                   (get qparams "wait_ms") (get qparams "wait-ms")
-                                   (get qparams "timeout_ms") (get qparams "timeout-ms")
-                                   (get-header req "x-bitecho-wait-ms"))
-                      wait-ms (min 25000 (max 0 (parse-int raw-wait 0)))
-                      raw-subs (or (get body-json "subnets") (get qparams "subnets") (get-header req "x-bitecho-subnets"))
-                      subs (cond
-                             (coll? raw-subs) (mapv (comp str/trim str) raw-subs)
-                             (and (string? raw-subs) (not (str/blank? raw-subs))) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
-                             :else nil)
-                      sub-filter-set (when (seq subs) (set subs))
-                      now-ms (.now js/Date)
-                      poll-ev (cond-> {:type :relay-poll
-                                       :pubkey pubkey
-                                       :since-seq since-seq
-                                       :since-broadcast-seq since-bseq
-                                       :timestamp-ms ts-ms
-                                       :nonce nonce
-                                       :signature sig
-                                       :now-ms now-ms}
-                                (seq subs) (assoc :subnets subs))
-                      r-box (atom nil)
-                      _ (swap! relay-atom
-                               (fn [st]
-                                 (let [r (relay/reduce-relay st poll-ev)]
-                                   (reset! r-box r)
-                                   (:state r))))
-                      r @r-box]
-                  (if-not (:ok? r)
-                    (send-json! res 403 (:response r))
-                    (let [msgs (get-in r [:response "messages"] [])
-                          bcasts (get-in r [:response "broadcasts"] [])
-                          norm-pk (get-in r [:response "pubkey"])]
-                      (if (and (pos? wait-ms) (empty? msgs) (empty? bcasts) norm-pk)
-                        (let [finished? (atom false)
-                              timer-id (atom nil)
-                              finish! (fn []
-                                        (when (compare-and-set! finished? false true)
-                                          (when @timer-id (js/clearTimeout @timer-id))
-                                          (let [st @relay-atom
-                                                cutoff (- (.now js/Date) (long (get st :ttl-ms 86400000)))
-                                                max-inbox-seq (long (get-in st [:inbox-seqs norm-pk] 0))
-                                                max-bcast-seq (long (get st :next-broadcast-seq 0))
-                                                eff-since-seq (if (> since-seq max-inbox-seq) 0 since-seq)
-                                                eff-since-bseq (if (> since-bseq max-bcast-seq) 0 since-bseq)
-                                                fresh-m (filterv #(and (> (long (:relay-seq %)) eff-since-seq)
-                                                                       (>= (long (:received-at % 0)) cutoff))
-                                                                 (get-in st [:inboxes norm-pk] []))
-                                                retained-b (filterv #(>= (long (:received-at % 0)) cutoff)
-                                                                    (get st :broadcasts []))
-                                                min-avail-bseq (if (seq retained-b)
-                                                                 (long (apply min (map :broadcast-seq retained-b)))
-                                                                 (if (pos? max-bcast-seq) (inc max-bcast-seq) 0))
-                                                all-b (filterv #(> (long (:broadcast-seq %)) eff-since-bseq)
-                                                               retained-b)
-                                                max-bseq (if (seq all-b)
-                                                           (apply max (map :broadcast-seq all-b))
-                                                           eff-since-bseq)
-                                                fresh-b (if sub-filter-set
-                                                          (filterv (fn [e]
-                                                                     (let [esub (str (or (:subnet-id e) (:subnet_id e) (get e "subnet_id") "global"))]
-                                                                       (or (contains? sub-filter-set esub)
-                                                                           (contains? sub-filter-set "*"))))
-                                                                   all-b)
-                                                          all-b)]
-                                            (when-not (.-writableEnded res)
-                                              (send-json! res 200 {"ok" true
-                                                                   "pubkey" norm-pk
-                                                                   "relay_id" (str (or (:relay-id st) "relay-default"))
-                                                                   "messages" fresh-m
-                                                                   "broadcasts" fresh-b
-                                                                   "last_broadcast_seq" max-bseq
-                                                                   "min_available_broadcast_seq" min-avail-bseq})))))
-                              wake-fn (let [self-ref (atom nil)]
-                                        (letfn [(do-wake []
-                                                  (let [f @self-ref]
-                                                    (swap! waiters-atom
-                                                           (fn [m]
-                                                             (let [m1 (if-let [s (get m norm-pk)]
-                                                                        (let [s' (disj s f)]
-                                                                          (if (empty? s') (dissoc m norm-pk) (assoc m norm-pk s')))
-                                                                        m)
-                                                                   m2 (if-let [s (get m1 :broadcast)]
-                                                                        (let [s' (disj s f)]
-                                                                          (if (empty? s') (dissoc m1 :broadcast) (assoc m1 :broadcast s')))
-                                                                        m1)]
-                                                               m2))))
-                                                  (try (.removeListener req "close" do-wake) (catch :default _ nil))
-                                                  (finish!))]
-                                          (reset! self-ref do-wake)
-                                          do-wake))
-                              [_ admitted? w-effs]
-                              (state-root/admit-bounded-waiter
-                               (reduce-kv (fn [acc k s]
-                                            (if (= k :broadcast) acc (assoc acc k (into {} (map-indexed vector s)))))
-                                          {}
-                                          @waiters-atom)
-                               norm-pk
-                               (str (random-uuid))
-                               wake-fn)]
-                          (if-not admitted?
-                            (do
-                              (when (:shell-atom rt)
-                                (doseq [eff w-effs]
-                                  (swap! (:shell-atom rt) core-infra/record-shell-diagnostic eff)))
-                              (send-json! res 503 {:ok false :error "http-waiter-cap-exceeded"}))
-                            (do
-                              (swap! waiters-atom #(-> % (update norm-pk (fnil conj #{}) wake-fn) (update :broadcast (fnil conj #{}) wake-fn)))
-                              (reset! timer-id (js/setTimeout wake-fn wait-ms))
-                              (.on req "close" wake-fn))))
-                        (send-json! res 200 (:response r)))))))))]
-      (if (= method "POST")
-        (read-req-body-bounded! req 65536 process-poll!)
-        (process-poll! nil false)))
+    (do
+      (swap! poll-telemetry-atom update :poll-count (fnil inc 0))
+      (sample-node-runtime-telemetry! (or (:node-id rt) "infra") (count @waiters-atom))
+      (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
+            def-action (let [[def-st def-dec _] (defense/evaluate-request
+                                                 @defense-state-atom
+                                                 {:source-id remote-ip
+                                                  :traffic-class :unauthenticated-ingress
+                                                  :authenticated? false
+                                                  :route "/relay/v1/poll"
+                                                  :now-ms (.now js/Date)})]
+                         (reset! defense-state-atom def-st)
+                         (:action def-dec))
+            process-poll!
+            (fn [body-buf exceeded?]
+              (if (contains? #{:ban :drop} def-action)
+                (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
+                (if exceeded?
+                  (send-json! res 413 {:ok false :error "payload-too-large"})
+                  (let [body-json (when (and body-buf (pos? (.-length body-buf)))
+                                    (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
+                        qparams (core-infra/parse-query-params query-str)
+                        pubkey (or (get body-json "pubkey") (get qparams "pubkey") (get-header req "x-bitecho-pubkey"))
+                        parse-int (fn [v d] (let [n (js/parseInt (str (or v d)) 10)] (long (if (js/isNaN n) d n))))
+                        since-seq (parse-int (or (get body-json "since_seq") (get body-json "since-seq")
+                                                 (get qparams "since_seq") (get qparams "since-seq")
+                                                 (get-header req "x-bitecho-since-seq")) 0)
+                        since-bseq (parse-int (or (get body-json "since_broadcast_seq") (get body-json "since-broadcast-seq")
+                                                  (get qparams "since_broadcast_seq") (get qparams "since-broadcast-seq")
+                                                  (get-header req "x-bitecho-since-broadcast-seq")) 0)
+                        ts-ms (parse-int (or (get body-json "timestamp_ms") (get body-json "timestamp-ms")
+                                             (get body-json "ts") (get-header req "x-bitecho-timestamp-ms")) 0)
+                        nonce (or (get body-json "nonce") (get-header req "x-bitecho-nonce"))
+                        sig (or (get body-json "signature") (get body-json "sig") (get-header req "x-bitecho-signature"))
+                        raw-wait (or (get body-json "wait_ms") (get body-json "wait-ms")
+                                     (get body-json "timeout_ms") (get body-json "timeout-ms")
+                                     (get qparams "wait_ms") (get qparams "wait-ms")
+                                     (get qparams "timeout_ms") (get qparams "timeout-ms")
+                                     (get-header req "x-bitecho-wait-ms"))
+                        wait-ms (min 25000 (max 0 (parse-int raw-wait 0)))
+                        raw-subs (or (get body-json "subnets") (get qparams "subnets") (get-header req "x-bitecho-subnets"))
+                        subs (cond
+                               (coll? raw-subs) (mapv (comp str/trim str) raw-subs)
+                               (and (string? raw-subs) (not (str/blank? raw-subs))) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
+                               :else nil)
+                        sub-filter-set (when (seq subs) (set subs))
+                        now-ms (.now js/Date)
+                        poll-ev (cond-> {:type :relay-poll
+                                         :pubkey pubkey
+                                         :since-seq since-seq
+                                         :since-broadcast-seq since-bseq
+                                         :timestamp-ms ts-ms
+                                         :nonce nonce
+                                         :signature sig
+                                         :now-ms now-ms}
+                                  (seq subs) (assoc :subnets subs))
+                        r (reduce-relay-atom! relay-atom poll-ev)]
+                    (if-not (:ok? r)
+                      (send-json! res 403 (:response r))
+                      (let [msgs (get-in r [:response "messages"] [])
+                            bcasts (get-in r [:response "broadcasts"] [])
+                            norm-pk (get-in r [:response "pubkey"])]
+                        (if (and (pos? wait-ms) (empty? msgs) (empty? bcasts) norm-pk)
+                          (let [finished? (atom false)
+                                timer-id (atom nil)
+                                finish! (fn []
+                                          (when (compare-and-set! finished? false true)
+                                            (when @timer-id (js/clearTimeout @timer-id))
+                                            (let [st @relay-atom
+                                                  cutoff (- (.now js/Date) (long (get st :ttl-ms 86400000)))
+                                                  max-inbox-seq (long (get-in st [:inbox-seqs norm-pk] 0))
+                                                  max-bcast-seq (long (get st :next-broadcast-seq 0))
+                                                  eff-since-seq (if (> since-seq max-inbox-seq) 0 since-seq)
+                                                  eff-since-bseq (if (> since-bseq max-bcast-seq) 0 since-bseq)
+                                                  fresh-m (filterv #(and (> (long (:relay-seq %)) eff-since-seq)
+                                                                         (>= (long (:received-at % 0)) cutoff))
+                                                                   (get-in st [:inboxes norm-pk] []))
+                                                  retained-b (filterv #(>= (long (:received-at % 0)) cutoff)
+                                                                      (get st :broadcasts []))
+                                                  min-avail-bseq (if (seq retained-b)
+                                                                   (long (apply min (map :broadcast-seq retained-b)))
+                                                                   (if (pos? max-bcast-seq) (inc max-bcast-seq) 0))
+                                                  all-b (filterv #(> (long (:broadcast-seq %)) eff-since-bseq)
+                                                                 retained-b)
+                                                  max-bseq (if (seq all-b)
+                                                             (apply max (map :broadcast-seq all-b))
+                                                             eff-since-bseq)
+                                                  fresh-b (if sub-filter-set
+                                                            (filterv (fn [e]
+                                                                       (let [esub (str (or (:subnet-id e) (:subnet_id e) (get e "subnet_id") "global"))]
+                                                                         (or (contains? sub-filter-set esub)
+                                                                             (contains? sub-filter-set "*"))))
+                                                                     all-b)
+                                                            all-b)]
+                                              (when-not (.-writableEnded res)
+                                                (send-json! res 200 {"ok" true
+                                                                     "pubkey" norm-pk
+                                                                     "relay_id" (str (or (:relay-id st) "relay-default"))
+                                                                     "messages" fresh-m
+                                                                     "broadcasts" fresh-b
+                                                                     "last_broadcast_seq" max-bseq
+                                                                     "min_available_broadcast_seq" min-avail-bseq})))))
+                                wake-fn (let [self-ref (atom nil)]
+                                          (letfn [(do-wake []
+                                                    (let [f @self-ref]
+                                                      (swap! waiters-atom
+                                                             (fn [m]
+                                                               (let [m1 (if-let [s (get m norm-pk)]
+                                                                          (let [s' (disj s f)]
+                                                                            (if (empty? s') (dissoc m norm-pk) (assoc m norm-pk s')))
+                                                                          m)
+                                                                     m2 (if-let [s (get m1 :broadcast)]
+                                                                          (let [s' (disj s f)]
+                                                                            (if (empty? s') (dissoc m1 :broadcast) (assoc m1 :broadcast s')))
+                                                                          m1)]
+                                                                 m2))))
+                                                    (try (.removeListener req "close" do-wake) (catch :default _ nil))
+                                                    (finish!))]
+                                            (reset! self-ref do-wake)
+                                            do-wake))
+                                [_ admitted? w-effs]
+                                (state-root/admit-bounded-waiter
+                                 (reduce-kv (fn [acc k s]
+                                              (if (= k :broadcast) acc (assoc acc k (into {} (map-indexed vector s)))))
+                                            {}
+                                            @waiters-atom)
+                                 norm-pk
+                                 (str (random-uuid))
+                                 wake-fn)]
+                            (if-not admitted?
+                              (do
+                                (when (:shell-atom rt)
+                                  (doseq [eff w-effs]
+                                    (swap! (:shell-atom rt) core-infra/record-shell-diagnostic eff)))
+                                (send-json! res 503 {:ok false :error "http-waiter-cap-exceeded"}))
+                              (do
+                                (swap! waiters-atom #(-> % (update norm-pk (fnil conj #{}) wake-fn) (update :broadcast (fnil conj #{}) wake-fn)))
+                                (reset! timer-id (js/setTimeout wake-fn wait-ms))
+                                (.on req "close" wake-fn))))
+                          (send-json! res 200 (:response r)))))))))]
+        (if (= method "POST")
+          (read-req-body-bounded! req 65536 process-poll!)
+          (process-poll! nil false))))
 
     (and (= method "POST") (= clean-path "/relay/v1/ack"))
     (read-req-body-bounded!
@@ -2568,13 +2570,7 @@
                                    :signature sig
                                    :now-ms (.now js/Date)}
                             (pos? ack-bseq) (assoc :ack-broadcast-seq ack-bseq))
-                   r-box (atom nil)
-                   _ (swap! relay-atom
-                            (fn [st]
-                              (let [r (relay/reduce-relay st ack-ev)]
-                                (reset! r-box r)
-                                (:state r))))
-                   r @r-box]
+                   r (reduce-relay-atom! relay-atom ack-ev)]
                (if-not (:ok? r)
                  (send-json! res 403 (:response r))
                  (do
@@ -3103,6 +3099,16 @@
           (+ i 4)
           (recur (inc i)))))))
 
+(defn- attach-idle-timeout!
+  "Attaches an idle destroy timeout to a `node:net` socket from a top-level lexical
+   scope so V8's shared `Context` NEVER retains caller buffers (`buf`/`u8`) for the
+   lifetime of the socket."
+  [^js sock ms]
+  (.setTimeout sock (long ms)
+               (fn []
+                 (when-not (.-destroyed sock)
+                   (.destroy sock)))))
+
 (defn- splice-sockets!
   "Bidirectionally splices `client-sock` and `backend-sock` under a single-authority
    generation-tagged `core-infra/transition-passthrough-pair` lifecycle reducer so that
@@ -3131,12 +3137,22 @@
                           (try (.unpipe client-sock backend-sock)
                                (catch :default e (diag-cleanup-err! "unpipe-client" e)))
                           (try (.removeAllListeners client-sock "drain")
-                               (catch :default e (diag-cleanup-err! "rm-drain-client" e))))
+                               (catch :default e (diag-cleanup-err! "rm-drain-client" e)))
+                          (try (.removeAllListeners client-sock "timeout")
+                               (catch :default e (diag-cleanup-err! "rm-timeout-client" e)))
+                          (when (.-destroyed client-sock)
+                            (try (.removeAllListeners client-sock)
+                                 (catch :default e (diag-cleanup-err! "rm-all-client" e)))))
                         (when backend-sock
                           (try (.unpipe backend-sock client-sock)
                                (catch :default e (diag-cleanup-err! "unpipe-backend" e)))
                           (try (.removeAllListeners backend-sock "drain")
-                               (catch :default e (diag-cleanup-err! "rm-drain-backend" e))))
+                               (catch :default e (diag-cleanup-err! "rm-drain-backend" e)))
+                          (try (.removeAllListeners backend-sock "timeout")
+                               (catch :default e (diag-cleanup-err! "rm-timeout-backend" e)))
+                          (when (.-destroyed backend-sock)
+                            (try (.removeAllListeners backend-sock)
+                                 (catch :default e (diag-cleanup-err! "rm-all-backend" e)))))
                         (swap! passthrough-registry-atom
                                (fn [reg]
                                  (-> reg
@@ -3144,14 +3160,13 @@
                                      (update :draining-order #(vec (remove (fn [id] (= id pair-id)) %)))))))
         sock-for (fn ^js [side] (if (= side :client) client-sock backend-sock))
         force-destroy-both! (fn []
-                              (cleanup-pair!)
                               (when (and client-sock (not (.-destroyed client-sock)))
                                 (try (.destroy client-sock)
                                      (catch :default e (diag-cleanup-err! "destroy-client" e))))
                               (when (and backend-sock (not (.-destroyed backend-sock)))
                                 (try (.destroy backend-sock)
-                                     (catch :default e (diag-cleanup-err! "destroy-backend" e)))))
-        _ (swap! passthrough-registry-atom assoc-in [:active-pairs pair-id] force-destroy-both!)
+                                     (catch :default e (diag-cleanup-err! "destroy-backend" e))))
+                              (cleanup-pair!))
         step! (fn step! [ev]
                 (let [effs-box (atom [])
                       prev-phase (:phase @pair-atom)]
@@ -3225,6 +3240,9 @@
                                             (:side eff) (assoc :side (:side eff))))
 
                       nil))))]
+    ;; Register in body (NEVER via `_ (swap! ...)` in let bindings, which causes V8's shared
+    ;; Context to retain the entire prior `@passthrough-registry-atom` snapshot transitively!)
+    (swap! passthrough-registry-atom assoc-in [:active-pairs pair-id] force-destroy-both!)
     (.on client-sock "drain"
          (fn []
            (when (= :draining (:phase @pair-atom))
@@ -3273,10 +3291,7 @@
         on-pre-error (fn [_] (reset! handled? true))
         dispatch! (fn []
                     (when (compare-and-set! handled? false true)
-                      (.setTimeout client-sock 120000
-                                   (fn []
-                                     (when-not (.-destroyed client-sock)
-                                       (.destroy client-sock))))
+                      (attach-idle-timeout! client-sock 120000)
                       (let [^js buf (.concat js/Buffer chunks)
                             _ (set! (.-length chunks) 0)
                             n (.-length buf)]
@@ -3307,10 +3322,7 @@
                                                                 (.end client-sock "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")))]
                                     (.setNoDelay client-sock true)
                                     (.setNoDelay bsock true)
-                                    (.setTimeout bsock 120000
-                                                 (fn []
-                                                   (when-not (.-destroyed bsock)
-                                                     (.destroy bsock))))
+                                    (attach-idle-timeout! bsock 120000)
                                     (.once client-sock "close" on-client-early-close)
                                     (.once client-sock "end" on-client-early-close)
                                     (.once bsock "error" on-bsock-dial-error)
@@ -3347,10 +3359,7 @@
                                                             (.destroy client-sock)))]
                                 (.setNoDelay client-sock true)
                                 (.setNoDelay bsock true)
-                                (.setTimeout bsock 120000
-                                             (fn []
-                                               (when-not (.-destroyed bsock)
-                                                 (.destroy bsock))))
+                                (attach-idle-timeout! bsock 120000)
                                 (.once client-sock "close" on-client-early-close)
                                 (.once client-sock "end" on-client-early-close)
                                 (.once bsock "error" on-bsock-dial-error)
@@ -5992,16 +6001,11 @@
                                   (let [now-ms (.now js/Date)
                                         cur-rt @rt-atom]
                                     (maybe-ingest-artifact-envelope! cur-rt payload now-ms)
-                                    (let [res-box (atom nil)
-                                          _ (swap! relay-atom
-                                                   (fn [st]
-                                                     (let [r (relay/reduce-relay st {:type :relay-submit
-                                                                                     :envelope payload
-                                                                                     :from-validator? true
-                                                                                     :now-ms now-ms})]
-                                                       (reset! res-box r)
-                                                       (:state r))))
-                                          res @res-box]
+                                    (let [res (reduce-relay-atom! relay-atom
+                                                                  {:type :relay-submit
+                                                                   :envelope payload
+                                                                   :from-validator? true
+                                                                   :now-ms now-ms})]
                                       (when (:ok? res)
                                         (let [recip (or (get-in res [:response "recipient"])
                                                         (get-in res [:response "pubkey"]))
