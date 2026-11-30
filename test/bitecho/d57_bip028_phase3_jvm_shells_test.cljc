@@ -1,0 +1,264 @@
+(ns bitecho.d57-bip028-phase3-jvm-shells-test
+  "BIP-028 Phase 3 (JVM Shells + Layer 2 Telemetry + 60s CAS-Retry Instrumentation + CI Atom Inventory):
+   Strict-TDD generative and static/lifecycle contract tests."
+  (:require [bitecho.state.root :as state-root]
+            [bitecho.status.core :as status-core]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
+            #?(:clj [bitecho.shell.light-node :as jvm-light])
+            #?(:clj [bitecho.shell.mesh :as jvm-mesh])
+            #?(:clj [bitecho.shell.persistence :as jvm-persistence])
+            #?(:clj [clojure.java.io :as io])))
+
+#?(:clj
+   (def ^:private known-top-level-atom-inventory
+     "BIP-028 Phase 3 CI Atom-Inventory Allowlist:
+      Every top-level `(def`/`(defonce` `(atom ...)` under `src/bitecho/` MUST be
+      explicitly inventoried here. Adding an uninventoried top-level atom fails CI."
+     {"src/bitecho/browser_main.cljs"
+      #{"active-node-atom"
+        "anchor-state-atom"
+        "browser-updater-atom"
+        "ui-listeners-atom"
+        "event-listeners-atom"
+        "event-listener-next-id-atom"
+        "event-seq-atom"
+        "keepalive-timers-atom"
+        "redial-timer-atom"
+        "auto-sync-runtime-atom"
+        "tab-lock-runtime-atom"}
+      "src/bitecho/full_node_main.cljs"
+      #{"obs-router-atom"
+        "defense-state-atom"
+        "status-rate-limiter-atom"
+        "status-snapshot-cache-atom"
+        "poll-telemetry-atom"
+        "validator-event-error-count"
+        "shutting-down-global?"
+        "runtime-metrics-atom"
+        "running-bundle-sha256-atom"
+        "mesh-chunk-read-active-atom"
+        "peer-mesh-chunk-handlers-atom"
+        "passthrough-registry-atom"
+        "last-saved-snapshots"
+        "validator-writer-atoms"
+        "anon-agent-id-seq"}
+      "src/bitecho/node_main.cljs"
+      #{"light-state-writers-atom"
+        "light-state-barrier-chains-atom"
+        "light-runtime-telemetry-atom"
+        "last-load-diagnostics-atom"
+        "mesh-chunk-handlers-atom"
+        "events-out-error-count-atom"}
+      "src/bitecho/shell/browser.cljc"
+      #{"*browser-cache-diagnostics*"
+        "*browser-cache-index*"
+        "*in-memory-idb-blob-cache*"
+        "*in-memory-idb-store*"}
+      "src/bitecho/shell/light_node.clj"
+      #{"jvm-mesh-chunk-handlers-atom"
+        "light-state-writers-atom"
+        "jvm-light-telemetry-atom"
+        "light-state-load-diagnostics-atom"
+        "events-out-error-count-atom"}
+      "src/bitecho/shell/mesh.clj"
+      #{"in-memory-bus"
+        "peer-mesh-chunk-handlers-atom"}
+      "src/bitecho/shell/persistence.clj"
+      #{"last-saved-snapshots"}}))
+
+(deftest prop-cas-retry-60s-window-invariants
+  (testing "60s CAS-retry sliding window maintains monotonic totals, prunes stale >60s samples, and emits :cas-retry-high-contention"
+    (let [step-gen (gen/tuple (gen/choose 0 15000)
+                              (gen/choose 1 12))
+          prop-fn
+          (prop/for-all
+           [steps (gen/vector step-gen 1 40)
+            threshold (gen/choose 2 20)]
+           (loop [w (state-root/init-cas-retry-window {:high-contention-threshold threshold})
+                  now-ms 100000
+                  expected-total 0
+                  remaining steps]
+             (if (empty? remaining)
+               (let [stats (state-root/cas-retry-stats w now-ms)]
+                 (and (= expected-total (:total-retries stats))
+                      (>= (:retries-60s stats) 0)
+                      (<= (:retries-60s stats) expected-total)))
+               (let [[dt attempts] (first remaining)
+                     next-now (+ now-ms dt)
+                     retries (max 0 (dec attempts))
+                     [w' effs] (state-root/record-cas-retry w next-now attempts :state/test)
+                     stats (state-root/cas-retry-stats w' next-now)
+                     next-total (+ expected-total retries)
+                     expected-diag? (and (pos? retries)
+                                         (>= (:retries-60s stats) threshold))]
+                 (if (and (= next-total (:total-retries stats))
+                          (<= (:retries-60s stats) next-total)
+                          (every? #(>= (:ts %) (- next-now state-root/default-cas-retry-window-ms))
+                                  (:events w'))
+                          (= expected-diag?
+                             (boolean (some #(= :cas-retry-high-contention (:reason %)) effs))))
+                   (recur w' next-now next-total (rest remaining))
+                   false)))))
+          res (tc/quick-check 50 prop-fn)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-atom-inventory-scanner-and-checker
+  (testing "Pure scan-top-level-atoms extracts top-level def/defonce atoms, ignores comments, and check-atom-inventory fails closed on uninventoried atoms"
+    (let [sym-gen (gen/fmap #(str "atom-" %) (gen/choose 1 999))
+          prop-fn
+          (prop/for-all
+           [names (gen/vector-distinct sym-gen {:min-elements 1 :max-elements 6})
+            use-defonce? gen/boolean
+            has-extra? gen/boolean]
+           (let [def-kw (if use-defonce? "defonce" "def")
+                 src (str ";; (def commented-out (atom {}))\n"
+                          (str/join "\n"
+                                    (map #(str "(" def-kw " ^:private " % "\n  \"doc\"\n  (atom {}))")
+                                         names))
+                          (when has-extra?
+                            "\n(def rogue-uninventoried-atom (atom 0))"))
+                 discovered (state-root/scan-top-level-atoms src)
+                 expected-set (cond-> (set names)
+                                has-extra? (conj "rogue-uninventoried-atom"))
+                 chk (state-root/check-atom-inventory {"src/example.clj" discovered}
+                                                      {"src/example.clj" (set names)})]
+             (and (= expected-set discovered)
+                  (= (not has-extra?) (:ok? chk))
+                  (if has-extra?
+                    (= [["src/example.clj" "rogue-uninventoried-atom"]] (:uninventoried chk))
+                    (empty? (:uninventoried chk))))))
+          res (tc/quick-check 40 prop-fn)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest test-statusz-layer2-memory-telemetry-contract
+  (testing "merge-full-node-statusz-contract preserves Layer 2 heap_spaces and jvm_buffer_pools in both keyword and string modes"
+    (let [heap-spaces [{:space_name "old_space" :space_size 33554432 :space_used_size 16777216 :space_available_size 16777216 :physical_space_size 33554432}]
+          jvm-pools [{:name "direct" :count 12 :memory_used_bytes 65536 :total_capacity_bytes 65536}]
+          kw-res (status-core/merge-full-node-statusz-contract
+                  {:memory {:array_buffers_bytes 1024
+                            :external_bytes 2048
+                            :heap_spaces heap-spaces
+                            :jvm_buffer_pools jvm-pools}}
+                  {:off-heap-attribution {:array-buffers-bytes 1024
+                                          :external-bytes 2048
+                                          :unattributed-rss-bytes-heuristic 4096}})
+          str-res (status-core/merge-full-node-statusz-contract
+                   {"memory" {"array_buffers_bytes" 1024
+                              "external_bytes" 2048
+                              "heap_spaces" heap-spaces
+                              "jvm_buffer_pools" jvm-pools}}
+                   {:off-heap-attribution {:array-buffers-bytes 1024
+                                           :external-bytes 2048
+                                           :unattributed-rss-bytes-heuristic 4096}})]
+      (is (= heap-spaces (get-in kw-res [:memory :heap_spaces])))
+      (is (= jvm-pools (get-in kw-res [:memory :jvm_buffer_pools])))
+      (is (= 4096 (get-in kw-res [:off_heap_attribution "unattributed_rss_bytes_heuristic"])))
+      (is (= heap-spaces (get-in str-res ["memory" "heap_spaces"])))
+      (is (= jvm-pools (get-in str-res ["memory" "jvm_buffer_pools"])))
+      (is (= 4096 (get-in str-res ["off_heap_attribution" "unattributed_rss_bytes_heuristic"]))))))
+
+#?(:clj
+   (deftest test-ci-atom-inventory-enforcement
+     (testing "BIP-028 Phase 3 CI Atom-Inventory Enforcement: every top-level atom under src/bitecho/ is explicitly inventoried"
+       (let [src-dir (io/file "src/bitecho")
+             files (->> (file-seq src-dir)
+                        (filter #(.isFile ^java.io.File %))
+                        (filter #(re-find #"\.(clj|cljs|cljc)$" (.getName ^java.io.File %)))
+                        (sort-by #(.getPath ^java.io.File %)))
+             discovered (reduce (fn [acc ^java.io.File f]
+                                  (let [rel (str/replace (.getPath f) "\\" "/")
+                                        atoms (state-root/scan-top-level-atoms (slurp f))]
+                                    (if (seq atoms)
+                                      (assoc acc rel atoms)
+                                      acc)))
+                                {}
+                                files)
+             chk (state-root/check-atom-inventory discovered known-top-level-atom-inventory)]
+         (is (true? (:ok? chk))
+             (str "CI atom inventory violation! Uninventoried: " (pr-str (:uninventoried chk))
+                  " Stale allowlist: " (pr-str (:stale-allowlist chk))))))))
+
+#?(:clj
+   (deftest test-phase3-jvm-shells-and-l6-wiring
+     (testing "full_node_main.cljs closes Axiom L6 (:shell/mesh-peer-ice-pwds real eviction) and adds V8 getHeapSpaceStatistics"
+       (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))]
+         (is (str/includes? src "getHeapSpaceStatistics")
+             "full_node_main.cljs must sample V8 getHeapSpaceStatistics for Layer 2 telemetry")
+         (is (str/includes? src ":heap_spaces")
+             "full_node_main.cljs must surface :heap_spaces in /statusz memory")
+         (is (not (str/includes? src "(when (fn? (:evict! entry))"))
+             "Axiom L6: :shell/mesh-peer-ice-pwds :registry/destroy! must not look for nonexistent :evict! key on plain entries")))
+
+     (testing "shell/mesh.clj migrates to Registered State Root, reaps idle authenticated agent-conns, bounds peer-ice-pwds, and exposes JVM direct-buffer telemetry"
+       (let [src (slurp (io/file "src/bitecho/shell/mesh.clj"))]
+         (is (str/includes? src "bitecho.state.root"))
+         (is (str/includes? src "state-root/init-state-root"))
+         (is (str/includes? src "core-infra/plan-idle-agent-reap")
+             "HIGH #1: JVM shell/mesh.clj must reap idle authenticated agent-conns via plan-idle-agent-reap")
+         (is (str/includes? src "core-infra/put-bounded-peer-ice-pwd")
+             "HIGH #2: JVM shell/mesh.clj must bound peer-ice-pwds via put-bounded-peer-ice-pwd")
+         (is (str/includes? src "default-max-agent-conns")
+             "JVM shell/mesh.clj must enforce agent-conns admission cap")
+         (is (str/includes? src "BufferPoolMXBean")
+             "JVM shell/mesh.clj must expose Layer 2 JVM direct-buffer telemetry")))
+
+     (testing "shell/persistence.clj routes save-state-to-disk through state-root/sanitize-state-root-for-persistence"
+       (let [src (slurp (io/file "src/bitecho/shell/persistence.clj"))]
+         (is (str/includes? src "state-root/sanitize-state-root-for-persistence"))))
+
+     (testing "shell/http.clj migrates to Registered State Root, uses admit-bounded-waiter, cleans up on stop, and exposes JVM direct-buffer telemetry"
+       (let [src (slurp (io/file "src/bitecho/shell/http.clj"))]
+         (is (str/includes? src "bitecho.state.root"))
+         (is (str/includes? src "state-root/init-state-root"))
+         (is (str/includes? src "state-root/admit-bounded-waiter"))
+         (is (str/includes? src "BufferPoolMXBean"))))
+
+     (testing "shell/light_node.clj migrates to Registered State Root, bounds p2p/ingress peers & peer-ice-pwds, and sanitizes persistence"
+       (let [src (slurp (io/file "src/bitecho/shell/light_node.clj"))]
+         (is (str/includes? src "bitecho.state.root"))
+         (is (str/includes? src "state-root/init-state-root"))
+         (is (str/includes? src "state-root/admit-bounded-peer"))
+         (is (str/includes? src "core-infra/put-bounded-peer-ice-pwd"))
+         (is (str/includes? src "state-root/sanitize-state-root-for-persistence"))))))
+
+#?(:clj
+   (deftest test-phase3-jvm-behavioral-reap-bound-and-telemetry
+     (testing "HIGH #1: JVM mesh/reap-idle-anon-agent-conns! reaps BOTH idle anonymous (>=10s) AND idle authenticated (>=300s) agent-conns while preserving active authenticated conns"
+       (let [now-ms (System/currentTimeMillis)
+             agent-conns (atom {[:anon 1] {:phase :open :generation 1 :created-at (- now-ms 15000) :last-rx-at (- now-ms 15000)}
+                                "auth-idle-hex" {:phase :open :generation 1 :created-at (- now-ms 350000) :last-rx-at (- now-ms 350000)}
+                                "auth-active-hex" {:phase :open :generation 1 :created-at (- now-ms 350000) :last-rx-at (- now-ms 1000)}})
+             reaped (jvm-mesh/reap-idle-anon-agent-conns! agent-conns 10000 300000)]
+         (is (= 2 reaped))
+         (is (= :down (get-in @agent-conns [[:anon 1] :phase])))
+         (is (= :down (get-in @agent-conns ["auth-idle-hex" :phase])))
+         (is (= :open (get-in @agent-conns ["auth-active-hex" :phase])))))
+
+     (testing "HIGH #2: light-node/put-bounded-light-ice-pwd! enforces FIFO 512 bound and counts :peer-ice-pwds-evicted"
+       (let [pwds (atom {:order []})
+             st (atom {:diagnostics {}})]
+         (dotimes [i 515]
+           (jvm-light/put-bounded-light-ice-pwd! pwds (str "ufrag-" i) (str "pwd-" i) (str "owner-" i) st))
+         (is (= 512 (count (:order @pwds))))
+         (is (nil? (get @pwds "ufrag-0")))
+         (is (= "pwd-514" (get @pwds "ufrag-514")))
+         (is (= 3 (get-in @st [:diagnostics :peer-ice-pwds-evicted])))))
+
+     (testing "Layer 2: mesh/sample-jvm-memory-telemetry returns heap + BufferPoolMXBean direct-buffer metrics"
+       (let [m (jvm-mesh/sample-jvm-memory-telemetry)]
+         (is (pos? (:heap-used-bytes m)))
+         (is (>= (:direct-buffer-bytes m) 0))
+         (is (vector? (:jvm-buffer-pools m)))))
+
+     (testing "Persistence sanitizer: persistence/strip-unserializable-state strips :shell/* runtime keys"
+       (let [cleaned (jvm-persistence/strip-unserializable-state
+                      {:epoch 42
+                       :shell/http-waiters {:x 1}
+                       :shell/registries {:r 2}})]
+         (is (= 42 (:epoch cleaned)))
+         (is (not (contains? cleaned :shell/http-waiters)))
+         (is (not (contains? cleaned :shell/registries)))))))

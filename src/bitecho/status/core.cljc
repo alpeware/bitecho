@@ -829,16 +829,26 @@
                                      (safe-map-get raw-mem "external_bytes"))
                              max-old (or (safe-map-get raw-mem :max_old_space_mb)
                                          (safe-map-get raw-mem "max_old_space_mb")
-                                         (safe-map-get rctx :max-old-space-mb))]
+                                         (safe-map-get rctx :max-old-space-mb))
+                             heap-spaces (or (safe-map-get raw-mem :heap_spaces)
+                                             (safe-map-get raw-mem "heap_spaces")
+                                             (safe-map-get rctx :heap-spaces))
+                             jvm-pools (or (safe-map-get raw-mem :jvm_buffer_pools)
+                                           (safe-map-get raw-mem "jvm_buffer_pools")
+                                           (safe-map-get rctx :jvm-buffer-pools))]
                          (if kw-keys?
                            (cond-> raw-mem
                              (number? ab) (assoc :array_buffers_bytes (max 0 (long ab)))
                              (number? ext) (assoc :external_bytes (max 0 (long ext)))
-                             (number? max-old) (assoc :max_old_space_mb (max 0 (long max-old))))
+                             (number? max-old) (assoc :max_old_space_mb (max 0 (long max-old)))
+                             (some? heap-spaces) (assoc :heap_spaces heap-spaces)
+                             (some? jvm-pools) (assoc :jvm_buffer_pools jvm-pools))
                            (cond-> raw-mem
                              (number? ab) (assoc "array_buffers_bytes" (max 0 (long ab)))
                              (number? ext) (assoc "external_bytes" (max 0 (long ext)))
-                             (number? max-old) (assoc "max_old_space_mb" (max 0 (long max-old)))))))]
+                             (number? max-old) (assoc "max_old_space_mb" (max 0 (long max-old)))
+                             (some? heap-spaces) (assoc "heap_spaces" heap-spaces)
+                             (some? jvm-pools) (assoc "jvm_buffer_pools" jvm-pools)))))]
     (if kw-keys?
       (cond-> (assoc base
                      :schema_version status-schema-version

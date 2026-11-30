@@ -1,10 +1,12 @@
 (ns bitecho.state.root
-  "BIP-028 Phase 1: Pure Sans-IO Unified Namespaced State Root (`{:core/* ... :shell/* ...}`),
+  "BIP-028 Phase 1-3: Pure Sans-IO Unified Namespaced State Root (`{:core/* ... :shell/* ...}`),
    Registered Persistence Sanitizer, 3-Question Resource Registry Contract (`{:bound :reaper :destroy!}`),
    Fail-Visible Telemetry Reader (`nil` + `:telemetry-source-missing`, NEVER `0`),
    Memory Accounting Delta (`unattributed_array_buffers_bytes` & `unattributed_rss_bytes_heuristic`),
+   60s CAS-retry instrumentation, CI top-level atom inventory scanner,
    and bounded HTTP waiter / SMTP line buffer guards.
-   Conforms strictly to AGENTS.md Rules 1, 2, 4, and 5.")
+   Conforms strictly to AGENTS.md Rules 1, 2, 4, and 5."
+  (:require [clojure.string :as str]))
 
 (def default-max-waiters
   "Default global maximum concurrent HTTP long-poll waiters."
@@ -195,6 +197,17 @@
    string-keyed `sorted-map`s with keyword lookups (CLJS `CompareError` safe)."
   [x]
   (cond
+    (record? x)
+    (reduce-kv
+     (fn [acc k v]
+       (if (and (keyword? k)
+                (or (= "shell" (namespace k))
+                    (contains? forbidden-persistence-keys k)))
+         (dissoc acc k)
+         (assoc acc k (strip-forbidden-recursive v))))
+     x
+     x)
+
     (map? x)
     (reduce-kv
      (fn [acc k v]
@@ -338,3 +351,103 @@
      :registry-count (count regs)
      :invalid-registries invalid-regs
      :missing-telemetry-sources missing-src}))
+
+(def default-cas-retry-window-ms
+  "BIP-028 Phase 3: Default sliding window (60s) for CAS-retry contention telemetry."
+  60000)
+
+(def default-cas-high-contention-threshold
+  "BIP-028 Phase 3: Default 60s CAS retry count threshold emitting :cas-retry-high-contention."
+  32)
+
+(defn init-cas-retry-window
+  "BIP-028 Phase 3: Initializes a pure 60s sliding-window CAS-retry tracker."
+  ([] (init-cas-retry-window nil))
+  ([opts]
+   {:window-ms (max 1000 (long (or (:window-ms opts) default-cas-retry-window-ms)))
+    :high-contention-threshold (max 1 (long (or (:high-contention-threshold opts)
+                                                default-cas-high-contention-threshold)))
+    :total-retries 0
+    :max-attempts 0
+    :events []}))
+
+(defn- prune-cas-events
+  [events now-ms window-ms]
+  (let [cutoff (- (long now-ms) (long window-ms))]
+    (filterv #(>= (long (:ts %)) cutoff) (or events []))))
+
+(defn cas-retry-stats
+  "BIP-028 Phase 3: Computes current 60s CAS-retry statistics from `window` at `now-ms`."
+  [window now-ms]
+  (let [w (or window (init-cas-retry-window))
+        evts (prune-cas-events (:events w) now-ms (:window-ms w default-cas-retry-window-ms))
+        retries-60s (reduce + 0 (map #(long (or (:retries %) 0)) evts))
+        thresh (long (:high-contention-threshold w default-cas-high-contention-threshold))]
+    {:retries-60s retries-60s
+     :total-retries (long (or (:total-retries w) 0))
+     :max-attempts (long (or (:max-attempts w) 0))
+     :high-contention? (>= retries-60s thresh)}))
+
+(defn record-cas-retry
+  "BIP-028 Phase 3: Purely records a CAS swap completion (`attempts` >= 1, so `retries = max(0, attempts - 1)`).
+   Prunes events older than `:window-ms` and emits a counted `:cas-retry-high-contention`
+   `:diagnose` effect when `retries > 0` and the 60s sliding-window total reaches `:high-contention-threshold`.
+   Returns `[new-window effects]`."
+  [window now-ms attempts label]
+  (let [w (or window (init-cas-retry-window))
+        now (long (or now-ms 0))
+        att (max 1 (long (or attempts 1)))
+        retries (max 0 (dec att))
+        win-ms (long (:window-ms w default-cas-retry-window-ms))
+        thresh (long (:high-contention-threshold w default-cas-high-contention-threshold))
+        pruned (prune-cas-events (:events w) now win-ms)
+        evts' (if (pos? retries)
+                (conj pruned {:ts now :retries retries :label label})
+                pruned)
+        retries-60s (reduce + 0 (map #(long (or (:retries %) 0)) evts'))
+        w' (assoc w
+                  :events evts'
+                  :total-retries (+ (long (or (:total-retries w) 0)) retries)
+                  :max-attempts (max (long (or (:max-attempts w) 0)) att))
+        effs (if (and (pos? retries) (>= retries-60s thresh))
+               [{:effect :diagnose
+                 :reason :cas-retry-high-contention
+                 :label label
+                 :retries-60s retries-60s
+                 :attempts att
+                 :threshold thresh}]
+               [])]
+    [w' effs]))
+
+(def ^:private top-level-atom-pattern-str
+  "^\\((?:def|defonce)\\s+(?:(?:\\^[^\\s]+|\\^\\{[^}]*\\})\\s+)*([A-Za-z0-9_\\-\\?!*+/.<>:=]+)(?:\\s+\"(?:[^\"\\\\]|\\\\.)*\")?\\s+\\(atom\\b")
+
+(defn scan-top-level-atoms
+  "BIP-028 Phase 3: Pure static scanner extracting all top-level `(def` / `(defonce` `(atom ...)`
+   symbol names from a Clojure/ClojureScript source string (ignoring `;` line comments).
+   Returns a set of symbol-name strings."
+  [source-str]
+  (let [lines (str/split-lines (str (or source-str "")))
+        stripped (str/join "\n" (map #(str/replace % #";.*$" "") lines))
+        pat #?(:clj (re-pattern (str "(?m)" top-level-atom-pattern-str))
+               :cljs (js/RegExp. top-level-atom-pattern-str "m"))]
+    (into #{} (map second (re-seq pat stripped)))))
+
+(defn check-atom-inventory
+  "BIP-028 Phase 3: Compares discovered `{file-path #{sym-name ...}}` against `allowlist`.
+   Returns `{:ok? bool :uninventoried [[file sym] ...] :stale-allowlist [[file sym] ...]}`."
+  [discovered allowlist]
+  (let [all-files (sort (into (set (keys discovered)) (keys allowlist)))
+        uninventoried (vec
+                       (for [f all-files
+                             sym (sort (get discovered f #{}))
+                             :when (not (contains? (get allowlist f #{}) sym))]
+                         [f sym]))
+        stale (vec
+               (for [f all-files
+                     sym (sort (get allowlist f #{}))
+                     :when (not (contains? (get discovered f #{}) sym))]
+                 [f sym]))]
+    {:ok? (and (empty? uninventoried) (empty? stale))
+     :uninventoried uninventoried
+     :stale-allowlist stale}))

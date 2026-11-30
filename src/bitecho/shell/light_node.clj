@@ -7,6 +7,7 @@
             [bitecho.cache.core :as cache]
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
@@ -23,6 +24,7 @@
             [bitecho.shell.identity :as identity]
             [bitecho.shell.updater :as updater]
             [bitecho.snapshot.core :as snap]
+            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.sync.core :as sync-core]
             [clojure.data.json :as json]
@@ -692,7 +694,8 @@
       (locking light-state-save-lock
         (let [t0 (System/currentTimeMillis)
               f (io/file state-file)
-              encoded (light-core/encode-light-state state)]
+              sanitized (state-root/sanitize-state-root-for-persistence state)
+              encoded (light-core/encode-light-state sanitized)]
           (write-state-bytes-atomic! f encoded)
           (record-state-save-latency! (max 0 (- (System/currentTimeMillis) t0)) (alength ^bytes encoded))
           true)))))
@@ -3204,6 +3207,54 @@
             (reset! state-atom (:state cmd-res))
             (when emit-event! (doseq [ev (:stdout-events cmd-res)] (emit-event! ev)))))))))
 
+(defn- admit-bounded-peer-entry!
+  "BIP-028 Phase 3: Admits a peer entry into `peers-atom` via pure `state-root/admit-bounded-peer`,
+   preserving flat `{peer-id entry}` map shape via `::order` metadata, executing `:close-peer`
+   cleanup outside the `swap!`, and counting `:diagnose` effects in `state-atom`."
+  [peers-atom peer-id entry max-peers registry-name state-atom]
+  (when peers-atom
+    (let [effs-ref (atom [])]
+      (swap! peers-atom
+             (fn [cur]
+               (let [cur-map (or cur {})
+                     reg {:entries cur-map
+                          :order (or (::order (meta cur-map))
+                                     (vec (keys cur-map)))}
+                     [next-reg effs]
+                     (state-root/admit-bounded-peer
+                      reg peer-id entry
+                      {:max-peers max-peers
+                       :registry-name registry-name})]
+                 (reset! effs-ref effs)
+                 (with-meta (:entries next-reg) {::order (:order next-reg)}))))
+      (doseq [eff @effs-ref]
+        (case (:effect eff)
+          :close-peer
+          (when-let [close-fn (get-in eff [:entry :close-fn])]
+            (when (fn? close-fn)
+              (try (close-fn) (catch Exception _ nil))))
+
+          :diagnose
+          (when (and state-atom (:reason eff))
+            (swap! state-atom update-in [:diagnostics (:reason eff)] (fnil inc 0)))
+
+          nil)))))
+
+(defn put-bounded-light-ice-pwd!
+  "BIP-028 Phase 3: Bounded FIFO (max 512) admission into light-node `peer-ice-pwds`."
+  [pwds-atom ufrag pwd owner state-atom]
+  (when pwds-atom
+    (let [diags-ref (atom [])]
+      (swap! pwds-atom
+             (fn [cur]
+               (let [[pwds' effs]
+                     (core-infra/put-bounded-peer-ice-pwd cur ufrag pwd owner 512)]
+                 (reset! diags-ref effs)
+                 pwds')))
+      (doseq [d @diags-ref]
+        (when (and state-atom (:reason d))
+          (swap! state-atom update-in [:diagnostics (:reason d)] (fnil inc 0)))))))
+
 (defn start-ingress-tcp-listener!
   "Starts a passive RFC 4571 DTLS-over-TCP DataChannel ingress listener on `:ingress-tcp-port`
    for direct `HTTP CONNECT` / TCP peer connections (Step 15C).
@@ -3213,7 +3264,7 @@
     (when (pos? port)
       (let [{:keys [state-atom conn-atom event-out state-file p2p-peers-atom mdns-atom]} opts
             ingress-peers-atom (or (:ingress-peers-atom opts) (atom {}))
-            peer-ice-pwds (atom {})
+            peer-ice-pwds (or (:peer-ice-pwds opts) (atom {:order []}))
             on-conn-fn
             (fn [peer-node]
               (when (and (map? peer-node)
@@ -3268,7 +3319,9 @@
                                     (api/close! peer-node)
                                     (on-close-fn {:type :on-close})
                                     (catch Exception _ nil)))]
-                (swap! ingress-peers-atom assoc peer-key peer-send!)
+                (admit-bounded-peer-entry! ingress-peers-atom peer-key peer-send!
+                                           state-root/default-max-ingress-peers
+                                           :shell/ingress-peers state-atom)
                 (api/set-callbacks!
                  peer-node
                  {:on-open (fn [evt]
@@ -3301,10 +3354,14 @@
                                   (reset! bound-sender norm-sender)
                                   (reset! bound-gen my-gen)
                                   (when p2p-peers-atom
-                                    (swap! p2p-peers-atom assoc norm-sender {:send-fn peer-send!
-                                                                             :close-fn peer-close!
-                                                                             :session-id sid
-                                                                             :generation my-gen}))
+                                    (admit-bounded-peer-entry!
+                                     p2p-peers-atom norm-sender
+                                     {:send-fn peer-send!
+                                      :close-fn peer-close!
+                                      :session-id sid
+                                      :generation my-gen}
+                                     state-root/default-max-p2p-peers
+                                     :shell/p2p-peers state-atom))
                                   (when state-atom
                                     (let [cmd-res (light-core/handle-command @state-atom
                                                                              {"cmd" "p2p-channel-state"
@@ -4797,8 +4854,35 @@
             mdns-atom (or mdns-svc (atom (mdns/init-mdns-table)))
             p2p-peers-atom (atom {})
             ingress-peers-atom (atom {})
+            peer-ice-pwds (atom {:order []})
+            cas-retry-atom (atom (state-root/init-cas-retry-window))
+            state-root-atom (atom
+                             (reduce (fn [r spec]
+                                       (first (state-root/register-resource-registry r spec)))
+                                     (state-root/register-persistence-sanitizer
+                                      (state-root/init-state-root {:node-id (:pubkey-hex identity) :runtime :jvm-light-node})
+                                      light-core/sanitize-core-state-for-persistence)
+                                     [{:registry/name :shell/p2p-peers
+                                       :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :fifo}
+                                       :registry/reaper {:on-close true :on-shutdown true}
+                                       :registry/destroy! (fn [entry] (when-let [cf (:close-fn entry)] (when (fn? cf) (try (cf) (catch Exception _ nil)))))}
+                                      {:registry/name :shell/ingress-peers
+                                       :registry/bound {:max-entries state-root/default-max-ingress-peers :max-bytes nil :eviction :fifo}
+                                       :registry/reaper {:on-close true :on-shutdown true}
+                                       :registry/destroy! (fn [_] nil)}
+                                      {:registry/name :shell/peer-ice-pwds
+                                       :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
+                                       :registry/reaper {:on-insert-evict true}
+                                       :registry/destroy! (fn [ufrag]
+                                                            (when (some? ufrag)
+                                                              (swap! peer-ice-pwds
+                                                                     (fn [m]
+                                                                       (let [m' (dissoc (or m {}) ufrag [:owner ufrag])]
+                                                                         (assoc m' :order (vec (remove #{ufrag} (or (:order m') [])))))))))}]))
             conn-opts (assoc opts
                              :state-atom state-atom
+                             :state-root-atom state-root-atom
+                             :cas-retry-atom cas-retry-atom
                              :conn-atom conn-atom
                              :sync-atom sync-atom
                              :event-out event-out
@@ -4806,6 +4890,7 @@
                              :state-file state-file
                              :ingress-peers-atom ingress-peers-atom
                              :p2p-peers-atom p2p-peers-atom
+                             :peer-ice-pwds peer-ice-pwds
                              :mdns-atom mdns-atom
                              :mdns-svc mdns-svc
                              :cmd-lock serve-cmd-lock
@@ -5025,6 +5110,8 @@
                            events-out))
         (if (:embedded? opts)
           {:state-atom state-atom
+           :state-root-atom state-root-atom
+           :cas-retry-atom cas-retry-atom
            :conn-atom conn-atom
            :control-server ctrl-svc
            :port (:port ctrl-svc)
@@ -5033,6 +5120,12 @@
            :stop! (fn []
                     (reset! daemon-running? false)
                     (release-serve-lock! state-dir my-lock-pid my-lock-token)
+                    (doseq [[_ entry] @p2p-peers-atom]
+                      (when-let [cf (:close-fn entry)]
+                        (when (fn? cf) (try (cf) (catch Exception _ nil)))))
+                    (reset! p2p-peers-atom {})
+                    (reset! ingress-peers-atom {})
+                    (reset! peer-ice-pwds {:order []})
                     (when conn-atom
                       (apply-conn-event! conn-atom {:type :shutdown} conn-opts))
                     (when ctrl-svc
@@ -5057,6 +5150,12 @@
             (finally
               (reset! daemon-running? false)
               (release-serve-lock! state-dir my-lock-pid my-lock-token)
+              (doseq [[_ entry] @p2p-peers-atom]
+                (when-let [cf (:close-fn entry)]
+                  (when (fn? cf) (try (cf) (catch Exception _ nil)))))
+              (reset! p2p-peers-atom {})
+              (reset! ingress-peers-atom {})
+              (reset! peer-ice-pwds {:order []})
               (when conn-atom
                 (apply-conn-event! conn-atom {:type :shutdown} conn-opts))
               (when ctrl-svc

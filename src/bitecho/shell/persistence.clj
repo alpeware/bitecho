@@ -4,6 +4,7 @@
   (:require [bitecho.core.mesh :as core-mesh]
             [bitecho.fressian :as fressian]
             [bitecho.snapshot.core :as snap]
+            [bitecho.state.root :as state-root]
             [clojure.java.io :as io])
   (:import [java.io File]
            [java.nio.file Files StandardCopyOption]
@@ -26,10 +27,14 @@
 
 (defn strip-unserializable-state
   "Transforms the pure state map into a serializable format.
-   Strips raw java.util.Random instances, clojure.core.async channels,
+   Routes through `state-root/sanitize-state-root-for-persistence` (BIP-028 Phase 3)
+   so `:shell/*` runtime keys are never persisted alongside core state,
+   and strips raw java.util.Random instances, clojure.core.async channels,
    private key material, and converts the :murmur-cache :queue into a standard vector."
   [state]
-  (core-mesh/strip-unserializable-state state))
+  (-> state
+      state-root/sanitize-state-root-for-persistence
+      core-mesh/strip-unserializable-state))
 
 (defn restore-unserializable-state
   "Reconstitutes a Fressian-serialized state map back into its fully functional form.

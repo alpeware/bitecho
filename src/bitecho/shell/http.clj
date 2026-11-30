@@ -24,6 +24,7 @@
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.mesh :as mesh]
+            [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
@@ -33,6 +34,7 @@
             [datachannel.api :as api])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer HttpsConfigurator HttpsExchange HttpsParameters HttpsServer]
            [java.io ByteArrayInputStream ByteArrayOutputStream File InputStream OutputStream RandomAccessFile]
+           [java.lang.management BufferPoolMXBean ManagementFactory]
            [java.net InetSocketAddress ServerSocket Socket SocketException URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio ByteBuffer]
@@ -1641,24 +1643,34 @@
                     (if (and (empty? msgs) (empty? bcasts) (pos? wait-ms))
                       (let [max-waiters (long (or (:max-relay-waiters config) 256))
                             max-client-waiters (long (or (:max-relay-waiters-per-pubkey config) 4))
-                            current-waiters (count (distinct (apply concat (vals @relay-waiters-atom))))
-                            client-waiters (count (get @relay-waiters-atom norm-pk #{}))]
+                            p (promise)
+                            waiter-id (System/identityHashCode p)
+                            by-pk (reduce-kv (fn [acc k v]
+                                               (if (= k :broadcast)
+                                                 acc
+                                                 (assoc acc k (into {} (map (fn [wp] [(System/identityHashCode wp) wp]) v)))))
+                                             {}
+                                             @relay-waiters-atom)
+                            [_ admitted? effs] (state-root/admit-bounded-waiter
+                                                by-pk norm-pk waiter-id p
+                                                {:max-waiters max-waiters
+                                                 :max-per-pubkey max-client-waiters})
+                            reject-reason (:reason (first effs))]
                         (cond
-                          (>= current-waiters max-waiters)
+                          (and (not admitted?) (= reject-reason :http-waiter-global-cap-exceeded))
                           (send-response exchange
                                          {:response/status 429
                                           :response/headers {"Content-Type" "application/json; charset=utf-8"}
                                           :response/body (json/write-str {"ok" false "error" "too-many-waiters" "status" "rejected"})})
 
-                          (>= client-waiters max-client-waiters)
+                          (not admitted?)
                           (send-response exchange
                                          {:response/status 429
                                           :response/headers {"Content-Type" "application/json; charset=utf-8"}
                                           :response/body (json/write-str {"ok" false "error" "too-many-client-waiters" "status" "rejected" "reason" "too-many-client-waiters"})})
 
                           :else
-                          (let [p (promise)
-                                _ (swap! relay-waiters-atom (fn [m]
+                          (let [_ (swap! relay-waiters-atom (fn [m]
                                                               (-> m
                                                                   (update norm-pk (fnil conj #{}) p)
                                                                   (update :broadcast (fnil conj #{}) p))))
@@ -2590,13 +2602,24 @@
                  sdf (SimpleDateFormat. "yyyy-MM")
                  month-key (.format sdf (Date. now-ms))
                  egress (get-in @limiter-atom [:egress-by-month month-key] 0)
-                 body (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d\n"
+                 rt-jvm (Runtime/getRuntime)
+                 heap-used (- (.totalMemory rt-jvm) (.freeMemory rt-jvm))
+                 direct-pool (try
+                               (first (filter #(= "direct" (.getName ^BufferPoolMXBean %))
+                                              (ManagementFactory/getPlatformMXBeans BufferPoolMXBean)))
+                               (catch Exception _ nil))
+                 direct-bytes (if direct-pool (.getMemoryUsed ^BufferPoolMXBean direct-pool) 0)
+                 direct-count (if direct-pool (.getCount ^BufferPoolMXBean direct-pool) 0)
+                 body (format "role=%s leader=%s term=%s epoch=%s healthy=%d egress_bytes=%d jvm_heap_used=%d jvm_direct_buf_bytes=%d jvm_direct_buf_count=%d\n"
                               (name (or (:role st) :standalone))
                               (str (or (:leader-id st) :none))
                               (str (or (:term st) 0))
                               (str (or (:epoch st) :none))
                               (count (or (:healthy-nodes st) #{}))
-                              (long egress))]
+                              (long egress)
+                              (long heap-used)
+                              (long direct-bytes)
+                              (long direct-count))]
              (send-response exchange
                             {:response/status 200
                              :response/headers {"Content-Type" "text/plain; charset=utf-8"}
@@ -2927,6 +2950,25 @@
         forwarded-ips-atom (atom {})
         relay-atom (or (:relay-atom config) (atom (relay/init-relay-state (get-in config [:http :relay]))))
         relay-waiters-atom (or (:relay-waiters-atom config) (atom {}))
+        cas-retry-atom (atom (state-root/init-cas-retry-window))
+        state-root-atom (atom
+                         (reduce (fn [r spec]
+                                   (first (state-root/register-resource-registry r spec)))
+                                 (state-root/init-state-root {:node-id (or (:node/id config) :http-shell) :runtime :jvm-http})
+                                 [{:registry/name :shell/http-waiters
+                                   :registry/bound {:max-entries (long (or (:max-relay-waiters config) state-root/default-max-waiters))
+                                                    :max-bytes nil
+                                                    :eviction :reject-429}
+                                   :registry/reaper {:timeout-ms 30000 :on-shutdown true}
+                                   :registry/destroy! (fn [p] (when p (try (deliver p :shutdown) (catch Exception _ nil))))}
+                                  {:registry/name :shell/http-forwarded-ips
+                                   :registry/bound {:max-entries 4096 :max-bytes nil :eviction :ttl}
+                                   :registry/reaper {:on-shutdown true}
+                                   :registry/destroy! (fn [k] (swap! forwarded-ips-atom dissoc k))}
+                                  {:registry/name :shell/relay-chain-state-cache
+                                   :registry/bound {:max-entries 256 :max-bytes nil :eviction :ttl}
+                                   :registry/reaper {:on-shutdown true}
+                                   :registry/destroy! (fn [_] nil)}]))
         val-bootstrap (infra/resolve-validator-bootstrap (or (:validator-bootstrap config) (when subnet-runtime (:validator-bootstrap subnet-runtime))))
         bridge-conn-atom (atom nil)
         on-bridge-msg (fn [payload]
@@ -3134,6 +3176,12 @@
                                (when-let [c @bridge-conn-atom]
                                  (when-let [n (:node c)]
                                    (try (api/close! n) (catch Exception _ nil))))
+                               (doseq [ws (vals @relay-waiters-atom)
+                                       p ws]
+                                 (try (deliver p :shutdown) (catch Exception _ nil)))
+                               (reset! relay-waiters-atom {})
+                               (reset! forwarded-ips-atom {})
+                               (reset! relay-chain-state-cache {})
                                (when front (try (.close ^ServerSocket front) (catch Exception _ nil)))
                                (when http (try (.stop ^HttpServer http 0) (catch Exception _ nil)))
                                (when https (try (.stop ^HttpsServer https 0) (catch Exception _ nil)))
@@ -3141,6 +3189,8 @@
             resources {:front front-door-sock :http http-server :https https-server :exec vthread-executor}]
         (infra/apply-shell-event! shell-atom {:type :started :generation gen :resources resources})
         {:shell-atom shell-atom
+         :state-root-atom state-root-atom
+         :cas-retry-atom cas-retry-atom
          :http-server http-server
          :https-server https-server
          :front-door-sock front-door-sock

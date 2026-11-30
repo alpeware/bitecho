@@ -214,6 +214,23 @@
         (js/Math.round (/ limit 1048576.0))))
     (catch :default _ nil)))
 
+(defn- sample-v8-heap-space-statistics
+  "BIP-028 Phase 3 (Layer 2 Telemetry): Returns Closure `:advanced`-safe V8 heap space
+   statistics from `v8.getHeapSpaceStatistics()`."
+  []
+  (try
+    (let [v8 (js/require "v8")
+          spaces (.getHeapSpaceStatistics v8)]
+      (when (and spaces (array? spaces))
+        (mapv (fn [^js sp]
+                {:space_name (str (or (gobj/get sp "space_name") ""))
+                 :space_size (long (or (gobj/get sp "space_size") 0))
+                 :space_used_size (long (or (gobj/get sp "space_used_size") 0))
+                 :space_available_size (long (or (gobj/get sp "space_available_size") 0))
+                 :physical_space_size (long (or (gobj/get sp "physical_space_size") 0))})
+              (array-seq spaces))))
+    (catch :default _ nil)))
+
 (defn- apply-server-hardening!
   "BIP-027 S3: Closure `:advanced`-safe shared server hardening helper applied to ALL 6
    `createServer` listeners (`:http`, `:https`, `:validator-http`, `:diag-http`,
@@ -1566,11 +1583,13 @@
               :healthy (count (or (:healthy-nodes le) #{}))
               :egress_bytes egress
               :pointer_count (count (get-in sub [:data :pointers]))
-              :memory (cond-> (assoc memory
-                                     :gc_pause_ms (long (:last-gc-pause-ms rt-metrics 0))
-                                     :array_buffers_bytes (:array-buffers-bytes memory)
-                                     :external_bytes (:external-bytes memory))
-                        (number? max-old-space-mb) (assoc :max_old_space_mb max-old-space-mb))
+              :memory (let [heap-spaces (sample-v8-heap-space-statistics)]
+                        (cond-> (assoc memory
+                                       :gc_pause_ms (long (:last-gc-pause-ms rt-metrics 0))
+                                       :array_buffers_bytes (:array-buffers-bytes memory)
+                                       :external_bytes (:external-bytes memory))
+                          (number? max-old-space-mb) (assoc :max_old_space_mb max-old-space-mb)
+                          (seq heap-spaces) (assoc :heap_spaces heap-spaces)))
               :passthrough {:active_pairs (count (:active-pairs pt-reg))
                             :draining_pairs (count (:draining-order pt-reg))
                             :active_drain_timers (long (:active-timers pt-reg 0))
@@ -5878,6 +5897,7 @@
                                        (seq (:genesis-ledger raw-val-cfg))
                                        (seq (:validators raw-val-cfg))
                                        (:enable-validator? config)))
+            rt-atom (atom nil)
             state-root-atom (atom
                              (reduce (fn [r spec]
                                        (first (state-root/register-resource-registry r spec)))
@@ -5899,7 +5919,13 @@
                                       {:registry/name :shell/mesh-peer-ice-pwds
                                        :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
                                        :registry/reaper {:on-insert-evict true}
-                                       :registry/destroy! (fn [entry] (when (fn? (:evict! entry)) (try ((:evict! entry)) (catch :default _ nil))))}
+                                       :registry/destroy! (fn [ufrag]
+                                                            (when-let [pwds-atom (get-in @rt-atom [:validator-node :peer-ice-pwds])]
+                                                              (when (some? ufrag)
+                                                                (swap! pwds-atom
+                                                                       (fn [m]
+                                                                         (let [m' (dissoc (or m {}) ufrag [:owner ufrag])]
+                                                                           (assoc m' :order (vec (remove #{ufrag} (or (:order m') []))))))))))}
                                       {:registry/name :shell/mesh-chunk-handlers
                                        :registry/bound {:max-entries state-root/default-max-chunk-handlers :max-bytes nil :eviction :timeout}
                                        :registry/reaper {:timeout-ms 15000}
@@ -5912,7 +5938,6 @@
                                        :registry/bound {:max-entries 16 :max-bytes nil :eviction :coalesce}
                                        :registry/reaper {:on-flush-complete true}
                                        :registry/destroy! (fn [tmp-path] (when tmp-path (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))))}]))
-            rt-atom (atom nil)
             rt {:config config
                 :node-id node-id
                 :state-dir state-dir
