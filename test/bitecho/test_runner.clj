@@ -47,6 +47,7 @@
             [bitecho.d55-bip028-phase1-state-root-test]
             [bitecho.d56-bip028-phase2-shells-test]
             [bitecho.d57-bip028-phase3-jvm-shells-test]
+            [bitecho.d58-pointer-layer-multi-subnet-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]

@@ -173,10 +173,40 @@
   "Devnet validator node3 Ed25519 pubkey authorized for telemetry/node3/* observability digests."
   "302a300506032b65700321007b7f58652a2c26b4180aeee45ff12f927a45d92e00fc3462c5d854f6203351f1")
 
+(def default-hosted-subnets
+  "Default set of subnets whose signed pointers are hosted by infra relays
+   (P0 pointer-layer mechanism; extensible via `apply-publish-policy-hook`)."
+  #{"bitecho.org/infra"
+    "bitecho.org/dev"
+    "bitecho.org/team"
+    "bitecho.org/ops"
+    "devnet.bitecho.org"})
+
+(defn apply-publish-policy-hook
+  "Declarative WS2 publish-policy hook: merges `{:hosted-subnets #{...} :path-acl [...]}`
+   into a subnet `policy` map (prepending override path-ACL rules so they match before
+   fallback wildcards) and recomputes `:subnet/genesis-policy-cid`.
+   Allows plugging the consented WS2 pubkey table in with zero mechanism rework."
+  [policy publish-policy]
+  (if-not (map? publish-policy)
+    policy
+    (let [extra-subnets (when (seq (:hosted-subnets publish-policy))
+                          (into #{} (map str) (:hosted-subnets publish-policy)))
+          extra-acl (when (seq (:path-acl publish-policy))
+                      (vec (:path-acl publish-policy)))
+          merged (cond-> policy
+                   extra-subnets
+                   (update :subnet/hosted-subnets #(into (set (or % #{})) extra-subnets))
+
+                   extra-acl
+                   (update :subnet/path-acl #(into extra-acl (or % []))))]
+      (assoc merged :subnet/genesis-policy-cid (subnet/policy-cid (dissoc merged :subnet/genesis-policy-cid))))))
+
 (defn default-infra-policy
   "Constructs the canonical `\"bitecho.org/infra\"` Subnet policy map."
-  [{:keys [subnet-id trust-anchors cold-pubkey domain-pubkey threshold acme-thumbprint denied-cids]}]
+  [{:keys [subnet-id trust-anchors cold-pubkey domain-pubkey threshold acme-thumbprint denied-cids hosted-subnets publish-policy]}]
   (let [sid (or subnet-id "bitecho.org/infra")
+        hosted (into #{(str sid)} (map str (or hosted-subnets default-hosted-subnets)))
         anchors (set (map #(str/lower-case (str/trim (str %))) trust-anchors))
         cold-pk (when (and (string? cold-pubkey) (not (str/blank? cold-pubkey)))
                   (str/lower-case (str/trim cold-pubkey)))
@@ -211,11 +241,17 @@
                    {:pattern "dns/*" :principal {:type :allowlist}})
         base (cond-> {:subnet/id sid
                       :subnet/parent-id "global"
+                      :subnet/hosted-subnets hosted
                       :subnet/gate gate
                       :subnet/path-acl [{:pattern "subnet/policy"    :principal {:type :governance}}
                                         {:pattern "dist/*"           :principal {:type :allowlist :signers dist-signers}}
                                         {:pattern "releases/*"       :principal {:type :allowlist :signers releases-signers}}
                                         {:pattern "pkg/*"            :principal {:type :allowlist :signers pkg-signers}}
+                                        {:pattern "patches/*"        :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "docs/*"           :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "plans/*"          :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "policy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "reviews/*"        :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/SKILL.md"     :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/ONBOARDING.md" :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/llms.txt"     :principal {:type :allowlist :signers doc-blog-signers}}
@@ -249,8 +285,54 @@
                       :subnet/replication {:replication/pointers :leader-election
                                            :replication/blobs :eager-push}}
                (seq denied-cids)
-               (assoc :subnet/denied-cids (set (map #(str/lower-case (str/trim (str %))) denied-cids))))]
-    (assoc base :subnet/genesis-policy-cid (subnet/policy-cid base))))
+               (assoc :subnet/denied-cids (set (map #(str/lower-case (str/trim (str %))) denied-cids))))
+        pol (assoc base :subnet/genesis-policy-cid (subnet/policy-cid base))]
+    (if (map? publish-policy)
+      (apply-publish-policy-hook pol publish-policy)
+      pol)))
+
+(defn lookup-hosted-pointer
+  "Pure lookup of a hosted pointer at `[subnet path]` in a subnet runtime instance `inst`.
+   Normalizes leading `/` on `path`. Enforces strict subnet isolation when `subnet` is provided."
+  [inst subnet path]
+  (when (and (map? inst) (string? path) (not (str/blank? path)))
+    (let [norm-path (str/replace (str/trim path) #"^/+" "")
+          eff-sub (if (and (string? subnet) (not (str/blank? subnet)))
+                    (str/trim subnet)
+                    (str (or (:subnet-id inst) (get-in inst [:policy :subnet/id]) "bitecho.org/infra")))
+          k [eff-sub norm-path]]
+      (or (get-in inst [:data :pointers k])
+          (get-in inst [:pointers k])))))
+
+(declare normalize-artifact-pointer)
+
+(defn verify-fetched-artifact-pointer
+  "Fail-closed client verification of an HTTP-fetched pointer from `GET /artifact/v1/pointer`.
+   Normalizes the pointer map, validates Ed25519 signature via `data/verify-pointer`,
+   and enforces exact `:pointer/subnet` and normalized `:pointer/path` match.
+   Returns `{:ok? true :pointer canon-ptr}` or `{:ok? false :error kw}`."
+  [raw-ptr expected-subnet expected-path]
+  (let [norm-ptr (normalize-artifact-pointer raw-ptr)
+        norm-path (when (string? expected-path)
+                    (str/replace (str/trim expected-path) #"^/+" ""))
+        norm-sub (when (and (string? expected-subnet) (not (str/blank? expected-subnet)))
+                   (str/trim expected-subnet))]
+    (cond
+      (nil? norm-ptr)
+      {:ok? false :error :invalid-pointer}
+
+      (and norm-sub (not= norm-sub (str (:pointer/subnet norm-ptr))))
+      {:ok? false :error :pointer-subnet-mismatch}
+
+      (and (not (str/blank? (str norm-path)))
+           (not= norm-path (str/replace (str/trim (str (:pointer/path norm-ptr))) #"^/+" "")))
+      {:ok? false :error :pointer-path-mismatch}
+
+      :else
+      (let [v (data/verify-pointer norm-ptr)]
+        (if (:ok? v)
+          {:ok? true :pointer (:pointer v)}
+          {:ok? false :error (or (:error v) :invalid-pointer-signature)})))))
 
 (defn merge-upgraded-policy
   "Pure helper: merges newly added `:subnet/path-acl` patterns and upgraded

@@ -22,6 +22,7 @@
             [bitecho.d55-bip028-phase1-state-root-test]
             [bitecho.d56-bip028-phase2-shells-test]
             [bitecho.d57-bip028-phase3-jvm-shells-test]
+            [bitecho.d58-pointer-layer-multi-subnet-test]
             [bitecho.economy.account-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
@@ -93,6 +94,7 @@
              'bitecho.d55-bip028-phase1-state-root-test
              'bitecho.d56-bip028-phase2-shells-test
              'bitecho.d57-bip028-phase3-jvm-shells-test
+             'bitecho.d58-pointer-layer-multi-subnet-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

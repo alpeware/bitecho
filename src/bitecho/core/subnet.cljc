@@ -561,7 +561,9 @@
       (get-in policy [:subnet/gate :gate/acme-thumbprint])
       (assoc :acme-thumbprint (get-in policy [:subnet/gate :gate/acme-thumbprint]))
       (get-in policy [:subnet/gate :gate/allowed-dac-capabilities])
-      (assoc :allowed-dac-capabilities (get-in policy [:subnet/gate :gate/allowed-dac-capabilities])))))
+      (assoc :allowed-dac-capabilities (get-in policy [:subnet/gate :gate/allowed-dac-capabilities]))
+      (seq (:subnet/hosted-subnets policy))
+      (assoc :hosted-subnets (into #{} (map str) (:subnet/hosted-subnets policy))))))
 
 ;; =============================================================================
 ;; 3. Child State-Root Anchoring (Milestone 12 / UNIFICATION.md §§4-6)

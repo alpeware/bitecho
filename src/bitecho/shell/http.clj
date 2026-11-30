@@ -13,6 +13,7 @@
    - Hot-reloadable X.509 TLS manager integrated with `\"tls/current-cert\"` follower replication."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.acme :as acme-proto]
             [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.faucet :as faucet]
@@ -2416,11 +2417,43 @@
                               :response/body (json/write-str {"ok" false "error" "blob-not-found" "cid" cid})}))))
 
         (= clean-path "/artifact/v1/pointer")
-        (if-not (= method :POST)
+        (cond
+          (or (= method :GET) (= method :HEAD))
+          (let [qparams (parse-query-params (get-in req [:request/uri :query]))
+                req-path (or (get qparams "path") "")
+                req-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
+                inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
+                ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)]
+            (if-not ptr
+              (send-response exchange
+                             {:response/status 404
+                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                              :response/body (json/write-str {"ok" false
+                                                              "error" "pointer-not-found"
+                                                              "subnet" (or req-subnet (:subnet-id inst))
+                                                              "path" req-path})})
+              (let [headers (cond-> {"Content-Type" "application/edn; charset=utf-8"
+                                     "Cache-Control" "no-store"}
+                              (:pointer/target ptr) (assoc "X-Bitecho-Blob-Cid" (str (:pointer/target ptr))))
+                    body (pr-str {:ok true
+                                  :subnet (:pointer/subnet ptr)
+                                  :path (:pointer/path ptr)
+                                  :cid (:pointer/target ptr)
+                                  :seq (:pointer/seq ptr)
+                                  :authority (:pointer/authority ptr)
+                                  :pointer ptr})]
+                (send-response exchange
+                               {:response/status 200
+                                :response/headers headers
+                                :response/body (when-not (= method :HEAD) body)}))))
+
+          (not= method :POST)
           (send-response exchange
                          {:response/status 405
-                          :response/headers {"Allow" "POST" "Content-Type" "application/json; charset=utf-8"}
+                          :response/headers {"Allow" "GET, HEAD, POST" "Content-Type" "application/json; charset=utf-8"}
                           :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+
+          :else
           (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
                                               (read-body-bounded is 65536))]
             (if body-exceeded?

@@ -2063,6 +2063,75 @@
            (:state hyd))))
      state)))
 
+(defn hydrate-artifact-get-async!
+  "P0 Pointer-Layer Read-Through (Node.js):
+   For `artifact-get`, checks local hot/disk cache first. On local miss with `relay-url`:
+   1. If target CID is unknown and `path` is provided, fetches `GET <base>/artifact/v1/pointer?subnet=...&path=...`
+      and verifies Ed25519 signature + subnet + path fail-closed via `core-infra/verify-fetched-artifact-pointer`,
+      hydrating `[:artifact-pointers [subnet path]]` into `state-atom`.
+   2. Fetches `GET <base>/artifact/v1/blob/<cid>`, verifies `data/compute-cid == cid` fail-closed,
+      caches on disk, and injects the bytes into transient read state before invoking `(cb st-for-cmd)`."
+  [state-file state-atom cmd-map relay-url opts cb]
+  (let [base (when (and (string? relay-url) (not (str/blank? relay-url)))
+               (str/replace (str/trim relay-url) #"/+$" ""))
+        state-dir (when (and state-file (not (str/blank? (str state-file))))
+                    (.dirname node-path (str state-file)))
+        fetch-blob-or-done!
+        (fn [cid]
+          (if-not (and cid (string? cid) (not (str/blank? cid)))
+            (cb @state-atom)
+            (let [hyd (if state-file
+                        (hydrate-cache-blob! state-file @state-atom cid opts)
+                        {:hit? false :state @state-atom})]
+              (if (:hit? hyd)
+                (cb (cache/inject-hydrated-blob (:state hyd) cid (:bytes hyd)))
+                (if-not base
+                  (cb (:state hyd))
+                  (http-get-bytes!
+                   (str base "/artifact/v1/blob/" cid)
+                   nil 15000
+                   (fn [res]
+                     (if-not (:ok? res)
+                       (cb @state-atom)
+                       (let [u8 (crypto/compact-u8 (:bytes res))
+                             actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
+                         (if (not= actual-cid cid)
+                           (do
+                             (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                             (cb @state-atom))
+                           (do
+                             (when state-dir
+                               (try (write-cache-blob! state-dir cid u8) (catch :default _ nil)))
+                             (cb (cache/inject-hydrated-blob @state-atom cid u8)))))))))))))
+        local-cid (cache/resolve-read-target-cid @state-atom "artifact-get" cmd-map)]
+    (if local-cid
+      (fetch-blob-or-done! local-cid)
+      (let [req-path (or (get cmd-map "path") (:path cmd-map))
+            norm-path (when (string? req-path) (str/replace (str/trim req-path) #"^/+" ""))
+            req-sub (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom) "global")]
+        (if-not (and base (not (str/blank? (str norm-path))))
+          (cb @state-atom)
+          (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str req-sub))
+                         "&path=" (js/encodeURIComponent norm-path))]
+            (http-get-string!
+             url 10000
+             (fn [body]
+               (if-not (and (string? body) (not (str/blank? body)))
+                 (cb @state-atom)
+                 (let [parsed (or (try (edn/read-string body) (catch :default _ nil))
+                                  (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
+                       raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                       v (core-infra/verify-fetched-artifact-pointer raw-ptr req-sub norm-path)]
+                   (if-not (:ok? v)
+                     (do
+                       (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+                       (cb @state-atom))
+                     (let [ptr (:pointer v)
+                           p-sub (str (:pointer/subnet ptr))
+                           p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")]
+                       (swap! state-atom assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                       (fetch-blob-or-done! (:pointer/target ptr))))))))))))))
+
 (defn migrate-legacy-state-file!
   "BIP-025 §2.4 (V2, A1, A2): Crash-safe, idempotent extract-before-compact migration of legacy
    bloated `state.fressian` into `<state-dir>/cache/blobs/<2>/<cid>` + `<state-dir>/cache/index.fressian`."
@@ -4886,6 +4955,25 @@
                        commit-art!)
                       (commit-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
 
+              (= eff-domain-verb "artifact-get")
+              (let [art-relay (or (get cmd-map "relay_url")
+                                  (get cmd-map "relay-url")
+                                  (:relay-url cmd-map)
+                                  relay-url)]
+                (hydrate-artifact-get-async!
+                 state-file state-atom cmd-map art-relay {:state-atom state-atom}
+                 (fn [st-for-cmd]
+                   (let [raw-res0 (light-core/process-jsonl-line st-for-cmd effective-line (:privkey-bytes identity))
+                         raw-res (assoc raw-res0 :state (cache/prune-inline-hot-blobs (:state raw-res0) 0))
+                         out-write-res (maybe-write-artifact-out-file! eff-domain-verb cmd-map (:response raw-res) state-atom)
+                         res (if (:applied? out-write-res)
+                               (assoc raw-res :response (:response out-write-res) :state @state-atom)
+                               raw-res)]
+                     (when (:state res)
+                       (reset! state-atom (:state res))
+                       (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
+                     (finish-resp! res)))))
+
               :else
               (let [st-before @state-atom
                     status-cmd? (= verb "status")
@@ -6800,6 +6888,25 @@
                                                      art-relay "artifact-put" (assoc (:publish-intent prep) "ok" true)
                                                      commit-art!)
                                                     (commit-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
+
+                                            (= eff-domain-verb "artifact-get")
+                                            (let [art-relay (or (get cmd-map "relay_url")
+                                                                (get cmd-map "relay-url")
+                                                                (:relay-url cmd-map)
+                                                                effective-relay-url)]
+                                              (hydrate-artifact-get-async!
+                                               state-file state-atom cmd-map art-relay {:sync? true :state-atom state-atom}
+                                               (fn [st-for-cmd]
+                                                 (let [raw-res0 (light-core/handle-command st-for-cmd cmd-map (:privkey-bytes identity))
+                                                       raw-res (assoc raw-res0 :state (cache/prune-inline-hot-blobs (:state raw-res0) 0))
+                                                       out-write-res (maybe-write-artifact-out-file! eff-domain-verb cmd-map (:response raw-res) state-atom)
+                                                       res (if (:applied? out-write-res)
+                                                             (assoc raw-res :response (:response out-write-res) :state @state-atom)
+                                                             raw-res)]
+                                                   (when (:state res) (reset! state-atom (:state res)))
+                                                   (when state-file (save-light-state! state-file @state-atom))
+                                                   (emit-json-line! (:response res))
+                                                   (.exit js/process (if (true? (get (:response res) "ok")) 0 1))))))
 
                                             :else
                                             (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get"} eff-domain-verb)

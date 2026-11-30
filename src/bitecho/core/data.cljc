@@ -1069,8 +1069,13 @@
                 (not (str/blank? (:pointer/sig pointer))))
      {:ok? false :error :malformed-pointer}
      (let [expected-subnet (:subnet ctx)
-           ptr-subnet (:pointer/subnet pointer)]
-       (if (and expected-subnet (not= (str expected-subnet) (str ptr-subnet)))
+           hosted-subnets (:hosted-subnets ctx)
+           ptr-subnet (str (:pointer/subnet pointer))
+           subnet-ok? (or (nil? expected-subnet)
+                          (= (str expected-subnet) ptr-subnet)
+                          (and (set? hosted-subnets)
+                               (contains? hosted-subnets ptr-subnet)))]
+       (if-not subnet-ok?
          {:ok? false :error :pointer-subnet-mismatch}
          (let [expires (:pointer/expires pointer)
                expires-epoch (:pointer/expires-epoch pointer)

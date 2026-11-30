@@ -678,6 +678,53 @@
         (catch Exception e
           {:ok? false :error "missing-artifact" :detail (.getMessage e) :attempted [base]})))))
 
+(defn fetch-and-hydrate-artifact-pointer!
+  "P0 Pointer-Layer Read-Through: Fetches a signed pointer from `GET <base>/artifact/v1/pointer?subnet=...&path=...`
+   across `relay-urls`, verifies Ed25519 signature + subnet + path fail-closed via
+   `core-infra/verify-fetched-artifact-pointer`, and hydrates `[:artifact-pointers [subnet norm-path]]`
+   into `state-atom`."
+  [state-atom relay-urls subnet path]
+  (let [norm-path (when (string? path) (str/replace (str/trim path) #"^/+" ""))
+        norm-sub (when (and (string? subnet) (not (str/blank? subnet))) (str/trim subnet))
+        urls (remove str/blank? (map #(when (string? %) (str/replace (str/trim %) #"/+$" "")) relay-urls))]
+    (if-not (and (not (str/blank? (str norm-path))) (seq urls))
+      {:ok? false :error :missing-pointer-params}
+      (loop [rem urls]
+        (if (empty? rem)
+          {:ok? false :error :pointer-not-found}
+          (let [base (first rem)
+                q-sub (java.net.URLEncoder/encode (or norm-sub "global") "UTF-8")
+                q-path (java.net.URLEncoder/encode norm-path "UTF-8")
+                url (str base "/artifact/v1/pointer?subnet=" q-sub "&path=" q-path)
+                res (try
+                      (let [req (-> (HttpRequest/newBuilder (URI/create url))
+                                    (.timeout (Duration/ofMillis 15000))
+                                    (.GET)
+                                    (.build))
+                            resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
+                            status (.statusCode resp)]
+                        (when (= 200 status)
+                          (let [body (.body resp)
+                                parsed (or (try (edn/read-string body) (catch Exception _ nil))
+                                           (try (json/read-str body) (catch Exception _ nil)))
+                                raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                                v (core-infra/verify-fetched-artifact-pointer raw-ptr norm-sub norm-path)]
+                            (if (:ok? v)
+                              {:ok? true :pointer (:pointer v) :source url}
+                              (do
+                                (when state-atom
+                                  (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0)))
+                                nil)))))
+                      (catch Exception _ nil))]
+            (if (:ok? res)
+              (let [ptr (:pointer res)
+                    p-sub (str (:pointer/subnet ptr))
+                    p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")]
+                (when state-atom
+                  (swap! state-atom assoc-in [:artifact-pointers [p-sub p-path]] ptr))
+                res)
+              (recur (rest rem)))))))))
+
 (defn save-light-state!
   "Persists sanitized light-node state via cross-platform Fressian (`state.fressian`)
    with atomic move and 0600 permissions (`M2a-2`: writes strictly to `state-file` without
@@ -902,20 +949,29 @@
   ([state-dir state-atom eff-verb cmd-map]
    (maybe-hydrate-state-for-read! state-dir state-atom eff-verb cmd-map nil))
   ([state-dir state-atom eff-verb cmd-map relay-urls]
-   (let [st @state-atom]
-     (if-let [target-cid (and state-dir (cache/resolve-read-target-cid st eff-verb cmd-map))]
-       (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
-         (if (:ok? hyd)
-           (cache/inject-hydrated-blob @state-atom target-cid (:blob hyd))
-           (let [urls (or (seq relay-urls)
-                          (seq (remove str/blank? [(get cmd-map "relay_url") (get cmd-map "relay")])))]
+   (let [urls (or (seq relay-urls)
+                  (seq (remove str/blank? [(get cmd-map "relay_url") (get cmd-map "relay")])))]
+     (when (and (= eff-verb "artifact-get")
+                (seq urls)
+                (nil? (cache/resolve-read-target-cid @state-atom eff-verb cmd-map)))
+       (when-let [req-path (or (get cmd-map "path") (:path cmd-map))]
+         (let [req-sub (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom) "global")]
+           (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub req-path))))
+     (let [st @state-atom]
+       (if-let [target-cid (and state-dir (cache/resolve-read-target-cid st eff-verb cmd-map))]
+         (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
+           (if (:ok? hyd)
+             (cache/inject-hydrated-blob @state-atom target-cid (:blob hyd))
              (if (and (= eff-verb "artifact-get") (seq urls))
-               (let [rem (fetch-and-hydrate-artifact-blob! state-dir urls target-cid state-atom)]
+               (let [rem (some (fn [u]
+                                 (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid)]
+                                   (when (:ok? r) r)))
+                               urls)]
                  (if (:ok? rem)
                    (cache/inject-hydrated-blob @state-atom target-cid (:blob rem))
                    @state-atom))
-               @state-atom))))
-       st))))
+               @state-atom)))
+         st)))))
 
 (defn load-or-rebuild-cache-index!
   "BIP-025 §2.2 (Axiom A2): Loads `<state-dir>/cache/index.fressian` or, if missing/corrupt,
@@ -3767,15 +3823,23 @@
 
                       :else
                       (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get"} eff-domain-verb)
+                            art-relay-urls (vec (remove str/blank?
+                                                        [(get effective-map-with-now "relay_url")
+                                                         (get effective-map-with-now "relay-url")
+                                                         (:relay-url effective-map-with-now)
+                                                         relay-url]))
                             hydrated-from-cache? (and read-blob-cmd?
                                                       state-file
-                                                      (some? (cache/resolve-read-target-cid @state-atom eff-domain-verb effective-map-with-now)))
+                                                      (or (= eff-domain-verb "artifact-get")
+                                                          (some? (cache/resolve-read-target-cid @state-atom eff-domain-verb effective-map-with-now))))
                             st-for-cmd (cond
                                          (= eff-domain-verb "status")
                                          (assoc @state-atom :runtime-ctx (merge (:runtime-ctx @state-atom) (build-light-runtime-ctx)))
 
                                          hydrated-from-cache?
-                                         (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".") state-atom eff-domain-verb effective-map-with-now)
+                                         (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")
+                                                                        state-atom eff-domain-verb effective-map-with-now
+                                                                        art-relay-urls)
 
                                          :else
                                          @state-atom)
@@ -5461,11 +5525,19 @@
 
                         :else
                         (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get"} eff-domain-verb)
+                              art-relay-urls (vec (remove str/blank?
+                                                          [(get cmd-map "relay_url")
+                                                           (get cmd-map "relay-url")
+                                                           (:relay-url cmd-map)
+                                                           effective-relay-url]))
                               hydrated-from-cache? (and read-blob-cmd?
                                                         state-file
-                                                        (some? (cache/resolve-read-target-cid @state-atom eff-domain-verb cmd-map)))
+                                                        (or (= eff-domain-verb "artifact-get")
+                                                            (some? (cache/resolve-read-target-cid @state-atom eff-domain-verb cmd-map))))
                               st-for-cmd (if hydrated-from-cache?
-                                           (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".") state-atom eff-domain-verb cmd-map)
+                                           (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")
+                                                                          state-atom eff-domain-verb cmd-map
+                                                                          art-relay-urls)
                                            @state-atom)
                               cmd-res (light-core/handle-command st-for-cmd cmd-map (:privkey-bytes identity))]
                           (if hydrated-from-cache?

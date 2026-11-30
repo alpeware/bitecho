@@ -2156,8 +2156,37 @@
                  (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})))))))
 
       (= clean-path "/artifact/v1/pointer")
-      (if (not= method "POST")
+      (cond
+        (contains? #{"GET" "HEAD"} method)
+        (let [qparams (core-infra/parse-query-params query-str)
+              req-path (or (get qparams "path") "")
+              req-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
+              inst @(:subnet-atom rt)
+              ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)]
+          (if-not ptr
+            (send-json! res 404 {:ok false
+                                 :error "pointer-not-found"
+                                 :subnet (or req-subnet (:subnet-id inst))
+                                 :path req-path})
+            (let [headers (cond-> {"Content-Type" "application/edn; charset=utf-8"
+                                   "Cache-Control" "no-store"}
+                            (:pointer/target ptr) (assoc "X-Bitecho-Blob-Cid" (str (:pointer/target ptr))))
+                  body (pr-str {:ok true
+                                :subnet (:pointer/subnet ptr)
+                                :path (:pointer/path ptr)
+                                :cid (:pointer/target ptr)
+                                :seq (:pointer/seq ptr)
+                                :authority (:pointer/authority ptr)
+                                :pointer ptr})]
+              (.writeHead res 200 (clj->js headers))
+              (if (= method "HEAD")
+                (.end res)
+                (.end res body)))))
+
+        (not= method "POST")
         (send-json! res 405 {:ok false :error "method-not-allowed"})
+
+        :else
         (read-req-body-bounded!
          req 65536
          (fn [body-buf exceeded?]

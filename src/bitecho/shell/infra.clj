@@ -12,6 +12,7 @@
    5. Idempotent pre-cutover `clj-web` state migration (`migrate-clj-web-state!`) and mail CLI helpers."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.acme :as acme-proto]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
@@ -297,8 +298,9 @@
    BIP-004 §B.2 first-match `:subnet/path-acl` ordering) with `:subnet/genesis-policy-cid` pinned
    and optional `:acme-thumbprint` (`F-B3`).
    Never elevates a hot node key to `:cold-pubkey` when `:cold-pubkey` is nil (`F-C3`)."
-  [{:keys [subnet-id trust-anchors cold-pubkey domain-pubkey threshold acme-thumbprint denied-cids]}]
+  [{:keys [subnet-id trust-anchors cold-pubkey domain-pubkey threshold acme-thumbprint denied-cids hosted-subnets publish-policy]}]
   (let [sid (or subnet-id "bitecho.org/infra")
+        hosted (into #{(str sid)} (map str (or hosted-subnets core-infra/default-hosted-subnets)))
         anchors (set (map #(str/lower-case (str/trim (str %))) trust-anchors))
         cold-pk (when (and (string? cold-pubkey) (not (str/blank? cold-pubkey)))
                   (str/lower-case (str/trim cold-pubkey)))
@@ -329,11 +331,17 @@
                    {:pattern "dns/*" :principal {:type :allowlist}})
         base (cond-> {:subnet/id sid
                       :subnet/parent-id "global"
+                      :subnet/hosted-subnets hosted
                       :subnet/gate gate
                       :subnet/path-acl [{:pattern "subnet/policy"    :principal {:type :governance}}
                                         {:pattern "dist/*"           :principal {:type :allowlist :signers dist-signers}}
                                         {:pattern "releases/*"       :principal {:type :allowlist :signers releases-signers}}
                                         {:pattern "pkg/*"            :principal {:type :allowlist :signers pkg-signers}}
+                                        {:pattern "patches/*"        :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "docs/*"           :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "plans/*"          :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "policy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "reviews/*"        :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/SKILL.md"     :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/ONBOARDING.md" :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/llms.txt"     :principal {:type :allowlist :signers doc-blog-signers}}
@@ -364,8 +372,11 @@
                       :subnet/replication {:replication/pointers :leader-election
                                            :replication/blobs :eager-push}}
                (seq denied-cids)
-               (assoc :subnet/denied-cids (set (map #(str/lower-case (str/trim (str %))) denied-cids))))]
-    (assoc base :subnet/genesis-policy-cid (subnet/policy-cid base))))
+               (assoc :subnet/denied-cids (set (map #(str/lower-case (str/trim (str %))) denied-cids))))
+        pol (assoc base :subnet/genesis-policy-cid (subnet/policy-cid base))]
+    (if (map? publish-policy)
+      (core-infra/apply-publish-policy-hook pol publish-policy)
+      pol)))
 
 (defn- snapshot-file
   ^File [state-dir]
