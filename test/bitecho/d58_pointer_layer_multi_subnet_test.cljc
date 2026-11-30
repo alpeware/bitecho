@@ -183,4 +183,109 @@
            (finally
              (.stop srv 0)
              (doseq [f (reverse (file-seq (.toFile tmp-dir)))]
-               (.delete f))))))))
+               (.delete f))))))
+
+     (testing "Axiom M2: JVM fetch-and-hydrate-artifact-blob! rejects tampered HTTP blob bytes fail-closed with :remote-blob-cid-mismatch"
+       (let [kp (make-test-kp)
+             good-payload (.getBytes "expected-good-bytes" "UTF-8")
+             tampered-payload (.getBytes "evil-tampered-bytes" "UTF-8")
+             blob (data/make-blob good-payload "text/plain")
+             ptr (make-signed-ptr kp "bitecho.org/dev" "patches/tampered.patch" (:blob/cid blob) 1)
+             srv (com.sun.net.httpserver.HttpServer/create (java.net.InetSocketAddress. "127.0.0.1" 0) 0)
+             port (.getPort (.getAddress srv))
+             tmp-dir (java.nio.file.Files/createTempDirectory "d58-tampered-" (into-array java.nio.file.attribute.FileAttribute []))]
+         (try
+           (.createContext
+            srv "/artifact/v1/pointer"
+            (reify com.sun.net.httpserver.HttpHandler
+              (handle [_ ex]
+                (let [body (.getBytes (pr-str {:ok true :pointer ptr}) "UTF-8")]
+                  (.add (.getResponseHeaders ex) "Content-Type" "application/edn; charset=utf-8")
+                  (.sendResponseHeaders ex 200 (alength body))
+                  (with-open [os (.getResponseBody ex)] (.write os body))))))
+           (.createContext
+            srv (str "/artifact/v1/blob/" (:blob/cid blob))
+            (reify com.sun.net.httpserver.HttpHandler
+              (handle [_ ex]
+                (.add (.getResponseHeaders ex) "Content-Type" "text/plain")
+                (.sendResponseHeaders ex 200 (alength tampered-payload))
+                (with-open [os (.getResponseBody ex)] (.write os tampered-payload)))))
+           (.start srv)
+           (let [st-atom (atom {:artifact-pointers {} :artifact-blobs {} :diagnostics {}})
+                 cmd-map {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "path" "/patches/tampered.patch"}
+                 hydrated (jvm-light/maybe-hydrate-state-for-read!
+                           (.toString tmp-dir) st-atom "artifact-get" cmd-map
+                           [(str "http://127.0.0.1:" port)])]
+             (is (= 1 (get-in @st-atom [:diagnostics :remote-blob-cid-mismatch]))
+                 "Tampered HTTP blob must increment :remote-blob-cid-mismatch")
+             (is (nil? (get-in hydrated [:artifact-blobs (:blob/cid blob)]))
+                 "Tampered HTTP blob must NEVER be injected into hydrated state"))
+           (finally
+             (.stop srv 0)
+             (doseq [f (reverse (file-seq (.toFile tmp-dir)))]
+               (.delete f))))))
+
+     (testing "Axiom M3: Node.js dist/bitecho-light-node.cjs hydrate-artifact-get-async! end-to-end loopback (valid + tampered blob)"
+       (let [bundle (io/file "dist/bitecho-light-node.cjs")]
+         (when (.exists bundle)
+           (let [kp (make-test-kp)
+                 good-payload (.getBytes "node-readthrough-ok" "UTF-8")
+                 tampered-payload (.getBytes "node-tampered-bytes" "UTF-8")
+                 good-blob (data/make-blob good-payload "text/plain")
+                 good-ptr (make-signed-ptr kp "bitecho.org/dev" "patches/node-ok.patch" (:blob/cid good-blob) 1)
+                 bad-blob (data/make-blob (.getBytes "expected-node-bad" "UTF-8") "text/plain")
+                 bad-ptr (make-signed-ptr kp "bitecho.org/dev" "patches/node-bad.patch" (:blob/cid bad-blob) 1)
+                 srv (com.sun.net.httpserver.HttpServer/create (java.net.InetSocketAddress. "127.0.0.1" 0) 0)
+                 port (.getPort (.getAddress srv))
+                 tmp-dir (java.nio.file.Files/createTempDirectory "d58-node-m3-" (into-array java.nio.file.attribute.FileAttribute []))]
+             (try
+               (.createContext
+                srv "/artifact/v1/pointer"
+                (reify com.sun.net.httpserver.HttpHandler
+                  (handle [_ ex]
+                    (let [q (str (.getQuery (.getRequestURI ex)))
+                          ptr (if (str/includes? q "node-bad") bad-ptr good-ptr)
+                          body (.getBytes (pr-str {:ok true :pointer ptr}) "UTF-8")]
+                      (.add (.getResponseHeaders ex) "Content-Type" "application/edn; charset=utf-8")
+                      (.sendResponseHeaders ex 200 (alength body))
+                      (with-open [os (.getResponseBody ex)] (.write os body))))))
+               (.createContext
+                srv (str "/artifact/v1/blob/" (:blob/cid good-blob))
+                (reify com.sun.net.httpserver.HttpHandler
+                  (handle [_ ex]
+                    (.add (.getResponseHeaders ex) "Content-Type" "text/plain")
+                    (.sendResponseHeaders ex 200 (alength good-payload))
+                    (with-open [os (.getResponseBody ex)] (.write os good-payload)))))
+               (.createContext
+                srv (str "/artifact/v1/blob/" (:blob/cid bad-blob))
+                (reify com.sun.net.httpserver.HttpHandler
+                  (handle [_ ex]
+                    (.add (.getResponseHeaders ex) "Content-Type" "text/plain")
+                    (.sendResponseHeaders ex 200 (alength tampered-payload))
+                    (with-open [os (.getResponseBody ex)] (.write os tampered-payload)))))
+               (.start srv)
+               (let [run-node! (fn [path]
+                                 (let [pb (ProcessBuilder.
+                                           ^java.util.List
+                                           ["node" (.getPath bundle) "light-node" "artifact-get"
+                                            "--state-dir" (.toString tmp-dir)
+                                            "--relay-url" (str "http://127.0.0.1:" port)
+                                            "--subnet-id" "bitecho.org/dev"
+                                            "--path" path])
+                                       proc (.start pb)
+                                       out (slurp (.getInputStream proc))
+                                       code (.waitFor proc)]
+                                   {:exit code :out out}))
+                     ok-res (run-node! "/patches/node-ok.patch")
+                     bad-res (run-node! "/patches/node-bad.patch")]
+                 (is (= 0 (:exit ok-res)) (str "Node artifact-get valid must exit 0: " (:out ok-res)))
+                 (is (str/includes? (:out ok-res) "node-readthrough-ok")
+                     "Node hydrate-artifact-get-async! must return verified payload")
+                 (is (not= 0 (:exit bad-res))
+                     "Node artifact-get on tampered blob must fail closed (non-zero exit)")
+                 (is (str/includes? (:out bad-res) "missing-artifact")
+                     "Node hydrate-artifact-get-async! must reject tampered blob bytes fail-closed"))
+               (finally
+                 (.stop srv 0)
+                 (doseq [f (reverse (file-seq (.toFile tmp-dir)))]
+                   (.delete f))))))))))
