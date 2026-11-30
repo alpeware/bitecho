@@ -103,7 +103,17 @@
           r-ok (subnet/reduce-subnet inst1 {:type :publish-pointer :pointer ok-ptr :sender (:pubkey-hex custom-kp) :now-ms test-now-ms})
           r-bad (subnet/reduce-subnet inst1 {:type :publish-pointer :pointer rogue-ptr :sender (:pubkey-hex rogue-kp) :now-ms test-now-ms})]
       (is (true? (:applied? r-ok)))
-      (is (false? (:applied? r-bad))))))
+      (is (false? (:applied? r-bad)))))
+
+  (testing "merge-upgraded-policy propagates :subnet/hosted-subnets into restored legacy snapshots"
+    (let [kp (make-test-kp)
+          def-pol (core-infra/default-infra-policy
+                   {:subnet-id "bitecho.org/infra"
+                    :trust-anchors [(:pubkey-hex kp)]})
+          legacy-snap-pol (dissoc def-pol :subnet/hosted-subnets)
+          upgraded (core-infra/merge-upgraded-policy def-pol legacy-snap-pol)]
+      (is (contains? (:subnet/hosted-subnets upgraded) "bitecho.org/dev")
+          "Restored legacy snapshot policy must inherit :subnet/hosted-subnets on upgrade"))))
 
 (deftest test-verify-fetched-artifact-pointer-fail-closed
   (testing "verify-fetched-artifact-pointer validates Ed25519 signature, subnet, and path fail-closed"

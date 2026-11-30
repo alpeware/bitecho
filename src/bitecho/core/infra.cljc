@@ -365,8 +365,11 @@
           final-acl (into merged-def extra-snap)
           merged-denied (into (set (or (:subnet/denied-cids default-pol) #{}))
                               (or (:subnet/denied-cids snap-pol) #{}))
+          merged-hosted (into (set (or (:subnet/hosted-subnets default-pol) #{}))
+                              (or (:subnet/hosted-subnets snap-pol) #{}))
           merged-base (cond-> (assoc snap-pol :subnet/path-acl final-acl)
-                        (seq merged-denied) (assoc :subnet/denied-cids merged-denied))]
+                        (seq merged-denied) (assoc :subnet/denied-cids merged-denied)
+                        (seq merged-hosted) (assoc :subnet/hosted-subnets merged-hosted))]
       (assoc merged-base :subnet/genesis-policy-cid (subnet/policy-cid merged-base)))))
 
 ;; =============================================================================
