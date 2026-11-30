@@ -2841,7 +2841,7 @@
     (cond
       (:p2p-broadcast? env)
       (let [p2p-sends (keep :send-fn (vals (or (when p2p-peers-atom @p2p-peers-atom) {})))
-            ingress-sends (vals (or (when ingress-peers-atom @ingress-peers-atom) {}))
+            ingress-sends (keep #(if (map? %) (:send-fn %) %) (vals (or (when ingress-peers-atom @ingress-peers-atom) {})))
             all-sends (concat p2p-sends ingress-sends)
             p2p-sent (reduce
                       (fn [acc sfn]
@@ -2864,7 +2864,8 @@
       (:p2p-direct? env)
       (let [norm-target (light-core/normalize-pubkey-hex (:p2p-peer env))
             p2p-entry (when p2p-peers-atom (get @p2p-peers-atom norm-target))
-            ingress-send (when ingress-peers-atom (get @ingress-peers-atom norm-target))
+            ingress-entry (when ingress-peers-atom (get @ingress-peers-atom norm-target))
+            ingress-send (if (map? ingress-entry) (:send-fn ingress-entry) ingress-entry)
             direct-send (or (:send-fn p2p-entry) ingress-send)]
         (if direct-send
           (let [direct-ok? (try
@@ -3207,7 +3208,7 @@
             (reset! state-atom (:state cmd-res))
             (when emit-event! (doseq [ev (:stdout-events cmd-res)] (emit-event! ev)))))))))
 
-(defn- admit-bounded-peer-entry!
+(defn admit-bounded-peer-entry!
   "BIP-028 Phase 3: Admits a peer entry into `peers-atom` via pure `state-root/admit-bounded-peer`,
    preserving flat `{peer-id entry}` map shape via `::order` metadata, executing `:close-peer`
    cleanup outside the `swap!`, and counting `:diagnose` effects in `state-atom`."
@@ -3319,7 +3320,9 @@
                                     (api/close! peer-node)
                                     (on-close-fn {:type :on-close})
                                     (catch Exception _ nil)))]
-                (admit-bounded-peer-entry! ingress-peers-atom peer-key peer-send!
+                (admit-bounded-peer-entry! ingress-peers-atom peer-key
+                                           {:send-fn peer-send!
+                                            :close-fn peer-close!}
                                            state-root/default-max-ingress-peers
                                            :shell/ingress-peers state-atom)
                 (api/set-callbacks!
@@ -3880,7 +3883,8 @@
                     (finish-resp! committed-resp))
                   (let [sent-ingress? (boolean
                                        (when (and ingress-peers-atom (seq @ingress-peers-atom))
-                                         (some true? (mapv #(send-all-envelopes! % live-envs) (vals @ingress-peers-atom)))))
+                                         (some true? (mapv #(send-all-envelopes! (if (map? %) (:send-fn %) %) live-envs)
+                                                           (vals @ingress-peers-atom)))))
                         sent-val? (when currently-live?
                                     (send-all-envelopes! (:send-fn @conn-atom) live-envs))
                         sent-relay? (mirror-to-relay! live-envs)
@@ -4869,16 +4873,16 @@
                                       {:registry/name :shell/ingress-peers
                                        :registry/bound {:max-entries state-root/default-max-ingress-peers :max-bytes nil :eviction :fifo}
                                        :registry/reaper {:on-close true :on-shutdown true}
-                                       :registry/destroy! (fn [_] nil)}
+                                       :registry/destroy! (fn [entry] (when-let [cf (:close-fn entry)] (when (fn? cf) (try (cf) (catch Exception _ nil)))))}
                                       {:registry/name :shell/peer-ice-pwds
                                        :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
                                        :registry/reaper {:on-insert-evict true}
-                                       :registry/destroy! (fn [ufrag]
-                                                            (when (some? ufrag)
+                                       :registry/destroy! (fn [x]
+                                                            (when-let [u (if (map? x) (:ufrag x) x)]
                                                               (swap! peer-ice-pwds
                                                                      (fn [m]
-                                                                       (let [m' (dissoc (or m {}) ufrag [:owner ufrag])]
-                                                                         (assoc m' :order (vec (remove #{ufrag} (or (:order m') [])))))))))}]))
+                                                                       (let [m' (dissoc (or m {}) u [:owner u])]
+                                                                         (assoc m' :order (vec (remove #{u} (or (:order m') [])))))))))}]))
             conn-opts (assoc opts
                              :state-atom state-atom
                              :state-root-atom state-root-atom
@@ -5123,6 +5127,9 @@
                     (doseq [[_ entry] @p2p-peers-atom]
                       (when-let [cf (:close-fn entry)]
                         (when (fn? cf) (try (cf) (catch Exception _ nil)))))
+                    (doseq [[_ entry] @ingress-peers-atom]
+                      (when-let [cf (when (map? entry) (:close-fn entry))]
+                        (when (fn? cf) (try (cf) (catch Exception _ nil)))))
                     (reset! p2p-peers-atom {})
                     (reset! ingress-peers-atom {})
                     (reset! peer-ice-pwds {:order []})
@@ -5152,6 +5159,9 @@
               (release-serve-lock! state-dir my-lock-pid my-lock-token)
               (doseq [[_ entry] @p2p-peers-atom]
                 (when-let [cf (:close-fn entry)]
+                  (when (fn? cf) (try (cf) (catch Exception _ nil)))))
+              (doseq [[_ entry] @ingress-peers-atom]
+                (when-let [cf (when (map? entry) (:close-fn entry))]
                   (when (fn? cf) (try (cf) (catch Exception _ nil)))))
               (reset! p2p-peers-atom {})
               (reset! ingress-peers-atom {})

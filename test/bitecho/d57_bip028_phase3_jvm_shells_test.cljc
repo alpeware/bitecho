@@ -261,4 +261,19 @@
                        :shell/registries {:r 2}})]
          (is (= 42 (:epoch cleaned)))
          (is (not (contains? cleaned :shell/http-waiters)))
-         (is (not (contains? cleaned :shell/registries)))))))
+         (is (not (contains? cleaned :shell/registries)))))
+
+     (testing "Axiom Phase 3 M4: light-node/admit-bounded-peer-entry! on ingress {:send-fn :close-fn} map closes evicted socket and counts :peer-registry-cap-evicted"
+       (let [ingress (atom {})
+             st (atom {:diagnostics {}})
+             closed (atom [])]
+         (dotimes [i 4]
+           (jvm-light/admit-bounded-peer-entry!
+            ingress (str "ing-" i)
+            {:send-fn (fn [_] true)
+             :close-fn (fn [] (swap! closed conj (str "ing-" i)))}
+            2 :shell/ingress-peers st))
+         (is (= 2 (count @ingress)))
+         (is (= ["ing-0" "ing-1"] @closed)
+             "Evicted ingress peers must have their :close-fn invoked")
+         (is (= 2 (get-in @st [:diagnostics :peer-registry-cap-evicted])))))))

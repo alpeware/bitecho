@@ -2774,13 +2774,13 @@
                                    {:registry/name :shell/mesh-peer-ice-pwds
                                     :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
                                     :registry/reaper {:on-insert-evict true}
-                                    :registry/destroy! (fn [ufrag]
-                                                         (when (some? ufrag)
+                                    :registry/destroy! (fn [x]
+                                                         (when-let [u (if (map? x) (:ufrag x) x)]
                                                            (record-mesh-cas-swap!
                                                             cas-retry-atom :shell/mesh-peer-ice-pwds peer-ice-pwds
                                                             (fn [m]
-                                                              (let [m' (dissoc (or m {}) ufrag [:owner ufrag])]
-                                                                (assoc m' :order (vec (remove #{ufrag} (or (:order m') [])))))))))}
+                                                              (let [m' (dissoc (or m {}) u [:owner u])]
+                                                                (assoc m' :order (vec (remove #{u} (or (:order m') [])))))))))}
                                    {:registry/name :shell/mesh-peer-snapshot-waiters
                                     :registry/bound {:max-entries 256 :max-bytes nil :eviction :timeout}
                                     :registry/reaper {:on-shutdown true}
