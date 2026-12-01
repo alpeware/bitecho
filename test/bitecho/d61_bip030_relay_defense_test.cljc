@@ -462,4 +462,29 @@
       (is (some? spec))
       (is (true? (state-root/valid-registry-spec? spec)))
       (is (= 4096 (get-in spec [:registry/bound :max-entries])))
-      (is (true? (:ok? (state-root/audit-state-root root)))))))
+      (is (true? (:ok? (state-root/audit-state-root root))))))
+
+  (testing "Regression (Full-Network Sim catch + Axiom N3): attacker oversize on IP A MUST NOT throttle legit peer on nil-opts dispatch, and hop-count=1 to self delivers locally"
+    (let [hub-kp (crypto/generate-keypair "bip030-reg-hub")
+          atk-kp (crypto/generate-keypair "bip030-reg-atk")
+          legit-kp (crypto/generate-keypair "bip030-reg-legit")
+          target-kp (crypto/generate-keypair "bip030-reg-target")
+          hub-hex (basalt/bytes->hex (:public hub-kp))
+          target-hex (basalt/bytes->hex (:public target-kp))
+          hub-st {:pubkey hub-hex
+                  :subnet-id "devnet.bitecho.org"
+                  :defense (defense/init-defense-state)
+                  :diagnostics {}}
+          atk-msg (make-signed-hub-relay-msg atk-kp target-hex {:hop-count 0})
+          legit-msg (make-signed-hub-relay-msg legit-kp target-hex {:hop-count 0})
+          hop1-self-msg (make-signed-hub-relay-msg legit-kp hub-hex {:hop-count 1})
+          ;; Attacker sends oversize frame from 203.0.113.99 (+3 strikes -> throttle threshold)
+          r-atk (light-core/handle-wire-p2p-hub-relay-guarded hub-st atk-msg (:private hub-kp)
+                                                              {:source-ip "203.0.113.99" :raw-bytes-len 32768 :now-ms 1000})
+          ;; Unrelated legit peer via nil-opts wire dispatch MUST NOT share "unknown-transport" bucket!
+          r-legit (light-core/handle-wire-p2p-hub-relay-guarded (:state r-atk) legit-msg (:private hub-kp) nil)
+          ;; Axiom N3: hop-count=1 addressed to self MUST be allowed for local delivery (not rejected!)
+          r-self (light-core/handle-wire-p2p-hub-relay-guarded (:state r-legit) hop1-self-msg (:private hub-kp) nil)]
+      (is (empty? (:net-envelopes r-atk)))
+      (is (= 1 (count (:net-envelopes r-legit))) "Legit peer MUST NOT be throttled by attacker's oversize frame")
+      (is (= :allow (get-in r-self [:defense-decision :action])) "hop-count=1 to self MUST be allowed for local delivery"))))

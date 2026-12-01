@@ -426,14 +426,14 @@
       + self-target loop reject + optional `:unanchored-allowed-targets` destination scoping
    5. Global leg/egress cap & priority shedding (`:unanchored` shed before `:authenticated`).
    Returns `[new-defense-state decision effects]` with `:msg` attached on `:allow`."
-  [defense-state {:keys [raw-bytes-len transport-ip traffic-class authenticated?
+  [defense-state {:keys [raw-bytes-len transport-ip source-ip traffic-class authenticated?
                          active-relay-legs now-ms decode-fn verify-sig-fn self-pubkey route]}]
   (let [policy (:policy defense-state default-defense-policy)
         now (long (or now-ms 0))
         effective-class (normalize-traffic-class traffic-class)
         raw-len (max 0 (long (or raw-bytes-len 0)))
         max-frame (max-frame-bytes-for-class policy effective-class)
-        src-ip (str (or transport-ip "unknown-transport"))
+        src-ip (str (or transport-ip source-ip "unknown-transport"))
         eff-route (or route "/p2p-hub-relay")]
     ;; Step 1: Raw frame-size cap BEFORE decode & crypto
     (if (> raw-len max-frame)

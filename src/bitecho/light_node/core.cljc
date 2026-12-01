@@ -9590,7 +9590,8 @@
            [st-def decision effs]
            (defense/evaluate-zero-burn-relay-frame
             def-st
-            {:source-ip src-ip
+            {:transport-ip src-ip
+             :source-ip src-ip
              :raw-bytes-len raw-len
              :traffic-class t-class
              :authenticated? auth?
