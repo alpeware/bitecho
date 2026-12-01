@@ -14,6 +14,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.sealed :as sealed]
+            [bitecho.defense.core :as defense]
             [bitecho.economy.account :as account]
             [bitecho.economy.bundle :as bundle]
             [bitecho.economy.burn :as burn]
@@ -9524,50 +9525,156 @@
          :net-envelopes []
          :stdout-events [diag-evt]}))))
 
+(defn- sender-has-open-session?
+  "Returns true iff `norm-sender` matches the `:peer` of an open session in `state`."
+  [state norm-sender]
+  (boolean
+   (and (string? norm-sender)
+        (some (fn [[_ s]]
+                (and (= "open" (:state s))
+                     (string? (:peer s))
+                     (= norm-sender (normalize-pubkey-hex (:peer s)))))
+              (or (:sessions state) {})))))
+
+(defn handle-wire-p2p-hub-relay-guarded
+  "BIP-030 Phase 1 guarded P2P hub-relay ingress handler (Rules 2, 4, 5).
+   Runs the strict 5-step pre-crypto `defense/evaluate-zero-burn-relay-frame` pipeline
+   before forwarding or delivering `:p2p-hub-relay` frames, enforces `HARD-MAX-RELAY-HOPS`
+   (forwarding strictly only when `hop-count < max-hops`, Axiom F2), derives per-peer
+   source & open-session authentication class when shell transport metadata is absent
+   (Axiom F1), increments `:hop-count` on forward, and records counted diagnostics."
+  ([state msg privkey-bytes]
+   (handle-wire-p2p-hub-relay-guarded state msg privkey-bytes nil))
+  ([state msg privkey-bytes opts]
+   (try
+     (let [opts-map (or opts {})
+           def-st (or (:defense state) (defense/init-defense-state))
+           norm-sender-hint (when (and (map? msg) (string? (:sender msg)) (valid-pubkey-hex? (:sender msg)))
+                              (normalize-pubkey-hex (:sender msg)))
+           auth? (if (contains? opts-map :authenticated?)
+                   (boolean (:authenticated? opts-map))
+                   (sender-has-open-session? state norm-sender-hint))
+           t-class (or (:traffic-class opts-map)
+                       (if auth? :zero-burn-relay-authenticated :zero-burn-relay-unanchored))
+           src-ip (or (:source-ip opts-map)
+                      (:transport-ip opts-map)
+                      (:remote-addr opts-map)
+                      (:source-ip msg)
+                      (:transport-ip msg)
+                      (:remote-addr msg)
+                      (when norm-sender-hint (str "peer:" norm-sender-hint))
+                      "unknown-peer")
+           raw-len (long (or (:raw-bytes-len opts-map) (:raw-bytes-len msg) (count (pr-str msg))))
+           now-ms (long (or (:now-ms opts-map) (:now-ms state) 0))
+           active-legs (long (or (:active-relay-legs opts-map)
+                                 (count (filter (fn [[_ s]] (get-in s [:p2p :connected?]))
+                                                (or (:sessions state) {})))
+                                 0))
+           decode-fn (fn []
+                       (when (and (map? msg)
+                                  (string? (:sender msg)) (valid-pubkey-hex? (:sender msg))
+                                  (string? (:target-pubkey msg)) (valid-pubkey-hex? (:target-pubkey msg))
+                                  (some? (:sealed-envelope msg))
+                                  (string? (:signature msg)) (not (str/blank? (:signature msg))))
+                         msg))
+           verify-sig-fn (fn [m]
+                           (let [norm-sender (normalize-pubkey-hex (:sender m))
+                                 norm-target (normalize-pubkey-hex (:target-pubkey m))
+                                 sub-id (str (or (:subnet-id m) (:subnet-id state) "global"))
+                                 sid (str (or (:session-id m) ""))
+                                 canonical-str (str "bitecho-p2p-hub-relay-v1|" sub-id "|" norm-sender "|" norm-target "|" sid)
+                                 sender-pub (try (basalt/hex->bytes norm-sender) (catch #?(:clj Exception :cljs :default) _ nil))
+                                 sig-bytes (try (basalt/hex->bytes (:signature m)) (catch #?(:clj Exception :cljs :default) _ nil))]
+                             (boolean (and sender-pub sig-bytes
+                                           (crypto/verify sender-pub (fressian/utf8->bytes canonical-str) sig-bytes)))))
+           [st-def decision effs]
+           (defense/evaluate-zero-burn-relay-frame
+            def-st
+            {:source-ip src-ip
+             :raw-bytes-len raw-len
+             :traffic-class t-class
+             :authenticated? auth?
+             :now-ms now-ms
+             :active-relay-legs active-legs
+             :self-pubkey (:pubkey state)
+             :route (or (:route opts-map) "/p2p/hub-relay")
+             :decode-fn decode-fn
+             :verify-sig-fn verify-sig-fn})
+           state' (assoc state :defense st-def)]
+       (if (not= :allow (:action decision))
+         (let [reason-kw (or (:reason decision) (:violation decision))
+               diag-evt (cond-> {"event" "p2p-signaling-rejected"
+                                 "type" (name (or (:type msg) :p2p-hub-relay))
+                                 "session_id" (str (or (:session-id msg) ""))
+                                 "defense_action" (name (:action decision))}
+                          reason-kw (assoc "defense_reason" (name reason-kw)))]
+           {:state (-> state'
+                       (update-in [:diagnostics :p2p-signaling-rejected] (fnil inc 0))
+                       (update-in [:diagnostics :p2p-relay-defense-rejected] (fnil inc 0)))
+            :net-envelopes []
+            :stdout-events [diag-evt]
+            :defense-decision decision
+            :defense-effects effs})
+         (let [norm-target (normalize-pubkey-hex (:target-pubkey msg))]
+           (if (= norm-target (normalize-pubkey-hex (:pubkey state')))
+             (assoc (handle-wire-payload state' (:sealed-envelope msg) privkey-bytes)
+                    :defense-decision decision
+                    :defense-effects effs)
+             (let [cur-hop (long (or (:hop-count msg) 0))
+                   max-hops (defense/effective-max-relay-hops (:policy st-def))]
+               (if (>= cur-hop max-hops)
+                 (let [[st-hop dec-hop effs-hop]
+                       (defense/evaluate-request
+                        st-def
+                        {:source-id (str "pk:" (or norm-sender-hint "unknown"))
+                         :source-pubkey norm-sender-hint
+                         :traffic-class t-class
+                         :authenticated? auth?
+                         :violation :relay-loop-or-ttl
+                         :route "/p2p/hub-relay"
+                         :now-ms now-ms})
+                       hop-diag {:effect :diagnose
+                                 :type :diagnose
+                                 :reason :relay-loop-or-ttl
+                                 :hop-count cur-hop
+                                 :max-relay-hops max-hops}
+                       diag-evt {"event" "p2p-signaling-rejected"
+                                 "type" (name (or (:type msg) :p2p-hub-relay))
+                                 "session_id" (str (or (:session-id msg) ""))
+                                 "defense_action" (name (if (= :allow (:action dec-hop)) :drop (:action dec-hop)))
+                                 "defense_reason" "relay-loop-or-ttl"}]
+                   {:state (-> state'
+                               (assoc :defense st-hop)
+                               (update-in [:diagnostics :p2p-signaling-rejected] (fnil inc 0))
+                               (update-in [:diagnostics :p2p-relay-defense-rejected] (fnil inc 0)))
+                    :net-envelopes []
+                    :stdout-events [diag-evt]
+                    :defense-decision (assoc dec-hop
+                                             :action (if (= :allow (:action dec-hop)) :drop (:action dec-hop))
+                                             :violation :relay-loop-or-ttl
+                                             :reason :relay-loop-or-ttl)
+                    :defense-effects (conj (into (vec effs) effs-hop) hop-diag)})
+                 (let [next-hop (inc cur-hop)
+                       relay-env (assoc (:sealed-envelope msg)
+                                        :p2p-direct? true
+                                        :p2p-peer norm-target
+                                        :hop-count next-hop)]
+                   {:state (update-in state' [:diagnostics :p2p-relayed] (fnil inc 0))
+                    :net-envelopes [relay-env]
+                    :stdout-events []
+                    :defense-decision decision
+                    :defense-effects effs})))))))
+     (catch #?(:clj Exception :cljs :default) _
+       (let [diag-evt {"event" "p2p-signaling-rejected"
+                       "type" (name (or (:type msg) :p2p-hub-relay))
+                       "session_id" (str (or (:session-id msg) ""))}]
+         {:state (update-in state [:diagnostics :p2p-signaling-rejected] (fnil inc 0))
+          :net-envelopes []
+          :stdout-events [diag-evt]})))))
+
 (defn- handle-wire-p2p-hub-relay
   [state msg privkey-bytes]
-  (try
-    (if-not (and (string? (:sender msg)) (valid-pubkey-hex? (:sender msg))
-                 (string? (:target-pubkey msg)) (valid-pubkey-hex? (:target-pubkey msg))
-                 (some? (:sealed-envelope msg))
-                 (string? (:signature msg)) (not (str/blank? (:signature msg))))
-      (let [diag-evt {"event" "p2p-signaling-rejected"
-                      "type" (name (or (:type msg) :p2p-hub-relay))
-                      "session_id" (str (or (:session-id msg) ""))}]
-        {:state (update-in state [:diagnostics :p2p-signaling-rejected] (fnil inc 0))
-         :net-envelopes []
-         :stdout-events [diag-evt]})
-      (let [norm-sender (normalize-pubkey-hex (:sender msg))
-            norm-target (normalize-pubkey-hex (:target-pubkey msg))
-            sub-id (str (or (:subnet-id msg) (:subnet-id state) "global"))
-            sid (str (or (:session-id msg) ""))
-            canonical-str (str "bitecho-p2p-hub-relay-v1|" sub-id "|" norm-sender "|" norm-target "|" sid)
-            sender-pub (try (basalt/hex->bytes norm-sender) (catch #?(:clj Exception :cljs :default) _ nil))
-            sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-            sig-valid? (and sender-pub sig-bytes
-                            (crypto/verify sender-pub (fressian/utf8->bytes canonical-str) sig-bytes))]
-        (if-not sig-valid?
-          (let [diag-evt {"event" "p2p-signaling-rejected"
-                          "type" (name (or (:type msg) :p2p-hub-relay))
-                          "session_id" (str (or (:session-id msg) ""))}]
-            {:state (update-in state [:diagnostics :p2p-signaling-rejected] (fnil inc 0))
-             :net-envelopes []
-             :stdout-events [diag-evt]})
-          (if (= norm-target (normalize-pubkey-hex (:pubkey state)))
-            (handle-wire-payload state (:sealed-envelope msg) privkey-bytes)
-            (let [relay-env (assoc (:sealed-envelope msg)
-                                   :p2p-direct? true
-                                   :p2p-peer norm-target)]
-              {:state (update-in state [:diagnostics :p2p-relayed] (fnil inc 0))
-               :net-envelopes [relay-env]
-               :stdout-events []})))))
-    (catch #?(:clj Exception :cljs :default) _
-      (let [diag-evt {"event" "p2p-signaling-rejected"
-                      "type" (name (or (:type msg) :p2p-hub-relay))
-                      "session_id" (str (or (:session-id msg) ""))}]
-        {:state (update-in state [:diagnostics :p2p-signaling-rejected] (fnil inc 0))
-         :net-envelopes []
-         :stdout-events [diag-evt]}))))
+  (handle-wire-p2p-hub-relay-guarded state msg privkey-bytes nil))
 
 (defn- verify-p2p-link-bind-msg
   "Verifies a `:p2p-link-bind` wire message signature (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`)."
@@ -9591,10 +9698,11 @@
       (catch #?(:clj Exception :cljs :default) _ false))))
 
 (defn handle-wire-p2p-link-bind
-  "Handles an incoming `:p2p-link-bind` wire envelope (`P-LEG-1`).
-   Transitions the session's P2P leg to `:open` (`:connected? true`, `:zero-burn? true`)
-   only if the signature is valid and `:sender` matches the open session's `:peer`.
-   Otherwise increments `[:diagnostics :p2p-link-bind-rejected]` and emits a diagnostic event (Rule 5)."
+  "Handles an incoming `:p2p-link-bind` wire envelope (`P-LEG-1`, `BIP-030` F3).
+   Guards link-bind ingress through `defense/evaluate-request` (tracking strikes/bans on
+   forged/unmatched link-bind frames) and transitions the session's P2P leg to `:open`
+   (`:connected? true`, `:zero-burn? true`) only if defense allows, the signature is valid,
+   and `:sender` matches the open session's `:peer`."
   ([state msg]
    (handle-wire-p2p-link-bind state msg nil))
   ([state msg privkey-bytes]
@@ -9604,30 +9712,53 @@
                        (normalize-pubkey-hex raw-sender))
          sess (when (and sid (string? sid)) (get-in state [:sessions sid]))
          expected-peer (when sess (normalize-pubkey-hex (:peer sess)))
-         valid? (and (verify-p2p-link-bind-msg msg)
-                     (some? sess)
-                     (= "open" (:state sess))
-                     (some? norm-sender)
-                     (= norm-sender expected-peer))]
-     (if valid?
+         known-session-peer? (boolean (and (some? sess)
+                                           (= "open" (:state sess))
+                                           (some? norm-sender)
+                                           (= norm-sender expected-peer)))
+         valid? (and known-session-peer? (verify-p2p-link-bind-msg msg))
+         def-st (or (:defense state) (defense/init-defense-state))
+         src-id (or (:source-ip msg)
+                    (:transport-ip msg)
+                    (when norm-sender (str "peer:" norm-sender))
+                    "unknown-peer")
+         t-class (if known-session-peer? :p2p-session :zero-burn-relay-unanchored)
+         now-ms (long (or (:now-ms msg) (:now-ms state) 0))
+         [st-def dec-def effs-def] (defense/evaluate-request
+                                    def-st
+                                    {:source-id src-id
+                                     :source-pubkey norm-sender
+                                     :traffic-class t-class
+                                     :authenticated? valid?
+                                     :violation (when-not valid? :invalid-sig)
+                                     :route "/p2p/link-bind"
+                                     :now-ms now-ms})
+         state' (assoc state :defense st-def)]
+     (if (and valid? (= :allow (:action dec-def)))
        (let [tr (str (or (:transport msg)
                          (get-in sess [:p2p :remote-transport])
                          (get-in sess [:p2p :local-transport])
                          "https"))]
-         (exec-p2p-channel-state state
-                                 {"cmd" "p2p-channel-state"
-                                  "session_id" sid
-                                  "connected" true
-                                  "transport" tr}
-                                 privkey-bytes))
+         (assoc (exec-p2p-channel-state state'
+                                        {"cmd" "p2p-channel-state"
+                                         "session_id" sid
+                                         "connected" true
+                                         "transport" tr}
+                                        privkey-bytes)
+                :defense-decision dec-def
+                :defense-effects effs-def))
        (let [diag-evt {"event" "diagnostic"
                        "reason" "p2p-link-bind-rejected"
-                       "session_id" (str (or sid ""))}]
-         {:state (-> state
+                       "session_id" (str (or sid ""))
+                       "defense_action" (name (:action dec-def))}]
+         {:state (-> state'
                      (update-in [:diagnostics :p2p-link-bind-rejected] (fnil inc 0))
-                     (update-in [:diagnostics :p2p-signaling-rejected] (fnil inc 0)))
+                     (update-in [:diagnostics :p2p-signaling-rejected] (fnil inc 0))
+                     (update-in [:diagnostics :p2p-relay-defense-rejected] (fnil inc 0)))
           :net-envelopes []
-          :stdout-events [diag-evt]})))))
+          :stdout-events [diag-evt]
+          :defense-decision dec-def
+          :defense-effects effs-def})))))
 
 (defn handle-wire-broadcast
   "Processes an incoming broadcast gossip message across both map and wire-unpacked formats."

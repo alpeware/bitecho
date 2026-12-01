@@ -1,25 +1,52 @@
 (ns bitecho.defense.core
-  "Milestone D38 (`BIP-013` / `v0.23.16`): Pure Sans-IO Built-In Request Defense Engine (`P-OBS-6`, `Rule 2`, `Rule 5`).
-   Fail2ban-class ingress defense for HTTP / DNS / Relay shells:
-   - Per-source token buckets & rate windows
-   - Strike counting (`:malformed`, `:auth-failed`, `:invalid-sig`, `:rate-exceeded`)
-   - Escalating actions (`:allow` -> `:throttle` -> `:drop` -> `:ban` with timed expiry)
-   - Strict fail-open exemptions for authenticated consensus & peer traffic (`:validator-sync`, `:p2p-session`, `:authenticated-peer`)
-   - Exact defense counters + rate-capped detail sampling under flood
-   - Pointer-delivered policy updates and `P-OBS-1` telemetry records with HMAC-SHA256 hashed source IDs (never raw IPs)."
+  "Milestone D38 (`BIP-013` / `v0.23.16`) & **BIP-030 Phase 1** (`fd23a9b7...`):
+   Pure Sans-IO Built-In Request & Zero-Burn Relay Defense Engine (`P-OBS-6`, `Rule 2`, `Rule 4`, `Rule 5`).
+   - Bounded `:sources` table (`<= :max-tracked-sources`, BIP-028 parity) with anti-amnesia
+     eviction (non-banned oldest-idle first; at 100% banned, soonest-expiring / lowest-strike first)
+   - Per-class bucket isolation keyed strictly by `[traffic-class hmac-source-id]` (F3)
+   - Narrowed `consensus-fail-open-classes` (`#{:validator-sync}` only); deny-by-default unclassified traffic (F5)
+   - Dual-axis rate + byte token buckets & global relay leg/egress priority shedding
+   - Strict 5-step pre-crypto `evaluate-zero-burn-relay-frame` (F1) + hard ceiling on `:max-relay-hops` (Axiom N2)
+   - Single-authority generation-tagged `transition-defense-policy` (Rule 4) & unified `defense-status-summary`."
   (:require [bitecho.observability.core :as obs]
             [clojure.string :as str]))
 
+(def ^:const HARD-MAX-RELAY-HOPS
+  "Hard protocol ceiling on `:max-relay-hops` (Axiom N2) — pointer config cannot widen this ceiling."
+  1)
+
 (def consensus-fail-open-classes
-  "Traffic classes that consensus depends on — defense MUST always fail open for authenticated requests in these classes."
-  #{:validator-sync :p2p-session :authenticated-peer})
+  "Traffic classes that BFT consensus depends on — defense MUST always fail open for
+   authenticated requests in these classes (`BIP-030` §2.1.2: strictly `:validator-sync` only)."
+  #{:validator-sync})
+
+(def recognized-traffic-classes
+  "Closed set of recognized traffic classes. Any unknown/unclassified traffic defaults
+   strictly to `:zero-burn-relay-unanchored` (BIP-030 F5 deny-by-default)."
+  #{:validator-sync
+    :zero-burn-relay-unanchored
+    :zero-burn-relay-authenticated
+    :dtls-udp-ingress
+    :p2p-session
+    :authenticated-peer
+    :unauthenticated-ingress})
 
 (def default-defense-policy
-  "Default P-OBS-6 defense policy (pointer-deliverable under `config/<network>/`)."
+  "Default P-OBS-6 + BIP-030 defense policy (pointer-deliverable under `config/<network>/`)."
   {:enabled? true
+   :max-tracked-sources 4096
    :window-ms 60000
    :token-bucket-capacity 60
    :refill-per-sec 10
+   :bytes-bucket-capacity 524288
+   :bytes-refill-per-sec 131072
+   :max-frame-bytes-unanchored 16384
+   :max-frame-bytes-authenticated 65536
+   :max-relay-hops 1
+   :max-concurrent-relay-legs 128
+   :unanchored-shed-utilization-pct 80
+   :global-relay-bytes-per-sec 4194304
+   :unanchored-allowed-targets nil
    :throttle-threshold 3
    :drop-threshold 6
    :ban-threshold 10
@@ -27,20 +54,41 @@
    :strike-weights {:malformed 2
                     :auth-failed 3
                     :invalid-sig 4
-                    :rate-exceeded 1}
+                    :rate-exceeded 1
+                    :oversize-frame 3
+                    :relay-loop-or-ttl 4
+                    :unpermitted-relay-target 3}
    :detail-sample-cap-per-window 16
    :allowlist-pubkeys #{}
    :allowlist-source-hashes #{}
    :hmac-salt "bitecho-defense-v1"})
 
+(defn effective-max-relay-hops
+  "Clamps configured `:max-relay-hops` to `[0, HARD-MAX-RELAY-HOPS]` (Axiom N2)."
+  [policy]
+  (let [raw (long (or (:max-relay-hops policy) HARD-MAX-RELAY-HOPS))]
+    (min HARD-MAX-RELAY-HOPS (max 0 raw))))
+
+(defn normalize-traffic-class
+  "Normalizes `traffic-class`; any unknown/unclassified value defaults strictly to
+   `:zero-burn-relay-unanchored` (BIP-030 F5 deny-by-default)."
+  [traffic-class]
+  (let [kw (when (some? traffic-class) (keyword traffic-class))]
+    (if (contains? recognized-traffic-classes kw)
+      kw
+      :zero-burn-relay-unanchored)))
+
 (defn init-defense-state
-  "Initializes single-authority pure defense state."
+  "Initializes single-authority pure defense state (BIP-013 + BIP-030)."
   ([]
    (init-defense-state nil))
   ([policy-overrides]
    (let [policy (merge default-defense-policy (when (map? policy-overrides) policy-overrides))]
      {:policy policy
+      :policy-generation 0
       :sources {}
+      :global-relay-window-start-ms 0
+      :global-relay-bytes-in-window 0
       :detail-window-start-ms 0
       :detail-emitted-in-window 0
       :next-obs-seq 1
@@ -49,6 +97,8 @@
                  :dropped 0
                  :banned 0
                  :exempt-allowed 0
+                 :relay-pressure-shed 0
+                 :source-table-evicted 0
                  :strikes-by-class {}}
       :diagnostics {}})))
 
@@ -59,29 +109,104 @@
     defense-state
     (update defense-state :policy merge policy-map)))
 
+(defn transition-defense-policy
+  "Pure single-authority generation-tagged policy update reducer (Rules 2, 4, 5).
+   Ignores stale generations (`gen < current`) with a counted `:stale-defense-policy-ignored`
+   `:diagnose` effect."
+  [defense-state {:keys [generation policy]}]
+  (let [cur-gen (long (or (:policy-generation defense-state) 0))
+        req-gen (long (or generation 0))]
+    (if (< req-gen cur-gen)
+      [(update-in defense-state [:diagnostics :stale-defense-policy-ignored] (fnil inc 0))
+       [{:effect :diagnose
+         :type :diagnose
+         :reason :stale-defense-policy-ignored
+         :generation req-gen
+         :current-generation cur-gen}]]
+      [(-> defense-state
+           (assoc :policy-generation req-gen)
+           (apply-defense-policy-pointer policy))
+       []])))
+
 (defn- normalize-pk
   [pk]
   (when (and (string? pk) (not (str/blank? pk)))
     (str/lower-case (str/trim pk))))
 
 (defn- exempt-request?
-  [policy {:keys [traffic-class authenticated? source-pubkey]} source-hash]
-  (let [tc (keyword (or traffic-class :unauthenticated-ingress))
-        pk (normalize-pk source-pubkey)
+  [policy {:keys [authenticated? source-pubkey]} effective-class source-hash]
+  (let [pk (normalize-pk source-pubkey)
         allow-pks (set (keep normalize-pk (:allowlist-pubkeys policy)))
         allow-hashes (set (:allowlist-source-hashes policy))]
     (or (and (true? authenticated?)
-             (contains? consensus-fail-open-classes tc))
+             (contains? consensus-fail-open-classes effective-class))
         (and pk (contains? allow-pks pk))
         (contains? allow-hashes source-hash))))
 
 (defn- refill-tokens
-  [bucket now-ms capacity refill-per-sec]
+  [bucket now-ms capacity refill-per-sec bytes-cap bytes-refill]
   (let [last-ms (long (or (:last-refill-ms bucket) now-ms))
         elapsed-ms (max 0 (- now-ms last-ms))
-        added (* (/ (double elapsed-ms) 1000.0) (double refill-per-sec))
-        tokens (min (double capacity) (+ (double (or (:tokens bucket) capacity)) added))]
-    {:tokens tokens :last-refill-ms now-ms}))
+        elapsed-sec (/ (double elapsed-ms) 1000.0)
+        tokens (min (double capacity)
+                    (+ (double (or (:tokens bucket) capacity))
+                       (* elapsed-sec (double refill-per-sec))))
+        b-tokens (min (double bytes-cap)
+                      (+ (double (or (:byte-tokens bucket) bytes-cap))
+                         (* elapsed-sec (double bytes-refill))))]
+    {:tokens tokens
+     :byte-tokens b-tokens
+     :last-refill-ms now-ms}))
+
+(defn- min-entry-by
+  [key-fn coll]
+  (first
+   (reduce (fn [[best-entry best-k] entry]
+             (let [k (key-fn entry)]
+               (if (or (nil? best-entry) (neg? (compare k best-k)))
+                 [entry k]
+                 [best-entry best-k])))
+           [nil nil]
+           coll)))
+
+(defn- evict-one-source
+  "Deterministic bounded eviction for `:sources` (BIP-030 §2.1.1 + F2):
+   1. Evicts non-banned oldest-idle entry first.
+   2. If 100% of tracked entries are actively banned, evicts soonest-expiring ban first
+      (tie-breaking by lowest `:strikes`, then key string) to prevent ban amnesia."
+  [sources now-ms]
+  (when (seq sources)
+    (let [non-banned (filter (fn [[_ v]] (<= (long (or (:ban-until-ms v) 0)) now-ms)) sources)]
+      (if (seq non-banned)
+        (first (min-entry-by
+                (fn [[k v]] [(long (or (:last-refill-ms v) 0)) (pr-str k)])
+                non-banned))
+        (first (min-entry-by
+                (fn [[k v]] [(long (or (:ban-until-ms v) 0))
+                             (long (or (:strikes v) 0))
+                             (pr-str k)])
+                sources))))))
+
+(defn- put-source-bounded
+  "Inserts `bucket-key -> entry` into `:sources`, enforcing `<= :max-tracked-sources`
+   and emitting a counted `:defense-source-table-evicted` diagnostic on eviction."
+  [defense-state bucket-key entry now-ms]
+  (let [sources (or (:sources defense-state) {})
+        max-src (max 1 (long (get-in defense-state [:policy :max-tracked-sources] 4096)))]
+    (if (or (contains? sources bucket-key)
+            (< (count sources) max-src))
+      [(assoc-in defense-state [:sources bucket-key] entry) nil]
+      (let [evict-k (evict-one-source sources now-ms)
+            st' (-> defense-state
+                    (update :sources dissoc evict-k)
+                    (assoc-in [:sources bucket-key] entry)
+                    (update-in [:counters :source-table-evicted] (fnil inc 0))
+                    (update-in [:diagnostics :defense-source-table-evicted] (fnil inc 0)))
+            diag {:effect :diagnose
+                  :type :diagnose
+                  :reason :defense-source-table-evicted
+                  :max-tracked-sources max-src}]
+        [st' diag]))))
 
 (defn- maybe-emit-obs-effect
   [st now-ms policy source-hash action decision route]
@@ -116,32 +241,41 @@
        nil])))
 
 (defn evaluate-request
-  "Pure P-OBS-6 ingress request evaluation:
+  "Pure P-OBS-6 + BIP-030 ingress request evaluation:
    `(evaluate-request defense-state req-event) -> [new-defense-state decision effects]`.
-   - Authenticated consensus/peer traffic ALWAYS fails open (`:allow`, `:exempt? true`).
-   - Unauthenticated ingress abuse escalates `:allow` -> `:throttle` -> `:drop` -> `:ban` with expiry.
-   - Emits rate-capped `P-OBS-1` telemetry records (hashed source IDs only) and counted `:diagnose` on throttle/drop/ban."
+   - Authenticated `:validator-sync` traffic ALWAYS fails open (`:allow`, `:exempt? true`).
+   - Unclassified traffic defaults strictly to `:zero-burn-relay-unanchored` (F5).
+   - Per-source buckets are keyed strictly by `[traffic-class hmac-source-id]` (F3).
+   - `:sources` is strictly bounded to `<= :max-tracked-sources` with anti-amnesia eviction (F2).
+   - Emits rate-capped `P-OBS-1` telemetry records (hashed source IDs only) and counted `:diagnose`."
   [defense-state req-event]
   (let [policy (:policy defense-state default-defense-policy)
         now-ms (long (or (:now-ms req-event) 0))
+        effective-class (normalize-traffic-class (:traffic-class req-event))
         source-hash (obs/hash-source-id (:source-id req-event) (:hmac-salt policy))
-        route (:route req-event)]
+        bucket-key [effective-class source-hash]
+        route (:route req-event)
+        byte-len (max 0 (long (or (:byte-len req-event) 0)))]
     (cond
       (not (true? (:enabled? policy)))
-      [defense-state {:action :allow :exempt? false :source-hash source-hash} []]
+      [defense-state {:action :allow :exempt? false :traffic-class effective-class :source-hash source-hash} []]
 
-      (exempt-request? policy req-event source-hash)
+      (exempt-request? policy req-event effective-class source-hash)
       (let [st' (update-in defense-state [:counters :exempt-allowed] (fnil inc 0))]
-        [st' {:action :allow :exempt? true :source-hash source-hash} []])
+        [st' {:action :allow :exempt? true :traffic-class effective-class :source-hash source-hash} []])
 
       :else
-      (let [src0 (get-in defense-state [:sources source-hash]
-                         {:tokens (double (:token-bucket-capacity policy 60))
+      (let [tok-cap (long (:token-bucket-capacity policy 60))
+            tok-refill (long (:refill-per-sec policy 10))
+            byte-cap (long (:bytes-bucket-capacity policy 524288))
+            byte-refill (long (:bytes-refill-per-sec policy 131072))
+            src0 (get-in defense-state [:sources bucket-key]
+                         {:tokens (double tok-cap)
+                          :byte-tokens (double byte-cap)
                           :last-refill-ms now-ms
                           :window-start-ms now-ms
                           :strikes 0
                           :ban-until-ms 0})
-            ;; Check timed ban expiry
             ban-until (long (or (:ban-until-ms src0) 0))
             ban-active? (> ban-until now-ms)
             ban-expired? (and (pos? ban-until) (<= ban-until now-ms))
@@ -149,13 +283,15 @@
                    (assoc src0
                           :ban-until-ms 0
                           :strikes 0
-                          :tokens (double (:token-bucket-capacity policy 60))
+                          :tokens (double tok-cap)
+                          :byte-tokens (double byte-cap)
                           :last-refill-ms now-ms
                           :window-start-ms now-ms)
                    src0)]
         (if ban-active?
           (let [decision {:action :ban
                           :exempt? false
+                          :traffic-class effective-class
                           :source-hash source-hash
                           :strikes (:strikes src1)
                           :ban-until-ms ban-until
@@ -167,6 +303,7 @@
                 diag {:effect :diagnose
                       :type :diagnose
                       :reason :defense-ban-enforced
+                      :traffic-class effective-class
                       :source-hash source-hash
                       :ban-until-ms ban-until}
                 effs (cond-> [diag] obs-eff (conj obs-eff))]
@@ -175,13 +312,13 @@
                 win-expired? (>= (- now-ms (long (or (:window-start-ms src1) now-ms))) win-ms)
                 base-strikes (if win-expired? 0 (long (or (:strikes src1) 0)))
                 win-start (if win-expired? now-ms (long (or (:window-start-ms src1) now-ms)))
-                refilled (refill-tokens src1 now-ms
-                                        (:token-bucket-capacity policy 60)
-                                        (:refill-per-sec policy 10))
+                refilled (refill-tokens src1 now-ms tok-cap tok-refill byte-cap byte-refill)
                 has-token? (>= (:tokens refilled) 1.0)
+                has-bytes? (or (zero? byte-len) (>= (:byte-tokens refilled) (double byte-len)))
                 tokens-after (if has-token? (- (:tokens refilled) 1.0) 0.0)
+                bytes-after (if has-bytes? (- (:byte-tokens refilled) (double byte-len)) 0.0)
                 violation (or (:violation req-event)
-                              (when-not has-token? :rate-exceeded))
+                              (when (or (not has-token?) (not has-bytes?)) :rate-exceeded))
                 weight (if violation
                          (long (get-in policy [:strike-weights violation] 1))
                          0)
@@ -195,6 +332,7 @@
                                 (+ now-ms (long (:ban-duration-ms policy 300000)))
                                 0)
                 src2 {:tokens tokens-after
+                      :byte-tokens bytes-after
                       :last-refill-ms now-ms
                       :window-start-ms win-start
                       :strikes new-strikes
@@ -206,12 +344,13 @@
                              :ban :banned)
                 decision {:action action
                           :exempt? false
+                          :traffic-class effective-class
                           :source-hash source-hash
                           :strikes new-strikes
                           :violation violation
                           :ban-until-ms (when (pos? new-ban-until) new-ban-until)}
-                st1 (-> defense-state
-                        (assoc-in [:sources source-hash] src2)
+                [st-put evict-diag] (put-source-bounded defense-state bucket-key src2 now-ms)
+                st1 (-> st-put
                         (update-in [:counters counter-kw] (fnil inc 0))
                         (cond-> violation
                           (update-in [:counters :strikes-by-class violation] (fnil inc 0)))
@@ -224,13 +363,189 @@
                        {:effect :diagnose
                         :type :diagnose
                         :reason (keyword (str "defense-" (name action)))
+                        :traffic-class effective-class
                         :source-hash source-hash
                         :strikes new-strikes
                         :violation violation})
                 effs (cond-> []
+                       evict-diag (conj evict-diag)
                        diag (conj diag)
                        obs-eff (conj obs-eff))]
             [st2 decision effs]))))))
+
+(defn- max-frame-bytes-for-class
+  [policy effective-class]
+  (if (contains? #{:zero-burn-relay-authenticated :p2p-session :authenticated-peer} effective-class)
+    (long (:max-frame-bytes-authenticated policy 65536))
+    (long (:max-frame-bytes-unanchored policy 16384))))
+
+(defn- check-global-relay-pressure
+  "Checks global concurrent relay leg count & aggregate bytes/sec.
+   Sheds `:zero-burn-relay-unanchored` first when utilization >= `:unanchored-shed-utilization-pct`."
+  [defense-state effective-class raw-bytes-len active-relay-legs now-ms]
+  (let [policy (:policy defense-state default-defense-policy)
+        max-legs (max 1 (long (:max-concurrent-relay-legs policy 128)))
+        shed-pct (long (:unanchored-shed-utilization-pct policy 80))
+        shed-legs (max 1 (long (Math/floor (/ (* (double max-legs) (double shed-pct)) 100.0))))
+        max-bps (max 1 (long (:global-relay-bytes-per-sec policy 4194304)))
+        win-start (long (or (:global-relay-window-start-ms defense-state) 0))
+        reset-win? (or (zero? win-start) (>= (- now-ms win-start) 1000))
+        bytes-so-far (if reset-win? 0 (long (or (:global-relay-bytes-in-window defense-state) 0)))
+        next-bytes (+ bytes-so-far (max 0 (long raw-bytes-len)))
+        unanchored? (= effective-class :zero-burn-relay-unanchored)
+        legs (long (or active-relay-legs 0))
+        shed? (or (and unanchored? (>= legs shed-legs))
+                  (> legs max-legs)
+                  (and unanchored? (> next-bytes (long (* 0.8 (double max-bps)))))
+                  (> next-bytes max-bps))]
+    (if shed?
+      (let [st' (-> defense-state
+                    (assoc :global-relay-window-start-ms (if reset-win? now-ms win-start)
+                           :global-relay-bytes-in-window bytes-so-far)
+                    (update-in [:counters :relay-pressure-shed] (fnil inc 0))
+                    (update-in [:diagnostics :relay-pressure-shed] (fnil inc 0)))
+            diag {:effect :diagnose
+                  :type :diagnose
+                  :reason :relay-pressure-shed
+                  :traffic-class effective-class
+                  :active-relay-legs legs
+                  :max-concurrent-relay-legs max-legs}]
+        [st' false diag])
+      [(assoc defense-state
+              :global-relay-window-start-ms (if reset-win? now-ms win-start)
+              :global-relay-bytes-in-window next-bytes)
+       true
+       nil])))
+
+(defn evaluate-zero-burn-relay-frame
+  "Pure BIP-030 §2.2 zero-burn relay gate enforcing the strict 5-step pre-crypto order (F1):
+   1. Raw frame-size cap (BEFORE decode & Ed25519 verify)
+   2. Outer transport-source `[traffic-class hmac-transport-ip]` defense check (BEFORE decode & verify)
+   3. Decode (`decode-fn`) & Ed25519 signature verification (`verify-sig-fn`)
+   4. Pubkey-keyed `[traffic-class hmac-sender-pubkey]` defense + hop ceiling (`<= HARD-MAX-RELAY-HOPS`)
+      + self-target loop reject + optional `:unanchored-allowed-targets` destination scoping
+   5. Global leg/egress cap & priority shedding (`:unanchored` shed before `:authenticated`).
+   Returns `[new-defense-state decision effects]` with `:msg` attached on `:allow`."
+  [defense-state {:keys [raw-bytes-len transport-ip traffic-class authenticated?
+                         active-relay-legs now-ms decode-fn verify-sig-fn self-pubkey route]}]
+  (let [policy (:policy defense-state default-defense-policy)
+        now (long (or now-ms 0))
+        effective-class (normalize-traffic-class traffic-class)
+        raw-len (max 0 (long (or raw-bytes-len 0)))
+        max-frame (max-frame-bytes-for-class policy effective-class)
+        src-ip (str (or transport-ip "unknown-transport"))
+        eff-route (or route "/p2p-hub-relay")]
+    ;; Step 1: Raw frame-size cap BEFORE decode & crypto
+    (if (> raw-len max-frame)
+      (let [[st1 dec1 effs1] (evaluate-request defense-state
+                                               {:source-id src-ip
+                                                :traffic-class effective-class
+                                                :authenticated? authenticated?
+                                                :violation :oversize-frame
+                                                :byte-len raw-len
+                                                :route eff-route
+                                                :now-ms now})
+            forced-act (if (= :allow (:action dec1)) :drop (:action dec1))
+            diag {:effect :diagnose
+                  :type :diagnose
+                  :reason :oversize-frame
+                  :traffic-class effective-class
+                  :raw-bytes-len raw-len
+                  :max-frame-bytes max-frame}]
+        [st1 (assoc dec1 :action forced-act :violation :oversize-frame :reason :oversize-frame)
+         (conj (vec effs1) diag)])
+      ;; Step 2: Outer transport-source rate/ban check BEFORE decode & crypto
+      (let [[st-ip dec-ip effs-ip] (evaluate-request defense-state
+                                                     {:source-id src-ip
+                                                      :traffic-class effective-class
+                                                      :authenticated? authenticated?
+                                                      :byte-len raw-len
+                                                      :route eff-route
+                                                      :now-ms now})]
+        (if (not= :allow (:action dec-ip))
+          [st-ip dec-ip effs-ip]
+          ;; Step 3: Decode & Ed25519 signature verification
+          (let [msg (when decode-fn
+                      (try (decode-fn) (catch #?(:clj Exception :cljs :default) _ nil)))]
+            (if-not (map? msg)
+              (let [[st-m dec-m effs-m] (evaluate-request st-ip
+                                                          {:source-id src-ip
+                                                           :traffic-class effective-class
+                                                           :authenticated? authenticated?
+                                                           :violation :malformed
+                                                           :route eff-route
+                                                           :now-ms now})]
+                [st-m (assoc dec-m :action (if (= :allow (:action dec-m)) :drop (:action dec-m)) :violation :malformed)
+                 (into (vec effs-ip) effs-m)])
+              (let [sig-ok? (boolean (and verify-sig-fn
+                                          (try (verify-sig-fn msg)
+                                               (catch #?(:clj Exception :cljs :default) _ false))))]
+                (if-not sig-ok?
+                  (let [[st-s dec-s effs-s] (evaluate-request st-ip
+                                                              {:source-id src-ip
+                                                               :traffic-class effective-class
+                                                               :authenticated? authenticated?
+                                                               :violation :invalid-sig
+                                                               :route eff-route
+                                                               :now-ms now})]
+                    [st-s (assoc dec-s :action (if (= :allow (:action dec-s)) :drop (:action dec-s)) :violation :invalid-sig)
+                     (into (vec effs-ip) effs-s)])
+                  ;; Step 4: Pubkey-keyed defense + hop ceiling + self-loop + unanchored target scope
+                  (let [sender-pk (normalize-pk (:sender msg))
+                        target-pk (normalize-pk (:target-pubkey msg))
+                        self-pk (normalize-pk self-pubkey)
+                        hop-count (long (or (:hop-count msg) 0))
+                        max-hops (effective-max-relay-hops policy)
+                        loop-or-hop? (or (> hop-count max-hops)
+                                         (neg? hop-count)
+                                         (and sender-pk target-pk (= sender-pk target-pk))
+                                         (and self-pk sender-pk (= self-pk sender-pk) (pos? hop-count)))
+                        allowed-targets (when-let [at (:unanchored-allowed-targets policy)]
+                                          (set (keep normalize-pk at)))
+                        unpermitted-target? (and (= effective-class :zero-burn-relay-unanchored)
+                                                 (some? allowed-targets)
+                                                 (not (contains? allowed-targets target-pk)))
+                        structural-violation (cond
+                                               loop-or-hop? :relay-loop-or-ttl
+                                               unpermitted-target? :unpermitted-relay-target
+                                               :else nil)
+                        pk-source (str "pk:" (or sender-pk "unknown"))
+                        [st-pk dec-pk effs-pk] (evaluate-request st-ip
+                                                                 {:source-id pk-source
+                                                                  :source-pubkey sender-pk
+                                                                  :traffic-class effective-class
+                                                                  :authenticated? authenticated?
+                                                                  :violation structural-violation
+                                                                  :byte-len raw-len
+                                                                  :route eff-route
+                                                                  :now-ms now})
+                        acc-effs (into (vec effs-ip) effs-pk)]
+                    (cond
+                      structural-violation
+                      [st-pk (assoc dec-pk
+                                    :action (if (= :allow (:action dec-pk)) :drop (:action dec-pk))
+                                    :violation structural-violation
+                                    :reason structural-violation)
+                       (conj acc-effs {:effect :diagnose
+                                       :type :diagnose
+                                       :reason structural-violation
+                                       :traffic-class effective-class})]
+
+                      (not= :allow (:action dec-pk))
+                      [st-pk dec-pk acc-effs]
+
+                      :else
+                      ;; Step 5: Global leg/egress cap & priority shedding
+                      (let [[st-g ok-g? shed-diag] (check-global-relay-pressure
+                                                    st-pk effective-class raw-len active-relay-legs now)]
+                        (if-not ok-g?
+                          [st-g {:action :drop
+                                 :exempt? false
+                                 :traffic-class effective-class
+                                 :source-hash (:source-hash dec-pk)
+                                 :reason :relay-pressure-shed}
+                           (conj acc-effs shed-diag)]
+                          [st-g (assoc dec-pk :action :allow :msg msg) acc-effs])))))))))))))
 
 (defn defense-digest-counters
   "Returns exact P-OBS-6 defense counters suitable for inclusion in P-OBS-4 published digests."
@@ -241,5 +556,39 @@
      :dropped (long (:dropped c 0))
      :banned (long (:banned c 0))
      :exempt-allowed (long (:exempt-allowed c 0))
+     :relay-pressure-shed (long (:relay-pressure-shed c 0))
+     :source-table-evicted (long (:source-table-evicted c 0))
      :strikes-by-class (or (:strikes-by-class c) {})
      :active-sources (count (:sources defense-state {}))}))
+
+(defn defense-status-summary
+  "Returns unified BIP-030 §2.4 defense pressure telemetry for full-node `/statusz`
+   and light-node `ctl status` (strictly HMAC-hashed source IDs only — never raw IPs)."
+  ([defense-state]
+   (defense-status-summary defense-state nil))
+  ([defense-state {:keys [relay-legs-active now-ms]}]
+   (let [policy (:policy defense-state default-defense-policy)
+         sources (or (:sources defense-state) {})
+         now (long (or now-ms 0))
+         max-src (long (:max-tracked-sources policy 4096))
+         max-legs (max 1 (long (:max-concurrent-relay-legs policy 128)))
+         legs (long (or relay-legs-active 0))
+         active-bans (count (filter (fn [[_ v]]
+                                      (let [b (long (or (:ban-until-ms v) 0))]
+                                        (and (pos? b) (or (zero? now) (> b now)))))
+                                    sources))
+         shed-pct (long (:unanchored-shed-utilization-pct policy 80))
+         leg-pct (int (Math/floor (/ (* 100.0 (double legs)) (double max-legs))))
+         pressure (cond
+                    (>= leg-pct shed-pct) :shedding
+                    (or (>= leg-pct 50) (pos? active-bans)) :elevated
+                    :else :nominal)]
+     {:enabled (boolean (:enabled? policy true))
+      :policy-generation (long (or (:policy-generation defense-state) 0))
+      :tracked-sources (count sources)
+      :max-tracked-sources max-src
+      :active-bans active-bans
+      :relay-legs-active legs
+      :relay-legs-max max-legs
+      :pressure-state pressure
+      :counters (defense-digest-counters defense-state)})))

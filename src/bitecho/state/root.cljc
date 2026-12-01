@@ -130,6 +130,17 @@
     :channel
     :node})
 
+(defn defense-sources-registry-spec
+  "BIP-030 §2.1.1 / BIP-028: Canonical 3-question bounded resource-registry spec for
+   `:core/defense` `:sources` tracking table."
+  ([]
+   (defense-sources-registry-spec 4096))
+  ([max-entries]
+   {:registry/name :defense/sources
+    :registry/bound {:max-entries (max 1 (long (or max-entries 4096)))}
+    :registry/reaper :evict-one-source-anti-amnesia
+    :registry/destroy! :clear-defense-sources}))
+
 (defn init-state-root
   "Creates the canonical flat (2-3 level deep) namespaced Unified State Root map
    separating `:core/*` (pure serializable state) from `:shell/*` (live handles,
@@ -160,7 +171,8 @@
                       :diagnostics {:telemetry-source-missing 0
                                     :missing-sources []}}
     :shell/timers {}
-    :shell/registries {}}))
+    :shell/registries {:defense/sources (defense-sources-registry-spec
+                                          (or (:max-defense-sources opts) 4096))}}))
 
 (defn valid-registry-spec?
   "Returns true iff `spec` answers all 3 mandatory resource-registry questions:

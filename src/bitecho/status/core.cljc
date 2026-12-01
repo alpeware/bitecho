@@ -220,7 +220,7 @@
             "stale_serve_lock_reclaimed" (max 0 stale-reclaimed)
             "browser_tab_leader_handoff" (max 0 tab-handoff)})))
 
-(declare build-storage-telemetry build-latency-telemetry)
+(declare build-storage-telemetry build-latency-telemetry normalize-defense-summary-wire)
 
 (defn render-status
   "Single canonical Sans-IO status renderer shared by Browser, Node.js Light,
@@ -349,50 +349,94 @@
                         "supported_formats" ["fressian-v1" "legacy-nippy"]
                         "unsupported_format_dropped" (long (or (safe-map-get wire-diag :unsupported-format-dropped) 0))
                         "last_unsupported_format" (safe-map-get wire-diag :last-unsupported-format)})
-        ver (str (or (safe-map-get rctx :version) config/version))]
-    {"ok" true
-     "schema_version" status-schema-version
-     "version" ver
-     "runtime" runtime-str
-     "pubkey" (safe-map-get st :pubkey)
-     "subnet_id" (str (or (safe-map-get st :subnet-id) "global"))
-     "subscribed_subnets" (vec (sort (map str (or (safe-map-get st :subscribed-subnets) #{}))))
-     "connected" connected?
-     "transport_healthy" transport-healthy?
-     "phase" phase-str
-     "generation" eff-gen
-     "finalized_epoch" fin-ep
-     "peers" {"open_count" (max 0 open-count)
-              "open" open-peers
-              "dialing" dialing-peers
-              "closed" closed-peers
-              "relay_fallback_active" relay-fallback?
-              "degraded" degraded?}
-     "sessions" sessions-summary
-     "sessions_detail" sessions-detail
-     "petnames_count" (count petnames-sorted)
-     "security_flags" (normalize-security-flags st rctx)
-     "sync" sync-wire
-     "instance_lock" lock-wire
-     "delivery_telemetry" delivery-telemetry-resp
-     "diagnostics" diagnostics
+        ver (str (or (safe-map-get rctx :version) config/version))
+        defense-wire (normalize-defense-summary-wire
+                      (or (safe-map-get rctx :defense)
+                          (safe-map-get st :defense-summary)))]
+    (cond-> {"ok" true
+             "schema_version" status-schema-version
+             "version" ver
+             "runtime" runtime-str
+             "pubkey" (safe-map-get st :pubkey)
+             "subnet_id" (str (or (safe-map-get st :subnet-id) "global"))
+             "subscribed_subnets" (vec (sort (map str (or (safe-map-get st :subscribed-subnets) #{}))))
+             "connected" connected?
+             "transport_healthy" transport-healthy?
+             "phase" phase-str
+             "generation" eff-gen
+             "finalized_epoch" fin-ep
+             "peers" {"open_count" (max 0 open-count)
+                      "open" open-peers
+                      "dialing" dialing-peers
+                      "closed" closed-peers
+                      "relay_fallback_active" relay-fallback?
+                      "degraded" degraded?}
+             "sessions" sessions-summary
+             "sessions_detail" sessions-detail
+             "petnames_count" (count petnames-sorted)
+             "security_flags" (normalize-security-flags st rctx)
+             "sync" sync-wire
+             "instance_lock" lock-wire
+             "delivery_telemetry" delivery-telemetry-resp
+             "diagnostics" diagnostics
      ;; Backwards-compatible top-level mirrors retained for existing scripts/tools:
-     "connection_error" conn-err
-     "stalled" (get sync-wire "stalled")
-     "stall_duration_ms" (get sync-wire "stall_duration_ms")
-     "finalized_epoch_stalled_count" (get sync-wire "stalled_count")
-     "auto_sync_last_error" (get sync-wire "last_error")
-     "mesh_open_peers" (max 0 open-count)
-     "relay_fallback_active" relay-fallback?
-     "epoch" epoch
-     "balance" balance
-     "spendable" spendable
-     "unread_events" (count (or (safe-map-get st :event-queue) []))
-     "inbox_count" (count inbox-items)
-     "petnames" petnames-sorted
-     "wire_protocol" wire-proto
-     "storage" (build-storage-telemetry (or (safe-map-get rctx :storage) (safe-map-get st :storage)))
-     "latency" (build-latency-telemetry (or (safe-map-get rctx :latency) (safe-map-get st :latency)))}))
+             "connection_error" conn-err
+             "stalled" (get sync-wire "stalled")
+             "stall_duration_ms" (get sync-wire "stall_duration_ms")
+             "finalized_epoch_stalled_count" (get sync-wire "stalled_count")
+             "auto_sync_last_error" (get sync-wire "last_error")
+             "mesh_open_peers" (max 0 open-count)
+             "relay_fallback_active" relay-fallback?
+             "epoch" epoch
+             "balance" balance
+             "spendable" spendable
+             "unread_events" (count (or (safe-map-get st :event-queue) []))
+             "inbox_count" (count inbox-items)
+             "petnames" petnames-sorted
+             "wire_protocol" wire-proto
+             "storage" (build-storage-telemetry (or (safe-map-get rctx :storage) (safe-map-get st :storage)))
+             "latency" (build-latency-telemetry (or (safe-map-get rctx :latency) (safe-map-get st :latency)))}
+      (some? defense-wire) (assoc "defense" defense-wire))))
+
+(defn normalize-defense-summary-wire
+  "BIP-030 §2.4: Normalizes a `defense-status-summary` map into canonical snake_case
+   wire format for light-node `ctl status` and full-node `/statusz`."
+  [defense-summary]
+  (when (map? defense-summary)
+    {"enabled" (boolean (if (contains? defense-summary :enabled)
+                          (safe-map-get defense-summary :enabled)
+                          (safe-map-get defense-summary "enabled" true)))
+     "policy_generation" (max 0 (long (or (safe-map-get defense-summary :policy-generation)
+                                          (safe-map-get defense-summary :policy_generation)
+                                          (safe-map-get defense-summary "policy_generation")
+                                          0)))
+     "tracked_sources" (max 0 (long (or (safe-map-get defense-summary :tracked-sources)
+                                        (safe-map-get defense-summary :tracked_sources)
+                                        (safe-map-get defense-summary "tracked_sources")
+                                        0)))
+     "max_tracked_sources" (max 1 (long (or (safe-map-get defense-summary :max-tracked-sources)
+                                            (safe-map-get defense-summary :max_tracked_sources)
+                                            (safe-map-get defense-summary "max_tracked_sources")
+                                            4096)))
+     "active_bans" (max 0 (long (or (safe-map-get defense-summary :active-bans)
+                                    (safe-map-get defense-summary :active_bans)
+                                    (safe-map-get defense-summary "active_bans")
+                                    0)))
+     "relay_legs_active" (max 0 (long (or (safe-map-get defense-summary :relay-legs-active)
+                                          (safe-map-get defense-summary :relay_legs_active)
+                                          (safe-map-get defense-summary "relay_legs_active")
+                                          0)))
+     "relay_legs_max" (max 1 (long (or (safe-map-get defense-summary :relay-legs-max)
+                                       (safe-map-get defense-summary :relay_legs_max)
+                                       (safe-map-get defense-summary "relay_legs_max")
+                                       128)))
+     "pressure_state" (kw-or-str->name (or (safe-map-get defense-summary :pressure-state)
+                                           (safe-map-get defense-summary :pressure_state)
+                                           (safe-map-get defense-summary "pressure_state"))
+                                       "nominal")
+     "counters" (map->snake-str-map (or (safe-map-get defense-summary :counters)
+                                        (safe-map-get defense-summary "counters")
+                                        {}))}))
 
 (def default-latency-ring-max
   "BIP-025 §5.3: Bounded 60-sample ring buffer window for latency telemetry."
@@ -848,7 +892,11 @@
                              (number? ext) (assoc "external_bytes" (max 0 (long ext)))
                              (number? max-old) (assoc "max_old_space_mb" (max 0 (long max-old)))
                              (some? heap-spaces) (assoc "heap_spaces" heap-spaces)
-                             (some? jvm-pools) (assoc "jvm_buffer_pools" jvm-pools)))))]
+                             (some? jvm-pools) (assoc "jvm_buffer_pools" jvm-pools)))))
+        defense-wire (normalize-defense-summary-wire
+                      (or (safe-map-get rctx :defense)
+                          (safe-map-get base :defense)
+                          (safe-map-get base "defense")))]
     (if kw-keys?
       (cond-> (assoc base
                      :schema_version status-schema-version
@@ -859,7 +907,8 @@
                      :latency latency-wire)
         (some? enriched-mem) (assoc :memory enriched-mem)
         (some? os-wire) (assoc :os os-wire)
-        (some? off-heap-wire) (assoc :off_heap_attribution off-heap-wire))
+        (some? off-heap-wire) (assoc :off_heap_attribution off-heap-wire)
+        (some? defense-wire) (assoc :defense defense-wire))
       (cond-> (assoc base
                      "schema_version" status-schema-version
                      "security_flags" sec-flags-norm
@@ -869,4 +918,5 @@
                      "latency" latency-wire)
         (some? enriched-mem) (assoc "memory" enriched-mem)
         (some? os-wire) (assoc "os" os-wire)
-        (some? off-heap-wire) (assoc "off_heap_attribution" off-heap-wire)))))
+        (some? off-heap-wire) (assoc "off_heap_attribution" off-heap-wire)
+        (some? defense-wire) (assoc "defense" defense-wire)))))
