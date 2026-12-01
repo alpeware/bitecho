@@ -6,6 +6,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
@@ -2159,6 +2160,27 @@
                                                (when (>= (count snaps) (long (or (:target-count waiter) 5)))
                                                  (deliver (:done-promise waiter) true))))))
                                        (catch Exception _ nil))
+                                     :peer-ledger-sync-request
+                                     (try
+                                       (let [st (when-let [sa (:state-atom shell-node)] @sa)
+                                             n (or (:nonce msg) "")
+                                             resp (when (and (map? st) (seq st))
+                                                    (core-mesh/build-signed-ledger-sync-response st identity n))
+                                             cid (or (:channel-id evt) (conn-channel-id updated) 0)]
+                                         (when (and (map? resp) (string? (:signature resp)))
+                                           (api/send! node (fressian/encode-wire resp) cid)))
+                                       (catch Exception _ nil))
+                                     :peer-ledger-sync-response
+                                     (try
+                                       (when-let [ls-atom (:ledger-sync-atom ctx)]
+                                         (let [cur-gen (:generation @ls-atom)]
+                                           (swap! ls-atom
+                                                  (fn [ls]
+                                                    (first (core-mesh/transition-ledger-sync
+                                                            ls {:type :response
+                                                                :generation cur-gen
+                                                                :response msg}))))))
+                                       (catch Exception _ nil))
                                      :artifact-blob-chunk-req
                                      (let [req-cid (str (:cid msg))
                                            ch-id (or (:channel-id evt) (conn-channel-id updated) 0)
@@ -2547,7 +2569,9 @@
     :receive-checkpoint
     :query-chain-state
     :submit-transcript
-    :receive-transcript-sig})
+    :receive-transcript-sig
+    :receive-ledger-sync-request
+    :receive-ledger-sync-response})
 
 (defn- valid-network-event?
   "Validates if an incoming event map from the external network is in the whitelist."
@@ -2760,6 +2784,7 @@
          agent-conns (atom {})
          peer-ice-pwds (atom {:order []})
          peer-snapshot-waiters (atom {})
+         ledger-sync-atom (atom (core-mesh/init-ledger-sync-state))
          cas-retry-atom (atom (state-root/init-cas-retry-window))
          state-root-atom (atom
                           (reduce (fn [r spec]
@@ -2803,6 +2828,7 @@
               :agent-conns agent-conns
               :peer-ice-pwds peer-ice-pwds
               :peer-snapshot-waiters peer-snapshot-waiters
+              :ledger-sync-atom ledger-sync-atom
               :in-mem-bus in-memory-bus
               :node-idx node-idx
               :nodes-cfg nodes-cfg}]

@@ -4115,7 +4115,7 @@
           raw-fp (:fingerprint peer-cfg)
           peer-fp (when (core-mesh/verify-peer-fingerprint? raw-fp raw-fp)
                     (core-mesh/normalize-fingerprint raw-fp))
-          {:keys [node-id identity node-idx nodes-cfg state-atom peer-conns agent-conns peer-snapshot-waiters]} ctx
+          {:keys [node-id identity node-idx nodes-cfg state-atom peer-conns agent-conns peer-snapshot-waiters ledger-sync-atom]} ctx
           local-fp (:fingerprint identity)
           local-ice (or (:ice-creds identity)
                         (when (and (:ice-ufrag identity) (:ice-pwd identity))
@@ -4203,6 +4203,33 @@
                                                (when (>= (count snaps) (long (or (:target-count waiter) 5)))
                                                  (when-let [done-fn (:done-fn waiter)]
                                                    (done-fn)))))))
+                                       (catch :default _ nil))
+                                     :peer-ledger-sync-request
+                                     (try
+                                       (let [st @state-atom
+                                             n (or (:nonce msg) "")
+                                             resp (when (and (map? st) (seq st))
+                                                    (core-mesh/build-signed-ledger-sync-response st identity n))
+                                             cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
+                                         (when (and (map? resp) (string? (:signature resp)))
+                                           (api/send! node (fressian/encode-wire resp) cid)))
+                                       (catch :default _ nil))
+                                     :peer-ledger-sync-response
+                                     (try
+                                       (when ledger-sync-atom
+                                         (let [effs-box (atom nil)
+                                               cur-gen (:generation @ledger-sync-atom)]
+                                           (swap! ledger-sync-atom
+                                                  (fn [ls]
+                                                    (let [[ls' effs] (core-mesh/transition-ledger-sync
+                                                                      ls {:type :response
+                                                                          :generation cur-gen
+                                                                          :response msg})]
+                                                      (reset! effs-box effs)
+                                                      ls')))
+                                           (doseq [ef @effs-box]
+                                             (when (= :diagnose (:effect ef))
+                                               (log-diagnostic! ef)))))
                                        (catch :default _ nil))
                                      :artifact-blob-chunk-req
                                      (let [req-cid (str (:cid msg))
@@ -5219,6 +5246,7 @@
          peer-conns (atom {})
          agent-conns (atom {})
          peer-snapshot-waiters (atom {})
+         ledger-sync-atom (atom (core-mesh/init-ledger-sync-state))
          cluster-cfg (get config :cluster {})
          nodes-cfg (get cluster-cfg :nodes {})
          sorted-ids (vec (sort-by name (keys nodes-cfg)))
@@ -5234,6 +5262,7 @@
               :peer-conns peer-conns
               :agent-conns agent-conns
               :peer-snapshot-waiters peer-snapshot-waiters
+              :ledger-sync-atom ledger-sync-atom
               :node-idx node-idx
               :nodes-cfg nodes-cfg}
          _ (when persist?
@@ -5261,12 +5290,64 @@
          rem-ms (mod (.now js/Date) tick-interval)
          initial-delay (if (zero? rem-ms) tick-interval (- tick-interval rem-ms))
          interval-atom (atom nil)
+         maybe-trigger-ledger-reconcile!
+         (fn []
+           (when (and (:needs-ledger-reconcile? @state-atom)
+                      (= :idle (:phase @ledger-sync-atom)))
+             (let [open-peers (filter (fn [[_ conn]]
+                                        (and (:node conn) (= :open (:phase conn))))
+                                      @peer-conns)]
+               (when (seq open-peers)
+                 (let [nonce (str "ls-" (.now js/Date) "-" (:generation @ledger-sync-atom))
+                       effs-box (atom nil)
+                       _ (swap! ledger-sync-atom
+                                (fn [ls]
+                                  (let [[ls' effs] (core-mesh/transition-ledger-sync
+                                                    ls {:type :start-sync :nonce nonce})]
+                                    (reset! effs-box effs)
+                                    ls')))
+                       start-eff (first (filter #(= :send-ledger-sync-request (:effect %)) @effs-box))]
+                   (when start-eff
+                     (let [gen (:generation start-eff)
+                           req-bytes (fressian/encode-wire {:type :peer-ledger-sync-request
+                                                            :nonce (:nonce start-eff)})]
+                       (doseq [[_ conn] open-peers]
+                         (try
+                           (api/send! (:node conn) req-bytes (or (core-mesh/conn-channel-id conn) 0))
+                           (catch :default _ nil)))
+                       (js/setTimeout
+                        (fn []
+                          (let [done-effs (atom nil)]
+                            (swap! ledger-sync-atom
+                                   (fn [ls]
+                                     (let [[ls' effs] (core-mesh/transition-ledger-sync
+                                                       ls {:type :complete-sync :generation gen})]
+                                       (reset! done-effs effs)
+                                       ls')))
+                            (doseq [ef @done-effs]
+                              (cond
+                                (= :reconcile-ledger (:effect ef))
+                                (let [rec-effs (atom nil)]
+                                  (swap! state-atom
+                                         (fn [st]
+                                           (let [[st' reffs] (core-mesh/reconcile-quorum-ledger-sync
+                                                              st (:responses ef) (:nonce ef))]
+                                             (reset! rec-effs reffs)
+                                             st')))
+                                  (doseq [ref @rec-effs]
+                                    (when (= :diagnose (:effect ref))
+                                      (log-diagnostic! ref))))
+
+                                (= :diagnose (:effect ef))
+                                (log-diagnostic! ef)))))
+                        4000))))))))
          tick-fn! (fn []
                     (try
                       (step-validator-event! ctx {:type :tick :now-ms (.now js/Date) :rng (crypto/make-random)} false)
                       (when (= transport :datachannel)
                         (send-peer-keepalives! peer-conns)
-                        (check-and-reconnect-peers! ctx timeout-ms (.now js/Date)))
+                        (check-and-reconnect-peers! ctx timeout-ms (.now js/Date))
+                        (maybe-trigger-ledger-reconcile!))
                       (reap-idle-anon-agent-conns! agent-conns 10000)
                       (catch :default e
                         (log-diagnostic! {:effect :diagnose :reason :ticker-loop-error :detail (.-message e)}))))

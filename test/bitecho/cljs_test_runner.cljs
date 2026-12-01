@@ -23,6 +23,7 @@
             [bitecho.d56-bip028-phase2-shells-test]
             [bitecho.d57-bip028-phase3-jvm-shells-test]
             [bitecho.d58-pointer-layer-multi-subnet-test]
+            [bitecho.d59-burn-receipt-catchup-test]
             [bitecho.economy.account-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
@@ -95,6 +96,7 @@
              'bitecho.d56-bip028-phase2-shells-test
              'bitecho.d57-bip028-phase3-jvm-shells-test
              'bitecho.d58-pointer-layer-multi-subnet-test
+             'bitecho.d59-burn-receipt-catchup-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

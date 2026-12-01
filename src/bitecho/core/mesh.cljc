@@ -1143,7 +1143,8 @@
                                                                #{})
                                 :executed-root-depths (or (:executed-root-depths loaded-state) {})
                                 :pending-receipts cleaned-pending-receipts
-                                :ledger merged-ledger}
+                                :ledger merged-ledger
+                                :needs-ledger-reconcile? true}
                          (seq effective-validators) (assoc :validators effective-validators)
                          (seq effective-mesh-nodes) (assoc :mesh-nodes effective-mesh-nodes)
                          (seq effective-peers-map) (assoc :peers-map effective-peers-map)))]
@@ -1727,6 +1728,111 @@
             signed (assoc base-snap :signature sig-hex)]
         (when (and (map? signed) (string? (:signature signed)) (not (str/blank? (:signature signed))))
           signed)))))
+
+;; =============================================================================
+;; Quorum Ledger State-Sync & Restart Catch-Up Reconciliation (Pure Sans-IO)
+;; =============================================================================
+
+(def canonical-ledger-map
+  "Normalizes a validator `:ledger` map into a deterministic sorted map."
+  sm/canonical-ledger-map)
+
+(def canonical-ledger-hash
+  "Computes the deterministic lowercase 64-char SHA-256 hex digest of a normalized ledger."
+  sm/canonical-ledger-hash)
+
+(def build-signed-ledger-sync-response
+  "Builds and signs a `:peer-ledger-sync-response` carrying this validator's finalized ledger snapshot."
+  sm/build-signed-ledger-sync-response)
+
+(def verify-ledger-sync-response
+  "Fail-closed verification of a `:peer-ledger-sync-response` against active committee and nonce."
+  sm/verify-ledger-sync-response)
+
+(def reconcile-quorum-ledger-sync
+  "Pure fail-closed quorum ledger reconciler requiring >= ceil(2N/3) committee agreement."
+  sm/reconcile-quorum-ledger-sync)
+
+(defn init-ledger-sync-state
+  "Single-authority generation-tagged shell lifecycle state for peer ledger catch-up sync (Rule 4)."
+  []
+  {:phase :idle
+   :generation 0
+   :nonce nil
+   :responses {}
+   :last-error nil
+   :reconciled-count 0
+   :dropped 0})
+
+(defn transition-ledger-sync
+  "Pure single-authority generation-tagged reducer `(transition sync-state event) -> [new-state effects]`
+   for shell-level peer ledger reconciliation (Rules 4 & 5)."
+  [sync-st event]
+  (let [etype (:type event)
+        cur-gen (long (or (:generation sync-st) 0))
+        phase (or (:phase sync-st) :idle)]
+    (case etype
+      :start-sync
+      (let [next-gen (inc cur-gen)
+            nonce (str (or (:nonce event) (str "ledger-sync-" next-gen)))]
+        [(assoc sync-st
+                :phase :syncing
+                :generation next-gen
+                :nonce nonce
+                :responses {}
+                :last-error nil)
+         [{:effect :send-ledger-sync-request :generation next-gen :nonce nonce}]])
+
+      :response
+      (let [ev-gen (long (or (:generation event) -1))
+            resp (:response event)
+            vpk (when (map? resp) (:validator-pubkey resp))]
+        (if (or (not= phase :syncing) (not= ev-gen cur-gen) (nil? vpk))
+          [(update sync-st :dropped (fnil inc 0))
+           [{:effect :diagnose
+             :reason :stale-ledger-sync-response
+             :event-generation ev-gen
+             :current-generation cur-gen
+             :phase phase}]]
+          (let [next-resps (assoc (:responses sync-st) vpk resp)
+                next-st (assoc sync-st :responses next-resps)]
+            [next-st []])))
+
+      :complete-sync
+      (let [ev-gen (long (or (:generation event) -1))]
+        (if (or (not= phase :syncing) (not= ev-gen cur-gen))
+          [(update sync-st :dropped (fnil inc 0))
+           [{:effect :diagnose
+             :reason :stale-ledger-sync-complete
+             :event-generation ev-gen
+             :current-generation cur-gen
+             :phase phase}]]
+          [(-> sync-st
+               (assoc :phase :idle)
+               (update :reconciled-count (fnil inc 0)))
+           [{:effect :reconcile-ledger
+             :generation cur-gen
+             :nonce (:nonce sync-st)
+             :responses (vec (vals (:responses sync-st)))}]]))
+
+      :sync-error
+      (let [ev-gen (long (or (:generation event) -1))
+            err (str (or (:error event) "ledger-sync-error"))]
+        (if (or (not= phase :syncing) (not= ev-gen cur-gen))
+          [(update sync-st :dropped (fnil inc 0))
+           [{:effect :diagnose
+             :reason :stale-ledger-sync-error
+             :event-generation ev-gen
+             :current-generation cur-gen
+             :error err}]]
+          [(assoc sync-st :phase :idle :last-error err)
+           [{:effect :diagnose
+             :reason :ledger-sync-failed
+             :generation cur-gen
+             :error err}]]))
+
+      [(update sync-st :dropped (fnil inc 0))
+       [{:effect :diagnose :reason :unknown-ledger-sync-event :event-type etype}]])))
 
 (defn extract-gossip-msg-id
   "Extracts or computes a deterministic message ID from a frozen or thawed gossip event/envelope."

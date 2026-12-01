@@ -1288,6 +1288,8 @@
           view)
     view))
 
+(declare maybe-emit-ledger-sync-request)
+
 (defn- handle-tick
   "Handles a periodic tick event to drive Basalt reseeding and Contagion anti-entropy."
   [state event]
@@ -1382,12 +1384,13 @@
                                              :transcript (into {} half-tx)
                                              :frozen-log my-frozen-log}))
                                         peer-pubs)))
-          all-commands (into (into commands transcript-commands) (:effects cfg-act-res))]
-      (if (consensus-mode? pruned-state)
-        (apply-streamlet-tick pruned-state all-commands closing-epoch (:now-ms event))
-        (let [tick-state-settled (apply-epoch-voucher-settlement pruned-state closing-epoch)
-              treasury-state (apply-epoch-treasury-boundary tick-state-settled new-epoch)]
-          (apply-streamlet-tick treasury-state all-commands closing-epoch (:now-ms event)))))))
+          all-commands (into (into commands transcript-commands) (:effects cfg-act-res))
+          tick-res (if (consensus-mode? pruned-state)
+                     (apply-streamlet-tick pruned-state all-commands closing-epoch (:now-ms event))
+                     (let [tick-state-settled (apply-epoch-voucher-settlement pruned-state closing-epoch)
+                           treasury-state (apply-epoch-treasury-boundary tick-state-settled new-epoch)]
+                       (apply-streamlet-tick treasury-state all-commands closing-epoch (:now-ms event))))]
+      (maybe-emit-ledger-sync-request (:state tick-res) (:commands tick-res) true))))
 
 (defn- apply-broadcast-burn
   "Enforces a signaling burn on broadcast. If :economy-enabled? is false or burn-floor is 0,
@@ -2183,7 +2186,9 @@
     (reduce
      (fn [st b]
        (let [st (if (:gap-jumped? b)
-                  (update-in st [:diagnostics :finalized-ancestor-gap-recovered] (fnil inc 0))
+                  (-> st
+                      (update-in [:diagnostics :finalized-ancestor-gap-recovered] (fnil inc 0))
+                      (assoc :needs-ledger-reconcile? true))
                   st)
              b-hash (:hash b)
              b-epoch (long (:epoch b))
@@ -4607,6 +4612,339 @@
                     (update-in [:diagnostics :checkpoints-applied] (fnil inc 0)))
          :commands []}))))
 
+(defn canonical-ledger-map
+  "Normalizes a validator `:ledger` map (whether `AccountState` records or plain maps)
+   into a deterministic sorted map of `{pubkey-str {:balance long :seq long :deps vec}}`.
+   When `excluded-pubkeys` is provided (e.g. active committee validator reward accounts
+   whose local transcript/minting timing may differ across nodes), those keys are omitted."
+  ([ledger]
+   (canonical-ledger-map ledger nil))
+  ([ledger excluded-pubkeys]
+   (let [excl (when (seq excluded-pubkeys)
+                (into #{} (map #(string/lower-case (string/trim (str %)))) excluded-pubkeys))]
+     (into (sorted-map)
+           (keep (fn [[k v]]
+                   (when (and k (map? v)
+                              (not (and excl (contains? excl (string/lower-case (string/trim (str k)))))))
+                     [(str k)
+                      {:balance (long (or (:balance v) 0))
+                       :seq (long (or (:seq v) 0))
+                       :deps (vec (map str (or (:deps v) [])))}])))
+           (or ledger {})))))
+
+(defn canonical-ledger-hash
+  "Computes the deterministic lowercase 64-char SHA-256 hex digest of a normalized ledger."
+  ([ledger]
+   (canonical-ledger-hash ledger nil))
+  ([ledger excluded-pubkeys]
+   (let [entries (mapv (fn [[k {:keys [balance seq deps]}]]
+                         [k balance seq deps])
+                       (canonical-ledger-map ledger excluded-pubkeys))]
+     (string/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical entries)))))))
+
+(defn- ledger-sync-signing-payload
+  [nonce validator-pubkey finalized-epoch latest-block-hash ledger-hash]
+  ["bitecho-ledger-sync-v1"
+   (str (or nonce ""))
+   (string/lower-case (string/trim (str (or validator-pubkey ""))))
+   (long (or finalized-epoch 0))
+   (str (or latest-block-hash ""))
+   (string/lower-case (string/trim (str (or ledger-hash ""))))])
+
+(defn build-signed-ledger-sync-response
+  "Pure helper. Builds and signs a `:peer-ledger-sync-response` carrying this validator's
+   authoritative finalized ledger snapshot for peer catch-up reconciliation."
+  ([st nonce]
+   (build-signed-ledger-sync-response st nil nonce))
+  ([st validator-identity nonce]
+   (let [val-pub (or (:node-pubkey st)
+                     (:pubkey-hex validator-identity)
+                     (when-let [pk (get-in st [:keypair :public])]
+                       (if (string? pk) pk (basalt/bytes->hex pk))))
+         val-priv (or (:node-private-key st)
+                      (get-in st [:keypair :private])
+                      (get-in validator-identity [:keypair :private])
+                      (:privkey-bytes validator-identity)
+                      (when-let [pk-hex (:privkey-hex validator-identity)]
+                        (basalt/hex->bytes pk-hex)))
+         fin-epoch (long (or (:last-executed-finalized-epoch st) 0))
+         latest-hash (str (or (:latest-finalized-block-hash st) ""))
+         active-vals (:validators st)
+         norm-ledger (canonical-ledger-map (:ledger st) active-vals)
+         l-hash (canonical-ledger-hash norm-ledger)
+         epoch-burns (into (sorted-map)
+                           (keep (fn [[ep amt]]
+                                   (when (and (integer? ep) (number? amt))
+                                     [(long ep) (long amt)])))
+                           (or (:epoch-burns st) {}))]
+     (when (and (string? val-pub) (not (string/blank? val-pub)) val-priv)
+       (let [norm-pub (string/lower-case (string/trim val-pub))
+             payload (ledger-sync-signing-payload nonce norm-pub fin-epoch latest-hash l-hash)
+             sig (crypto/sign-canonical val-priv payload)
+             sig-hex (string/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
+         {:type :peer-ledger-sync-response
+          :nonce (str (or nonce ""))
+          :validator-pubkey norm-pub
+          :finalized-epoch fin-epoch
+          :latest-finalized-block-hash latest-hash
+          :ledger-hash l-hash
+          :ledger norm-ledger
+          :epoch-burns epoch-burns
+          :signature sig-hex})))))
+
+(defn verify-ledger-sync-response
+  "Fail-closed verification of a `:peer-ledger-sync-response` against the active committee
+   and expected single-use `nonce`."
+  [resp active-validators expected-nonce]
+  (let [val-set (into #{} (map #(string/lower-case (string/trim (str %)))) (or active-validators []))
+        vpk (when (and (map? resp) (string? (:validator-pubkey resp)))
+              (string/lower-case (string/trim (:validator-pubkey resp))))
+        sig (:signature resp)
+        r-nonce (str (or (:nonce resp) ""))
+        exp-nonce (str (or expected-nonce ""))]
+    (cond
+      (not (map? resp))
+      {:ok? false :error :malformed-ledger-sync-response}
+
+      (or (nil? vpk) (not (contains? val-set vpk)))
+      {:ok? false :error :untrusted-validator}
+
+      (not= r-nonce exp-nonce)
+      {:ok? false :error :nonce-mismatch}
+
+      (not (map? (:ledger resp)))
+      {:ok? false :error :missing-ledger}
+
+      (not= (string/lower-case (str (or (:ledger-hash resp) "")))
+            (canonical-ledger-hash (:ledger resp)))
+      {:ok? false :error :ledger-hash-mismatch}
+
+      (not (and (string? sig) (not (string/blank? sig))))
+      {:ok? false :error :missing-signature}
+
+      :else
+      (let [payload (ledger-sync-signing-payload
+                     r-nonce vpk (:finalized-epoch resp)
+                     (:latest-finalized-block-hash resp) (:ledger-hash resp))
+            sig-ok? (try
+                      (boolean (crypto/verify-with-fallback vpk payload sig))
+                      (catch #?(:clj Exception :cljs :default) _ false))]
+        (if sig-ok?
+          {:ok? true :response (assoc resp :validator-pubkey vpk)}
+          {:ok? false :error :invalid-signature})))))
+
+(defn- ledger-quorum-threshold
+  [n]
+  (let [n-long (long (max 0 (or n 0)))]
+    (if (zero? n-long)
+      1
+      (long #?(:clj (Math/ceil (/ (* 2.0 n-long) 3.0))
+               :cljs (js/Math.ceil (/ (* 2.0 n-long) 3.0)))))))
+
+(def ^:const max-ledger-sync-lag-epochs
+  "Maximum allowed lag (`local-fin - median-peer-fin`) when adopting a quorum ledger
+   reconciliation response across an in-flight epoch tick (Axiom v3 M1)."
+  2)
+
+(defn reconcile-quorum-ledger-sync
+  "Pure fail-closed quorum ledger reconciler.
+   Verifies peer `:peer-ledger-sync-response` maps against `(:validators state)` and `expected-nonce`,
+   rejects stale-epoch rollbacks (`peer-fin-epoch < min-accepted-fin`, bounded by
+   `max-ledger-sync-lag-epochs`), and requires `>= ceil(2N/3)` distinct committee validators
+   agreeing on the exact same `canonical-ledger-hash` (within `max-epoch-skew = 15`).
+   Returns `[new-state effects]` with counted `:diagnose` effects."
+  [state responses expected-nonce]
+  (let [active-vals (vec (or (:validators state) []))
+        q-size (ledger-quorum-threshold (count active-vals))
+        local-fin (long (or (:last-executed-finalized-epoch state) 0))
+        req-fin (get-in state [:ledger-sync :request-finalized-epoch])
+        min-accepted-fin (if (integer? req-fin)
+                           (min local-fin (long req-fin))
+                           local-fin)
+        deduped (vals (into {}
+                            (keep (fn [r]
+                                    (when (and (map? r) (string? (:validator-pubkey r)))
+                                      [(string/lower-case (string/trim (:validator-pubkey r))) r])))
+                            (or responses [])))
+        verifications (mapv #(verify-ledger-sync-response % active-vals expected-nonce) deduped)
+        error-counts (frequencies (keep :error (remove :ok? verifications)))
+        valid-resps (->> verifications
+                         (filter :ok?)
+                         (map :response)
+                         (filter #(>= (long (or (:finalized-epoch %) 0)) min-accepted-fin))
+                         vec)
+        rejected-cnt (- (count deduped) (count valid-resps))]
+    (if (< (count valid-resps) q-size)
+      [state [{:type :diagnose
+               :effect :diagnose
+               :reason :ledger-quorum-sync-unmet
+               :valid-count (count valid-resps)
+               :rejected-count rejected-cnt
+               :error-counts error-counts
+               :quorum-size q-size}]]
+      (let [by-hash (group-by :ledger-hash valid-resps)
+            [top-hash agreeing] (apply max-key (fn [[_ rs]] (count rs)) by-hash)
+            local-hash (canonical-ledger-hash (:ledger state) active-vals)
+            epochs (vec (sort (map #(long (or (:finalized-epoch %) 0)) agreeing)))
+            skew (- (peek epochs) (first epochs))]
+        (cond
+          (< (count agreeing) q-size)
+          [state [{:type :diagnose
+                   :effect :diagnose
+                   :reason :ledger-quorum-sync-disagreement
+                   :agreeing-count (count agreeing)
+                   :quorum-size q-size}]]
+
+          (= local-hash top-hash)
+          [(-> state
+               (assoc :needs-ledger-reconcile? false)
+               (assoc-in [:ledger-sync :phase] :idle))
+           [{:type :diagnose
+             :effect :diagnose
+             :reason :ledger-quorum-already-synced
+             :ledger-hash local-hash
+             :quorum-count (count agreeing)}]]
+
+          (> skew 15)
+          [state [{:type :diagnose
+                   :effect :diagnose
+                   :reason :ledger-quorum-sync-epoch-skew
+                   :skew skew
+                   :quorum-size q-size}]]
+
+          :else
+          (let [median-epoch (nth epochs (quot (dec (count epochs)) 2))
+                lag (- local-fin median-epoch)
+                local-ahead-burns? (boolean
+                                    (some (fn [[ep amt]]
+                                            (and (integer? ep)
+                                                 (> (long ep) median-epoch)
+                                                 (pos? (long (or amt 0)))))
+                                          (or (:epoch-burns state) {})))]
+            (cond
+              (> lag max-ledger-sync-lag-epochs)
+              [(assoc-in state [:ledger-sync :phase] :idle)
+               [{:type :diagnose
+                 :effect :diagnose
+                 :reason :ledger-quorum-sync-stale-lag
+                 :local-fin local-fin
+                 :median-epoch median-epoch
+                 :lag lag
+                 :max-lag max-ledger-sync-lag-epochs}]]
+
+              local-ahead-burns?
+              [(assoc-in state [:ledger-sync :phase] :idle)
+               [{:type :diagnose
+                 :effect :diagnose
+                 :reason :ledger-quorum-sync-ahead-burns
+                 :local-fin local-fin
+                 :median-epoch median-epoch
+                 :lag lag}]]
+
+              :else
+              (let [best (first (filter #(= (long (or (:finalized-epoch %) 0)) median-epoch) agreeing))
+                    val-set (into #{} (map #(string/lower-case (string/trim (str %)))) active-vals)
+                    preserved-val-accts (into {}
+                                              (filter (fn [[pk _]]
+                                                        (contains? val-set (string/lower-case (string/trim (str pk))))))
+                                              (or (:ledger state) {}))
+                    rebuilt-user-ledger (into {}
+                                              (keep (fn [[pk entry]]
+                                                      (when-not (contains? val-set (string/lower-case (string/trim (str pk))))
+                                                        [pk (account/map->AccountState
+                                                             {:balance (long (or (:balance entry) 0))
+                                                              :seq (long (or (:seq entry) 0))
+                                                              :deps (vec (or (:deps entry) []))})])))
+                                              (:ledger best))
+                    rebuilt-ledger (merge preserved-val-accts rebuilt-user-ledger)
+                    dropped-local-cnt (count (remove #(contains? rebuilt-ledger %)
+                                                     (keys (or (:ledger state) {}))))
+                    merged-burns (merge (or (:epoch-burns state) {})
+                                        (or (:epoch-burns best) {}))
+                    new-fin (max local-fin median-epoch)
+                    new-state (-> state
+                                  (assoc :ledger rebuilt-ledger
+                                         :epoch-burns merged-burns
+                                         :last-executed-finalized-epoch new-fin
+                                         :needs-ledger-reconcile? false)
+                                  (assoc-in [:ledger-sync :phase] :idle)
+                                  (update-in [:diagnostics :ledger-quorum-reconciled] (fnil inc 0)))]
+                [new-state [{:type :diagnose
+                             :effect :diagnose
+                             :reason :ledger-quorum-reconciled
+                             :before-hash local-hash
+                             :after-hash top-hash
+                             :quorum-count (count agreeing)
+                             :dropped-local-accounts dropped-local-cnt
+                             :finalized-epoch new-fin}]]))))))))
+
+(defn- maybe-emit-ledger-sync-request
+  "When `:needs-ledger-reconcile?` is set on `state` and no sync is already in flight
+   (or `force-retry?` is true on a new tick), transitions `:ledger-sync` to `:syncing`
+   and appends a `:send-ledger-sync-request` command to all other committee validators."
+  ([state commands]
+   (maybe-emit-ledger-sync-request state commands false))
+  ([state commands force-retry?]
+   (let [my-pk (:node-pubkey state)
+         vals-list (vec (or (:validators state) []))
+         targets (vec (remove #{my-pk} vals-list))
+         ls (:ledger-sync state)
+         syncing? (= :syncing (:phase ls))
+         cur-ep (long (or (:epoch state) 0))
+         req-ep (long (or (:request-epoch ls) -100))
+         in-flight-accumulating? (and syncing?
+                                      (<= (- cur-ep req-ep) 2))]
+     (if (and (:needs-ledger-reconcile? state)
+              (seq targets)
+              (not in-flight-accumulating?)
+              (or force-retry? (not syncing?)))
+       (let [next-gen (inc (long (or (:generation ls) 0)))
+             nonce (str "ls-" (or my-pk "node") "-" cur-ep "-" next-gen)
+             req-fin (long (or (:last-executed-finalized-epoch state) 0))
+             st' (assoc state :ledger-sync {:phase :syncing
+                                            :generation next-gen
+                                            :nonce nonce
+                                            :request-epoch cur-ep
+                                            :request-finalized-epoch req-fin
+                                            :responses {}})
+             req-cmd {:type :send-ledger-sync-request
+                      :targets targets
+                      :nonce nonce}]
+         {:state st' :commands (conj (vec commands) req-cmd)})
+       {:state state :commands (vec commands)}))))
+
+(defn- handle-receive-ledger-sync-request
+  [state event]
+  (let [sender (:sender event)
+        norm-sender (when (string? sender) (string/lower-case (string/trim sender)))
+        val-set (into #{} (map #(string/lower-case (string/trim (str %)))) (or (:validators state) []))
+        authorized? (and norm-sender (contains? val-set norm-sender))
+        nonce (str (or (:nonce event) ""))
+        resp (when authorized?
+               (build-signed-ledger-sync-response state nonce))]
+    (if (and resp sender)
+      {:state state
+       :commands [{:type :send-ledger-sync-response
+                   :target sender
+                   :response resp}]}
+      {:state (update-in state [:diagnostics :unauthorized-ledger-sync-request] (fnil inc 0))
+       :commands [{:type :diagnose :effect :diagnose :reason :unauthorized-ledger-sync-request}]})))
+
+(defn- handle-receive-ledger-sync-response
+  [state event]
+  (let [ls (:ledger-sync state)
+        resp (:response event)
+        vpk (when (map? resp) (:validator-pubkey resp))]
+    (if (and (= :syncing (:phase ls))
+             (string? vpk)
+             (= (str (:nonce resp)) (str (:nonce ls))))
+      (let [next-resps (assoc (or (:responses ls) {}) vpk resp)
+            st1 (assoc-in state [:ledger-sync :responses] next-resps)
+            [st2 effs] (reconcile-quorum-ledger-sync st1 (vals next-resps) (:nonce ls))]
+        {:state st2 :commands effs})
+      {:state (update-in state [:diagnostics :stale-ledger-sync-response] (fnil inc 0))
+       :commands [{:type :diagnose :effect :diagnose :reason :stale-ledger-sync-response}]})))
+
 (defn handle-event
   "Pure root reducer. Takes the current state and an event,
    returns a map with :state (new state) and :commands (side-effects to perform)."
@@ -4674,12 +5012,14 @@
         :receive-gossip (handle-receive-gossip state event)
         :receive-sieve-echo (handle-receive-sieve-echo state event)
         :receive-contagion-ready (handle-receive-contagion-ready state event)
-        :receive-propose (let [res (streamlet/handle-streamlet-event state event)]
-                           {:state (execute-finalized-blocks (:state res))
-                            :commands (:commands res)})
-        :receive-vote (let [res (streamlet/handle-streamlet-event state event)]
-                        {:state (execute-finalized-blocks (:state res))
-                         :commands (:commands res)})
+        :receive-propose (let [res (streamlet/handle-streamlet-event state event)
+                               st' (execute-finalized-blocks (:state res))]
+                           (maybe-emit-ledger-sync-request st' (:commands res)))
+        :receive-vote (let [res (streamlet/handle-streamlet-event state event)
+                            st' (execute-finalized-blocks (:state res))]
+                        (maybe-emit-ledger-sync-request st' (:commands res)))
+        :receive-ledger-sync-request (handle-receive-ledger-sync-request state event)
+        :receive-ledger-sync-response (handle-receive-ledger-sync-response state event)
         :on-deliver (handle-on-deliver state event)
         :submit-vouchers (handle-submit-vouchers state event)
         :receive-transcript-sig (handle-receive-transcript-sig state event)
