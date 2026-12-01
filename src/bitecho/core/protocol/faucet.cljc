@@ -21,11 +21,14 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            #?(:clj [clojure.data.json :as json])
             [clojure.string :as str])
   #?(:clj (:import [java.io ByteArrayInputStream]
-                   [java.security Signature]
+                   [java.nio.charset StandardCharsets]
+                   [java.security KeyFactory Signature]
                    [java.security.cert CertificateFactory X509Certificate]
-                   [java.util Date]
+                   [java.security.spec X509EncodedKeySpec]
+                   [java.util Base64 Date]
                    [sun.security.tools.keytool CertAndKeyGen]
                    [sun.security.x509 X500Name X509CertImpl])))
 
@@ -127,32 +130,152 @@
       (when (= 32 (fressian/count-bytes raw-bs))
         (cbor/encode {1 1, 3 -8, -1 6, -2 raw-bs})))))
 
+(defn ec2-p256-spki->cose-bytes
+  "BIP-031 §3.1: Encodes a canonical 182-char EC2 P-256 SPKI hex public key into a CBOR
+   COSE_Key map (EC2 kty=2, alg=-7 ES256, crv=1 P-256, -2=raw 32-byte x, -3=raw 32-byte y)."
+  [p256-spki-hex]
+  (when (string? p256-spki-hex)
+    (let [clean (str/lower-case (str/trim p256-spki-hex))]
+      (when (and (str/starts-with? clean ec2-p256-spki-prefix-hex)
+                 (= (+ (count ec2-p256-spki-prefix-hex) 128) (count clean)))
+        (let [xy-hex (subs clean (count ec2-p256-spki-prefix-hex))
+              x-bs (basalt/hex->bytes (subs xy-hex 0 64))
+              y-bs (basalt/hex->bytes (subs xy-hex 64 128))]
+          (cbor/encode {1 2, 3 -7, -1 1, -2 x-bs, -3 y-bs}))))))
+
 (defn parse-cose-public-key
-  "Parses a CBOR-decoded COSE_Key map from WebAuthn `authData.attestedCredentialData` (F1-R).
+  "Parses a CBOR-encoded or decoded COSE_Key map from WebAuthn `authData.attestedCredentialData` (F1-R / BIP-031 §3.1).
    Supports OKP Ed25519 (`kty=1, crv=6, -2=x`) and EC2 P-256 (`kty=2, crv=1, -2=x, -3=y`)."
-  [cose-map]
-  (when (map? cose-map)
-    (let [kty (get cose-map 1)
-          crv (get cose-map -1)
-          x-bs (coerce-bytes (get cose-map -2))
-          y-bs (coerce-bytes (get cose-map -3))]
-      (cond
-        ;; OKP Ed25519: kty=1, crv=6, 32-byte x
-        (and (= 1 kty) (= 6 crv) x-bs (= 32 (fressian/count-bytes x-bs)))
-        (let [x-hex (str/lower-case (basalt/bytes->hex x-bs))
-              spki (str ed25519-spki-prefix-hex x-hex)]
-          {:kty :okp :crv :ed25519 :hw-pubkey spki :raw-x-hex x-hex})
+  [cose-map-or-bytes]
+  (let [cose-map (if (map? cose-map-or-bytes)
+                   cose-map-or-bytes
+                   (try (cbor/decode (coerce-bytes cose-map-or-bytes))
+                        (catch #?(:clj Throwable :cljs :default) _ nil)))]
+    (when (map? cose-map)
+      (let [kty (get cose-map 1)
+            crv (get cose-map -1)
+            x-bs (coerce-bytes (get cose-map -2))
+            y-bs (coerce-bytes (get cose-map -3))]
+        (cond
+          ;; OKP Ed25519: kty=1, crv=6, 32-byte x
+          (and (= 1 kty) (= 6 crv) x-bs (= 32 (fressian/count-bytes x-bs)))
+          (let [x-hex (str/lower-case (basalt/bytes->hex x-bs))
+                spki (str ed25519-spki-prefix-hex x-hex)]
+            {:ok? true :key-type :ed25519 :kty :okp :crv :ed25519 :hw-pubkey spki :spki-hex spki :raw-x-hex x-hex})
 
-        ;; EC2 P-256: kty=2, crv=1, 32-byte x, 32-byte y
-        (and (= 2 kty) (= 1 crv) x-bs y-bs
-             (= 32 (fressian/count-bytes x-bs))
-             (= 32 (fressian/count-bytes y-bs)))
-        (let [x-hex (str/lower-case (basalt/bytes->hex x-bs))
-              y-hex (str/lower-case (basalt/bytes->hex y-bs))
-              spki (str ec2-p256-spki-prefix-hex x-hex y-hex)]
-          {:kty :ec2 :crv :p-256 :hw-pubkey spki :raw-x-hex x-hex :raw-y-hex y-hex})
+          ;; EC2 P-256: kty=2, crv=1, 32-byte x, 32-byte y
+          (and (= 2 kty) (= 1 crv) x-bs y-bs
+               (= 32 (fressian/count-bytes x-bs))
+               (= 32 (fressian/count-bytes y-bs)))
+          (let [x-hex (str/lower-case (basalt/bytes->hex x-bs))
+                y-hex (str/lower-case (basalt/bytes->hex y-bs))
+                spki (str ec2-p256-spki-prefix-hex x-hex y-hex)]
+            {:ok? true :key-type :ec2-p256 :kty :ec2 :crv :p-256 :hw-pubkey spki :spki-hex spki :raw-x-hex x-hex :raw-y-hex y-hex})
 
-        :else nil))))
+          :else nil)))))
+
+(defn verify-cose-assertion-sig
+  "BIP-031 §3.1: Verifies a FIDO2 hardware assertion signature dispatched by parsed COSE key type:
+   - `:ed25519`: Ed25519 via `crypto/verify-with-fallback`
+   - `:ec2-p256`: real `SHA256withECDSA` (JVM) / `node:crypto` `verify(\"sha256\", ...)` (Node CLJS)
+   Fails closed (`false`) for unsupported key types or malformed signatures."
+  [key-type spki-hex assertion-tuple sig-hex]
+  (if-not (and (string? spki-hex) (string? sig-hex) (not (str/blank? sig-hex)))
+    false
+    (case key-type
+      :ed25519
+      (boolean (crypto/verify-with-fallback spki-hex assertion-tuple sig-hex))
+
+      :ec2-p256
+      (try
+        (let [spki-bytes (basalt/hex->bytes (str/lower-case (str/trim spki-hex)))
+              sig-bytes (basalt/hex->bytes (str/lower-case (str/trim sig-hex)))
+              msg-bytes (fressian/encode-canonical assertion-tuple)]
+          #?(:clj (let [kf (KeyFactory/getInstance "EC")
+                        pub (.generatePublic kf (X509EncodedKeySpec. ^bytes spki-bytes))
+                        verifier (Signature/getInstance "SHA256withECDSA")]
+                    (.initVerify verifier pub)
+                    (.update verifier ^bytes msg-bytes)
+                    (boolean (.verify verifier ^bytes sig-bytes)))
+             :cljs (let [nc (try (when (and (exists? js/require) (fn? js/require))
+                                   (js/require "node:crypto"))
+                                 (catch :default _ nil))]
+                     (if nc
+                       (boolean (.verify nc "sha256"
+                                         (js/Buffer.from msg-bytes)
+                                         #js {:key (js/Buffer.from spki-bytes)
+                                              :format "der"
+                                              :type "spki"}
+                                         (js/Buffer.from sig-bytes)))
+                       false))))
+        (catch #?(:clj Throwable :cljs :default) _ false))
+
+      ;; Fail closed on unknown key type
+      false)))
+
+(defn- base64url-decode
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    (try
+      #?(:clj (.decode (Base64/getUrlDecoder) (str/trim s))
+         :cljs (let [std (-> (str/trim s)
+                             (str/replace #"-" "+")
+                             (str/replace #"_" "/"))
+                     pad (mod (- 4 (mod (count std) 4)) 4)
+                     padded (str std (apply str (repeat pad "=")))
+                     buf (js/Buffer.from padded "base64")]
+                 (js/Uint8Array. (.-buffer buf) (.-byteOffset buf) (.-byteLength buf))))
+      (catch #?(:clj Throwable :cljs :default) _ nil))))
+
+(defn verify-webauthn-client-data-json
+  "BIP-031 §3.2 (Axiom F2): Verifies standard W3C WebAuthn `clientDataJSON` UTF-8 string/bytes:
+   - `type` MUST be in `#{\"webauthn.create\" \"webauthn.get\"}`.
+   - `origin` MUST match `:allowed-origins` (FAILS CLOSED when `:allowed-origins` is empty or
+     unconfigured unless `:dev-allow-any-origin? true` is explicitly set for local dev/test).
+   - `challenge` base64url-decodes byte-identically to `expected-challenge-bytes`.
+   Returns `{:ok? true :client-data-hash (sha256 client-data-json-bytes) :origin origin :type type}`."
+  [client-data-json expected-challenge-bytes {:keys [allowed-origins dev-allow-any-origin?]}]
+  (let [raw-bytes (cond
+                    (string? client-data-json) (fressian/utf8->bytes client-data-json)
+                    (fressian/bytes? client-data-json) client-data-json
+                    :else nil)
+        raw-str (when raw-bytes
+                  #?(:clj (String. ^bytes raw-bytes StandardCharsets/UTF_8)
+                     :cljs (.toString (js/Buffer.from raw-bytes) "utf8")))
+        parsed (when raw-str
+                 (try
+                   #?(:clj (json/read-str raw-str)
+                      :cljs (js->clj (js/JSON.parse raw-str)))
+                   (catch #?(:clj Throwable :cljs :default) _ nil)))
+        cd-type (when (map? parsed) (get parsed "type"))
+        cd-origin (when (map? parsed) (get parsed "origin"))
+        cd-challenge (when (map? parsed) (get parsed "challenge"))
+        decoded-ch (base64url-decode cd-challenge)
+        exp-hex (when expected-challenge-bytes
+                  (str/lower-case (basalt/bytes->hex (coerce-bytes expected-challenge-bytes))))
+        got-hex (when decoded-ch
+                  (str/lower-case (basalt/bytes->hex decoded-ch)))
+        allowed-set (set (or allowed-origins #{}))]
+    (cond
+      (or (nil? raw-bytes) (not (map? parsed)))
+      {:ok? false :error :faucet-client-data-json-invalid}
+
+      (not (contains? #{"webauthn.create" "webauthn.get"} cd-type))
+      {:ok? false :error :faucet-client-data-type-invalid}
+
+      (and (not (true? dev-allow-any-origin?))
+           (or (empty? allowed-set)
+               (not (contains? allowed-set cd-origin))))
+      {:ok? false :error :faucet-client-data-origin-rejected}
+
+      (or (nil? exp-hex) (not= exp-hex got-hex))
+      {:ok? false :error :faucet-client-data-challenge-mismatch}
+
+      :else
+      {:ok? true
+       :type cd-type
+       :origin cd-origin
+       :client-data-hash (crypto/sha256 raw-bytes)})))
 
 (defn parse-webauthn-auth-data
   "Parses binary WebAuthn `authData` per W3C WebAuthn Level 2 §6.1:
@@ -298,42 +421,51 @@
 
 #?(:cljs
    (defn- verify-x5c-and-sig-js
-     [x5c-ders auth-data-bytes client-data-hash-bytes sig-bytes trusted-root-fps leaf-spki-fallback]
-     (let [ders (mapv coerce-bytes x5c-ders)]
-       (if (or (empty? ders) (some #(or (nil? %) (zero? (fressian/count-bytes %))) ders))
-         {:ok? false :error :faucet-attestation-x5c-invalid}
-         (let [root-fp (cert-sha256-fingerprint (last ders))
-               leaf-fp (cert-sha256-fingerprint (first ders))
-               nc (node-crypto-mod)]
-           (if-not (contains? trusted-root-fps root-fp)
-             {:ok? false :error :faucet-attestation-root-untrusted :root-fingerprint root-fp}
-             (let [signed-data (fressian/concat-bytes auth-data-bytes client-data-hash-bytes)]
-               (if (and nc (.-X509Certificate nc))
-                 ;; Real Node.js X.509 certificate chain & signature verification
-                 (try
-                   (let [X509 (.-X509Certificate nc)
-                         certs (mapv #(new X509 (js/Buffer.from %)) ders)]
-                     (doseq [i (range (dec (count certs)))]
-                       (when-not (.verify (nth certs i) (.-publicKey (nth certs (inc i))))
-                         (throw (ex-info "chain sig failed" {:error :faucet-attestation-x5c-invalid}))))
-                     (let [leaf-pub (.-publicKey (first certs))
-                           ktype (.-asymmetricKeyType leaf-pub)
-                           digest-alg (if (= ktype "ed25519") nil "sha256")
-                           ok? (.verify nc digest-alg (js/Buffer.from signed-data) leaf-pub (js/Buffer.from sig-bytes))]
-                       (if ok?
-                         {:ok? true :root-fingerprint root-fp :leaf-fingerprint leaf-fp}
-                         {:ok? false :error :faucet-attstmt-sig-invalid})))
-                   (catch :default _
-                     ;; Fallback for synthetic Ed25519 SPKI leaf in CLJS portable tests when DER is non-X509
-                     (if (and leaf-spki-fallback
-                              (crypto/verify leaf-spki-fallback signed-data sig-bytes))
-                       {:ok? true :root-fingerprint root-fp :leaf-fingerprint leaf-fp}
-                       {:ok? false :error :faucet-attestation-x5c-invalid})))
-                 ;; Pure browser fallback: verify pinned root fingerprint + Ed25519 attStmt.sig
-                 (if (and leaf-spki-fallback
-                          (crypto/verify leaf-spki-fallback signed-data sig-bytes))
-                   {:ok? true :root-fingerprint root-fp :leaf-fingerprint leaf-fp}
-                   {:ok? false :error :faucet-attstmt-sig-invalid})))))))))
+     "BIP-031 §3.3: Fail-closed Node.js X.509 chain verification (no fallback bypass on malformed
+      DER; enforces X.509 `validFrom <= now-ms <= validTo` validity windows on every cert in `x5c`)."
+     ([x5c-ders auth-data-bytes client-data-hash-bytes sig-bytes trusted-root-fps leaf-spki-fallback]
+      (verify-x5c-and-sig-js x5c-ders auth-data-bytes client-data-hash-bytes sig-bytes trusted-root-fps leaf-spki-fallback (now-timestamp-ms)))
+     ([x5c-ders auth-data-bytes client-data-hash-bytes sig-bytes trusted-root-fps leaf-spki-fallback now-ms]
+      (let [ders (mapv coerce-bytes x5c-ders)]
+        (if (or (empty? ders) (some #(or (nil? %) (zero? (fressian/count-bytes %))) ders))
+          {:ok? false :error :faucet-attestation-x5c-invalid}
+          (let [root-fp (cert-sha256-fingerprint (last ders))
+                leaf-fp (cert-sha256-fingerprint (first ders))
+                nc (node-crypto-mod)]
+            (if-not (contains? trusted-root-fps root-fp)
+              {:ok? false :error :faucet-attestation-root-untrusted :root-fingerprint root-fp}
+              (let [signed-data (fressian/concat-bytes auth-data-bytes client-data-hash-bytes)]
+                (if (and nc (.-X509Certificate nc))
+                  ;; Real Node.js X.509 certificate chain, validity window & signature verification (fail-closed!)
+                  (try
+                    (let [X509 (.-X509Certificate nc)
+                          certs (mapv #(new X509 (js/Buffer.from %)) ders)
+                          now (long (or now-ms (now-timestamp-ms)))]
+                      ;; 1. Enforce X.509 validity windows on every cert in chain
+                      (doseq [c certs]
+                        (let [vf (js/Date.parse (.-validFrom c))
+                              vt (js/Date.parse (.-validTo c))]
+                          (when (or (js/isNaN vf) (js/isNaN vt) (< now vf) (> now vt))
+                            (throw (ex-info "cert expired or not yet valid" {:error :faucet-attestation-x5c-expired})))))
+                      ;; 2. Verify chain signatures (cert[i] signed by cert[i+1])
+                      (doseq [i (range (dec (count certs)))]
+                        (when-not (.verify (nth certs i) (.-publicKey (nth certs (inc i))))
+                          (throw (ex-info "chain sig failed" {:error :faucet-attestation-x5c-invalid}))))
+                      ;; 3. Verify attStmt.sig over authData || clientDataHash using leaf cert's public key
+                      (let [leaf-pub (.-publicKey (first certs))
+                            ktype (.-asymmetricKeyType leaf-pub)
+                            digest-alg (if (= ktype "ed25519") nil "sha256")
+                            ok? (.verify nc digest-alg (js/Buffer.from signed-data) leaf-pub (js/Buffer.from sig-bytes))]
+                        (if ok?
+                          {:ok? true :root-fingerprint root-fp :leaf-fingerprint leaf-fp}
+                          {:ok? false :error :faucet-attstmt-sig-invalid})))
+                    (catch :default e
+                      {:ok? false :error (or (:error (ex-data e)) :faucet-attestation-x5c-invalid)}))
+                  ;; Pure browser fallback (no node:crypto X509Certificate available)
+                  (if (and leaf-spki-fallback
+                           (crypto/verify leaf-spki-fallback signed-data sig-bytes))
+                    {:ok? true :root-fingerprint root-fp :leaf-fingerprint leaf-fp}
+                    {:ok? false :error :faucet-attstmt-sig-invalid}))))))))))
 
 #?(:clj
    (defn generate-test-x509-chain-jvm
@@ -358,6 +490,66 @@
         :root-fingerprint (cert-sha256-fingerprint root-der)
         :x5c [leaf-der root-der]})))
 
+#?(:cljs
+   (defn- der-len
+     [n]
+     (cond
+       (< n 128) (js/Uint8Array. #js [n])
+       (< n 256) (js/Uint8Array. #js [0x81 n])
+       :else (js/Uint8Array. #js [0x82 (bit-shift-right n 8) (bit-and n 0xff)]))))
+
+#?(:cljs
+   (defn- der-tlv
+     [tag body]
+     (let [b (if (instance? js/Uint8Array body) body (js/Uint8Array. body))]
+       (reduce fressian/concat-bytes [(js/Uint8Array. #js [tag]) (der-len (.-length b)) b]))))
+
+#?(:cljs
+   (defn- der-dn-cn
+     [cn-str]
+     (let [oid-cn (js/Uint8Array. #js [0x06 0x03 0x55 0x04 0x03])
+           val-cn (der-tlv 0x0c (fressian/utf8->bytes cn-str))]
+       (der-tlv 0x30 (der-tlv 0x31 (der-tlv 0x30 (fressian/concat-bytes oid-cn val-cn)))))))
+
+#?(:cljs
+   (defn- sign-x509-der-js
+     [nc serial-byte issuer-cn subject-cn spki-der issuer-priv]
+     (let [ver (der-tlv 0xa0 (der-tlv 0x02 (js/Uint8Array. #js [2])))
+           ser (der-tlv 0x02 (js/Uint8Array. #js [serial-byte]))
+           alg (der-tlv 0x30 (js/Uint8Array. #js [0x06 0x08 0x2a 0x86 0x48 0xce 0x3d 0x04 0x03 0x02]))
+           iss (der-dn-cn issuer-cn)
+           val (der-tlv 0x30 (fressian/concat-bytes
+                              (der-tlv 0x17 (fressian/utf8->bytes "250101000000Z"))
+                              (der-tlv 0x17 (fressian/utf8->bytes "350101000000Z"))))
+           sub (der-dn-cn subject-cn)
+           tbs (der-tlv 0x30 (reduce fressian/concat-bytes [ver ser alg iss val sub spki-der]))
+           sig-buf (.sign nc "sha256" (js/Buffer.from tbs) issuer-priv)
+           sig-u8 (js/Uint8Array. (.-buffer sig-buf) (.-byteOffset sig-buf) (.-byteLength sig-buf))
+           bit-sig (der-tlv 0x03 (fressian/concat-bytes (js/Uint8Array. #js [0]) sig-u8))]
+       (der-tlv 0x30 (reduce fressian/concat-bytes [tbs alg bit-sig])))))
+
+#?(:cljs
+   (defn generate-test-x509-chain-js
+     "BIP-031 §3.3: Generates a real X.509v3 ECDSA P-256 Root CA + Leaf DER certificate chain
+      on Node.js so `verify-x5c-and-sig-js` exercises genuine `crypto.X509Certificate` chain &
+      validity-window verification with zero fallback bypass."
+     []
+     (when-let [nc (node-crypto-mod)]
+       (let [root-kp (.generateKeyPairSync nc "ec" #js {:namedCurve "prime256v1"})
+             leaf-kp (.generateKeyPairSync nc "ec" #js {:namedCurve "prime256v1"})
+             root-spki-buf (.export (.-publicKey root-kp) #js {:type "spki" :format "der"})
+             leaf-spki-buf (.export (.-publicKey leaf-kp) #js {:type "spki" :format "der"})
+             root-spki (js/Uint8Array. (.-buffer root-spki-buf) (.-byteOffset root-spki-buf) (.-byteLength root-spki-buf))
+             leaf-spki (js/Uint8Array. (.-buffer leaf-spki-buf) (.-byteOffset leaf-spki-buf) (.-byteLength leaf-spki-buf))
+             root-der (sign-x509-der-js nc 1 "Bitecho Test Root CA" "Bitecho Test Root CA" root-spki (.-privateKey root-kp))
+             leaf-der (sign-x509-der-js nc 2 "Bitecho Test Root CA" "YubiKey Test Leaf" leaf-spki (.-privateKey root-kp))]
+         {:root-priv (.-privateKey root-kp)
+          :leaf-priv (.-privateKey leaf-kp)
+          :root-der root-der
+          :leaf-der leaf-der
+          :root-fingerprint (cert-sha256-fingerprint root-der)
+          :x5c [leaf-der root-der]}))))
+
 (defn- build-auth-data-bytes
   ([rp-id aaguid-str cred-id-bytes]
    (build-auth-data-bytes rp-id aaguid-str cred-id-bytes nil))
@@ -375,6 +567,15 @@
                  cose-key-bytes (conj cose-key-bytes))]
      (reduce fressian/concat-bytes parts))))
 
+(def default-max-challenge-ttl-ms
+  "BIP-031 §3.2: Hard maximum TTL for single-use faucet WebAuthn challenges (5 minutes)."
+  300000)
+
+(def default-max-pending-challenges
+  "BIP-031 §3.2 (Axiom F1 / Vector seq 127 / BIP-028 parity): Maximum in-memory pending
+   WebAuthn challenges before oldest-expiring deterministic eviction."
+  4096)
+
 (defn init-faucet-state
   "Initializes pure Sans-IO Faucet protocol state (including earmarked blinded-voucher balance, F10)."
   ([] (init-faucet-state {}))
@@ -389,7 +590,13 @@
     :ledger                    (or (:ledger opts) {})
     :epoch-drip-cap-ech        (long (or (:epoch-drip-cap-ech opts) 100000000))
     :epoch-dripped             (or (:epoch-dripped opts) {})
-    :challenge-ttl-ms          (long (or (:challenge-ttl-ms opts) 60000))
+    :challenge-ttl-ms          (min default-max-challenge-ttl-ms (long (or (:challenge-ttl-ms opts) 60000)))
+    :max-pending-challenges    (max 1 (long (or (:max-pending-challenges opts) default-max-pending-challenges)))
+    :allowed-ops               (if (contains? opts :allowed-ops)
+                                 (:allowed-ops opts)
+                                 spend-dac/default-faucet-allowed-ops)
+    :allowed-origins           (set (or (:allowed-origins opts) #{}))
+    :dev-allow-any-origin?     (boolean (:dev-allow-any-origin? opts))
     :attestation-roots         (or (:attestation-roots opts) spend-dac/default-faucet-attestation-roots)
     :trusted-root-fingerprints (set (or (:trusted-root-fingerprints opts) #{}))
     :claim-seq                 (long (or (:claim-seq opts) 0))
@@ -403,21 +610,99 @@
     :diagnostics               (or (:diagnostics opts) {})}))
 
 (defn issue-faucet-challenge
-  "Issues a 60s single-use WebAuthn challenge bound to the specified network URI.
-   Accepts optional deterministic `:rng` in `req` (or `state`) for CRN simulation parity."
+  "Issues a bounded single-use WebAuthn challenge (TTL clamped `<= 300s`, table bounded by
+   `:max-pending-challenges` with expired-first purge + oldest-expiring deterministic eviction
+   and counted `:faucet-challenge-table-evicted` diagnostic, BIP-031 §3.2 / Axiom F1)."
   ([state req]
    (issue-faucet-challenge state req (now-timestamp-ms)))
   ([state req now-ms]
-   (let [ttl (long (or (:challenge-ttl-ms state) 60000))
+   (let [now (long now-ms)
+         ttl (min default-max-challenge-ttl-ms (max 1000 (long (or (:challenge-ttl-ms state) 60000))))
+         max-ch (max 1 (long (or (:max-pending-challenges state) default-max-pending-challenges)))
          net-uri (or (:network-uri req) (:network-uri state) "devnet.bitecho.org")
          rng (or (:rng req) (:rng state))
          nonce (or (:nonce req) (deterministic-random-hex rng 16))
-         challenge {:nonce       nonce
-                    :network-uri net-uri
-                    :created-at  (long now-ms)
-                    :expires-at  (+ (long now-ms) ttl)}]
-     {:state     (assoc-in state [:challenges nonce] challenge)
-      :challenge challenge})))
+         subj (when-let [s (:subject-commitment req)]
+                (str/lower-case (str/trim (str s))))
+         challenge (cond-> {:nonce       nonce
+                            :network-uri net-uri
+                            :created-at  now
+                            :expires-at  (+ now ttl)}
+                     subj (assoc :subject-commitment subj))
+         ;; 1. Purge expired entries first
+         existing (or (:challenges state) {})
+         live-ch (into {} (remove (fn [[_ ch]] (> now (long (:expires-at ch 0)))) existing))
+         expired-cnt (- (count existing) (count live-ch))
+         ;; 2. If still at capacity (excluding overwriting same nonce), evict oldest-expiring
+         need-evict? (and (not (contains? live-ch nonce))
+                          (>= (count live-ch) max-ch))
+         [pruned-ch evicted-key]
+         (if need-evict?
+           (let [victim-k (ffirst (sort-by (fn [[k ch]] [(long (:expires-at ch 0)) (str k)]) live-ch))]
+             [(dissoc live-ch victim-k) victim-k])
+           [live-ch nil])
+         evicted-total (+ expired-cnt (if evicted-key 1 0))
+         st1 (cond-> (assoc state :challenges (assoc pruned-ch nonce challenge))
+               (pos? evicted-total)
+               (update-in [:diagnostics :faucet-challenge-table-evicted] (fnil + 0) evicted-total))
+         effects (if (pos? evicted-total)
+                   [{:effect :diagnose
+                     :type :diagnose
+                     :reason :faucet-challenge-table-evicted
+                     :expired-purged expired-cnt
+                     :oldest-evicted (if evicted-key 1 0)
+                     :active-count (count (:challenges st1))
+                     :max-pending-challenges max-ch}]
+                   [])]
+     {:state     st1
+      :challenge challenge
+      :effects   effects})))
+
+(defn apply-faucet-pointer-config
+  "BIP-031 / Simon seq 968: Pure helper applying a periodic pointer-addressed faucet calibration
+   config (`config/faucet/params.edn`) without requiring a service redeploy."
+  [state pointer-cfg]
+  (if-not (map? pointer-cfg)
+    state
+    (cond-> state
+      (and (number? (:drip-amount-ech pointer-cfg)) (pos? (:drip-amount-ech pointer-cfg)))
+      (assoc :drip-amount-ech (long (:drip-amount-ech pointer-cfg)))
+
+      (and (number? (:epoch-drip-cap-ech pointer-cfg)) (pos? (:epoch-drip-cap-ech pointer-cfg)))
+      (assoc :epoch-drip-cap-ech (long (:epoch-drip-cap-ech pointer-cfg)))
+
+      (and (number? (:challenge-ttl-ms pointer-cfg)) (pos? (:challenge-ttl-ms pointer-cfg)))
+      (assoc :challenge-ttl-ms (min default-max-challenge-ttl-ms (long (:challenge-ttl-ms pointer-cfg))))
+
+      (and (number? (:max-pending-challenges pointer-cfg)) (pos? (:max-pending-challenges pointer-cfg)))
+      (assoc :max-pending-challenges (max 1 (long (:max-pending-challenges pointer-cfg))))
+
+      (contains? pointer-cfg :allowed-ops)
+      (assoc :allowed-ops (when (some? (:allowed-ops pointer-cfg))
+                            (set (map keyword (:allowed-ops pointer-cfg)))))
+
+      (coll? (:allowed-origins pointer-cfg))
+      (assoc :allowed-origins (set (:allowed-origins pointer-cfg))))))
+
+(defn export-faucet-nullifiers
+  "BIP-031 §3.4: Exports claimed hardware nullifiers and credential hashes for durable shell persistence."
+  [state]
+  {:schema "bitecho.faucet.nullifiers/v1"
+   :network-uri (:network-uri state)
+   :claimed-hw-nullifiers (vec (sort (:claimed-hw-nullifiers state)))
+   :claimed-credentials (vec (sort (:claimed-credentials state)))
+   :redeemed-vouchers (vec (sort (:redeemed-vouchers state)))})
+
+(defn hydrate-faucet-nullifiers
+  "BIP-031 §3.4: Rehydrates persisted hardware nullifiers/credentials/vouchers on startup so
+   restarts NEVER lose replay protection."
+  [state persisted]
+  (if-not (map? persisted)
+    state
+    (-> state
+        (update :claimed-hw-nullifiers into (or (:claimed-hw-nullifiers persisted) []))
+        (update :claimed-credentials into (or (:claimed-credentials persisted) []))
+        (update :redeemed-vouchers into (or (:redeemed-vouchers persisted) [])))))
 
 (defn- valid-claimant-pubkey?
   [pk]
@@ -463,9 +748,15 @@
                             (.sign s))
                   x5c-ders (:x5c chain)
                   root-fp (:root-fingerprint chain)]
-            :cljs [root-der (fressian/utf8->bytes (str "bitecho-cljs-root-ca-" eff-aaguid))
-                   leaf-der (basalt/hex->bytes hw-spki)
-                   att-sig (crypto/sign hw-privkey signed-data)
+            :cljs [nc (node-crypto-mod)
+                   chain (when (and nc (.-X509Certificate nc))
+                           (or (:x509-chain _opts) (generate-test-x509-chain-js)))
+                   root-der (if chain (:root-der chain) (fressian/utf8->bytes (str "bitecho-cljs-root-ca-" eff-aaguid)))
+                   leaf-der (if chain (:leaf-der chain) (basalt/hex->bytes hw-spki))
+                   att-sig (if chain
+                             (let [sb (.sign nc "sha256" (js/Buffer.from signed-data) (:leaf-priv chain))]
+                               (js/Uint8Array. (.-buffer sb) (.-byteOffset sb) (.-byteLength sb)))
+                             (crypto/sign hw-privkey signed-data))
                    x5c-ders [leaf-der root-der]
                    root-fp (cert-sha256-fingerprint root-der)])
         att-obj-bytes (cbor/encode {"fmt" eff-fmt
@@ -585,7 +876,11 @@
               {:ok? false :error (:error x5c-res) :reason (name (:error x5c-res))}
 
               (or (not (string? assertion-sig))
-                  (not (crypto/verify-with-fallback attested-hw-pk assertion-tuple assertion-sig)))
+                  (not (verify-cose-assertion-sig
+                        (or (get-in auth-data [:cose-public-key :key-type]) :ed25519)
+                        attested-hw-pk
+                        assertion-tuple
+                        assertion-sig)))
               {:ok? false :error :faucet-assertion-invalid :reason "invalid-fido2-assertion-signature"}
 
               (and (not blinded?)

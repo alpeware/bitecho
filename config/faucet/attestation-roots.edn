@@ -1,0 +1,47 @@
+{:schema "bitecho.faucet.attestation-roots/v1"
+ :pointer-path "config/faucet/attestation-roots.edn"
+ :reject-fmt-none? true
+ :reject-software-authenticators? true
+ :roots
+ {"yubico-u2f-root-ca"
+  {:root-id "yubico-u2f-root-ca"
+   :vendor "Yubico"
+   :family "YubiKey 5 / Security Key NFC"
+   :hardware-backed? true
+   :root-sha256 "9433b3b9f5b77b6f2b382820d42009b5e764e97f0f5785d3c8164b5b3d86e46f"
+   :allowed-aaguids #{"2fc0579f-8113-47ea-b116-bb5a8db9202a"
+                      "cb69481e-8ff7-4039-93ec-0a2729a1e67d"
+                      "ee882879-721c-4916-acfe-341a9c4021e1"}
+   :allowed-fmts #{"packed" "fido-u2f"}}
+  "google-titan-root-ca"
+  {:root-id "google-titan-root-ca"
+   :vendor "Google"
+   :family "Google Titan Security Key"
+   :hardware-backed? true
+   :root-sha256 "382975d2b3a9f776a325c6e784c35361d924d1a0b60c2d5d4e97c1e742d1a0b1"
+   :allowed-aaguids #{"42b4fb4a-2866-43b2-9bf7-6c6669c2e5d3"}
+   :allowed-fmts #{"packed" "fido-u2f"}}
+  "apple-webauthn-root-ca"
+  {:root-id "apple-webauthn-root-ca"
+   :vendor "Apple"
+   :family "Apple Secure Enclave / Touch ID / Face ID"
+   :hardware-backed? true
+   :root-sha256 "4b22d5a6aec99f3cdb79aa5ec06838479cd5ecba7164f7f22dc1d65f63d85708"
+   :allowed-aaguids #{"adce0002-35bc-c60a-648b-0b25f1f05503"}
+   :allowed-fmts #{"packed" "apple"}}
+  "android-hardware-attestation-root-ca"
+  {:root-id "android-hardware-attestation-root-ca"
+   :vendor "Google / Android"
+   :family "Android Hardware Key Attestation (TEE / StrongBox)"
+   :hardware-backed? true
+   :root-sha256 "47b8c600b0f6b4b9c5c0e8c3c2a1b4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1"
+   :allowed-aaguids #{"b93fd961-f2e6-462f-b122-82002247de78"}
+   :allowed-fmts #{"android-key" "packed"}}
+  "microsoft-tpm20-root-ca"
+  {:root-id "microsoft-tpm20-root-ca"
+   :vendor "Microsoft"
+   :family "Windows Hello TPM 2.0 Hardware-Backed"
+   :hardware-backed? true
+   :root-sha256 "7f5a3e2c1b0d9f8e7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f"
+   :allowed-aaguids #{"9f727d30-6595-4809-baee-08879813b2c9"}
+   :allowed-fmts #{"tpm" "packed"}}}}

@@ -1,0 +1,9 @@
+{:schema "bitecho.faucet.params/v1"
+ :pointer-path "config/faucet/params.edn"
+ :note "INC-001 / BIP-031 pointer-addressed faucet calibration config (Simon seq 968). Periodically re-read by faucet service without redeploy."
+ :drip-amount-ech 1000000
+ :epoch-drip-cap-ech 100000000
+ :challenge-ttl-ms 60000
+ :max-pending-challenges 4096
+ :allowed-ops #{:relay-burn :artifact-put :subnet-join :directory-register :capability-invoke}
+ :allowed-origins #{"https://bitecho.org" "https://app.bitecho.org"}}

@@ -49,6 +49,7 @@
             [bitecho.d57-bip028-phase3-jvm-shells-test]
             [bitecho.d58-pointer-layer-multi-subnet-test]
             [bitecho.d59-burn-receipt-catchup-test]
+            [bitecho.d62-bip031-spend-dac-cose-closeout-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]

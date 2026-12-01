@@ -23,6 +23,12 @@
   "Default allowance validity window: 241,920 epochs (14 days at 5s epochs)."
   241920)
 
+(def default-faucet-allowed-ops
+  "BIP-031 §2.3: Canonical purpose-scoped op allowlist for faucet-issued `:spend-dac`
+   credentials. Explicitly excludes `:transfer` and `:bounty-post` so faucet allowances
+   cannot be laundered via raw transfers or self-awarded bounties."
+  #{:relay-burn :artifact-put :subnet-join :directory-register :capability-invoke})
+
 (def default-faucet-attestation-roots
   "Default FIDO MDS3 / WebAuthn hardware attestation roots config pointer schema
    (`config/faucet/attestation-roots.edn`, `BIP-010` / `P-FAUCET-2`).
@@ -79,26 +85,39 @@
         (= 64 (count clean)) (str "302a300506032b6570032100" clean)
         :else clean))))
 
+(defn- normalize-allowed-ops
+  "Normalizes `:allowed-ops` to a set of keywords when present (preserving `nil` for legacy
+   unconstrained DACs; empty coll `#{}` stays `#{}` and fails closed)."
+  [allowed-ops]
+  (when (some? allowed-ops)
+    (set (map keyword allowed-ops))))
+
 (defn canonical-spend-dac-signing-payload
-  "Canonical domain-separated vector signed by the issuer of a `:spend-dac`."
-  [{:keys [dac-id issuer holder cap issued-epoch expiry-epoch]}]
-  ["bitecho-spend-dac-v1"
-   (str dac-id)
-   (or (normalize-pubkey-hex issuer) "")
-   (or (normalize-pubkey-hex holder) "")
-   (long (or cap default-spend-dac-cap-ech))
-   (long (or issued-epoch 0))
-   (long (or expiry-epoch default-spend-dac-expiry-epochs))])
+  "Canonical domain-separated vector signed by the issuer of a `:spend-dac`.
+   Preserves the exact 7-element legacy vector when `:allowed-ops` is absent or `nil`;
+   appends `[:allowed-ops (vec (sort (map name allowed-ops)))]` when present and non-nil (BIP-031 §2.1)."
+  [{:keys [dac-id issuer holder cap issued-epoch expiry-epoch allowed-ops]}]
+  (let [base ["bitecho-spend-dac-v1"
+              (str dac-id)
+              (or (normalize-pubkey-hex issuer) "")
+              (or (normalize-pubkey-hex holder) "")
+              (long (or cap default-spend-dac-cap-ech))
+              (long (or issued-epoch 0))
+              (long (or expiry-epoch default-spend-dac-expiry-epochs))]]
+    (if (some? allowed-ops)
+      (conj base [:allowed-ops (vec (sort (map name (normalize-allowed-ops allowed-ops))))])
+      base)))
 
 (defn issue-spend-dac
   "Issues and signs a new `:spend-dac` credential record attributable to `issuer-pubkey`."
-  [issuer-pubkey issuer-privkey {:keys [dac-id holder cap issued-epoch expiry-epoch spent]}]
+  [issuer-pubkey issuer-privkey {:keys [dac-id holder cap issued-epoch expiry-epoch spent allowed-ops]}]
   (let [norm-issuer (normalize-pubkey-hex issuer-pubkey)
         norm-holder (normalize-pubkey-hex holder)
         iss-ep (long (or issued-epoch 0))
         exp-ep (long (or expiry-epoch (+ iss-ep default-spend-dac-expiry-epochs)))
         cap-ech (long (or cap default-spend-dac-cap-ech))
         spent-ech (long (or spent 0))
+        norm-ops (normalize-allowed-ops allowed-ops)
         id (str (or dac-id
                     (str "spend-dac-"
                          (subs (str/lower-case
@@ -106,15 +125,16 @@
                                  (crypto/sha256
                                   (fressian/utf8->bytes (str norm-issuer "|" norm-holder "|" iss-ep "|" cap-ech)))))
                                0 16))))
-        base {:dac-id id
-              :type :spend-dac
-              :issuer norm-issuer
-              :holder norm-holder
-              :cap cap-ech
-              :issued-epoch iss-ep
-              :expiry-epoch exp-ep
-              :spent spent-ech
-              :revoked? false}
+        base (cond-> {:dac-id id
+                      :type :spend-dac
+                      :issuer norm-issuer
+                      :holder norm-holder
+                      :cap cap-ech
+                      :issued-epoch iss-ep
+                      :expiry-epoch exp-ep
+                      :spent spent-ech
+                      :revoked? false}
+               (some? norm-ops) (assoc :allowed-ops norm-ops))
         payload (canonical-spend-dac-signing-payload base)
         sig (crypto/sign-canonical issuer-privkey payload)
         sig-hex (str/lower-case (if (string? sig) sig (basalt/bytes->hex sig)))]
@@ -267,6 +287,20 @@
 
       (>= cur-ep (long (:expiry-epoch allowance 0)))
       (reject :allowance-expired)
+
+      (and (some? (:allowed-ops allowance))
+           (not (contains? (normalize-allowed-ops (:allowed-ops allowance)) op)))
+      (let [diag {:effect :diagnose
+                  :type :diagnose
+                  :reason :spend-dac-op-not-permitted
+                  :dac-id dac-id
+                  :op op
+                  :epoch cur-ep}
+            st' (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))]
+        {:ok? false
+         :error :spend-dac-op-not-permitted
+         :state st'
+         :effects [diag]})
 
       (or (<= amount 0) (neg? burn-fee))
       (reject :invalid-spend-amount)
