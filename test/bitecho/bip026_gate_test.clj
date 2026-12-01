@@ -7,7 +7,6 @@
    2. Fails RED on pre-fix c6b558c for the exact documented reason.
    3. Flips GREEN only when BIP-026 Draft 2 (CID c72d4614...) normative fix lands."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.circles.mc-harness :as mc-harness]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.core.circle :as circle]
@@ -690,30 +689,8 @@
                        (:ok? v-enc-ok)
                        (false? (:ok? v-enc-bad))))))
 
-;; =============================================================================
-;; SCEN-B12: mc_harness.cljc Lead >= 3 Floor & Compound Drawdown 1 - (1 - lambda)^C
-;; =============================================================================
-
-(deftest scen-b12-mc-harness-lead-floor-and-compound-drawdown
-  (let [base-cfg {:bootstrap-drawdown-lambda 0.01
-                  :validator-activation-lead-epochs 6}]
-    (testing "Baseline sanity: at compression-factor C = 1, lambda = 0.01 and lead = 6"
-      (let [s1 (mc-harness/scale-lifecycle-config base-cfg 1)]
-        (is (< (Math/abs (- 0.01 (double (:bootstrap-drawdown-lambda s1)))) 1.0e-12))
-        (is (= 6 (:validator-activation-lead-epochs s1)))))
-
-    (testing "B12: at C = 120, compound drawdown is 1 - (1 - 0.01)^120 < 1.0 and lead >= 3"
-      (let [s120 (mc-harness/scale-lifecycle-config base-cfg 120)
-            expected-lambda (- 1.0 (Math/pow (- 1.0 0.01) 120))
-            actual-lambda (double (:bootstrap-drawdown-lambda s120))
-            actual-lead (long (:validator-activation-lead-epochs s120))]
-        (is (> actual-lambda 0.0))
-        (is (< actual-lambda 1.0)
-            "Compressed drawdown lambda MUST remain strictly < 1.0 (no 100%+ wipeout)")
-        (is (< (Math/abs (- expected-lambda actual-lambda)) 1.0e-12)
-            "Compressed drawdown lambda MUST equal exact compound 1 - (1 - lambda)^C")
-        (is (>= actual-lead 3)
-            "Compressed :validator-activation-lead-epochs MUST be clamped >= 3")))))
+;; SCEN-B12 (`mc_harness.cljc`) retired per 2026-12-01 Simon direction (`Axiom seq 974`):
+;; ad-hoc `bitecho.circles.mc-harness` removed; full-network simulation lives in `alpeware/hive`.
 
 ;; =============================================================================
 ;; SCEN-B6: SLA-Vesting Oracle Attestation Hardening (P4.1 / B6)
@@ -1116,27 +1093,8 @@
               "exec-sync-account must trust rotated V1 committee"))))))
 
 ;; =============================================================================
-;; BIP-026 §4 Generative Properties (test.check defspec) for P2, P4, B12
+;; BIP-026 §4 Generative Properties (test.check defspec) for P2, P4
 ;; =============================================================================
-
-(defspec ^{:doc "P2.2 (B12): mc_harness/scale-lifecycle-config clamps :validator-activation-lead-epochs >= 3 and computes exact compound drawdown 1 - (1 - lambda)^C strictly in (0.0, 1.0) for all 0 < lambda < 1, C >= 1."}
-  prop-mc-harness-lead-floor-and-compound-drawdown
-  100
-  (prop/for-all [lambda-bps (gen/choose 1 9999)
-                 lead-base (gen/choose 1 30)
-                 c (gen/choose 1 500)]
-                (let [lam (/ (double lambda-bps) 10000.0)
-                      scaled (mc-harness/scale-lifecycle-config
-                              {:bootstrap-drawdown-lambda lam
-                               :validator-activation-lead-epochs lead-base}
-                              c)
-                      expected (- 1.0 (Math/pow (- 1.0 lam) (double c)))
-                      actual (double (:bootstrap-drawdown-lambda scaled))
-                      actual-lead (long (:validator-activation-lead-epochs scaled))]
-                  (and (>= actual-lead 3)
-                       (> actual 0.0)
-                       (<= actual 1.0)
-                       (< (Math/abs (- expected actual)) 1.0e-12)))))
 
 (defspec ^{:doc "P4.1 (B6): SLA-vesting vault spends enforce advisory-twin rejection, 64/88-hex oracle key deduplication, :vault-seq + epoch freshness + score-bps bounds, relock puzzle-hash binding, and 7-bucket conservation."}
   prop-sla-vesting-oracle-attestation

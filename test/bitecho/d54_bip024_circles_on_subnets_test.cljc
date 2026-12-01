@@ -5,7 +5,6 @@
    Covers all 7 Twin Round-1 Blocker Closures, INV-C1 through INV-C6, and MUT-09..12
    across both JVM and ClojureScript."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.circles.mc-harness :as mc-harness]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.core.circle :as circle]
@@ -793,21 +792,7 @@
 ;; 6. Blocker 7 & §8: Deterministic MC CRN, Time-Compression & Fractal Isolation
 ;; =============================================================================
 
-(deftest test-blocker7-mc-crn-determinism-and-section8-fractal-isolation
-  (testing "Deterministic Monte Carlo CRN produces bit-identical results and scales constants consistently"
-    (let [cfg {:seed 20261124
-               :epochs 20
-               :time-compression-factor 10
-               :genesis-custody-supply 10000000
-               :faucet-drip-ech 1000}
-          run1 (mc-harness/run-circle-mc-scenario cfg)
-          run2 (mc-harness/run-circle-mc-scenario cfg)
-          scaled (mc-harness/scale-lifecycle-config config/ratified-theta-star 10)]
-      (is (= run1 run2))
-      (is (true? (:all-steps-conserved? run1)))
-      (is (= 2628 (:bootstrap-sunset-epoch scaled)))
-      (is (= 17 (:treasury-trailing-epochs scaled)))))
-
+(deftest test-section8-fractal-isolation
   (testing "§8 Fractal Isolation: generalized root-subnet-id?, epoch-anchored Merkle root, and G4 bridge cap"
     (is (true? (config/root-subnet-id? "acme.example.org")))
     (is (false? (config/root-subnet-id? "acme.example.org/child")))
