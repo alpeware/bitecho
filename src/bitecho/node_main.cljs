@@ -43,6 +43,146 @@
 (def ^:private node-readline (js/require "node:readline"))
 (def ^:private node-crypto (js/require "node:crypto"))
 (def ^:private node-child-process (js/require "node:child_process"))
+(def ^:private node-v8 (try (js/require "node:v8") (catch :default _ nil)))
+
+(defonce ^:private light-runtime-baseline-ab-atom (atom nil))
+(defonce ^:private light-post-gc-anchor-atom (atom {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}))
+(defonce ^:private light-attr-gap-hysteresis-high-atom (atom false))
+
+(defn- maybe-refresh-light-post-gc-anchor!
+  "BIP-028 Phase 4 (Axiom L4): Periodic 30s post-GC anchor on light-node when `--expose-gc` is available."
+  ([attributed-bytes]
+   (maybe-refresh-light-post-gc-anchor! attributed-bytes nil))
+  ([attributed-bytes current-ab]
+   (let [gc-fn (aget js/globalThis "gc")
+         now-ms (.now js/Date)
+         cur @light-post-gc-anchor-atom
+         ran-gc? (and (fn? gc-fn)
+                      (or (nil? (:last-post-gc-ab cur))
+                          (>= (- now-ms (long (or (:last-gc-ms cur) 0))) 30000)))]
+     (cond
+       ran-gc?
+       (try
+         (gc-fn)
+         (gc-fn)
+         (let [post-ab (long (or (.-arrayBuffers (.memoryUsage js/process)) 0))]
+           (reset! light-post-gc-anchor-atom {:last-post-gc-ab post-ab
+                                              :last-post-gc-attr (long (or attributed-bytes 0))
+                                              :last-gc-ms now-ms}))
+         (catch :default _ nil))
+
+       (and (number? current-ab)
+            (number? (:last-post-gc-ab cur))
+            (< (long current-ab) (long (:last-post-gc-ab cur))))
+       (swap! light-post-gc-anchor-atom assoc
+              :last-post-gc-ab (long current-ab)
+              :last-post-gc-attr (long (or attributed-bytes 0)))
+
+       :else nil)
+     (assoc @light-post-gc-anchor-atom :just-ran-gc? (boolean ran-gc?)))))
+
+(defn- sample-light-runtime-baseline-ab-bytes
+  "BIP-028 Phase 4: Measures Node.js/V8 runtime baseline ArrayBuffer bytes during the first
+   90s post-boot warmup (post-GC only, excluding already-attributed app buckets so it NEVER
+   double-counts), hard-capped at 384 KiB (empirically proven: Node Buffer allocPool + libuv
+   recv slabs + runtime tables), then frozen permanently."
+  ([current-ab app-buckets-bytes]
+   (sample-light-runtime-baseline-ab-bytes current-ab app-buckets-bytes false))
+  ([current-ab app-buckets-bytes post-gc?]
+   (let [now-ms (.now js/Date)
+         cur @light-runtime-baseline-ab-atom
+         net-base (max 0 (- (long (or current-ab 0)) (long (or app-buckets-bytes 0))))
+         measured (min 393216 net-base)]
+     (cond
+       (nil? cur)
+       (do
+         (reset! light-runtime-baseline-ab-atom {:bytes measured :first-ms now-ms})
+         measured)
+
+       (and post-gc?
+            (<= (- now-ms (long (or (:first-ms cur) 0))) 90000)
+            (> measured (long (or (:bytes cur) 0))))
+       (do
+         (swap! light-runtime-baseline-ab-atom assoc :bytes measured)
+         measured)
+
+       :else
+       (long (or (:bytes cur) 0))))))
+
+(defn- sample-light-heap-spaces
+  []
+  (try
+    (when (and node-v8 (fn? (.-getHeapSpaceStatistics node-v8)))
+      (mapv (fn [sp]
+              {"space_name" (str (gobj/get sp "space_name"))
+               "space_size" (long (or (gobj/get sp "space_size") 0))
+               "space_used_size" (long (or (gobj/get sp "space_used_size") 0))
+               "space_available_size" (long (or (gobj/get sp "space_available_size") 0))
+               "physical_space_size" (long (or (gobj/get sp "physical_space_size") 0))})
+            (array-seq (.getHeapSpaceStatistics node-v8))))
+    (catch :default _ nil)))
+
+(defn- measure-light-ab-bytes-dedup
+  "BIP-028 Phase 4: Bounded, ArrayBuffer-identity-deduplicated walker for light-node live buffers
+   (including `IDeref` atoms and JS objects/deftypes)."
+  [seen-bufs roots]
+  (let [total (volatile! 0)
+        visited (volatile! 0)
+        visited-objs (js/Set.)
+        max-nodes 15000
+        add-ab! (fn [ab]
+                  (when (and ab (not (.has seen-bufs ab)))
+                    (.add seen-bufs ab)
+                    (vswap! total + (long (or (.-byteLength ab) 0)))))]
+    (letfn [(walk! [x depth]
+              (when (and (some? x) (< depth 20) (< @visited max-nodes))
+                (vswap! visited inc)
+                (cond
+                  (instance? js/ArrayBuffer x)
+                  (add-ab! x)
+
+                  (js/ArrayBuffer.isView x)
+                  (add-ab! (.-buffer x))
+
+                  (satisfies? IDeref x)
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (walk! @x (inc depth)))
+
+                  (map? x)
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (doseq [[k v] x]
+                      (when (< @visited max-nodes)
+                        (walk! k (inc depth))
+                        (walk! v (inc depth)))))
+
+                  (coll? x)
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (doseq [item x]
+                      (when (< @visited max-nodes)
+                        (walk! item (inc depth)))))
+
+                  (js/Array.isArray x)
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (dotimes [i (min 256 (.-length x))]
+                      (when (< @visited max-nodes)
+                        (walk! (aget x i) (inc depth)))))
+
+                  (and (object? x) (not (string? x)) (not (keyword? x)) (not (symbol? x)))
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (let [ks (try (js/Object.keys x) (catch :default _ #js []))]
+                      (dotimes [i (min 64 (.-length ks))]
+                        (when (< @visited max-nodes)
+                          (walk! (gobj/get x (aget ks i)) (inc depth))))))
+
+                  :else nil)))]
+      (doseq [r roots]
+        (walk! r 0))
+      @total)))
 
 (def ^:private bytes? fressian/bytes?)
 
@@ -1523,39 +1663,122 @@
      effs)))
 
 (defn build-light-runtime-ctx
-  "BIP-025 §5.3 (F3) / BIP-026 S6.1 (B11): Builds the live `:storage` and `:latency` runtime-ctx map for
-   `bitecho.status.core/render-status` (`bitecho.status/v1`), aligned with canonical status/core.cljc keys
-   and CLJS :advanced-safe `fs.statfsSync` host free disk bytes."
-  []
-  (let [t @light-runtime-telemetry-atom
-        idx (or (:cache-index t) (cache/init-cache-index))
-        cs (cache/cache-storage-summary idx)
-        state-dir (or (:state-dir t) ".")
-        disk-idx-bytes (try
-                         (let [idx-path (.join node-path (str state-dir) "cache" "index.fressian")]
-                           (when (.existsSync node-fs idx-path)
-                             (long (or (.-size (.statSync node-fs idx-path)) 0))))
-                         (catch :default _ nil))
-        host-free (try
-                    (when (fn? (.-statfsSync node-fs))
-                      (let [st (.statfsSync node-fs state-dir)]
-                        (when st
-                          (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
-                             (long (or (gobj/get st "bsize") 0))))))
-                    (catch :default _ nil))]
-    {:storage (cond-> (merge cs
-                             {:state-bytes (long (or (:state-bytes t) 0))
-                              :cache-bytes (long (or (:total-bytes idx) (:cache-bytes cs) 0))
-                              :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes t) (:cache-index-bytes cs) 0))
-                              :cache-entries (long (or (:cache-entries cs) (count (or (:entries idx) {}))))
-                              :cache-budget-bytes (long (or (:cache-budget-bytes t) cache/default-max-cache-bytes))
-                              :cache-evictions (long (or (get-in t [:diagnostics :cache-blob-evicted]) 0))
-                              :events-log-bytes (long (or (:events-log-bytes t) 0))
-                              :events-log-max-bytes (long (or (:events-log-max-bytes t) cli/default-max-events-log-bytes))})
-                (number? host-free) (assoc :host-free-disk-bytes (long host-free)))
-     :latency {:state-save-ms (vec (or (:state-save-ms t) []))
-               :ctl-ms (vec (or (:ctl-ms t) []))
-               :event-loop-lag-ms (vec (or (:event-loop-lag-ms t) []))}}))
+  "BIP-025 §5.3 (F3) / BIP-026 S6.1 (B11) / BIP-028 Phase 4: Builds the live `:storage`,
+   `:latency`, `:memory`, and `:off-heap-attribution` runtime-ctx map for
+   `bitecho.status.core/render-status` (`bitecho.status/v1`)."
+  ([] (build-light-runtime-ctx nil))
+  ([live-state]
+   (let [t @light-runtime-telemetry-atom
+         idx (or (:cache-index t) (cache/init-cache-index))
+         cs (cache/cache-storage-summary idx)
+         state-dir (or (:state-dir t) ".")
+         disk-idx-bytes (try
+                          (let [idx-path (.join node-path (str state-dir) "cache" "index.fressian")]
+                            (when (.existsSync node-fs idx-path)
+                              (long (or (.-size (.statSync node-fs idx-path)) 0))))
+                          (catch :default _ nil))
+         host-free (try
+                     (when (fn? (.-statfsSync node-fs))
+                       (let [st (.statfsSync node-fs state-dir)]
+                         (when st
+                           (* (long (or (gobj/get st "bavail") (gobj/get st "bfree") 0))
+                              (long (or (gobj/get st "bsize") 0))))))
+                     (catch :default _ nil))
+         seen-abs (js/Set.)
+         st-ab-bytes (measure-light-ab-bytes-dedup seen-abs [live-state (:state-snapshot t)])
+         dc-sess-ab-bytes (measure-light-ab-bytes-dedup seen-abs [(:p2p-conns t)])
+         hot-cache-bytes (long (or (:total-bytes idx) (:cache-bytes cs) 0))
+         app-buckets-sum (+ hot-cache-bytes st-ab-bytes dc-sess-ab-bytes)
+         ;; On first boot, run GC before measuring light-runtime-baseline-ab so boot garbage isn't baked in
+         _ (when (nil? @light-runtime-baseline-ab-atom)
+             (let [gc-fn (aget js/globalThis "gc")]
+               (when (fn? gc-fn)
+                 (try (gc-fn) (catch :default _ nil)))))
+         read-mem (fn []
+                    (try
+                      (let [m (.memoryUsage js/process)]
+                        {:rss-bytes (long (or (.-rss m) 0))
+                         :heap-used-bytes (long (or (.-heapUsed m) 0))
+                         :heap-total-bytes (long (or (.-heapTotal m) 0))
+                         :external-bytes (long (or (.-external m) 0))
+                         :array-buffers-bytes (long (or (.-arrayBuffers m) 0))})
+                      (catch :default _ nil)))
+         mem-raw0 (read-mem)
+         runtime-base-ab (sample-light-runtime-baseline-ab-bytes
+                          (:array-buffers-bytes mem-raw0)
+                          app-buckets-sum)
+         runtime-base-ab-eff0 (if mem-raw0
+                                (min runtime-base-ab
+                                     (max 0 (- (long (or (:array-buffers-bytes mem-raw0) 0)) app-buckets-sum)))
+                                runtime-base-ab)
+         live-attr-sum0 (+ app-buckets-sum runtime-base-ab-eff0)
+         gc-anchor (maybe-refresh-light-post-gc-anchor! live-attr-sum0 (:array-buffers-bytes mem-raw0))
+         mem-raw (or (read-mem) mem-raw0)
+         runtime-base-ab (sample-light-runtime-baseline-ab-bytes
+                          (:array-buffers-bytes mem-raw)
+                          app-buckets-sum
+                          (true? (:just-ran-gc? gc-anchor)))
+         runtime-base-ab-eff (if mem-raw
+                               (min runtime-base-ab
+                                    (max 0 (- (long (or (:array-buffers-bytes mem-raw) 0)) app-buckets-sum)))
+                               runtime-base-ab)
+         live-attr-sum (+ app-buckets-sum runtime-base-ab-eff)
+         pending-gc-ab (state-root/compute-v8-pending-gc-ab-bytes
+                        (:array-buffers-bytes mem-raw)
+                        live-attr-sum
+                        gc-anchor)
+         mem-acct (when mem-raw
+                    (state-root/compute-memory-accounting
+                     mem-raw
+                     {:hot-blob-cache-bytes hot-cache-bytes
+                      :state-machine-ab-bytes st-ab-bytes
+                      :datachannel-session-ab-bytes dc-sess-ab-bytes
+                      :node-runtime-baseline-ab-bytes runtime-base-ab-eff
+                      :v8-pending-gc-ab-bytes pending-gc-ab}))
+         _ (when mem-acct
+             (let [hyst (state-root/evaluate-attribution-gap-hysteresis
+                         @light-attr-gap-hysteresis-high-atom
+                         (:unattributed-ab-pct mem-acct))]
+               (reset! light-attr-gap-hysteresis-high-atom (:high? hyst))
+               (when (:emit-diag? hyst)
+                 (swap! light-runtime-telemetry-atom
+                        update-in [:diagnostics :offheap-attribution-gap-high] (fnil inc 0)))))
+         heap-spaces (sample-light-heap-spaces)]
+     (cond-> {:storage (cond-> (merge cs
+                                      {:state-bytes (long (or (:state-bytes t) 0))
+                                       :cache-bytes hot-cache-bytes
+                                       :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes t) (:cache-index-bytes cs) 0))
+                                       :cache-entries (long (or (:cache-entries cs) (count (or (:entries idx) {}))))
+                                       :cache-budget-bytes (long (or (:cache-budget-bytes t) cache/default-max-cache-bytes))
+                                       :cache-evictions (long (or (get-in t [:diagnostics :cache-blob-evicted]) 0))
+                                       :events-log-bytes (long (or (:events-log-bytes t) 0))
+                                       :events-log-max-bytes (long (or (:events-log-max-bytes t) cli/default-max-events-log-bytes))})
+                         (number? host-free) (assoc :host-free-disk-bytes (long host-free)))
+              :latency {:state-save-ms (vec (or (:state-save-ms t) []))
+                        :ctl-ms (vec (or (:ctl-ms t) []))
+                        :event-loop-lag-ms (vec (or (:event-loop-lag-ms t) []))}}
+       mem-raw
+       (assoc :memory (cond-> {:rss_bytes (:rss-bytes mem-raw)
+                               :heap_used_bytes (:heap-used-bytes mem-raw)
+                               :heap_total_bytes (:heap-total-bytes mem-raw)
+                               :external_bytes (:external-bytes mem-raw)
+                               :array_buffers_bytes (:array-buffers-bytes mem-raw)}
+                        (seq heap-spaces) (assoc :heap_spaces heap-spaces))
+              :off-heap-attribution {:hot-blob-cache-bytes hot-cache-bytes
+                                     :relay-queue-bytes 0
+                                     :datachannel-queue-bytes 0
+                                     :snapshot-scratch-ab-bytes 0
+                                     :state-machine-ab-bytes st-ab-bytes
+                                     :datachannel-session-ab-bytes dc-sess-ab-bytes
+                                     :tls-http-static-ab-bytes 0
+                                     :node-runtime-baseline-ab-bytes (:node-runtime-baseline-ab-bytes mem-acct)
+                                     :v8-pending-gc-ab-bytes (:v8-pending-gc-ab-bytes mem-acct)
+                                     :attributed-array-buffers-bytes (:attributed-array-buffers-bytes mem-acct)
+                                     :array-buffers-bytes (:array-buffers-bytes mem-raw)
+                                     :external-bytes (:external-bytes mem-raw)
+                                     :unattributed-array-buffers-bytes (:unattributed-array-buffers-bytes mem-acct)
+                                     :unattributed-ab-pct (:unattributed-ab-pct mem-acct)
+                                     :unattributed-rss-bytes-heuristic (:unattributed-rss-bytes-heuristic mem-acct)})))))
 
 (declare dispatch-light-writer-effects!)
 
@@ -4991,7 +5214,7 @@
                                  status-cmd?
                                  (let [tel-diags (:diagnostics @light-runtime-telemetry-atom)]
                                    (-> st-before
-                                       (update :runtime-ctx merge (build-light-runtime-ctx))
+                                       (update :runtime-ctx merge (build-light-runtime-ctx st-before))
                                        (update :diagnostics #(merge-with + (or % {}) (or tel-diags {})))))
 
                                  hydrated-from-cache?
@@ -6915,7 +7138,8 @@
                                                                             (some? (cache/resolve-read-target-cid @state-atom eff-domain-verb cmd-map)))
                                                   st-for-cmd (cond
                                                                (= verb "status")
-                                                               (update @state-atom :runtime-ctx merge (build-light-runtime-ctx))
+                                                               (let [s @state-atom]
+                                                                 (update s :runtime-ctx merge (build-light-runtime-ctx s)))
 
                                                                hydrated-from-cache?
                                                                (maybe-hydrate-state-for-read! state-file @state-atom eff-domain-verb cmd-map {:sync? true :state-atom state-atom})

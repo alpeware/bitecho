@@ -532,46 +532,127 @@
       (fcore/write-raw-bytes w (fcore/encode-canonical val))
       [pcache stack])))
 
+(defprotocol IReusableByteWriter
+  (reset-writer! [this])
+  (writer-capacity-bytes [this])
+  (get-result-view [this]))
+
+#?(:clj
+   (deftype ReusableJVMByteWriter [^java.io.ByteArrayOutputStream baos ^:unsynchronized-mutable ^long init-cap]
+     fcore/IByteWriter
+     (write-raw-byte [_ b]
+       (.write baos (unchecked-int (bit-and b 0xff))))
+     (write-raw-bytes [_ ba]
+       (.write baos ^bytes ba 0 (alength ^bytes ba)))
+     (bytes-written [_]
+       (.size baos))
+     (get-result-bytes [_]
+       (.toByteArray baos))
+     IReusableByteWriter
+     (reset-writer! [this]
+       (let [sz (long (.size baos))]
+         (when (> sz init-cap)
+           (set! init-cap sz)))
+       (.reset baos)
+       this)
+     (writer-capacity-bytes [_]
+       (max init-cap (long (.size baos))))
+     (get-result-view [_]
+       (.toByteArray baos))))
+
+#?(:cljs
+   (deftype ReusableJSByteWriter [^:mutable buf ^:mutable pos]
+     fcore/IByteWriter
+     (write-raw-byte [_ b]
+       (let [cap (.-length buf)]
+         (when (>= pos cap)
+           (let [next-buf (js/Uint8Array. (* cap 2))]
+             (.set next-buf buf 0)
+             (set! buf next-buf))))
+       (aset buf pos (bit-and b 0xff))
+       (set! pos (inc pos)))
+     (write-raw-bytes [_ ba]
+       (let [len (.-length ba)
+             needed (+ pos len)]
+         (when (> needed (.-length buf))
+           (let [new-cap (loop [c (* (.-length buf) 2)]
+                           (if (>= c needed) c (recur (* c 2))))
+                 next-buf (js/Uint8Array. new-cap)]
+             (.set next-buf buf 0)
+             (set! buf next-buf)))
+         (.set buf ba pos)
+         (set! pos needed)))
+     (bytes-written [_]
+       pos)
+     (get-result-bytes [_]
+       (.slice buf 0 pos))
+     IReusableByteWriter
+     (reset-writer! [this]
+       (set! pos 0)
+       this)
+     (writer-capacity-bytes [_]
+       (.-length buf))
+     (get-result-view [_]
+       (.subarray buf 0 pos))))
+
+(defn make-reusable-writer
+  "BIP-028 Phase 4: Creates a pre-allocated reusable `IByteWriter` / `IReusableByteWriter`
+   with at least `initial-cap` bytes of backing capacity to eliminate doubling-slab ArrayBuffer churn."
+  ([]
+   (make-reusable-writer 4096))
+  ([initial-cap]
+   (let [cap (max 64 (long (or initial-cap 4096)))]
+     #?(:clj  (ReusableJVMByteWriter. (java.io.ByteArrayOutputStream. (int cap)) cap)
+        :cljs (ReusableJSByteWriter. (js/Uint8Array. cap) 0)))))
+
 (defn init-chunked-encode
-  "BIP-027 S2: Initializes a pure cooperative chunked standard Fressian encoder state machine.
-   Encodes `val` in bounded work slices via `encode-step`, producing exact standard Fressian
-   bytes readable by `decode`, `read-standard-fressian`, and `core-mesh/decode-snapshot-bytes`."
+  "BIP-027 S2 / BIP-028 Phase 4: Initializes a cooperative chunked standard Fressian encoder
+   state machine. When `:reusable-writer` (`make-reusable-writer`) is supplied in `opts`,
+   resets it once and writes all slices directly into the pre-allocated scratch buffer (zero
+   per-step slab allocations and zero final concatenation copy)."
   ([val]
    (init-chunked-encode val nil))
   ([val opts]
-   {:stack [{:kind :val :value val}]
-    :priority-cache {}
-    :chunks []
-    :items-encoded 0
-    :steps 0
-    :done? false
-    :aborted? false
-    :abort-reason nil
-    :max-items-per-step (max 1 (long (or (:max-items-per-step opts)
-                                         default-chunked-encode-max-items)))}))
+   (let [rw (:reusable-writer opts)]
+     (when rw
+       (reset-writer! rw))
+     {:stack [{:kind :val :value val}]
+      :priority-cache {}
+      :chunks []
+      :reusable-writer rw
+      :items-encoded 0
+      :steps 0
+      :done? false
+      :aborted? false
+      :abort-reason nil
+      :max-items-per-step (max 1 (long (or (:max-items-per-step opts)
+                                           default-chunked-encode-max-items)))})))
 
 (defn encode-step
-  "BIP-027 S2: Advances a cooperative chunked Fressian encoder by at most `max-items` items
-   (defaulting to `(:max-items-per-step state)`). Pure Sans-IO: returns updated encoder state."
+  "BIP-027 S2 / BIP-028 Phase 4: Advances a cooperative chunked Fressian encoder by at most
+   `max-items` items (defaulting to `(:max-items-per-step state)`)."
   ([state]
    (encode-step state (:max-items-per-step state)))
   ([state max-items]
    (if (or (nil? state) (:done? state) (:aborted? state))
      state
      (let [limit (max 1 (long (or max-items (:max-items-per-step state) default-chunked-encode-max-items)))
-           w (fcore/make-byte-writer)]
+           rw (:reusable-writer state)
+           w (or rw (fcore/make-byte-writer))]
        (loop [stk (:stack state)
               pc (:priority-cache state)
               n 0]
          (if (or (>= n limit) (empty? stk))
-           (let [raw-chunk (fcore/get-result-bytes w)
-                 chunk #?(:clj raw-chunk
-                          :cljs (if (pos? (.-length raw-chunk))
-                                  (.slice raw-chunk)
-                                  raw-chunk))
-                 chunks' (if (pos? (count-bytes chunk))
-                           (conj (:chunks state) chunk)
-                           (:chunks state))]
+           (let [chunks' (if rw
+                           (:chunks state)
+                           (let [raw-chunk (fcore/get-result-bytes w)
+                                 chunk #?(:clj raw-chunk
+                                          :cljs (if (pos? (.-length raw-chunk))
+                                                  (.slice raw-chunk)
+                                                  raw-chunk))]
+                             (if (pos? (count-bytes chunk))
+                               (conj (:chunks state) chunk)
+                               (:chunks state))))]
              (assoc state
                     :stack stk
                     :priority-cache pc
@@ -630,11 +711,24 @@
           :chunks [])))
 
 (defn finalize-chunked-encode
-  "BIP-027 S2: Concatenates all encoded chunks into a single standard Fressian byte array
-   when `(:done? state)` is true and not aborted; otherwise returns `nil`."
+  "BIP-027 S2 / BIP-028 Phase 4: Returns the encoded standard Fressian bytes when
+   `(:done? state)` is true and not aborted; otherwise returns `nil`. When `:reusable-writer`
+   was used, returns a zero-copy view (`get-result-view`) with zero final allocation."
   [state]
   (when (and (map? state) (:done? state) (not (:aborted? state)))
-    (let [chunks (:chunks state)]
-      (if (seq chunks)
-        (apply concat-bytes chunks)
-        (concat-bytes)))))
+    (if-let [rw (:reusable-writer state)]
+      (get-result-view rw)
+      (let [chunks (:chunks state)]
+        (if (seq chunks)
+          (apply concat-bytes chunks)
+          (concat-bytes))))))
+
+(defn encode-with-writer!
+  "BIP-028 Phase 4: Synchronously encodes `val` into reusable `writer` (`make-reusable-writer`)
+   via the chunked standard Fressian encoder, returning a zero-copy view on CLJS (or `byte[]` on JVM)."
+  [writer val]
+  (loop [st (init-chunked-encode val {:max-items-per-step 1000000
+                                      :reusable-writer writer})]
+    (if (:done? st)
+      (finalize-chunked-encode st)
+      (recur (encode-step st)))))

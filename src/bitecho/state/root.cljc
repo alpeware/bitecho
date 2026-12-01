@@ -272,32 +272,149 @@
         [nil next-root [eff]])
       [v root []])))
 
+(def ^:const default-offheap-attribution-gap-pct-threshold
+  "BIP-028 Phase 4: Maximum acceptable unattributed ArrayBuffer percentage (5.0%) before
+   emitting Rule 5 `:offheap-attribution-gap-high` diagnostic."
+  5.0)
+
+(def ^:const default-offheap-attribution-gap-reset-pct
+  "BIP-028 Phase 4 (Axiom L1): Hysteresis reset threshold (3.0%) for `:offheap-attribution-gap-high`."
+  3.0)
+
+(defn evaluate-attribution-gap-hysteresis
+  "BIP-028 Phase 4 (Axiom L1): Pure hysteresis gate for `:offheap-attribution-gap-high`.
+   Triggers when `unattr-pct > 5.0` and `prev-high?` is false; resets when `unattr-pct <= 3.0`."
+  [prev-high? unattr-pct]
+  (let [pct (double (or unattr-pct 0.0))
+        was-high? (boolean prev-high?)]
+    (cond
+      (and (not was-high?) (> pct default-offheap-attribution-gap-pct-threshold))
+      {:high? true :emit-diag? true}
+
+      (and was-high? (<= pct default-offheap-attribution-gap-reset-pct))
+      {:high? false :emit-diag? false}
+
+      :else
+      {:high? was-high? :emit-diag? false})))
+
+(defn compute-v8-pending-gc-ab-bytes
+  "BIP-028 Phase 4 (Axiom L4): Pure calculation of transient uncollected V8 ArrayBuffer bytes
+   between periodic post-GC anchors (`last-post-gc-ab`, `last-post-gc-attr`).
+   Returns `0` (fail-closed) when no post-GC anchor exists (e.g. `--expose-gc` unavailable).
+   Never masks a real retained leak: any bytes surviving the next periodic GC raise
+   `last-post-gc-ab`, resetting `v8-pending-gc-ab-bytes` to `0` so `unattributed` spikes."
+  [current-ab current-attr {:keys [last-post-gc-ab last-post-gc-attr]}]
+  (if (and (number? current-ab) (number? last-post-gc-ab))
+    (let [ab-delta (- (long current-ab) (long last-post-gc-ab))
+          attr-growth (max 0 (- (long (or current-attr 0)) (long (or last-post-gc-attr 0))))]
+      (max 0 (- ab-delta attr-growth)))
+    0))
+
+(defn init-scratch-buffer-guard
+  "BIP-028 Phase 4 §2.1: Single-authority generation-tagged guard for reusable Fressian
+   snapshot scratch buffers. Prevents overlapping async flushes from mutating an in-flight
+   zero-copy `.subarray` view (zero torn writes)."
+  []
+  {:in-flight? false
+   :generation 0
+   :busy-fallbacks 0
+   :stale-releases 0})
+
+(defn transition-scratch-buffer-guard
+  "BIP-028 Phase 4 §2.1: Pure reducer `(transition-scratch-buffer-guard state event) -> [new-state result effects]`.
+   Supports `:acquire-scratch` and `:release-scratch` (`:generation`)."
+  [state event]
+  (let [st (or state (init-scratch-buffer-guard))]
+    (case (:type event)
+      :acquire-scratch
+      (if (:in-flight? st)
+        [(update st :busy-fallbacks (fnil inc 0))
+         {:acquired? false :generation (:generation st)}
+         [{:effect :diagnose
+           :type :diagnose
+           :reason :snapshot-scratch-busy-fallback
+           :active-generation (:generation st)}]]
+        (let [next-gen (inc (long (or (:generation st) 0)))]
+          [(assoc st :in-flight? true :generation next-gen)
+           {:acquired? true :generation next-gen}
+           []]))
+
+      :release-scratch
+      (let [gen (:generation event)]
+        (if (and (:in-flight? st) (= gen (:generation st)))
+          [(assoc st :in-flight? false)
+           {:released? true :generation gen}
+           []]
+          [(update st :stale-releases (fnil inc 0))
+           {:released? false :generation (:generation st)}
+           [{:effect :diagnose
+             :type :diagnose
+             :reason :stale-scratch-buffer-release
+             :event-generation gen
+             :current-generation (:generation st)}]]))
+
+      [st {:ok? false} [{:effect :diagnose
+                         :type :diagnose
+                         :reason :unknown-scratch-guard-event
+                         :event-type (:type event)}]])))
+
 (defn compute-memory-accounting
-  "BIP-028 §3.3 ('Every Memory Byte Accounted For'):
-   Computes exact `:unattributed-array-buffers-bytes` and `:unattributed-rss-bytes-heuristic`
-   (explicitly labeled heuristic for Layer 2 -> Layer 3 descent).
+  "BIP-028 §3.3 & Phase 4 ('Every Memory Byte Accounted For'):
+   Computes exact `:attributed-array-buffers-bytes`, `:unattributed-array-buffers-bytes`,
+   `:unattributed-ab-pct`, `:unattributed-rss-bytes-heuristic`, and Rule 5 `:effects`
+   (`:offheap-attribution-gap-high` when `unattributed-ab-pct > 5.0`).
    Returns `nil` (NEVER `0`) plus `:missing-sources` whenever a required source is absent."
   [memory attribution]
   (let [ab (:array-buffers-bytes memory)
         rss (:rss-bytes memory)
         heap-tot (:heap-total-bytes memory)
         ext (:external-bytes memory)
-        hot (long (or (:hot-blob-cache-bytes attribution) 0))
-        relay (long (or (:relay-queue-bytes attribution) 0))
-        dc-q (long (or (:datachannel-queue-bytes attribution) 0))
+        nn (fn [k] (max 0 (long (or (get attribution k) 0))))
+        hot (nn :hot-blob-cache-bytes)
+        relay (nn :relay-queue-bytes)
+        dc-q (nn :datachannel-queue-bytes)
+        scratch (nn :snapshot-scratch-ab-bytes)
+        st-ab (nn :state-machine-ab-bytes)
+        dc-sess (nn :datachannel-session-ab-bytes)
+        tls-ab (nn :tls-http-static-ab-bytes)
+        raw-base (nn :node-runtime-baseline-ab-bytes)
+        clamped-base (if (number? ab) (min raw-base (max 0 (long ab))) raw-base)
+        pending-gc (nn :v8-pending-gc-ab-bytes)
+        attributed (+ hot relay dc-q scratch st-ab dc-sess tls-ab clamped-base)
         missing (cond-> []
                   (not (number? ab)) (conj :memory/array-buffers-bytes)
                   (not (number? rss)) (conj :memory/rss-bytes)
                   (not (number? heap-tot)) (conj :memory/heap-total-bytes)
                   (not (number? ext)) (conj :memory/external-bytes))
         unattr-ab (when (number? ab)
-                    (max 0 (- (long ab) (+ hot relay dc-q))))
+                    (max 0 (- (long ab) attributed pending-gc)))
+        unattr-pct (when (number? ab)
+                     (if (pos? (long ab))
+                       (let [raw-pct (* 10000.0 (/ (double unattr-ab) (double (long ab))))]
+                         (/ #?(:clj (double (Math/round raw-pct))
+                               :cljs (js/Math.round raw-pct))
+                            100.0))
+                       0.0))
         unattr-rss (when (and (number? rss) (number? heap-tot) (number? ext))
-                     (- (long rss) (+ (long heap-tot) (long ext))))]
-    {:unattributed-array-buffers-bytes unattr-ab
+                     (- (long rss) (+ (long heap-tot) (long ext))))
+        effects (if (and (number? unattr-pct)
+                         (> (double unattr-pct) default-offheap-attribution-gap-pct-threshold))
+                  [{:effect :diagnose
+                    :type :diagnose
+                    :reason :offheap-attribution-gap-high
+                    :unattributed-ab-pct unattr-pct
+                    :unattributed-array-buffers-bytes unattr-ab
+                    :array-buffers-bytes (long ab)
+                    :threshold-pct default-offheap-attribution-gap-pct-threshold}]
+                  [])]
+    {:attributed-array-buffers-bytes attributed
+     :unattributed-array-buffers-bytes unattr-ab
+     :unattributed-ab-pct unattr-pct
+     :v8-pending-gc-ab-bytes pending-gc
+     :node-runtime-baseline-ab-bytes clamped-base
      :unattributed-rss-bytes-heuristic unattr-rss
-     :attributed-array-buffers-bytes (+ hot relay dc-q)
-     :missing-sources missing}))
+     :missing-sources missing
+     :effects effects}))
 
 (defn admit-bounded-waiter
   "BIP-028 Phase 1: Purely admits an HTTP long-poll waiter into `waiters-by-pk`

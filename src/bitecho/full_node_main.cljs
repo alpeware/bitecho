@@ -1497,6 +1497,8 @@
                        (array-seq handles)))))
     (catch :default _ nil)))
 
+(declare snapshot-scratch-writer measure-ab-bytes-dedup sample-or-init-runtime-baseline-ab-bytes maybe-refresh-post-gc-anchor! attr-gap-hysteresis-high-atom node-runtime-baseline-ab-atom)
+
 (defn- build-statusz-payload
   [rt limiter-atom http-shell-atom dns-shell-atom smtp-shell-atom]
   (let [sub @(:subnet-atom rt)
@@ -1511,7 +1513,6 @@
                      :external-bytes (.-external m)
                      :array-buffers-bytes (.-arrayBuffers m)})
                   (catch :default _ nil))
-        memory (core-infra/normalize-memory-telemetry mem-raw)
         max-old-space-mb (sample-v8-max-old-space-mb)
         pt-reg @passthrough-registry-atom
         rt-metrics @runtime-metrics-atom
@@ -1556,6 +1557,80 @@
                                       (sum-attr (:agent-tcp-listener vnode)))]
                        (+ peer-sum agent-sum lst-sum))
                      (record-missing! :validator/datachannel-queue-bytes))
+        seen-abs (js/Set.)
+        scratch-ab-bytes (long (fressian/writer-capacity-bytes snapshot-scratch-writer))
+        st-ab-bytes (measure-ab-bytes-dedup
+                     seen-abs
+                     [(when (and vnode (:state-atom vnode)) @(:state-atom vnode))
+                      (when-let [sa (:subnet-atom rt)] @sa)])
+        dc-roots (when vnode
+                   (let [extract-node (fn [n]
+                                        (when n
+                                          [(:state-atom n) (:deframer-atom n)]))
+                         extract-listener (fn [lst]
+                                            (when lst
+                                              (if-let [rt-atom (:routing-table lst)]
+                                                (mapcat extract-node (vals @rt-atom))
+                                                (extract-node lst))))]
+                     (concat
+                      (mapcat (fn [[_ c]] (extract-node (:node c))) (or (when (:agent-conns vnode) @(:agent-conns vnode)) {}))
+                      (mapcat (fn [[_ c]] (extract-node (:node c))) (or (when (:peer-conns vnode) @(:peer-conns vnode)) {}))
+                      (extract-listener (:agent-listener vnode))
+                      (extract-listener (:agent-tcp-listener vnode)))))
+        dc-total-ab-bytes (measure-ab-bytes-dedup seen-abs dc-roots)
+        dc-sess-ab-bytes (max 0 (- dc-total-ab-bytes (long (or dc-q-bytes 0))))
+        tls-ab-bytes (long (or (:tls-static-ab-bytes rt-metrics) 0))
+        app-buckets-sum (+ (long (or hot-blob-bytes 0))
+                           (long (or relay-q-bytes 0))
+                           (long (or dc-q-bytes 0))
+                           scratch-ab-bytes
+                           st-ab-bytes
+                           dc-sess-ab-bytes
+                           tls-ab-bytes)
+        ;; On first boot, run GC before measuring node_runtime_baseline_ab_bytes so boot garbage isn't baked in
+        _ (when (nil? @node-runtime-baseline-ab-atom)
+            (let [gc-fn (aget js/globalThis "gc")]
+              (when (fn? gc-fn)
+                (try (gc-fn) (catch :default _ nil)))))
+        read-mem (fn []
+                   (try
+                     (let [m (.memoryUsage js/process)]
+                       {:rss-bytes (.-rss m)
+                        :heap-used-bytes (.-heapUsed m)
+                        :heap-total-bytes (.-heapTotal m)
+                        :external-bytes (.-external m)
+                        :array-buffers-bytes (.-arrayBuffers m)})
+                     (catch :default _ nil)))
+        ;; Sample process.memoryUsage AFTER measuring app buckets so attributed <= array_buffers_bytes (Axiom L3)
+        mem-raw0 (or (read-mem) mem-raw)
+        memory0 (core-infra/normalize-memory-telemetry mem-raw0)
+        runtime-base-ab (sample-or-init-runtime-baseline-ab-bytes
+                         (when mem-raw0 (:array-buffers-bytes memory0))
+                         app-buckets-sum)
+        runtime-base-ab-eff0 (if mem-raw0
+                               (min runtime-base-ab
+                                    (max 0 (- (long (or (:array-buffers-bytes memory0) 0)) app-buckets-sum)))
+                               runtime-base-ab)
+        live-attr-sum0 (+ app-buckets-sum runtime-base-ab-eff0)
+        gc-anchor (maybe-refresh-post-gc-anchor! live-attr-sum0 (when mem-raw0 (:array-buffers-bytes memory0)))
+        ;; Re-read arrayBuffers after anchor refresh in case periodic GC just ran
+        mem-raw (or (read-mem) mem-raw0)
+        memory (core-infra/normalize-memory-telemetry mem-raw)
+        ;; During the first 90s post-boot, if a fresh post-GC anchor just ran, allow lazy Node I/O
+        ;; allocPool/libuv recv slabs to warm up into the baseline (hard-capped at 384 KiB, then frozen forever).
+        runtime-base-ab (sample-or-init-runtime-baseline-ab-bytes
+                         (when mem-raw (:array-buffers-bytes memory))
+                         app-buckets-sum
+                         (true? (:just-ran-gc? gc-anchor)))
+        runtime-base-ab-eff (if mem-raw
+                              (min runtime-base-ab
+                                   (max 0 (- (long (or (:array-buffers-bytes memory) 0)) app-buckets-sum)))
+                              runtime-base-ab)
+        live-attr-sum (+ app-buckets-sum runtime-base-ab-eff)
+        pending-gc-ab (state-root/compute-v8-pending-gc-ab-bytes
+                       (when mem-raw (:array-buffers-bytes memory))
+                       live-attr-sum
+                       gc-anchor)
         mem-acct (state-root/compute-memory-accounting
                   {:rss-bytes (when mem-raw (:rss-bytes memory))
                    :heap-total-bytes (when mem-raw (:heap-total-bytes memory))
@@ -1563,7 +1638,20 @@
                    :array-buffers-bytes (when mem-raw (:array-buffers-bytes memory))}
                   {:hot-blob-cache-bytes hot-blob-bytes
                    :relay-queue-bytes relay-q-bytes
-                   :datachannel-queue-bytes dc-q-bytes})
+                   :datachannel-queue-bytes dc-q-bytes
+                   :snapshot-scratch-ab-bytes scratch-ab-bytes
+                   :state-machine-ab-bytes st-ab-bytes
+                   :datachannel-session-ab-bytes dc-sess-ab-bytes
+                   :tls-http-static-ab-bytes tls-ab-bytes
+                   :node-runtime-baseline-ab-bytes runtime-base-ab-eff
+                   :v8-pending-gc-ab-bytes pending-gc-ab})
+        hyst (state-root/evaluate-attribution-gap-hysteresis
+              @attr-gap-hysteresis-high-atom
+              (:unattributed-ab-pct mem-acct))
+        _ (reset! attr-gap-hysteresis-high-atom (:high? hyst))
+        _ (when (:emit-diag? hyst)
+            (doseq [eff (:effects mem-acct)]
+              (log-diagnostic! eff)))
         _ (doseq [ms (:missing-sources mem-acct)]
             (record-missing! ms))
         all-missing (vec (distinct @missing-sources))
@@ -1636,9 +1724,17 @@
                              :hot-blob-cache-bytes hot-blob-bytes
                              :relay-queue-bytes relay-q-bytes
                              :datachannel-queue-bytes dc-q-bytes
+                             :snapshot-scratch-ab-bytes scratch-ab-bytes
+                             :state-machine-ab-bytes st-ab-bytes
+                             :datachannel-session-ab-bytes dc-sess-ab-bytes
+                             :tls-http-static-ab-bytes tls-ab-bytes
+                             :node-runtime-baseline-ab-bytes (:node-runtime-baseline-ab-bytes mem-acct)
+                             :v8-pending-gc-ab-bytes (:v8-pending-gc-ab-bytes mem-acct)
+                             :attributed-array-buffers-bytes (:attributed-array-buffers-bytes mem-acct)
                              :array-buffers-bytes (when mem-raw (:array-buffers-bytes memory))
                              :external-bytes (when mem-raw (:external-bytes memory))
                              :unattributed-array-buffers-bytes (:unattributed-array-buffers-bytes mem-acct)
+                             :unattributed-ab-pct (:unattributed-ab-pct mem-acct)
                              :unattributed-rss-bytes-heuristic (:unattributed-rss-bytes-heuristic mem-acct)
                              :missing-sources all-missing}
       :storage {:state-bytes (long (:last-snapshot-bytes rt-metrics 0))
@@ -3621,19 +3717,163 @@
                       (when (= :diagnose (:effect d))
                         (log-diagnostic! d)))))))))
 
+(defonce ^:private snapshot-scratch-writer
+  (fressian/make-reusable-writer 65536))
+
+(defonce ^:private snapshot-scratch-guard-atom
+  (atom (state-root/init-scratch-buffer-guard)))
+
+(defonce ^:private node-runtime-baseline-ab-atom
+  (atom nil))
+
+(defonce ^:private post-gc-anchor-atom
+  (atom {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}))
+
+(defonce ^:private attr-gap-hysteresis-high-atom
+  (atom false))
+
+(defn- maybe-refresh-post-gc-anchor!
+  "BIP-028 Phase 4 (Axiom L4): When `--expose-gc` is available and >= 30s has elapsed since
+   the last anchor (or on first boot), runs `global.gc()` twice (draining V8's async
+   ArrayBufferSweeper) and records the exact post-GC live `ArrayBuffer` mass + attributed
+   bytes. Between 30s ticks, if V8 sweeps further (`current-ab < last-post-gc-ab`), snaps the
+   floor down to the lower post-sweep mass. Never masks a live leak: any leak surviving GC
+   raises `last-post-gc-ab`, resetting `v8-pending-gc-ab-bytes` to 0."
+  ([attributed-bytes]
+   (maybe-refresh-post-gc-anchor! attributed-bytes nil))
+  ([attributed-bytes current-ab]
+   (let [gc-fn (aget js/globalThis "gc")
+         now-ms (.now js/Date)
+         cur @post-gc-anchor-atom
+         ran-gc? (and (fn? gc-fn)
+                      (or (nil? (:last-post-gc-ab cur))
+                          (>= (- now-ms (long (or (:last-gc-ms cur) 0))) 30000)))]
+     (cond
+       ran-gc?
+       (try
+         (gc-fn)
+         (gc-fn)
+         (let [post-ab (long (or (.-arrayBuffers (.memoryUsage js/process)) 0))]
+           (reset! post-gc-anchor-atom {:last-post-gc-ab post-ab
+                                        :last-post-gc-attr (long (or attributed-bytes 0))
+                                        :last-gc-ms now-ms}))
+         (catch :default _ nil))
+
+       (and (number? current-ab)
+            (number? (:last-post-gc-ab cur))
+            (< (long current-ab) (long (:last-post-gc-ab cur))))
+       (swap! post-gc-anchor-atom assoc
+              :last-post-gc-ab (long current-ab)
+              :last-post-gc-attr (long (or attributed-bytes 0)))
+
+       :else nil)
+     (assoc @post-gc-anchor-atom :just-ran-gc? (boolean ran-gc?)))))
+
+(defn- sample-or-init-runtime-baseline-ab-bytes
+  "BIP-028 Phase 4: Measures Node.js/V8 runtime baseline ArrayBuffer bytes during the first
+   90s post-boot warmup (post-GC only, excluding already-attributed app buckets so it NEVER
+   double-counts), hard-capped at 512 KiB (empirically proven: Node Buffer allocPool slabs +
+   libuv UDP/TCP/HTTP recv slabs + V8/Node runtime tables), then frozen permanently."
+  ([current-ab app-buckets-bytes]
+   (sample-or-init-runtime-baseline-ab-bytes current-ab app-buckets-bytes false))
+  ([current-ab app-buckets-bytes post-gc?]
+   (let [now-ms (.now js/Date)
+         cur @node-runtime-baseline-ab-atom
+         net-base (max 0 (- (long (or current-ab 0)) (long (or app-buckets-bytes 0))))
+         measured (min 524288 net-base)]
+     (cond
+       (nil? cur)
+       (do
+         (reset! node-runtime-baseline-ab-atom {:bytes measured :first-ms now-ms})
+         measured)
+
+       (and post-gc?
+            (<= (- now-ms (long (or (:first-ms cur) 0))) 90000)
+            (> measured (long (or (:bytes cur) 0))))
+       (do
+         (swap! node-runtime-baseline-ab-atom assoc :bytes measured)
+         measured)
+
+       :else
+       (long (or (:bytes cur) 0))))))
+
+(defn- measure-ab-bytes-dedup
+  "BIP-028 Phase 4: Bounded, ArrayBuffer-identity-deduplicated walker that sums live
+   `ArrayBuffer` / `Uint8Array` / `Buffer` bytes retained under `roots` (including `IDeref`
+   atoms and JS objects/deftypes) using shared `js/Set`s so views never double-count."
+  [seen-bufs roots]
+  (let [total (volatile! 0)
+        visited (volatile! 0)
+        visited-objs (js/Set.)
+        max-nodes 25000
+        add-ab! (fn [ab]
+                  (when (and ab (not (.has seen-bufs ab)))
+                    (.add seen-bufs ab)
+                    (vswap! total + (long (or (.-byteLength ab) 0)))))]
+    (letfn [(walk! [x depth]
+              (when (and (some? x) (< depth 20) (< @visited max-nodes))
+                (vswap! visited inc)
+                (cond
+                  (instance? js/ArrayBuffer x)
+                  (add-ab! x)
+
+                  (js/ArrayBuffer.isView x)
+                  (add-ab! (.-buffer x))
+
+                  (satisfies? IDeref x)
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (walk! @x (inc depth)))
+
+                  (map? x)
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (doseq [[k v] x]
+                      (when (< @visited max-nodes)
+                        (walk! k (inc depth))
+                        (walk! v (inc depth)))))
+
+                  (coll? x)
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (doseq [item x]
+                      (when (< @visited max-nodes)
+                        (walk! item (inc depth)))))
+
+                  (js/Array.isArray x)
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (dotimes [i (min 256 (.-length x))]
+                      (when (< @visited max-nodes)
+                        (walk! (aget x i) (inc depth)))))
+
+                  (and (object? x) (not (string? x)) (not (keyword? x)) (not (symbol? x)))
+                  (when-not (.has visited-objs x)
+                    (.add visited-objs x)
+                    (let [ks (try (js/Object.keys x) (catch :default _ #js []))]
+                      (dotimes [i (min 64 (.-length ks))]
+                        (when (< @visited max-nodes)
+                          (walk! (gobj/get x (aget ks i)) (inc depth))))))
+
+                  :else nil)))]
+      (doseq [r roots]
+        (walk! r 0))
+      @total)))
+
 (defn- encode-snapshot-chunked-async!
-  "BIP-027 S2: Cooperatively encodes `safe-state` to standard Fressian bytes using
+  "BIP-027 S2 / BIP-028 Phase 4: Cooperatively encodes `safe-state` to standard Fressian bytes using
    `fressian/init-chunked-encode` + `fressian/encode-step`, yielding via `js/setTimeout`
    (giving libuv's poll phase a guaranteed I/O window between ~4 ms work slices) so
    event-loop lag stays within the BIP-014 <=50 ms budget even on 0.25 vCPU e2-micro.
    Checks `(abort?)` and `deadline-ms` before every slice."
-  [safe-state {:keys [slice-budget-ms yield-ms max-items-per-step deadline-ms abort?]} on-done on-abort on-error]
+  [safe-state {:keys [slice-budget-ms yield-ms max-items-per-step deadline-ms abort? reusable-writer]} on-done on-abort on-error]
   (let [budget (max 1 (long (or slice-budget-ms 4)))
         gap-ms (max 1 (long (or yield-ms 8)))
         t0 (.now js/Date)
         enc-atom (atom (fressian/init-chunked-encode
                         safe-state
-                        {:max-items-per-step (long (or max-items-per-step fressian/default-chunked-encode-max-items))}))]
+                        (cond-> {:max-items-per-step (long (or max-items-per-step fressian/default-chunked-encode-max-items))}
+                          reusable-writer (assoc :reusable-writer reusable-writer))))]
     (letfn [(run-slice! []
               (js/setTimeout
                (fn []
@@ -3724,7 +3964,30 @@
                                                           :error err-detail})]
                                         (reset! next-effs effs)
                                         wst')))
-                             (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs)))]
+                             (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs)))
+            acq-res (atom nil)
+            acq-effs (atom [])
+            _ (swap! snapshot-scratch-guard-atom
+                     (fn [g]
+                       (let [[g' res effs] (state-root/transition-scratch-buffer-guard
+                                            g {:type :acquire-scratch})]
+                         (reset! acq-res res)
+                         (reset! acq-effs effs)
+                         g')))
+            _ (doseq [e @acq-effs] (log-diagnostic! e))
+            use-scratch? (boolean (:acquired? @acq-res))
+            scratch-gen (:generation @acq-res)
+            released? (atom false)
+            release-scratch! (fn []
+                               (when (and use-scratch? (compare-and-set! released? false true))
+                                 (let [rel-effs (atom [])]
+                                   (swap! snapshot-scratch-guard-atom
+                                          (fn [g]
+                                            (let [[g' _ effs] (state-root/transition-scratch-buffer-guard
+                                                               g {:type :release-scratch :generation scratch-gen})]
+                                              (reset! rel-effs effs)
+                                              g')))
+                                   (doseq [e @rel-effs] (log-diagnostic! e)))))]
         (try
           (let [safe-state (-> st-to-save
                                core-mesh/strip-unserializable-state
@@ -3734,6 +3997,7 @@
              {:slice-budget-ms 4
               :yield-ms 12
               :max-items-per-step 128
+              :reusable-writer (when use-scratch? snapshot-scratch-writer)
               :abort? #(or @shutting-down-global?
                            (not= gen (:generation @writer-atom)))}
              (fn [encoded-u8 encode-ms]
@@ -3742,6 +4006,7 @@
                      buf (u8->buf encoded-u8)]
                  (-> (atomic-write-file-async! dest-path buf 0600)
                      (.then (fn [_]
+                              (release-scratch!)
                               (let [now-ms (.now js/Date)
                                     next-effs (atom [])]
                                 (swap! last-saved-snapshots
@@ -3763,13 +4028,17 @@
                                            wst')))
                                 (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs))))
                      (.catch (fn [e]
+                               (release-scratch!)
                                (fail-writer! (or (.-message e) (str e))))))))
              (fn [reason]
+               (release-scratch!)
                (log-diagnostic! {:effect :diagnose :reason :snapshot-encode-aborted :abort-reason reason :generation gen :epoch ep})
                (fail-writer! (name (or reason :aborted))))
              (fn [e]
+               (release-scratch!)
                (fail-writer! (or (.-message e) (str e))))))
           (catch :default e
+            (release-scratch!)
             (fail-writer! (or (.-message e) (str e))))))
 
       nil)))

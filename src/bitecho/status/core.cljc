@@ -222,6 +222,8 @@
 
 (declare build-storage-telemetry build-latency-telemetry normalize-defense-summary-wire)
 
+(declare normalize-off-heap-attribution-wire)
+
 (defn render-status
   "Single canonical Sans-IO status renderer shared by Browser, Node.js Light,
    and JVM Light nodes (plus canonical observability projection for Full Node).
@@ -353,49 +355,75 @@
         defense-wire (normalize-defense-summary-wire
                       (or (safe-map-get rctx :defense)
                           (safe-map-get st :defense-summary)))]
-    (cond-> {"ok" true
-             "schema_version" status-schema-version
-             "version" ver
-             "runtime" runtime-str
-             "pubkey" (safe-map-get st :pubkey)
-             "subnet_id" (str (or (safe-map-get st :subnet-id) "global"))
-             "subscribed_subnets" (vec (sort (map str (or (safe-map-get st :subscribed-subnets) #{}))))
-             "connected" connected?
-             "transport_healthy" transport-healthy?
-             "phase" phase-str
-             "generation" eff-gen
-             "finalized_epoch" fin-ep
-             "peers" {"open_count" (max 0 open-count)
-                      "open" open-peers
-                      "dialing" dialing-peers
-                      "closed" closed-peers
-                      "relay_fallback_active" relay-fallback?
-                      "degraded" degraded?}
-             "sessions" sessions-summary
-             "sessions_detail" sessions-detail
-             "petnames_count" (count petnames-sorted)
-             "security_flags" (normalize-security-flags st rctx)
-             "sync" sync-wire
-             "instance_lock" lock-wire
-             "delivery_telemetry" delivery-telemetry-resp
-             "diagnostics" diagnostics
-     ;; Backwards-compatible top-level mirrors retained for existing scripts/tools:
-             "connection_error" conn-err
-             "stalled" (get sync-wire "stalled")
-             "stall_duration_ms" (get sync-wire "stall_duration_ms")
-             "finalized_epoch_stalled_count" (get sync-wire "stalled_count")
-             "auto_sync_last_error" (get sync-wire "last_error")
-             "mesh_open_peers" (max 0 open-count)
-             "relay_fallback_active" relay-fallback?
-             "epoch" epoch
-             "balance" balance
-             "spendable" spendable
-             "unread_events" (count (or (safe-map-get st :event-queue) []))
-             "inbox_count" (count inbox-items)
-             "petnames" petnames-sorted
-             "wire_protocol" wire-proto
-             "storage" (build-storage-telemetry (or (safe-map-get rctx :storage) (safe-map-get st :storage)))
-             "latency" (build-latency-telemetry (or (safe-map-get rctx :latency) (safe-map-get st :latency)))}
+    (cond-> (merge
+             {"ok" true
+              "schema_version" status-schema-version
+              "version" ver
+              "runtime" runtime-str
+              "pubkey" (safe-map-get st :pubkey)
+              "subnet_id" (str (or (safe-map-get st :subnet-id) "global"))
+              "subscribed_subnets" (vec (sort (map str (or (safe-map-get st :subscribed-subnets) #{}))))
+              "connected" connected?
+              "transport_healthy" transport-healthy?
+              "phase" phase-str
+              "generation" eff-gen
+              "finalized_epoch" fin-ep
+              "peers" {"open_count" (max 0 open-count)
+                       "open" open-peers
+                       "dialing" dialing-peers
+                       "closed" closed-peers
+                       "relay_fallback_active" relay-fallback?
+                       "degraded" degraded?}
+              "sessions" sessions-summary
+              "sessions_detail" sessions-detail
+              "petnames_count" (count petnames-sorted)
+              "security_flags" (normalize-security-flags st rctx)
+              "sync" sync-wire
+              "instance_lock" lock-wire
+              "delivery_telemetry" delivery-telemetry-resp
+              "diagnostics" diagnostics
+              ;; Backwards-compatible top-level mirrors retained for existing scripts/tools:
+              "connection_error" conn-err
+              "stalled" (get sync-wire "stalled")
+              "stall_duration_ms" (get sync-wire "stall_duration_ms")
+              "finalized_epoch_stalled_count" (get sync-wire "stalled_count")
+              "auto_sync_last_error" (get sync-wire "last_error")
+              "mesh_open_peers" (max 0 open-count)
+              "relay_fallback_active" relay-fallback?
+              "epoch" epoch
+              "balance" balance
+              "spendable" spendable
+              "unread_events" (count (or (safe-map-get st :event-queue) []))
+              "inbox_count" (count inbox-items)
+              "petnames" petnames-sorted
+              "wire_protocol" wire-proto
+              "storage" (build-storage-telemetry (or (safe-map-get rctx :storage) (safe-map-get st :storage)))
+              "latency" (build-latency-telemetry (or (safe-map-get rctx :latency) (safe-map-get st :latency)))}
+             (when-let [raw-mem (or (safe-map-get rctx :memory) (safe-map-get st :memory))]
+               {"memory" (if (map? raw-mem)
+                           (let [nn-m (fn [& ks]
+                                        (when-let [v (some #(let [x (safe-map-get raw-mem %)] (when (number? x) x)) ks)]
+                                          (max 0 (long v))))
+                                 hs (or (safe-map-get raw-mem :heap_spaces) (safe-map-get raw-mem "heap_spaces"))]
+                             (cond-> {}
+                               (nn-m :rss_bytes :rss-bytes "rss_bytes" "rss-bytes")
+                               (assoc "rss_bytes" (nn-m :rss_bytes :rss-bytes "rss_bytes" "rss-bytes"))
+                               (nn-m :heap_used_bytes :heap-used-bytes "heap_used_bytes" "heap-used-bytes")
+                               (assoc "heap_used_bytes" (nn-m :heap_used_bytes :heap-used-bytes "heap_used_bytes" "heap-used-bytes"))
+                               (nn-m :heap_total_bytes :heap-total-bytes "heap_total_bytes" "heap-total-bytes")
+                               (assoc "heap_total_bytes" (nn-m :heap_total_bytes :heap-total-bytes "heap_total_bytes" "heap-total-bytes"))
+                               (nn-m :external_bytes :external-bytes "external_bytes" "external-bytes")
+                               (assoc "external_bytes" (nn-m :external_bytes :external-bytes "external_bytes" "external-bytes"))
+                               (nn-m :array_buffers_bytes :array-buffers-bytes "array_buffers_bytes" "array-buffers-bytes")
+                               (assoc "array_buffers_bytes" (nn-m :array_buffers_bytes :array-buffers-bytes "array_buffers_bytes" "array-buffers-bytes"))
+                               (some? hs)
+                               (assoc "heap_spaces" hs)))
+                           raw-mem)})
+             (when-let [oha (normalize-off-heap-attribution-wire
+                             (or (safe-map-get rctx :off-heap-attribution)
+                                 (safe-map-get st :off_heap_attribution)
+                                 (safe-map-get st "off_heap_attribution")))]
+               {"off_heap_attribution" oha}))
       (some? defense-wire) (assoc "defense" defense-wire))))
 
 (defn normalize-defense-summary-wire
@@ -788,6 +816,9 @@
     (let [nn-opt (fn [k1 k2]
                    (let [v (or (safe-map-get raw k1) (safe-map-get raw k2))]
                      (when (number? v) (max 0 (long v)))))
+          dbl-opt (fn [k1 k2]
+                    (let [v (or (safe-map-get raw k1) (safe-map-get raw k2))]
+                      (when (number? v) (max 0.0 (double v)))))
           signed-opt (fn [k1 k2]
                        (let [v (or (safe-map-get raw k1) (safe-map-get raw k2))]
                          (when (number? v) (long v))))
@@ -798,9 +829,17 @@
                "hot_blob_cache_bytes" (nn-opt :hot-blob-cache-bytes "hot_blob_cache_bytes")
                "relay_queue_bytes" (nn-opt :relay-queue-bytes "relay_queue_bytes")
                "datachannel_queue_bytes" (nn-opt :datachannel-queue-bytes "datachannel_queue_bytes")
+               "snapshot_scratch_ab_bytes" (nn-opt :snapshot-scratch-ab-bytes "snapshot_scratch_ab_bytes")
+               "state_machine_ab_bytes" (nn-opt :state-machine-ab-bytes "state_machine_ab_bytes")
+               "datachannel_session_ab_bytes" (nn-opt :datachannel-session-ab-bytes "datachannel_session_ab_bytes")
+               "tls_http_static_ab_bytes" (nn-opt :tls-http-static-ab-bytes "tls_http_static_ab_bytes")
+               "node_runtime_baseline_ab_bytes" (nn-opt :node-runtime-baseline-ab-bytes "node_runtime_baseline_ab_bytes")
+               "v8_pending_gc_ab_bytes" (nn-opt :v8-pending-gc-ab-bytes "v8_pending_gc_ab_bytes")
+               "attributed_array_buffers_bytes" (nn-opt :attributed-array-buffers-bytes "attributed_array_buffers_bytes")
                "array_buffers_bytes" (nn-opt :array-buffers-bytes "array_buffers_bytes")
                "external_bytes" (nn-opt :external-bytes "external_bytes")
                "unattributed_array_buffers_bytes" (nn-opt :unattributed-array-buffers-bytes "unattributed_array_buffers_bytes")
+               "unattributed_ab_pct" (dbl-opt :unattributed-ab-pct "unattributed_ab_pct")
                "unattributed_rss_bytes_heuristic" (signed-opt :unattributed-rss-bytes-heuristic "unattributed_rss_bytes_heuristic")}
         (seq missing)
         (assoc "missing_sources" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) missing))))))
