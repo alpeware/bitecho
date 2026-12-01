@@ -254,6 +254,7 @@
                                         {:pattern "reviews/*"        :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/SKILL.md"     :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/ONBOARDING.md" :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "web/index.md"     :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/llms.txt"     :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "llms.txt"         :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/references/*" :principal {:type :allowlist :signers doc-blog-signers}}

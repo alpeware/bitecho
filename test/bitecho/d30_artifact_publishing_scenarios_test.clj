@@ -76,6 +76,7 @@
           :path (gen/elements ["dist/bitecho-light-node.cjs"
                                "pkg/mealy-0.1.0.jar"
                                "web/SKILL.md"
+                               "web/index.md"
                                "blog/post-1.md"
                                "web/index.html"])
           :action (gen/elements [:publish :rollback :tombstone :deny-cid])
@@ -111,6 +112,7 @@
                          "dist/bitecho-light-node.cjs" (contains? #{:cold :nexus} role)
                          "pkg/mealy-0.1.0.jar" (contains? #{:cold :nexus :axiom} role)
                          "web/SKILL.md" (contains? #{:cold :nexus :axiom :lumen :anchor} role)
+                         "web/index.md" (contains? #{:cold :nexus :axiom :lumen :anchor} role)
                          "blog/post-1.md" (contains? #{:cold :nexus :axiom :lumen :anchor} role)
                          "web/index.html" (= :anchor role)
                          false))]
