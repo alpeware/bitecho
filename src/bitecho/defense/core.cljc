@@ -610,19 +610,20 @@
         s (when (string? raw) (str/trim raw))]
     (if (str/blank? s)
       "unknown-transport"
-      (let [s1 (if (str/starts-with? (str/lower-case s) "::ffff:")
-                 (subs s 7)
-                 s)
-            s2 (cond
-                 (and (str/starts-with? s1 "[") (str/includes? s1 "]"))
-                 (subs s1 1 (str/index-of s1 "]"))
+      (let [s1 (cond
+                 (and (str/starts-with? s "[") (str/includes? s "]"))
+                 (subs s 1 (str/index-of s "]"))
 
                  ;; IPv4 host:port (single colon)
-                 (and (str/includes? s1 ":")
-                      (= (str/index-of s1 ":") (str/last-index-of s1 ":")))
-                 (subs s1 0 (str/index-of s1 ":"))
+                 (and (str/includes? s ":")
+                      (= (str/index-of s ":") (str/last-index-of s ":")))
+                 (subs s 0 (str/index-of s ":"))
 
-                 :else s1)]
+                 :else s)
+            s2 (let [lc (str/lower-case s1)]
+                 (if (str/starts-with? lc "::ffff:")
+                   (subs lc 7)
+                   lc))]
         (if (str/blank? s2) "unknown-transport" s2)))))
 
 (defn evaluate-dtls-ingress-connect

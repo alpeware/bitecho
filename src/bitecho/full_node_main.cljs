@@ -4637,15 +4637,14 @@
                          (reset! conn-def-box [dec effs])
                          dst')))
             [conn-dec conn-effs] @conn-def-box
+            _ (doseq [eff conn-effs]
+                (log-diagnostic! eff))
             active-cnt (if agent-conns
                          (count (filter (fn [[_ c]] (not (#{:down :failed} (:phase c)))) @agent-conns))
                          0)]
         (cond
           (contains? #{:drop :ban} (:action conn-dec))
-          (do
-            (doseq [eff conn-effs]
-              (log-diagnostic! eff))
-            (try (api/close! agent-node) (catch :default _ nil)))
+          (try (api/close! agent-node) (catch :default _ nil))
 
           (>= active-cnt state-root/default-max-agent-conns)
           (do
@@ -4708,13 +4707,12 @@
                                                                  :now-ms (.now js/Date)})]
                                        (reset! frame-def-box [dec effs])
                                        dst')))
-                          [frame-dec frame-effs] @frame-def-box]
+                          [frame-dec frame-effs] @frame-def-box
+                          _ (doseq [eff frame-effs]
+                              (log-diagnostic! eff))]
                       (if (contains? #{:drop :ban} (:action frame-dec))
-                        (do
-                          (doseq [eff frame-effs]
-                            (log-diagnostic! eff))
-                          (when (= :ban (:action frame-dec))
-                            (try (api/close! agent-node) (catch :default _ nil))))
+                        (when (= :ban (:action frame-dec))
+                          (try (api/close! agent-node) (catch :default _ nil)))
                         (let [unwrapped (core-mesh/unwrap-authenticated-agent-event payload)]
                           (if-not unwrapped
                             (do
