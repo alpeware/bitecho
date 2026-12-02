@@ -2848,6 +2848,41 @@
         env (build-gossip-envelope norm-sender sender-privkey (freeze-payload payload) 0 sub-id)]
     (assoc env :p2p-direct? true :p2p-peer norm-target)))
 
+(defn resolve-effective-p2p-transport
+  "Pure helper (Item 1): returns the canonical wire transport label (`\"https\"`,
+   `\"tcp\"`, or `\"udp\"`) for a dialed candidate map and `https-leg?` flag."
+  [cand https-leg?]
+  (let [raw-tr (when (map? cand) (:transport cand))
+        tr-kw (cond
+                (keyword? raw-tr) raw-tr
+                (and (string? raw-tr) (not (str/blank? raw-tr))) (keyword (str/lower-case (str/trim raw-tr)))
+                :else nil)]
+    (cond
+      (or (true? https-leg?) (= :https tr-kw)) "https"
+      (some? tr-kw) (name tr-kw)
+      :else "tcp")))
+
+(defn refresh-host-p2p-candidates
+  "Pure helper (Item 6b / Vector #6): refreshes `:lan-ip` and `:default-p2p-candidates`
+   on `state` using live host interface info (preventing stale LAN IP offers after
+   laptop suspend/roam) and advertises UDP host candidates when `:udp-port` is present."
+  [state {:keys [lan-ip mdns-hostname ingress-tcp-port udp-port]}]
+  (let [eff-ip (or (when (and (string? lan-ip) (not (str/blank? lan-ip))) (str/trim lan-ip))
+                   (:lan-ip state))
+        eff-mdns (or (when (and (string? mdns-hostname) (not (str/blank? mdns-hostname))) (str/trim mdns-hostname))
+                     (:mdns-hostname state))
+        tcp-p (when (and (number? ingress-tcp-port) (pos? (long ingress-tcp-port))) (long ingress-tcp-port))
+        udp-p (when (and (number? udp-port) (pos? (long udp-port))) (long udp-port))
+        cands (cond-> []
+                (and udp-p eff-mdns) (conj (str "udp://" eff-mdns ":" udp-p))
+                (and udp-p eff-ip) (conj (str "udp://" eff-ip ":" udp-p))
+                (and tcp-p eff-mdns) (conj (str "tcp://" eff-mdns ":" tcp-p))
+                (and tcp-p eff-ip) (conj (str "tcp://" eff-ip ":" tcp-p)))]
+    (cond-> state
+      eff-ip (assoc :lan-ip eff-ip)
+      eff-mdns (assoc :mdns-hostname eff-mdns)
+      (seq cands) (assoc :default-p2p-candidates (vec (distinct cands))))))
+
 (defn- exec-p2p-offer [state cmd-map privkey-bytes]
   (let [resolved-sid (resolve-session-id state cmd-map :open)]
     (cond
@@ -2936,6 +2971,7 @@
                     p2p-entry (merge (get session :p2p {})
                                      {:phase :offered
                                       :connected? false
+                                      :force-redial? true
                                       :role :initiator
                                       :local-transport transport
                                       :local-candidates candidates
@@ -3788,6 +3824,7 @@
                   :response {"ok" true
                              "session_id" session-id
                              "connected" true
+                             "transport" eff-transport
                              "phase" "open"}
                   :net-envelopes (:net-envelopes retrans)
                   :stdout-events [evt]})
@@ -4058,7 +4095,15 @@
                           "mesh_submitted" false "p2p" false "peers_targeted" 0}
                :net-envelopes []
                :stdout-events []}
-              (let [p2p-open? (true? (get-in session [:p2p :connected?]))
+              (let [raw-live-peers (or (get cmd-map "live_p2p_peers") (:live-p2p-peers cmd-map) (:live_p2p_peers cmd-map))
+                    norm-peer (normalize-pubkey-hex (:peer session))
+                    live-peer-entry (when (map? raw-live-peers)
+                                      (or (get raw-live-peers norm-peer)
+                                          (get raw-live-peers (:peer session))))
+                    p2p-open? (or (true? (get-in session [:p2p :connected?]))
+                                  (some? live-peer-entry))
+                    live-tr (when (map? live-peer-entry)
+                              (or (:transport live-peer-entry) (get live-peer-entry "transport")))
                     burn-amt (if p2p-open?
                                0
                                (long (or (get cmd-map "burn") (:burn cmd-map) (if (get state :economy-enabled? true) 500 0))))
@@ -4144,7 +4189,8 @@
                                 st0)
                     bytes-sent (fressian/count-bytes payload-bytes)
                     tr-label (if p2p-open?
-                               (or (get-in session [:p2p :transport])
+                               (or live-tr
+                                   (get-in session [:p2p :transport])
                                    (get-in session [:p2p-meta :preferred-transport])
                                    "p2p")
                                "mesh")
@@ -9919,8 +9965,10 @@
                        :net-envelopes []
                        :stdout-events [diag-evt]})
                     (let [norm-sender (normalize-pubkey-hex (:sender msg))
-                          already-connected? (or (true? (get-in session [:p2p :connected?]))
-                                                 (= :open (get-in session [:p2p :phase])))
+                          force-redial? (true? (get-in session [:p2p :force-redial?]))
+                          already-connected? (and (not force-redial?)
+                                                  (or (true? (get-in session [:p2p :connected?]))
+                                                      (= :open (get-in session [:p2p :phase]))))
                           local-cands-set (set (concat (get-in session [:p2p :local-candidates])
                                                        (get-in session [:p2p-meta :local-candidates])
                                                        (get-in session [:p2p-meta :preferred-candidates])))
@@ -9961,6 +10009,7 @@
                         (let [p2p-entry (merge p2p-base
                                                {:phase :connecting
                                                 :connected? false
+                                                :force-redial? false
                                                 :zero-burn? false
                                                 :remote-transport transport
                                                 :remote-candidates (vec candidates)
@@ -9972,15 +10021,16 @@
                                                     (assoc-in [:sessions sid :p2p] p2p-entry)
                                                     (assoc-in [:sessions sid :p2p-meta :remote-answer-seq] signal-seq))
                                           fallback? (update-in [:diagnostics :p2p-answer-candidate-self-filter-fallback] (fnil inc 0)))
-                              p2p-dial {:session-id sid
-                                        :peer norm-sender
-                                        :role :initiator
-                                        :transport transport
-                                        :local-candidates (get-in session [:p2p :local-candidates])
-                                        :remote-candidates dialable-candidates
-                                        :remote-ice-ufrag ice-ufrag
-                                        :remote-ice-pwd ice-pwd
-                                        :remote-fingerprint fp}]
+                              p2p-dial (cond-> {:session-id sid
+                                                :peer norm-sender
+                                                :role :initiator
+                                                :transport transport
+                                                :local-candidates (get-in session [:p2p :local-candidates])
+                                                :remote-candidates dialable-candidates
+                                                :remote-ice-ufrag ice-ufrag
+                                                :remote-ice-pwd ice-pwd
+                                                :remote-fingerprint fp}
+                                         force-redial? (assoc :force-redial? true))]
                           {:state new-state
                            :net-envelopes []
                            :stdout-events [evt]

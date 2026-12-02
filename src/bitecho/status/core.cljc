@@ -243,10 +243,21 @@
         sync-wire (normalize-sync-status st sync-state)
         is-secondary? (= "secondary" (get lock-wire "role"))
         has-live-ctx? (boolean (or conn mesh-summary))
-        open-peers (vec (or (safe-map-get mesh-summary :open-peers) []))
+        mesh-open-peers (vec (or (safe-map-get mesh-summary :open-peers) []))
+        p2p-rctx-peers (vec (keep (fn [p]
+                                    (cond
+                                      (string? p) p
+                                      (map? p) (or (safe-map-get p :peer) (safe-map-get p "peer"))
+                                      :else nil))
+                                  (or (safe-map-get rctx :p2p-open-peers) [])))
+        p2p-sess-peers (vec (keep (fn [[_ s]]
+                                    (when (true? (safe-map-get (safe-map-get s :p2p) :connected?))
+                                      (safe-map-get s :peer)))
+                                  (or (safe-map-get st :sessions) {})))
+        open-peers (vec (distinct (concat mesh-open-peers p2p-rctx-peers p2p-sess-peers)))
         dialing-peers (vec (or (safe-map-get mesh-summary :dialing-peers) []))
         closed-peers (vec (or (safe-map-get mesh-summary :closed-peers) []))
-        open-count (if (some? mesh-summary)
+        open-count (if (or (some? mesh-summary) (seq open-peers))
                      (count open-peers)
                      (long (or (safe-map-get rctx :mesh-open-peers)
                                (safe-map-get st :mesh-open-peers)

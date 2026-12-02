@@ -201,7 +201,7 @@
   "Pinned Directory Authority public key for bitecho.org devnet."
   "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
 
-(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url)
+(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4)
 
 (defn normalize-fingerprint
   "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
@@ -4575,10 +4575,12 @@
         (try (cf) (catch :default _ nil)))
       (when p2p-peers-atom (swap! p2p-peers-atom dissoc peer-pk)))
     (if (and (not force?) existing-p2p (:send-fn existing-p2p))
-      (let [cmd-res (light-core/handle-command @state-atom
+      (let [eff-tr (or (:transport existing-p2p) "tcp")
+            cmd-res (light-core/handle-command @state-atom
                                                {"cmd" "p2p-channel-state"
                                                 "session_id" sid
-                                                "connected" true}
+                                                "connected" true
+                                                "transport" eff-tr}
                                                privkey-bytes)]
         (reset! state-atom (:state cmd-res))
         (when state-file (try (save-light-state-async! state-file (:state cmd-res)) (catch :default _ nil)))
@@ -4722,7 +4724,8 @@
                                                (reset! timeout-id nil))
                                              (reset! channel-id cid)
                                              (when (compare-and-set! success? false true)
-                                               (let [my-gen (inc (long (or (get-in @p2p-peers-atom [peer-pk :generation]) 0)))]
+                                               (let [my-gen (inc (long (or (get-in @p2p-peers-atom [peer-pk :generation]) 0)))
+                                                     eff-transport (light-core/resolve-effective-p2p-transport cand https-leg?)]
                                                  (reset! assigned-gen my-gen)
                                                  (when p2p-peers-atom
                                                    (admit-bounded-peer-entry!
@@ -4731,8 +4734,9 @@
                                                     (cond-> {:send-fn peer-send!
                                                              :close-fn peer-close!
                                                              :session-id sid
+                                                             :transport eff-transport
                                                              :generation my-gen}
-                                                      https-leg? (assoc :transport "https" :relay-url @relay-base-url-atom))
+                                                      https-leg? (assoc :relay-url @relay-base-url-atom))
                                                     {:max-peers state-root/default-max-p2p-peers
                                                      :registry-name :shell/p2p-peers
                                                      :state-atom state-atom}))
@@ -4742,7 +4746,8 @@
                                                  (let [cmd-res (light-core/handle-command @state-atom
                                                                                           {"cmd" "p2p-channel-state"
                                                                                            "session_id" sid
-                                                                                           "connected" true}
+                                                                                           "connected" true
+                                                                                           "transport" eff-transport}
                                                                                           privkey-bytes)]
                                                    (reset! state-atom (:state cmd-res))
                                                    (when state-file (try (save-light-state-async! state-file (:state cmd-res)) (catch :default _ nil)))
@@ -5432,16 +5437,49 @@
                                               (some? (cache/resolve-read-target-cid st-before eff-domain-verb cmd-map)))
                     line-with-now (if (contains? #{"send" "broadcast"} verb)
                                     (let [m (parse-json-safe effective-line)]
-                                      (if (and (map? m) (not (contains? m "now_ms")))
-                                        (write-json-str (assoc m "now_ms" (.now js/Date)))
+                                      (if (map? m)
+                                        (let [live-peers (when (and (= "send" verb) p2p-peers-atom (seq @p2p-peers-atom))
+                                                           (into {}
+                                                                 (keep (fn [[pk entry]]
+                                                                         (when (:send-fn entry)
+                                                                           [(str pk) {"transport" (or (:transport entry) "tcp")}])))
+                                                                 @p2p-peers-atom))
+                                              m' (cond-> m
+                                                   (not (contains? m "now_ms")) (assoc "now_ms" (.now js/Date))
+                                                   (seq live-peers) (assoc "live_p2p_peers" live-peers))]
+                                          (write-json-str m'))
                                         effective-line))
                                     effective-line)
                     st-for-cmd (cond
                                  status-cmd?
-                                 (let [tel-diags (:diagnostics @light-runtime-telemetry-atom)]
+                                 (let [tel-diags (:diagnostics @light-runtime-telemetry-atom)
+                                       live-p2p-keys (when (and p2p-peers-atom (seq @p2p-peers-atom))
+                                                       (vec (keep (fn [[pk entry]]
+                                                                    (when (:send-fn entry) (str pk)))
+                                                                  @p2p-peers-atom)))
+                                       rctx (cond-> (build-light-runtime-ctx st-before)
+                                              (seq live-p2p-keys) (assoc :p2p-open-peers live-p2p-keys))]
                                    (-> st-before
-                                       (update :runtime-ctx merge (build-light-runtime-ctx st-before))
+                                       (update :runtime-ctx merge rctx)
                                        (update :diagnostics #(merge-with + (or % {}) (or tel-diags {})))))
+
+                                 (contains? #{"p2p-offer" "p2p-answer"} eff-domain-verb)
+                                 (let [live-ip (detect-lan-ipv4)
+                                       existing-cands (:default-p2p-candidates st-before)
+                                       existing-tcp-port (some (fn [c]
+                                                                 (when-let [m (re-find #"^tcp://.+:(\d+)$" (str c))]
+                                                                   (parse-long-safe (second m) nil)))
+                                                               existing-cands)
+                                       existing-udp-port (some (fn [c]
+                                                                 (when-let [m (re-find #"^udp://.+:(\d+)$" (str c))]
+                                                                   (parse-long-safe (second m) nil)))
+                                                               existing-cands)]
+                                   (light-core/refresh-host-p2p-candidates
+                                    st-before
+                                    {:lan-ip live-ip
+                                     :mdns-hostname (:mdns-hostname st-before)
+                                     :ingress-tcp-port existing-tcp-port
+                                     :udp-port existing-udp-port}))
 
                                  hydrated-from-cache?
                                  (maybe-hydrate-state-for-read! state-file st-before eff-domain-verb cmd-map {:state-atom state-atom})
