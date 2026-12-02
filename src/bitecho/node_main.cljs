@@ -1733,21 +1733,22 @@
 
 (defn check-light-fd-pressure!
   "Evaluates live process FD utilization via pure `status-core/evaluate-os-thresholds`.
-   On `>= 75%` pressure, increments `:diagnostics :fd-pressure-high` in `light-runtime-telemetry-atom`
-   and `state-atom` (Rule 5) and emits a structured `fd-pressure-high` event to `event-out`."
+   On rising-edge `>= 75%` pressure (latched until `< 60%`), increments `:diagnostics :fd-pressure-high`
+   in `light-runtime-telemetry-atom` and `state-atom` (Rule 5) and emits a structured `fd-pressure-high`
+   event to `event-out`. Pure inside `swap!` (CAS-retry safe)."
   [state-atom event-out]
   (when-let [os-fd (sample-light-os-fd-telemetry)]
-    (let [effs-box (atom [])]
-      (swap! light-runtime-telemetry-atom
-             (fn [m]
-               (let [[t-st effs] (status-core/evaluate-os-thresholds
-                                  (:os-threshold-state m)
-                                  os-fd)
-                     fp? (boolean (some #(= :fd-pressure-high (:reason %)) effs))]
-                 (reset! effs-box effs)
-                 (cond-> (assoc m :os-threshold-state t-st)
-                   fp? (update-in [:diagnostics :fd-pressure-high] (fnil inc 0))))))
-      (when (some #(= :fd-pressure-high (:reason %)) @effs-box)
+    (let [next-m (swap! light-runtime-telemetry-atom
+                        (fn [m]
+                          (let [[t-st effs] (status-core/evaluate-os-thresholds
+                                             (:os-threshold-state m)
+                                             os-fd)
+                                fp? (boolean (some #(= :fd-pressure-high (:reason %)) effs))]
+                            (cond-> (assoc m
+                                           :os-threshold-state t-st
+                                           :last-fd-pressure-fire? fp?)
+                              fp? (update-in [:diagnostics :fd-pressure-high] (fnil inc 0))))))]
+      (when (:last-fd-pressure-fire? next-m)
         (when state-atom
           (swap! state-atom update-in [:diagnostics :fd-pressure-high] (fnil inc 0)))
         (when event-out
@@ -1874,7 +1875,9 @@
                                      :unattributed-ab-pct (:unattributed-ab-pct mem-acct)
                                      :unattributed-rss-bytes-heuristic (:unattributed-rss-bytes-heuristic mem-acct)})
        os-fd
-       (assoc :os os-fd)))))
+       (assoc :os (cond-> os-fd
+                    (map? (get-in t [:os-threshold-state :active]))
+                    (assoc :thresholds (get-in t [:os-threshold-state :active]))))))))
 
 (declare dispatch-light-writer-effects!)
 
