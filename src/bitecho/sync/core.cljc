@@ -224,42 +224,90 @@
 
         :fetch-error
         (let [err (str (or (:error event) "auto-sync-failed"))
-              st' (-> st
-                      (assoc :in-flight? false
-                             :active-fetch-gen nil
-                             :last-error err)
-                      (update-in [:diagnostics :auto-sync-failed] (fnil inc 0)))
+              now (long (or (:now-ms event) 0))
+              threshold-ms (long (or (:stall-threshold-ms st) default-stall-threshold-ms))
+              prev-adv-ms (:last-advanced-ms st)
+              anchor-ms (long (or prev-adv-ms now))
+              frozen-ms (max 0 (- now anchor-ms))
+              stalled? (and (some? prev-adv-ms) (>= frozen-ms threshold-ms))
+              stall-start (when stalled? (long (or (:stall-started-ms st) anchor-ms)))
+              st' (cond-> (-> st
+                              (assoc :in-flight? false
+                                     :active-fetch-gen nil
+                                     :last-advanced-ms anchor-ms
+                                     :stalled? stalled?
+                                     :stall-started-ms stall-start
+                                     :stall-duration-ms frozen-ms
+                                     :last-error err)
+                              (update-in [:diagnostics :auto-sync-failed] (fnil inc 0)))
+                    stalled? (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
+                                 (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0))))
               diag {:effect :diagnose
                     :type :diagnose
                     :reason :auto-sync-failed
                     :error err
                     :generation cur-gen}
+              stall-diag (when stalled?
+                           {:effect :diagnose
+                            :type :diagnose
+                            :reason :auto-sync-stalled
+                            :alias-reason :finalized-epoch-stalled
+                            :finalized-epoch (:last-finalized-epoch st')
+                            :stall-duration-ms frozen-ms
+                            :threshold-ms threshold-ms
+                            :generation cur-gen})
               ev (build-auto-sync-event {:ok? false
                                          :synced? false
-                                         :stalled? (boolean (:stalled? st'))
-                                         :stall-duration-ms (:stall-duration-ms st')
+                                         :stalled? stalled?
+                                         :stall-duration-ms frozen-ms
                                          :finalized-epoch (:last-finalized-epoch st')
                                          :error err})]
-          [st' [diag {:effect :emit-event :event ev}]])
+          [st' (cond-> [diag]
+                 stall-diag (conj stall-diag)
+                 true (conj {:effect :emit-event :event ev}))])
 
         :timeout
-        (let [st' (-> st
-                      (assoc :in-flight? false
-                             :active-fetch-gen nil
-                             :last-error "auto-sync-timeout")
-                      (update-in [:diagnostics :auto-sync-timeout] (fnil inc 0))
-                      (update-in [:diagnostics :auto-sync-failed] (fnil inc 0)))
+        (let [now (long (or (:now-ms event) 0))
+              threshold-ms (long (or (:stall-threshold-ms st) default-stall-threshold-ms))
+              prev-adv-ms (:last-advanced-ms st)
+              anchor-ms (long (or prev-adv-ms now))
+              frozen-ms (max 0 (- now anchor-ms))
+              stalled? (and (some? prev-adv-ms) (>= frozen-ms threshold-ms))
+              stall-start (when stalled? (long (or (:stall-started-ms st) anchor-ms)))
+              st' (cond-> (-> st
+                              (assoc :in-flight? false
+                                     :active-fetch-gen nil
+                                     :last-advanced-ms anchor-ms
+                                     :stalled? stalled?
+                                     :stall-started-ms stall-start
+                                     :stall-duration-ms frozen-ms
+                                     :last-error "auto-sync-timeout")
+                              (update-in [:diagnostics :auto-sync-timeout] (fnil inc 0))
+                              (update-in [:diagnostics :auto-sync-failed] (fnil inc 0)))
+                    stalled? (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
+                                 (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0))))
               diag {:effect :diagnose
                     :type :diagnose
                     :reason :auto-sync-timeout
                     :generation cur-gen}
+              stall-diag (when stalled?
+                           {:effect :diagnose
+                            :type :diagnose
+                            :reason :auto-sync-stalled
+                            :alias-reason :finalized-epoch-stalled
+                            :finalized-epoch (:last-finalized-epoch st')
+                            :stall-duration-ms frozen-ms
+                            :threshold-ms threshold-ms
+                            :generation cur-gen})
               ev (build-auto-sync-event {:ok? false
                                          :synced? false
-                                         :stalled? (boolean (:stalled? st'))
-                                         :stall-duration-ms (:stall-duration-ms st')
+                                         :stalled? stalled?
+                                         :stall-duration-ms frozen-ms
                                          :finalized-epoch (:last-finalized-epoch st')
                                          :error "auto-sync-timeout"})]
-          [st' [diag {:effect :emit-event :event ev}]])
+          [st' (cond-> [diag]
+                 stall-diag (conj stall-diag)
+                 true (conj {:effect :emit-event :event ev}))])
 
         :visibility-change
         (let [prev-vis (:visibility st)

@@ -436,6 +436,53 @@
                             (recur (rest remaining) st' next-now cur-ep)
                             false))))))))
 
+(defspec ^{:doc "Axiom seq 1026 F-EPOCH-1 regression: consecutive :fetch-error / :timeout ticks spanning >= stall-threshold-ms MUST trip :stalled? true, report :stall-duration-ms >= threshold, and emit counted :auto-sync-stalled :diagnose."}
+  prop-sync-consecutive-errors-and-timeouts-trip-stall 40
+  (prop/for-all [fail-types (gen/vector (gen/elements [:fetch-error :timeout]) 4 15)
+                 step-ms (gen/choose 45000 75000)]
+                (let [threshold-ms 180000
+                      st0 (sync-core/init-sync-state {:enabled? true
+                                                      :role :single
+                                                      :stall-threshold-ms threshold-ms})
+                      ;; First successful sync anchors last-advanced-ms at t=10000
+                      [st1 _] (sync-core/step-auto-sync st0 {:type :fetch-ok
+                                                             :generation (:generation st0)
+                                                             :now-ms 10000
+                                                             :finalized-epoch 167253
+                                                             :head-epoch 167253
+                                                             :balance 49130650
+                                                             :spendable 49130650})
+                      final (reduce
+                             (fn [{:keys [st t ok?]} ft]
+                               (let [t' (+ t step-ms)
+                                     ev (if (= ft :fetch-error)
+                                          {:type :fetch-error
+                                           :generation (:generation st)
+                                           :now-ms t'
+                                           :error "getaddrinfo EMFILE hatch-egress-proxy"}
+                                          {:type :timeout
+                                           :generation (:generation st)
+                                           :now-ms t'})
+                                     [st' effs] (sync-core/step-auto-sync st ev)
+                                     frozen-ms (- t' 10000)
+                                     should-stall? (>= frozen-ms threshold-ms)
+                                     emit-ev (first (filter #(= :emit-event (:effect %)) effs))
+                                     stall-diag (first (filter #(and (= :diagnose (:effect %))
+                                                                     (= :auto-sync-stalled (:reason %)))
+                                                               effs))
+                                     step-ok? (and (= frozen-ms (:stall-duration-ms st'))
+                                                   (if should-stall?
+                                                     (and (true? (:stalled? st'))
+                                                          (true? (get-in emit-ev [:event "stalled"]))
+                                                          (>= (long (get-in emit-ev [:event "stall_duration_ms"] 0)) threshold-ms)
+                                                          (some? stall-diag))
+                                                     (false? (:stalled? st'))))]
+                                 {:st st' :t t' :ok? (and ok? step-ok?)}))
+                             {:st st1 :t 10000 :ok? true}
+                             fail-types)]
+                  (and (:ok? final)
+                       (true? (:stalled? (:st final)))))))
+
 ;; =============================================================================
 ;; Row 10: `bitecho.lifecycle.lock-core` Model-Based Command-Sequence Invariants
 ;; =============================================================================

@@ -604,36 +604,54 @@
                              "Proxy-Authorization" auth-hdr}
                         #js {"Host" (str target-host ":" target-port)})
           settled? (atom false)
-          done! (fn [sock err]
-                  (when (compare-and-set! settled? false true)
-                    (cb sock err)))
+          eff-timeout (or timeout-ms 5000)
+          done! (fn [tls-sock err]
+                  (if (compare-and-set! settled? false true)
+                    (cb tls-sock err)
+                    ;; Late settlement race after timeout/error: destroy leaked socket immediately
+                    (when tls-sock
+                      (try (.destroy tls-sock) (catch :default _ nil)))))
           connect-req (.request node-http
                                 #js {:hostname p-host
                                      :port p-port
                                      :method "CONNECT"
                                      :path (str target-host ":" target-port)
                                      :headers req-headers
-                                     :timeout (or timeout-ms 5000)})]
+                                     :timeout eff-timeout})]
       (.on connect-req "connect"
            (fn [res sock _head]
-             (if (not= 200 (.-statusCode res))
+             (cond
+               @settled?
+               (try (.destroy sock) (catch :default _ nil))
+
+               (not= 200 (.-statusCode res))
                (do (try (.destroy sock) (catch :default _ nil))
                    (done! nil (str "proxy-connect-status-" (.-statusCode res))))
+
+               :else
                (try
                  (let [tls-sock (.connect node-tls #js {:socket sock :servername target-host})]
+                   ;; Bound TLS handshake duration so stalled proxy tunnels cannot leak FDs
+                   (.setTimeout tls-sock eff-timeout
+                                (fn []
+                                  (try (.destroy tls-sock) (catch :default _ nil))
+                                  (try (.destroy sock) (catch :default _ nil))
+                                  (done! nil "proxy-tls-timeout")))
                    ;; BIP-026 S6.3 (B11): .once error guard on proxy TLS socket
                    (.once tls-sock "error"
                           (fn [e]
+                            (try (.destroy tls-sock) (catch :default _ nil))
                             (try (.destroy sock) (catch :default _ nil))
                             (done! nil (str e))))
                    (.once tls-sock "secureConnect"
                           (fn []
+                            (try (.setTimeout tls-sock 0) (catch :default _ nil))
                             (done! tls-sock nil))))
                  (catch :default e
                    (try (.destroy sock) (catch :default _ nil))
                    (done! nil (str e)))))))
       (.on connect-req "timeout" (fn [] (try (.destroy connect-req) (catch :default _ nil)) (done! nil "proxy-connect-timeout")))
-      (.on connect-req "error" (fn [e] (done! nil (str e))))
+      (.on connect-req "error" (fn [e] (try (.destroy connect-req) (catch :default _ nil)) (done! nil (str e))))
       (.end connect-req))
     (catch :default e
       (cb nil (str e)))))
@@ -646,8 +664,12 @@
    (http-get-json! url-str nil timeout-ms cb))
   ([url-str headers timeout-ms cb]
    (let [settled? (atom false)
+         active-tls-sock (atom nil)
          done! (fn [res]
                  (when (compare-and-set! settled? false true)
+                   (when-let [^js ts @active-tls-sock]
+                     (reset! active-tls-sock nil)
+                     (try (.destroy ts) (catch :default _ nil)))
                    (cb res)))]
      (try
        (let [https? (str/starts-with? (str/lower-case url-str) "https://")
@@ -701,7 +723,11 @@
             proxy-str target-host target-port (or timeout-ms 4000)
             (fn [tls-sock err]
               (if tls-sock
-                (run-get! tls-sock)
+                (if @settled?
+                  (try (.destroy tls-sock) (catch :default _ nil))
+                  (do
+                    (reset! active-tls-sock tls-sock)
+                    (run-get! tls-sock)))
                 (done! {:error (or err "proxy-connect-failed") :status 502}))))
            (run-get! nil)))
        (catch :default e
@@ -718,11 +744,15 @@
    (let [settled? (atom false)
          total-timer (atom nil)
          active-req (atom nil)
+         active-tls-sock (atom nil)
          done! (fn [res]
                  (when (compare-and-set! settled? false true)
                    (when-let [t @total-timer]
                      (js/clearTimeout t)
                      (reset! total-timer nil))
+                   (when-let [^js ts @active-tls-sock]
+                     (reset! active-tls-sock nil)
+                     (try (.destroy ts) (catch :default _ nil)))
                    (cb res)))
          total-deadline-ms (long (or (:total-timeout-ms extra-opts) timeout-ms 30000))
          inactivity-ms (long (min 15000 (or timeout-ms 15000)))
@@ -858,7 +888,11 @@
             eff-proxy target-host target-port inactivity-ms
             (fn [tls-sock err]
               (if tls-sock
-                (run-get! tls-sock)
+                (if @settled?
+                  (try (.destroy tls-sock) (catch :default _ nil))
+                  (do
+                    (reset! active-tls-sock tls-sock)
+                    (run-get! tls-sock)))
                 (done! {:ok? false :status 502 :error (or err "proxy-connect-failed")}))))
            (run-get! nil)))
        (catch :default e
@@ -871,8 +905,12 @@
    (http-post-json! url-str json-body-str nil timeout-ms cb))
   ([url-str json-body-str headers timeout-ms cb]
    (let [settled? (atom false)
+         active-tls-sock (atom nil)
          done! (fn [res]
                  (when (compare-and-set! settled? false true)
+                   (when-let [^js ts @active-tls-sock]
+                     (reset! active-tls-sock nil)
+                     (try (.destroy ts) (catch :default _ nil)))
                    (cb res)))]
      (try
        (let [https? (str/starts-with? (str/lower-case url-str) "https://")
@@ -922,7 +960,11 @@
             proxy-str target-host target-port (or timeout-ms 5000)
             (fn [tls-sock _err]
               (if tls-sock
-                (run-post! tls-sock)
+                (if @settled?
+                  (try (.destroy tls-sock) (catch :default _ nil))
+                  (do
+                    (reset! active-tls-sock tls-sock)
+                    (run-post! tls-sock)))
                 (done! nil))))
            (run-post! nil)))
        (catch :default _
@@ -933,8 +975,12 @@
    invoking `(cb {:status int-or-nil :body str-or-nil :error str-or-nil})`."
   [url-str body headers timeout-ms cb]
   (let [settled? (atom false)
+        active-tls-sock (atom nil)
         done! (fn [res]
                 (when (compare-and-set! settled? false true)
+                  (when-let [^js ts @active-tls-sock]
+                    (reset! active-tls-sock nil)
+                    (try (.destroy ts) (catch :default _ nil)))
                   (cb res)))]
     (try
       (let [https? (str/starts-with? (str/lower-case url-str) "https://")
@@ -1016,7 +1062,11 @@
            proxy-str target-host target-port (or timeout-ms 30000)
            (fn [tls-sock err]
              (if tls-sock
-               (run-post! tls-sock)
+               (if @settled?
+                 (try (.destroy tls-sock) (catch :default _ nil))
+                 (do
+                   (reset! active-tls-sock tls-sock)
+                   (run-post! tls-sock)))
                (done! {:status nil :body nil :error (or err "proxy-connect-failed")}))))
           (run-post! nil)))
       (catch :default e
