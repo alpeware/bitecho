@@ -1249,7 +1249,7 @@
                  "bip-submit" "bip-consent" "bip-object" "bip-status"
                  "bounty-create" "bounty-settle"]
           flags #{"--state-dir" "--bootstrap" "--autonomous" "--transport" "--proxy"
-                  "--ingress-tcp-port"
+                  "--ingress-tcp-port" "--p2p-udp-port" "--stun-servers"
                   "--timeout-ms" "--callee" "--price" "--price-max" "--burn" "--home-node"
                   "--wait-open-ms"
                   "--session" "--session-id" "--text" "--payload-hex" "--receiver"

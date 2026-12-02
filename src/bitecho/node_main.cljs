@@ -13,6 +13,7 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.defense.core :as defense]
@@ -43,6 +44,7 @@
 (def ^:private node-tls (js/require "node:tls"))
 (def ^:private node-readline (js/require "node:readline"))
 (def ^:private node-crypto (js/require "node:crypto"))
+(def ^:private node-dgram (js/require "node:dgram"))
 (def ^:private node-child-process (js/require "node:child_process"))
 (def ^:private node-v8 (try (js/require "node:v8") (catch :default _ nil)))
 
@@ -1383,7 +1385,7 @@
                                 "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
                                 "--cmd-file" "--events-out" "--session-id" "--session"
                                 "--min-seq" "--min-broadcast-seq" "--min-balance"
-                                "--after-ts" "--ingress-tcp-port"
+                                "--after-ts" "--ingress-tcp-port" "--p2p-udp-port" "--stun-servers"
                                 "--trusted-dac-anchors" "--trusted-deploy-authorities" "--turn-server" "--turn-username"
                                 "--turn-password" "--turn-realm" "--sync-interval-ms"
                                 "--price" "--price-max" "--burn" "--to" "--from"
@@ -1476,6 +1478,8 @@
                      :udp)
          timeout-ms (extract-long-flag clean-args "--timeout-ms" nil)
          ingress-tcp-port (extract-long-flag clean-args "--ingress-tcp-port" nil)
+         p2p-udp-port (extract-long-flag clean-args "--p2p-udp-port" nil)
+         stun-servers (extract-flag-value clean-args "--stun-servers" nil)
          proxy-cli (extract-flag-value clean-args "--proxy" nil)
          proxy-url (resolve-proxy-url proxy-cli getenv-fn)
          pin-version (extract-flag-value clean-args "--pin-version" nil)
@@ -1589,6 +1593,8 @@
        reset-network-state? (assoc :reset-network-state? true)
        timeout-ms (assoc :timeout-ms timeout-ms)
        ingress-tcp-port (assoc :ingress-tcp-port ingress-tcp-port)
+       p2p-udp-port (assoc :p2p-udp-port p2p-udp-port)
+       stun-servers (assoc :stun-servers stun-servers)
        (seq trusted-dac-anchors) (assoc :trusted-dac-anchors trusted-dac-anchors)
        trusted-dac-anchors-spec (assoc :trusted-dac-anchors-spec trusted-dac-anchors-spec)
        (seq trusted-deploy-authorities) (assoc :trusted-deploy-authorities trusted-deploy-authorities)
@@ -4863,12 +4869,13 @@
           (attempt-dial!))))))
 
 (defn start-ingress-tcp-listener!
-  "Starts a passive RFC 4571 DTLS-over-TCP DataChannel ingress listener on `:ingress-tcp-port`
-   for direct `HTTP CONNECT` / TCP peer connections (Step 15C).
-   Returns `{:listener listener :ingress-peers-atom ingress-peers-atom :stop! (fn [] ...)}` or nil."
+  "Starts passive P2P DataChannel listeners: RFC 4571 DTLS-over-TCP when `:ingress-tcp-port` > 0
+   and direct UDP DTLS when `:p2p-udp-port` (or `:ingress-tcp-port`) > 0 (P2P scope #4/#7).
+   Returns `{:listener tcp-listener :udp-listener udp-listener :ingress-peers-atom ... :stop! (fn [] ...)}` or nil."
   [identity opts]
-  (let [port (int (or (:ingress-tcp-port opts) 0))]
-    (when (pos? port)
+  (let [tcp-port (int (or (:ingress-tcp-port opts) 0))
+        udp-port (int (or (:p2p-udp-port opts) tcp-port 0))]
+    (when (or (pos? tcp-port) (pos? udp-port))
       (let [{:keys [state-atom conn-atom event-out state-file p2p-peers-atom mdns-atom]} opts
             ingress-peers-atom (or (:ingress-peers-atom opts) (atom {}))
             peer-seq (atom 0)
@@ -5047,24 +5054,78 @@
                                                           state-atom
                                                           (:privkey-bytes identity))))))))))
                   :on-close on-close-fn})))
-            listen-opts {:port port
-                         :cert-data (:cert-data identity)
-                         :ice-creds (:ice-creds identity)
-                         :peer-ice-pwds peer-ice-pwds}
-            listener (api/listen-tcp! listen-opts {:on-connection on-conn-fn})
-            udp-listener (try
-                           (api/listen! listen-opts {:on-connection on-conn-fn})
-                           (catch :default e
-                             (when state-atom
-                               (record-conn-diagnostic! state-atom :udp-listen-failed {:port port :error (or (ex-message e) (str e))}))
-                             nil))]
+            tcp-listen-opts {:port tcp-port
+                             :cert-data (:cert-data identity)
+                             :ice-creds (:ice-creds identity)
+                             :peer-ice-pwds peer-ice-pwds}
+            udp-listen-opts {:port udp-port
+                             :cert-data (:cert-data identity)
+                             :ice-creds (:ice-creds identity)
+                             :peer-ice-pwds peer-ice-pwds}
+            listener (when (pos? tcp-port)
+                       (api/listen-tcp! tcp-listen-opts {:on-connection on-conn-fn}))
+            udp-listener (when (pos? udp-port)
+                           (try
+                             (api/listen! udp-listen-opts {:on-connection on-conn-fn})
+                             (catch :default e
+                               (when state-atom
+                                 (record-conn-diagnostic! state-atom :udp-listen-failed {:port udp-port :error (or (ex-message e) (str e))}))
+                               nil)))]
         {:listener listener
          :udp-listener udp-listener
+         :tcp-port tcp-port
+         :udp-port udp-port
          :ingress-peers-atom ingress-peers-atom
          :p2p-peers-atom p2p-peers-atom
          :stop! (fn []
-                  (try (api/close! listener) (catch :default _ nil))
+                  (when listener (try (api/close! listener) (catch :default _ nil)))
                   (when udp-listener (try (api/close! udp-listener) (catch :default _ nil))))}))))
+
+(defn probe-stun-srflx!
+  "Asynchronously probes Bitecho bootstrap STUN servers (`[{:host :port}]`) with an RFC 5389
+   Binding Request to discover a server-reflexive (`srflx`) UDP address (P2P scope #3/#7).
+   Invokes `(cb {:ok? true :ip <str> :port <int> :server <map>})` or
+   `(cb {:ok? false :error <kw>})` and emits a Rule 5 `:diagnose` counter on failure."
+  [stun-servers opts cb]
+  (let [servers (vec stun-servers)
+        timeout-ms (long (or (:timeout-ms opts) 1500))
+        state-atom (:state-atom opts)]
+    (if (empty? servers)
+      (cb {:ok? false :error :no-stun-servers})
+      (letfn [(step [idx]
+                (if (>= idx (count servers))
+                  (do
+                    (when state-atom
+                      (record-conn-diagnostic! state-atom :stun-gather-failed {:servers (count servers)}))
+                    (cb {:ok? false :error :stun-gather-failed}))
+                  (let [{:keys [host port]} (nth servers idx)
+                        tx-buf (.randomBytes node-crypto 12)
+                        tx-u8 (js/Uint8Array. (.-buffer tx-buf) (.-byteOffset tx-buf) (.-byteLength tx-buf))
+                        req-u8 (stun-proto/encode-binding-request tx-u8)
+                        req-buf (.from js/Buffer (.-buffer req-u8) (.-byteOffset req-u8) (.-byteLength req-u8))
+                        sock (.createSocket node-dgram #js {:type "udp4"})
+                        done? (atom false)
+                        timer-id (atom nil)
+                        finish! (fn [res]
+                                  (when (compare-and-set! done? false true)
+                                    (when-let [t @timer-id] (js/clearTimeout t))
+                                    (try (.close sock) (catch :default _ nil))
+                                    (if (:ok? res)
+                                      (cb (assoc res :server {:host host :port port}))
+                                      (step (inc idx)))))]
+                    (.on sock "message"
+                         (fn [msg _rinfo]
+                           (let [u8 (js/Uint8Array. (.-buffer msg) (.-byteOffset msg) (.-byteLength msg))
+                                 dec-res (stun-proto/decode-binding-response u8 tx-u8)]
+                             (when (:ok? dec-res)
+                               (finish! dec-res)))))
+                    (.on sock "error" (fn [_] (finish! {:ok? false :error :stun-socket-error})))
+                    (reset! timer-id (js/setTimeout #(finish! {:ok? false :error :stun-timeout}) timeout-ms))
+                    (try
+                      (.send sock req-buf (int port) (str host))
+                      (catch :default _
+                        (finish! {:ok? false :error :stun-send-error}))))))]
+        (step 0)))))
 
 (defn- maybe-wait-open!
   [resp sid wait-ms state-atom conn-opts relay-url emit! done-cb]
@@ -6722,10 +6783,14 @@
                    mdns-host (mdns/generate-mdns-hostname)
                    lan-ip (detect-lan-ipv4)
                    ingress-port (int (or (:ingress-tcp-port opts) 0))
-                   default-cands (if (pos? ingress-port)
-                                   [(str "tcp://" mdns-host ":" ingress-port)
-                                    (str "tcp://" lan-ip ":" ingress-port)]
-                                   [])
+                   p2p-udp-port (int (or (:p2p-udp-port opts) ingress-port 0))
+                   stun-servers (or (stun-proto/parse-stun-server-list (:stun-servers opts))
+                                    (stun-proto/extract-bootstrap-stun-servers bootstrap))
+                   default-cands (stun-proto/build-light-node-p2p-candidates
+                                  {:mdns-host mdns-host
+                                   :lan-ip lan-ip
+                                   :udp-port p2p-udp-port
+                                   :tcp-port ingress-port})
                    sync-interval-ms (max 1000 (long (or (:sync-interval-ms opts) sync-core/default-sync-interval-ms)))
                    sync-atom (atom (sync-core/init-sync-state {:interval-ms sync-interval-ms
                                                                :stall-threshold-ms (or (:stall-threshold-ms opts)
@@ -6772,6 +6837,24 @@
                                     :state-file state-file)
                    _ (reset! conn-opts-atom conn-opts)
                    ingress-listener (start-ingress-tcp-listener! identity conn-opts)
+                   _ (when (and (pos? p2p-udp-port) (seq stun-servers))
+                       (probe-stun-srflx!
+                        stun-servers
+                        {:state-atom state-atom :timeout-ms 1500}
+                        (fn [res]
+                          (when (:ok? res)
+                            (let [srflx-ip (:ip res)
+                                  srflx-port (or (:port res) p2p-udp-port)
+                                  updated-cands (stun-proto/build-light-node-p2p-candidates
+                                                 {:mdns-host mdns-host
+                                                  :lan-ip lan-ip
+                                                  :udp-port p2p-udp-port
+                                                  :srflx-ip srflx-ip
+                                                  :srflx-port srflx-port
+                                                  :tcp-port ingress-port})]
+                              (swap! state-atom assoc
+                                     :srflx-address (str srflx-ip ":" srflx-port)
+                                     :default-p2p-candidates updated-cands))))))
                    ctx {:state-atom state-atom
                         :state-root-atom state-root-atom
                         :conn-atom conn-atom

@@ -14,7 +14,9 @@
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.acme :as acme-proto]
+            [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -32,7 +34,8 @@
             [clojure.string :as str]
             [datachannel.api :as api])
   (:import [java.io File]
-           [java.net URI]
+           [java.net DatagramPacket DatagramSocket InetAddress SocketException URI]
+           [java.util Arrays]
            [java.net.http HttpRequest HttpResponse$BodyHandlers]
            [java.nio.charset StandardCharsets]
            [java.nio.file CopyOption Files OpenOption StandardCopyOption]
@@ -2064,3 +2067,74 @@
                            :now-ms (System/currentTimeMillis)})))
     {:deleted (mapv :id selected)
      :count (count selected)}))
+
+(defn start-stun-server!
+  "Starts an RFC 5389 UDP STUN Binding responder on `(:bind-ip opts \"0.0.0.0\")` and
+   `(:port opts stun-proto/default-stun-port)`. Delegates every datagram purely to
+   `bitecho.core.protocol.stun/handle-stun-binding-request` and emits Rule 5 `:diagnose`
+   callbacks for malformed requests or I/O errors.
+   Returns `{:udp-port <int> :socket <DatagramSocket> :stop! (fn [] ...)}`."
+  ([] (start-stun-server! {}))
+  ([opts]
+   (let [bind-ip (or (:bind-ip opts) "0.0.0.0")
+         port (int (or (:port opts) stun-proto/default-stun-port))
+         diagnose-fn (:diagnose-fn opts)
+         limiter-atom (atom (dns-proto/init-limiter {:capacity (double (or (:rate-capacity opts) 40.0))
+                                                     :refill-per-sec (double (or (:rate-refill-per-sec opts) 20.0))}))
+         sock (DatagramSocket. port (InetAddress/getByName bind-ip))
+         bound-port (.getLocalPort sock)
+         running? (AtomicBoolean. true)
+         worker (doto (Thread.
+                       ^Runnable
+                       (fn []
+                         (let [buf (byte-array 1500)]
+                           (while (.get running?)
+                             (try
+                               (let [pkt (DatagramPacket. buf (alength buf))]
+                                 (.receive sock pkt)
+                                 (let [req-bytes (Arrays/copyOf buf (.getLength pkt))
+                                       peer-ip (.getHostAddress (.getAddress pkt))
+                                       peer-port (.getPort pkt)
+                                       subnet-key (dns-proto/ip->subnet-key peer-ip)
+                                       now-ms (System/currentTimeMillis)
+                                       [old-lim _] (swap-vals! limiter-atom
+                                                               (fn [st]
+                                                                 (:state (dns-proto/check-and-consume st subnet-key 1.0 now-ms))))
+                                       allowed? (:allowed? (dns-proto/check-and-consume old-lim subnet-key 1.0 now-ms))]
+                                   (if-not allowed?
+                                     (when diagnose-fn
+                                       (try
+                                         (diagnose-fn {:effect :diagnose
+                                                       :reason :stun-rate-limited
+                                                       :detail subnet-key})
+                                         (catch Exception _ nil)))
+                                     (let [res (stun-proto/handle-stun-binding-request
+                                                req-bytes {:ip peer-ip :port peer-port})]
+                                       (if (:ok? res)
+                                         (let [^bytes resp-bytes (:response res)
+                                               resp-pkt (DatagramPacket. resp-bytes
+                                                                         (alength resp-bytes)
+                                                                         (.getAddress pkt)
+                                                                         peer-port)]
+                                           (.send sock resp-pkt))
+                                         (when diagnose-fn
+                                           (doseq [eff (:effects res)]
+                                             (try (diagnose-fn eff) (catch Exception _ nil)))))))))
+                               (catch SocketException _
+                                 nil)
+                               (catch Exception e
+                                 (when (and (.get running?) diagnose-fn)
+                                   (try
+                                     (diagnose-fn {:effect :diagnose
+                                                   :reason :stun-server-io-error
+                                                   :message (.getMessage e)})
+                                     (catch Exception _ nil))))))))
+                       "bitecho-stun-udp-server")
+                  (.setDaemon true))]
+     (.start worker)
+     {:udp-port bound-port
+      :socket sock
+      :stop! (fn []
+               (when (.compareAndSet running? true false)
+                 (try (.close sock) (catch Exception _ nil))
+                 (try (.join worker 1000) (catch Exception _ nil))))})))

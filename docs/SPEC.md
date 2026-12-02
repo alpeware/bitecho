@@ -277,6 +277,13 @@ To avoid dual-dial race conditions, ICE candidate collisions, and asymmetric sta
 1. **Background Lease Renewal:** `upnp/start-upnp-renewal-loop!` starts a daemon thread periodically renewing router port mappings for `:ingress-tcp-port` and `:agent-port`.
 2. **SSDP Gateway Re-Discovery & Fail-Closed Diagnostics:** If gateway mapping fails or times out, the renewal loop attempts re-discovery and emits counted `:diagnose` effects per Rule 5. Clean termination via `upnp/stop-upnp-renewal-loop!` is wired into node shutdown.
 
+### 8.4 Home-Node vs Light-Node P2P Taxonomy & Bootstrap STUN (`bitecho.core.protocol.stun`)
+1. **Node Role Capability Split (`stun/node-role-capabilities`):**
+   - **Home / Full Node (`:home-node`):** Hosts an HTTPS ingress relay (`:host-ingress-relay`), manages UPnP IGD port mappings (`:upnp-port-mapping`), terminates ACME TLS (`:acme-tls`), and answers RFC 5389 STUN Binding Requests (`:stun-responder`), in addition to all client capabilities.
+   - **Light Node (`:light-node`):** Connects via an ingress relay (`:connect-ingress-relay`), establishes direct UDP/mDNS P2P DataChannels (`:direct-udp-p2p`, `:mdns-lan-p2p`), and gathers STUN server-reflexive (`srflx`) UDP candidates (`:stun-srflx-gather`). Light nodes do **not** host ingress relays or manage UPnP port mappings.
+2. **Bootstrap RFC 5389 STUN Responder (`UDP 3478`):** Bitecho bootstrap/infra/validator nodes expose a rate-limited UDP STUN Binding responder (`bitecho.core.protocol.stun/handle-stun-binding-request`) returning `XOR-MAPPED-ADDRESS` (`0x0020`) for IPv4/IPv6 peers and emitting Rule 5 `:diagnose` counters (`:stun-invalid-request`, `:stun-rate-limited`) on invalid/excessive packets.
+3. **Light-Node Direct UDP P2P & STUN `srflx` Gathering:** `light-node serve` accepts `--p2p-udp-port <port>` and `--stun-servers <host:port,...>` (defaulting to bootstrap nodes on `UDP 3478`), binds a passive UDP P2P DataChannel listener, probes STUN for `srflx` candidates (`:stun-gather-failed` diagnostic on failure), and populates `default_p2p_candidates` via `stun/build-light-node-p2p-candidates` in strict priority order (`udp://` mDNS -> `udp://` LAN -> `udp://` srflx -> `tcp://` -> `https://`).
+
 ---
 
 ## 9. Milestone D26: BIP-000 Charter, Parallel Track Foundation, & Remediation (`v0.23.4`)

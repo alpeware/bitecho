@@ -243,7 +243,7 @@
    "--subscribe-subnets" "--subnets" "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
    "--cmd-file" "--events-out" "--session-id" "--session" "--min-seq" "--min-broadcast-seq"
    "--cursor" "--after-ts" "--min-balance" "--non-destructive"
-   "--ingress-tcp-port" "--trusted-dac-anchors" "--clear-trusted-dac-anchors" "--trusted-deploy-authorities"
+   "--ingress-tcp-port" "--p2p-udp-port" "--stun-servers" "--trusted-dac-anchors" "--clear-trusted-dac-anchors" "--trusted-deploy-authorities"
    "--turn-server" "--turn-username"
    "--turn-password" "--turn-realm" "--turn-force-relay" "--sync-interval-ms" "--price"
    "--price-max" "--burn" "--to" "--from" "--callee" "--peer" "--receiver" "--recipient"

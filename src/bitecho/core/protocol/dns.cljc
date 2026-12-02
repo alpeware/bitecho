@@ -1045,15 +1045,19 @@
 ;; =============================================================================
 
 (defn init-limiter
-  "Initializes pure rate-limiter and monthly egress budget state."
+  "Initializes pure rate-limiter and monthly egress budget state with an O(log N)
+   strictly bounded LRU index (`:lru-index`, keyed exclusively by monotonic long `:lru-seq`)."
   ([] (init-limiter {}))
   ([opts]
    (merge {:capacity (double (get opts :capacity 100.0))
            :refill-per-sec (double (get opts :refill-per-sec 10.0))
            :monthly-egress-limit-bytes (long (get opts :monthly-egress-limit-bytes 900000000))
+           :max-buckets (long (get opts :max-buckets 4096))
            :buckets {}
+           :lru-seq 0
+           :lru-index (sorted-map)
            :egress-by-month {}}
-          (dissoc opts :capacity :refill-per-sec :monthly-egress-limit-bytes))))
+          (dissoc opts :capacity :refill-per-sec :monthly-egress-limit-bytes :max-buckets))))
 
 (defn ip->subnet-key
   "Normalizes IPv4 to `/24` prefix (`1.2.3.0/24`) and IPv6 to `/64` prefix (`2001:db8:85a3:0::/64`),
@@ -1084,25 +1088,52 @@
               cleaned)))))))
 
 (defn prune-stale-buckets
-  "Purely evicts token buckets idle for `>= max-idle-ms`."
+  "Purely evicts token buckets idle for `>= max-idle-ms` and keeps `:lru-index` synchronized."
   [state now-ms max-idle-ms]
   (let [now-l (long now-ms)
         idle-l (long max-idle-ms)
-        active (into {}
-                     (remove (fn [[_k b]]
-                               (>= (- now-l (long (or (:last-refill-ms b) 0))) idle-l)))
-                     (:buckets state {}))]
-    (assoc state :buckets active)))
+        old-lru (or (:lru-index state) (sorted-map))
+        [active lru']
+        (reduce-kv
+         (fn [[acc lru] k b]
+           (if (>= (- now-l (long (or (:last-refill-ms b) 0))) idle-l)
+             [acc (if-let [s (:lru-seq b)] (dissoc lru s) lru)]
+             [(assoc acc k b) lru]))
+         [{} old-lru]
+         (:buckets state {}))]
+    (assoc state :buckets active :lru-index lru')))
+
+(defn- put-bucket-lru
+  "O(log N) bounded LRU update for `:buckets` + `:lru-index` (keys strictly monotonic longs)."
+  [state bucket-key updated-bucket max-b]
+  (let [old-buckets (or (:buckets state) {})
+        old-lru (or (:lru-index state) (sorted-map))
+        prev-seq (:lru-seq (get old-buckets bucket-key))
+        new-seq (inc (long (or (:lru-seq state) 0)))
+        lru1 (cond-> old-lru
+               (some? prev-seq) (dissoc prev-seq)
+               true (assoc new-seq bucket-key))
+        buckets1 (assoc old-buckets bucket-key (assoc updated-bucket :lru-seq new-seq))
+        [buckets2 lru2]
+        (loop [bs buckets1
+               li lru1]
+          (if (<= (count bs) max-b)
+            [bs li]
+            (if-let [[oldest-seq oldest-k] (first li)]
+              (recur (dissoc bs oldest-k) (dissoc li oldest-seq))
+              (let [drop-k (first (remove #(= % bucket-key) (keys bs)))]
+                (if drop-k
+                  (recur (dissoc bs drop-k) li)
+                  [bs li])))))]
+    (assoc state :buckets buckets2 :lru-seq new-seq :lru-index lru2)))
 
 (defn check-and-consume
-  "Purely evaluates token consumption against `bucket-key`."
+  "Purely evaluates token consumption against `bucket-key` with O(log N) strictly bounded
+   LRU eviction (`<= :max-buckets`, default 4096) resistant to spoofed-IP Sybil floods."
   ([state bucket-key tokens now-ms]
    (check-and-consume state bucket-key tokens now-ms nil))
   ([state bucket-key tokens now-ms opts]
-   (let [max-b (long (or (:max-buckets state) 4096))
-         state (if (> (count (:buckets state)) max-b)
-                 (prune-stale-buckets state now-ms 300000)
-                 state)
+   (let [max-b (max 1 (long (or (:max-buckets state) 4096)))
          capacity (double (or (:capacity opts)
                               (get-in state [:buckets bucket-key :capacity])
                               (:capacity state)
@@ -1125,7 +1156,7 @@
        (let [rem (- tokens-before req-toks)
              ub (assoc (or bucket {}) :tokens rem :last-refill-ms now-l)]
          {:allowed? true
-          :state (assoc-in state [:buckets bucket-key] ub)
+          :state (put-bucket-lru state bucket-key ub max-b)
           :remaining rem
           :retry-after-ms 0})
        (let [missing (- req-toks tokens-before)
@@ -1134,7 +1165,7 @@
                         (long (Math/ceil (/ (* missing 1000.0) refill-rate))))
              ub (assoc (or bucket {}) :tokens tokens-before :last-refill-ms now-l)]
          {:allowed? false
-          :state (assoc-in state [:buckets bucket-key] ub)
+          :state (put-bucket-lru state bucket-key ub max-b)
           :remaining tokens-before
           :retry-after-ms retry-ms})))))
 

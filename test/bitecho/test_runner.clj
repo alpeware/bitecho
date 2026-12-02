@@ -57,6 +57,7 @@
             [bitecho.d65-d3-d4-preeval-and-vault-ctl-test]
             [bitecho.d66-d2-pointer-readthrough-test]
             [bitecho.d67-p2p-transport-routing-redial-test]
+            [bitecho.d68-p2p-stun-udp-and-taxonomy-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]

@@ -506,6 +506,8 @@ REMOTE_ID
         :contact-email "mailto:admin@${DOMAIN}"
         :renew-before-days 30
         :domains ["${DOMAIN}" "ns1.${DOMAIN}" "ns2.${DOMAIN}" "ns3.${DOMAIN}"]}
+ :stun {:enabled? true
+        :port 3478}
  :dns {:enabled? true
        :bind-ip "0.0.0.0"
        :port 53

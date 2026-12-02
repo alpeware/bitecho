@@ -282,7 +282,7 @@ cmd_init() {
     echo "--> Configuring firewall rules in ${proj}..."
     ensure_firewall_rule "$proj" "bitecho-ssh" "tcp:22" "0.0.0.0/0" "bitecho"
     ensure_firewall_rule "$proj" "bitecho-cluster" "udp:5000-5008" "$cluster_ranges" "bitecho"
-    ensure_firewall_rule "$proj" "bitecho-agent" "udp:5010,tcp:5010" "0.0.0.0/0" "bitecho"
+    ensure_firewall_rule "$proj" "bitecho-agent" "udp:5010,tcp:5010,udp:3478" "0.0.0.0/0" "bitecho"
   done
 
   # 5. Create e2-micro VM instances
@@ -864,6 +864,7 @@ $(printf "%b" "${agent_ledger_lines}")}
  :cluster {:port 5000
            :agent-port 5010
            :agent-tcp-port 5010
+           :stun-port 3478
            :listen-agents? ${LISTEN_AGENTS:-false}
            :validators [${validators_edn}]
            :mesh-nodes {"${PUBKEY[node1]}" 1.0 "${PUBKEY[node2]}" 1.0 "${PUBKEY[node3]}" 1.0 "${PUBKEY[ns1]}" 1.0 "${PUBKEY[ns2]}" 1.0 "${PUBKEY[ns3]}" 1.0}
