@@ -24,7 +24,8 @@ mkdir -p target/bundle-verify
 # 2. Compile bitecho.browser-main into dist/bitecho-browser.js (:optimizations :advanced)
 echo "Compiling bitecho.browser-main via ClojureScript (:optimizations :advanced)..."
 # shellcheck disable=SC2086
-clojure ${BITECHO_CLJ_OPTS:-} -M:build-browser -e '
+SORTED_CP="$("${SCRIPT_DIR}/lib/sorted-classpath.sh" ${BITECHO_CLJ_OPTS:-} -M:build-browser)"
+java -cp "${SORTED_CP}" clojure.main -e '
 (require (quote [cljs.build.api :as b]))
 (b/build (b/inputs "src")
          {:main (quote bitecho.browser-main)
@@ -1228,8 +1229,7 @@ cp dist/legacy.js.sri resources/public/legacy.js.sri
 
 # 5. Verify build reproducibility across consecutive runs
 echo "Verifying build reproducibility (consecutive build comparison)..."
-# shellcheck disable=SC2086
-clojure ${BITECHO_CLJ_OPTS:-} -M:build-browser -e '
+java -cp "${SORTED_CP}" clojure.main -e '
 (require (quote [cljs.build.api :as b]))
 (b/build (b/inputs "src")
          {:main (quote bitecho.browser-main)

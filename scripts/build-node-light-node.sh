@@ -18,8 +18,11 @@ echo "Working directory: ${ROOT_DIR}"
 mkdir -p dist
 rm -rf target/cljs-node target/cljs-nod2
 
+# shellcheck disable=SC2086
+SORTED_CP="$("${SCRIPT_DIR}/lib/sorted-classpath.sh" ${BITECHO_CLJ_OPTS:-} -M:build-browser)"
+
 echo "Compiling bitecho.node-main via ClojureScript (:target :nodejs, :optimizations :advanced)..."
-clojure -M:build-browser -e '
+java -cp "${SORTED_CP}" clojure.main -e '
 (require (quote [cljs.build.api :as b]))
 (b/build (b/inputs "src")
          {:main (quote bitecho.node-main)
@@ -89,7 +92,7 @@ chmod +x "$bundle_file"
 normalize_bundle "dist/bitecho-light-node.cjs"
 
 echo "Verifying deterministic reproducibility via second build..."
-clojure -M:build-browser -e '
+java -cp "${SORTED_CP}" clojure.main -e '
 (require (quote [cljs.build.api :as b]))
 (b/build (b/inputs "src")
          {:main (quote bitecho.node-main)
