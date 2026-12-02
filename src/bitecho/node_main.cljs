@@ -15,6 +15,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -3419,6 +3420,13 @@
           (when event-out
             (event-out {"event" "connection-failed" "connected" false "error" err})))))))
 
+(defn- node-transport-ip
+  [dc-node]
+  (defense/extract-transport-ip
+   (or (when-let [ra (:remote-addr dc-node)]
+         (if (satisfies? IDeref ra) @ra ra))
+       (:routing-key dc-node))))
+
 (defn make-client-callbacks
   "Creates callback handlers for Node.js DataChannel connection."
   [client-node channel-id settle-fn! send-fn-atom ctx]
@@ -3448,7 +3456,10 @@
                          (when-not (try-dispatch-mesh-chunk-res! payload state-atom event-out)
                            (when state-atom
                              (let [st @state-atom
-                                   res (light-core/handle-wire-payload st payload (:privkey-bytes identity))
+                                   res (light-core/handle-wire-payload
+                                        st payload (:privkey-bytes identity)
+                                        {:transport-ip (node-transport-ip client-node)
+                                         :now-ms (.now js/Date)})
                                    next-st (if (and state-file (seq (:cache-effects res)))
                                              (execute-cache-effects! state-file (:state res) (:cache-effects res) {:state-atom state-atom})
                                              (:state res))]
@@ -4621,7 +4632,13 @@
                                                            (when-let [payload (:payload evt)]
                                                              (when state-atom
                                                                (let [st @state-atom
-                                                                     res (light-core/handle-wire-payload st payload privkey-bytes)]
+                                                                     res (light-core/handle-wire-payload
+                                                                          st payload privkey-bytes
+                                                                          {:transport-ip (defense/extract-transport-ip
+                                                                                          (or (when-let [ra (:remote-addr client-node)]
+                                                                                                (if (satisfies? IDeref ra) @ra ra))
+                                                                                              host))
+                                                                           :now-ms (.now js/Date)})]
                                                                  (reset! state-atom (:state res))
                                                                  (when state-file (try (save-light-state-async! state-file (:state res)) (catch :default _ nil)))
                                                                  (when (seq (:stdout-events res))
@@ -4675,7 +4692,10 @@
                                                                              (get item :envelope_hex) (get item :envelope))
                                                                  wire-bytes (when env-raw (try (fressian/hex->bytes (str env-raw)) (catch :default _ nil)))]
                                                              (when (and wire-bytes state-atom)
-                                                               (let [r (light-core/handle-wire-payload @state-atom wire-bytes privkey-bytes)]
+                                                               (let [r (light-core/handle-wire-payload
+                                                                        @state-atom wire-bytes privkey-bytes
+                                                                        {:transport-ip (str "relay:" @relay-base-url-atom)
+                                                                         :now-ms (.now js/Date)})]
                                                                  (reset! state-atom (:state r))
                                                                  (when state-file (try (save-light-state-async! state-file (:state r)) (catch :default _ nil)))
                                                                  (when emit-event! (doseq [ev (:stdout-events r)] (emit-event! ev)))
@@ -4862,7 +4882,10 @@
                               (let [st @state-atom
                                     st-rej (+ (long (or (get-in st [:diagnostics :p2p-signaling-rejected]) 0))
                                               (long (or (get-in st [:diagnostics :broadcast-rejected]) 0)))
-                                    res (light-core/handle-wire-payload st payload (:privkey-bytes identity))
+                                    res (light-core/handle-wire-payload
+                                         st payload (:privkey-bytes identity)
+                                         {:transport-ip (node-transport-ip peer-node)
+                                          :now-ms (.now js/Date)})
                                     new-st (if (and state-file (seq (:cache-effects res)))
                                              (execute-cache-effects! state-file (:state res) (:cache-effects res) {:state-atom state-atom})
                                              (:state res))
@@ -6766,7 +6789,10 @@
                                                               (try (basalt/hex->bytes (str env-raw)) (catch :default _ nil)))]
                                              (when wire-bytes
                                                (let [st @state-atom
-                                                     r (light-core/handle-wire-payload st wire-bytes (:privkey-bytes identity))
+                                                     r (light-core/handle-wire-payload
+                                                        st wire-bytes (:privkey-bytes identity)
+                                                        {:transport-ip (str "relay:" (or (get-in st [:relay-url]) "http-relay"))
+                                                         :now-ms (.now js/Date)})
                                                      next-st (if (and state-file (seq (:cache-effects r)))
                                                                (execute-cache-effects! state-file (:state r) (:cache-effects r) {:state-atom state-atom})
                                                                (:state r))]
@@ -6950,7 +6976,10 @@
                              (get item :envelope_hex) (get item :envelope))
                  wire-bytes (when env-raw (try (basalt/hex->bytes (str env-raw)) (catch :default _ nil)))]
              (when wire-bytes
-               (let [r (light-core/handle-wire-payload @state-atom wire-bytes priv-bytes)
+               (let [r (light-core/handle-wire-payload
+                        @state-atom wire-bytes priv-bytes
+                        {:transport-ip (str "relay:" (or (:relay-url opts) "http-relay"))
+                         :now-ms (.now js/Date)})
                      next-st (if (and state-file (seq (:cache-effects r)))
                                (execute-cache-effects! state-file (:state r) (:cache-effects r) {:state-atom state-atom})
                                (:state r))]

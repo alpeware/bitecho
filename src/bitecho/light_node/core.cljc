@@ -9556,14 +9556,16 @@
                    (sender-has-open-session? state norm-sender-hint))
            t-class (or (:traffic-class opts-map)
                        (if auth? :zero-burn-relay-authenticated :zero-burn-relay-unanchored))
-           src-ip (or (:source-ip opts-map)
-                      (:transport-ip opts-map)
-                      (:remote-addr opts-map)
-                      (:source-ip msg)
-                      (:transport-ip msg)
-                      (:remote-addr msg)
-                      (when norm-sender-hint (str "peer:" norm-sender-hint))
-                      "unknown-peer")
+           raw-src-ip (or (:transport-ip opts-map)
+                          (:source-ip opts-map)
+                          (:remote-addr opts-map)
+                          (:source-ip msg)
+                          (:transport-ip msg)
+                          (:remote-addr msg))
+           src-ip (if (and raw-src-ip (not= "unknown-transport" (defense/extract-transport-ip raw-src-ip)))
+                    (defense/extract-transport-ip raw-src-ip)
+                    (or (when norm-sender-hint (str "peer:" norm-sender-hint))
+                        "unknown-peer"))
            raw-len (long (or (:raw-bytes-len opts-map) (:raw-bytes-len msg) (count (pr-str msg))))
            now-ms (long (or (:now-ms opts-map) (:now-ms state) 0))
            active-legs (long (or (:active-relay-legs opts-map)
@@ -9673,10 +9675,6 @@
           :net-envelopes []
           :stdout-events [diag-evt]})))))
 
-(defn- handle-wire-p2p-hub-relay
-  [state msg privkey-bytes]
-  (handle-wire-p2p-hub-relay-guarded state msg privkey-bytes nil))
-
 (defn- verify-p2p-link-bind-msg
   "Verifies a `:p2p-link-bind` wire message signature (`bitecho-p2p-link-bind-v1|<norm-sender>|<sid>`)."
   [msg]
@@ -9705,9 +9703,12 @@
    (`:connected? true`, `:zero-burn? true`) only if defense allows, the signature is valid,
    and `:sender` matches the open session's `:peer`."
   ([state msg]
-   (handle-wire-p2p-link-bind state msg nil))
+   (handle-wire-p2p-link-bind state msg nil nil))
   ([state msg privkey-bytes]
-   (let [sid (or (:session-id msg) (get msg "session_id"))
+   (handle-wire-p2p-link-bind state msg privkey-bytes nil))
+  ([state msg privkey-bytes opts]
+   (let [opts-map (or opts {})
+         sid (or (:session-id msg) (get msg "session_id"))
          raw-sender (or (:sender msg) (get msg "sender"))
          norm-sender (when (and (string? raw-sender) (valid-pubkey-hex? raw-sender))
                        (normalize-pubkey-hex raw-sender))
@@ -9719,12 +9720,17 @@
                                            (= norm-sender expected-peer)))
          valid? (and known-session-peer? (verify-p2p-link-bind-msg msg))
          def-st (or (:defense state) (defense/init-defense-state))
-         src-id (or (:source-ip msg)
-                    (:transport-ip msg)
-                    (when norm-sender (str "peer:" norm-sender))
-                    "unknown-peer")
+         raw-src-ip (or (:transport-ip opts-map)
+                        (:source-ip opts-map)
+                        (:remote-addr opts-map)
+                        (:source-ip msg)
+                        (:transport-ip msg))
+         src-id (if (and raw-src-ip (not= "unknown-transport" (defense/extract-transport-ip raw-src-ip)))
+                  (defense/extract-transport-ip raw-src-ip)
+                  (or (when norm-sender (str "peer:" norm-sender))
+                      "unknown-peer"))
          t-class (if known-session-peer? :p2p-session :zero-burn-relay-unanchored)
-         now-ms (long (or (:now-ms msg) (:now-ms state) 0))
+         now-ms (long (or (:now-ms opts-map) (:now-ms msg) (:now-ms state) 0))
          [st-def dec-def effs-def] (defense/evaluate-request
                                     def-st
                                     {:source-id src-id
@@ -10461,245 +10467,259 @@
 
 (defn handle-wire-payload
   "Processes an incoming network event or raw payload. Enforces wire protocol version compatibility,
-   2-epoch skew tolerance, and anti-replay protections before dispatching to message-specific reducers."
-  [state raw-payload-or-event privkey-bytes]
-  (let [msg (unwrap-wire-message raw-payload-or-event)]
-    (if-not (map? msg)
-      {:state state :net-envelopes [] :stdout-events []}
-      (let [v-chk (check-wire-version-compatibility msg)]
-        (if-not (:ok? v-chk)
-          (let [unsupported-ver (:version v-chk)
-                err-msg (:error v-chk)
-                new-state (-> state
-                              (update-in [:wire-version-diagnostics :unsupported-dropped] (fnil inc 0))
-                              (assoc-in [:wire-version-diagnostics :last-unsupported-version] unsupported-ver)
-                              (assoc-in [:wire-version-diagnostics :last-error] err-msg))
-                diag-event {"event" "wire-version-rejected"
-                            "error" err-msg
-                            "version" unsupported-ver
-                            "min_supported" min-supported-wire-version
-                            "max_supported" max-supported-wire-version}]
-            {:state new-state
-             :response {"ok" false "error" err-msg "version" unsupported-ver}
-             :net-envelopes []
-             :stdout-events [diag-event]})
-          (let [f-chk (check-wire-format-compatibility msg)]
-            (if-not (:ok? f-chk)
-              (let [unsupported-fmt (:wire-format f-chk)
-                    err-msg (:error f-chk)
-                    new-state (-> state
-                                  (update-in [:wire-version-diagnostics :unsupported-format-dropped] (fnil inc 0))
-                                  (assoc-in [:wire-version-diagnostics :last-unsupported-format] unsupported-fmt)
-                                  (assoc-in [:wire-version-diagnostics :last-error] err-msg))
-                    diag-event {"event" "wire-format-rejected"
-                                "error" err-msg
-                                "wire_format" unsupported-fmt
-                                "supported_formats" ["fressian-v1" "legacy-nippy"]}]
-                {:state new-state
-                 :response {"ok" false "error" err-msg "wire_format" unsupported-fmt}
-                 :net-envelopes []
-                 :stdout-events [diag-event]})
-              (let [expected-subnet (str (or (:subnet-id state) "global"))
-                    active-net-uri (or (:network-uri state)
-                                       (config/resolve-network-uri (:bootstrap state))
-                                       (when (contains? (set (vals config/network-uris)) expected-subnet)
-                                         expected-subnet)
-                                       "devnet.bitecho.org")
-                    outer-subnet (when-let [s (when (map? raw-payload-or-event)
-                                                (or (:subnet-id raw-payload-or-event)
-                                                    (get raw-payload-or-event "subnet-id")
-                                                    (get raw-payload-or-event "subnet_id")))]
-                                   (str s))
-                    inner-subnet (when (map? msg)
-                                   (when-let [s (or (:subnet-id msg)
-                                                    (get msg "subnet-id")
-                                                    (get msg "subnet_id"))]
-                                     (str s)))
-                    msg-type (keyword (or (:bitecho/type msg)
-                                          (:type msg)
-                                          (when (or (:transfer msg) (get msg "transfer")) :transfer)
-                                          (when (or (:validator-pubkey msg) (get msg "validator_pubkey")) :chain-state-snapshot)))
-                    storage-or-cap? (or (= msg-type :sync-pointer)
-                                        (= msg-type :storage-replicate)
-                                        (= msg-type :artifact-replicate)
-                                        (= msg-type :replicate-pointer)
-                                        (= msg-type :capability-replicate)
-                                        (= msg-type :governance-replicate)
-                                        (= msg-type :transfer)
-                                        (= msg-type :p2p-link-bind)
-                                        (= msg-type :chain-state-snapshot))
-                    eff-inner (or inner-subnet outer-subnet "global")
-                    sub-set (effective-subscribed-subnets state)
-                    sub-wildcard? (contains? sub-set "*")
-                    admitted-subnet? (fn [s]
-                                       (or sub-wildcard?
-                                           (contains? sub-set s)
-                                           (boolean (some #(config/equivalent-subnet-id? s % active-net-uri) sub-set))))
-                    sub-bcast? (when (= msg-type :p2p-broadcast)
-                                 (admitted-subnet? eff-inner))
-                    unsolicited-direct? (contains? #{:channel-offer :rendezvous-offer-header} msg-type)
-                    eff-direct-sub (or inner-subnet (when (not= outer-subnet "*") outer-subnet))
-                    spoofed-direct? (and (not storage-or-cap?)
-                                         (not= msg-type :p2p-broadcast)
-                                         (not sub-wildcard?)
-                                         (or (= inner-subnet "*")
-                                             (and (nil? inner-subnet) (= outer-subnet "*"))
-                                             (and unsolicited-direct?
-                                                  (nil? outer-subnet)
-                                                  (nil? inner-subnet)
-                                                  (not= expected-subnet "global"))))
-                    subnet-mismatch? (or (and outer-subnet inner-subnet (not= outer-subnet "*") (not= inner-subnet "*")
-                                              (not (config/equivalent-subnet-id? outer-subnet inner-subnet active-net-uri)))
-                                         spoofed-direct?
-                                         (if (= msg-type :p2p-broadcast)
-                                           (not sub-bcast?)
-                                           (and (not storage-or-cap?)
-                                                (some? eff-direct-sub)
-                                                (not (admitted-subnet? eff-direct-sub)))))]
-                (if subnet-mismatch?
-                  (let [eff-subnet (or outer-subnet inner-subnet "unknown")
-                        new-state (-> state
-                                      (update :subnet-mismatch-dropped (fnil inc 0))
-                                      (update-in [:diagnostics :subnet-mismatch-dropped] (fnil inc 0))
-                                      (update-in [:wire-version-diagnostics :subnet-mismatch-dropped] (fnil inc 0))
-                                      (record-suppression :subnet-mismatch))
-                        diag-event {"event" "subnet-mismatch-dropped"
-                                    "error" "subnet-mismatch"
-                                    "outer_subnet" outer-subnet
-                                    "inner_subnet" inner-subnet
-                                    "event_subnet" eff-subnet
-                                    "node_subnet" expected-subnet}]
-                    {:state new-state
-                     :response {"ok" false "error" "subnet-mismatch" "subnet" eff-subnet}
-                     :net-envelopes []
-                     :stdout-events [diag-event]})
-                  (let [msg-type (keyword (or (:bitecho/type msg)
-                                              (:type msg)
-                                              (when (or (:transfer msg) (get msg "transfer")) :transfer)
-                                              (when (or (:validator-pubkey msg) (get msg "validator_pubkey")) :chain-state-snapshot)))
-                        msg-epoch (when (integer? (:epoch msg)) (long (:epoch msg)))
-                        target-sid (or (:session-id msg) (get msg "session_id"))
-                        sess-epoch (when target-sid
-                                     (let [ep (get-in state [:sessions target-sid :epoch])]
-                                       (when (integer? ep)
-                                         (long ep))))
-                        open-session? (and (contains? #{:sealed-message :session-ack :p2p-offer :p2p-answer :p2p-link-bind} msg-type)
-                                           (some? target-sid)
-                                           (= "open" (get-in state [:sessions target-sid :state])))
-                        pending-offer-reply? (or (and (= msg-type :rendezvous-ack-voucher)
-                                                      (some? (:offer-hash msg))
-                                                      (contains? (:outbound-rendezvous state) (:offer-hash msg)))
-                                                 (and (= msg-type :rendezvous-reveal)
-                                                      (some? (:offer-hash msg))
-                                                      (contains? (:pending-rendezvous-accepts state) (:offer-hash msg)))
-                                                 (and (= msg-type :channel-accept)
-                                                      (some? target-sid)
-                                                      (= "offered" (get-in state [:sessions target-sid :state]))))
-                        unicast-types #{:channel-offer :rendezvous-offer-header :channel-accept
-                                        :rendezvous-ack-voucher :rendezvous-reveal :sealed-message
-                                        :session-ack :p2p-offer :p2p-answer}
-                        target-recip (when (contains? unicast-types msg-type)
-                                       (case msg-type
-                                         (:channel-offer :rendezvous-offer-header :rendezvous-reveal)
-                                         (or (:callee msg) (get msg "callee"))
-                                         (:channel-accept :rendezvous-ack-voucher)
-                                         (or (:caller msg) (get msg "caller"))
-                                         (:sealed-message :session-ack :p2p-answer)
-                                         (or (:recipient msg) (get msg "recipient"))
-                                         :p2p-offer
-                                         (or (:recipient msg) (get msg "recipient") (:callee msg) (get msg "callee"))
-                                         nil))
-                        foreign-unicast? (and target-recip
-                                              (:pubkey state)
-                                              (not= (normalize-pubkey-hex target-recip)
-                                                    (normalize-pubkey-hex (:pubkey state))))
-                        ref-epoch (if (or (:epoch-initialized? state)
-                                          (and (integer? (:epoch state)) (pos? (long (:epoch state)))))
-                                    (:epoch state)
-                                    (or sess-epoch msg-epoch))
-                        max-skew (max 1 (long (or (:max-epoch-skew state) 15)))
-                        skew-exceeded? (and (not open-session?)
-                                            (not pending-offer-reply?)
-                                            (not (contains? #{:chain-state-snapshot
-                                                              :query-chain-state
-                                                              :p2p-link-bind
-                                                              :p2p-hub-relay
-                                                              :p2p-broadcast
-                                                              :sync-pointer
-                                                              :storage-replicate
-                                                              :artifact-replicate
-                                                              :replicate-pointer
-                                                              :capability-replicate
-                                                              :governance-replicate}
-                                                            msg-type))
-                                            msg-epoch ref-epoch
-                                            (> (math-abs (- msg-epoch (long ref-epoch))) max-skew))]
-                    (if foreign-unicast?
-                      {:state (-> state
-                                  (update-in [:diagnostics :foreign-unicast-dropped] (fnil inc 0))
-                                  (record-suppression :foreign-unicast))
-                       :net-envelopes []
-                       :stdout-events []}
-                      (if skew-exceeded?
-                        (let [p2p-sig? (contains? #{:p2p-offer :p2p-answer} msg-type)
-                              sid (or target-sid (:offer-hash msg) (get msg "offer_hash"))
-                              caller-pub (or (:caller msg) (:sender msg) (get msg "caller") (get msg "sender"))
-                              diag-event (cond-> {"event" "diagnostic"
-                                                  "reason" "epoch-skew-dropped"
-                                                  "msg_type" (name (or msg-type :unknown))
-                                                  "offer_epoch" (or msg-epoch 0)
-                                                  "local_epoch" (long (or ref-epoch 0))}
-                                           sid (assoc "session_id" (str sid))
-                                           caller-pub (assoc "from" (str caller-pub)))
-                              p2p-event (when p2p-sig?
-                                          {"event" "p2p-signaling-rejected" "reason" "epoch-skew-exceeded"})
-                              evts (cond-> [diag-event]
-                                     p2p-event (conj p2p-event))
-                              new-state (cond-> (-> state
-                                                    (update-in [:diagnostics :epoch-skew-dropped] (fnil inc 0))
-                                                    (record-suppression :admission-drop))
-                                          p2p-sig? (update-in [:diagnostics :p2p-signaling-rejected] (fnil inc 0)))
-                              st-enq (enqueue-actionable-events new-state evts)]
-                          {:state st-enq
-                           :net-envelopes []
-                           :stdout-events evts})
-                        (let [res (case msg-type
-                                    :channel-offer (handle-wire-offer state msg privkey-bytes)
-                                    :channel-accept (handle-wire-accept state msg privkey-bytes)
-                                    :sealed-message (handle-wire-sealed-msg state msg privkey-bytes)
-                                    :session-ack (handle-wire-session-ack state msg privkey-bytes)
-                                    :channel-close (handle-wire-close state msg)
-                                    :rendezvous-offer-header (handle-wire-rendezvous-header state msg privkey-bytes)
-                                    :rendezvous-ack-voucher (handle-wire-rendezvous-ack state msg privkey-bytes)
-                                    :rendezvous-reveal (handle-wire-rendezvous-reveal state msg privkey-bytes)
-                                    :chain-state-snapshot (handle-wire-chain-state-snapshot state msg)
-                                    :p2p-offer (handle-wire-p2p-offer state msg privkey-bytes)
-                                    :p2p-answer (handle-wire-p2p-answer state msg)
-                                    :p2p-link-bind (handle-wire-p2p-link-bind state msg privkey-bytes)
-                                    :p2p-hub-relay (handle-wire-p2p-hub-relay state msg privkey-bytes)
-                                    :p2p-broadcast (handle-wire-broadcast state msg privkey-bytes)
-                                    :sync-pointer (handle-wire-sync-pointer state msg)
-                                    :storage-replicate (handle-wire-storage-replicate state msg)
-                                    :artifact-replicate (handle-wire-artifact-replicate state msg)
-                                    :replicate-pointer (handle-wire-artifact-replicate state msg)
-                                    :capability-replicate (handle-wire-capability-replicate state msg)
-                                    :governance-replicate (handle-wire-governance-replicate state msg)
-                                    :transfer (handle-wire-transfer state msg)
-                                    {:state state :net-envelopes [] :stdout-events []})
-                              res' (if (and (not= msg-type :chain-state-snapshot)
-                                            msg-epoch
-                                            (not (:epoch-initialized? (:state res))))
-                                     (update res :state assoc :epoch msg-epoch :epoch-initialized? true)
-                                     res)
-                              res'' (if (and open-session? (get-in (:state res') [:sessions target-sid]))
-                                      (update-in res' [:state :sessions target-sid :epoch]
-                                                 (fn [curr-ep]
-                                                   (max (long (or curr-ep 0))
-                                                        (long (or msg-epoch 0))
-                                                        (long (or (:epoch (:state res')) 0)))))
-                                      res')
-                              st-enq (enqueue-actionable-events (:state res'') (:stdout-events res''))]
-                          (assoc res'' :state st-enq))))))))))))))
+   2-epoch skew tolerance, and anti-replay protections before dispatching to message-specific reducers.
+   Optional 4th arg `transport-opts` carries real shell transport metadata (`:transport-ip`,
+   `:raw-bytes-len`, `:now-ms`, `:authenticated?`, `:traffic-class`) for BIP-030 F1 defense."
+  ([state raw-payload-or-event privkey-bytes]
+   (handle-wire-payload state raw-payload-or-event privkey-bytes nil))
+  ([state raw-payload-or-event privkey-bytes transport-opts]
+   (let [raw-len (long (or (:raw-bytes-len transport-opts)
+                           (when (fressian/bytes? raw-payload-or-event)
+                             #?(:clj (alength ^bytes raw-payload-or-event)
+                                :cljs (.-length raw-payload-or-event)))
+                           (when (string? raw-payload-or-event) (count raw-payload-or-event))
+                           0))
+         eff-transport-opts (when (or (map? transport-opts) (pos? raw-len))
+                              (cond-> (or transport-opts {})
+                                (and (pos? raw-len) (nil? (:raw-bytes-len transport-opts)))
+                                (assoc :raw-bytes-len raw-len)))
+         msg (unwrap-wire-message raw-payload-or-event)]
+     (if-not (map? msg)
+       {:state state :net-envelopes [] :stdout-events []}
+       (let [v-chk (check-wire-version-compatibility msg)]
+         (if-not (:ok? v-chk)
+           (let [unsupported-ver (:version v-chk)
+                 err-msg (:error v-chk)
+                 new-state (-> state
+                               (update-in [:wire-version-diagnostics :unsupported-dropped] (fnil inc 0))
+                               (assoc-in [:wire-version-diagnostics :last-unsupported-version] unsupported-ver)
+                               (assoc-in [:wire-version-diagnostics :last-error] err-msg))
+                 diag-event {"event" "wire-version-rejected"
+                             "error" err-msg
+                             "version" unsupported-ver
+                             "min_supported" min-supported-wire-version
+                             "max_supported" max-supported-wire-version}]
+             {:state new-state
+              :response {"ok" false "error" err-msg "version" unsupported-ver}
+              :net-envelopes []
+              :stdout-events [diag-event]})
+           (let [f-chk (check-wire-format-compatibility msg)]
+             (if-not (:ok? f-chk)
+               (let [unsupported-fmt (:wire-format f-chk)
+                     err-msg (:error f-chk)
+                     new-state (-> state
+                                   (update-in [:wire-version-diagnostics :unsupported-format-dropped] (fnil inc 0))
+                                   (assoc-in [:wire-version-diagnostics :last-unsupported-format] unsupported-fmt)
+                                   (assoc-in [:wire-version-diagnostics :last-error] err-msg))
+                     diag-event {"event" "wire-format-rejected"
+                                 "error" err-msg
+                                 "wire_format" unsupported-fmt
+                                 "supported_formats" ["fressian-v1" "legacy-nippy"]}]
+                 {:state new-state
+                  :response {"ok" false "error" err-msg "wire_format" unsupported-fmt}
+                  :net-envelopes []
+                  :stdout-events [diag-event]})
+               (let [expected-subnet (str (or (:subnet-id state) "global"))
+                     active-net-uri (or (:network-uri state)
+                                        (config/resolve-network-uri (:bootstrap state))
+                                        (when (contains? (set (vals config/network-uris)) expected-subnet)
+                                          expected-subnet)
+                                        "devnet.bitecho.org")
+                     outer-subnet (when-let [s (when (map? raw-payload-or-event)
+                                                 (or (:subnet-id raw-payload-or-event)
+                                                     (get raw-payload-or-event "subnet-id")
+                                                     (get raw-payload-or-event "subnet_id")))]
+                                    (str s))
+                     inner-subnet (when (map? msg)
+                                    (when-let [s (or (:subnet-id msg)
+                                                     (get msg "subnet-id")
+                                                     (get msg "subnet_id"))]
+                                      (str s)))
+                     msg-type (keyword (or (:bitecho/type msg)
+                                           (:type msg)
+                                           (when (or (:transfer msg) (get msg "transfer")) :transfer)
+                                           (when (or (:validator-pubkey msg) (get msg "validator_pubkey")) :chain-state-snapshot)))
+                     storage-or-cap? (or (= msg-type :sync-pointer)
+                                         (= msg-type :storage-replicate)
+                                         (= msg-type :artifact-replicate)
+                                         (= msg-type :replicate-pointer)
+                                         (= msg-type :capability-replicate)
+                                         (= msg-type :governance-replicate)
+                                         (= msg-type :transfer)
+                                         (= msg-type :p2p-link-bind)
+                                         (= msg-type :chain-state-snapshot))
+                     eff-inner (or inner-subnet outer-subnet "global")
+                     sub-set (effective-subscribed-subnets state)
+                     sub-wildcard? (contains? sub-set "*")
+                     admitted-subnet? (fn [s]
+                                        (or sub-wildcard?
+                                            (contains? sub-set s)
+                                            (boolean (some #(config/equivalent-subnet-id? s % active-net-uri) sub-set))))
+                     sub-bcast? (when (= msg-type :p2p-broadcast)
+                                  (admitted-subnet? eff-inner))
+                     unsolicited-direct? (contains? #{:channel-offer :rendezvous-offer-header} msg-type)
+                     eff-direct-sub (or inner-subnet (when (not= outer-subnet "*") outer-subnet))
+                     spoofed-direct? (and (not storage-or-cap?)
+                                          (not= msg-type :p2p-broadcast)
+                                          (not sub-wildcard?)
+                                          (or (= inner-subnet "*")
+                                              (and (nil? inner-subnet) (= outer-subnet "*"))
+                                              (and unsolicited-direct?
+                                                   (nil? outer-subnet)
+                                                   (nil? inner-subnet)
+                                                   (not= expected-subnet "global"))))
+                     subnet-mismatch? (or (and outer-subnet inner-subnet (not= outer-subnet "*") (not= inner-subnet "*")
+                                               (not (config/equivalent-subnet-id? outer-subnet inner-subnet active-net-uri)))
+                                          spoofed-direct?
+                                          (if (= msg-type :p2p-broadcast)
+                                            (not sub-bcast?)
+                                            (and (not storage-or-cap?)
+                                                 (some? eff-direct-sub)
+                                                 (not (admitted-subnet? eff-direct-sub)))))]
+                 (if subnet-mismatch?
+                   (let [eff-subnet (or outer-subnet inner-subnet "unknown")
+                         new-state (-> state
+                                       (update :subnet-mismatch-dropped (fnil inc 0))
+                                       (update-in [:diagnostics :subnet-mismatch-dropped] (fnil inc 0))
+                                       (update-in [:wire-version-diagnostics :subnet-mismatch-dropped] (fnil inc 0))
+                                       (record-suppression :subnet-mismatch))
+                         diag-event {"event" "subnet-mismatch-dropped"
+                                     "error" "subnet-mismatch"
+                                     "outer_subnet" outer-subnet
+                                     "inner_subnet" inner-subnet
+                                     "event_subnet" eff-subnet
+                                     "node_subnet" expected-subnet}]
+                     {:state new-state
+                      :response {"ok" false "error" "subnet-mismatch" "subnet" eff-subnet}
+                      :net-envelopes []
+                      :stdout-events [diag-event]})
+                   (let [msg-type (keyword (or (:bitecho/type msg)
+                                               (:type msg)
+                                               (when (or (:transfer msg) (get msg "transfer")) :transfer)
+                                               (when (or (:validator-pubkey msg) (get msg "validator_pubkey")) :chain-state-snapshot)))
+                         msg-epoch (when (integer? (:epoch msg)) (long (:epoch msg)))
+                         target-sid (or (:session-id msg) (get msg "session_id"))
+                         sess-epoch (when target-sid
+                                      (let [ep (get-in state [:sessions target-sid :epoch])]
+                                        (when (integer? ep)
+                                          (long ep))))
+                         open-session? (and (contains? #{:sealed-message :session-ack :p2p-offer :p2p-answer :p2p-link-bind} msg-type)
+                                            (some? target-sid)
+                                            (= "open" (get-in state [:sessions target-sid :state])))
+                         pending-offer-reply? (or (and (= msg-type :rendezvous-ack-voucher)
+                                                       (some? (:offer-hash msg))
+                                                       (contains? (:outbound-rendezvous state) (:offer-hash msg)))
+                                                  (and (= msg-type :rendezvous-reveal)
+                                                       (some? (:offer-hash msg))
+                                                       (contains? (:pending-rendezvous-accepts state) (:offer-hash msg)))
+                                                  (and (= msg-type :channel-accept)
+                                                       (some? target-sid)
+                                                       (= "offered" (get-in state [:sessions target-sid :state]))))
+                         unicast-types #{:channel-offer :rendezvous-offer-header :channel-accept
+                                         :rendezvous-ack-voucher :rendezvous-reveal :sealed-message
+                                         :session-ack :p2p-offer :p2p-answer}
+                         target-recip (when (contains? unicast-types msg-type)
+                                        (case msg-type
+                                          (:channel-offer :rendezvous-offer-header :rendezvous-reveal)
+                                          (or (:callee msg) (get msg "callee"))
+                                          (:channel-accept :rendezvous-ack-voucher)
+                                          (or (:caller msg) (get msg "caller"))
+                                          (:sealed-message :session-ack :p2p-answer)
+                                          (or (:recipient msg) (get msg "recipient"))
+                                          :p2p-offer
+                                          (or (:recipient msg) (get msg "recipient") (:callee msg) (get msg "callee"))
+                                          nil))
+                         foreign-unicast? (and target-recip
+                                               (:pubkey state)
+                                               (not= (normalize-pubkey-hex target-recip)
+                                                     (normalize-pubkey-hex (:pubkey state))))
+                         ref-epoch (if (or (:epoch-initialized? state)
+                                           (and (integer? (:epoch state)) (pos? (long (:epoch state)))))
+                                     (:epoch state)
+                                     (or sess-epoch msg-epoch))
+                         max-skew (max 1 (long (or (:max-epoch-skew state) 15)))
+                         skew-exceeded? (and (not open-session?)
+                                             (not pending-offer-reply?)
+                                             (not (contains? #{:chain-state-snapshot
+                                                               :query-chain-state
+                                                               :p2p-link-bind
+                                                               :p2p-hub-relay
+                                                               :p2p-broadcast
+                                                               :sync-pointer
+                                                               :storage-replicate
+                                                               :artifact-replicate
+                                                               :replicate-pointer
+                                                               :capability-replicate
+                                                               :governance-replicate}
+                                                             msg-type))
+                                             msg-epoch ref-epoch
+                                             (> (math-abs (- msg-epoch (long ref-epoch))) max-skew))]
+                     (if foreign-unicast?
+                       {:state (-> state
+                                   (update-in [:diagnostics :foreign-unicast-dropped] (fnil inc 0))
+                                   (record-suppression :foreign-unicast))
+                        :net-envelopes []
+                        :stdout-events []}
+                       (if skew-exceeded?
+                         (let [p2p-sig? (contains? #{:p2p-offer :p2p-answer} msg-type)
+                               sid (or target-sid (:offer-hash msg) (get msg "offer_hash"))
+                               caller-pub (or (:caller msg) (:sender msg) (get msg "caller") (get msg "sender"))
+                               diag-event (cond-> {"event" "diagnostic"
+                                                   "reason" "epoch-skew-dropped"
+                                                   "msg_type" (name (or msg-type :unknown))
+                                                   "offer_epoch" (or msg-epoch 0)
+                                                   "local_epoch" (long (or ref-epoch 0))}
+                                            sid (assoc "session_id" (str sid))
+                                            caller-pub (assoc "from" (str caller-pub)))
+                               p2p-event (when p2p-sig?
+                                           {"event" "p2p-signaling-rejected" "reason" "epoch-skew-exceeded"})
+                               evts (cond-> [diag-event]
+                                      p2p-event (conj p2p-event))
+                               new-state (cond-> (-> state
+                                                     (update-in [:diagnostics :epoch-skew-dropped] (fnil inc 0))
+                                                     (record-suppression :admission-drop))
+                                           p2p-sig? (update-in [:diagnostics :p2p-signaling-rejected] (fnil inc 0)))
+                               st-enq (enqueue-actionable-events new-state evts)]
+                           {:state st-enq
+                            :net-envelopes []
+                            :stdout-events evts})
+                         (let [res (case msg-type
+                                     :channel-offer (handle-wire-offer state msg privkey-bytes)
+                                     :channel-accept (handle-wire-accept state msg privkey-bytes)
+                                     :sealed-message (handle-wire-sealed-msg state msg privkey-bytes)
+                                     :session-ack (handle-wire-session-ack state msg privkey-bytes)
+                                     :channel-close (handle-wire-close state msg)
+                                     :rendezvous-offer-header (handle-wire-rendezvous-header state msg privkey-bytes)
+                                     :rendezvous-ack-voucher (handle-wire-rendezvous-ack state msg privkey-bytes)
+                                     :rendezvous-reveal (handle-wire-rendezvous-reveal state msg privkey-bytes)
+                                     :chain-state-snapshot (handle-wire-chain-state-snapshot state msg)
+                                     :p2p-offer (handle-wire-p2p-offer state msg privkey-bytes)
+                                     :p2p-answer (handle-wire-p2p-answer state msg)
+                                     :p2p-link-bind (handle-wire-p2p-link-bind state msg privkey-bytes eff-transport-opts)
+                                     :p2p-hub-relay (handle-wire-p2p-hub-relay-guarded state msg privkey-bytes eff-transport-opts)
+                                     :p2p-broadcast (handle-wire-broadcast state msg privkey-bytes)
+                                     :sync-pointer (handle-wire-sync-pointer state msg)
+                                     :storage-replicate (handle-wire-storage-replicate state msg)
+                                     :artifact-replicate (handle-wire-artifact-replicate state msg)
+                                     :replicate-pointer (handle-wire-artifact-replicate state msg)
+                                     :capability-replicate (handle-wire-capability-replicate state msg)
+                                     :governance-replicate (handle-wire-governance-replicate state msg)
+                                     :transfer (handle-wire-transfer state msg)
+                                     {:state state :net-envelopes [] :stdout-events []})
+                               res' (if (and (not= msg-type :chain-state-snapshot)
+                                             msg-epoch
+                                             (not (:epoch-initialized? (:state res))))
+                                      (update res :state assoc :epoch msg-epoch :epoch-initialized? true)
+                                      res)
+                               res'' (if (and open-session? (get-in (:state res') [:sessions target-sid]))
+                                       (update-in res' [:state :sessions target-sid :epoch]
+                                                  (fn [curr-ep]
+                                                    (max (long (or curr-ep 0))
+                                                         (long (or msg-epoch 0))
+                                                         (long (or (:epoch (:state res')) 0)))))
+                                       res')
+                               st-enq (enqueue-actionable-events (:state res'') (:stdout-events res''))]
+                           (assoc res'' :state st-enq)))))))))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; JSONL Line Processor
