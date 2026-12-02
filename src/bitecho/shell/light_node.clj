@@ -1025,6 +1025,91 @@
                @state-atom)))
          st)))))
 
+(defn hydrate-pointer-readthrough!
+  "D2 (JVM): Fail-closed HTTP pointer-layer read-through on local cache miss for
+   `verify-subnet-anchor` and `capability-resolve`. Uses pure `light-core/plan-pointer-readthrough`
+   and `light-core/hydrate-fetched-pointer-and-blob`, counting any failures in `:diagnostics` (Rule 5)."
+  [state-atom eff-verb cmd-map relay-urls]
+  (let [plan (light-core/plan-pointer-readthrough @state-atom eff-verb cmd-map)
+        urls (vec (remove #(or (nil? %) (str/blank? (str %))) relay-urls))]
+    (if-not (and (:needed? plan) (seq urls))
+      @state-atom
+      (let [kind (:kind plan)
+            sub (:subnet plan)
+            path (:path plan)]
+        (or (some (fn [u]
+                    (let [base (str/replace (str/trim (str u)) #"/+$" "")
+                          ptr-url (str base "/artifact/v1/pointer?subnet="
+                                       (java.net.URLEncoder/encode (str sub) "UTF-8")
+                                       "&path="
+                                       (java.net.URLEncoder/encode (str path) "UTF-8"))]
+                      (try
+                        (let [req (-> (HttpRequest/newBuilder (URI/create ptr-url))
+                                      (.timeout (Duration/ofMillis 10000))
+                                      (.GET)
+                                      (.build))
+                              resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString))]
+                          (when (= 200 (.statusCode resp))
+                            (let [body (.body resp)
+                                  parsed (or (try (edn/read-string body) (catch Exception _ nil))
+                                             (try (json/read-str body) (catch Exception _ nil)))
+                                  raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                                  norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                  cid (when norm-ptr (:pointer/target norm-ptr))]
+                              (if-not (and cid (string? cid) (not (str/blank? cid)))
+                                (do
+                                  (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+                                  nil)
+                                (let [b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob/" cid)))
+                                                (.timeout (Duration/ofMillis 15000))
+                                                (.GET)
+                                                (.build))
+                                      b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofByteArray))]
+                                  (when (= 200 (.statusCode b-resp))
+                                    (let [^bytes bs (.body b-resp)
+                                          hyd (light-core/hydrate-fetched-pointer-and-blob
+                                               @state-atom kind sub path raw-ptr bs)]
+                                      (if (:ok? hyd)
+                                        (do
+                                          (reset! state-atom (:state hyd))
+                                          @state-atom)
+                                        (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                                          (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
+                                          nil)))))))))
+                        (catch Exception _ nil))))
+                  urls)
+            @state-atom)))))
+
+(defn replicate-published-pointer!
+  "D2 (JVM): Replicates a locally published `anchor-subnet` or `capability-publish`
+   signed pointer + blob to `POST /artifact/v1/blob` and `POST /artifact/v1/pointer`
+   on `relay-url`, counting any failure in `:diagnostics` (Rule 5)."
+  [state-atom eff-verb res relay-url]
+  (let [pub-art (light-core/extract-publishable-pointer-artifact @state-atom eff-verb res)
+        base (when (and (string? relay-url) (not (str/blank? relay-url)))
+               (str/replace (str/trim relay-url) #"/+$" ""))]
+    (when (and pub-art base)
+      (try
+        (let [^bytes bs (:blob-bytes pub-art)
+              b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob")))
+                        (.timeout (Duration/ofMillis 15000))
+                        (.header "Content-Type" (or (:media-type pub-art) "application/octet-stream"))
+                        (.POST (HttpRequest$BodyPublishers/ofByteArray bs))
+                        (.build))
+              b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofString))]
+          (if-not (<= 200 (.statusCode b-resp) 299)
+            (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+            (let [p-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/pointer")))
+                            (.timeout (Duration/ofMillis 15000))
+                            (.header "Content-Type" "application/edn")
+                            (.POST (HttpRequest$BodyPublishers/ofString (pr-str (:pointer pub-art))))
+                            (.build))
+                  p-resp (.send ^HttpClient @shared-http11-client p-req (HttpResponse$BodyHandlers/ofString))]
+              (when-not (<= 200 (.statusCode p-resp) 299)
+                (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))))))
+        (catch Exception _
+          (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0)))))))
+
 (defn load-or-rebuild-cache-index!
   "BIP-025 §2.2 (Axiom A2): Loads `<state-dir>/cache/index.fressian` or, if missing/corrupt,
    scans `<state-dir>/cache/blobs/<2>/<cid>`, invokes pure `cache/rebuild-index-from-disk`,
@@ -3920,6 +4005,9 @@
                                                                         state-atom eff-domain-verb effective-map-with-now
                                                                         art-relay-urls)
 
+                                         (contains? #{"verify-subnet-anchor" "capability-resolve"} eff-domain-verb)
+                                         (hydrate-pointer-readthrough! state-atom eff-domain-verb effective-map-with-now art-relay-urls)
+
                                          :else
                                          @state-atom)
                             cmd-res (light-core/handle-command st-for-cmd effective-map-with-now (:privkey-bytes identity))]
@@ -3941,6 +4029,12 @@
                                              (:relay-url effective-map)
                                              relay-url)]
                       (post-artifact-to-relay! art-relay eff-domain-verb (:response res))))
+                _ (when (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb)
+                    (when-let [art-relay (or (get effective-map "relay_url")
+                                             (get effective-map "relay-url")
+                                             (:relay-url effective-map)
+                                             relay-url)]
+                      (replicate-published-pointer! state-atom eff-domain-verb res art-relay)))
                 finish-resp! (fn [resp]
                                (if (and (contains? #{"offer" "rendezvous-offer"} verb) (pos? wait-ms))
                                  (let [sid (or (get resp "session_id") (get resp "session-id") (get resp :session-id) (get-in res [:response "session_id"]))]
@@ -5620,10 +5714,16 @@
                                                         state-file
                                                         (or (= eff-domain-verb "artifact-get")
                                                             (some? (cache/resolve-read-target-cid @state-atom eff-domain-verb cmd-map))))
-                              st-for-cmd (if hydrated-from-cache?
+                              st-for-cmd (cond
+                                           hydrated-from-cache?
                                            (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")
                                                                           state-atom eff-domain-verb cmd-map
                                                                           art-relay-urls)
+
+                                           (contains? #{"verify-subnet-anchor" "capability-resolve"} eff-domain-verb)
+                                           (hydrate-pointer-readthrough! state-atom eff-domain-verb cmd-map art-relay-urls)
+
+                                           :else
                                            @state-atom)
                               cmd-res (light-core/handle-command st-for-cmd cmd-map (:privkey-bytes identity))]
                           (if hydrated-from-cache?
@@ -5643,6 +5743,12 @@
                                                (:relay-url cmd-map)
                                                effective-relay-url)]
                         (post-artifact-to-relay! art-relay eff-domain-verb (:response res))))
+                  _ (when (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb)
+                      (when-let [art-relay (or (get cmd-map "relay_url")
+                                               (get cmd-map "relay-url")
+                                               (:relay-url cmd-map)
+                                               effective-relay-url)]
+                        (replicate-published-pointer! state-atom eff-domain-verb res art-relay)))
                   new-state (:state res)
                   all-net-envs (into (vec poll-auto-envs) (:net-envelopes res))
                   connect-explicit? (contains? opts :connect?)

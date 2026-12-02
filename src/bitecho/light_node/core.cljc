@@ -9,6 +9,7 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
@@ -6210,7 +6211,11 @@
                      (core-subnet/pointer-verify-ctx state nil now-ms)
 
                      :else
-                     (or (:parent-ctx effective-map) (get effective-map "parent_ctx") {}))]
+                     (or (:parent-ctx effective-map) (get effective-map "parent_ctx")
+                         (when (and (map? ptr) (:pointer/authority ptr))
+                           {:path-acl [{:pattern "anchor/*"
+                                        :principal {:type :pubkey :pubkey (:pointer/authority ptr)}}]})
+                         {}))]
     (if (and (nil? explicit-ptr) (nil? ptr))
       {:state state
        :response {"ok" false
@@ -7152,7 +7157,8 @@
   (let [target-subnet (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
         prefix (str (or (get effective-map "prefix") (:prefix effective-map) (get effective-map "path") (:path effective-map) ""))
         clean-prefix (str/replace (str/trim prefix) #"^/+" "")
-        raw-auth (or (get effective-map "authority") (get effective-map "pubkey") (:authority effective-map) (:pubkey effective-map))
+        raw-auth (or (get effective-map "authority") (get effective-map "provider") (get effective-map "pubkey")
+                     (:authority effective-map) (:provider effective-map) (:pubkey effective-map))
         auth-filter (when raw-auth (str/lower-case (str/trim (str raw-auth))))
         items (->> (:artifact-pointers state {})
                    (keep (fn [[[sub path] ptr]]
@@ -7267,7 +7273,8 @@
   [state effective-map _privkey-bytes sub-id]
   (let [subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id "global"))
         cap-id (or (get effective-map "capability_id") (get effective-map "capability-id") (:capability-id effective-map))
-        raw-auth (or (get effective-map "authority") (get effective-map "pubkey") (:authority effective-map) (:pubkey effective-map))
+        raw-auth (or (get effective-map "authority") (get effective-map "provider") (get effective-map "pubkey")
+                     (:authority effective-map) (:provider effective-map) (:pubkey effective-map))
         resolved-auth (when raw-auth
                         (let [r (resolve-counterparty state raw-auth)]
                           (if (:ok? r) (:pubkey r) raw-auth)))
@@ -7333,7 +7340,8 @@
                       (if (keyword? raw-type)
                         (subs (str raw-type) 1)
                         (str/replace (str raw-type) #"^:+" "")))
-        raw-auth (or (get effective-map "authority") (get effective-map "pubkey") (:authority effective-map) (:pubkey effective-map))
+        raw-auth (or (get effective-map "authority") (get effective-map "provider") (get effective-map "pubkey")
+                     (:authority effective-map) (:provider effective-map) (:pubkey effective-map))
         auth-filter (when raw-auth
                       (let [r (resolve-counterparty state raw-auth)]
                         (if (:ok? r) (:pubkey r) raw-auth)))
@@ -7372,6 +7380,221 @@
                 "capabilities" caps}
      :net-envelopes []
      :stdout-events []}))
+
+(defn plan-pointer-readthrough
+  "D2 (Pure Sans-IO): Plans HTTP pointer-layer read-through on local cache miss for
+   `verify-subnet-anchor` and `capability-resolve`.
+   Returns `{:needed? false}` if already cached locally or not applicable, or
+   `{:needed? true :kind (:anchor | :capability) :subnet <str> :path <str> :local-cid <cid|nil>}`."
+  [state verb cmd-map]
+  (let [v (str (or verb ""))
+        m (or cmd-map {})
+        sub-id (or (:subnet-id state) "global")]
+    (case v
+      "verify-subnet-anchor"
+      (let [child-sid (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id)
+            explicit-parent (or (get m "parent_subnet") (get m "parent-subnet") (:parent-subnet m))
+            parent-sid (derive-parent-subnet-id state child-sid explicit-parent)
+            anchor-path (when (and child-sid (not (str/blank? (str child-sid))))
+                          (str "anchor/" child-sid))
+            ptr-key (when (and parent-sid anchor-path) [parent-sid anchor-path])
+            parent-inst (when (:subnets state) (get-in state [:subnets parent-sid]))
+            ptr (or (:pointer m) (get m "pointer")
+                    (when (and parent-inst ptr-key)
+                      (or (get-in parent-inst [:data :pointers ptr-key])
+                          (get-in parent-inst [:pointers ptr-key])))
+                    (when ptr-key (get-in state [:artifact-pointers ptr-key])))
+            cid (when (map? ptr) (:pointer/target ptr))
+            blob (or (:blob m) (get m "blob")
+                     (when (and parent-inst cid)
+                       (or (get-in parent-inst [:data :blobs :entries cid])
+                           (get-in parent-inst [:blobs cid])))
+                     (when cid (get-in state [:artifact-blobs cid])))]
+        (if (or (and ptr blob) (nil? ptr-key))
+          {:needed? false}
+          {:needed? true
+           :kind :anchor
+           :subnet (str parent-sid)
+           :path anchor-path
+           :local-cid cid}))
+
+      "capability-resolve"
+      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+            cap-id (or (get m "capability_id") (get m "capability-id") (:capability-id m))
+            raw-auth (or (get m "authority") (get m "provider") (get m "pubkey")
+                         (:authority m) (:provider m) (:pubkey m))
+            resolved-auth (when raw-auth
+                            (let [r (resolve-counterparty state raw-auth)]
+                              (if (:ok? r) (:pubkey r) raw-auth)))
+            provider (or resolved-auth (:pubkey state))
+            canonical-path (when (and cap-id provider)
+                             (if (and subnet (not= subnet "global"))
+                               (str "subnet/" subnet "/capability/" provider "/" cap-id)
+                               (str "capability/" provider "/" cap-id)))
+            path (or (get m "path") (:path m) canonical-path)
+            ptr (or (get m "pointer") (:pointer m)
+                    (when path (get-in state [:capabilities [subnet (str path)]]))
+                    (when (and cap-id (nil? raw-auth))
+                      (some (fn [[[s p] p-ptr]]
+                              (when (and (= s subnet)
+                                         (or (= p cap-id)
+                                             (str/ends-with? p (str "/" cap-id))))
+                                p-ptr))
+                            (:capabilities state))))
+            cid (when (map? ptr) (:pointer/target ptr))
+            blob (or (get m "blob") (:blob m)
+                     (when cid (get-in state [:capability-blobs cid])))]
+        (if (or (and ptr blob) (str/blank? (str path)))
+          {:needed? false}
+          {:needed? true
+           :kind :capability
+           :subnet subnet
+           :path (str path)
+           :local-cid cid}))
+
+      {:needed? false})))
+
+(defn hydrate-fetched-pointer-and-blob
+  "D2 (Pure Sans-IO, fail-closed): Verifies an HTTP-fetched pointer (Ed25519 signature,
+   subnet, and path match) and blob bytes (`data/compute-cid == :pointer/target`), then
+   hydrates them into `state` for `:anchor` or `:capability`. On any mismatch or corruption,
+   returns `{:ok? false :state state :diagnose ...}`."
+  [state kind subnet path raw-ptr blob-bytes]
+  (let [norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+        norm-sub (when (and (string? subnet) (not (str/blank? subnet))) (str/trim subnet))
+        norm-path (when (string? path) (str/replace (str/trim path) #"^/+" ""))
+        v (cond
+            (nil? norm-ptr)
+            {:ok? false :error :invalid-pointer}
+
+            (and norm-sub (not= norm-sub (str (:pointer/subnet norm-ptr))))
+            {:ok? false :error :pointer-subnet-mismatch}
+
+            (and (not (str/blank? (str norm-path)))
+                 (not= norm-path (str/replace (str/trim (str (:pointer/path norm-ptr))) #"^/+" "")))
+            {:ok? false :error :pointer-path-mismatch}
+
+            (= kind :anchor)
+            (let [cid (:pointer/target norm-ptr)
+                  actual-cid (when (and (some? blob-bytes) (bytes? blob-bytes))
+                               (try (data/compute-cid blob-bytes)
+                                    (catch #?(:clj Exception :cljs :default) _ nil)))]
+              (if (or (nil? actual-cid) (not= actual-cid cid))
+                {:ok? false :error :remote-blob-cid-mismatch}
+                (let [blob-map {:blob/cid cid
+                                :blob/bytes blob-bytes
+                                :blob/media-type "application/fressian"}
+                      ar (core-subnet/verify-subnet-anchor
+                          norm-ptr blob-map
+                          {:path-acl [{:pattern "anchor/*"
+                                       :principal {:type :pubkey :pubkey (:pointer/authority norm-ptr)}}]}
+                          nil)]
+                  (if (:ok? ar)
+                    {:ok? true :pointer norm-ptr}
+                    {:ok? false :error (or (:error ar) :invalid-anchor-pointer)}))))
+
+            :else
+            (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path))]
+    (if-not (:ok? v)
+      {:ok? false
+       :state state
+       :error (:error v)
+       :diagnose {:effect :diagnose
+                  :reason (if (= :remote-blob-cid-mismatch (:error v))
+                            :remote-blob-cid-mismatch
+                            :remote-pointer-verify-failed)
+                  :kind kind
+                  :subnet subnet
+                  :path path
+                  :error (:error v)}}
+      (let [ptr (:pointer v)
+            cid (:pointer/target ptr)
+            actual-cid (when (and (some? blob-bytes) (bytes? blob-bytes))
+                         (try (data/compute-cid blob-bytes)
+                              (catch #?(:clj Exception :cljs :default) _ nil)))]
+        (if (or (nil? actual-cid) (not= actual-cid cid))
+          {:ok? false
+           :state state
+           :error :remote-blob-cid-mismatch
+           :diagnose {:effect :diagnose
+                      :reason :remote-blob-cid-mismatch
+                      :kind kind
+                      :expected-cid cid
+                      :actual-cid actual-cid}}
+          (let [p-sub (str (:pointer/subnet ptr))
+                p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")
+                next-st (case kind
+                          :anchor
+                          (-> state
+                              (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                              (assoc-in [:artifact-blobs cid]
+                                        {:blob/cid cid
+                                         :blob/bytes blob-bytes
+                                         :blob/media-type "application/fressian"}))
+
+                          :capability
+                          (-> state
+                              (assoc-in [:capabilities [p-sub p-path]] ptr)
+                              (assoc-in [:capability-blobs cid]
+                                        {:blob/cid cid
+                                         :blob/bytes blob-bytes
+                                         :blob/media-type "application/x-bitecho-capability"}))
+
+                          state)]
+            {:ok? true
+             :state next-st
+             :cid cid
+             :pointer ptr}))))))
+
+(defn extract-publishable-pointer-artifact
+  "D2 (Pure Sans-IO): After `anchor-subnet` or `capability-publish` succeeds in `handle-command`,
+   extracts `{:subnet :path :pointer :blob-bytes :cid :media-type}` for shell HTTP pointer-layer
+   replication (`POST /artifact/v1/blob` + `POST /artifact/v1/pointer`), or `nil` otherwise."
+  [state verb res]
+  (let [v (str (or verb ""))
+        resp (:response res)]
+    (when (true? (get resp "ok"))
+      (case v
+        "anchor-subnet"
+        (let [anc (get resp "anchor")
+              raw-ptr (or (:pointer anc) (get anc "pointer"))
+              ptr (core-infra/normalize-artifact-pointer raw-ptr)
+              cid (when ptr (:pointer/target ptr))
+              p-sub (when ptr (str (:pointer/subnet ptr)))
+              p-path (when ptr (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" ""))
+              parent-inst (when (and p-sub (:subnets state)) (get-in state [:subnets p-sub]))
+              blob (or (when (and parent-inst cid)
+                         (or (get-in parent-inst [:data :blobs :entries cid])
+                             (get-in parent-inst [:blobs cid])))
+                       (when cid (get-in state [:artifact-blobs cid]))
+                       (:blob anc)
+                       (get anc "blob"))
+              bs (or (:blob/bytes blob) (:bytes blob))]
+          (when (and ptr cid p-sub p-path (bytes? bs))
+            {:subnet p-sub
+             :path p-path
+             :pointer ptr
+             :blob-bytes bs
+             :cid cid
+             :media-type (or (:blob/media-type blob) "application/fressian")}))
+
+        "capability-publish"
+        (let [raw-ptr (or (get resp "pointer") (:pointer resp))
+              ptr (core-infra/normalize-artifact-pointer raw-ptr)
+              cid (or (when ptr (:pointer/target ptr)) (get resp "cid"))
+              p-sub (when ptr (str (:pointer/subnet ptr)))
+              p-path (when ptr (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" ""))
+              blob (when cid (get-in state [:capability-blobs cid]))
+              bs (or (:blob/bytes blob) (:bytes blob))]
+          (when (and ptr cid p-sub p-path (bytes? bs))
+            {:subnet p-sub
+             :path p-path
+             :pointer ptr
+             :blob-bytes bs
+             :cid cid
+             :media-type (or (:blob/media-type blob) "application/x-bitecho-capability")}))
+
+        nil))))
 
 (defn- canonical-governance-replicate-payload
   [subnet-id op sender epoch body]

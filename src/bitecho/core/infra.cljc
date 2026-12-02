@@ -309,31 +309,36 @@
 
 (defn verify-fetched-artifact-pointer
   "Fail-closed client verification of an HTTP-fetched pointer from `GET /artifact/v1/pointer`.
-   Normalizes the pointer map, validates Ed25519 signature via `data/verify-pointer`,
+   Normalizes the pointer map, validates Ed25519 signature via `data/verify-pointer`
+   (with optional `verify-ctx`, e.g. `{:blob {:blob/bytes ...}}` for `:anchor` proofs),
    and enforces exact `:pointer/subnet` and normalized `:pointer/path` match.
    Returns `{:ok? true :pointer canon-ptr}` or `{:ok? false :error kw}`."
-  [raw-ptr expected-subnet expected-path]
-  (let [norm-ptr (normalize-artifact-pointer raw-ptr)
-        norm-path (when (string? expected-path)
-                    (str/replace (str/trim expected-path) #"^/+" ""))
-        norm-sub (when (and (string? expected-subnet) (not (str/blank? expected-subnet)))
-                   (str/trim expected-subnet))]
-    (cond
-      (nil? norm-ptr)
-      {:ok? false :error :invalid-pointer}
+  ([raw-ptr expected-subnet expected-path]
+   (verify-fetched-artifact-pointer raw-ptr expected-subnet expected-path nil))
+  ([raw-ptr expected-subnet expected-path verify-ctx]
+   (let [norm-ptr (normalize-artifact-pointer raw-ptr)
+         norm-path (when (string? expected-path)
+                     (str/replace (str/trim expected-path) #"^/+" ""))
+         norm-sub (when (and (string? expected-subnet) (not (str/blank? expected-subnet)))
+                    (str/trim expected-subnet))]
+     (cond
+       (nil? norm-ptr)
+       {:ok? false :error :invalid-pointer}
 
-      (and norm-sub (not= norm-sub (str (:pointer/subnet norm-ptr))))
-      {:ok? false :error :pointer-subnet-mismatch}
+       (and norm-sub (not= norm-sub (str (:pointer/subnet norm-ptr))))
+       {:ok? false :error :pointer-subnet-mismatch}
 
-      (and (not (str/blank? (str norm-path)))
-           (not= norm-path (str/replace (str/trim (str (:pointer/path norm-ptr))) #"^/+" "")))
-      {:ok? false :error :pointer-path-mismatch}
+       (and (not (str/blank? (str norm-path)))
+            (not= norm-path (str/replace (str/trim (str (:pointer/path norm-ptr))) #"^/+" "")))
+       {:ok? false :error :pointer-path-mismatch}
 
-      :else
-      (let [v (data/verify-pointer norm-ptr)]
-        (if (:ok? v)
-          {:ok? true :pointer (:pointer v)}
-          {:ok? false :error (or (:error v) :invalid-pointer-signature)})))))
+       :else
+       (let [v (if verify-ctx
+                 (data/verify-pointer norm-ptr verify-ctx)
+                 (data/verify-pointer norm-ptr))]
+         (if (:ok? v)
+           {:ok? true :pointer (:pointer v)}
+           {:ok? false :error (or (:error v) :invalid-pointer-signature)}))))))
 
 (defn merge-upgraded-policy
   "Pure helper: merges newly added `:subnet/path-acl` patterns and upgraded
@@ -567,7 +572,15 @@
         (or (:agent-pubkey proof) (get proof "agent_pubkey") (get proof "agent-pubkey"))
         (assoc :agent-pubkey (str/lower-case (str/trim (str (or (:agent-pubkey proof) (get proof "agent_pubkey") (get proof "agent-pubkey"))))))
         (or (:pop-sig proof) (get proof "pop_sig") (get proof "pop-sig"))
-        (assoc :pop-sig (str/lower-case (str/trim (str (or (:pop-sig proof) (get proof "pop_sig") (get proof "pop-sig"))))))))
+        (assoc :pop-sig (str/lower-case (str/trim (str (or (:pop-sig proof) (get proof "pop_sig") (get proof "pop-sig"))))))
+        (or (:child-subnet proof) (get proof "child-subnet") (get proof "child_subnet") (:proof/child-subnet proof) (get proof "proof/child-subnet"))
+        (assoc :child-subnet (str (or (:child-subnet proof) (get proof "child-subnet") (get proof "child_subnet") (:proof/child-subnet proof) (get proof "proof/child-subnet"))))
+        (or (:merkle-root proof) (get proof "merkle-root") (get proof "merkle_root") (:proof/merkle-root proof) (get proof "proof/merkle-root"))
+        (assoc :merkle-root (str (or (:merkle-root proof) (get proof "merkle-root") (get proof "merkle_root") (:proof/merkle-root proof) (get proof "proof/merkle-root"))))
+        (or (some? (:child-epoch proof)) (contains? proof "child-epoch") (contains? proof "child_epoch") (some? (:proof/child-epoch proof)) (contains? proof "proof/child-epoch"))
+        (assoc :child-epoch (parse-long-safe (or (:child-epoch proof) (get proof "child-epoch") (get proof "child_epoch") (:proof/child-epoch proof) (get proof "proof/child-epoch")) 0))
+        (or (contains? proof :prev-anchor-cid) (contains? proof "prev-anchor-cid") (contains? proof "prev_anchor_cid") (contains? proof :proof/prev-anchor-cid) (contains? proof "proof/prev-anchor-cid"))
+        (assoc :prev-anchor-cid (or (:prev-anchor-cid proof) (get proof "prev-anchor-cid") (get proof "prev_anchor_cid") (:proof/prev-anchor-cid proof) (get proof "proof/prev-anchor-cid")))))
     {:proof/type :self}))
 
 (defn normalize-artifact-pointer
