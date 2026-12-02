@@ -1,0 +1,17 @@
+{:bip-id "BIP-032"
+ :bip/id "BIP-032"
+ :title "BIP-032: P2P Transport Accuracy, HTTPS Leg Routing, Clean Re-Legging, Bootstrap STUN, & Home/Light Node Taxonomy"
+ :bip/title "BIP-032: P2P Transport Accuracy, HTTPS Leg Routing, Clean Re-Legging, Bootstrap STUN, & Home/Light Node Taxonomy"
+ :version "v0.23.25"
+ :bip/version "v0.23.25"
+ :milestone "D67-D68"
+ :bip/milestone "D67-D68"
+ :bip/status :draft
+ :date "2026-12-02"
+ :subnet-id "bitecho.org/dev"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :p2p-transport-stun-taxonomy
+ :spec-cid "7a3717eb85798a5a77c9c1df5e553bf713261406701bc912b8d555822584b09d"
+ :consensus-impact :none
+ :consensus-impact-note "Zero consensus or wire-format breaking changes. Consolidates 7 live-surfaced P2P fixes: (1) accurate wire transport reporting (https/tcp/udp) & peers.open_count parity, (2) directed-send routing parity with broadcasts on live HTTPS legs, (3) bootstrap RFC 5389 STUN responder (UDP 3478, IPv4/IPv6 XOR-MAPPED-ADDRESS, per-subnet anti-amplification rate limiting across Node.js & JVM), (4) canonical Home-Node vs Light-Node capability taxonomy, (5) documentation of HTTPS URI candidate syntax, taxonomy, STUN/ICE, and outbound-only sandboxes, (6) explicit p2p-offer clean close+redial (:force-redial?) & dynamic scheme-aware host LAN IP refresh, and (7) light-node direct UDP P2P listener (--p2p-udp-port) & async STUN srflx gathering (--stun-servers)."
+ :open-findings []}

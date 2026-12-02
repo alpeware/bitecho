@@ -25,6 +25,7 @@ Complete registry of committed Bitecho Improvement Proposals (**BIP-000** throug
 | **BIP-023** | Host Policy / `v0.23.21` | `:consented` | [`bip-023-gentoo-host-update-policy.edn`](bip-023-gentoo-host-update-policy.edn) ([Policy](bip-023-gentoo-host-update-policy.md)) | `8a7b7cadeb65234c724d4457ddcafd0a5d5377197af7e195d56d1e3bb1aa94bc` |
 | **BIP-024** | Circles on Subnets / `v0.23.23` | `:consented` | [`bip-024-v02323.edn`](bip-024-v02323.edn) ([Spec](BIP-024.md) `048e907185153195ad968e76f6e5fc907903b05186c1e1f994e48d4493d003a2`) | `b91e12226cd05ac38200797ba5a5f9e3962987e6932a99adcfa84b7055cb86ff` |
 | **BIP-025** | D53 / `v0.23.22` | `:consented` | [`bip-025-v02322.edn`](bip-025-v02322.edn) | `9b55c2cf9575e15a8df7fab78f3af43de82ffe8444eb9def1684b1ce52793995` |
+| **BIP-032** | D67-D68 / `v0.23.25` | `:draft` | [`bip-032-p2p-hardening.edn`](bip-032-p2p-hardening.edn) ([Spec](BIP-032.md) `7a3717eb85798a5a77c9c1df5e553bf713261406701bc912b8d555822584b09d`) | `654e39467a40b6e8ac1c793704d04b2d583703380bcab2d6e8a5dee5f2d9f9f8` |
 
 ## Active Staged Rollouts
 
