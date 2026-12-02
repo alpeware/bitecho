@@ -28,6 +28,7 @@
             [bitecho.d61-bip030-relay-defense-test]
             [bitecho.d62-bip031-spend-dac-cose-closeout-test]
             [bitecho.d63-bip030-shell-wiring-test]
+            [bitecho.d64-fd-diagnostics-test]
             [bitecho.economy.account-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
@@ -105,6 +106,7 @@
              'bitecho.d61-bip030-relay-defense-test
              'bitecho.d62-bip031-spend-dac-cose-closeout-test
              'bitecho.d63-bip030-shell-wiring-test
+             'bitecho.d64-fd-diagnostics-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

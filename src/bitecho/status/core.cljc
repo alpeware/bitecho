@@ -220,7 +220,7 @@
             "stale_serve_lock_reclaimed" (max 0 stale-reclaimed)
             "browser_tab_leader_handoff" (max 0 tab-handoff)})))
 
-(declare build-storage-telemetry build-latency-telemetry normalize-defense-summary-wire)
+(declare build-storage-telemetry build-latency-telemetry build-os-telemetry normalize-defense-summary-wire)
 
 (declare normalize-off-heap-attribution-wire)
 
@@ -354,7 +354,9 @@
         ver (str (or (safe-map-get rctx :version) config/version))
         defense-wire (normalize-defense-summary-wire
                       (or (safe-map-get rctx :defense)
-                          (safe-map-get st :defense-summary)))]
+                          (safe-map-get st :defense-summary)))
+        os-wire (build-os-telemetry (or (safe-map-get rctx :os)
+                                        (safe-map-get st :os)))]
     (cond-> (merge
              {"ok" true
               "schema_version" status-schema-version
@@ -424,6 +426,7 @@
                                  (safe-map-get st :off_heap_attribution)
                                  (safe-map-get st "off_heap_attribution")))]
                {"off_heap_attribution" oha}))
+      (some? os-wire) (assoc "os" os-wire)
       (some? defense-wire) (assoc "defense" defense-wire))))
 
 (defn normalize-defense-summary-wire
@@ -699,14 +702,71 @@
      :swap_total_bytes swap-total
      :swap_used_bytes (max 0 (- swap-total swap-free))}))
 
+(defn parse-proc-self-limits-nofile
+  "Purely parses Linux `/proc/self/limits` text for the `Max open files` row.
+   Returns `{:soft <long|nil> :hard <long|nil>}`, normalizing `unlimited` or
+   missing/malformed entries to `nil`."
+  [content]
+  (if-not (string? content)
+    {:soft nil :hard nil}
+    (let [line (some (fn [l]
+                       (let [trimmed (str/trim (or l ""))]
+                         (when (str/starts-with? trimmed "Max open files")
+                           trimmed)))
+                     (str/split-lines content))]
+      (if-not line
+        {:soft nil :hard nil}
+        (let [rest-str (str/trim (subs line (count "Max open files")))
+              parts (str/split rest-str #"\s+")
+              soft-raw (first parts)
+              hard-raw (second parts)]
+          {:soft (parse-long-safe soft-raw)
+           :hard (parse-long-safe hard-raw)})))))
+
+(defn compute-fd-utilization-pct
+  "Purely computes `(open_fds / fd_limit_soft) * 100.0` rounded to 2 decimal places.
+   Returns `nil` if `open-fds` is nil/non-number or `fd-limit-soft` is nil/`<= 0`."
+  [open-fds fd-limit-soft]
+  (when (and (number? open-fds)
+             (number? fd-limit-soft)
+             (pos? (long fd-limit-soft)))
+    (let [raw (* 100.0 (/ (double (max 0 (long open-fds)))
+                          (double (long fd-limit-soft))))
+          rounded (/ (double #?(:clj (Math/round (* raw 100.0))
+                                :cljs (js/Math.round (* raw 100.0))))
+                     100.0)]
+      (max 0.0 rounded))))
+
 (def default-os-thresholds
   "BIP-027 S4: Default loud threshold values & hysteresis window for host OS telemetry."
   {:close-wait-high 100
    :open-fds-high 512
+   :fd-utilization-high-pct 75.0
    :disk-free-low-bytes (* 512 1024 1024)
    :cpu-steal-high-pct 20.0
    :swap-used-high-bytes (* 256 1024 1024)
    :hysteresis-ticks 2})
+
+(defn build-fd-pressure-event
+  "Purely builds a structured `fd-pressure-high` JSONL event map for light-node
+   `auto-sync` emission when `fd_utilization_pct >= threshold`, or `nil` otherwise."
+  ([os-sample]
+   (build-fd-pressure-event os-sample nil))
+  ([os-sample thresholds]
+   (let [cfg (merge default-os-thresholds thresholds)
+         thresh (double (:fd-utilization-high-pct cfg 75.0))
+         s (or os-sample {})
+         fds (or (safe-map-get s :open_fds) (safe-map-get s "open_fds"))
+         fd-limit (or (safe-map-get s :fd_limit_soft) (safe-map-get s "fd_limit_soft"))
+         util (or (let [u (or (safe-map-get s :fd_utilization_pct) (safe-map-get s "fd_utilization_pct"))]
+                    (when (number? u) (max 0.0 (double u))))
+                  (compute-fd-utilization-pct fds fd-limit))]
+     (when (and (number? util) (>= util thresh))
+       {"event" "fd-pressure-high"
+        "open_fds" (when (number? fds) (max 0 (long fds)))
+        "fd_limit_soft" (when (number? fd-limit) (max 0 (long fd-limit)))
+        "fd_utilization_pct" util
+        "threshold_pct" thresh}))))
 
 (defn init-os-threshold-state
   "BIP-027 S4: Initializes pure OS threshold hysteresis & diagnostic counter state."
@@ -715,11 +775,13 @@
              :cpu_steal_high 0}
    :counts {:close_wait_high 0
             :open_fds_high 0
+            :fd_pressure_high 0
             :disk_free_low 0
             :cpu_steal_high 0
             :swap_used_high 0}
    :active {:close_wait_high false
             :open_fds_high false
+            :fd_pressure_high false
             :disk_free_low false
             :cpu_steal_high false
             :swap_used_high false}})
@@ -727,7 +789,8 @@
 (defn evaluate-os-thresholds
   "BIP-027 S4: Purely evaluates OS telemetry sample against loud thresholds with sustained-2-tick
    hysteresis for `:close_wait_high` and `:cpu_steal_high`, and immediate breach detection for
-   `:open_fds_high`, `:disk_free_low`, and `:swap_used_high`.
+   `:open_fds_high`, `:fd-pressure-high` (`>= 75%` of `fd_limit_soft`), `:disk_free_low`, and
+   `:swap_used_high`.
    Returns `[new-state effects]`."
   ([prev-state os-sample]
    (evaluate-os-thresholds prev-state os-sample nil))
@@ -743,6 +806,10 @@
                            (safe-map-get (safe-map-get s :cpu) :steal_pct)
                            0.0))
          fds (or (safe-map-get s :open_fds) (safe-map-get s "open_fds"))
+         fd-limit (or (safe-map-get s :fd_limit_soft) (safe-map-get s "fd_limit_soft"))
+         fd-util (or (let [u (or (safe-map-get s :fd_utilization_pct) (safe-map-get s "fd_utilization_pct"))]
+                       (when (number? u) (max 0.0 (double u))))
+                     (compute-fd-utilization-pct fds fd-limit))
          disk-free (or (safe-map-get s :disk_free_bytes)
                        (safe-map-get (safe-map-get s :disk) :free_bytes))
          swap-used (or (safe-map-get s :swap_used_bytes)
@@ -754,11 +821,19 @@
          steal-streak (if steal-breach? (inc (long (get-in st [:streaks :cpu_steal_high] 0))) 0)
          steal-fire? (>= steal-streak hyst)
          fds-fire? (and (number? fds) (> (long fds) (long (:open-fds-high cfg))))
+         fd-pressure-thresh (double (:fd-utilization-high-pct cfg 75.0))
+         fd-pressure-fire? (and (number? fd-util) (>= (double fd-util) fd-pressure-thresh))
          disk-fire? (and (number? disk-free) (< (long disk-free) (long (:disk-free-low-bytes cfg))))
          swap-fire? (and (number? swap-used) (> (long swap-used) (long (:swap-used-high-bytes cfg))))
          effs (cond-> []
                 cw-fire? (conj {:effect :diagnose :reason :close_wait_high :value cw :threshold (:close-wait-high cfg)})
                 fds-fire? (conj {:effect :diagnose :reason :open_fds_high :value (long fds) :threshold (:open-fds-high cfg)})
+                fd-pressure-fire? (conj {:effect :diagnose
+                                         :reason :fd-pressure-high
+                                         :value (double fd-util)
+                                         :open-fds (when (number? fds) (long fds))
+                                         :fd-limit-soft (when (number? fd-limit) (long fd-limit))
+                                         :threshold fd-pressure-thresh})
                 disk-fire? (conj {:effect :diagnose :reason :disk_free_low :value (long disk-free) :threshold (:disk-free-low-bytes cfg)})
                 steal-fire? (conj {:effect :diagnose :reason :cpu_steal_high :value steal :threshold (:cpu-steal-high-pct cfg)})
                 swap-fire? (conj {:effect :diagnose :reason :swap_used_high :value (long swap-used) :threshold (:swap-used-high-bytes cfg)}))
@@ -767,11 +842,13 @@
                  (assoc-in [:streaks :cpu_steal_high] steal-streak)
                  (assoc :active {:close_wait_high cw-fire?
                                  :open_fds_high fds-fire?
+                                 :fd_pressure_high fd-pressure-fire?
                                  :disk_free_low disk-fire?
                                  :cpu_steal_high steal-fire?
                                  :swap_used_high swap-fire?})
                  (cond-> cw-fire? (update-in [:counts :close_wait_high] (fnil inc 0)))
                  (cond-> fds-fire? (update-in [:counts :open_fds_high] (fnil inc 0)))
+                 (cond-> fd-pressure-fire? (update-in [:counts :fd_pressure_high] (fnil inc 0)))
                  (cond-> disk-fire? (update-in [:counts :disk_free_low] (fnil inc 0)))
                  (cond-> steal-fire? (update-in [:counts :cpu_steal_high] (fnil inc 0)))
                  (cond-> swap-fire? (update-in [:counts :swap_used_high] (fnil inc 0))))]
@@ -787,7 +864,16 @@
           swp (or (safe-map-get os-ctx :swap) (safe-map-get os-ctx "swap") {})
           dsk (or (safe-map-get os-ctx :disk) (safe-map-get os-ctx "disk") {})
           fds (or (safe-map-get os-ctx :open_fds) (safe-map-get os-ctx "open_fds"))
+          fd-limit (or (safe-map-get os-ctx :fd_limit_soft) (safe-map-get os-ctx "fd_limit_soft"))
+          fd-util (or (let [u (or (safe-map-get os-ctx :fd_utilization_pct) (safe-map-get os-ctx "fd_utilization_pct"))]
+                        (when (number? u) (max 0.0 (double u))))
+                      (compute-fd-utilization-pct fds fd-limit))
           thresh (or (safe-map-get os-ctx :thresholds) (safe-map-get os-ctx "thresholds"))
+          fd-pressure (cond
+                        (some? (safe-map-get os-ctx :fd_pressure)) (boolean (safe-map-get os-ctx :fd_pressure))
+                        (some? (safe-map-get os-ctx "fd_pressure")) (boolean (safe-map-get os-ctx "fd_pressure"))
+                        (number? fd-util) (>= (double fd-util) (double (:fd-utilization-high-pct default-os-thresholds)))
+                        :else nil)
           nn-long (fn [m k1 k2] (max 0 (long (or (safe-map-get m k1) (safe-map-get m k2) 0))))
           nn-dbl (fn [m k1 k2] (max 0.0 (double (or (safe-map-get m k1) (safe-map-get m k2) 0.0))))]
       (cond-> {"sockets" {"established" (nn-long socks :established "established")
@@ -806,7 +892,10 @@
                                       (when (number? v) (max 0 (long v))))
                        "total_bytes" (let [v (or (safe-map-get dsk :total_bytes) (safe-map-get dsk "total_bytes"))]
                                        (when (number? v) (max 0 (long v))))}
-               "open_fds" (when (number? fds) (max 0 (long fds)))}
+               "open_fds" (when (number? fds) (max 0 (long fds)))
+               "fd_limit_soft" (when (number? fd-limit) (max 0 (long fd-limit)))
+               "fd_utilization_pct" fd-util
+               "fd_pressure" fd-pressure}
         (map? thresh)
         (assoc "thresholds" (map->snake-str-map thresh))))))
 
@@ -881,11 +970,13 @@
                       (merge (if kw-keys?
                                {:close_wait_high (long (or (safe-map-get os-thresh-counts :close_wait_high) 0))
                                 :open_fds_high (long (or (safe-map-get os-thresh-counts :open_fds_high) 0))
+                                :fd_pressure_high (long (or (safe-map-get os-thresh-counts :fd_pressure_high) 0))
                                 :disk_free_low (long (or (safe-map-get os-thresh-counts :disk_free_low) 0))
                                 :cpu_steal_high (long (or (safe-map-get os-thresh-counts :cpu_steal_high) 0))
                                 :swap_used_high (long (or (safe-map-get os-thresh-counts :swap_used_high) 0))}
                                {"close_wait_high" (long (or (safe-map-get os-thresh-counts :close_wait_high) 0))
                                 "open_fds_high" (long (or (safe-map-get os-thresh-counts :open_fds_high) 0))
+                                "fd_pressure_high" (long (or (safe-map-get os-thresh-counts :fd_pressure_high) 0))
                                 "disk_free_low" (long (or (safe-map-get os-thresh-counts :disk_free_low) 0))
                                 "cpu_steal_high" (long (or (safe-map-get os-thresh-counts :cpu_steal_high) 0))
                                 "swap_used_high" (long (or (safe-map-get os-thresh-counts :swap_used_high) 0))})))

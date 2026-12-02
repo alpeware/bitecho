@@ -53,6 +53,7 @@
             [bitecho.d61-bip030-relay-defense-test]
             [bitecho.d62-bip031-spend-dac-cose-closeout-test]
             [bitecho.d63-bip030-shell-wiring-test]
+            [bitecho.d64-fd-diagnostics-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]

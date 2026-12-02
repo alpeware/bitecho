@@ -266,7 +266,8 @@
               (read-opt "/proc/net/tcp6")
               (read-opt "/proc/stat")
               (read-opt "/proc/meminfo")
-              (read-fds)])
+              (read-fds)
+              (read-opt "/proc/self/limits")])
         (.then
          (fn [results]
            (try
@@ -275,6 +276,9 @@
                    stat-txt (aget results 2)
                    mem-txt (aget results 3)
                    open-fds (aget results 4)
+                   limits-txt (aget results 5)
+                   fd-limit-soft (:soft (status-core/parse-proc-self-limits-nofile limits-txt))
+                   fd-util (status-core/compute-fd-utilization-pct open-fds fd-limit-soft)
                    sockets (status-core/parse-proc-net-tcp tcp4 tcp6)
                    curr-cpu (status-core/parse-proc-stat-cpu stat-txt)
                    prev-cpu (:os-prev-cpu @runtime-metrics-atom)
@@ -300,6 +304,8 @@
                                      :used_bytes (:swap_used_bytes meminfo)}
                               :disk disk
                               :open_fds open-fds
+                              :fd_limit_soft fd-limit-soft
+                              :fd_utilization_pct fd-util
                               :close_wait (:close_wait sockets)
                               :cpu_steal_pct (:steal_pct cpu-pct)
                               :disk_free_bytes (:free_bytes disk)

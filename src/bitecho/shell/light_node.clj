@@ -612,6 +612,52 @@
        (swap! state-atom update-in [:diagnostics :ctl-latency-high] (fnil inc 0)))
      effs)))
 
+(defn sample-jvm-os-fd-telemetry
+  "Samples current process open FD count (`/proc/self/fd`) and soft NOFILE limit
+   (`/proc/self/limits`) on Linux, returning `{:open_fds n :fd_limit_soft m :fd_utilization_pct pct}`
+   or `nil` when unavailable."
+  []
+  (let [open-fds (try
+                   (let [f (io/file "/proc/self/fd")]
+                     (when (.isDirectory f)
+                       (let [entries (.list f)]
+                         (when entries (alength entries)))))
+                   (catch Exception _ nil))
+        limits-txt (try
+                     (let [f (io/file "/proc/self/limits")]
+                       (when (.exists f) (slurp f)))
+                     (catch Exception _ nil))
+        fd-limit-soft (:soft (status-core/parse-proc-self-limits-nofile limits-txt))
+        fd-util (status-core/compute-fd-utilization-pct open-fds fd-limit-soft)]
+    (when (or (number? open-fds) (number? fd-limit-soft))
+      {:open_fds open-fds
+       :fd_limit_soft fd-limit-soft
+       :fd_utilization_pct fd-util})))
+
+(defn check-jvm-fd-pressure!
+  "Evaluates live process FD utilization via pure `status-core/evaluate-os-thresholds`.
+   On `>= 75%` pressure, increments `:diagnostics :fd-pressure-high` in `jvm-light-telemetry-atom`
+   and `state-atom` (Rule 5) and emits a structured `fd-pressure-high` event to `event-out`."
+  [state-atom event-out]
+  (when-let [os-fd (sample-jvm-os-fd-telemetry)]
+    (let [effs-box (atom [])]
+      (swap! jvm-light-telemetry-atom
+             (fn [m]
+               (let [[t-st effs] (status-core/evaluate-os-thresholds
+                                  (:os-threshold-state m)
+                                  os-fd)
+                     fp? (boolean (some #(= :fd-pressure-high (:reason %)) effs))]
+                 (reset! effs-box effs)
+                 (cond-> (assoc m :os-threshold-state t-st)
+                   fp? (update-in [:diagnostics :fd-pressure-high] (fnil inc 0))))))
+      (when (some #(= :fd-pressure-high (:reason %)) @effs-box)
+        (when state-atom
+          (swap! state-atom update-in [:diagnostics :fd-pressure-high] (fnil inc 0)))
+        (when event-out
+          (when-let [ev (status-core/build-fd-pressure-event os-fd)]
+            (event-out ev))))
+      os-fd)))
+
 (defn build-light-runtime-ctx
   "BIP-025 F3 / BIP-026 S6.1: Projects live `jvm-light-telemetry-atom` storage and latency telemetry into
    `runtime-ctx` for `status-core/render-status` (`bitecho.status/v1`), including live host usable disk bytes
@@ -627,17 +673,19 @@
                          (catch Exception _ nil))
         host-free (try
                     (.getUsableSpace (io/file state-dir))
-                    (catch Exception _ nil))]
-    {:storage (cond-> (merge cs
-                             {:state-bytes (long (:state-bytes tm 0))
-                              :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes tm) (:cache-index-bytes cs) 0))
-                              :cache-budget-bytes (long (:cache-budget-bytes tm cache/default-max-cache-bytes))
-                              :events-log-bytes (long (:events-log-bytes tm 0))
-                              :events-log-max-bytes (long (:events-log-max-bytes tm cli/default-max-events-log-bytes))})
-                (integer? host-free) (assoc :host-free-disk-bytes (long host-free)))
-     :latency {:state-save-ms (:state-save-ms tm)
-               :ctl-ms (:ctl-ms tm)
-               :event-loop-lag-ms (:event-loop-lag-ms tm)}}))
+                    (catch Exception _ nil))
+        os-fd (sample-jvm-os-fd-telemetry)]
+    (cond-> {:storage (cond-> (merge cs
+                                     {:state-bytes (long (:state-bytes tm 0))
+                                      :cache-index-bytes (long (or disk-idx-bytes (:cache-index-bytes tm) (:cache-index-bytes cs) 0))
+                                      :cache-budget-bytes (long (:cache-budget-bytes tm cache/default-max-cache-bytes))
+                                      :events-log-bytes (long (:events-log-bytes tm 0))
+                                      :events-log-max-bytes (long (:events-log-max-bytes tm cli/default-max-events-log-bytes))})
+                        (integer? host-free) (assoc :host-free-disk-bytes (long host-free)))
+             :latency {:state-save-ms (:state-save-ms tm)
+                       :ctl-ms (:ctl-ms tm)
+                       :event-loop-lag-ms (:event-loop-lag-ms tm)}}
+      os-fd (assoc :os os-fd))))
 
 (declare write-cache-blob!)
 
@@ -4429,6 +4477,7 @@
                                                        :generation cur-gen
                                                        :now-ms (now-fn)
                                                        :active? true})
+        _ (check-jvm-fd-pressure! state-atom event-out)
         _ (reset! sync-atom tick-st)
         _ (swap! state-atom assoc-in [:runtime-ctx :sync-state] tick-st)
         should-fetch? (boolean (some #(= :fetch-quorum-sync (:effect %)) tick-effs))]

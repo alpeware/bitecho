@@ -1713,6 +1713,48 @@
        (swap! state-atom update-in [:diagnostics :ctl-latency-high] (fnil inc 0)))
      effs)))
 
+(defn sample-light-os-fd-telemetry
+  "Samples current process open FD count (`/proc/self/fd`) and soft NOFILE limit
+   (`/proc/self/limits`) on Linux, returning `{:open_fds n :fd_limit_soft m :fd_utilization_pct pct}`
+   or `nil` when unavailable (e.g. non-Linux hosts)."
+  []
+  (let [open-fds (try
+                   (alength (.readdirSync node-fs "/proc/self/fd"))
+                   (catch :default _ nil))
+        limits-txt (try
+                     (.readFileSync node-fs "/proc/self/limits" "utf8")
+                     (catch :default _ nil))
+        fd-limit-soft (:soft (status-core/parse-proc-self-limits-nofile limits-txt))
+        fd-util (status-core/compute-fd-utilization-pct open-fds fd-limit-soft)]
+    (when (or (number? open-fds) (number? fd-limit-soft))
+      {:open_fds open-fds
+       :fd_limit_soft fd-limit-soft
+       :fd_utilization_pct fd-util})))
+
+(defn check-light-fd-pressure!
+  "Evaluates live process FD utilization via pure `status-core/evaluate-os-thresholds`.
+   On `>= 75%` pressure, increments `:diagnostics :fd-pressure-high` in `light-runtime-telemetry-atom`
+   and `state-atom` (Rule 5) and emits a structured `fd-pressure-high` event to `event-out`."
+  [state-atom event-out]
+  (when-let [os-fd (sample-light-os-fd-telemetry)]
+    (let [effs-box (atom [])]
+      (swap! light-runtime-telemetry-atom
+             (fn [m]
+               (let [[t-st effs] (status-core/evaluate-os-thresholds
+                                  (:os-threshold-state m)
+                                  os-fd)
+                     fp? (boolean (some #(= :fd-pressure-high (:reason %)) effs))]
+                 (reset! effs-box effs)
+                 (cond-> (assoc m :os-threshold-state t-st)
+                   fp? (update-in [:diagnostics :fd-pressure-high] (fnil inc 0))))))
+      (when (some #(= :fd-pressure-high (:reason %)) @effs-box)
+        (when state-atom
+          (swap! state-atom update-in [:diagnostics :fd-pressure-high] (fnil inc 0)))
+        (when event-out
+          (when-let [ev (status-core/build-fd-pressure-event os-fd)]
+            (event-out ev))))
+      os-fd)))
+
 (defn build-light-runtime-ctx
   "BIP-025 §5.3 (F3) / BIP-026 S6.1 (B11) / BIP-028 Phase 4: Builds the live `:storage`,
    `:latency`, `:memory`, and `:off-heap-attribution` runtime-ctx map for
@@ -1794,7 +1836,8 @@
                (when (:emit-diag? hyst)
                  (swap! light-runtime-telemetry-atom
                         update-in [:diagnostics :offheap-attribution-gap-high] (fnil inc 0)))))
-         heap-spaces (sample-light-heap-spaces)]
+         heap-spaces (sample-light-heap-spaces)
+         os-fd (sample-light-os-fd-telemetry)]
      (cond-> {:storage (cond-> (merge cs
                                       {:state-bytes (long (or (:state-bytes t) 0))
                                        :cache-bytes hot-cache-bytes
@@ -1829,7 +1872,9 @@
                                      :external-bytes (:external-bytes mem-raw)
                                      :unattributed-array-buffers-bytes (:unattributed-array-buffers-bytes mem-acct)
                                      :unattributed-ab-pct (:unattributed-ab-pct mem-acct)
-                                     :unattributed-rss-bytes-heuristic (:unattributed-rss-bytes-heuristic mem-acct)})))))
+                                     :unattributed-rss-bytes-heuristic (:unattributed-rss-bytes-heuristic mem-acct)})
+       os-fd
+       (assoc :os os-fd)))))
 
 (declare dispatch-light-writer-effects!)
 
@@ -5746,6 +5791,7 @@
                                                        :active? true})
         should-fetch? (boolean (some #(= :fetch-quorum-sync (:effect %)) tick-effs))
         sync-opts (assoc (or conn-opts {}) :identity identity)]
+    (check-light-fd-pressure! state-atom event-out)
     (reset! sync-atom tick-st)
     (swap! state-atom assoc-in [:runtime-ctx :sync-state] tick-st)
     (when should-fetch?
