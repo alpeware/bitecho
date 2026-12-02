@@ -5465,15 +5465,21 @@
 
                                  (contains? #{"p2p-offer" "p2p-answer"} eff-domain-verb)
                                  (let [live-ip (detect-lan-ipv4)
-                                       existing-port (some (fn [c]
-                                                             (when-let [m (re-find #":(\d+)$" (str c))]
-                                                               (parse-long-safe (second m) nil)))
-                                                           (:default-p2p-candidates st-before))]
+                                       existing-cands (:default-p2p-candidates st-before)
+                                       existing-tcp-port (some (fn [c]
+                                                                 (when-let [m (re-find #"^tcp://.+:(\d+)$" (str c))]
+                                                                   (parse-long-safe (second m) nil)))
+                                                               existing-cands)
+                                       existing-udp-port (some (fn [c]
+                                                                 (when-let [m (re-find #"^udp://.+:(\d+)$" (str c))]
+                                                                   (parse-long-safe (second m) nil)))
+                                                               existing-cands)]
                                    (light-core/refresh-host-p2p-candidates
                                     st-before
                                     {:lan-ip live-ip
                                      :mdns-hostname (:mdns-hostname st-before)
-                                     :ingress-tcp-port existing-port}))
+                                     :ingress-tcp-port existing-tcp-port
+                                     :udp-port existing-udp-port}))
 
                                  hydrated-from-cache?
                                  (maybe-hydrate-state-for-read! state-file st-before eff-domain-verb cmd-map {:state-atom state-atom})
