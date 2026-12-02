@@ -152,6 +152,24 @@
                    (http-shell/start-http-servers! cfg tls-mgr runtime))
         smtp-srv (when (get-in cfg [:smtp :enabled?] false)
                    (smtp-shell/start-smtp-server! cfg tls-mgr runtime))
+        stun-cfg (:stun cfg)
+        stun-enabled? (if (map? stun-cfg)
+                        (get stun-cfg :enabled? true)
+                        (boolean (:stun-port cfg)))
+        stun-srv (when stun-enabled?
+                   (try
+                     (infra/start-stun-server!
+                      {:bind-ip (or (:bind-ip stun-cfg) "0.0.0.0")
+                       :port (or (:port stun-cfg) (:stun-port cfg))
+                       :diagnose-fn (fn [eff]
+                                      (infra/apply-shell-event! (:shell-atom runtime)
+                                                                (assoc eff :type :diagnose)))})
+                     (catch Exception e
+                       (infra/apply-shell-event! (:shell-atom runtime)
+                                                 {:type :diagnose
+                                                  :reason :stun-bind-failed
+                                                  :message (.getMessage e)})
+                       nil)))
         upnp-cfg (:upnp cfg)
         upnp-res (when (:enabled? upnp-cfg)
                    (let [map-opts (merge {:dns-udp-port (:udp-port dns-srv)
@@ -199,6 +217,7 @@
      :dns dns-srv
      :http http-srv
      :smtp smtp-srv
+     :stun stun-srv
      :upnp upnp-res
      :upnp-renewal upnp-renewal
      :acme acme-mgr
@@ -228,6 +247,7 @@
               (when (and upnp-res (:gateway upnp-res))
                 (upnp/teardown-ingress-port-mappings! (:gateway upnp-res) (:mappings upnp-res) upnp-cfg))
               (when smtp-srv (smtp-shell/stop-smtp-server! smtp-srv))
+              (when stun-srv ((:stop! stun-srv)))
               (when http-srv (http-shell/stop-http-servers! http-srv))
               (when dns-srv (dns-shell/stop-dns-server! dns-srv))
               (when peer-mesh (infra/stop-datachannel-peer-mesh! peer-mesh))

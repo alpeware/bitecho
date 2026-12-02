@@ -290,7 +290,7 @@
                                 "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
                                 "--cmd-file" "--events-out" "--session-id" "--session"
                                 "--min-seq" "--min-broadcast-seq" "--after-ts" "--min-balance"
-                                "--ingress-tcp-port"
+                                "--ingress-tcp-port" "--p2p-udp-port" "--stun-servers"
                                 "--trusted-dac-anchors" "--trusted-deploy-authorities" "--turn-server" "--turn-username"
                                 "--turn-password" "--turn-realm" "--sync-interval-ms"
                                 "--price" "--price-max" "--burn" "--to" "--from"
@@ -385,6 +385,8 @@
                      :udp)
          timeout-ms (extract-long-flag clean-args "--timeout-ms" nil)
          ingress-tcp-port (extract-long-flag clean-args "--ingress-tcp-port" nil)
+         p2p-udp-port (extract-long-flag clean-args "--p2p-udp-port" nil)
+         stun-servers (extract-flag-value clean-args "--stun-servers" nil)
          proxy-cli (extract-flag-value clean-args "--proxy" nil)
          proxy-url (resolve-proxy-url proxy-cli getenv-fn)
          relay-cli (extract-flag-value clean-args "--relay-url" nil)
@@ -500,6 +502,8 @@
        reset-network-state? (assoc :reset-network-state? true)
        timeout-ms (assoc :timeout-ms timeout-ms)
        ingress-tcp-port (assoc :ingress-tcp-port (int ingress-tcp-port))
+       p2p-udp-port (assoc :p2p-udp-port (int p2p-udp-port))
+       stun-servers (assoc :stun-servers stun-servers)
        (seq trusted-dac-anchors) (assoc :trusted-dac-anchors trusted-dac-anchors)
        trusted-dac-anchors-spec (assoc :trusted-dac-anchors-spec trusted-dac-anchors-spec)
        (seq trusted-deploy-authorities) (assoc :trusted-deploy-authorities trusted-deploy-authorities)

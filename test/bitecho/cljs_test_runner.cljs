@@ -31,6 +31,7 @@
             [bitecho.d64-fd-diagnostics-test]
             [bitecho.d65-d3-d4-preeval-and-vault-ctl-test]
             [bitecho.d66-d2-pointer-readthrough-test]
+            [bitecho.d68-p2p-stun-udp-and-taxonomy-test]
             [bitecho.economy.account-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
@@ -111,6 +112,7 @@
              'bitecho.d64-fd-diagnostics-test
              'bitecho.d65-d3-d4-preeval-and-vault-ctl-test
              'bitecho.d66-d2-pointer-readthrough-test
+             'bitecho.d68-p2p-stun-udp-and-taxonomy-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

@@ -22,6 +22,7 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.smtp :as smtp-proto]
+            [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -1378,6 +1379,64 @@
                                      (apply-shell-event! shell-atom {:type :stop}
                                                          (fn [{:keys [sock]}]
                                                            (when sock (try (.close sock) (catch :default _ nil))))))}))))))
+
+(defn- start-stun-server!
+  "Starts an RFC 5389 UDP STUN Binding responder (`node:dgram`, default UDP `:3478`)
+   for Bitecho bootstrap/home nodes (P2P scope #3). Delegates every datagram purely to
+   `bitecho.core.protocol.stun/handle-stun-binding-request` with per-subnet rate limiting
+   and counted Rule 5 `:diagnose` effects."
+  [config _rt on-ready]
+  (let [shell-atom (atom (core-infra/init-shell-state :stun-shell))
+        _ (apply-shell-event! shell-atom {:type :start})
+        gen (:generation @shell-atom)
+        bind-ip (or (get-in config [:stun :bind-ip]) (get-in config [:dns :bind-ip]) "0.0.0.0")
+        bind-port (long (or (get-in config [:stun :port]) (:stun-port config) stun-proto/default-stun-port))
+        limiter-atom (atom (dns-proto/init-limiter {:capacity 40.0 :refill-per-sec 20.0}))
+        sock (.createSocket node-dgram #js {:type "udp4" :reuseAddr true})
+        ready-called? (atom false)
+        emit-ready! (fn [handle]
+                      (when (compare-and-set! ready-called? false true)
+                        (on-ready handle)))]
+    (.on sock "message"
+         (fn [msg rinfo]
+           (let [client-ip (or (.-address rinfo) "127.0.0.1")
+                 client-port (.-port rinfo)
+                 subnet-key (dns-proto/ip->subnet-key client-ip)
+                 now-ms (.now js/Date)
+                 allowed-box (atom false)
+                 _ (swap! limiter-atom
+                          (fn [st]
+                            (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
+                              (reset! allowed-box (:allowed? r))
+                              (:state r))))]
+             (if-not @allowed-box
+               (apply-shell-event! shell-atom {:type :drop :reason :stun-rate-limited :detail subnet-key})
+               (let [res (stun-proto/handle-stun-binding-request
+                          (buf->u8 msg) {:ip client-ip :port client-port})]
+                 (if (:ok? res)
+                   (try
+                     (.send sock (u8->buf (:response res)) client-port client-ip)
+                     (catch :default e
+                       (apply-shell-event! shell-atom {:type :diagnose :reason :stun-send-error :detail (.-message e)})))
+                   (apply-shell-event! shell-atom {:type :drop :reason :stun-invalid-request :detail (name (or (:error res) :invalid))})))))))
+    (.on sock "error"
+         (fn [err]
+           (apply-shell-event! shell-atom {:type :diagnose :reason :stun-socket-error :detail (.-message err)})
+           (try (.close sock) (catch :default _ nil))
+           (emit-ready! {:shell-atom shell-atom
+                         :udp-port 0
+                         :error (.-message err)
+                         :stop-fn (fn [] nil)})))
+    (.bind sock bind-port bind-ip
+           (fn []
+             (let [bound-port (.-port (.address sock))]
+               (apply-shell-event! shell-atom {:type :started :generation gen :resources {:sock sock}})
+               (emit-ready! {:shell-atom shell-atom
+                             :udp-port bound-port
+                             :stop-fn (fn []
+                                        (apply-shell-event! shell-atom {:type :stop}
+                                                            (fn [{:keys [sock]}]
+                                                              (when sock (try (.close sock) (catch :default _ nil))))))}))))))
 
 ;; =============================================================================
 ;; 7. HTTP / HTTPS / Relay / Artifact / Static / CONNECT Server
@@ -5714,6 +5773,20 @@
                                                 :ice-creds (:ice-creds identity)
                                                 :peer-ice-pwds peer-ice-pwds}
                                                {:on-connection (make-agent-connection-handler ctx peer-ice-pwds)}))
+         val-stun-port (long (or (get-in config [:stun :port])
+                                 (get-in config [:cluster :stun-port])
+                                 (:stun-port config)
+                                 0))
+         val-stun-enabled? (and (not (:embedded? opts))
+                                (or (true? (get-in config [:stun :enabled?]))
+                                    (pos? val-stun-port)))
+         val-stun-handle-atom (atom nil)
+         _ (when val-stun-enabled?
+             (start-stun-server!
+              (cond-> config
+                (pos? val-stun-port) (assoc-in [:stun :port] val-stun-port))
+              nil
+              (fn [h] (reset! val-stun-handle-atom h))))
          http-srv-atom (atom nil)
          _ (start-validator-http-server!
             (get config :http {})
@@ -5737,6 +5810,7 @@
                  (when-let [srv @http-srv-atom] (try (.close srv) (catch :default _ nil)))
                  (when agent-listener (try (api/close! agent-listener) (catch :default _ nil)))
                  (when agent-tcp-listener (try (api/close! agent-tcp-listener) (catch :default _ nil)))
+                 (when-let [sf (:stop-fn @val-stun-handle-atom)] (try (sf) (catch :default _ nil)))
                  (doseq [[peer-hex _] @peer-conns]
                    (apply-mesh-conn-event! peer-conns peer-hex {:type :shutdown}))
                  (doseq [[k _] @agent-conns]
@@ -6439,7 +6513,8 @@
             http-gen (:generation @http-shell-atom)
             dns-handle-atom (atom nil)
             smtp-handle-atom (atom nil)
-            ports-atom (atom {:http-port 0 :https-port 0 :dns-udp-port 0 :smtp-port 0 :diag-port 0})
+            stun-handle-atom (atom nil)
+            ports-atom (atom {:http-port 0 :https-port 0 :dns-udp-port 0 :smtp-port 0 :stun-udp-port 0 :diag-port 0})
             pending-atom (atom 0)
             stop-fns (atom [])
             maybe-emit-ready! (fn []
@@ -6455,12 +6530,16 @@
                                                         :https_port (:https-port ps)
                                                         :dns_udp_port (:dns-udp-port ps)
                                                         :smtp_port (:smtp-port ps)
+                                                        :stun_udp_port (:stun-udp-port ps)
                                                         :diag_port (:diag-port ps)
                                                         :tls_loaded (some? @tls-ctx-atom)}))))))
             http-enabled? (get-in config [:http :enabled?] true)
             https-enabled? (and http-enabled? (some? @tls-ctx-atom))
             dns-enabled? (get-in config [:dns :enabled?] false)
             smtp-enabled? (get-in config [:smtp :enabled?] false)
+            stun-enabled? (if (contains? config :stun)
+                            (get-in config [:stun :enabled?] true)
+                            (boolean (:stun-port config)))
             diag-enabled? (boolean (get-in config [:validator :http :enabled?] false))
             bind-ip (get-in config [:http :bind-ip] "0.0.0.0")
             http-port (long (get-in config [:http :http-port] 80))
@@ -6469,6 +6548,7 @@
                                (if https-enabled? 1 0)
                                (if dns-enabled? 1 0)
                                (if smtp-enabled? 1 0)
+                               (if stun-enabled? 1 0)
                                (if diag-enabled? 1 0))]
         (reset! pending-atom (max 1 total-listeners))
     ;; Co-located Validator Mesh Engine (when :validator is configured) + bi-directional Relay<->Validator bridge
@@ -6558,6 +6638,15 @@
                                 (fn [h]
                                   (reset! smtp-handle-atom h)
                                   (swap! ports-atom assoc :smtp-port (:port h))
+                                  (swap! stop-fns conj (:stop-fn h))
+                                  (maybe-emit-ready!))))
+
+      ;; 2b. STUN (:3478 UDP RFC 5389 Binding Responder — P2P scope #3)
+          (when stun-enabled?
+            (start-stun-server! config rt
+                                (fn [h]
+                                  (reset! stun-handle-atom h)
+                                  (swap! ports-atom assoc :stun-udp-port (:udp-port h))
                                   (swap! stop-fns conj (:stop-fn h))
                                   (maybe-emit-ready!))))
 
