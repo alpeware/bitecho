@@ -153,14 +153,15 @@
         smtp-srv (when (get-in cfg [:smtp :enabled?] false)
                    (smtp-shell/start-smtp-server! cfg tls-mgr runtime))
         stun-cfg (:stun cfg)
+        cluster-stun-port (get-in cfg [:cluster :stun-port])
         stun-enabled? (if (map? stun-cfg)
                         (get stun-cfg :enabled? true)
-                        (boolean (:stun-port cfg)))
+                        (boolean (or (:stun-port cfg) cluster-stun-port)))
         stun-srv (when stun-enabled?
                    (try
                      (infra/start-stun-server!
                       {:bind-ip (or (:bind-ip stun-cfg) "0.0.0.0")
-                       :port (or (:port stun-cfg) (:stun-port cfg))
+                       :port (or (:port stun-cfg) (:stun-port cfg) cluster-stun-port)
                        :diagnose-fn (fn [eff]
                                       (infra/apply-shell-event! (:shell-atom runtime)
                                                                 (assoc eff :type :diagnose)))})

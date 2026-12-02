@@ -6806,7 +6806,7 @@
                         (fn [res]
                           (when (:ok? res)
                             (let [srflx-ip (:ip res)
-                                  srflx-port (or p2p-udp-port (:port res))
+                                  srflx-port (or (:port res) p2p-udp-port)
                                   updated-cands (stun-proto/build-light-node-p2p-candidates
                                                  {:mdns-host mdns-host
                                                   :lan-ip lan-ip

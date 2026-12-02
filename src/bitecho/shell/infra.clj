@@ -14,6 +14,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.acme :as acme-proto]
+            [bitecho.core.protocol.dns :as dns-proto]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.subnet :as subnet]
@@ -2078,6 +2079,8 @@
    (let [bind-ip (or (:bind-ip opts) "0.0.0.0")
          port (int (or (:port opts) stun-proto/default-stun-port))
          diagnose-fn (:diagnose-fn opts)
+         limiter-atom (atom (dns-proto/init-limiter {:capacity (double (or (:rate-capacity opts) 40.0))
+                                                     :refill-per-sec (double (or (:rate-refill-per-sec opts) 20.0))}))
          sock (DatagramSocket. port (InetAddress/getByName bind-ip))
          bound-port (.getLocalPort sock)
          running? (AtomicBoolean. true)
@@ -2092,18 +2095,31 @@
                                  (let [req-bytes (Arrays/copyOf buf (.getLength pkt))
                                        peer-ip (.getHostAddress (.getAddress pkt))
                                        peer-port (.getPort pkt)
-                                       res (stun-proto/handle-stun-binding-request
-                                            req-bytes {:ip peer-ip :port peer-port})]
-                                   (if (:ok? res)
-                                     (let [^bytes resp-bytes (:response res)
-                                           resp-pkt (DatagramPacket. resp-bytes
-                                                                     (alength resp-bytes)
-                                                                     (.getAddress pkt)
-                                                                     peer-port)]
-                                       (.send sock resp-pkt))
+                                       subnet-key (dns-proto/ip->subnet-key peer-ip)
+                                       now-ms (System/currentTimeMillis)
+                                       [old-lim _] (swap-vals! limiter-atom
+                                                               (fn [st]
+                                                                 (:state (dns-proto/check-and-consume st subnet-key 1.0 now-ms))))
+                                       allowed? (:allowed? (dns-proto/check-and-consume old-lim subnet-key 1.0 now-ms))]
+                                   (if-not allowed?
                                      (when diagnose-fn
-                                       (doseq [eff (:effects res)]
-                                         (try (diagnose-fn eff) (catch Exception _ nil)))))))
+                                       (try
+                                         (diagnose-fn {:effect :diagnose
+                                                       :reason :stun-rate-limited
+                                                       :detail subnet-key})
+                                         (catch Exception _ nil)))
+                                     (let [res (stun-proto/handle-stun-binding-request
+                                                req-bytes {:ip peer-ip :port peer-port})]
+                                       (if (:ok? res)
+                                         (let [^bytes resp-bytes (:response res)
+                                               resp-pkt (DatagramPacket. resp-bytes
+                                                                         (alength resp-bytes)
+                                                                         (.getAddress pkt)
+                                                                         peer-port)]
+                                           (.send sock resp-pkt))
+                                         (when diagnose-fn
+                                           (doseq [eff (:effects res)]
+                                             (try (diagnose-fn eff) (catch Exception _ nil)))))))))
                                (catch SocketException _
                                  nil)
                                (catch Exception e

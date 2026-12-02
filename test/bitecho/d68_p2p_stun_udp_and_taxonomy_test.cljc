@@ -163,3 +163,31 @@
                (is (= (.getLocalPort client) (:port decoded)))))
            (finally
              ((:stop! srv))))))))
+
+#?(:clj
+   (deftest test-jvm-infra-stun-server-rate-limits
+     (testing "Axiom M1: JVM infra-shell STUN server rate-limits burst requests and emits :stun-rate-limited :diagnose"
+       (let [diags (atom [])
+             srv (infra-shell/start-stun-server! {:bind-ip "127.0.0.1"
+                                                  :port 0
+                                                  :rate-capacity 2.0
+                                                  :rate-refill-per-sec 0.0
+                                                  :diagnose-fn #(swap! diags conj %)})]
+         (try
+           (with-open [client (DatagramSocket. 0 (InetAddress/getByName "127.0.0.1"))]
+             (.setSoTimeout client 1000)
+             (dotimes [i 4]
+               (let [tx-id (byte-array (map unchecked-byte (repeat 12 (inc i))))
+                     req (stun/encode-binding-request tx-id)
+                     send-pkt (DatagramPacket. ^bytes req (alength ^bytes req)
+                                               (InetAddress/getByName "127.0.0.1")
+                                               (int (:udp-port srv)))]
+                 (.send client send-pkt)
+                 (when (< i 2)
+                   (let [recv-buf (byte-array 512)
+                         recv-pkt (DatagramPacket. recv-buf (alength recv-buf))]
+                     (.receive client recv-pkt)))))
+             (Thread/sleep 100)
+             (is (some #(= :stun-rate-limited (:reason %)) @diags)))
+           (finally
+             ((:stop! srv))))))))
