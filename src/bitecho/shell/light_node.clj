@@ -3236,11 +3236,13 @@
                                                  (when-let [payload (:payload evt)]
                                                    (when state-atom
                                                      (let [st @state-atom
+                                                           nip (node-transport-ip client-node)
+                                                           eff-ip (if (= "unknown-transport" nip)
+                                                                    (defense/extract-transport-ip host)
+                                                                    nip)
                                                            res (light-core/handle-wire-payload
                                                                 st payload privkey-bytes
-                                                                {:transport-ip (defense/extract-transport-ip
-                                                                                (or (node-transport-ip client-node)
-                                                                                    host))
+                                                                {:transport-ip eff-ip
                                                                  :now-ms (System/currentTimeMillis)})]
                                                        (reset! state-atom (:state res))
                                                        (when (seq (:stdout-events res))

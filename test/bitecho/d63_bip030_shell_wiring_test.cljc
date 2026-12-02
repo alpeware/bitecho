@@ -38,9 +38,10 @@
                 (and (= ip (defense/extract-transport-ip ip))
                      (= ip (defense/extract-transport-ip (str ip ":" port)))
                      (= ip (defense/extract-transport-ip (str "::ffff:" ip)))
+                     (= ip (defense/extract-transport-ip (str "[::ffff:" ip "]:" port)))
                      (= ip (defense/extract-transport-ip {:ip ip :port port}))
                      (= ip (defense/extract-transport-ip {:host ip :port port}))
-                     (= "2001:db8::1" (defense/extract-transport-ip "[2001:db8::1]:5010"))
+                     (= "2001:db8::1" (defense/extract-transport-ip "[2001:DB8::1]:5010"))
                      (= "unknown-transport" (defense/extract-transport-ip nil))
                      (= "unknown-transport" (defense/extract-transport-ip "")))))
 
