@@ -4678,6 +4678,22 @@
                      :net-envelopes [intent-env]
                      :stdout-events []}))))))))))
 
+(defn- keywordize-structured-arg
+  "Recursively converts string map keys to keywords into fresh hash-maps
+   (CLJS `sorted-map`-safe) while preserving vectors and scalars."
+  [x]
+  (cond
+    (map? x)
+    (reduce-kv (fn [acc k v]
+                 (assoc acc
+                        (if (string? k) (keyword k) k)
+                        (keywordize-structured-arg v)))
+               {}
+               x)
+    (vector? x)
+    (mapv keywordize-structured-arg x)
+    :else x))
+
 (defn- parse-structured-arg
   [val]
   (if (string? val)
@@ -4693,7 +4709,7 @@
               (edn/read-string trimmed)
               (catch #?(:clj Exception :cljs :default) _ val))))
         val))
-    val))
+    (keywordize-structured-arg val)))
 
 (defn- exec-lock-intent [state cmd-map privkey-bytes]
   (let [raw-receiver (or (get cmd-map "receiver") (get cmd-map "recipient") (get cmd-map "to")

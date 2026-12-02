@@ -4353,6 +4353,55 @@
           (is (= (+ 5000 8457) (get-in st-g2 [:account :balance])))
           (is (= (+ 5000 1493) (get-in st-n2 [:account :balance]))))))))
 
+(defspec ^{:doc "Verifies pre-parsed JSON string-keyed maps passed to `puzzle-eval` (e.g. via HTTP `/ctl`) produce identical SCI evaluation results to EDN/JSON string solutions."}
+  prop-puzzle-eval-and-release-intent-json-map-solution-parity
+  50
+  (let [id (test-identity)
+        priv (:priv id)
+        st (light-core/init-light-state (:identity id) {})]
+    (prop/for-all [secret gen/string-alphanumeric
+                   amount (gen/choose 10 10000)]
+                  (let [src (str "(fn [env solution] (if (= (:preimage solution) " (pr-str secret) ") [[:release (:amount env) (:receiver env)]] []))")
+            ;; 1) Pre-parsed JSON map with string key {"preimage" secret} (as sent via HTTP /ctl)
+                        res-map (light-core/handle-command
+                                 st
+                                 {"cmd" "puzzle-eval"
+                                  "puzzle_source" src
+                                  "amount" amount
+                                  "solution" {"preimage" secret}}
+                                 priv)
+            ;; 2) EDN string "{:preimage ...}"
+                        res-edn (light-core/handle-command
+                                 st
+                                 {"cmd" "puzzle-eval"
+                                  "puzzle_source" src
+                                  "amount" amount
+                                  "solution" (pr-str {:preimage secret})}
+                                 priv)
+            ;; 3) Wrong secret as JSON map must fail closed
+                        res-bad (light-core/handle-command
+                                 st
+                                 {"cmd" "puzzle-eval"
+                                  "puzzle_source" src
+                                  "amount" amount
+                                  "solution" {"preimage" (str secret "-wrong")}}
+                                 priv)
+            ;; 4) Nested JSON map inside map also keywordizes cleanly
+                        nested-src (str "(fn [env solution] (if (= (get-in solution [:outer :inner]) " (pr-str secret) ") [[:release (:amount env) (:receiver env)]] []))")
+                        res-nested (light-core/handle-command
+                                    st
+                                    {"cmd" "puzzle-eval"
+                                     "puzzle_source" nested-src
+                                     "amount" amount
+                                     "solution" {"outer" {"inner" secret}}}
+                                    priv)]
+                    (and (true? (get-in res-map [:response "ok"]))
+                         (true? (get-in res-map [:response "valid"]))
+                         (= (get-in res-map [:response "conditions"])
+                            (get-in res-edn [:response "conditions"]))
+                         (false? (get-in res-bad [:response "valid"]))
+                         (true? (get-in res-nested [:response "valid"])))))))
+
 
 
 
