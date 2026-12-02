@@ -2454,6 +2454,84 @@
                        (swap! state-atom assoc-in [:artifact-pointers [p-sub p-path]] ptr)
                        (fetch-blob-or-done! (:pointer/target ptr))))))))))))))
 
+(defn hydrate-pointer-readthrough-async!
+  "D2 (Node.js): Fail-closed HTTP pointer-layer read-through on local cache miss for
+   `verify-subnet-anchor` and `capability-resolve`. Uses pure `light-core/plan-pointer-readthrough`
+   and `light-core/hydrate-fetched-pointer-and-blob`, counting any verification/fetch failures
+   in `:diagnostics` (Rule 5)."
+  [state-atom eff-verb cmd-map relay-url cb]
+  (let [plan (light-core/plan-pointer-readthrough @state-atom eff-verb cmd-map)
+        base (when (and (string? relay-url) (not (str/blank? relay-url)))
+               (str/replace (str/trim relay-url) #"/+$" ""))]
+    (if-not (and (:needed? plan) base)
+      (cb @state-atom)
+      (let [kind (:kind plan)
+            sub (:subnet plan)
+            path (:path plan)
+            ptr-url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
+                         "&path=" (js/encodeURIComponent (str path)))]
+        (http-get-string!
+         ptr-url 10000
+         (fn [body]
+           (if-not (and (string? body) (not (str/blank? body)))
+             (cb @state-atom)
+             (let [parsed (or (try (edn/read-string body) (catch :default _ nil))
+                              (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
+                   raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                   norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                   cid (when norm-ptr (:pointer/target norm-ptr))]
+               (if-not (and cid (string? cid) (not (str/blank? cid)))
+                 (do
+                   (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+                   (cb @state-atom))
+                 (http-get-bytes!
+                  (str base "/artifact/v1/blob/" cid)
+                  nil 15000
+                  (fn [res]
+                    (if-not (:ok? res)
+                      (cb @state-atom)
+                      (let [u8 (crypto/compact-u8 (:bytes res))
+                            hyd (light-core/hydrate-fetched-pointer-and-blob
+                                 @state-atom kind sub path raw-ptr u8)]
+                        (if (:ok? hyd)
+                          (do
+                            (reset! state-atom (:state hyd))
+                            (cb @state-atom))
+                          (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                            (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
+                            (cb @state-atom))))))))))))))))
+
+(defn replicate-published-pointer-async!
+  "D2 (Node.js): Replicates a locally published `anchor-subnet` or `capability-publish`
+   signed pointer + blob to `POST /artifact/v1/blob` and `POST /artifact/v1/pointer` on
+   `relay-url` so late-joining peers can discover it via HTTP read-through (Rule 5)."
+  [state-atom eff-verb res relay-url cb]
+  (let [pub-art (light-core/extract-publishable-pointer-artifact @state-atom eff-verb res)
+        base (when (and (string? relay-url) (not (str/blank? relay-url)))
+               (str/replace (str/trim relay-url) #"/+$" ""))]
+    (if-not (and pub-art base)
+      (cb)
+      (let [blob-url (str base "/artifact/v1/blob")
+            ptr-url (str base "/artifact/v1/pointer")
+            ptr-edn (pr-str (:pointer pub-art))]
+        (http-post-bytes-detailed!
+         blob-url (:blob-bytes pub-art)
+         {"Content-Type" (or (:media-type pub-art) "application/octet-stream")}
+         15000
+         (fn [b-res]
+           (if-not (and (:status b-res) (<= 200 (:status b-res) 299))
+             (do
+               (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+               (cb))
+             (http-post-bytes-detailed!
+              ptr-url ptr-edn
+              {"Content-Type" "application/edn"}
+              15000
+              (fn [p-res]
+                (when-not (and (:status p-res) (<= 200 (:status p-res) 299))
+                  (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0)))
+                (cb))))))))))
+
 (defn migrate-legacy-state-file!
   "BIP-025 §2.4 (V2, A1, A2): Crash-safe, idempotent extract-before-compact migration of legacy
    bloated `state.fressian` into `<state-dir>/cache/blobs/<2>/<cid>` + `<state-dir>/cache/index.fressian`."
@@ -5318,6 +5396,33 @@
                        (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
                      (finish-resp! res)))))
 
+              (contains? #{"verify-subnet-anchor" "capability-resolve"} eff-domain-verb)
+              (let [art-relay (or (get cmd-map "relay_url")
+                                  (get cmd-map "relay-url")
+                                  (:relay-url cmd-map)
+                                  relay-url)]
+                (hydrate-pointer-readthrough-async!
+                 state-atom eff-domain-verb cmd-map art-relay
+                 (fn [st-for-cmd]
+                   (let [res (light-core/process-jsonl-line st-for-cmd effective-line (:privkey-bytes identity))]
+                     (when (:state res)
+                       (reset! state-atom (:state res))
+                       (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
+                     (finish-resp! res)))))
+
+              (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb)
+              (let [art-relay (or (get cmd-map "relay_url")
+                                  (get cmd-map "relay-url")
+                                  (:relay-url cmd-map)
+                                  relay-url)
+                    res (light-core/process-jsonl-line @state-atom effective-line (:privkey-bytes identity))]
+                (when (:state res)
+                  (reset! state-atom (:state res))
+                  (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
+                (replicate-published-pointer-async!
+                 state-atom eff-domain-verb res art-relay
+                 (fn [] (finish-resp! res))))
+
               :else
               (let [st-before @state-atom
                     status-cmd? (= verb "status")
@@ -7258,6 +7363,34 @@
                                                    (when state-file (save-light-state! state-file @state-atom))
                                                    (emit-json-line! (:response res))
                                                    (.exit js/process (if (true? (get (:response res) "ok")) 0 1))))))
+
+                                            (contains? #{"verify-subnet-anchor" "capability-resolve"} eff-domain-verb)
+                                            (let [art-relay (or (get cmd-map "relay_url")
+                                                                (get cmd-map "relay-url")
+                                                                (:relay-url cmd-map)
+                                                                effective-relay-url)]
+                                              (hydrate-pointer-readthrough-async!
+                                               state-atom eff-domain-verb cmd-map art-relay
+                                               (fn [st-for-cmd]
+                                                 (let [res (light-core/handle-command st-for-cmd cmd-map (:privkey-bytes identity))]
+                                                   (when (:state res) (reset! state-atom (:state res)))
+                                                   (when state-file (save-light-state! state-file @state-atom))
+                                                   (emit-json-line! (:response res))
+                                                   (.exit js/process (if (true? (get (:response res) "ok")) 0 1))))))
+
+                                            (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb)
+                                            (let [art-relay (or (get cmd-map "relay_url")
+                                                                (get cmd-map "relay-url")
+                                                                (:relay-url cmd-map)
+                                                                effective-relay-url)
+                                                  res (light-core/handle-command @state-atom cmd-map (:privkey-bytes identity))]
+                                              (when (:state res) (reset! state-atom (:state res)))
+                                              (when state-file (save-light-state! state-file @state-atom))
+                                              (replicate-published-pointer-async!
+                                               state-atom eff-domain-verb res art-relay
+                                               (fn []
+                                                 (emit-json-line! (:response res))
+                                                 (.exit js/process (if (true? (get (:response res) "ok")) 0 1)))))
 
                                             :else
                                             (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get"} eff-domain-verb)

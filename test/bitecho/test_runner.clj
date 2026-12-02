@@ -55,6 +55,7 @@
             [bitecho.d63-bip030-shell-wiring-test]
             [bitecho.d64-fd-diagnostics-test]
             [bitecho.d65-d3-d4-preeval-and-vault-ctl-test]
+            [bitecho.d66-d2-pointer-readthrough-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]
