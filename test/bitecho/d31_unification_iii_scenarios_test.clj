@@ -676,11 +676,11 @@
 ;; =============================================================================
 
 (deftest scenario-s-d31-5-cli-desugaring-advanced-bundle-put-and-broadcast-drop
-  (testing "S-D31-5a: All 12 canonical verbs + all 68/68 supported-cli-verbs + 8/8 runner aliases desugar deterministically"
+  (testing "S-D31-5a: All 12 canonical verbs + all 73/73 supported-cli-verbs + 8/8 runner aliases desugar deterministically"
     (is (= 12 (count cli/canonical-cli-verbs)))
     (is (= ["connect" "ctl" "get" "inbox" "list" "lock" "put" "send" "serve" "spend" "transfer" "wait"]
            cli/canonical-cli-verbs))
-    (is (= 68 (count cli/supported-cli-verbs)))
+    (is (= 73 (count cli/supported-cli-verbs)))
     (doseq [v cli/supported-cli-verbs]
       (is (contains? cli/legacy-verb-desugar-table v) (str "Missing legacy verb in desugar table: " v))
       (let [entry (get cli/legacy-verb-desugar-table v)]

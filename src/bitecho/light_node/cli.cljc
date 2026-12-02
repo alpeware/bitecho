@@ -9,7 +9,7 @@
 ;; =============================================================================
 
 (def supported-cli-verbs
-  "Canonical sorted vector of all 68 supported CLI verbs across Bitecho shells."
+  "Canonical sorted vector of all 73 supported CLI verbs across Bitecho shells."
   ["accept"
    "account"
    "ack"
@@ -68,6 +68,10 @@
    "retransmit-outbox"
    "send"
    "settle-intent"
+   "spend-dac-issue"
+   "spend-dac-list"
+   "spend-dac-revoke"
+   "spend-dac-spend"
    "status"
    "storage-get"
    "storage-list"
@@ -76,11 +80,12 @@
    "subscribe-subnets"
    "sync-account"
    "transfer"
+   "vault-status"
    "verify-subnet-anchor"
    "wait"])
 
 (def supported-cli-verbs-set
-  "Set of all 68 legacy/domain CLI verbs for O(1) membership check."
+  "Set of all 73 legacy/domain CLI verbs for O(1) membership check."
   (set supported-cli-verbs))
 
 (def canonical-cli-verbs
@@ -103,7 +108,7 @@
   (set canonical-cli-verbs))
 
 (def legacy-verb-desugar-table
-  "Complete 68/68 desugaring table mapping every legacy verb in `supported-cli-verbs`
+  "Complete 73/73 desugaring table mapping every legacy verb in `supported-cli-verbs`
    to its canonical 1-of-12 verb (`F-U1`)."
   {"accept"               {:canonical "connect"  :domain-cmd "accept"}
    "account"              {:canonical "get"      :domain-cmd "account"}
@@ -163,6 +168,10 @@
    "retransmit-outbox"    {:canonical "send"     :domain-cmd "retransmit-outbox"}
    "send"                 {:canonical "send"     :domain-cmd "send"}
    "settle-intent"        {:canonical "spend"    :domain-cmd "settle-intent"}
+   "spend-dac-issue"      {:canonical "put"      :domain-cmd "spend-dac-issue"}
+   "spend-dac-list"       {:canonical "list"     :domain-cmd "spend-dac-list"}
+   "spend-dac-revoke"     {:canonical "ctl"      :domain-cmd "spend-dac-revoke"}
+   "spend-dac-spend"      {:canonical "spend"    :domain-cmd "spend-dac-spend"}
    "status"               {:canonical "get"      :domain-cmd "status"}
    "storage-get"          {:canonical "get"      :domain-cmd "storage-get"}
    "storage-list"         {:canonical "list"     :domain-cmd "storage-list"}
@@ -171,6 +180,7 @@
    "subscribe-subnets"    {:canonical "list"     :domain-cmd "subscribe-subnets"}
    "sync-account"         {:canonical "get"      :domain-cmd "sync-account"}
    "transfer"             {:canonical "transfer" :domain-cmd "transfer"}
+   "vault-status"         {:canonical "get"      :domain-cmd "vault-status"}
    "verify-subnet-anchor" {:canonical "get"      :domain-cmd "verify-subnet-anchor"}
    "wait"                 {:canonical "wait"     :domain-cmd "wait"}})
 
