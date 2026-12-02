@@ -592,3 +592,143 @@
       :relay-legs-max max-legs
       :pressure-state pressure
       :counters (defense-digest-counters defense-state)})))
+
+;; =============================================================================
+;; 3. BIP-030 Shell Wiring Pure Helpers (F1 Transport-IP & F3 DTLS/UDP Ingress)
+;; =============================================================================
+
+(defn extract-transport-ip
+  "Normalizes a shell transport endpoint (`{:ip ...}`, `{:host ...}`, `\"ip:port\"`,
+   `\"[ipv6]:port\"`, `\"::ffff:ipv4\"`, or plain IP string) into a canonical IP string.
+   Returns `\"unknown-transport\"` when nil or blank."
+  [addr]
+  (let [raw (cond
+              (nil? addr) nil
+              (string? addr) addr
+              (map? addr) (or (:ip addr) (:host addr) (:address addr) (:remote-address addr))
+              :else (str addr))
+        s (when (string? raw) (str/trim raw))]
+    (if (str/blank? s)
+      "unknown-transport"
+      (let [s1 (if (str/starts-with? (str/lower-case s) "::ffff:")
+                 (subs s 7)
+                 s)
+            s2 (cond
+                 (and (str/starts-with? s1 "[") (str/includes? s1 "]"))
+                 (subs s1 1 (str/index-of s1 "]"))
+
+                 ;; IPv4 host:port (single colon)
+                 (and (str/includes? s1 ":")
+                      (= (str/index-of s1 ":") (str/last-index-of s1 ":")))
+                 (subs s1 0 (str/index-of s1 ":"))
+
+                 :else s1)]
+        (if (str/blank? s2) "unknown-transport" s2)))))
+
+(defn evaluate-dtls-ingress-connect
+  "Pure BIP-030 F3 DTLS/UDP/TCP agent connection admission gate (Rules 2, 4, 5).
+   Runs `evaluate-request` on the incoming peer's real transport IP before admitting
+   the child DataChannel node into `agent-conns`.
+   Returns `[new-defense-state decision effects]`."
+  [defense-state {:keys [transport-ip route now-ms]}]
+  (let [ip (extract-transport-ip transport-ip)
+        now (long (or now-ms 0))
+        eff-route (or route "/dtls/agent-connect")
+        [st1 dec1 effs1] (evaluate-request defense-state
+                                           {:source-id ip
+                                            :traffic-class :zero-burn-relay-unanchored
+                                            :authenticated? false
+                                            :route eff-route
+                                            :now-ms now})
+        effs' (if (and (not= :allow (:action dec1))
+                       (not (some #(= :diagnose (:effect %)) effs1)))
+                (conj (vec effs1)
+                      {:effect :diagnose
+                       :type :diagnose
+                       :reason :dtls-ingress-connect-rejected
+                       :action (:action dec1)
+                       :route eff-route
+                       :source-hash (:source-hash dec1)})
+                (vec effs1))]
+    [st1 dec1 effs']))
+
+(defn evaluate-dtls-ingress-frame
+  "Pure BIP-030 F3 pre-decode/pre-crypto DTLS/UDP/TCP agent frame admission gate (Rules 2, 4, 5).
+   1. Enforces raw frame-size cap (`raw-bytes-len > max-frame-bytes`) BEFORE Fressian decode & Ed25519 verify.
+   2. Enforces outer transport-IP rate/ban check (`:zero-burn-relay-authenticated` vs `:zero-burn-relay-unanchored`).
+   Returns `[new-defense-state decision effects]`."
+  [defense-state {:keys [transport-ip raw-bytes-len authenticated? route now-ms]}]
+  (let [policy (:policy defense-state default-defense-policy)
+        ip (extract-transport-ip transport-ip)
+        now (long (or now-ms 0))
+        auth? (boolean authenticated?)
+        effective-class (if auth? :zero-burn-relay-authenticated :zero-burn-relay-unanchored)
+        raw-len (max 0 (long (or raw-bytes-len 0)))
+        max-frame (max-frame-bytes-for-class policy effective-class)
+        eff-route (or route "/dtls/agent-frame")]
+    (if (> raw-len max-frame)
+      (let [[st1 dec1 effs1] (evaluate-request defense-state
+                                               {:source-id ip
+                                                :traffic-class effective-class
+                                                :authenticated? auth?
+                                                :violation :oversize-frame
+                                                :byte-len raw-len
+                                                :route eff-route
+                                                :now-ms now})
+            forced-act (if (= :ban (:action dec1)) :ban :drop)
+            diag {:effect :diagnose
+                  :type :diagnose
+                  :reason :dtls-oversize-frame
+                  :traffic-class effective-class
+                  :raw-bytes-len raw-len
+                  :max-frame-bytes max-frame
+                  :route eff-route
+                  :source-hash (:source-hash dec1)}]
+        [st1 (assoc dec1 :action forced-act :violation :oversize-frame :reason :dtls-oversize-frame)
+         (conj (vec effs1) diag)])
+      (let [[st1 dec1 effs1] (evaluate-request defense-state
+                                               {:source-id ip
+                                                :traffic-class effective-class
+                                                :authenticated? auth?
+                                                :byte-len raw-len
+                                                :route eff-route
+                                                :now-ms now})
+            effs' (if (and (not= :allow (:action dec1))
+                           (not (some #(= :diagnose (:effect %)) effs1)))
+                    (conj (vec effs1)
+                          {:effect :diagnose
+                           :type :diagnose
+                           :reason :dtls-ingress-frame-rejected
+                           :action (:action dec1)
+                           :traffic-class effective-class
+                           :route eff-route
+                           :source-hash (:source-hash dec1)})
+                    (vec effs1))]
+        [st1 dec1 effs']))))
+
+(defn record-dtls-invalid-frame
+  "Pure BIP-030 F3 strike recorder for malformed/unauthenticated DTLS/UDP/TCP agent frames.
+   Always returns a counted `:diagnose` effect (Rule 5: Zero Silent Failures)."
+  [defense-state {:keys [transport-ip authenticated? route now-ms]}]
+  (let [ip (extract-transport-ip transport-ip)
+        now (long (or now-ms 0))
+        auth? (boolean authenticated?)
+        effective-class (if auth? :zero-burn-relay-authenticated :zero-burn-relay-unanchored)
+        eff-route (or route "/dtls/agent-frame")
+        [st1 dec1 effs1] (evaluate-request defense-state
+                                           {:source-id ip
+                                            :traffic-class effective-class
+                                            :authenticated? auth?
+                                            :violation :malformed
+                                            :route eff-route
+                                            :now-ms now})
+        forced-act (if (= :ban (:action dec1)) :ban :drop)
+        diag {:effect :diagnose
+              :type :diagnose
+              :reason :dtls-malformed-frame
+              :action forced-act
+              :traffic-class effective-class
+              :route eff-route
+              :source-hash (:source-hash dec1)}]
+    [st1 (assoc dec1 :action forced-act :violation :malformed)
+     (conj (vec effs1) diag)]))

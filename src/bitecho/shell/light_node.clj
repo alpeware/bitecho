@@ -12,6 +12,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
@@ -2438,6 +2439,17 @@
                 (try (Thread/sleep sleep-ms) (catch Exception _ nil))))
             (recur (inc attempt))))))))
 
+(defn- node-transport-ip
+  [dc-node]
+  (let [raw (or (when-let [ra (:remote-addr dc-node)]
+                  (if (instance? clojure.lang.IDeref ra) @ra ra))
+                (:routing-key dc-node))
+        addr (if (instance? java.net.InetSocketAddress raw)
+               (or (some-> ^java.net.InetSocketAddress raw .getAddress .getHostAddress)
+                   (.getHostString ^java.net.InetSocketAddress raw))
+               raw)]
+    (defense/extract-transport-ip addr)))
+
 (defn make-client-callbacks
   "Creates callback handlers for client DataChannel connection."
   [client-node channel-id connected? send-fn-atom ctx]
@@ -2471,7 +2483,10 @@
                              (let [lock-obj (or (:cmd-lock ctx) state-atom)
                                    res (locking lock-obj
                                          (let [st @state-atom
-                                               r (light-core/handle-wire-payload st payload (:privkey-bytes identity))
+                                               r (light-core/handle-wire-payload
+                                                  st payload (:privkey-bytes identity)
+                                                  {:transport-ip (node-transport-ip client-node)
+                                                   :now-ms (System/currentTimeMillis)})
                                                cache-effs (:cache-effects r)]
                                            (reset! state-atom (:state r))
                                            (when (and state-file (seq cache-effs))
@@ -3150,7 +3165,10 @@
                                                          (get item :envelope_hex) (get item :envelope))
                                              wire-bytes (when env-raw (try (basalt/hex->bytes (str env-raw)) (catch Throwable _ nil)))]
                                          (when (and wire-bytes state-atom)
-                                           (let [r (light-core/handle-wire-payload @state-atom wire-bytes privkey-bytes)]
+                                           (let [r (light-core/handle-wire-payload
+                                                    @state-atom wire-bytes privkey-bytes
+                                                    {:transport-ip (str "relay:" relay-base-url)
+                                                     :now-ms (System/currentTimeMillis)})]
                                              (reset! state-atom (:state r))
                                              (when emit-event! (doseq [ev (:stdout-events r)] (emit-event! ev)))
                                              (when (seq (:net-envelopes r))
@@ -3218,7 +3236,12 @@
                                                  (when-let [payload (:payload evt)]
                                                    (when state-atom
                                                      (let [st @state-atom
-                                                           res (light-core/handle-wire-payload st payload privkey-bytes)]
+                                                           res (light-core/handle-wire-payload
+                                                                st payload privkey-bytes
+                                                                {:transport-ip (defense/extract-transport-ip
+                                                                                (or (node-transport-ip client-node)
+                                                                                    host))
+                                                                 :now-ms (System/currentTimeMillis)})]
                                                        (reset! state-atom (:state res))
                                                        (when (seq (:stdout-events res))
                                                          (when emit-event! (doseq [ev (:stdout-events res)] (emit-event! ev))))
@@ -3460,7 +3483,10 @@
                               (let [st @state-atom
                                     st-rej (+ (long (or (get-in st [:diagnostics :p2p-signaling-rejected]) 0))
                                               (long (or (get-in st [:diagnostics :broadcast-rejected]) 0)))
-                                    res (light-core/handle-wire-payload st payload (:privkey-bytes identity))
+                                    res (light-core/handle-wire-payload
+                                         st payload (:privkey-bytes identity)
+                                         {:transport-ip (node-transport-ip peer-node)
+                                          :now-ms (System/currentTimeMillis)})
                                     cache-effs (:cache-effects res)
                                     new-st (:state res)
                                     new-rej (+ (long (or (get-in new-st [:diagnostics :p2p-signaling-rejected]) 0))
@@ -5065,7 +5091,10 @@
                                      (let [r-box (atom nil)
                                            _ (swap! state-atom
                                                     (fn [st]
-                                                      (let [r (light-core/handle-wire-payload st wire-bytes (:privkey-bytes identity))]
+                                                      (let [r (light-core/handle-wire-payload
+                                                               st wire-bytes (:privkey-bytes identity)
+                                                               {:transport-ip (str "relay:" (or (:relay-url st) "http-relay"))
+                                                                :now-ms (System/currentTimeMillis)})]
                                                         (reset! r-box r)
                                                         (:state r))))
                                            r @r-box
@@ -5317,7 +5346,10 @@
                         (get item :envelope_hex) (get item :envelope))
             wire-bytes (when env-raw (try (basalt/hex->bytes (str env-raw)) (catch Exception _ nil)))]
         (when wire-bytes
-          (let [r (light-core/handle-wire-payload @state-atom wire-bytes priv-bytes)
+          (let [r (light-core/handle-wire-payload
+                   @state-atom wire-bytes priv-bytes
+                   {:transport-ip (str "relay:" (or (:relay-url opts) "http-relay"))
+                    :now-ms (System/currentTimeMillis)})
                 cache-effs (:cache-effects r)]
             (reset! state-atom (:state r))
             (when (and state-file (seq cache-effs))
