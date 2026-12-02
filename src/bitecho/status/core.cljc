@@ -742,6 +742,7 @@
   {:close-wait-high 100
    :open-fds-high 512
    :fd-utilization-high-pct 75.0
+   :fd-utilization-reset-pct 60.0
    :disk-free-low-bytes (* 512 1024 1024)
    :cpu-steal-high-pct 20.0
    :swap-used-high-bytes (* 256 1024 1024)
@@ -822,7 +823,14 @@
          steal-fire? (>= steal-streak hyst)
          fds-fire? (and (number? fds) (> (long fds) (long (:open-fds-high cfg))))
          fd-pressure-thresh (double (:fd-utilization-high-pct cfg 75.0))
-         fd-pressure-fire? (and (number? fd-util) (>= (double fd-util) fd-pressure-thresh))
+         fd-pressure-reset (double (:fd-utilization-reset-pct cfg 60.0))
+         prev-fd-active? (boolean (get-in st [:active :fd_pressure_high] false))
+         fd-pressure-active? (cond
+                               (not (number? fd-util)) false
+                               (>= (double fd-util) fd-pressure-thresh) true
+                               (and prev-fd-active? (>= (double fd-util) fd-pressure-reset)) true
+                               :else false)
+         fd-pressure-fire? (and (not prev-fd-active?) fd-pressure-active?)
          disk-fire? (and (number? disk-free) (< (long disk-free) (long (:disk-free-low-bytes cfg))))
          swap-fire? (and (number? swap-used) (> (long swap-used) (long (:swap-used-high-bytes cfg))))
          effs (cond-> []
@@ -842,7 +850,7 @@
                  (assoc-in [:streaks :cpu_steal_high] steal-streak)
                  (assoc :active {:close_wait_high cw-fire?
                                  :open_fds_high fds-fire?
-                                 :fd_pressure_high fd-pressure-fire?
+                                 :fd_pressure_high fd-pressure-active?
                                  :disk_free_low disk-fire?
                                  :cpu_steal_high steal-fire?
                                  :swap_used_high swap-fire?})
@@ -872,6 +880,8 @@
           fd-pressure (cond
                         (some? (safe-map-get os-ctx :fd_pressure)) (boolean (safe-map-get os-ctx :fd_pressure))
                         (some? (safe-map-get os-ctx "fd_pressure")) (boolean (safe-map-get os-ctx "fd_pressure"))
+                        (and (map? thresh) (some? (safe-map-get thresh :fd_pressure_high))) (boolean (safe-map-get thresh :fd_pressure_high))
+                        (and (map? thresh) (some? (safe-map-get thresh "fd_pressure_high"))) (boolean (safe-map-get thresh "fd_pressure_high"))
                         (number? fd-util) (>= (double fd-util) (double (:fd-utilization-high-pct default-os-thresholds)))
                         :else nil)
           nn-long (fn [m k1 k2] (max 0 (long (or (safe-map-get m k1) (safe-map-get m k2) 0))))

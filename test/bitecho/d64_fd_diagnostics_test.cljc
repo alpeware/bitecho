@@ -63,19 +63,24 @@
     (is (= 75.0 (status-core/compute-fd-utilization-pct 3072 4096)))))
 
 (deftest prop-evaluate-os-thresholds-fd-pressure-invariant
-  (testing "evaluate-os-thresholds emits counted :fd-pressure-high iff fd_utilization_pct >= 75.0 without disturbing existing thresholds"
+  (testing "evaluate-os-thresholds latches :fd-pressure-high at >= 75.0%, stays latched until < 60.0%, and counts per-episode without flapping"
     (assert-prop-ok!
      "evaluate-os-thresholds-fd-pressure"
      80
      (prop/for-all [limit (gen/choose 100 8192)
-                    ratios (gen/vector (gen/choose 0 110) 1 12)]
+                    ratios (gen/vector (gen/choose 0 110) 1 16)]
                    (let [t0 (status-core/init-os-threshold-state)
-                         {:keys [state expected-breaches all-ok?]}
-                         (reduce (fn [{:keys [state expected-breaches all-ok?]} pct-int]
+                         {:keys [state expected-episodes all-ok?]}
+                         (reduce (fn [{:keys [state prev-active? expected-episodes all-ok?]} pct-int]
                                    (let [fds (long #?(:clj (Math/floor (/ (* pct-int limit) 100.0))
                                                       :cljs (js/Math.floor (/ (* pct-int limit) 100.0))))
                                          util (status-core/compute-fd-utilization-pct fds limit)
-                                         should-fire? (and (number? util) (>= util 75.0))
+                                         next-active? (cond
+                                                        (not (number? util)) false
+                                                        (>= util 75.0) true
+                                                        (and prev-active? (>= util 60.0)) true
+                                                        :else false)
+                                         should-fire? (and (not prev-active?) next-active?)
                                          [st' effs] (status-core/evaluate-os-thresholds
                                                      state
                                                      {:close_wait 0
@@ -86,7 +91,7 @@
                                                       :swap_used_bytes 0})
                                          fp-eff (first (filter #(= :fd-pressure-high (:reason %)) effs))
                                          ok? (and (= should-fire? (boolean fp-eff))
-                                                  (= should-fire? (boolean (get-in st' [:active :fd_pressure_high])))
+                                                  (= next-active? (boolean (get-in st' [:active :fd_pressure_high])))
                                                   (if should-fire?
                                                     (and (= :diagnose (:effect fp-eff))
                                                          (= fds (:open-fds fp-eff))
@@ -94,12 +99,31 @@
                                                          (= 75.0 (:threshold fp-eff)))
                                                     true))]
                                      {:state st'
-                                      :expected-breaches (if should-fire? (inc expected-breaches) expected-breaches)
+                                      :prev-active? next-active?
+                                      :expected-episodes (if should-fire? (inc expected-episodes) expected-episodes)
                                       :all-ok? (and all-ok? ok?)}))
-                                 {:state t0 :expected-breaches 0 :all-ok? true}
+                                 {:state t0 :prev-active? false :expected-episodes 0 :all-ok? true}
                                  ratios)]
                      (and all-ok?
-                          (= expected-breaches (get-in state [:counts :fd_pressure_high]))))))
+                          (= expected-episodes (get-in state [:counts :fd_pressure_high]))))))
+    (testing "explicit 75.1 -> 74.9 -> 60.0 -> 59.9 -> 75.0 hysteresis cycle does not flap and counts 2 episodes"
+      (let [t0 (status-core/init-os-threshold-state)
+            [t1 e1] (status-core/evaluate-os-thresholds t0 {:open_fds 751 :fd_limit_soft 1000})
+            [t2 e2] (status-core/evaluate-os-thresholds t1 {:open_fds 749 :fd_limit_soft 1000})
+            [t3 e3] (status-core/evaluate-os-thresholds t2 {:open_fds 600 :fd_limit_soft 1000})
+            [t4 e4] (status-core/evaluate-os-thresholds t3 {:open_fds 599 :fd_limit_soft 1000})
+            [t5 e5] (status-core/evaluate-os-thresholds t4 {:open_fds 750 :fd_limit_soft 1000})]
+        (is (some #(= :fd-pressure-high (:reason %)) e1))
+        (is (true? (get-in t1 [:active :fd_pressure_high])))
+        (is (empty? (filter #(= :fd-pressure-high (:reason %)) e2)))
+        (is (true? (get-in t2 [:active :fd_pressure_high])))
+        (is (empty? (filter #(= :fd-pressure-high (:reason %)) e3)))
+        (is (true? (get-in t3 [:active :fd_pressure_high])))
+        (is (empty? (filter #(= :fd-pressure-high (:reason %)) e4)))
+        (is (false? (get-in t4 [:active :fd_pressure_high])))
+        (is (some #(= :fd-pressure-high (:reason %)) e5))
+        (is (true? (get-in t5 [:active :fd_pressure_high])))
+        (is (= 2 (get-in t5 [:counts :fd_pressure_high])))))
     (testing "missing fd_limit_soft does not spuriously fire :fd-pressure-high"
       (let [t0 (status-core/init-os-threshold-state)
             [t1 effs] (status-core/evaluate-os-thresholds t0 {:open_fds 900})]
