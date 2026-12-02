@@ -52,6 +52,7 @@
             [bitecho.d60-bip028-phase4-accountability-test]
             [bitecho.d61-bip030-relay-defense-test]
             [bitecho.d62-bip031-spend-dac-cose-closeout-test]
+            [bitecho.d64-fd-diagnostics-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]
