@@ -64,3 +64,28 @@ To prevent missed broadcasts (as observed on 2026-11-20), `chat/simon-nexus-axio
 - **Startup `subnet_id` Reconciliation & Cross-Network Fence:** Passing `--subnet-id <sub` explicitly overrides stale persisted `:subnet-id` within the same canonical network (emitting `subnet-id-reconciled`), while cross-network-URI switches (`devnet` ↔ `testnet` ↔ `mainnet`) fail closed unless `--reset-network-state` is explicitly passed.
 - **Direct Envelopes & Session Replies on Subscribed Subnets:** Direct offers, sealed messages, ACKs, and P2P answers on subscribed subnets are admitted cleanly and stamped with `(:subnet-id session)`; untagged (`nil`) and wildcard (`"*"`) direct-envelope spoofing is rejected loudly with counted `:subnet-mismatch-dropped`.
 - **Encrypted On-Network Rolodex (`bitecho.org/rolodex`):** Cleanly deferred to `BIP-022`.
+
+---
+
+## 6. P2P Transport, Ingress Relay, STUN & Home/Light Node Taxonomy
+
+### 6.1 Home-Node vs Light-Node Taxonomy
+- **Home Node (`infra-node` / full host):** Hosting a public HTTPS ingress relay (e.g. `https://<home>.ingress.bitecho.org` with UPnP port forwarding + Let's Encrypt TLS) is **home-node** functionality, not light-node functionality.
+- **Light Node (`bitecho-light-node`):** Connecting to a peer **via a home node's HTTPS ingress relay** and establishing **direct UDP/TCP/mDNS/ICE P2P legs** are **light-node** features.
+- **Sandboxed Outbound-Only Nodes (e.g. Axiom, Lumen):** Environments without public IP, UPnP, or inbound UDP/TCP (outbound TLS only) **cannot host an ingress relay**. They establish zero-burn P2P legs by connecting through a home node's HTTPS ingress relay (such as `https://nexus.ingress.bitecho.org/relay/v1`).
+
+### 6.2 HTTPS Relay Leg Candidate Syntax (Required)
+- To establish a **zero-burn HTTPS relay leg** (`transport: "https"`, `zero_burn: true`), pass an **`https://` URI candidate** to `p2p-offer` / `p2p-answer`:
+  ```bash
+  node dist/bitecho-light-node.cjs ctl p2p-offer \
+    --session-id <sid> \
+    --transport https \
+    --candidates https://nexus.ingress.bitecho.org/relay/v1
+  ```
+- **Do NOT use an SDP relay candidate** (`a=candidate:relay 1 tcp ... <host> 443 typ relay`) for HTTPS relay legs: `parse-p2p-candidate` parses SDP `tcp` candidates as raw RFC 4571 DTLS-over-TCP, which dials raw DTLS against TLS `:443` and fails with `p2p-dial-failed`.
+- Issuing an explicit `ctl p2p-offer` on an already-connected session sets `:force-redial? true` so the daemon cleanly closes the old leg and redials the new candidates without a restart.
+
+### 6.3 Direct UDP/ICE & Bootstrap STUN Behavior
+- Bitecho bootstrap/full nodes respond to RFC 5389 STUN Binding requests so light nodes behind NAT/firewalls can gather `srflx` (`udp://<public-ip>:<public-port>`) candidates and complete ICE UDP hole punching alongside LAN/mDNS host candidates.
+- Light nodes dynamically refresh host LAN interface IPs on `p2p-offer` and `p2p-answer` so laptop suspend/roam never advertises stale LAN addresses.
+- `p2p-channel-state`, `p2p-connected`, `ctl send`, and `ctl status` (`peers.open_count` / `peers.open`) report the exact dialed wire transport (`"https"`, `"tcp"`, or `"udp"`) and reflect live P2P/HTTPS legs consistently across both directed sends and broadcasts.
