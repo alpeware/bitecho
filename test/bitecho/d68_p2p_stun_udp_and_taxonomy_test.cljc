@@ -2,7 +2,8 @@
   "Strict-TDD tests for P2P scope items #3 (bootstrap RFC 5389 STUN responder),
    #4 (home-node vs light-node capability taxonomy), and #7 (light-node UDP P2P
    listener + STUN srflx candidate gathering)."
-  (:require [bitecho.core.protocol.stun :as stun]
+  (:require [bitecho.core.protocol.dns :as dns-proto]
+            [bitecho.core.protocol.stun :as stun]
             [bitecho.light-node.core :as light-core]
             #?(:clj [bitecho.shell.infra :as infra-shell])
             #?(:clj [clojure.test :refer [deftest is testing]]
@@ -138,6 +139,40 @@
     (is (true? (stun/role-supports? :light-node :direct-udp-p2p)))
     (is (true? (stun/role-supports? :light-node :stun-srflx-gather)))
     (is (true? (stun/role-supports? :light-node :mdns-lan-p2p)))))
+
+(defspec ^{:doc "Global dns-proto/check-and-consume enforces strict <= :max-buckets LRU bound under arbitrary subnet arrivals."}
+  prop-dns-limiter-strictly-bounded-lru
+  50
+  (prop/for-all [max-b (gen/choose 2 16)
+                 keys-seq (gen/vector (gen/choose 1 40) 1 80)]
+                (let [init (dns-proto/init-limiter {:capacity 5.0 :refill-per-sec 1.0 :max-buckets max-b})
+                      final-st (reduce (fn [st [idx k]]
+                                         (let [bk (str "10.0." k ".0/24")]
+                                           (:state (dns-proto/check-and-consume st bk 1.0 (+ 1000 idx)))))
+                                       init
+                                       (map-indexed vector keys-seq))
+                      buckets (:buckets final-st)
+                      lru-idx (:lru-index final-st)]
+                  (and (<= (count buckets) max-b)
+                       (= (count buckets) (count lru-idx))
+                       (every? #(contains? buckets %) (vals lru-idx))))))
+
+(deftest test-dns-limiter-10k-sybil-flood-bounded
+  (testing "10,000 fresh Sybil subnets inside a 10s window stay strictly bounded at :max-buckets (4096) in O(log N)"
+    (let [max-b 4096
+          init (dns-proto/init-limiter {:capacity 40.0 :refill-per-sec 20.0 :max-buckets max-b})
+          final-st (loop [i 0 st init]
+                     (if (< i 10000)
+                       (let [a (quot i 256)
+                             b (rem i 256)
+                             bk (str "198." a "." b ".0/24")]
+                         (recur (inc i) (:state (dns-proto/check-and-consume st bk 1.0 (+ 1000000 i)))))
+                       st))]
+      (is (= max-b (count (:buckets final-st))))
+      (is (= max-b (count (:lru-index final-st))))
+      ;; Oldest evicted, newest retained
+      (is (not (contains? (:buckets final-st) "198.0.0.0/24")))
+      (is (contains? (:buckets final-st) "198.39.15.0/24")))))
 
 #?(:clj
    (deftest test-jvm-infra-stun-server-loopback
