@@ -353,6 +353,145 @@
       (when-not (identical? decoded decode-error-sentinel)
         (compact-decoded-bytes decoded)))))
 
+(def max-local-persistence-decompressed-bytes
+  "Maximum allowed uncompressed payload size (32 MiB) when decoding a local-persistence BTEC frame
+   (BIP-033 Item 3). Untrusted network `decode-wire` / `decode-wire-strict` remains strictly capped
+   at `max-wire-decompressed-bytes` (1 MiB)."
+  33554432)
+
+(defn- lz4-decompress-block-bounded
+  "Pure-CLJC raw LZ4 block decompressor with explicit `max-bytes` bound for local persistence
+   (BIP-033 Item 3, allowing up to 32 MiB local state while keeping network `decode-wire` at 1 MiB)."
+  [compressed-bytes start-idx end-idx orig-len max-bytes]
+  (let [orig-len (long orig-len)
+        start-idx (long start-idx)
+        end-idx (long end-idx)
+        in-len (- end-idx start-idx)]
+    (cond
+      (or (neg? orig-len) (> orig-len (long max-bytes)))
+      (throw (ex-info (str "BTEC decompressed size exceeds limit: " orig-len)
+                      {:reason :decompressed-size-exceeded :orig-len orig-len :max-bytes max-bytes}))
+
+      (zero? orig-len)
+      (if (zero? in-len)
+        #?(:clj (byte-array 0) :cljs (js/Uint8Array. 0))
+        (throw (ex-info "Corrupt LZ4 block: non-empty input for zero-length output"
+                        {:reason :corrupt-compressed-frame})))
+
+      (<= in-len 0)
+      (throw (ex-info "Corrupt LZ4 block: empty input for non-zero output"
+                      {:reason :corrupt-compressed-frame}))
+
+      :else
+      (let [out #?(:clj (byte-array orig-len) :cljs (js/Uint8Array. orig-len))]
+        (loop [in-pos start-idx
+               out-pos 0]
+          (if (>= in-pos end-idx)
+            (if (= out-pos orig-len)
+              out
+              (throw (ex-info "Corrupt LZ4 block: unexpected end of stream"
+                              {:reason :corrupt-compressed-frame})))
+            (let [token (fcore/u8 compressed-bytes in-pos)
+                  in-pos-1 (inc in-pos)
+                  lit-base (unsigned-bit-shift-right token 4)
+                  [lit-len in-pos-2] (if (= lit-base 15)
+                                       (loop [acc 15
+                                              p in-pos-1]
+                                         (when (>= p end-idx)
+                                           (throw (ex-info "Corrupt LZ4 block: truncated literal length"
+                                                           {:reason :corrupt-compressed-frame})))
+                                         (let [b (fcore/u8 compressed-bytes p)
+                                               next-acc (+ acc b)]
+                                           (when (> next-acc orig-len)
+                                             (throw (ex-info "Corrupt LZ4 block: literal length overflow"
+                                                             {:reason :corrupt-compressed-frame})))
+                                           (if (= b 255)
+                                             (recur next-acc (inc p))
+                                             [next-acc (inc p)])))
+                                       [lit-base in-pos-1])
+                  lit-end-in (+ in-pos-2 lit-len)
+                  lit-end-out (+ out-pos lit-len)]
+              (when (or (> lit-end-in end-idx) (> lit-end-out orig-len))
+                (throw (ex-info "Corrupt LZ4 block: literal copy out of bounds"
+                                {:reason :corrupt-compressed-frame})))
+              (loop [i 0]
+                (when (< i lit-len)
+                  (fcore/aset-u8! out (+ out-pos i) (fcore/u8 compressed-bytes (+ in-pos-2 i)))
+                  (recur (inc i))))
+              (if (= lit-end-in end-idx)
+                (if (= lit-end-out orig-len)
+                  out
+                  (throw (ex-info "Corrupt LZ4 block: output size mismatch after final literals"
+                                  {:reason :corrupt-compressed-frame})))
+                (do
+                  (when (> (+ lit-end-in 2) end-idx)
+                    (throw (ex-info "Corrupt LZ4 block: truncated match offset"
+                                    {:reason :corrupt-compressed-frame})))
+                  (let [offset (bit-or (fcore/u8 compressed-bytes lit-end-in)
+                                       (bit-shift-left (fcore/u8 compressed-bytes (inc lit-end-in)) 8))
+                        in-pos-3 (+ lit-end-in 2)]
+                    (when (or (<= offset 0) (> offset lit-end-out))
+                      (throw (ex-info "Corrupt LZ4 block: invalid match offset"
+                                      {:reason :corrupt-compressed-frame :offset offset})))
+                    (let [m-base (bit-and token 0x0f)
+                          [match-len in-pos-4] (if (= m-base 15)
+                                                 (loop [acc 19
+                                                        p in-pos-3]
+                                                   (when (>= p end-idx)
+                                                     (throw (ex-info "Corrupt LZ4 block: truncated match length"
+                                                                     {:reason :corrupt-compressed-frame})))
+                                                   (let [b (fcore/u8 compressed-bytes p)
+                                                         next-acc (+ acc b)]
+                                                     (when (> (+ lit-end-out next-acc) orig-len)
+                                                       (throw (ex-info "Corrupt LZ4 block: match length overflow"
+                                                                       {:reason :corrupt-compressed-frame})))
+                                                     (if (= b 255)
+                                                       (recur next-acc (inc p))
+                                                       [next-acc (inc p)])))
+                                                 [(+ m-base 4) in-pos-3])
+                          match-end-out (+ lit-end-out match-len)
+                          match-src (- lit-end-out offset)]
+                      (when (> match-end-out orig-len)
+                        (throw (ex-info "Corrupt LZ4 block: match copy overrun"
+                                        {:reason :corrupt-compressed-frame})))
+                      (loop [i 0]
+                        (when (< i match-len)
+                          (fcore/aset-u8! out (+ lit-end-out i) (fcore/u8 out (+ match-src i)))
+                          (recur (inc i))))
+                      (recur in-pos-4 match-end-out))))))))))))
+
+(defn- unwrap-local-btec-frame
+  "Pure-CLJC BTEC+LZ4 unwrapper for local persistence files with a `max-bytes` bound (default 32 MiB)."
+  [ba max-bytes]
+  (let [n (count-bytes ba)]
+    (when (< n 9)
+      (throw (ex-info "Truncated BTEC frame" {:reason :corrupt-compressed-frame :bytes n})))
+    (let [tag (fcore/u8 ba 4)
+          orig-len (+ (* (fcore/u8 ba 5) 16777216)
+                      (* (fcore/u8 ba 6) 65536)
+                      (* (fcore/u8 ba 7) 256)
+                      (fcore/u8 ba 8))]
+      (when (not= tag btec-tag-lz4)
+        (throw (ex-info "Unknown BTEC compression tag" {:reason :unknown-compression-tag :tag tag})))
+      (lz4-decompress-block-bounded ba 9 n orig-len max-bytes))))
+
+(defn decode-local-persistence-wire
+  "Decodes local-persistence Fressian bytes (`state.fressian`), accepting both uncompressed legacy
+   files and BTEC+LZ4 compressed frames up to `max-local-persistence-decompressed-bytes` (32 MiB).
+   Untrusted network `decode-wire` / `decode-wire-strict` remains single-arity and capped at 1 MiB."
+  ([ba] (decode-local-persistence-wire ba max-local-persistence-decompressed-bytes))
+  ([ba max-bytes]
+   (try
+     (when (and (bytes? ba) (pos? (count-bytes ba)))
+       (let [payload-bytes (if (btec-compressed-frame? ba)
+                             (unwrap-local-btec-frame ba max-bytes)
+                             ba)
+             decoded (decode-fressian-or-nippy-bytes payload-bytes)]
+         (when-not (identical? decoded decode-error-sentinel)
+           (compact-decoded-bytes decoded))))
+     (catch #?(:clj Exception :cljs :default) _
+       nil))))
+
 (defn decode-wire
   "Decodes wire bytes into Clojure persistent data structures."
   [ba]

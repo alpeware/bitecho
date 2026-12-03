@@ -2450,8 +2450,10 @@
                                  updated (when (and agent-conns
                                                     (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))
                                            (apply-mesh-conn-event! agent-conns @conn-key
-                                                                   {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))]
-                             (when (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type updated agent-node)
+                                                                   {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
+                                 live-conn (or updated (when agent-conns (get @agent-conns @conn-key)))]
+                             (if-not (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type live-conn agent-node)
+                               (log-mesh-error (str "Ignored stale agent RPC (" evt-type ") on conn " @conn-key) nil)
                                (cond
                                  chunk-req?
                                  (let [req-cid (str (:cid unwrapped))

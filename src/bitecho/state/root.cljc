@@ -580,3 +580,35 @@
     {:ok? (and (empty? uninventoried) (empty? stale))
      :uninventoried uninventoried
      :stale-allowlist stale}))
+
+;; =============================================================================
+;; BIP-033 PR 1: Orphan State-Tmp Classification & Events-Log Mirroring Filter
+;; =============================================================================
+
+(defn classify-orphan-state-tmps
+  "Pure helper (BIP-033 Item 1). Given the base state filename (e.g. `\"state.fressian\"`) and
+   a sequence of filenames in the state directory, returns the subset that are orphaned
+   barrier/atomic-write temporary files (`<base>.barrier.<ts>.tmp`, `<base>.barrier.tmp`,
+   `<base>.tmp-*`), never matching the live state file, `.good`, `.bak`, or lock files."
+  [base-filename dir-entries]
+  (let [base (str (or base-filename "state.fressian"))
+        barrier-exact (str base ".barrier.tmp")
+        barrier-prefix (str base ".barrier.")
+        tmp-prefix (str base ".tmp-")]
+    (vec (filter (fn [fname]
+                   (and (string? fname)
+                        (or (= fname barrier-exact)
+                            (and (str/starts-with? fname barrier-prefix)
+                                 (str/ends-with? fname ".tmp"))
+                            (str/starts-with? fname tmp-prefix))))
+                 (or dir-entries [])))))
+
+(defn mirror-to-events-log?
+  "Pure helper (BIP-033 Item 4). Returns true iff `payload` is an asynchronous daemon event
+   (carrying an `\"event\"` or `:event` key) that should be appended to `events.jsonl`.
+   Synchronous `ctl` request/response maps (e.g. `ctl inbox --peek`) return false so they
+   are never mirrored into `events.jsonl`."
+  [payload]
+  (boolean (and (map? payload)
+                (or (some? (get payload "event"))
+                    (some? (get payload :event))))))

@@ -1541,15 +1541,16 @@
                (not (anon-conn-key? conn-key)))))
 
 (defn should-serve-agent-rpc?
-  "Pure Rule 4 stale-generation gate for serving an incoming agent event/RPC.
-   When `agent-conns` is present, anonymous one-shot RPCs skip `:on-message` and are served
-   directly; all other events (including authenticated `:query-chain-state` / chunk requests)
-   must match the live `(:node updated-conn)` so superseded generations cannot serve responses."
-  [has-agent-conns? conn-key event-type updated-conn agent-node]
+  "Pure Rule 4 stale-generation gate for serving an incoming agent event/RPC (BIP-033 Item 11).
+   When `agent-conns` is present, BOTH authenticated and anonymous ephemeral RPCs must match a
+   live (`(not (#{:down :failed} (:phase live-conn)))`) entry whose `:node` equals `agent-node`,
+   preventing superseded authenticated generations and concurrently reaped `[:anon N]` slots
+   from serving late responses."
+  [has-agent-conns? _conn-key _event-type live-conn agent-node]
   (boolean (or (not has-agent-conns?)
-               (and (contains? ephemeral-agent-rpc-types event-type)
-                    (anon-conn-key? conn-key))
-               (= agent-node (:node updated-conn)))))
+               (and (map? live-conn)
+                    (not (#{:down :failed} (:phase live-conn)))
+                    (= agent-node (:node live-conn))))))
 
 (defn rebind-agent-conn-sender
   "Pure helper. Moves connection entry from anon-key to sender-hex when an agent authenticates.

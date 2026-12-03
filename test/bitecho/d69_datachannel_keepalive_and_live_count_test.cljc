@@ -114,8 +114,8 @@
       (is (false? (core-mesh/should-serve-agent-rpc? true pk :artifact-blob-chunk-req updated-conn stale-node)))
       ;; Current authenticated node MUST be allowed
       (is (true? (core-mesh/should-serve-agent-rpc? true pk :query-chain-state updated-conn live-node)))
-      ;; Anonymous one-shot RPC (where updated-conn is nil because :on-message was skipped) MUST be allowed
-      (is (true? (core-mesh/should-serve-agent-rpc? true [:anon 42] :query-chain-state nil stale-node)))
-      (is (true? (core-mesh/should-serve-agent-rpc? true [:anon 42] :artifact-blob-chunk-req nil stale-node)))
+      ;; Anonymous one-shot RPC on a LIVE matching [:anon 42] slot MUST be allowed (BIP-033 Item 11)
+      (is (true? (core-mesh/should-serve-agent-rpc? true [:anon 42] :query-chain-state {:phase :open :node stale-node} stale-node)))
+      (is (true? (core-mesh/should-serve-agent-rpc? true [:anon 42] :artifact-blob-chunk-req {:phase :open :node stale-node} stale-node)))
       ;; Non-ephemeral regular event on stale node MUST be rejected
       (is (false? (core-mesh/should-serve-agent-rpc? true pk :receive-gossip updated-conn stale-node))))))

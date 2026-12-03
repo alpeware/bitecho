@@ -1450,6 +1450,7 @@
          no-auto-sync? (boolean (some #{"--no-auto-sync"} clean-args))
          explicit-auto-sync? (boolean (some #{"--auto-sync"} clean-args))
          auto-sync? (and (not no-auto-sync?) (or explicit-auto-sync? serve?))
+         relay-only? (boolean (some #{"--relay-only"} clean-args))
          sync? (boolean (some #{"--sync"} clean-args))
          connect? (cond
                     (some #{"--no-connect"} clean-args) false
@@ -1554,6 +1555,7 @@
                          (cond-> m
                            (and subnet-id (nil? (get m "subnet_id"))) (assoc "subnet_id" subnet-id)))}
        no-poll? (assoc :no-poll? true)
+       relay-only? (assoc :relay-only? true)
        control-port (assoc :control-port control-port)
        max-epoch-skew (assoc :max-epoch-skew max-epoch-skew)
        max-cache-bytes (assoc :max-cache-bytes max-cache-bytes)
@@ -2007,7 +2009,8 @@
           buf (if (.isBuffer js/Buffer encoded)
                 encoded
                 (.from js/Buffer (.-buffer encoded) (.-byteOffset encoded) (.-byteLength encoded)))
-          tmp-path (str path-key ".barrier." (.now js/Date) ".tmp")
+          ;; BIP-033 Item 1: reuse deterministic single-slot .barrier.tmp per state-file
+          tmp-path (str path-key ".barrier.tmp")
           prev-p (or (get @light-state-barrier-chains-atom path-key) (js/Promise.resolve true))
           next-p (-> prev-p
                      (.catch (fn [_] nil))
@@ -4078,7 +4081,14 @@
                                          (-> st
                                              (update-in [:diagnostics :account-sync-inband-failed] (fnil inc 0))
                                              (update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0)))))
-                     (cb {:synced false :ok? false :reason err :error err})))))))]
+                     (cb {:synced false :ok? false :reason err :error err})))))))
+          fallback-or-fail!
+          (fn [relay-err]
+            (if (light-core/should-attempt-inband-chain-state-fallback? opts)
+              (run-inband!)
+              (do
+                (swap! state-atom update-in [:diagnostics :relay-chain-state-sync-failed] (fnil inc 0))
+                (cb {:synced false :ok? false :reason (or relay-err "relay-chain-state-sync-failed") :error (or relay-err "relay-chain-state-sync-failed")}))))]
       (if-let [fast-relay-url (infer-bootstrap-relay-url bootstrap opts)]
         (let [nonce (str (js/Date.now) "-" (.toString (.randomBytes node-crypto 8) "hex"))
               opts' (assoc opts :pubkey pubkey :nonce nonce :timeout-ms (or (:timeout-ms opts) 3000))]
@@ -4105,9 +4115,9 @@
                      (do
                        (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st (:snapshot q-res))))
                        (cb {:ok? true :state @state-atom :quorum-result q-res}))
-                     (run-inband!)))
-                 (run-inband!))))))
-        (run-inband!)))))
+                     (fallback-or-fail! (:error q-res))))
+                 (fallback-or-fail! (or (get relay-resp "error") (get relay-resp :error) "no-verified-relay-snapshots")))))))
+        (fallback-or-fail! "no-relay-url")))))
 
 (defn fetch-directory-descriptor!
   "Fetches and parses a directory descriptor for `nickname` under `domain`."
@@ -5340,7 +5350,8 @@
   "Processes a single STDIN or `--cmd-file` JSON line in `serve` mode, invoking `(done-cb resp)` when complete."
   [line ctx done-cb]
   (let [{:keys [state-atom conn-atom events-out state-file identity bootstrap conn-opts ingress-peers-atom p2p-peers-atom mdns-atom]} ctx
-        emit! (fn [payload] (emit-json-line! payload events-out))
+        emit! (fn [payload]
+                (emit-json-line! payload (when (state-root/mirror-to-events-log? payload) events-out)))
         raw-cmd-map (parse-json-safe line)
         verb (when (map? raw-cmd-map) (get raw-cmd-map "cmd"))
         cmd-map (if (map? raw-cmd-map) (enrich-artifact-cmd-map verb raw-cmd-map) raw-cmd-map)
@@ -6636,6 +6647,25 @@
                                   "pid" my-lock-pid}
                                  events-out))
             state-file (.join node-path state-dir "state.fressian")
+            ;; BIP-033 Item 1: Startup orphan .barrier.*.tmp / .tmp-* sweep after serve.lock acquisition
+            _ (try
+                (let [entries (js->clj (.readdirSync node-fs state-dir))
+                      orphans (state-root/classify-orphan-state-tmps "state.fressian" entries)
+                      reclaimed (reduce
+                                 (fn [acc fname]
+                                   (let [fp (.join node-path state-dir fname)
+                                         sz (try (long (or (.-size (.statSync node-fs fp)) 0)) (catch :default _ 0))]
+                                     (try (.unlinkSync node-fs fp) (+ acc sz) (catch :default _ acc))))
+                                 0
+                                 orphans)]
+                  (when (seq orphans)
+                    (swap! light-runtime-telemetry-atom update-in [:diagnostics :state-orphan-tmp-cleaned] (fnil + 0) (count orphans))
+                    (emit-json-line! {"event" "diagnose"
+                                      "reason" "state-orphan-tmp-cleaned"
+                                      "count" (count orphans)
+                                      "reclaimed_bytes" reclaimed}
+                                     events-out)))
+                (catch :default _ nil))
             cmd-file (:cmd-file opts)
             identity (load-or-create-light-identity! state-dir opts)]
         (load-bootstrap-descriptor!

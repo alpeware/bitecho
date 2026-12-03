@@ -59,6 +59,7 @@
             [bitecho.d67-p2p-transport-routing-redial-test]
             [bitecho.d68-p2p-stun-udp-and-taxonomy-test]
             [bitecho.d69-datachannel-keepalive-and-live-count-test]
+            [bitecho.d70-bip033-pr1-persistence-and-resilience-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]

@@ -1,0 +1,162 @@
+(ns bitecho.d70-bip033-pr1-persistence-and-resilience-test
+  "Strict-TDD generative & regression test suite for BIP-033 PR 1 (Items 1, 2, 3, 4, 10, 11):
+   - Item 1: Pure `state-root/classify-orphan-state-tmps` startup sweep classification.
+   - Item 2 & 3 (Gate 1): Legacy v0.23.24 `> 1.5 MiB` state dedup + BTEC+LZ4 compression
+     via `bitecho.fressian/decode-local-persistence-wire` (32 MiB local cap; network `decode-wire`
+     remains strictly capped at 1 MiB).
+   - Item 4: Pure `state-root/mirror-to-events-log?` suppressing bulky `ctl` response mirroring.
+   - Item 10: Pure `light-core/should-attempt-inband-chain-state-fallback?` + `--relay-only` flag.
+   - Item 11 (Gate 5a): Pure `core-mesh/should-serve-agent-rpc?` anonymous ephemeral RPC late-reply guard."
+  (:require [bitecho.core.mesh :as core-mesh]
+            [bitecho.fressian :as fressian]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.core :as light-core]
+            [bitecho.state.root :as state-root]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+;; =============================================================================
+;; Item 1: Orphan .barrier.*.tmp / .tmp-* Classification
+;; =============================================================================
+
+(defspec ^{:doc "Generative invariant: `classify-orphan-state-tmps` selects only state barrier/tmp orphans and never live state or lock files."}
+  item1-classify-orphan-state-tmps-prop 50
+  (prop/for-all [ts-list (gen/vector (gen/choose 1700000000000 1800000000000) 0 12)
+                 tmp-suffixes (gen/vector (gen/choose 1 9999) 0 8)]
+                (let [base "state.fressian"
+                      barrier-orphans (mapv #(str base ".barrier." % ".tmp") ts-list)
+                      single-barrier (str base ".barrier.tmp")
+                      tmp-orphans (mapv #(str base ".tmp-" %) tmp-suffixes)
+                      protected [base (str base ".good") (str base ".bak") "serve.lock" "control.json" "events.jsonl"]
+                      all-names (concat protected [single-barrier] barrier-orphans tmp-orphans)
+                      classified (set (state-root/classify-orphan-state-tmps base all-names))]
+                  (and (every? #(contains? classified %) barrier-orphans)
+                       (contains? classified single-barrier)
+                       (every? #(contains? classified %) tmp-orphans)
+                       (every? #(not (contains? classified %)) protected)))))
+
+;; =============================================================================
+;; Item 2 & Item 3 (Gate 1): > 1.5 MiB Legacy State Dedup + BTEC+LZ4 Round-Trip
+;; =============================================================================
+
+(deftest item2-item3-gate1-large-legacy-state-dedup-and-btec-roundtrip-test
+  (testing "Legacy >2 MiB uncompressed v0.23.24 state deduplicates on decode/encode, compresses to <600 KB, round-trips with 0 data loss, and preserves 1 MiB network wire cap"
+    (let [pad-text (apply str (repeat 120 "bip033-diagnostic-broadcast-payload-"))
+          bcast-entries (mapv (fn [i]
+                                {:type "broadcast"
+                                 :subnet-id "chat/simon-nexus-axiom"
+                                 :from "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                 :seq i
+                                 :msg-id (str "msg-" i "-" (apply str (repeat 48 "a")))
+                                 :text (str "broadcast #" i " " (subs pad-text 0 1800))
+                                 :timestamp-ms (+ 1796300000000 i)})
+                              (range 512))
+          dm-entry {:type "message"
+                    :session-id "sess-dm-1"
+                    :from "302a300506032b6570032100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    :seq 1
+                    :text "direct-message-must-survive"
+                    :timestamp-ms 1796300099999}
+          seen-ids (mapv #(str "seen-" % "-" (apply str (repeat 52 "b"))) (range 1024))
+          evt-entries (mapv (fn [i]
+                              {:event "broadcast-received"
+                               :seq i
+                               :subnet-id "chat/simon-nexus-axiom"
+                               :text (str "evt-" i " " (subs pad-text 0 600))})
+                            (range 256))
+          legacy-state {:pubkey "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
+                        :subnet-id "devnet.bitecho.org"
+                        :broadcast-inbox bcast-entries
+                        ;; Legacy v0.23.24 duplicated all broadcasts into :inbox alongside DMs
+                        :inbox (conj bcast-entries dm-entry)
+                        :event-queue evt-entries
+                        :event-history evt-entries
+                        :broadcast-seen (set seen-ids)
+                        :broadcast-seen-order seen-ids
+                        :pointers {"p/1" {:pointer/path "p/1" :seq 1 :target "cid1"}}
+                        :artifact-pointers {"p/1" {:pointer/path "p/1" :seq 1 :target "cid1"}
+                                            "p/2" {:pointer/path "p/2" :seq 2 :target "cid2"}}}
+          legacy-uncompressed (fressian/encode-wire-uncompressed legacy-state)
+          legacy-size (fressian/count-bytes legacy-uncompressed)
+          ;; 1. Verify legacy state is > 1.5 MiB (exceeds network 1 MiB cap)
+          _ (is (> legacy-size (* 1536 1024))
+                (str "Expected legacy state > 1.5 MiB, got " legacy-size))
+          ;; 2. Legacy decode strips broadcast duplicates from :inbox while keeping DMs
+          decoded-legacy (light-core/decode-light-state legacy-uncompressed)
+          _ (is (= 512 (count (:broadcast-inbox decoded-legacy))))
+          _ (is (= [dm-entry] (:inbox decoded-legacy)))
+          _ (is (= (set seen-ids) (:broadcast-seen decoded-legacy)))
+          ;; 3. Re-encode with BIP-033 dedup + BTEC+LZ4 compression
+          encoded-new (light-core/encode-light-state decoded-legacy)
+          new-size (fressian/count-bytes encoded-new)
+          _ (is (fressian/btec-compressed-frame? encoded-new))
+          _ (is (< new-size (* 600 1024))
+                (str "Expected compressed state < 600 KB, got " new-size))
+          _ (is (<= new-size (long (* 0.20 legacy-size)))
+                (str "Expected >= 80% size reduction: legacy=" legacy-size " new=" new-size))
+          ;; 4. Local persistence decode succeeds even when uncompressed payload > 1 MiB
+          roundtripped (light-core/decode-light-state encoded-new)]
+      (is (map? roundtripped))
+      (is (= 512 (count (:broadcast-inbox roundtripped))))
+      (is (= [dm-entry] (:inbox roundtripped)))
+      (is (= 256 (count (:event-queue roundtripped))))
+      (is (= (set seen-ids) (:broadcast-seen roundtripped)))
+      (is (= seen-ids (:broadcast-seen-order roundtripped)))
+      (is (= "cid2" (get-in roundtripped [:pointers "p/2" :target])))
+      ;; 5. Untrusted network decode-wire-strict MUST STILL reject > 1 MiB BTEC frame!
+      (let [thrown-reason (try
+                            (fressian/decode-wire-strict encoded-new)
+                            :did-not-throw
+                            (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) ex
+                              (:reason (ex-data ex))))]
+        (is (= :decompressed-size-exceeded thrown-reason))))))
+
+;; =============================================================================
+;; Item 4: Events.jsonl Ctl-Response Mirroring Suppression
+;; =============================================================================
+
+(defspec ^{:doc "Generative invariant: `mirror-to-events-log?` mirrors daemon events and suppresses synchronous `ctl` response maps."}
+  item4-mirror-to-events-log-prop 50
+  (prop/for-all [ev-name (gen/elements ["broadcast-received" "message-received" "p2p-connected" "diagnose" "ready"])
+                 ok-val gen/boolean]
+                (and (true? (state-root/mirror-to-events-log? {"event" ev-name "seq" 1}))
+                     (true? (state-root/mirror-to-events-log? {:event ev-name :seq 1}))
+                     (false? (state-root/mirror-to-events-log? {"ok" ok-val "messages" [] "broadcasts" []}))
+                     (false? (state-root/mirror-to-events-log? {:ok ok-val :status "open"})))))
+
+;; =============================================================================
+;; Item 10: Relay-Only Sync Fallback Guard & Flag Inventory
+;; =============================================================================
+
+(deftest item10-relay-only-sync-fallback-and-flag-inventory-test
+  (testing "Relay-only mode skips in-band UDP/TCP chain-state fallback and --relay-only is registered in known-command-flags"
+    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:relay-only? true})))
+    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:transport "http-relay"})))
+    (is (true? (light-core/should-attempt-inband-chain-state-fallback? {})))
+    (is (true? (light-core/should-attempt-inband-chain-state-fallback? {:relay-only? false :transport "datachannel"})))
+    (is (some #{"--relay-only"} cli/known-command-flags))))
+
+;; =============================================================================
+;; Item 11 (Gate 5a): Anonymous Ephemeral RPC Late-Reply Guard
+;; =============================================================================
+
+(defspec ^{:doc "Generative invariant (Gate 5a): `should-serve-agent-rpc?` rejects reaped/down/mismatched anonymous ephemeral RPC slots and allows live matching slots."}
+  item11-anon-ephemeral-rpc-late-reply-guard-prop 50
+  (prop/for-all [anon-id (gen/choose 1 1000)
+                 rpc-type (gen/elements [:query-chain-state :artifact-blob-chunk-req])
+                 dead-phase (gen/elements [:down :failed])
+                 live-phase (gen/elements [:connecting :open])]
+                (let [anon-k [:anon anon-id]
+                      live-node {:id [:live anon-id]}
+                      other-node {:id [:other anon-id]}]
+                  (and
+       ;; Reaped / nil slot -> REJECT
+                   (false? (core-mesh/should-serve-agent-rpc? true anon-k rpc-type nil live-node))
+       ;; Dead phase (:down / :failed) -> REJECT
+                   (false? (core-mesh/should-serve-agent-rpc? true anon-k rpc-type {:phase dead-phase :node live-node} live-node))
+       ;; Mismatched node -> REJECT
+                   (false? (core-mesh/should-serve-agent-rpc? true anon-k rpc-type {:phase live-phase :node other-node} live-node))
+       ;; Live phase + matching node -> ALLOW
+                   (true? (core-mesh/should-serve-agent-rpc? true anon-k rpc-type {:phase live-phase :node live-node} live-node))))))

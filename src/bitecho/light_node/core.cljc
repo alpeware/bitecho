@@ -200,11 +200,78 @@
        :reclaimed-bytes total-raw-bytes
        :had-inline-blobs? (or has-any-key? (pos? (count unique)) (pos? corrupt-count))})))
 
+(defn- broadcast-inbox-entry?
+  "Returns true if an `:inbox` entry is a legacy duplicated broadcast entry (`:type` = `\"broadcast\"` or `:broadcast`)."
+  [entry]
+  (and (map? entry)
+       (let [t (or (:type entry) (get entry "type"))]
+         (or (= t "broadcast") (= t :broadcast)))))
+
+(defn dedup-light-state-for-persistence
+  "Pure helper (BIP-033 Item 2). Removes redundant duplicated collections before persisting
+   `state.fressian` so only one canonical copy is stored on disk:
+   - Strips broadcast duplicates from `:inbox` (broadcasts live canonically in `:broadcast-inbox`).
+   - Merges `:artifact-pointers` into `:pointers` and drops `:artifact-pointers`.
+   - Drops `:event-history` (duplicate of `:event-queue`; `exec-wait` falls back to `:event-queue`).
+   - Drops `:broadcast-seen` set (reconstructed from `:broadcast-seen-order` on decode)."
+  [state]
+  (if-not (map? state)
+    state
+    (let [merged-ptrs (merge (or (:artifact-pointers state) {})
+                             (or (:pointers state) {}))
+          direct-inbox (if (sequential? (:inbox state))
+                         (vec (remove broadcast-inbox-entry? (:inbox state)))
+                         (:inbox state))
+          seen-order (cond
+                       (sequential? (:broadcast-seen-order state)) (vec (:broadcast-seen-order state))
+                       (set? (:broadcast-seen state)) (vec (:broadcast-seen state))
+                       :else nil)]
+      (-> state
+          (cond-> (sequential? (:inbox state)) (assoc :inbox direct-inbox)
+                  (seq merged-ptrs) (assoc :pointers merged-ptrs)
+                  (some? seen-order) (assoc :broadcast-seen-order seen-order))
+          (dissoc :event-history :artifact-pointers :broadcast-seen)))))
+
+(defn hydrate-light-state-after-decode
+  "Pure helper (BIP-033 Item 2). Hydrates canonical persisted state after decode and migrates
+   legacy `v0.23.24` files on first load:
+   - Strips legacy broadcast duplicates from `:inbox` (keeping 1:1 DMs only).
+   - Merges legacy `:artifact-pointers` into `:pointers`.
+   - Reconstructs `:broadcast-seen` set from `:broadcast-seen-order`."
+  [state]
+  (if-not (map? state)
+    state
+    (let [merged-ptrs (merge (or (:artifact-pointers state) {})
+                             (or (:pointers state) {}))
+          direct-inbox (if (sequential? (:inbox state))
+                         (vec (remove broadcast-inbox-entry? (:inbox state)))
+                         (:inbox state))
+          seen-set (cond
+                     (set? (:broadcast-seen state)) (:broadcast-seen state)
+                     (sequential? (:broadcast-seen-order state)) (set (:broadcast-seen-order state))
+                     :else nil)]
+      (cond-> state
+        (sequential? (:inbox state)) (assoc :inbox direct-inbox)
+        (seq merged-ptrs) (assoc :pointers merged-ptrs)
+        (some? seen-set) (assoc :broadcast-seen seen-set)))))
+
+(defn should-attempt-inband-chain-state-fallback?
+  "Pure helper (BIP-033 Item 10). Returns false when operating in `--relay-only` or `http-relay`
+   mode (e.g. sandboxed egress without direct UDP/TCP), preventing guaranteed-to-fail 3s in-band
+   DataChannel fallback attempts and double-counted sync failure diagnostics."
+  [opts]
+  (let [relay-only? (boolean (or (:relay-only? opts) (:relay-only opts)))
+        transport (or (:transport opts) (get opts "transport"))]
+    (not (or relay-only?
+             (= transport "http-relay")
+             (= transport :http-relay)))))
+
 (defn encode-light-state
-  "Serializes sanitized light-node Core State into cross-platform Fressian bytes (`state.fressian`).
+  "Serializes sanitized, deduplicated light-node Core State into BTEC+LZ4 compressed cross-platform
+   Fressian bytes (`state.fressian`, BIP-033 Items 2–3).
    Enforces BIP-025 §2.2 hard invariant: zero inline blob bytes and zero `:blob-index`."
   [state]
-  (fressian/encode-wire-uncompressed (strip-sensitive-keys state)))
+  (fressian/encode-wire (dedup-light-state-for-persistence (strip-sensitive-keys state))))
 
 (defn legacy-v0238-state?
   "Returns true if `state` is a decoded v0.23.8 state map containing legacy split pointer/blob
@@ -249,10 +316,13 @@
         (assoc :blobs merged-blobs)))))
 
 (defn decode-light-state
-  "Deserializes light-node state from Fressian bytes (`state.fressian`) across JVM and Node.js."
+  "Deserializes light-node state from Fressian bytes (`state.fressian`) across JVM and Node.js,
+   accepting both uncompressed legacy files and BTEC+LZ4 compressed frames up to 32 MiB via
+   `fressian/decode-local-persistence-wire` (BIP-033 Items 2–3)."
   [state-bytes]
   (when (and state-bytes (pos? (fressian/count-bytes state-bytes)))
-    (fressian/decode-wire state-bytes)))
+    (when-let [decoded (fressian/decode-local-persistence-wire state-bytes)]
+      (hydrate-light-state-after-decode decoded))))
 
 (declare handle-wire-payload enqueue-actionable-events build-session-ack-envelope)
 
@@ -10497,7 +10567,6 @@
                        new-state (-> state
                                      (record-broadcast-seen dedup-key)
                                      (update :broadcast-inbox append-bounded-inbox b-entry)
-                                     (update :inbox append-bounded-inbox b-entry)
                                      (update-in [:diagnostics :p2p-relayed] (fnil + 0) (count relay-envs)))]
                    {:state new-state
                     :net-envelopes relay-envs
