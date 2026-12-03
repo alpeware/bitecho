@@ -258,6 +258,7 @@
                       dec2-fresh (light-core/decode-light-state b2-fresh)]
                   (and (pos? cap1)
                        (>= cap2 cap1)
+                       (<= cap2 (* 4 (max 65536 (fressian/count-bytes b2-fresh))))
                        (= (:pubkey dec1) (:pubkey st1))
                        (= (:epoch dec2-reused) (:epoch dec2-fresh))
                        (= (:broadcast-inbox dec2-reused) (:broadcast-inbox dec2-fresh))
@@ -265,7 +266,7 @@
 
 #?(:clj
    (deftest item6-bump-pointer-script-preconditions-test
-     (testing "scripts/bump-pointer.sh exists, is executable, enforces canary>=active guardrail and 3/3 relay verification"
+     (testing "scripts/bump-pointer.sh exists, is executable, enforces two-sided canary>=active guardrail and 3/3 relay verification"
        (let [f (io/file "scripts/bump-pointer.sh")]
          (is (.exists f))
          (is (.canExecute f))
@@ -273,6 +274,7 @@
            (is (.contains content "set -euo pipefail"))
            (is (.contains content "canary.edn"))
            (is (.contains content "active.edn"))
+           (is (.contains content "Canary must never fall behind active"))
            (is (.contains content "ns1.bitecho.org"))
            (is (.contains content "ns2.bitecho.org"))
            (is (.contains content "ns3.bitecho.org")))))))

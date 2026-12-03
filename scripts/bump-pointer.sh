@@ -80,35 +80,57 @@ if [[ -z "$ARTIFACT_SIZE" && -s "dist/bitecho-light-node.cjs" ]]; then
   ARTIFACT_SIZE="$(wc -c < dist/bitecho-light-node.cjs | awk '{print $1}')"
 fi
 
-# Enforce canary.edn >= active.edn guardrail when bumping active.edn
+# Enforce two-sided canary.edn >= active.edn guardrail (both active and canary bumps)
 if [[ "$CHANNEL" == "active" && "$SKIP_CANARY_CHECK" -ne 1 ]]; then
   echo "[bump-pointer] Checking canary.edn >= active.edn guardrail against ns1.bitecho.org..."
   CANARY_EDN="$(curl -fsSL https://ns1.bitecho.org/config/devnet/canary.edn)"
-  clojure -M -e "
-    (require '[clojure.edn :as edn])
-    (let [c (edn/read-string (System/getenv \"CANARY_EDN\"))
+  CANARY_EDN="$CANARY_EDN" SEQ_NUM="$SEQ_NUM" LIGHT_CID="$LIGHT_CID" clojure -M -e '
+    (require (quote [clojure.edn :as edn]))
+    (let [c (edn/read-string (System/getenv "CANARY_EDN"))
           c-seq (long (or (:seq c) 0))
           c-cid (:light-node-cid c)
-          req-seq (Long/parseLong (System/getenv \"SEQ_NUM\"))
-          req-cid (System/getenv \"LIGHT_CID\")]
+          req-seq (Long/parseLong (System/getenv "SEQ_NUM"))
+          req-cid (System/getenv "LIGHT_CID")]
       (when (< c-seq req-seq)
         (binding [*out* *err*]
-          (println (str \"ERROR: canary.edn seq (\" c-seq \") < requested active.edn seq (\" req-seq \"). Bump and soak canary.edn first!\")))
+          (println (str "ERROR: canary.edn seq (" c-seq ") < requested active.edn seq (" req-seq "). Bump and soak canary.edn first!")))
         (System/exit 1))
       (when (not= c-cid req-cid)
         (binding [*out* *err*]
-          (println (str \"ERROR: canary.edn light-node-cid (\" c-cid \") != requested active.edn light-node-cid (\" req-cid \"). Soak matching canary first!\")))
+          (println (str "ERROR: canary.edn light-node-cid (" c-cid ") != requested active.edn light-node-cid (" req-cid "). Soak matching canary first!")))
         (System/exit 1))
-      (println (str \"[bump-pointer] Guardrail OK: canary.edn seq=\" c-seq \" cid=\" c-cid)))
-  " CANARY_EDN="$CANARY_EDN" SEQ_NUM="$SEQ_NUM" LIGHT_CID="$LIGHT_CID"
-elif [[ "$CHANNEL" == "active" ]]; then
+      (println (str "[bump-pointer] Guardrail OK: canary.edn seq=" c-seq " cid=" c-cid)))
+  '
+elif [[ "$CHANNEL" == "canary" && "$SKIP_CANARY_CHECK" -ne 1 ]]; then
+  echo "[bump-pointer] Checking canary.edn >= active.edn guardrail (canary bump) against ns1.bitecho.org..."
+  ACTIVE_EDN="$(curl -fsSL https://ns1.bitecho.org/config/devnet/active.edn)"
+  ACTIVE_EDN="$ACTIVE_EDN" SEQ_NUM="$SEQ_NUM" clojure -M -e '
+    (require (quote [clojure.edn :as edn]))
+    (let [a (edn/read-string (System/getenv "ACTIVE_EDN"))
+          a-seq (long (or (:seq a) 0))
+          req-seq (Long/parseLong (System/getenv "SEQ_NUM"))]
+      (when (< req-seq a-seq)
+        (binding [*out* *err*]
+          (println (str "ERROR: requested canary.edn seq (" req-seq ") < live active.edn seq (" a-seq "). Canary must never fall behind active!")))
+        (System/exit 1))
+      (println (str "[bump-pointer] Guardrail OK: requested canary seq=" req-seq " >= active.edn seq=" a-seq)))
+  '
+else
   echo "[bump-pointer] WARNING: --skip-canary-check specified; bypassing canary.edn >= active.edn guardrail." >&2
 fi
 
 TMP_PTR_FILE="$(mktemp)"
 trap 'rm -f "$TMP_PTR_FILE"' EXIT
 
-LIVE_PTR_EDN="$(curl -fsSL "https://ns1.bitecho.org/config/devnet/${CHANNEL}.edn" 2>/dev/null || echo '{}')"
+# L1: Fail closed if live pointer cannot be fetched when inheriting browser-cid or activate-at-epoch
+if [[ -z "$BROWSER_CID" || -z "$ACTIVATE_EPOCH" ]]; then
+  LIVE_PTR_EDN="$(curl -fsSL "https://ns1.bitecho.org/config/devnet/${CHANNEL}.edn")" || {
+    echo "ERROR: failed to fetch live config/devnet/${CHANNEL}.edn from ns1.bitecho.org (pass --browser-cid and --activate-at-epoch explicitly to bootstrap)" >&2
+    exit 1
+  }
+else
+  LIVE_PTR_EDN='{}'
+fi
 
 echo "[bump-pointer] Signing config/devnet/${CHANNEL}.edn (version=${VERSION}, seq=${SEQ_NUM})..."
 IDENTITY_FILE="$IDENTITY_FILE" \
