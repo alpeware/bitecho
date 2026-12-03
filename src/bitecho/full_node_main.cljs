@@ -3942,6 +3942,7 @@
   (let [budget (max 1 (long (or slice-budget-ms 4)))
         gap-ms (max 1 (long (or yield-ms 8)))
         t0 (.now js/Date)
+        cpu-ms-atom (atom 0)
         enc-atom (atom (fressian/init-chunked-encode
                         safe-state
                         (cond-> {:max-items-per-step (long (or max-items-per-step fressian/default-chunked-encode-max-items))}
@@ -3969,13 +3970,19 @@
                                            (:aborted? st)
                                            (>= (- (.now js/Date) slice-t0) budget))
                                      st
-                                     (recur (fressian/encode-step st))))]
+                                     (recur (fressian/encode-step st))))
+                             slice-cpu (max 0 (- (.now js/Date) slice-t0))]
+                         (swap! cpu-ms-atom + slice-cpu)
                          (reset! enc-atom st')
                          (cond
                            (:done? st')
                            (let [encoded-u8 (fressian/finalize-chunked-encode st')
-                                 encode-ms (max 0 (- (.now js/Date) t0))]
-                             (on-done encoded-u8 encode-ms))
+                                 cpu-ms (long @cpu-ms-atom)
+                                 wall-ms (max 0 (- (.now js/Date) t0))]
+                             (swap! runtime-metrics-atom assoc
+                                    :snapshot-encode-cpu-ms cpu-ms
+                                    :snapshot-encode-wall-ms wall-ms)
+                             (on-done encoded-u8 cpu-ms))
 
                            (:aborted? st')
                            (when on-abort (on-abort (:abort-reason st')))

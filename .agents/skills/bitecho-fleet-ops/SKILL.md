@@ -44,3 +44,4 @@ description: >-
   3. Publish signed binhost manifest/pointer (verify 3/3 HTTP 200 + `SHA-256 == CID` across `ns1..ns3`).
   4. Roll via `--usepkgonly` in order `ns3 -> ns2 -> ns1`, then `node3 -> node2 -> node1`, preserving the prior binpkg/kernel LKG snapshot for immediate rollback if `/healthz` or `/statusz` regresses.
 * **GLSA visibility:** If checked, run `glsa-check --test affected` read-only and filter strictly to `[exposed-surface]` (report only, never auto-emerge).
+* **Atomic `/dist/*` + `.sha256` publishing (BIP-033 Item 6):** Always publish Node.js/browser bundles via `./scripts/publish-dist-bundle.sh <local-bundle> <remote-dist-path>` so both `<dist-path>` and `<dist-path>.sha256` are published together and verified fail-closed across `ns1..ns3`.

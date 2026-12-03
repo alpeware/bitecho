@@ -1,0 +1,17 @@
+{:bip-id "BIP-033"
+ :bip/id "BIP-033"
+ :title "BIP-033: Fleet Diagnostics Fixit — Light-Node Persistence, Telemetry Accuracy, Auto-Update Hygiene & AB Attribution"
+ :bip/title "BIP-033: Fleet Diagnostics Fixit — Light-Node Persistence, Telemetry Accuracy, Auto-Update Hygiene & AB Attribution"
+ :version "v0.23.25"
+ :bip/version "v0.23.25"
+ :milestone "D70-D71"
+ :bip/milestone "D70-D71"
+ :bip/status :consented
+ :date "2026-12-03"
+ :subnet-id "bitecho.org/dev"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :persistence-telemetry-hardening
+ :spec-cid "88358919a189aed1d91c10dbc5f932d8d61c7e6e85f12bc4a59e2c53296e85d1"
+ :consensus-impact :none
+ :consensus-impact-note "Zero consensus or wire-format breaking changes. Resolves 12 fleet-wide diagnostic findings across PR 1 (bac3020: orphan .barrier.*.tmp sweep, state.fressian dedup + BTEC+LZ4 compression via 32 MiB local decode-local-persistence-wire preserving 1 MiB network cap, events.jsonl ctl-mirror suppression, --relay-only + --transport connect proxy-only auto-detect + ns1->ns2->ns3 backup relay failover, and Holdout #3 anon ephemeral RPC late-reply guard across CLJS & JVM) and PR 2 (auto_update status visibility, atomic .sha256 dist publishing script, non-sticky compute-transport-healthy?, coherent peers.p2p_open_count vs peers.session_open_count & live phase, monotonic hrtime latency excluding wait/wait-event, light-node AB attribution + gc_attribution_mode, and full-node CPU-vs-wall snapshot_encode_ms)."
+ :open-findings []}

@@ -1699,6 +1699,28 @@
               1000)]
       (when (.-unref iv) (.unref iv)))))
 
+(defonce ^:private light-snapshot-scratch-bytes-atom (atom 0))
+
+(defn- monotonic-now-ns
+  "Returns a monotonic high-resolution timestamp in nanoseconds via `process.hrtime.bigint()`,
+   or `nil` if unavailable."
+  []
+  (try
+    (.bigint (.-hrtime js/process))
+    (catch :default _ nil)))
+
+(defn- monotonic-elapsed-ms
+  "Computes elapsed whole milliseconds since `t0-ns` using monotonic `process.hrtime.bigint()`,
+   clamping negative deltas to `0` (BIP-033 Item 9 / Gate 4)."
+  [t0-ns]
+  (if (some? t0-ns)
+    (try
+      (let [t1-ns (.bigint (.-hrtime js/process))
+            delta-ms (js/Number (js* "(~{} - ~{}) / 1000000n" t1-ns t0-ns))]
+        (max 0 (long delta-ms)))
+      (catch :default _ 0))
+    0))
+
 (defn record-ctl-latency!
   "BIP-025 §5.3 (F3): Records a `/ctl` HTTP request latency sample in `light-runtime-telemetry-atom`
    and emits a counted `:ctl-latency-high` diagnostic when exceeding threshold."
@@ -1789,8 +1811,11 @@
          seen-abs (js/Set.)
          st-ab-bytes (measure-light-ab-bytes-dedup seen-abs [live-state (:state-snapshot t)])
          dc-sess-ab-bytes (measure-light-ab-bytes-dedup seen-abs [(:p2p-conns t)])
+         scratch-ab-bytes (long (or @light-snapshot-scratch-bytes-atom 0))
+         tls-http-ab-bytes (long (or (:tls-http-static-ab-bytes t) 0))
          hot-cache-bytes (long (or (:total-bytes idx) (:cache-bytes cs) 0))
-         app-buckets-sum (+ hot-cache-bytes st-ab-bytes dc-sess-ab-bytes)
+         app-buckets-sum (+ hot-cache-bytes st-ab-bytes dc-sess-ab-bytes scratch-ab-bytes tls-http-ab-bytes)
+         gc-attr-mode (if (fn? (aget js/globalThis "gc")) "expose-gc" "no-expose-gc")
          ;; On first boot, run GC before measuring light-runtime-baseline-ab so boot garbage isn't baked in
          _ (when (nil? @light-runtime-baseline-ab-atom)
              (let [gc-fn (aget js/globalThis "gc")]
@@ -1833,8 +1858,10 @@
                     (state-root/compute-memory-accounting
                      mem-raw
                      {:hot-blob-cache-bytes hot-cache-bytes
+                      :snapshot-scratch-ab-bytes scratch-ab-bytes
                       :state-machine-ab-bytes st-ab-bytes
                       :datachannel-session-ab-bytes dc-sess-ab-bytes
+                      :tls-http-static-ab-bytes tls-http-ab-bytes
                       :node-runtime-baseline-ab-bytes runtime-base-ab-eff
                       :v8-pending-gc-ab-bytes pending-gc-ab}))
          _ (when mem-acct
@@ -1870,10 +1897,11 @@
               :off-heap-attribution {:hot-blob-cache-bytes hot-cache-bytes
                                      :relay-queue-bytes 0
                                      :datachannel-queue-bytes 0
-                                     :snapshot-scratch-ab-bytes 0
+                                     :snapshot-scratch-ab-bytes scratch-ab-bytes
                                      :state-machine-ab-bytes st-ab-bytes
                                      :datachannel-session-ab-bytes dc-sess-ab-bytes
-                                     :tls-http-static-ab-bytes 0
+                                     :tls-http-static-ab-bytes tls-http-ab-bytes
+                                     :gc-attribution-mode gc-attr-mode
                                      :node-runtime-baseline-ab-bytes (:node-runtime-baseline-ab-bytes mem-acct)
                                      :v8-pending-gc-ab-bytes (:v8-pending-gc-ab-bytes mem-acct)
                                      :attributed-array-buffers-bytes (:attributed-array-buffers-bytes mem-acct)
@@ -1885,7 +1913,9 @@
        os-fd
        (assoc :os (cond-> os-fd
                     (map? (get-in t [:os-threshold-state :active]))
-                    (assoc :thresholds (get-in t [:os-threshold-state :active]))))))))
+                    (assoc :thresholds (get-in t [:os-threshold-state :active]))))
+       (map? (:auto-update t))
+       (assoc :auto-update (:auto-update t))))))
 
 (declare dispatch-light-writer-effects!)
 
@@ -1899,12 +1929,13 @@
         (js/setImmediate
          (fn []
            (try
-             (let [t0 (.now js/Date)
+             (let [t0-ns (monotonic-now-ns)
                    encoded (light-core/encode-light-state (state-root/sanitize-state-root-for-persistence st-to-save))
                    encoded-len (fressian/count-bytes encoded)]
+               (reset! light-snapshot-scratch-bytes-atom encoded-len)
                (-> (write-bytes-atomic-async! path-key encoded)
                    (.then (fn [_]
-                            (let [save-ms (max 0 (- (.now js/Date) t0))
+                            (let [save-ms (monotonic-elapsed-ms t0-ns)
                                   warn-ms (long (or (get-in @light-runtime-telemetry-atom [:warn-thresholds :state-save-ms])
                                                     (:state-save-ms status-core/default-latency-thresholds)))
                                   [next-ring slow-effs] (status-core/record-latency-sample
@@ -5873,11 +5904,13 @@
                                        cmd-map (parse-json-safe body-str)]
                                    (if-not (and (map? cmd-map) (contains? cmd-map "cmd"))
                                      (safe-send-json! res 400 {"ok" false "error" "malformed-command"})
-                                     (let [ctl-t0 (.now js/Date)
+                                     (let [cmd-name (get cmd-map "cmd")
+                                           ctl-t0-ns (monotonic-now-ns)
                                            done-fn (fn [result]
-                                                     (record-ctl-latency! (- (.now js/Date) ctl-t0) (:state-atom ctx))
+                                                     (when-not (status-core/ctl-latency-excluded-cmd? cmd-name)
+                                                       (record-ctl-latency! (monotonic-elapsed-ms ctl-t0-ns) (:state-atom ctx)))
                                                      (safe-send-json! res 200 (or result {"ok" true})))]
-                                       (if (= (get cmd-map "cmd") "wait")
+                                       (if (= cmd-name "wait")
                                          (handle-ctl-wait! cmd-map ctx done-fn)
                                          (handle-serve-line! cmd-map ctx done-fn))))))))
 
@@ -6126,8 +6159,18 @@
   ([opts identity events-out stop-all! save-state-fn!]
    (start-light-node-auto-updater! opts identity events-out stop-all! save-state-fn! nil))
   ([opts identity events-out stop-all! save-state-fn! conn-atom]
-   (when-let [pointer-url (:auto-update-pointer opts)]
-     (let [bundle-path (when (exists? js/__filename) js/__filename)
+   (if-not (:auto-update-pointer opts)
+     (do
+       (swap! light-runtime-telemetry-atom assoc :auto-update
+              {:enabled? false
+               :pointer nil
+               :trusted-authorities-count 0
+               :last-check-ms nil
+               :last-error nil
+               :disabled-reason "opt-in-flags-not-set"})
+       nil)
+     (let [pointer-url (:auto-update-pointer opts)
+           bundle-path (when (exists? js/__filename) js/__filename)
            current-cid (try
                          (when (and bundle-path (.existsSync node-fs bundle-path))
                            (let [h (.createHash node-crypto "sha256")]
@@ -6139,6 +6182,13 @@
            trusted-auths (if (contains? opts :trusted-deploy-authorities)
                            (:trusted-deploy-authorities opts)
                            config/default-trusted-deploy-authorities)
+           _ (swap! light-runtime-telemetry-atom assoc :auto-update
+                    {:enabled? true
+                     :pointer pointer-url
+                     :trusted-authorities-count (count (or trusted-auths []))
+                     :last-check-ms (.now js/Date)
+                     :last-error nil
+                     :disabled-reason nil})
            updater-atom (atom (deploy/init-light-updater-state
                                (cond-> {:node-id (or (:peer-id identity) "light-node")
                                         :artifact-role :light-node

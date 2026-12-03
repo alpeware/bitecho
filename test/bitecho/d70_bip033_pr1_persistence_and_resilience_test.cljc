@@ -43,15 +43,25 @@
 ;; =============================================================================
 
 (deftest item2-item3-gate1-large-legacy-state-dedup-and-btec-roundtrip-test
-  (testing "Legacy >2 MiB uncompressed v0.23.24 state deduplicates on decode/encode, compresses to <600 KB, round-trips with 0 data loss, and preserves 1 MiB network wire cap"
-    (let [pad-text (apply str (repeat 120 "bip033-diagnostic-broadcast-payload-"))
+  (testing "Legacy >2 MiB uncompressed v0.23.24 realistic-prose state deduplicates on decode/encode, compresses to <=1.28 MB (>=70% reduction), round-trips with 0 data loss, and preserves 1 MiB network wire cap"
+    (let [vocab ["quorum" "validator" "datachannel" "snapshot" "fressian" "pointer" "subnet" "merkle"
+                 "epoch" "consent" "telemetry" "attribution" "relay" "keepalive" "tombstone" "canary"
+                 "handshake" "bootstrap" "gossip" "artifact" "diagnostics" "pressure" "rollback" "quiesce"
+                 "verification" "monotone" "latency" "hibernation" "sandbox" "ingress" "egress" "witness"]
+          make-prose (fn [seed n-words]
+                       (apply str
+                              (interpose " "
+                                         (map (fn [j]
+                                                (let [idx (mod (+ (* seed 31) (* j 17) (* seed j)) (count vocab))]
+                                                  (str (nth vocab idx) "-" (mod (+ seed (* j 13)) 97))))
+                                              (range n-words)))))
           bcast-entries (mapv (fn [i]
                                 {:type "broadcast"
                                  :subnet-id "chat/simon-nexus-axiom"
                                  :from "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                                  :seq i
-                                 :msg-id (str "msg-" i "-" (apply str (repeat 48 "a")))
-                                 :text (str "broadcast #" i " " (subs pad-text 0 1800))
+                                 :msg-id (str "msg-" i "-" (mod (* i 2654435761) 1000000007) "-" (+ 1000000 i))
+                                 :text (str "broadcast #" i " " (make-prose i 160))
                                  :timestamp-ms (+ 1796300000000 i)})
                               (range 512))
           dm-entry {:type "message"
@@ -60,13 +70,19 @@
                     :seq 1
                     :text "direct-message-must-survive"
                     :timestamp-ms 1796300099999}
-          seen-ids (mapv #(str "seen-" % "-" (apply str (repeat 52 "b"))) (range 1024))
+          seen-ids (mapv #(str "seen-" % "-" (mod (* % 1103515245) 999999937)) (range 1024))
           evt-entries (mapv (fn [i]
                               {:event "broadcast-received"
                                :seq i
                                :subnet-id "chat/simon-nexus-axiom"
-                               :text (str "evt-" i " " (subs pad-text 0 600))})
+                               :text (str "evt-" i " " (make-prose (+ 700 i) 55))})
                             (range 256))
+          gov-proposals (into {}
+                              (for [i (range 24)]
+                                [(str "bip-" i)
+                                 {:id (str "bip-" i)
+                                  :title (str "Proposal " i)
+                                  :body (make-prose (+ 2000 i) 180)}]))
           legacy-state {:pubkey "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
                         :subnet-id "devnet.bitecho.org"
                         :broadcast-inbox bcast-entries
@@ -76,6 +92,7 @@
                         :event-history evt-entries
                         :broadcast-seen (set seen-ids)
                         :broadcast-seen-order seen-ids
+                        :governance {:proposals gov-proposals}
                         :pointers {"p/1" {:pointer/path "p/1" :seq 1 :target "cid1"}}
                         :artifact-pointers {"p/1" {:pointer/path "p/1" :seq 1 :target "cid1"}
                                             "p/2" {:pointer/path "p/2" :seq 2 :target "cid2"}}}
@@ -93,10 +110,10 @@
           encoded-new (light-core/encode-light-state decoded-legacy)
           new-size (fressian/count-bytes encoded-new)
           _ (is (fressian/btec-compressed-frame? encoded-new))
-          _ (is (< new-size (* 600 1024))
-                (str "Expected compressed state < 600 KB, got " new-size))
-          _ (is (<= new-size (long (* 0.20 legacy-size)))
-                (str "Expected >= 80% size reduction: legacy=" legacy-size " new=" new-size))
+          _ (is (<= new-size 1280000)
+                (str "Expected compressed state <= 1.28 MB, got " new-size))
+          _ (is (<= new-size (long (* 0.30 legacy-size)))
+                (str "Expected >= 70% size reduction: legacy=" legacy-size " new=" new-size))
           ;; 4. Local persistence decode succeeds even when uncompressed payload > 1 MiB
           roundtripped (light-core/decode-light-state encoded-new)]
       (is (map? roundtripped))

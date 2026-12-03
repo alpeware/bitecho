@@ -35,6 +35,7 @@
             [bitecho.d68-p2p-stun-udp-and-taxonomy-test]
             [bitecho.d69-datachannel-keepalive-and-live-count-test]
             [bitecho.d70-bip033-pr1-persistence-and-resilience-test]
+            [bitecho.d71-bip033-pr2-telemetry-and-attribution-test]
             [bitecho.economy.account-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
@@ -119,6 +120,7 @@
              'bitecho.d68-p2p-stun-udp-and-taxonomy-test
              'bitecho.d69-datachannel-keepalive-and-live-count-test
              'bitecho.d70-bip033-pr1-persistence-and-resilience-test
+             'bitecho.d71-bip033-pr2-telemetry-and-attribution-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

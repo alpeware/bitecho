@@ -224,6 +224,82 @@
 
 (declare normalize-off-heap-attribution-wire)
 
+(defn monotonic-delta-ms
+  "Pure helper (BIP-033 Item 9 / Gate 4). Converts a monotonic nanosecond delta `(t1-ns - t0-ns)`
+   into whole milliseconds, clamping negative deltas to `0` so clock adjustments never produce
+   spurious latency spikes."
+  [t0-ns t1-ns]
+  (if (and (number? t0-ns) (number? t1-ns))
+    (max 0 (quot (long (- t1-ns t0-ns)) 1000000))
+    0))
+
+(defn ctl-latency-excluded-cmd?
+  "Pure helper (BIP-033 Item 9 / Gate 4). Returns true for intentionally blocking long-poll
+   `ctl` verbs (`wait`, `wait-event`) that must be excluded from `ctl_latency_ms` / `ctl_latency_high`."
+  [cmd]
+  (let [s (cond
+            (keyword? cmd) (name cmd)
+            (string? cmd) cmd
+            :else "")]
+    (contains? #{"wait" "wait-event"} s)))
+
+(defn compute-transport-healthy?
+  "Pure helper (BIP-033 Item 7 / Gate 3). Evaluates live transport liveness decoupled from
+   historical `:last-error` (which stays visible in `diagnostics.last_error` for Rule 5 auditability)."
+  [{:keys [connected? degraded? sync-stalled? open-count relay-fallback? phase]}]
+  (boolean (and connected?
+                (not degraded?)
+                (not sync-stalled?)
+                (or (pos? (long (or open-count 0)))
+                    relay-fallback?
+                    (= :open phase)
+                    (= :connected phase)))))
+
+(defn count-open-sessions
+  "Pure helper (BIP-033 Item 8). Counts encrypted sessions whose `:state` is open/active/established."
+  [sessions-map]
+  (if (map? sessions-map)
+    (count (filter (fn [[_ s]]
+                     (let [st-val (safe-map-get s :state)
+                           st-name (kw-or-str->name st-val "")]
+                       (contains? #{"open" "established" "active"} st-name)))
+                   sessions-map))
+    0))
+
+(defn normalize-auto-update-wire
+  "Pure helper (BIP-033 Item 5). Builds the explicit `auto_update` visibility block for `ctl status`."
+  [st rctx]
+  (let [au (or (safe-map-get rctx :auto-update)
+               (safe-map-get st :auto-update)
+               {})
+        pointer (or (safe-map-get au :pointer)
+                    (safe-map-get au "pointer")
+                    (safe-map-get st :auto-update-pointer))
+        enabled? (boolean (if (contains? au :enabled?)
+                            (safe-map-get au :enabled?)
+                            (if (contains? au "enabled")
+                              (safe-map-get au "enabled")
+                              (boolean (and (string? pointer) (not (str/blank? pointer)))))))
+        auth-count (max 0 (long (or (safe-map-get au :trusted-authorities-count)
+                                    (safe-map-get au "trusted_authorities_count")
+                                    (count (or (safe-map-get au :trusted-authorities)
+                                               (safe-map-get st :trusted-deploy-authorities)
+                                               [])))))
+        last-check (or (safe-map-get au :last-check-ms)
+                       (safe-map-get au "last_check_ms"))
+        last-err (or (safe-map-get au :last-error)
+                     (safe-map-get au "last_error"))
+        disabled-reason (when-not enabled?
+                          (or (safe-map-get au :disabled-reason)
+                              (safe-map-get au "disabled_reason")
+                              "opt-in-flags-not-set"))]
+    {"enabled" enabled?
+     "pointer" pointer
+     "trusted_authorities_count" auth-count
+     "last_check_ms" (when (number? last-check) (long last-check))
+     "last_error" last-err
+     "disabled_reason" disabled-reason}))
+
 (defn render-status
   "Single canonical Sans-IO status renderer shared by Browser, Node.js Light,
    and JVM Light nodes (plus canonical observability projection for Full Node).
@@ -267,15 +343,23 @@
                           (boolean (or (safe-map-get rctx :relay-fallback-active?)
                                        (safe-map-get st :relay-fallback-active?)
                                        false)))
+        sessions-map (or (safe-map-get st :sessions) {})
+        session-open-count (count-open-sessions sessions-map)
         degraded? (boolean (or (safe-map-get mesh-summary :degraded?)
                                (= :degraded (safe-map-get conn :phase))
                                false))
-        raw-phase (cond
-                    is-secondary? :standby
-                    (some? (safe-map-get mesh-summary :phase)) (safe-map-get mesh-summary :phase)
-                    (some? (safe-map-get conn :phase)) (safe-map-get conn :phase)
-                    (and has-live-ctx? (pos? open-count)) :open
-                    :else :idle)
+        raw-phase-base (cond
+                         is-secondary? :standby
+                         (some? (safe-map-get mesh-summary :phase)) (safe-map-get mesh-summary :phase)
+                         (some? (safe-map-get conn :phase)) (safe-map-get conn :phase)
+                         (and has-live-ctx? (pos? open-count)) :open
+                         :else :idle)
+        raw-phase (if (and (not is-secondary?)
+                           has-live-ctx?
+                           (= :idle raw-phase-base)
+                           (or (pos? open-count) relay-fallback? (pos? session-open-count)))
+                    :open
+                    raw-phase-base)
         phase-str (kw-or-str->name raw-phase "idle")
         eff-gen (max 0 (long (or (safe-map-get mesh-summary :generation)
                                  (safe-map-get conn :generation)
@@ -291,19 +375,26 @@
                      (contains? rctx :connected?) (boolean (safe-map-get rctx :connected?))
                      has-live-ctx? (boolean (or (pos? open-count)
                                                 relay-fallback?
-                                                (= :open (safe-map-get conn :phase))
-                                                (= :connected (safe-map-get conn :phase))))
+                                                (pos? session-open-count)
+                                                (= :open raw-phase)
+                                                (= :connected raw-phase)))
                      :else (boolean (safe-map-get st :connected? false)))
+        sync-stalled? (boolean (get sync-wire "stalled"))
         transport-healthy? (cond
                              is-secondary? false
                              (contains? rctx :transport-healthy?) (boolean (safe-map-get rctx :transport-healthy?))
-                             has-live-ctx? (and connected? (nil? conn-err) (not degraded?))
+                             has-live-ctx? (compute-transport-healthy?
+                                            {:connected? connected?
+                                             :degraded? degraded?
+                                             :sync-stalled? sync-stalled?
+                                             :open-count open-count
+                                             :relay-fallback? relay-fallback?
+                                             :phase raw-phase})
                              :else (if (contains? st :transport-healthy?)
                                      (boolean (safe-map-get st :transport-healthy?))
                                      (and connected? (nil? conn-err))))
         diagnostics (normalize-diagnostics st rctx phase-str eff-gen conn-err)
         inbox-items (or (safe-map-get st :inbox) [])
-        sessions-map (or (safe-map-get st :sessions) {})
         sessions-summary (vec (for [[_ s] sessions-map
                                     :let [peer (safe-map-get s :peer)
                                           pname (pubkey->petname st peer)]]
@@ -382,11 +473,14 @@
               "generation" eff-gen
               "finalized_epoch" fin-ep
               "peers" {"open_count" (max 0 open-count)
+                       "p2p_open_count" (max 0 open-count)
+                       "session_open_count" (max 0 session-open-count)
                        "open" open-peers
                        "dialing" dialing-peers
                        "closed" closed-peers
                        "relay_fallback_active" relay-fallback?
                        "degraded" degraded?}
+              "auto_update" (normalize-auto-update-wire st rctx)
               "sessions" sessions-summary
               "sessions_detail" sessions-detail
               "petnames_count" (count petnames-sorted)
@@ -932,7 +1026,8 @@
           signed-opt (fn [k1 k2]
                        (let [v (or (safe-map-get raw k1) (safe-map-get raw k2))]
                          (when (number? v) (long v))))
-          missing (or (safe-map-get raw :missing-sources) (safe-map-get raw "missing_sources"))]
+          missing (or (safe-map-get raw :missing-sources) (safe-map-get raw "missing_sources"))
+          gc-mode (or (safe-map-get raw :gc-attribution-mode) (safe-map-get raw "gc_attribution_mode"))]
       (cond-> {"agent_conns_count" (nn-opt :agent-conns-count "agent_conns_count")
                "peer_ice_pwds_count" (nn-opt :peer-ice-pwds-count "peer_ice_pwds_count")
                "passthrough_active_pairs" (nn-opt :passthrough-active-pairs "passthrough_active_pairs")
@@ -951,6 +1046,8 @@
                "unattributed_array_buffers_bytes" (nn-opt :unattributed-array-buffers-bytes "unattributed_array_buffers_bytes")
                "unattributed_ab_pct" (dbl-opt :unattributed-ab-pct "unattributed_ab_pct")
                "unattributed_rss_bytes_heuristic" (signed-opt :unattributed-rss-bytes-heuristic "unattributed_rss_bytes_heuristic")}
+        (some? gc-mode)
+        (assoc "gc_attribution_mode" (kw-or-str->name gc-mode "no-expose-gc"))
         (seq missing)
         (assoc "missing_sources" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) missing))))))
 
