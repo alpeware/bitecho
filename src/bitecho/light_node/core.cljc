@@ -27,6 +27,7 @@
             [bitecho.fido :as fido]
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
+            [bitecho.index.datalog :as read-index]
             [bitecho.light-node.cli :as cli]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.status.core :as status-core]
@@ -230,15 +231,16 @@
           (cond-> (sequential? (:inbox state)) (assoc :inbox direct-inbox)
                   (seq merged-ptrs) (assoc :pointers merged-ptrs)
                   (some? seen-order) (assoc :broadcast-seen-order seen-order))
-          (dissoc :event-history :artifact-pointers :broadcast-seen)))))
+          (dissoc :event-history :artifact-pointers :broadcast-seen :read-index)))))
 
 (defn hydrate-light-state-after-decode
-  "Pure helper (BIP-033 Item 2). Hydrates canonical persisted state after decode and migrates
-   legacy `v0.23.24` files on first load:
+  "Pure helper (BIP-033 Item 2 + BIP-034 PR 1). Hydrates canonical persisted state after decode
+   and migrates legacy `v0.23.24` files on first load:
    - Strips legacy broadcast duplicates from `:inbox` (keeping 1:1 DMs only).
    - Merges legacy `:artifact-pointers` into `:pointers` and restores `:artifact-pointers` as a
      shared persistent map reference so all runtime readers work immediately after restart.
-   - Reconstructs `:broadcast-seen` set from `:broadcast-seen-order`."
+   - Reconstructs `:broadcast-seen` set from `:broadcast-seen-order`.
+   - Deterministically hydrates the derived in-memory `clj-datalog` `:read-index`."
   [state]
   (if-not (map? state)
     state
@@ -250,12 +252,45 @@
           seen-set (cond
                      (set? (:broadcast-seen state)) (:broadcast-seen state)
                      (sequential? (:broadcast-seen-order state)) (set (:broadcast-seen-order state))
-                     :else nil)]
-      (cond-> state
-        (sequential? (:inbox state)) (assoc :inbox direct-inbox)
-        (seq merged-ptrs) (assoc :pointers merged-ptrs
-                                 :artifact-pointers merged-ptrs)
-        (some? seen-set) (assoc :broadcast-seen seen-set)))))
+                     :else nil)
+          hydrated (cond-> state
+                     (sequential? (:inbox state)) (assoc :inbox direct-inbox)
+                     (seq merged-ptrs) (assoc :pointers merged-ptrs
+                                              :artifact-pointers merged-ptrs)
+                     (some? seen-set) (assoc :broadcast-seen seen-set))]
+      (assoc hydrated :read-index (read-index/hydrate-read-index hydrated)))))
+
+(defn- sync-read-index-pointer
+  [state subnet path kind ptr]
+  (if-let [ri (:read-index state)]
+    (assoc state :read-index (read-index/with-source-refs
+                               (read-index/upsert-pointer ri subnet path kind ptr)
+                               state))
+    state))
+
+(defn- sync-read-index-tombstone
+  [state subnet path kind ptr]
+  (if-let [ri (:read-index state)]
+    (assoc state :read-index (read-index/with-source-refs
+                               (read-index/tombstone-pointer ri subnet path kind ptr)
+                               state))
+    state))
+
+(defn- sync-read-index-capability
+  [state subnet path ptr blob]
+  (if-let [ri (:read-index state)]
+    (assoc state :read-index (read-index/with-source-refs
+                               (read-index/upsert-capability ri subnet path ptr blob)
+                               state))
+    state))
+
+(defn- sync-read-index-subnets
+  [state]
+  (if-let [ri (:read-index state)]
+    (assoc state :read-index (read-index/with-source-refs
+                               (read-index/sync-subscribed-subnets ri (:subscribed-subnets state))
+                               state))
+    state))
 
 (defn should-attempt-inband-chain-state-fallback?
   "Pure helper (BIP-033 Item 10). Returns false when operating in `--relay-only`, `http-relay`,
@@ -6979,12 +7014,15 @@
 (defn- exec-storage-list
   [state effective-map]
   (let [target-subnet (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
-        slots (->> (:storage-pointers state {})
-                   (filter (fn [[[sub _] _]]
-                             (or (nil? target-subnet) (= sub (str target-subnet)))))
-                   (map (fn [[[sub path] ptr]]
-                          (let [cid (:pointer/target ptr)
-                                blob (get-in state [:storage-blobs cid])
+        ri (read-index/ensure-read-index state)
+        rows (read-index/query-pointers ri {:kind :storage :subnet target-subnet})
+        slots (->> rows
+                   (map (fn [row]
+                          (let [sub (:pointer/subnet row)
+                                path (:pointer/path row)
+                                cid (:pointer/target-cid row)
+                                blob (or (get-in state [:storage-blobs cid])
+                                         (get-in state [:blobs cid]))
                                 sz (if blob (fressian/count-bytes (:blob/bytes blob)) 0)
                                 after-storage (if (str/starts-with? (str path) "storage/")
                                                 (subs (str path) (count "storage/"))
@@ -6997,8 +7035,8 @@
                              "path" (str path)
                              "slot_id" slot-id
                              "cid" cid
-                             "authority" (:pointer/authority ptr)
-                             "seq" (:pointer/seq ptr)
+                             "authority" (:pointer/authority row)
+                             "seq" (:pointer/seq row)
                              "size_bytes" sz})))
                    (sort-by #(get % "path"))
                    vec)]
@@ -7326,7 +7364,8 @@
                                 (assoc-in [:pointers [subnet path]] ptr)
                                 (assoc-in [:artifact-pointers [subnet path]] ptr)
                                 (update :artifact-tombstones dissoc [subnet path])
-                                (assoc-in [:artifact-min-seqs [subnet path]] seq-num))
+                                (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
+                                (sync-read-index-pointer subnet path :artifact ptr))
                      :cache-effects [{:effect :cache-put
                                       :cid cid
                                       :blob blob
@@ -7434,7 +7473,8 @@
                             (assoc-in [:pointers [subnet path]] ptr)
                             (update :artifact-pointers dissoc [subnet path])
                             (assoc-in [:artifact-tombstones [subnet path]] ptr)
-                            (assoc-in [:artifact-min-seqs [subnet path]] seq-num))
+                            (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
+                            (sync-read-index-tombstone subnet path :artifact ptr))
                  :response {"ok" true
                             "subnet_id" subnet
                             "path" path
@@ -7568,35 +7608,36 @@
   [state effective-map]
   (let [target-subnet (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
         prefix (str (or (get effective-map "prefix") (:prefix effective-map) (get effective-map "path") (:path effective-map) ""))
-        clean-prefix (str/replace (str/trim prefix) #"^/+" "")
         raw-auth (or (get effective-map "authority") (get effective-map "provider") (get effective-map "pubkey")
                      (:authority effective-map) (:provider effective-map) (:pubkey effective-map))
-        auth-filter (when raw-auth (str/lower-case (str/trim (str raw-auth))))
-        items (->> (:artifact-pointers state {})
-                   (keep (fn [[[sub path] ptr]]
-                           (when (and (or (nil? target-subnet) (= sub (str target-subnet)))
-                                      (or (str/blank? clean-prefix) (str/starts-with? (str path) clean-prefix))
-                                      (or (nil? auth-filter) (= (str/lower-case (str (:pointer/authority ptr))) auth-filter)))
-                             (let [cid (:pointer/target ptr)
-                                   blob (get-in state [:artifact-blobs cid])
-                                   sz (if blob (fressian/count-bytes (:blob/bytes blob)) 0)]
-                               {"subnet_id" sub
-                                "path" (str path)
-                                "cid" cid
-                                "seq" (:pointer/seq ptr)
-                                "authority" (:pointer/authority ptr)
-                                "size_bytes" sz}))))
+        ri (read-index/ensure-read-index state)
+        items (->> (read-index/query-pointers ri {:kind :artifact
+                                                  :subnet target-subnet
+                                                  :prefix prefix
+                                                  :authority raw-auth})
+                   (map (fn [row]
+                          (let [cid (:pointer/target-cid row)
+                                blob (or (get-in state [:artifact-blobs cid])
+                                         (get-in state [:blobs cid]))
+                                sz (if blob (fressian/count-bytes (:blob/bytes blob)) 0)]
+                            {"subnet_id" (:pointer/subnet row)
+                             "path" (:pointer/path row)
+                             "cid" cid
+                             "seq" (:pointer/seq row)
+                             "authority" (:pointer/authority row)
+                             "size_bytes" sz})))
                    (sort-by #(get % "path"))
                    vec)
-        tombs (->> (:artifact-tombstones state {})
-                   (keep (fn [[[sub path] ptr]]
-                           (when (and (or (nil? target-subnet) (= sub (str target-subnet)))
-                                      (or (str/blank? clean-prefix) (str/starts-with? (str path) clean-prefix)))
-                             {"subnet_id" sub
-                              "path" (str path)
-                              "seq" (:pointer/seq ptr)
-                              "authority" (:pointer/authority ptr)
-                              "tombstoned" true})))
+        tombs (->> (read-index/query-pointers ri {:kind :artifact
+                                                  :subnet target-subnet
+                                                  :prefix prefix
+                                                  :tombstoned-only? true})
+                   (map (fn [row]
+                          {"subnet_id" (:pointer/subnet row)
+                           "path" (:pointer/path row)
+                           "seq" (:pointer/seq row)
+                           "authority" (:pointer/authority row)
+                           "tombstoned" true}))
                    (sort-by #(get % "path"))
                    vec)]
     {:state state
@@ -7665,7 +7706,8 @@
                     (assoc-in [:pointers [subnet path]] ptr)
                     (assoc-in [:blobs cid] blob)
                     (assoc-in [:capabilities [subnet path]] ptr)
-                    (assoc-in [:capability-blobs cid] blob))
+                    (assoc-in [:capability-blobs cid] blob)
+                    (sync-read-index-capability subnet path ptr blob))
          :response {"ok" true
                     "capability_id" cap-id
                     "capability_type" (if (keyword? cap-type) (subs (str cap-type) 1) (str cap-type))
@@ -7697,93 +7739,126 @@
                            (str "capability/" provider "/" cap-id))
                          nil)
         path (str (or (get effective-map "path") (:path effective-map) canonical-path))
-        ptr (or (get effective-map "pointer") (:pointer effective-map)
-                (get-in state [:capabilities [subnet path]])
-                (when (and cap-id (nil? raw-auth))
-                  ;; fallback search in (:capabilities state)
-                  (some (fn [[[s p] p-ptr]]
-                          (when (and (= s subnet)
-                                     (or (= p cap-id)
-                                         (str/ends-with? p (str "/" cap-id))))
-                            p-ptr))
-                        (:capabilities state))))
-        target-cid (when ptr (:pointer/target ptr))
-        blob (or (get effective-map "blob") (:blob effective-map) (when target-cid (get-in state [:capability-blobs target-cid])))
+        explicit-ptr (or (get effective-map "pointer") (:pointer effective-map))
+        explicit-blob (or (get effective-map "blob") (:blob effective-map))
         min-expected (long (or (get effective-map "min_seq") (get effective-map "min-seq") (:min-seq effective-map)
                                (get effective-map "min_expected_seq") (get effective-map "min-expected-seq") (:min-expected-seq effective-map)
                                0))]
-    (if-not (and blob ptr)
-      {:state state
-       :response {"ok" false "error" "missing-capability"}
-       :net-envelopes []
-       :stdout-events []}
-      (let [res (storage/unpack-capability-descriptor {:blob blob :pointer ptr :min-expected-seq min-expected})]
-        (if (:ok? res)
-          (let [desc (:capability res)
-                desc-map {"capability_id" (:capability/id desc)
-                          "capability_type" (if (keyword? (:capability/type desc))
-                                              (subs (str (:capability/type desc)) 1)
-                                              (str (:capability/type desc)))
-                          "provider" (:capability/provider desc)
-                          "subnet_id" (:capability/subnet desc)
-                          "price_echo" (:capability/price-echo desc)
-                          "burn_floor" (:capability/burn-floor desc)
-                          "target_cid" (:capability/target-cid desc)
-                          "metadata" (:capability/metadata desc)}]
-            {:state state
-             :response {"ok" true
-                        "descriptor" desc-map
-                        "capability" desc
-                        "cid" (:cid res)
-                        "seq" (:seq res)
-                        "path" (or (:pointer/path ptr) path)}
-             :net-envelopes []
-             :stdout-events []})
+    ;; Fast verified-once path via derived `clj-datalog` read index when no explicit
+    ;; caller-supplied blob/pointer override is provided.
+    (if-let [indexed (when (and (nil? explicit-ptr) (nil? explicit-blob))
+                       (let [ri (read-index/ensure-read-index state)]
+                         (read-index/resolve-capability ri {:subnet subnet
+                                                            :path (when-not (str/blank? path) path)
+                                                            :capability-id cap-id
+                                                            :provider (when raw-auth provider)})))]
+      (if (< (long (:capability/seq indexed)) min-expected)
+        {:state state
+         :response {"ok" false "error" "stale-pointer-seq"}
+         :net-envelopes []
+         :stdout-events []}
+        (let [desc (or (:capability/raw indexed)
+                       {:capability/id (:capability/id indexed)
+                        :capability/type (:capability/type indexed)
+                        :capability/provider (:capability/provider indexed)
+                        :capability/subnet (:capability/subnet indexed)
+                        :capability/price-echo (:capability/price-echo indexed)
+                        :capability/burn-floor (:capability/burn-floor indexed)
+                        :capability/target-cid (:capability/target-cid indexed)
+                        :capability/metadata (:capability/metadata indexed)})
+              desc-map {"capability_id" (:capability/id indexed)
+                        "capability_type" (:capability/type indexed)
+                        "provider" (:capability/provider indexed)
+                        "subnet_id" (:capability/subnet indexed)
+                        "price_echo" (:capability/price-echo indexed)
+                        "burn_floor" (:capability/burn-floor indexed)
+                        "target_cid" (:capability/target-cid indexed)
+                        "metadata" (:capability/metadata indexed)}]
           {:state state
-           :response {"ok" false "error" (name (:error res))}
+           :response {"ok" true
+                      "descriptor" desc-map
+                      "capability" desc
+                      "cid" (:cid indexed)
+                      "seq" (:capability/seq indexed)
+                      "path" (:capability/path indexed)}
            :net-envelopes []
-           :stdout-events []})))))
+           :stdout-events []}))
+      (let [ptr (or explicit-ptr
+                    (get-in state [:capabilities [subnet path]])
+                    (when (and cap-id (nil? raw-auth))
+                      (some (fn [[[s p] p-ptr]]
+                              (when (and (= s subnet)
+                                         (or (= p cap-id)
+                                             (str/ends-with? p (str "/" cap-id))))
+                                p-ptr))
+                            (:capabilities state))))
+            target-cid (when ptr (:pointer/target ptr))
+            blob (or explicit-blob
+                     (when target-cid (or (get-in state [:capability-blobs target-cid])
+                                          (get-in state [:blobs target-cid]))))]
+        (if-not (and blob ptr)
+          {:state state
+           :response {"ok" false "error" "missing-capability"}
+           :net-envelopes []
+           :stdout-events []}
+          (let [res (storage/unpack-capability-descriptor {:blob blob :pointer ptr :min-expected-seq min-expected})]
+            (if (:ok? res)
+              (let [desc (:capability res)
+                    desc-map {"capability_id" (:capability/id desc)
+                              "capability_type" (if (keyword? (:capability/type desc))
+                                                  (subs (str (:capability/type desc)) 1)
+                                                  (str (:capability/type desc)))
+                              "provider" (:capability/provider desc)
+                              "subnet_id" (:capability/subnet desc)
+                              "price_echo" (:capability/price-echo desc)
+                              "burn_floor" (:capability/burn-floor desc)
+                              "target_cid" (:capability/target-cid desc)
+                              "metadata" (:capability/metadata desc)}]
+                {:state state
+                 :response {"ok" true
+                            "descriptor" desc-map
+                            "capability" desc
+                            "cid" (:cid res)
+                            "seq" (:seq res)
+                            "path" (or (:pointer/path ptr) path)}
+                 :net-envelopes []
+                 :stdout-events []})
+              {:state state
+               :response {"ok" false "error" (name (:error res))}
+               :net-envelopes []
+               :stdout-events []})))))))
 
 (defn- exec-capability-list
   [state effective-map]
   (let [target-subnet (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
         raw-type (or (get effective-map "capability_type") (get effective-map "capability-type") (:capability-type effective-map))
-        type-filter (when raw-type
-                      (if (keyword? raw-type)
-                        (subs (str raw-type) 1)
-                        (str/replace (str raw-type) #"^:+" "")))
         raw-auth (or (get effective-map "authority") (get effective-map "provider") (get effective-map "pubkey")
                      (:authority effective-map) (:provider effective-map) (:pubkey effective-map))
         auth-filter (when raw-auth
                       (let [r (resolve-counterparty state raw-auth)]
                         (if (:ok? r) (:pubkey r) raw-auth)))
-        caps (->> (:capabilities state {})
-                  (filter (fn [[[sub _] _]]
-                            (or (nil? target-subnet) (= sub (str target-subnet)))))
-                  (keep (fn [[[sub path] ptr]]
-                          (let [cid (:pointer/target ptr)
-                                blob (get-in state [:capability-blobs cid])]
-                            (when (and blob ptr)
-                              (let [res (storage/unpack-capability-descriptor {:blob blob :pointer ptr :min-expected-seq 0})]
-                                (when (:ok? res)
-                                  (let [desc (:capability res)
-                                        desc-type (if (keyword? (:capability/type desc))
-                                                    (subs (str (:capability/type desc)) 1)
-                                                    (str (:capability/type desc)))
-                                        provider (:capability/provider desc)]
-                                    (when (and (or (nil? type-filter) (= desc-type type-filter))
-                                               (or (nil? auth-filter) (= provider auth-filter)))
-                                      {"capability_id" (:capability/id desc)
-                                       "capability_type" desc-type
-                                       "provider" provider
-                                       "subnet_id" (:capability/subnet desc sub)
-                                       "price_echo" (:capability/price-echo desc)
-                                       "burn_floor" (:capability/burn-floor desc)
-                                       "target_cid" (:capability/target-cid desc)
-                                       "metadata" (:capability/metadata desc)
-                                       "path" (str path)
-                                       "cid" cid
-                                       "seq" (:pointer/seq ptr)}))))))))
+        raw-max-price (or (get effective-map "max_price_echo") (get effective-map "max-price-echo") (:max-price-echo effective-map))
+        max-price (when (some? raw-max-price) (parse-long-safe raw-max-price nil))
+        raw-max-burn (or (get effective-map "max_burn_floor") (get effective-map "max-burn-floor") (:max-burn-floor effective-map))
+        max-burn (when (some? raw-max-burn) (parse-long-safe raw-max-burn nil))
+        ri (read-index/ensure-read-index state)
+        caps (->> (read-index/query-capabilities ri {:subnet target-subnet
+                                                     :capability-type raw-type
+                                                     :provider auth-filter
+                                                     :max-price-echo max-price
+                                                     :max-burn-floor max-burn})
+                  (map (fn [row]
+                         {"capability_id" (:capability/id row)
+                          "capability_type" (:capability/type row)
+                          "provider" (:capability/provider row)
+                          "subnet_id" (:capability/subnet row)
+                          "price_echo" (:capability/price-echo row)
+                          "burn_floor" (:capability/burn-floor row)
+                          "target_cid" (:capability/target-cid row)
+                          "metadata" (:capability/metadata row)
+                          "path" (:capability/path row)
+                          "cid" (:capability/blob-cid row)
+                          "seq" (:capability/seq row)}))
                   (sort-by #(get % "path"))
                   vec)]
     {:state state
@@ -8511,7 +8586,9 @@
                 :else [])
         subs (into #{} (remove str/blank? (map (comp str/trim str) items)))
         new-subs (into (or (:subscribed-subnets state) #{}) subs)]
-    {:state (assoc state :subscribed-subnets new-subs)
+    {:state (-> state
+                (assoc :subscribed-subnets new-subs)
+                (sync-read-index-subnets))
      :response {"ok" true
                 "subnet_id" (or (:subnet-id state) "global")
                 "subscribed_subnets" (vec (sort new-subs))}

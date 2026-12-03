@@ -41,6 +41,7 @@
             [bitecho.economy.treasury-test]
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
+            [bitecho.index.datalog-test]
             [bitecho.memento-golden-vectors-test]
             [bitecho.murmur.core-test]
             [bitecho.rendezvous.core-test]
@@ -121,6 +122,7 @@
              'bitecho.d69-datachannel-keepalive-and-live-count-test
              'bitecho.d70-bip033-pr1-persistence-and-resilience-test
              'bitecho.d71-bip033-pr2-telemetry-and-attribution-test
+             'bitecho.index.datalog-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

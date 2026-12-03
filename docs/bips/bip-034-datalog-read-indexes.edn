@@ -1,0 +1,17 @@
+{:bip-id "BIP-034"
+ :bip/id "BIP-034"
+ :title "BIP-034: Derived clj-datalog Read Indexes for Capabilities, Unified Pointers, Petnames/Rolodex & Governance"
+ :bip/title "BIP-034: Derived clj-datalog Read Indexes for Capabilities, Unified Pointers, Petnames/Rolodex & Governance"
+ :version "v0.23.26"
+ :bip/version "v0.23.26"
+ :milestone "D72"
+ :bip/milestone "D72"
+ :bip/status :consented
+ :date "2026-12-03"
+ :subnet-id "bitecho.org/dev"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :derived-read-index
+ :spec-cid "22a8b0e0b263489618a900c3669ec74904ba736df3336b5c8d3abe40ace9aadd"
+ :consensus-impact :none
+ :consensus-impact-note "Zero consensus or wire-format breaking changes. Pure derived in-memory clj-datalog read indexes hydrated from canonical native state and stripped from persistence in both state/root and light_node/core. PR 1 wires unified pointers, verified-once capabilities, and subscribed subnets with monotonic invalidation parity and BIP-035 optional scalar interop."
+ :open-findings []}
