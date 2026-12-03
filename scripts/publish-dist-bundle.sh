@@ -46,19 +46,28 @@ node "$LIGHT_NODE_CJS" light-node ctl \
   --path "${DIST_PATH}.sha256" \
   --file "$TMP_SHA_FILE"
 
+MAX_VERIFY_ATTEMPTS="${BITECHO_VERIFY_ATTEMPTS:-5}"
+VERIFY_SLEEP_SECS="${BITECHO_VERIFY_SLEEP_SECS:-2}"
 RELAYS=("https://ns1.bitecho.org" "https://ns2.bitecho.org" "https://ns3.bitecho.org")
 for relay in "${RELAYS[@]}"; do
   url_bundle="${relay}/${DIST_PATH}"
   url_sha="${relay}/${DIST_PATH}.sha256"
-  echo "[publish-dist-bundle] Verifying ${relay}..."
-  got_sha_txt="$(curl -fsSL "$url_sha" | awk '{print $1}')"
-  if [[ "$got_sha_txt" != "$EXPECTED_SHA" ]]; then
-    echo "ERROR: ${url_sha} mismatch: expected=${EXPECTED_SHA} got=${got_sha_txt}" >&2
-    exit 1
-  fi
-  got_bundle_sha="$(curl -fsSL "$url_bundle" | sha256sum | awk '{print $1}')"
-  if [[ "$got_bundle_sha" != "$EXPECTED_SHA" ]]; then
-    echo "ERROR: ${url_bundle} digest mismatch: expected=${EXPECTED_SHA} got=${got_bundle_sha}" >&2
+  echo "[publish-dist-bundle] Verifying ${relay} (up to ${MAX_VERIFY_ATTEMPTS} attempts)..."
+  verified=0
+  for attempt in $(seq 1 "$MAX_VERIFY_ATTEMPTS"); do
+    got_sha_txt="$(curl -fsSL "$url_sha" 2>/dev/null | awk '{print $1}' || true)"
+    got_bundle_sha="$(curl -fsSL "$url_bundle" 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+    if [[ "$got_sha_txt" == "$EXPECTED_SHA" && "$got_bundle_sha" == "$EXPECTED_SHA" ]]; then
+      verified=1
+      break
+    fi
+    if [[ "$attempt" -lt "$MAX_VERIFY_ATTEMPTS" ]]; then
+      echo "[publish-dist-bundle] Attempt ${attempt}/${MAX_VERIFY_ATTEMPTS} pending on ${relay} (sha=${got_sha_txt:-none}, bundle=${got_bundle_sha:-none}); retrying in ${VERIFY_SLEEP_SECS}s..."
+      sleep "$VERIFY_SLEEP_SECS"
+    fi
+  done
+  if [[ "$verified" -ne 1 ]]; then
+    echo "ERROR: ${relay} verification failed after ${MAX_VERIFY_ATTEMPTS} attempts: expected=${EXPECTED_SHA} sha=${got_sha_txt:-none} bundle=${got_bundle_sha:-none}" >&2
     exit 1
   fi
   echo "[publish-dist-bundle] OK ${relay}: bundle & .sha256 match ${EXPECTED_SHA}"

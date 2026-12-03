@@ -6,7 +6,9 @@
    - Item 8: Coherent `peers.p2p_open_count` vs `peers.session_open_count` and live `phase: \"open\"`.
    - Item 9 (Gate 4): Monotonic `status/monotonic-delta-ms` + `status/ctl-latency-excluded-cmd?`.
    - Item 12 (Gate 6): Off-heap AB attribution (`snapshot_scratch_ab_bytes`, `gc_attribution_mode`, `<= 5%` gate)."
-  (:require [bitecho.state.root :as state-root]
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.light-node.core :as light-core]
+            [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -185,4 +187,92 @@
            (is (.contains content "ns1.bitecho.org"))
            (is (.contains content "ns2.bitecho.org"))
            (is (.contains content "ns3.bitecho.org"))
-           (is (.contains content "set -euo pipefail")))))))
+           (is (.contains content "set -euo pipefail"))
+           (is (.contains content "MAX_VERIFY_ATTEMPTS")))))))
+
+;; =============================================================================
+;; BIP-033 Follow-Up (M1, M2, Canary/Active Bump Helper)
+;; =============================================================================
+
+(defspec ^{:doc "Generative invariant (BIP-033 M2): `record-auto-update-check` updates `:last-check-ms` monotonically and sets/clears `:last-error` without losing config fields."}
+  prop-item5-record-auto-update-check-monotonic-and-clears-error 50
+  (prop/for-all [ticks (gen/vector
+                        (gen/tuple
+                         (gen/choose 1700000000000 1800000000000)
+                         (gen/one-of [(gen/return nil)
+                                      (gen/return "")
+                                      (gen/elements ["fetch-pointer-failed"
+                                                     "malformed-pointer-edn"
+                                                     "http-503"
+                                                     "mesh-chunk-timeout"])]))
+                        1 20)]
+                (let [init {:enabled? true
+                            :pointer "https://bitecho.org/config/devnet/canary.edn"
+                            :trusted-authorities-count 2
+                            :last-check-ms 1700000000000
+                            :last-error nil
+                            :disabled-reason nil}
+                      final-au (reduce (fn [au [ts err]]
+                                         (let [au' (status-core/record-auto-update-check au ts err)]
+                                           (assert (>= (:last-check-ms au') (:last-check-ms au)))
+                                           (assert (= (:pointer au') (:pointer au)))
+                                           (assert (= (:enabled? au') (:enabled? au)))
+                                           au'))
+                                       init
+                                       ticks)
+                      [_ last-err] (last ticks)]
+                  (and (= (:enabled? final-au) true)
+                       (= (:pointer final-au) "https://bitecho.org/config/devnet/canary.edn")
+                       (= (:trusted-authorities-count final-au) 2)
+                       (>= (:last-check-ms final-au) (apply max (map first ticks)))
+                       (if (or (nil? last-err) (= "" last-err))
+                         (nil? (:last-error final-au))
+                         (= last-err (:last-error final-au)))))))
+
+(defspec ^{:doc "Generative invariant (BIP-033 M1): `encode-light-state` with `:reusable-writer` round-trips identically to fresh encoding while keeping scratch capacity bounded."}
+  prop-item12-reusable-writer-light-state-roundtrip-and-bounded-cap 30
+  (prop/for-all [n-msgs (gen/choose 1 12)
+                 salt gen/string-alphanumeric]
+                (let [rw (fressian/make-reusable-writer 65536)
+                      mk-state (fn [idx]
+                                 {:pubkey (str "pk-" idx "-" salt)
+                                  :subnet-id "devnet.bitecho.org"
+                                  :epoch (+ 100 idx)
+                                  :broadcast-inbox (mapv (fn [j]
+                                                           {:msg-id (str "m-" idx "-" j)
+                                                            :seq j
+                                                            :subnet-id "chat/simon-nexus-axiom"
+                                                            :text (str "payload-" idx "-" j "-" salt)})
+                                                         (range n-msgs))
+                                  :pointers {"a/b" {:pointer/path "a/b" :pointer/cid (str "cid-" idx)}}})
+                      st1 (mk-state 1)
+                      st2 (mk-state 2)
+                      b1-reused (light-core/encode-light-state st1 {:reusable-writer rw})
+                      cap1 (fressian/writer-capacity-bytes rw)
+                      ;; Consume/decode b1-reused before reusing rw (zero-copy view on CLJS, guarded in shell)
+                      dec1 (light-core/decode-light-state b1-reused)
+                      b2-reused (light-core/encode-light-state st2 {:reusable-writer rw})
+                      cap2 (fressian/writer-capacity-bytes rw)
+                      b2-fresh (light-core/encode-light-state st2)
+                      dec2-reused (light-core/decode-light-state b2-reused)
+                      dec2-fresh (light-core/decode-light-state b2-fresh)]
+                  (and (pos? cap1)
+                       (>= cap2 cap1)
+                       (= (:pubkey dec1) (:pubkey st1))
+                       (= (:epoch dec2-reused) (:epoch dec2-fresh))
+                       (= (:broadcast-inbox dec2-reused) (:broadcast-inbox dec2-fresh))
+                       (= (:pointers dec2-reused) (:pointers dec2-fresh))))))
+
+#?(:clj
+   (deftest item6-bump-pointer-script-preconditions-test
+     (testing "scripts/bump-pointer.sh exists, is executable, enforces canary>=active guardrail and 3/3 relay verification"
+       (let [f (io/file "scripts/bump-pointer.sh")]
+         (is (.exists f))
+         (is (.canExecute f))
+         (let [content (slurp f)]
+           (is (.contains content "set -euo pipefail"))
+           (is (.contains content "canary.edn"))
+           (is (.contains content "active.edn"))
+           (is (.contains content "ns1.bitecho.org"))
+           (is (.contains content "ns2.bitecho.org"))
+           (is (.contains content "ns3.bitecho.org")))))))

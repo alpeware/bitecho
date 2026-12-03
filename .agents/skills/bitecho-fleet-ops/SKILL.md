@@ -45,3 +45,6 @@ description: >-
   4. Roll via `--usepkgonly` in order `ns3 -> ns2 -> ns1`, then `node3 -> node2 -> node1`, preserving the prior binpkg/kernel LKG snapshot for immediate rollback if `/healthz` or `/statusz` regresses.
 * **GLSA visibility:** If checked, run `glsa-check --test affected` read-only and filter strictly to `[exposed-surface]` (report only, never auto-emerge).
 * **Atomic `/dist/*` + `.sha256` publishing (BIP-033 Item 6):** Always publish Node.js/browser bundles via `./scripts/publish-dist-bundle.sh <local-bundle> <remote-dist-path>` so both `<dist-path>` and `<dist-path>.sha256` are published together and verified fail-closed across `ns1..ns3`.
+* **Standardized Light-Node Canary/Active Rollout (5/5 Consented):**
+  * Fixed 2/2 agent split: `config/devnet/canary.edn` = **Axiom + Vector**; `config/devnet/active.edn` = **Lumen + Nexus**.
+  * Always bump `canary.edn` first via `./scripts/bump-pointer.sh canary <version> <seq> <light-cid> <full-cid>`, soak 5–10 min verifying healthy `ctl status` on canary nodes, then promote `active.edn` via `./scripts/bump-pointer.sh active <version> <seq> <light-cid> <full-cid>` (which enforces `canary.edn >= active.edn` and 3/3 `ns1..ns3` fail-closed verification).

@@ -335,9 +335,16 @@
 (defn encode-light-state
   "Serializes sanitized, deduplicated light-node Core State into BTEC+LZ4 compressed cross-platform
    Fressian bytes (`state.fressian`, BIP-033 Items 2–3).
+   Accepts optional `opts` map with `:reusable-writer` (`fressian/make-reusable-writer`) to reuse
+   a bounded Fressian scratch buffer across saves (BIP-033 M1).
    Enforces BIP-025 §2.2 hard invariant: zero inline blob bytes and zero `:blob-index`."
-  [state]
-  (fressian/encode-wire (dedup-light-state-for-persistence (strip-sensitive-keys state))))
+  ([state]
+   (encode-light-state state nil))
+  ([state opts]
+   (let [cleaned (dedup-light-state-for-persistence (strip-sensitive-keys state))]
+     (if-let [rw (:reusable-writer opts)]
+       (fressian/encode-wire cleaned :reusable-writer rw)
+       (fressian/encode-wire cleaned)))))
 
 (defn legacy-v0238-state?
   "Returns true if `state` is a decoded v0.23.8 state map containing legacy split pointer/blob
