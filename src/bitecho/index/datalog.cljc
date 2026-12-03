@@ -89,21 +89,10 @@
     [(assoc ri :tx-counter n) [:read-index n]]))
 
 (defn- retract-entity
-  "Purely removes all datoms for entity `e` from EAVT, AEVT, and AVET."
+  "Purely removes all datoms for entity `e` from EAVT, AEVT, and AVET via
+   `datalog.index/retract-entity`, decrementing `:value-bytes-est` symmetrically."
   [db e]
-  (let [datoms (btree/range-slice (:eavt db)
-                                  [e nil nil nil]
-                                  [e cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
-                                  idx/compare-eavt)]
-    (if (empty? datoms)
-      db
-      (reduce (fn [d [de a v tx :as datom]]
-                (-> d
-                    (update :eavt btree/remove-key datom idx/compare-eavt)
-                    (update :aevt btree/remove-key [a de v tx] idx/compare-aevt)
-                    (update :avet btree/remove-key [a v de tx] idx/compare-avet)))
-              db
-              datoms))))
+  (idx/retract-entity db e))
 
 (defn- entity->map
   "Materializes all live attributes of entity `e` from EAVT in O(log N + attrs)."
@@ -127,17 +116,29 @@
    :blobs (:blobs state)
    :subscribed-subnets (:subscribed-subnets state)})
 
-(defn- source-refs-fresh?
+(defn source-refs-fresh?
+  "Returns true iff `ri`'s recorded `:source-refs` match all canonical persistent map
+   identities on `state`."
   [ri state]
-  (when-let [refs (:source-refs ri)]
-    (and (identical? (:pointers refs) (:pointers state))
-         (identical? (:artifact-pointers refs) (:artifact-pointers state))
-         (identical? (:artifact-tombstones refs) (:artifact-tombstones state))
-         (identical? (:storage-pointers refs) (:storage-pointers state))
-         (identical? (:capabilities refs) (:capabilities state))
-         (identical? (:capability-blobs refs) (:capability-blobs state))
-         (identical? (:blobs refs) (:blobs state))
-         (identical? (:subscribed-subnets refs) (:subscribed-subnets state)))))
+  (boolean
+   (when-let [refs (when (map? ri) (:source-refs ri))]
+     (and (identical? (:pointers refs) (:pointers state))
+          (identical? (:artifact-pointers refs) (:artifact-pointers state))
+          (identical? (:artifact-tombstones refs) (:artifact-tombstones state))
+          (identical? (:storage-pointers refs) (:storage-pointers state))
+          (identical? (:capabilities refs) (:capabilities state))
+          (identical? (:capability-blobs refs) (:capability-blobs state))
+          (identical? (:blobs refs) (:blobs state))
+          (identical? (:subscribed-subnets refs) (:subscribed-subnets state))))))
+
+(defn- pointer-tombstone?
+  "Canonical Bitecho tombstone predicate: matches explicit `:pointer/tombstone? true`
+   OR canonical Bitecho nil-target tombstones (`:pointer/target nil` and `:pointer/target-cid nil`)."
+  [ptr]
+  (boolean (and (map? ptr)
+                (or (:pointer/tombstone? ptr)
+                    (and (nil? (:pointer/target ptr))
+                         (nil? (:pointer/target-cid ptr)))))))
 
 (defn init-read-index
   "Creates an empty derived BIP-034 read index."
@@ -181,16 +182,31 @@
 
 (defn upsert-pointer
   "Atomically retracts any prior datoms for `[subnet path]` and asserts normalized pointer
-   datoms (including optional BIP-035 delta scalars when present)."
+   datoms (including optional BIP-035 delta scalars when present).
+   Delegates to `tombstone-pointer` when `ptr` is a canonical tombstone."
   [ri subnet path kind ptr]
-  (let [ri0 (or ri (init-read-index))
-        tomb? (boolean (:pointer/tombstone? ptr))
-        eid (pointer-eid subnet path)
-        [ri1 tx] (next-tx ri0)
-        db1 (retract-entity (:db ri1) eid)
-        attrs (pointer-attrs subnet path kind ptr tomb?)
-        db2 (:db (idx/transact-map db1 eid attrs tx))]
-    (assoc ri1 :db db2)))
+  (if (pointer-tombstone? ptr)
+    (let [ri0 (or ri (init-read-index))
+          sub-s (or (norm-str subnet) "")
+          path-s (or (norm-str path) "")
+          p-eid (pointer-eid sub-s path-s)
+          c-eid (capability-eid sub-s path-s)
+          [ri1 tx] (next-tx ri0)
+          db1 (-> (:db ri1)
+                  (retract-entity p-eid)
+                  (retract-entity c-eid))
+          attrs (pointer-attrs sub-s path-s kind ptr true)
+          db2 (:db (idx/transact-map db1 p-eid attrs tx))]
+      (-> ri1
+          (assoc :db db2)
+          (update :capability-meta dissoc [sub-s path-s])))
+    (let [ri0 (or ri (init-read-index))
+          eid (pointer-eid subnet path)
+          [ri1 tx] (next-tx ri0)
+          db1 (retract-entity (:db ri1) eid)
+          attrs (pointer-attrs subnet path kind ptr false)
+          db2 (:db (idx/transact-map db1 eid attrs tx))]
+      (assoc ri1 :db db2))))
 
 (defn tombstone-pointer
   "Atomically retracts any prior live datoms (including `:pointer/target-cid` and optional
@@ -229,69 +245,64 @@
         (update :capability-meta dissoc [sub-s path-s]))))
 
 (defn upsert-capability
-  "Verifies a capability descriptor ONCE on ingest (or uses pre-verified `desc-opt`),
+  "Verifies a capability descriptor ONCE on ingest via `storage/unpack-capability-descriptor`,
    atomically retracts prior datoms for `[subnet path]`, and asserts normalized scalar
-   capability + pointer datoms. Fails closed (retracts stale datoms) if verification fails."
-  ([ri subnet path ptr blob]
-   (upsert-capability ri subnet path ptr blob nil))
-  ([ri subnet path ptr blob desc-opt]
-   (let [ri0 (or ri (init-read-index))
-         sub-s (or (norm-str subnet) "")
-         path-s (or (norm-str path) "")
-         p-eid (pointer-eid sub-s path-s)
-         c-eid (capability-eid sub-s path-s)
-         blob-cid (norm-str (or (:pointer/target ptr) (:pointer/target-cid ptr)))
-         verified (cond
-                    (map? desc-opt)
-                    {:ok? true :capability desc-opt :cid blob-cid :seq (long (or (:pointer/seq ptr) 0))}
-
-                    (and (map? ptr) (map? blob))
-                    (storage/unpack-capability-descriptor {:blob blob :pointer ptr :min-expected-seq 0})
-
-                    :else
-                    {:ok? false :error :missing-capability-blob})]
-     (if-not (:ok? verified)
-       (let [db1 (retract-entity (:db ri0) c-eid)]
-         (-> ri0
-             (assoc :db db1)
-             (update :capability-meta dissoc [sub-s path-s])))
-       (let [desc (:capability verified)
-             cap-sub (or (norm-str (:capability/subnet desc)) sub-s)
-             cap-id (or (norm-str (:capability/id desc)) "")
-             cap-type (or (norm-cap-type (:capability/type desc)) "")
-             provider (or (norm-lower (:capability/provider desc))
-                          (norm-lower (:pointer/authority ptr))
-                          "")
-             price (long (or (:capability/price-echo desc) 0))
-             burn (long (or (:capability/burn-floor desc) 0))
-             seq-n (long (or (:pointer/seq ptr) (:seq verified) 0))
-             target-cid (norm-str (:capability/target-cid desc))
-             [ri1 tx] (next-tx ri0)
-             db1 (-> (:db ri1)
-                     (retract-entity c-eid)
-                     (retract-entity p-eid))
-             cap-attrs (cond-> {:capability/key [sub-s path-s]
-                                :capability/id cap-id
-                                :capability/type cap-type
-                                :capability/provider provider
-                                :capability/subnet cap-sub
-                                :capability/path path-s
-                                :capability/price-echo price
-                                :capability/burn-floor burn
-                                :capability/seq seq-n
-                                :capability/verified? true}
-                         (some? blob-cid) (assoc :capability/blob-cid blob-cid)
-                         (some? target-cid) (assoc :capability/target-cid target-cid))
-             ptr-attrs (pointer-attrs sub-s path-s :capability ptr false)
-             db2 (:db (idx/transact-map db1 c-eid cap-attrs tx))
-             db3 (:db (idx/transact-map db2 p-eid ptr-attrs tx))]
-         (-> ri1
-             (assoc :db db3)
-             (assoc-in [:capability-meta [sub-s path-s]]
-                       {:metadata (:capability/metadata desc)
-                        :capability desc
-                        :cid (or (:cid verified) blob-cid)
-                        :seq seq-n})))))))
+   capability + pointer datoms. Fails closed (retracts BOTH capability AND pointer datoms
+   for `[subnet path]`, closing Axiom M1) if verification fails."
+  [ri subnet path ptr blob]
+  (let [ri0 (or ri (init-read-index))
+        sub-s (or (norm-str subnet) "")
+        path-s (or (norm-str path) "")
+        p-eid (pointer-eid sub-s path-s)
+        c-eid (capability-eid sub-s path-s)
+        blob-cid (norm-str (or (:pointer/target ptr) (:pointer/target-cid ptr)))
+        verified (if (and (map? ptr) (map? blob))
+                   (storage/unpack-capability-descriptor {:blob blob :pointer ptr :min-expected-seq 0})
+                   {:ok? false :error :missing-capability-blob})]
+    (if-not (:ok? verified)
+      (let [db1 (-> (:db ri0)
+                    (retract-entity c-eid)
+                    (retract-entity p-eid))]
+        (-> ri0
+            (assoc :db db1)
+            (update :capability-meta dissoc [sub-s path-s])))
+      (let [desc (:capability verified)
+            cap-sub (or (norm-str (:capability/subnet desc)) sub-s)
+            cap-id (or (norm-str (:capability/id desc)) "")
+            cap-type (or (norm-cap-type (:capability/type desc)) "")
+            provider (or (norm-lower (:capability/provider desc))
+                         (norm-lower (:pointer/authority ptr))
+                         "")
+            price (long (or (:capability/price-echo desc) 0))
+            burn (long (or (:capability/burn-floor desc) 0))
+            seq-n (long (or (:pointer/seq ptr) (:seq verified) 0))
+            target-cid (norm-str (:capability/target-cid desc))
+            [ri1 tx] (next-tx ri0)
+            db1 (-> (:db ri1)
+                    (retract-entity c-eid)
+                    (retract-entity p-eid))
+            cap-attrs (cond-> {:capability/key [sub-s path-s]
+                               :capability/id cap-id
+                               :capability/type cap-type
+                               :capability/provider provider
+                               :capability/subnet cap-sub
+                               :capability/path path-s
+                               :capability/price-echo price
+                               :capability/burn-floor burn
+                               :capability/seq seq-n
+                               :capability/verified? true}
+                        (some? blob-cid) (assoc :capability/blob-cid blob-cid)
+                        (some? target-cid) (assoc :capability/target-cid target-cid))
+            ptr-attrs (pointer-attrs sub-s path-s :capability ptr false)
+            db2 (:db (idx/transact-map db1 c-eid cap-attrs tx))
+            db3 (:db (idx/transact-map db2 p-eid ptr-attrs tx))]
+        (-> ri1
+            (assoc :db db3)
+            (assoc-in [:capability-meta [sub-s path-s]]
+                      {:metadata (:capability/metadata desc)
+                       :capability desc
+                       :cid (or (:cid verified) blob-cid)
+                       :seq seq-n}))))))
 
 (defn query-subscribed-subnets
   "Returns sorted vector of subscribed subnet IDs from the derived read index."
@@ -350,7 +361,7 @@
           ;; 1. Generic/unified pointers (lower precedence; domain maps overwrite with exact :kind)
           ri1 (reduce (fn [ri [[sub path] ptr]]
                         (if (map? ptr)
-                          (if (:pointer/tombstone? ptr)
+                          (if (pointer-tombstone? ptr)
                             (tombstone-pointer ri sub path (infer-pointer-kind path) ptr)
                             (upsert-pointer ri sub path (infer-pointer-kind path) ptr))
                           ri))
@@ -363,7 +374,7 @@
           cap-ptrs (or (:capabilities state) {})
           ri2 (reduce (fn [ri [[sub path] ptr]]
                         (if (and (map? ptr)
-                                 (not (:pointer/tombstone? ptr))
+                                 (not (pointer-tombstone? ptr))
                                  (not (contains? art-tombs [sub path]))
                                  (not (contains? stor-ptrs [sub path]))
                                  (not (contains? cap-ptrs [sub path]))

@@ -261,36 +261,40 @@
       (assoc hydrated :read-index (read-index/hydrate-read-index hydrated)))))
 
 (defn- sync-read-index-pointer
-  [state subnet path kind ptr]
-  (if-let [ri (:read-index state)]
-    (assoc state :read-index (read-index/with-source-refs
-                               (read-index/upsert-pointer ri subnet path kind ptr)
-                               state))
-    state))
+  [state prev-state subnet path kind ptr]
+  (let [prev-ri (:read-index prev-state)]
+    (if (read-index/source-refs-fresh? prev-ri prev-state)
+      (assoc state :read-index (read-index/with-source-refs
+                                 (read-index/upsert-pointer prev-ri subnet path kind ptr)
+                                 state))
+      (assoc state :read-index (read-index/hydrate-read-index state)))))
 
 (defn- sync-read-index-tombstone
-  [state subnet path kind ptr]
-  (if-let [ri (:read-index state)]
-    (assoc state :read-index (read-index/with-source-refs
-                               (read-index/tombstone-pointer ri subnet path kind ptr)
-                               state))
-    state))
+  [state prev-state subnet path kind ptr]
+  (let [prev-ri (:read-index prev-state)]
+    (if (read-index/source-refs-fresh? prev-ri prev-state)
+      (assoc state :read-index (read-index/with-source-refs
+                                 (read-index/tombstone-pointer prev-ri subnet path kind ptr)
+                                 state))
+      (assoc state :read-index (read-index/hydrate-read-index state)))))
 
 (defn- sync-read-index-capability
-  [state subnet path ptr blob]
-  (if-let [ri (:read-index state)]
-    (assoc state :read-index (read-index/with-source-refs
-                               (read-index/upsert-capability ri subnet path ptr blob)
-                               state))
-    state))
+  [state prev-state subnet path ptr blob]
+  (let [prev-ri (:read-index prev-state)]
+    (if (read-index/source-refs-fresh? prev-ri prev-state)
+      (assoc state :read-index (read-index/with-source-refs
+                                 (read-index/upsert-capability prev-ri subnet path ptr blob)
+                                 state))
+      (assoc state :read-index (read-index/hydrate-read-index state)))))
 
 (defn- sync-read-index-subnets
-  [state]
-  (if-let [ri (:read-index state)]
-    (assoc state :read-index (read-index/with-source-refs
-                               (read-index/sync-subscribed-subnets ri (:subscribed-subnets state))
-                               state))
-    state))
+  [state prev-state]
+  (let [prev-ri (:read-index prev-state)]
+    (if (read-index/source-refs-fresh? prev-ri prev-state)
+      (assoc state :read-index (read-index/with-source-refs
+                                 (read-index/sync-subscribed-subnets prev-ri (:subscribed-subnets state))
+                                 state))
+      (assoc state :read-index (read-index/hydrate-read-index state)))))
 
 (defn should-attempt-inband-chain-state-fallback?
   "Pure helper (BIP-033 Item 10). Returns false when operating in `--relay-only`, `http-relay`,
@@ -662,102 +666,103 @@
   "Initializes a pure light node state map from an identity public map and options.
    Private keys are never stored in the returned state map."
   [identity-pub-map opts]
-  {:pubkey (or (:pubkey-hex identity-pub-map) (:pubkey identity-pub-map))
-   :keystore-security-tier (or (:keystore-security-tier identity-pub-map)
-                               (:keystore-security-tier opts)
-                               :legacy-file-0600)
-   :fingerprint (:fingerprint identity-pub-map)
-   :ice-creds (:ice-creds identity-pub-map)
-   :autonomous? (boolean (:autonomous? opts false))
-   :auto-relay-fallback? (boolean (get opts :auto-relay-fallback? true))
-   :epoch (long (:epoch opts 0))
-   :epoch-initialized? (contains? opts :epoch)
-   :bootstrap (:bootstrap opts)
-   :trusted-directory-pubkey (or (:directory-pubkey opts)
-                                 (get-in opts [:bootstrap :directory-pubkey])
-                                 (:trusted-directory-pubkey opts))
-   :trusted-dac-anchors (set (keep normalize-pubkey-hex (:trusted-dac-anchors opts)))
-   :home-set []
-   :petnames {}
-   :dac nil
-   :dac-spend nil
-   :revoked-dacs #{}
-   :directory-cache {}
-   :sessions {}
-   :pending-offers {}
-   :inbox []
-   :broadcast-seq 0
-   :broadcast-seen #{}
-   :broadcast-seen-order []
-   :broadcast-inbox []
-   :relay-since-seq 0
-   :relay-since-broadcast-seq 0
-   :relay-cursors {}
-   :event-history []
-   :delivery-telemetry initial-delivery-telemetry
-   :local-accounting {:burned-ech 0}
-   :vouchers []
-   :account nil
-   :intent-seq 0
-   :transfer-seq 0
-   :last-transfer-hash nil
-   :escrows {}
-   :rendezvous-policy (merge {:auto-accept? false
-                              :min-burn 0
-                              :price 10
-                              :allowlist #{}
-                              :home-node "default-home"}
-                             (:rendezvous-policy opts))
-   :outbound-rendezvous {}
-   :pending-rendezvous {}
-   :pending-rendezvous-accepts {}
-   :voucher-seqs {}
-   :wire-version-diagnostics {:unsupported-dropped 0
-                              :last-unsupported-version nil
-                              :unsupported-format-dropped 0
-                              :last-unsupported-format nil
-                              :subnet-mismatch-dropped 0
-                              :last-error nil}
-   :subnet-id (str (or (:subnet-id opts) (:subnet-id identity-pub-map) "global"))
-   :subscribed-subnets (let [raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
-                                     (:subscribe-subnets opts) (:subscribe_subnets opts)
-                                     default-subscribed-subnets)
-                             items (cond
-                                     (coll? raw) raw
-                                     (string? raw) (str/split raw #",")
-                                     :else [])]
-                         (into default-subscribed-subnets (remove str/blank? (map (comp str/trim str) items))))
-   :network-uri (or (config/resolve-network-uri (:network-uri opts))
-                    (config/resolve-network-uri (:network opts))
-                    (config/resolve-network-uri (:bootstrap opts))
-                    (when (contains? (set (vals config/network-uris)) (str (:subnet-id opts)))
-                      (str (:subnet-id opts)))
-                    "devnet.bitecho.org")
-   :economy-enabled? (boolean (get opts :economy-enabled? (get-in opts [:bootstrap :economy-enabled?] true)))
-   :burn-floor (long (or (:burn-floor opts) (get-in opts [:bootstrap :burn-floor]) 0))
-   :max-epoch-skew (max 1 (long (or (:max-epoch-skew opts) 15)))
-   :diagnostics (let [explicit-sub-raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
-                                           (:subscribe-subnets opts) (:subscribe_subnets opts))
-                      explicit-sub-items (when (some? explicit-sub-raw)
-                                           (cond
-                                             (coll? explicit-sub-raw) explicit-sub-raw
-                                             (string? explicit-sub-raw) (str/split explicit-sub-raw #",")
-                                             :else []))
-                      invalid-sub? (and (some? explicit-sub-raw)
-                                        (empty? (remove str/blank? (map (comp str/trim str) explicit-sub-items))))]
-                  (cond-> (merge {:subnet-mismatch-dropped 0
-                                  :network-replay-rejected 0
-                                  :p2p-relayed 0
-                                  :broadcast-duplicates-dropped 0
-                                  :broadcast-rejected 0
-                                  :p2p-signaling-rejected 0
-                                  :p2p-dial-failed 0
-                                  :p2p-answer-empty-candidates 0
-                                  :governance-replication-rejected 0}
-                                 (:diagnostics opts))
-                    invalid-sub? (update :subscribe-subnets-invalid (fnil inc 0))))
-   :governance (or (:governance opts) (gov/init-governance-state))
-   :crypto-suites (or (:crypto-suites opts) sealed/default-crypto-suites)})
+  (let [st {:pubkey (or (:pubkey-hex identity-pub-map) (:pubkey identity-pub-map))
+            :keystore-security-tier (or (:keystore-security-tier identity-pub-map)
+                                        (:keystore-security-tier opts)
+                                        :legacy-file-0600)
+            :fingerprint (:fingerprint identity-pub-map)
+            :ice-creds (:ice-creds identity-pub-map)
+            :autonomous? (boolean (:autonomous? opts false))
+            :auto-relay-fallback? (boolean (get opts :auto-relay-fallback? true))
+            :epoch (long (:epoch opts 0))
+            :epoch-initialized? (contains? opts :epoch)
+            :bootstrap (:bootstrap opts)
+            :trusted-directory-pubkey (or (:directory-pubkey opts)
+                                          (get-in opts [:bootstrap :directory-pubkey])
+                                          (:trusted-directory-pubkey opts))
+            :trusted-dac-anchors (set (keep normalize-pubkey-hex (:trusted-dac-anchors opts)))
+            :home-set []
+            :petnames {}
+            :dac nil
+            :dac-spend nil
+            :revoked-dacs #{}
+            :directory-cache {}
+            :sessions {}
+            :pending-offers {}
+            :inbox []
+            :broadcast-seq 0
+            :broadcast-seen #{}
+            :broadcast-seen-order []
+            :broadcast-inbox []
+            :relay-since-seq 0
+            :relay-since-broadcast-seq 0
+            :relay-cursors {}
+            :event-history []
+            :delivery-telemetry initial-delivery-telemetry
+            :local-accounting {:burned-ech 0}
+            :vouchers []
+            :account nil
+            :intent-seq 0
+            :transfer-seq 0
+            :last-transfer-hash nil
+            :escrows {}
+            :rendezvous-policy (merge {:auto-accept? false
+                                       :min-burn 0
+                                       :price 10
+                                       :allowlist #{}
+                                       :home-node "default-home"}
+                                      (:rendezvous-policy opts))
+            :outbound-rendezvous {}
+            :pending-rendezvous {}
+            :pending-rendezvous-accepts {}
+            :voucher-seqs {}
+            :wire-version-diagnostics {:unsupported-dropped 0
+                                       :last-unsupported-version nil
+                                       :unsupported-format-dropped 0
+                                       :last-unsupported-format nil
+                                       :subnet-mismatch-dropped 0
+                                       :last-error nil}
+            :subnet-id (str (or (:subnet-id opts) (:subnet-id identity-pub-map) "global"))
+            :subscribed-subnets (let [raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
+                                              (:subscribe-subnets opts) (:subscribe_subnets opts)
+                                              default-subscribed-subnets)
+                                      items (cond
+                                              (coll? raw) raw
+                                              (string? raw) (str/split raw #",")
+                                              :else [])]
+                                  (into default-subscribed-subnets (remove str/blank? (map (comp str/trim str) items))))
+            :network-uri (or (config/resolve-network-uri (:network-uri opts))
+                             (config/resolve-network-uri (:network opts))
+                             (config/resolve-network-uri (:bootstrap opts))
+                             (when (contains? (set (vals config/network-uris)) (str (:subnet-id opts)))
+                               (str (:subnet-id opts)))
+                             "devnet.bitecho.org")
+            :economy-enabled? (boolean (get opts :economy-enabled? (get-in opts [:bootstrap :economy-enabled?] true)))
+            :burn-floor (long (or (:burn-floor opts) (get-in opts [:bootstrap :burn-floor]) 0))
+            :max-epoch-skew (max 1 (long (or (:max-epoch-skew opts) 15)))
+            :diagnostics (let [explicit-sub-raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
+                                                    (:subscribe-subnets opts) (:subscribe_subnets opts))
+                               explicit-sub-items (when (some? explicit-sub-raw)
+                                                    (cond
+                                                      (coll? explicit-sub-raw) explicit-sub-raw
+                                                      (string? explicit-sub-raw) (str/split explicit-sub-raw #",")
+                                                      :else []))
+                               invalid-sub? (and (some? explicit-sub-raw)
+                                                 (empty? (remove str/blank? (map (comp str/trim str) explicit-sub-items))))]
+                           (cond-> (merge {:subnet-mismatch-dropped 0
+                                           :network-replay-rejected 0
+                                           :p2p-relayed 0
+                                           :broadcast-duplicates-dropped 0
+                                           :broadcast-rejected 0
+                                           :p2p-signaling-rejected 0
+                                           :p2p-dial-failed 0
+                                           :p2p-answer-empty-candidates 0
+                                           :governance-replication-rejected 0}
+                                          (:diagnostics opts))
+                             invalid-sub? (update :subscribe-subnets-invalid (fnil inc 0))))
+            :governance (or (:governance opts) (gov/init-governance-state))
+            :crypto-suites (or (:crypto-suites opts) sealed/default-crypto-suites)}]
+    (assoc st :read-index (read-index/hydrate-read-index st))))
 
 (defn effective-subscribed-subnets
   "Returns the set of subnets a light node accepts broadcasts for."
@@ -1541,11 +1546,15 @@
   ([v default-val]
    (cond
      (integer? v) (long v)
-     (number? v) (long v)
+     (number? v) #?(:clj (if (Double/isFinite (double v)) (long v) default-val)
+                    :cljs (if (js/Number.isFinite v) (js/Math.trunc v) default-val))
      (string? v) (try
                    #?(:clj (Long/parseLong (str/trim v))
-                      :cljs (let [n (js/parseInt (str/trim v) 10)]
-                              (if (js/isNaN n) default-val n)))
+                      :cljs (let [s (str/trim v)]
+                              (if (re-matches #"^[+-]?\d+$" s)
+                                (let [n (js/parseInt s 10)]
+                                  (if (js/Number.isSafeInteger n) n default-val))
+                                default-val)))
                    (catch #?(:clj Exception :cljs :default) _ default-val))
      :else default-val)))
 
@@ -6838,7 +6847,8 @@
                              (assoc-in [:storage-blobs cid] blob)
                              (assoc-in [:storage-pointers [subnet path]] ptr)
                              (assoc-in [:storage-min-seqs [subnet path]] seq-num)
-                             (update-in [:diagnostics :storage-put-local-only] (fnil inc 0)))]
+                             (update-in [:diagnostics :storage-put-local-only] (fnil inc 0))
+                             (sync-read-index-pointer st-after-burn subnet path :storage ptr))]
             {:ok? true
              :local-only? true
              :pending-publish? false
@@ -6910,7 +6920,8 @@
                              (assoc-in [:pointers [subnet path]] pointer)
                              (assoc-in [:storage-blobs cid] blob)
                              (assoc-in [:storage-pointers [subnet path]] pointer)
-                             (assoc-in [:storage-min-seqs [subnet path]] seq))]
+                             (assoc-in [:storage-min-seqs [subnet path]] seq)
+                             (sync-read-index-pointer base-st subnet path :storage pointer))]
         {:ok? true
          :state st-committed
          :response {"ok" true
@@ -7040,7 +7051,7 @@
                              "size_bytes" sz})))
                    (sort-by #(get % "path"))
                    vec)]
-    {:state state
+    {:state (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
      :response {"ok" true
                 "count" (count slots)
                 "slots" slots}
@@ -7365,7 +7376,7 @@
                                 (assoc-in [:artifact-pointers [subnet path]] ptr)
                                 (update :artifact-tombstones dissoc [subnet path])
                                 (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
-                                (sync-read-index-pointer subnet path :artifact ptr))
+                                (sync-read-index-pointer st-after-burn subnet path :artifact ptr))
                      :cache-effects [{:effect :cache-put
                                       :cid cid
                                       :blob blob
@@ -7474,7 +7485,7 @@
                             (update :artifact-pointers dissoc [subnet path])
                             (assoc-in [:artifact-tombstones [subnet path]] ptr)
                             (assoc-in [:artifact-min-seqs [subnet path]] seq-num)
-                            (sync-read-index-tombstone subnet path :artifact ptr))
+                            (sync-read-index-tombstone st-after-burn subnet path :artifact ptr))
                  :response {"ok" true
                             "subnet_id" subnet
                             "path" path
@@ -7640,7 +7651,7 @@
                            "tombstoned" true}))
                    (sort-by #(get % "path"))
                    vec)]
-    {:state state
+    {:state (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
      :response {"ok" true
                 "count" (count items)
                 "artifacts" items
@@ -7707,7 +7718,7 @@
                     (assoc-in [:blobs cid] blob)
                     (assoc-in [:capabilities [subnet path]] ptr)
                     (assoc-in [:capability-blobs cid] blob)
-                    (sync-read-index-capability subnet path ptr blob))
+                    (sync-read-index-capability st-after-burn subnet path ptr blob))
          :response {"ok" true
                     "capability_id" cap-id
                     "capability_type" (if (keyword? cap-type) (subs (str cap-type) 1) (str cap-type))
@@ -7743,18 +7754,22 @@
         explicit-blob (or (get effective-map "blob") (:blob effective-map))
         min-expected (long (or (get effective-map "min_seq") (get effective-map "min-seq") (:min-seq effective-map)
                                (get effective-map "min_expected_seq") (get effective-map "min-expected-seq") (:min-expected-seq effective-map)
-                               0))]
+                               0))
+        ri (when (and (nil? explicit-ptr) (nil? explicit-blob))
+             (read-index/ensure-read-index state))
+        state' (if (and ri (not (identical? ri (:read-index state))))
+                 (assoc state :read-index ri)
+                 state)]
     ;; Fast verified-once path via derived `clj-datalog` read index when no explicit
     ;; caller-supplied blob/pointer override is provided.
-    (if-let [indexed (when (and (nil? explicit-ptr) (nil? explicit-blob))
-                       (let [ri (read-index/ensure-read-index state)]
-                         (read-index/resolve-capability ri {:subnet subnet
-                                                            :path (when-not (str/blank? path) path)
-                                                            :capability-id cap-id
-                                                            :provider (when raw-auth provider)})))]
+    (if-let [indexed (when ri
+                       (read-index/resolve-capability ri {:subnet subnet
+                                                          :path (when-not (str/blank? path) path)
+                                                          :capability-id cap-id
+                                                          :provider (when raw-auth provider)}))]
       (if (< (long (:capability/seq indexed)) min-expected)
-        {:state state
-         :response {"ok" false "error" "stale-pointer-seq"}
+        {:state state'
+         :response {"ok" false "error" "stale-pointer-rollback"}
          :net-envelopes []
          :stdout-events []}
         (let [desc (or (:capability/raw indexed)
@@ -7774,7 +7789,7 @@
                         "burn_floor" (:capability/burn-floor indexed)
                         "target_cid" (:capability/target-cid indexed)
                         "metadata" (:capability/metadata indexed)}]
-          {:state state
+          {:state state'
            :response {"ok" true
                       "descriptor" desc-map
                       "capability" desc
@@ -7797,7 +7812,7 @@
                      (when target-cid (or (get-in state [:capability-blobs target-cid])
                                           (get-in state [:blobs target-cid]))))]
         (if-not (and blob ptr)
-          {:state state
+          {:state state'
            :response {"ok" false "error" "missing-capability"}
            :net-envelopes []
            :stdout-events []}
@@ -7814,7 +7829,7 @@
                               "burn_floor" (:capability/burn-floor desc)
                               "target_cid" (:capability/target-cid desc)
                               "metadata" (:capability/metadata desc)}]
-                {:state state
+                {:state state'
                  :response {"ok" true
                             "descriptor" desc-map
                             "capability" desc
@@ -7823,7 +7838,7 @@
                             "path" (or (:pointer/path ptr) path)}
                  :net-envelopes []
                  :stdout-events []})
-              {:state state
+              {:state state'
                :response {"ok" false "error" (name (:error res))}
                :net-envelopes []
                :stdout-events []})))))))
@@ -7861,7 +7876,7 @@
                           "seq" (:capability/seq row)}))
                   (sort-by #(get % "path"))
                   vec)]
-    {:state state
+    {:state (if (identical? ri (:read-index state)) state (assoc state :read-index ri))
      :response {"ok" true
                 "count" (count caps)
                 "capabilities" caps}
@@ -8588,7 +8603,7 @@
         new-subs (into (or (:subscribed-subnets state) #{}) subs)]
     {:state (-> state
                 (assoc :subscribed-subnets new-subs)
-                (sync-read-index-subnets))
+                (sync-read-index-subnets state))
      :response {"ok" true
                 "subnet_id" (or (:subnet-id state) "global")
                 "subscribed_subnets" (vec (sort new-subs))}
@@ -10828,7 +10843,8 @@
                     (assoc-in [:blobs (:blob/cid blob)] blob)
                     (assoc-in [:pointers [subnet path]] ptr)
                     (assoc-in [:storage-pointers [subnet path]] ptr)
-                    (assoc-in [:storage-min-seqs [subnet path]] (:pointer/seq ptr)))
+                    (assoc-in [:storage-min-seqs [subnet path]] (:pointer/seq ptr))
+                    (sync-read-index-pointer state subnet path :storage ptr))
          :cache-effects [{:effect :cache-put
                           :cid (:blob/cid blob)
                           :blob blob
@@ -10910,7 +10926,8 @@
                         (assoc-in [:pointers [subnet path]] ptr)
                         (assoc :artifact-pointers (dissoc (or (:artifact-pointers state) {}) [subnet path]))
                         (assoc :artifact-tombstones (assoc (or (:artifact-tombstones state) {}) [subnet path] ptr))
-                        (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr)))
+                        (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
+                        (sync-read-index-tombstone state subnet path :artifact ptr))
              :net-envelopes []
              :stdout-events [evt]})
           (let [evt {"event" "artifact-replicated"
@@ -10924,7 +10941,8 @@
                         (assoc-in [:pointers [subnet path]] ptr)
                         (assoc :artifact-pointers (assoc (or (:artifact-pointers state) {}) [subnet path] ptr))
                         (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [subnet path]))
-                        (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr)))
+                        (assoc-in [:artifact-min-seqs [subnet path]] (:pointer/seq ptr))
+                        (sync-read-index-pointer state subnet path :artifact ptr))
              :cache-effects (if valid-blob?
                               [{:effect :cache-put
                                 :cid (:blob/cid blob)
@@ -10982,7 +11000,8 @@
                       (assoc-in [:blobs (:blob/cid blob)] blob)
                       (assoc-in [:pointers [subnet path]] ptr)
                       (assoc-in [:capability-blobs (:blob/cid blob)] blob)
-                      (assoc-in [:capabilities [subnet path]] ptr))
+                      (assoc-in [:capabilities [subnet path]] ptr)
+                      (sync-read-index-capability state subnet path ptr blob))
            :net-envelopes []
            :stdout-events [evt]})))))
 

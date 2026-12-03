@@ -502,3 +502,84 @@
       (is (= "plans/old.md" (get-in art-list-res [:response "tombstones" 0 "path"])))
       (is (= 1 (get-in stor-list-res [:response "count"])))
       (is (= "slot1" (get-in stor-list-res [:response "slots" 0 "slot_id"]))))))
+
+;; ---------------------------------------------------------------------------
+;; Round 2 Regression Tests (Axiom M1 + Twin Reviewer A & B Catches)
+;; ---------------------------------------------------------------------------
+
+(deftest axiom-m1-and-twin-review-regressions-test
+  (testing "Axiom M1: failed upsert-capability retracts BOTH capability AND pointer datoms"
+    (let [cap (make-signed-cap "bitecho.org/dev" "cap-m1" :storage/blob-pinning 10 1 1)
+          ri1 (ridx/upsert-capability (ridx/init-read-index) "bitecho.org/dev" (:path cap) (:pointer cap) (:blob cap))
+          _ (is (= 1 (count (ridx/query-capabilities ri1 {:subnet "bitecho.org/dev"}))))
+          _ (is (= 1 (count (ridx/query-pointers ri1 {:kind :capability :subnet "bitecho.org/dev"}))))
+          ;; Now pass tampered/missing blob -> MUST retract both c-eid and p-eid
+          ri2 (ridx/upsert-capability ri1 "bitecho.org/dev" (:path cap) (:pointer cap) nil)]
+      (is (= 0 (count (ridx/query-capabilities ri2 {:subnet "bitecho.org/dev"}))))
+      (is (= 0 (count (ridx/query-pointers ri2 {:kind :capability :subnet "bitecho.org/dev"}))))))
+
+  (testing "Twin A #1 & B #1 (CRITICAL): unsynced tombstone followed by unrelated synced op NEVER poisons :read-index"
+    (let [art-ptr {:pointer/path "docs/a.md" :pointer/target "cid-a" :pointer/seq 1 :pointer/authority test-pub-hex}
+          tomb-ptr {:pointer/path "docs/a.md" :pointer/target nil :pointer/seq 2 :pointer/authority test-pub-hex}
+          st0 {:pubkey test-pub-hex
+               :subnet-id "global"
+               :pointers {["global" "docs/a.md"] art-ptr}
+               :artifact-pointers {["global" "docs/a.md"] art-ptr}
+               :artifact-tombstones {}
+               :subscribed-subnets #{"global"}}
+          st1 (assoc st0 :read-index (ridx/hydrate-read-index st0))
+          ;; Simulate an external/unhooked mutation inserting a canonical nil-target tombstone
+          st-unhooked (-> st1
+                          (assoc-in [:pointers ["global" "docs/a.md"]] tomb-ptr)
+                          (update :artifact-pointers dissoc ["global" "docs/a.md"])
+                          (assoc-in [:artifact-tombstones ["global" "docs/a.md"]] tomb-ptr))
+          ;; Now run an unrelated synced mutation (`subscribe-subnets`)
+          st-after-sub (:state (ln/handle-command st-unhooked {"cmd" "subscribe-subnets" "subnets" "chat/team"} nil))
+          art-res (ln/handle-command st-after-sub {"cmd" "artifact-list" "subnet_id" "global"} nil)]
+      (is (= 0 (get-in art-res [:response "count"]))
+          "Stale pre-tombstone artifact MUST NOT survive unrelated synced mutation")
+      (is (= 1 (count (get-in art-res [:response "tombstones"]))))))
+
+  (testing "Twin A #2 (HIGH): canonical nil-target tombstone (without :pointer/tombstone?) is tombstoned in upsert-pointer & hydrate-read-index"
+    (let [tomb-ptr {:pointer/path "plans/nil-tomb.md" :pointer/target nil :pointer/seq 3 :pointer/authority test-pub-hex}
+          ri1 (ridx/upsert-pointer (ridx/init-read-index) "global" "plans/nil-tomb.md" :artifact tomb-ptr)]
+      (is (= 0 (count (ridx/query-pointers ri1 {:kind :artifact}))))
+      (is (= 1 (count (ridx/query-pointers ri1 {:kind :artifact :tombstoned-only? true}))))))
+
+  (testing "Twin A #3 (MEDIUM): exec-capability-resolve min_seq rollback returns canonical stale-pointer-rollback"
+    (let [cap (make-signed-cap "bitecho.org/dev" "cap-seq" :storage/blob-pinning 10 1 2)
+          st0 {:pubkey test-pub-hex
+               :subnet-id "bitecho.org/dev"
+               :capabilities {["bitecho.org/dev" (:path cap)] (:pointer cap)}
+               :capability-blobs {(:cid cap) (:blob cap)}}
+          st1 (assoc st0 :read-index (ridx/hydrate-read-index st0))
+          res (ln/handle-command st1 {"cmd" "capability-resolve"
+                                      "subnet_id" "bitecho.org/dev"
+                                      "capability_id" "cap-seq"
+                                      "min_seq" 5}
+                                 nil)]
+      (is (false? (get-in res [:response "ok"])))
+      (is (= "stale-pointer-rollback" (get-in res [:response "error"])))))
+
+  (testing "Twin A #4 & B #3 (HIGH): init-light-state populates :read-index immediately for fresh nodes"
+    (let [fresh (ln/init-light-state {:pubkey test-pub-hex} {:subnet-id "global"})]
+      (is (map? (:read-index fresh)))
+      (is (true? (ridx/source-refs-fresh? (:read-index fresh) fresh)))))
+
+  (testing "Twin B #2 (HIGH): repeated upsert/tombstone cycles conserve :value-bytes-est (zero monotonic leak)"
+    (let [ri-final (reduce (fn [ri i]
+                             (-> ri
+                                 (ridx/upsert-pointer "global" "plans/a.md" :artifact
+                                                      {:pointer/path "plans/a.md"
+                                                       :pointer/target (str "cid-" i)
+                                                       :pointer/seq (inc (* 2 i))
+                                                       :pointer/authority test-pub-hex})
+                                 (ridx/tombstone-pointer "global" "plans/a.md" :artifact
+                                                         {:pointer/path "plans/a.md"
+                                                          :pointer/target nil
+                                                          :pointer/seq (+ 2 (* 2 i))
+                                                          :pointer/authority test-pub-hex})))
+                           (ridx/init-read-index)
+                           (range 50))]
+      (is (< (get-in ri-final [:db :value-bytes-est]) 2048)
+          "value-bytes-est MUST stay bounded to a single live entity after 50 overwrite/tombstone cycles"))))
