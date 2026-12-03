@@ -33,6 +33,7 @@
             [bitecho.d66-d2-pointer-readthrough-test]
             [bitecho.d67-p2p-transport-routing-redial-test]
             [bitecho.d68-p2p-stun-udp-and-taxonomy-test]
+            [bitecho.d69-datachannel-keepalive-and-live-count-test]
             [bitecho.economy.account-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
@@ -115,6 +116,7 @@
              'bitecho.d66-d2-pointer-readthrough-test
              'bitecho.d67-p2p-transport-routing-redial-test
              'bitecho.d68-p2p-stun-udp-and-taxonomy-test
+             'bitecho.d69-datachannel-keepalive-and-live-count-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

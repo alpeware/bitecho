@@ -1599,6 +1599,9 @@
         agent-conns-cnt (if (and vnode (:agent-conns vnode))
                           (count @(:agent-conns vnode))
                           (record-missing! :validator/agent-conns))
+        live-agent-conns-cnt (if (and vnode (:agent-conns vnode))
+                               (core-mesh/live-agent-conns-count @(:agent-conns vnode))
+                               0)
         ice-pwds-cnt (if (and vnode (:peer-ice-pwds vnode))
                        (let [pwds @(:peer-ice-pwds vnode)]
                          (if (and (map? pwds) (contains? pwds :order))
@@ -1808,7 +1811,7 @@
                 :cache-budget-bytes (long (or (:max-hot-bytes blob-store) 0))}
       :defense (defense/defense-status-summary
                  @defense-state-atom
-                 {:relay-legs-active (long (or agent-conns-cnt 0))
+                 {:relay-legs-active (long (or live-agent-conns-cnt 0))
                   :now-ms (.now js/Date)})
       :latency {:event-loop-lag-ms (:loop-lag-samples rt-metrics)
                 :snapshot-encode-ms (:snapshot-encode-samples rt-metrics)}})))
@@ -4705,7 +4708,7 @@
             _ (doseq [eff conn-effs]
                 (log-diagnostic! eff))
             active-cnt (if agent-conns
-                         (count (filter (fn [[_ c]] (not (#{:down :failed} (:phase c)))) @agent-conns))
+                         (core-mesh/live-agent-conns-count @agent-conns)
                          0)]
         (cond
           (contains? #{:drop :ban} (:action conn-dec))
@@ -4844,10 +4847,12 @@
                                           (reset! node-gen (long (or (:generation rebound) @node-gen)))
                                           (replay-cached-gossip-to-agent! state-atom agent-conns sender)))
                                       (reset! conn-key sender))))
-                                (let [updated (when (and agent-conns (not ephemeral-rpc?))
+                                (let [evt-type (:type unwrapped)
+                                      updated (when (and agent-conns
+                                                         (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))
                                                 (apply-mesh-conn-event! agent-conns @conn-key
                                                                         {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))]
-                                  (when (or (nil? agent-conns) ephemeral-rpc? (= agent-node (:node updated)))
+                                  (when (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type updated agent-node)
                                     (cond
                                       chunk-req?
                                       (let [req-cid (str (:cid unwrapped))

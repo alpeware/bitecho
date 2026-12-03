@@ -1515,6 +1515,42 @@
                    (assoc newest-k updated-newest-c)))
              (apply dissoc conns-map to-evict-keys))))))))
 
+(def ephemeral-agent-rpc-types
+  "Event types that may be sent on ephemeral one-shot anonymous agent DataChannels without
+   displacing a persistent authenticated session for the same pubkey."
+  #{:query-chain-state :artifact-blob-chunk-req})
+
+(defn live-agent-conns-count
+  "Pure helper. Counts live agent connections in `conns-map`, excluding `:down` and `:failed`
+   tombstones retained by `prune-closed-conn-tombstones`."
+  [conns-map]
+  (if (map? conns-map)
+    (count (filter (fn [[_ c]] (and (map? c) (not (#{:down :failed} (:phase c))))) conns-map))
+    0))
+
+(defn should-touch-agent-conn-on-message?
+  "Pure helper. Returns true when an incoming agent event should dispatch `:on-message` to
+   refresh `:last-rx-at` on `agent-conns`:
+   - Always true for non-ephemeral events.
+   - True for authenticated connections (`(not (anon-conn-key? conn-key))`) even on
+     `:query-chain-state` / `:artifact-blob-chunk-req`, so 5s browser/agent keepalives prevent
+     the 300s idle reaper (`default-auth-agent-idle-ms`) from killing live channels.
+   - False only for anonymous one-shot RPCs so they do not displace persistent sessions."
+  [conn-key event-type]
+  (boolean (or (not (contains? ephemeral-agent-rpc-types event-type))
+               (not (anon-conn-key? conn-key)))))
+
+(defn should-serve-agent-rpc?
+  "Pure Rule 4 stale-generation gate for serving an incoming agent event/RPC.
+   When `agent-conns` is present, anonymous one-shot RPCs skip `:on-message` and are served
+   directly; all other events (including authenticated `:query-chain-state` / chunk requests)
+   must match the live `(:node updated-conn)` so superseded generations cannot serve responses."
+  [has-agent-conns? conn-key event-type updated-conn agent-node]
+  (boolean (or (not has-agent-conns?)
+               (and (contains? ephemeral-agent-rpc-types event-type)
+                    (anon-conn-key? conn-key))
+               (= agent-node (:node updated-conn)))))
+
 (defn rebind-agent-conn-sender
   "Pure helper. Moves connection entry from anon-key to sender-hex when an agent authenticates.
    If anon-key is already closed/failed or missing a node, treats the rebind as stale without

@@ -2353,7 +2353,7 @@
                 (instance? clojure.lang.IAtom (:selector agent-node)))
        (reset! (:selector agent-node) nil))
      (let [active-agent-cnt (if agent-conns
-                              (count (remove (fn [[_ c]] (#{:down :failed} (:phase c))) @agent-conns))
+                              (core-mesh/live-agent-conns-count @agent-conns)
                               0)]
        (if (>= active-agent-cnt state-root/default-max-agent-conns)
          (do
@@ -2446,10 +2446,12 @@
                                      (reset! node-gen (long (or (:generation rebound) @node-gen)))
                                      (replay-cached-gossip-to-agent! shell-node agent-conns sender)))
                                  (reset! conn-key sender))))
-                           (let [updated (when (and agent-conns (not ephemeral-rpc?))
+                           (let [evt-type (:type unwrapped)
+                                 updated (when (and agent-conns
+                                                    (core-mesh/should-touch-agent-conn-on-message? @conn-key evt-type))
                                            (apply-mesh-conn-event! agent-conns @conn-key
                                                                    {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))]
-                             (when (or (nil? agent-conns) ephemeral-rpc? (= agent-node (:node updated)))
+                             (when (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type updated agent-node)
                                (cond
                                  chunk-req?
                                  (let [req-cid (str (:cid unwrapped))
