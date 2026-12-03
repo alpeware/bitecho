@@ -236,7 +236,8 @@
   "Pure helper (BIP-033 Item 2). Hydrates canonical persisted state after decode and migrates
    legacy `v0.23.24` files on first load:
    - Strips legacy broadcast duplicates from `:inbox` (keeping 1:1 DMs only).
-   - Merges legacy `:artifact-pointers` into `:pointers`.
+   - Merges legacy `:artifact-pointers` into `:pointers` and restores `:artifact-pointers` as a
+     shared persistent map reference so all runtime readers work immediately after restart.
    - Reconstructs `:broadcast-seen` set from `:broadcast-seen-order`."
   [state]
   (if-not (map? state)
@@ -252,19 +253,45 @@
                      :else nil)]
       (cond-> state
         (sequential? (:inbox state)) (assoc :inbox direct-inbox)
-        (seq merged-ptrs) (assoc :pointers merged-ptrs)
+        (seq merged-ptrs) (assoc :pointers merged-ptrs
+                                 :artifact-pointers merged-ptrs)
         (some? seen-set) (assoc :broadcast-seen seen-set)))))
 
 (defn should-attempt-inband-chain-state-fallback?
-  "Pure helper (BIP-033 Item 10). Returns false when operating in `--relay-only` or `http-relay`
-   mode (e.g. sandboxed egress without direct UDP/TCP), preventing guaranteed-to-fail 3s in-band
-   DataChannel fallback attempts and double-counted sync failure diagnostics."
+  "Pure helper (BIP-033 Item 10). Returns false when operating in `--relay-only`, `http-relay`,
+   or `--transport connect` proxy-only mode (e.g. sandboxed egress without direct UDP/TCP),
+   preventing guaranteed-to-fail 3s in-band DataChannel fallback attempts and double-counted
+   sync failure diagnostics."
   [opts]
   (let [relay-only? (boolean (or (:relay-only? opts) (:relay-only opts)))
         transport (or (:transport opts) (get opts "transport"))]
     (not (or relay-only?
              (= transport "http-relay")
-             (= transport :http-relay)))))
+             (= transport :http-relay)
+             (= transport "connect")
+             (= transport :connect)))))
+
+(defn bootstrap-relay-urls
+  "Pure helper (BIP-033 Item 10). Returns an ordered, deduplicated vector of HTTPS relay base URLs
+   for `/relay/v1/chain-state` quorum queries with automatic backup-relay failover (`ns1 -> ns2 -> ns3`)."
+  [bootstrap opts]
+  (if (or (some? (:inband-snapshot-fetcher opts))
+          (some? (:accountz-fetcher opts))
+          (false? (:use-relay-fast-path? opts)))
+    []
+    (let [devnet-infra? (some #(contains? #{"35.212.172.159" "35.209.253.119" "35.211.30.106"} (:ip %))
+                              (vals (:nodes bootstrap)))
+          raw-urls (concat (when-let [u (:relay-url bootstrap)] [u])
+                           (when-let [u (get-in bootstrap [:relay :url])] [u])
+                           (seq (:https-relay-urls bootstrap))
+                           (when devnet-infra?
+                             ["https://ns1.bitecho.org"
+                              "https://ns2.bitecho.org"
+                              "https://ns3.bitecho.org"]))]
+      (->> raw-urls
+           (filter #(and (string? %) (not (str/blank? %))))
+           distinct
+           vec))))
 
 (defn encode-light-state
   "Serializes sanitized, deduplicated light-node Core State into BTEC+LZ4 compressed cross-platform

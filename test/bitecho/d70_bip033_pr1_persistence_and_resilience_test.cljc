@@ -11,6 +11,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
+            #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.state.root :as state-root]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -105,6 +106,11 @@
       (is (= (set seen-ids) (:broadcast-seen roundtripped)))
       (is (= seen-ids (:broadcast-seen-order roundtripped)))
       (is (= "cid2" (get-in roundtripped [:pointers "p/2" :target])))
+      ;; M1: :artifact-pointers omitted on disk by dedup, but hydrated back on decode so all runtime readers work
+      (is (not (contains? (light-core/dedup-light-state-for-persistence decoded-legacy) :artifact-pointers)))
+      (is (= "cid1" (get-in roundtripped [:artifact-pointers "p/1" :target])))
+      (is (= "cid2" (get-in roundtripped [:artifact-pointers "p/2" :target])))
+      (is (= (:pointers roundtripped) (:artifact-pointers roundtripped)))
       ;; 5. Untrusted network decode-wire-strict MUST STILL reject > 1 MiB BTEC frame!
       (let [thrown-reason (try
                             (fressian/decode-wire-strict encoded-new)
@@ -131,12 +137,26 @@
 ;; =============================================================================
 
 (deftest item10-relay-only-sync-fallback-and-flag-inventory-test
-  (testing "Relay-only mode skips in-band UDP/TCP chain-state fallback and --relay-only is registered in known-command-flags"
+  (testing "Relay-only / proxy-only (`--transport connect` / `http-relay`) skips in-band UDP/TCP fallback, retries backup relays, and registers `--relay-only`"
     (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:relay-only? true})))
+    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:relay-only true})))
     (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:transport "http-relay"})))
+    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:transport :http-relay})))
+    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:transport "connect"})))
+    (is (false? (light-core/should-attempt-inband-chain-state-fallback? {:transport :connect})))
     (is (true? (light-core/should-attempt-inband-chain-state-fallback? {})))
     (is (true? (light-core/should-attempt-inband-chain-state-fallback? {:relay-only? false :transport "datachannel"})))
-    (is (some #{"--relay-only"} cli/known-command-flags))))
+    (is (some #{"--relay-only"} cli/known-command-flags))
+    ;; Backup relay fallback chain: primary + backup ns1->ns2->ns3 deduplicated in order
+    (let [devnet-boot {:nodes {:n1 {:ip "35.212.172.159"}}}
+          urls (light-core/bootstrap-relay-urls devnet-boot {})]
+      (is (= ["https://ns1.bitecho.org" "https://ns2.bitecho.org" "https://ns3.bitecho.org"] urls)))
+    (let [custom-boot {:relay-url "https://ns2.bitecho.org"
+                       :https-relay-urls ["https://ns2.bitecho.org" "https://ns3.bitecho.org" "https://ns1.bitecho.org"]}
+          urls (light-core/bootstrap-relay-urls custom-boot {})]
+      (is (= ["https://ns2.bitecho.org" "https://ns3.bitecho.org" "https://ns1.bitecho.org"] urls)))
+    (is (empty? (light-core/bootstrap-relay-urls {:relay-url "https://ns1.bitecho.org"}
+                                                 {:use-relay-fast-path? false})))))
 
 ;; =============================================================================
 ;; Item 11 (Gate 5a): Anonymous Ephemeral RPC Late-Reply Guard
@@ -160,3 +180,13 @@
                    (false? (core-mesh/should-serve-agent-rpc? true anon-k rpc-type {:phase live-phase :node other-node} live-node))
        ;; Live phase + matching node -> ALLOW
                    (true? (core-mesh/should-serve-agent-rpc? true anon-k rpc-type {:phase live-phase :node live-node} live-node))))))
+
+#?(:clj
+   (deftest item11-jvm-shell-ignored-stale-rpc-counted-test
+     (testing "JVM shell records counted :ignored-stale diagnostic when rejecting stale agent RPCs (Gate 5b)"
+       (let [agent-conns (atom {[:anon 42] (shell-mesh/init-mesh-conn-state {:now-ms 1000})})
+             updated (shell-mesh/record-ignored-stale-rpc! agent-conns [:anon 42] :query-chain-state 3)]
+         (is (= 1 (:ignored-stale updated)))
+         (is (= 1 (get-in @agent-conns [[:anon 42] :ignored-stale])))
+         (is (= :ignore-stale (get-in @agent-conns [[:anon 42] :last-diagnostic :effect])))
+         (is (= :stale-agent-rpc (get-in @agent-conns [[:anon 42] :last-diagnostic :reason])))))))

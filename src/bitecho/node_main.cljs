@@ -3978,20 +3978,6 @@
                   (cb nil)))]
         (step candidates)))))
 
-(defn- infer-bootstrap-relay-url
-  [bootstrap opts]
-  (when (and (nil? (:inband-snapshot-fetcher opts))
-             (nil? (:accountz-fetcher opts))
-             (not (false? (:use-relay-fast-path? opts))))
-    (let [u (or (:relay-url bootstrap)
-                (get-in bootstrap [:relay :url])
-                (first (:https-relay-urls bootstrap))
-                (when (some #(contains? #{"35.212.172.159" "35.209.253.119" "35.211.30.106"} (:ip %))
-                            (vals (:nodes bootstrap)))
-                  "https://ns1.bitecho.org"))]
-      (when (and (string? u) (not (str/blank? u)))
-        u))))
-
 (defn maybe-sync-account-state!
   "Attempts fast HTTPS `/relay/v1/chain-state` 2f+1 quorum verification first when a relay URL is configured
    or present on `bootstrap` (`P-NET-1`), falling back to in-band validator quorum sync over Port 5010/DTLS
@@ -4088,35 +4074,41 @@
               (run-inband!)
               (do
                 (swap! state-atom update-in [:diagnostics :relay-chain-state-sync-failed] (fnil inc 0))
-                (cb {:synced false :ok? false :reason (or relay-err "relay-chain-state-sync-failed") :error (or relay-err "relay-chain-state-sync-failed")}))))]
-      (if-let [fast-relay-url (infer-bootstrap-relay-url bootstrap opts)]
-        (let [nonce (str (js/Date.now) "-" (.toString (.randomBytes node-crypto 8) "hex"))
-              opts' (assoc opts :pubkey pubkey :nonce nonce :timeout-ms (or (:timeout-ms opts) 3000))]
-          (fetch-relay-chain-state!
-           fast-relay-url opts'
-           (fn [relay-resp]
-             (let [raw-snaps (vec (or (get relay-resp "snapshots") (get relay-resp :snapshots)))
-                   signed-snaps (filterv (fn [s] (or (get s "signature") (get s :signature)))
-                                         (mapv (fn [s]
-                                                 (if (string? s)
-                                                   (try (edn/read-string s) (catch :default _ s))
-                                                   s))
-                                               raw-snaps))]
-               (if (seq signed-snaps)
-                 (let [snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) signed-snaps))
-                       trusted (light-core/trusted-validators-for-epoch (assoc @state-atom :bootstrap (or (:bootstrap @state-atom) bootstrap)) snap-ep)
-                       verify-opts (assoc opts
-                                          :expected-pubkey pubkey
-                                          :expected-nonce nonce
-                                          :trusted-validators trusted
-                                          :min-finalized-epoch (long (or (:min-finalized-epoch opts) 0)))
-                       q-res (light-core/verify-chain-state-quorum signed-snaps verify-opts)]
-                   (if (:ok? q-res)
-                     (do
-                       (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st (:snapshot q-res))))
-                       (cb {:ok? true :state @state-atom :quorum-result q-res}))
-                     (fallback-or-fail! (:error q-res))))
-                 (fallback-or-fail! (or (get relay-resp "error") (get relay-resp :error) "no-verified-relay-snapshots")))))))
+                (cb {:synced false :ok? false :reason (or relay-err "relay-chain-state-sync-failed") :error (or relay-err "relay-chain-state-sync-failed")}))))
+          relay-urls (light-core/bootstrap-relay-urls bootstrap opts)]
+      (if (seq relay-urls)
+        (letfn [(try-relay! [rem-urls last-err]
+                  (if-let [relay-url (first rem-urls)]
+                    (let [nonce (str (js/Date.now) "-" (.toString (.randomBytes node-crypto 8) "hex"))
+                          opts' (assoc opts :pubkey pubkey :nonce nonce :timeout-ms (or (:timeout-ms opts) 3000))]
+                      (fetch-relay-chain-state!
+                       relay-url opts'
+                       (fn [relay-resp]
+                         (let [raw-snaps (vec (or (get relay-resp "snapshots") (get relay-resp :snapshots)))
+                               signed-snaps (filterv (fn [s] (or (get s "signature") (get s :signature)))
+                                                     (mapv (fn [s]
+                                                             (if (string? s)
+                                                               (try (edn/read-string s) (catch :default _ s))
+                                                               s))
+                                                           raw-snaps))]
+                           (if (seq signed-snaps)
+                             (let [snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) signed-snaps))
+                                   trusted (light-core/trusted-validators-for-epoch (assoc @state-atom :bootstrap (or (:bootstrap @state-atom) bootstrap)) snap-ep)
+                                   verify-opts (assoc opts
+                                                      :expected-pubkey pubkey
+                                                      :expected-nonce nonce
+                                                      :trusted-validators trusted
+                                                      :min-finalized-epoch (long (or (:min-finalized-epoch opts) 0)))
+                                   q-res (light-core/verify-chain-state-quorum signed-snaps verify-opts)]
+                               (if (:ok? q-res)
+                                 (do
+                                   (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st (:snapshot q-res))))
+                                   (cb {:ok? true :state @state-atom :quorum-result q-res}))
+                                 (try-relay! (rest rem-urls) (:error q-res))))
+                             (try-relay! (rest rem-urls)
+                                         (or (get relay-resp "error") (get relay-resp :error) "no-verified-relay-snapshots")))))))
+                    (fallback-or-fail! last-err)))]
+          (try-relay! relay-urls nil))
         (fallback-or-fail! "no-relay-url")))))
 
 (defn fetch-directory-descriptor!

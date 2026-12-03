@@ -1037,6 +1037,26 @@
       (assoc :last-diagnostic eff)
       (update :diagnostics (fn [ds] (vec (take-last 64 (conj (vec (or ds [])) eff)))))))
 
+(defn record-ignored-stale-rpc!
+  "Records a counted `:ignored-stale` diagnostic on the connection entry in `agent-conns`
+   when a stale or reaped agent RPC is rejected (BIP-033 Item 11 / Gate 5b)."
+  [agent-conns conn-key event-type generation]
+  (when agent-conns
+    (let [eff {:effect :ignore-stale
+               :reason :stale-agent-rpc
+               :conn-key conn-key
+               :event-type event-type
+               :generation (long (or generation 0))}]
+      (get (swap! agent-conns
+                  (fn [m]
+                    (let [cur (or (get m conn-key)
+                                  (init-mesh-conn-state {:now-ms (System/currentTimeMillis)}))]
+                      (assoc m conn-key
+                             (-> cur
+                                 (update :ignored-stale (fnil inc 0))
+                                 (push-mesh-diagnostic eff))))))
+           conn-key))))
+
 (defn transition-mesh-conn
   "Pure reducer transitioning mesh connection lifecycle state and returning [new-conn effects].
    Phases: :down, :dialing, :open, :failed.
@@ -2453,7 +2473,9 @@
                                                                    {:type :on-message :generation @node-gen :node agent-node :channel-id cid}))
                                  live-conn (or updated (when agent-conns (get @agent-conns @conn-key)))]
                              (if-not (core-mesh/should-serve-agent-rpc? (boolean agent-conns) @conn-key evt-type live-conn agent-node)
-                               (log-mesh-error (str "Ignored stale agent RPC (" evt-type ") on conn " @conn-key) nil)
+                               (do
+                                 (record-ignored-stale-rpc! agent-conns @conn-key evt-type @node-gen)
+                                 (log-mesh-error (str "Ignored stale agent RPC (" evt-type ") on conn " @conn-key) nil))
                                (cond
                                  chunk-req?
                                  (let [req-cid (str (:cid unwrapped))
