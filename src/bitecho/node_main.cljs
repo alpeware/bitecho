@@ -1699,7 +1699,34 @@
               1000)]
       (when (.-unref iv) (.unref iv)))))
 
-(defonce ^:private light-snapshot-scratch-bytes-atom (atom 0))
+(defonce ^:private light-snapshot-scratch-writer
+  (fressian/make-reusable-writer 65536))
+
+(defonce ^:private light-snapshot-scratch-guard-atom
+  (atom (state-root/init-scratch-buffer-guard)))
+
+(defn- sample-tls-http-static-ab-bytes!
+  "BIP-033 M1: Measures live deduplicated ArrayBuffer bytes referenced by Node.js HTTP/HTTPS
+   globalAgent active & idle TLS sockets and writes `:tls-http-static-ab-bytes` into
+   `light-runtime-telemetry-atom`."
+  [seen-abs]
+  (let [collect-agent (fn [^js agent]
+                        (when agent
+                          (let [out (transient [])]
+                            (doseq [k ["sockets" "freeSockets"]]
+                              (when-let [m (gobj/get agent k)]
+                                (doseq [host-key (js/Object.keys m)]
+                                  (when-let [arr (gobj/get m host-key)]
+                                    (dotimes [i (.-length arr)]
+                                      (conj! out (aget arr i)))))))
+                            (persistent! out))))
+        tls-roots (try
+                    (into (vec (collect-agent (.-globalAgent node-https)))
+                          (collect-agent (.-globalAgent node-http)))
+                    (catch :default _ []))
+        measured (long (measure-light-ab-bytes-dedup seen-abs tls-roots))]
+    (swap! light-runtime-telemetry-atom assoc :tls-http-static-ab-bytes measured)
+    measured))
 
 (defn- monotonic-now-ns
   "Returns a monotonic high-resolution timestamp in nanoseconds via `process.hrtime.bigint()`,
@@ -1811,8 +1838,8 @@
          seen-abs (js/Set.)
          st-ab-bytes (measure-light-ab-bytes-dedup seen-abs [live-state (:state-snapshot t)])
          dc-sess-ab-bytes (measure-light-ab-bytes-dedup seen-abs [(:p2p-conns t)])
-         scratch-ab-bytes (long (or @light-snapshot-scratch-bytes-atom 0))
-         tls-http-ab-bytes (long (or (:tls-http-static-ab-bytes t) 0))
+         scratch-ab-bytes (long (fressian/writer-capacity-bytes light-snapshot-scratch-writer))
+         tls-http-ab-bytes (sample-tls-http-static-ab-bytes! seen-abs)
          hot-cache-bytes (long (or (:total-bytes idx) (:cache-bytes cs) 0))
          app-buckets-sum (+ hot-cache-bytes st-ab-bytes dc-sess-ab-bytes scratch-ab-bytes tls-http-ab-bytes)
          gc-attr-mode (if (fn? (aget js/globalThis "gc")) "expose-gc" "no-expose-gc")
@@ -1928,61 +1955,81 @@
             st-to-save (:payload eff)]
         (js/setImmediate
          (fn []
-           (try
-             (let [t0-ns (monotonic-now-ns)
-                   encoded (light-core/encode-light-state (state-root/sanitize-state-root-for-persistence st-to-save))
-                   encoded-len (fressian/count-bytes encoded)]
-               (reset! light-snapshot-scratch-bytes-atom encoded-len)
-               (-> (write-bytes-atomic-async! path-key encoded)
-                   (.then (fn [_]
-                            (let [save-ms (monotonic-elapsed-ms t0-ns)
-                                  warn-ms (long (or (get-in @light-runtime-telemetry-atom [:warn-thresholds :state-save-ms])
-                                                    (:state-save-ms status-core/default-latency-thresholds)))
-                                  [next-ring slow-effs] (status-core/record-latency-sample
-                                                         (:state-save-ms @light-runtime-telemetry-atom)
-                                                         save-ms
-                                                         {:max-samples status-core/default-latency-ring-max
-                                                          :warn-ms warn-ms
-                                                          :diag-reason :state-save-slow})
-                                  _ (swap! light-runtime-telemetry-atom
-                                           (fn [m]
-                                             (cond-> (assoc m :state-save-ms next-ring :state-bytes encoded-len)
-                                               (seq slow-effs) (update-in [:diagnostics :state-save-slow] (fnil inc 0)))))
-                                  next-effs (atom [])]
-                              (swap! writer-atom
-                                     (fn [wst]
-                                       (let [[wst' effs] (snap/transition-writer
-                                                          wst
-                                                          {:type :write-succeeded :generation gen :epoch ep})]
-                                         (reset! next-effs effs)
-                                         wst')))
-                              (dispatch-light-writer-effects! path-key writer-atom @next-effs))))
-                   (.catch (fn [e]
-                             (let [next-effs (atom [])]
-                               (swap! writer-atom
-                                      (fn [wst]
-                                        (let [[wst' effs] (snap/transition-writer
-                                                           wst
-                                                           {:type :write-failed
-                                                            :generation gen
-                                                            :epoch ep
-                                                            :error (or (.-message e) (str e))})]
-                                          (reset! next-effs effs)
-                                          wst')))
-                               (dispatch-light-writer-effects! path-key writer-atom @next-effs))))))
-             (catch :default e
-               (let [next-effs (atom [])]
-                 (swap! writer-atom
-                        (fn [wst]
-                          (let [[wst' effs] (snap/transition-writer
-                                             wst
-                                             {:type :write-failed
-                                              :generation gen
-                                              :epoch ep
-                                              :error (or (.-message e) (str e))})]
-                            (reset! next-effs effs)
-                            wst')))
-                 (dispatch-light-writer-effects! path-key writer-atom @next-effs))))))))))
+           (let [acq-res (atom nil)
+                 _ (swap! light-snapshot-scratch-guard-atom
+                          (fn [g]
+                            (let [[g' res _effs] (state-root/transition-scratch-buffer-guard
+                                                  g {:type :acquire-scratch})]
+                              (reset! acq-res res)
+                              g')))
+                 use-scratch? (boolean (:acquired? @acq-res))
+                 scratch-gen (:generation @acq-res)
+                 released? (atom false)
+                 release-scratch! (fn []
+                                    (when (and use-scratch? (compare-and-set! released? false true))
+                                      (swap! light-snapshot-scratch-guard-atom
+                                             (fn [g]
+                                               (first (state-root/transition-scratch-buffer-guard
+                                                       g {:type :release-scratch :generation scratch-gen}))))))]
+             (try
+               (let [t0-ns (monotonic-now-ns)
+                     encoded (light-core/encode-light-state
+                              (state-root/sanitize-state-root-for-persistence st-to-save)
+                              (when use-scratch? {:reusable-writer light-snapshot-scratch-writer}))
+                     encoded-len (fressian/count-bytes encoded)]
+                 (-> (write-bytes-atomic-async! path-key encoded)
+                     (.then (fn [_]
+                              (release-scratch!)
+                              (let [save-ms (monotonic-elapsed-ms t0-ns)
+                                    warn-ms (long (or (get-in @light-runtime-telemetry-atom [:warn-thresholds :state-save-ms])
+                                                      (:state-save-ms status-core/default-latency-thresholds)))
+                                    [next-ring slow-effs] (status-core/record-latency-sample
+                                                           (:state-save-ms @light-runtime-telemetry-atom)
+                                                           save-ms
+                                                           {:max-samples status-core/default-latency-ring-max
+                                                            :warn-ms warn-ms
+                                                            :diag-reason :state-save-slow})
+                                    _ (swap! light-runtime-telemetry-atom
+                                             (fn [m]
+                                               (cond-> (assoc m :state-save-ms next-ring :state-bytes encoded-len)
+                                                 (seq slow-effs) (update-in [:diagnostics :state-save-slow] (fnil inc 0)))))
+                                    next-effs (atom [])]
+                                (swap! writer-atom
+                                       (fn [wst]
+                                         (let [[wst' effs] (snap/transition-writer
+                                                            wst
+                                                            {:type :write-succeeded :generation gen :epoch ep})]
+                                           (reset! next-effs effs)
+                                           wst')))
+                                (dispatch-light-writer-effects! path-key writer-atom @next-effs))))
+                     (.catch (fn [e]
+                               (release-scratch!)
+                               (let [next-effs (atom [])]
+                                 (swap! writer-atom
+                                        (fn [wst]
+                                          (let [[wst' effs] (snap/transition-writer
+                                                             wst
+                                                             {:type :write-failed
+                                                              :generation gen
+                                                              :epoch ep
+                                                              :error (or (.-message e) (str e))})]
+                                            (reset! next-effs effs)
+                                            wst')))
+                                 (dispatch-light-writer-effects! path-key writer-atom @next-effs))))))
+               (catch :default e
+                 (release-scratch!)
+                 (let [next-effs (atom [])]
+                   (swap! writer-atom
+                          (fn [wst]
+                            (let [[wst' effs] (snap/transition-writer
+                                               wst
+                                               {:type :write-failed
+                                                :generation gen
+                                                :epoch ep
+                                                :error (or (.-message e) (str e))})]
+                              (reset! next-effs effs)
+                              wst')))
+                   (dispatch-light-writer-effects! path-key writer-atom @next-effs)))))))))))
 
 (defn save-light-state-async!
   "Coalesces and offloads runtime `state.fressian` persistence via `bitecho.snapshot.core/transition-writer`
@@ -6219,25 +6266,34 @@
                                (http-get-bytes!
                                 pointer-url (:proxy-url eff) 15000
                                 (fn [res]
-                                  (if (:ok? res)
-                                    (let [txt (fressian/bytes->utf8 (:bytes res))
-                                          ptr (try (edn/read-string txt) (catch :default _ nil))]
-                                      (if (map? ptr)
-                                        (let [mesh-ok? (boolean (and conn-atom (fn? (:send-fn @conn-atom))))]
-                                          (dispatch! {:type :pointer-seen
-                                                      :pointer ptr
-                                                      :pointer-url pointer-url
-                                                      :mesh-connected? mesh-ok?
-                                                      :generation gen}))
+                                  (let [now-ms (.now js/Date)]
+                                    (if (:ok? res)
+                                      (let [txt (fressian/bytes->utf8 (:bytes res))
+                                            ptr (try (edn/read-string txt) (catch :default _ nil))]
+                                        (if (map? ptr)
+                                          (let [mesh-ok? (boolean (and conn-atom (fn? (:send-fn @conn-atom))))]
+                                            (swap! light-runtime-telemetry-atom update :auto-update
+                                                   status-core/record-auto-update-check now-ms nil)
+                                            (dispatch! {:type :pointer-seen
+                                                        :pointer ptr
+                                                        :pointer-url pointer-url
+                                                        :mesh-connected? mesh-ok?
+                                                        :generation gen}))
+                                          (do
+                                            (swap! light-runtime-telemetry-atom update :auto-update
+                                                   status-core/record-auto-update-check now-ms "malformed-pointer-edn")
+                                            (emit-json-line! {"event" "auto-update-diagnose"
+                                                              "reason" "malformed-pointer-edn"
+                                                              "url" pointer-url}
+                                                             events-out))))
+                                      (let [err-str (or (:error res) (str "fetch-pointer-http-" (or (:status res) "err")))]
+                                        (swap! light-runtime-telemetry-atom update :auto-update
+                                               status-core/record-auto-update-check now-ms err-str)
                                         (emit-json-line! {"event" "auto-update-diagnose"
-                                                          "reason" "malformed-pointer-edn"
-                                                          "url" pointer-url}
-                                                         events-out)))
-                                    (emit-json-line! {"event" "auto-update-diagnose"
-                                                      "reason" "fetch-pointer-failed"
-                                                      "status" (:status res)
-                                                      "error" (:error res)}
-                                                     events-out)))))
+                                                          "reason" "fetch-pointer-failed"
+                                                          "status" (:status res)
+                                                          "error" (:error res)}
+                                                         events-out)))))))
 
                              :fetch-bundle-mesh-chunks
                              (let [gen (:generation eff)

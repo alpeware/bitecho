@@ -266,6 +266,19 @@
                    sessions-map))
     0))
 
+(defn record-auto-update-check
+  "Pure helper (BIP-033 Item 5 / M2). Updates `:last-check-ms` monotonically and sets or clears
+   `:last-error` on an auto-updater telemetry map after each poll tick or fetch attempt."
+  [au-map now-ms error-str]
+  (let [base (if (map? au-map) au-map {})
+        prev-ms (long (or (safe-map-get base :last-check-ms) 0))
+        cur-ms (if (number? now-ms) (long now-ms) prev-ms)
+        err-val (when (and (some? error-str) (not (str/blank? (str error-str))))
+                  (str error-str))]
+    (assoc base
+           :last-check-ms (max prev-ms cur-ms)
+           :last-error err-val)))
+
 (defn normalize-auto-update-wire
   "Pure helper (BIP-033 Item 5). Builds the explicit `auto_update` visibility block for `ctl status`."
   [st rctx]

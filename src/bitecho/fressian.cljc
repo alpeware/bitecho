@@ -298,13 +298,18 @@
   [ba]
   (flz4/btec-compressed-frame? ba))
 
+(declare encode-with-writer!)
+
 (defn encode-wire
   "Encodes val into wire bytes using Fressian, applying synchronous LZ4 block compression
    ('BTEC' + tag 0x01 + 4-byte BE original length) when the uncompressed Fressian payload
    exceeds 1 KiB and the compressed frame is strictly smaller than the raw Fressian bytes.
-   Accepts optional `:compress? false` to disable LZ4 framing."
-  [val & {:keys [compress?] :or {compress? true}}]
-  (let [raw-bytes (encode-wire-uncompressed val)
+   Accepts optional `:compress? false` to disable LZ4 framing and optional `:reusable-writer`
+   (`make-reusable-writer`) to avoid per-save slab ArrayBuffer churn (BIP-033 M1)."
+  [val & {:keys [compress? reusable-writer] :or {compress? true}}]
+  (let [raw-bytes (if reusable-writer
+                    (encode-with-writer! reusable-writer (normalize-for-wire val))
+                    (encode-wire-uncompressed val))
         raw-len (count-bytes raw-bytes)]
     (if (and compress? (> raw-len wire-compression-threshold-bytes))
       (let [compressed (lz4-compress-block raw-bytes)

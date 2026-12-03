@@ -1774,6 +1774,8 @@
                             :smtp (when smtp-shell-atom (core-infra/shell-status-summary @smtp-shell-atom))
                             :event_loop_lag_high (long (get-in rt-metrics [:diagnostics :event-loop-lag-high] 0))
                             :snapshot_encode_slow (long (get-in rt-metrics [:diagnostics :snapshot-encode-slow] 0))
+                            :snapshot_encode_cpu_ms (long (or (:snapshot-encode-cpu-ms rt-metrics) 0))
+                            :snapshot_encode_wall_ms (long (or (:snapshot-encode-wall-ms rt-metrics) 0))
                             :snapshot_shutdown_flush_skipped_fresh (long (get-in rt-metrics [:diagnostics :snapshot-shutdown-flush-skipped-fresh] 0))
                             :snapshot_orphan_tmp_cleaned (long (get-in rt-metrics [:diagnostics :snapshot-orphan-tmp-cleaned] 0))
                             :agent_conn_idle_reaped (long (get-in rt-metrics [:diagnostics :agent-conn-idle-reaped] 0))
@@ -3982,7 +3984,7 @@
                              (swap! runtime-metrics-atom assoc
                                     :snapshot-encode-cpu-ms cpu-ms
                                     :snapshot-encode-wall-ms wall-ms)
-                             (on-done encoded-u8 cpu-ms))
+                             (on-done encoded-u8 cpu-ms wall-ms))
 
                            (:aborted? st')
                            (when on-abort (on-abort (:abort-reason st')))
@@ -3996,22 +3998,26 @@
       (run-slice!))))
 
 (defn- record-snapshot-encode-telemetry!
-  [encode-ms snap-bytes]
-  (let [warn-ms (long (or (some-> (aget (.-env js/process) "BITECHO_SNAPSHOT_ENCODE_WARN_MS") js/parseInt)
-                          (:snapshot-encode-ms status-core/default-latency-thresholds)))
-        [next-ring slow-effs] (status-core/record-latency-sample
-                               (:snapshot-encode-samples @runtime-metrics-atom)
-                               encode-ms
-                               {:max-samples status-core/default-latency-ring-max
-                                :warn-ms warn-ms
-                                :diag-reason :snapshot-encode-slow})]
-    (swap! runtime-metrics-atom
-           (fn [m]
-             (cond-> (assoc m
-                            :last-snapshot-encode-ms encode-ms
-                            :last-snapshot-bytes snap-bytes
-                            :snapshot-encode-samples next-ring)
-               (seq slow-effs) (update-in [:diagnostics :snapshot-encode-slow] (fnil inc 0)))))))
+  ([encode-ms snap-bytes]
+   (record-snapshot-encode-telemetry! encode-ms encode-ms snap-bytes))
+  ([cpu-ms wall-ms snap-bytes]
+   (let [warn-ms (long (or (some-> (aget (.-env js/process) "BITECHO_SNAPSHOT_ENCODE_WARN_MS") js/parseInt)
+                           (:snapshot-encode-ms status-core/default-latency-thresholds)))
+         [next-ring slow-effs] (status-core/record-latency-sample
+                                (:snapshot-encode-samples @runtime-metrics-atom)
+                                cpu-ms
+                                {:max-samples status-core/default-latency-ring-max
+                                 :warn-ms warn-ms
+                                 :diag-reason :snapshot-encode-slow})]
+     (swap! runtime-metrics-atom
+            (fn [m]
+              (cond-> (assoc m
+                             :last-snapshot-encode-ms wall-ms
+                             :snapshot-encode-cpu-ms cpu-ms
+                             :snapshot-encode-wall-ms wall-ms
+                             :last-snapshot-bytes snap-bytes
+                             :snapshot-encode-samples next-ring)
+                (seq slow-effs) (update-in [:diagnostics :snapshot-encode-slow] (fnil inc 0))))))))
 
 (declare execute-validator-writer-effects!)
 
@@ -4079,9 +4085,9 @@
               :reusable-writer (when use-scratch? snapshot-scratch-writer)
               :abort? #(or @shutting-down-global?
                            (not= gen (:generation @writer-atom)))}
-             (fn [encoded-u8 encode-ms]
+             (fn [encoded-u8 cpu-ms wall-ms]
                (let [snap-bytes (fressian/count-bytes encoded-u8)
-                     _ (record-snapshot-encode-telemetry! encode-ms snap-bytes)
+                     _ (record-snapshot-encode-telemetry! cpu-ms wall-ms snap-bytes)
                      buf (u8->buf encoded-u8)]
                  (-> (atomic-write-file-async! dest-path buf 0600)
                      (.then (fn [_]
@@ -5139,6 +5145,8 @@
                                             :event-loop-lag-p99-ms lag-p99
                                             :event-loop-lag-max-ms lag-max
                                             :last-snapshot-encode-ms (long (or (:last-snapshot-encode-ms rtm) 0))
+                                            :snapshot-encode-cpu-ms (long (or (:snapshot-encode-cpu-ms rtm) 0))
+                                            :snapshot-encode-wall-ms (long (or (:snapshot-encode-wall-ms rtm) 0))
                                             :runtime "nodejs"}
                           :service-counters {:peers-connected peers-up
                                              :pending-receipts (count (:pending-receipts st))
@@ -6102,6 +6110,8 @@
                                               :event-loop-lag-p99-ms lag-p99
                                               :event-loop-lag-max-ms lag-max
                                               :last-snapshot-encode-ms (long (or (:last-snapshot-encode-ms rtm) 0))
+                                              :snapshot-encode-cpu-ms (long (or (:snapshot-encode-cpu-ms rtm) 0))
+                                              :snapshot-encode-wall-ms (long (or (:snapshot-encode-wall-ms rtm) 0))
                                               :runtime "nodejs"}
                             :service-counters {:pointer-count (count (get-in inst [:data :pointers] {}))
                                                :poll-count (long (or (:poll-count @poll-telemetry-atom) 0))
