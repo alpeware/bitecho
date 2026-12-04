@@ -219,6 +219,36 @@
           replayed (exec/replay-tx-trace (:trace live-run) exec/execute-sci-puzzle)]
       (is (= 3 (count (get-in live-run [:trace :txs]))))
       (is (= (:final-state live-run) (:final-state replayed)))
+      (is (true? (:trace-verified? replayed)))
+      (is (false? (:trace-verified? (exec/replay-tx-trace (assoc-in (:trace live-run) [:txs 0 :outcome :ok?] false) exec/execute-sci-puzzle))))
       (is (= 1 (get-in (:final-state replayed) [:diagnostics :executor-ok])))
       (is (= 1 (get-in (:final-state replayed) [:diagnostics :fuel-exhausted])))
-      (is (= 1 (get-in (:final-state replayed) [:diagnostics :store-write-denied]))))))
+      (is (= 1 (get-in (:final-state replayed) [:diagnostics :store-write-denied])))))
+  (testing "Axiom L1/L2 hardening: real SCI fuel_used reported, malformed explicit CID and non-numeric fuel-budget fail closed"
+    (let [{:keys [pubkey]} (make-node "w5-hardening")
+          env {:amount 100 :receiver pubkey :payer pubkey :epoch 100}
+          multi-step-req (exec/make-exec-request
+                          {:behavior-source "(fn [env sol] (let [n (reduce + 0 [1 2 3 4 5])] [[:release n (:receiver env)]]))"
+                           :message {}
+                           :env env
+                           :fuel-budget 500})
+          multi-out (exec/execute-sci-puzzle multi-step-req)
+          bad-cid-req (exec/make-exec-request
+                       {:behavior-cid "not-a-valid-cid"
+                        :behavior-source puzzle/standard-htlc-puzzle-source
+                        :message {:mode :payer-authorized}
+                        :env env
+                        :fuel-budget 500})
+          bad-cid-out (exec/execute-sci-puzzle bad-cid-req)
+          bad-budget-req (exec/make-exec-request
+                          {:behavior-source puzzle/standard-htlc-puzzle-source
+                           :message {:mode :payer-authorized}
+                           :env env
+                           :fuel-budget "not-a-number"})
+          bad-budget-out (exec/execute-sci-puzzle bad-budget-req)]
+      (is (true? (:ok? multi-out)))
+      (is (> (:fuel-used multi-out) 1))
+      (is (false? (:ok? bad-cid-out)))
+      (is (= :behavior-cid-mismatch (:error bad-cid-out)))
+      (is (false? (:ok? bad-budget-out)))
+      (is (= :invalid-fuel-budget (:error bad-budget-out))))))

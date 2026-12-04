@@ -90,27 +90,36 @@
 
 (defn make-exec-request
   "Constructs a canonical `#9` executor boundary request map.
-   Always pins `:store-write-authority :none`."
-  [{:keys [behavior-cid behavior-source state-ref message env fuel-budget]}]
-  (let [cid (or (normalize-cid64 behavior-cid)
-                (when (some? behavior-source)
-                  (compute-behavior-cid behavior-source)))]
+   Always pins `:store-write-authority :none`.
+   Preserves an explicit `:behavior-cid` verbatim (even if malformed) and avoids
+   throwing on non-integer `:fuel-budget` so `validate-exec-request` / `verify-behavior-cid`
+   always fail closed instead of silently coercing."
+  [{:keys [behavior-cid behavior-source state-ref message env fuel-budget] :as opts}]
+  (let [explicit-cid? (contains? opts :behavior-cid)
+        cid (if explicit-cid?
+              (or (normalize-cid64 behavior-cid) behavior-cid)
+              (when (some? behavior-source)
+                (compute-behavior-cid behavior-source)))
+        budget (if (contains? opts :fuel-budget)
+                 (if (integer? fuel-budget) (long fuel-budget) fuel-budget)
+                 default-fuel-budget)]
     {:contract-version executor-contract-version
      :behavior-cid cid
      :behavior-source behavior-source
      :state-ref state-ref
      :message message
      :env (or env {})
-     :fuel-budget (long (or fuel-budget default-fuel-budget))
+     :fuel-budget budget
      :store-write-authority :none}))
 
 (defn- make-error-outcome
   [reason behavior-cid fuel-budget fuel-used extra]
-  (let [diag (merge {:effect :diagnose
+  (let [safe-budget (if (integer? fuel-budget) (long fuel-budget) 0)
+        diag (merge {:effect :diagnose
                      :type :diagnose
                      :reason reason
                      :behavior-cid behavior-cid
-                     :fuel-budget fuel-budget
+                     :fuel-budget safe-budget
                      :fuel-used fuel-used}
                     extra)]
     (merge {:ok? false
@@ -118,7 +127,7 @@
             :error reason
             :failure-type reason
             :behavior-cid behavior-cid
-            :fuel-budget fuel-budget
+            :fuel-budget safe-budget
             :fuel-used fuel-used
             :proposal nil
             :diagnostics [diag]}
@@ -150,11 +159,11 @@
       (make-error-outcome :invalid-exec-request nil 0 0 {:detail "request-not-a-map"})
 
       (not= :none auth)
-      (make-error-outcome :store-write-denied cid (long (or budget 0)) 0
+      (make-error-outcome :store-write-denied cid budget 0
                           {:detail (str "forbidden-authority:" (pr-str auth))})
 
       (or (not (integer? budget)) (<= (long budget) 0))
-      (make-error-outcome :invalid-fuel-budget cid (long (or budget 0)) 0
+      (make-error-outcome :invalid-fuel-budget cid budget 0
                           {:detail "fuel-budget-must-be-positive"})
 
       :else
@@ -278,7 +287,7 @@
 
 (defn record-tx-trace
   "Executes `requests` sequentially through `exec-fn` and `commit-executor-outcome`
-   starting from `initial-state`, returning `{:final-state ... :trace {:initial-state ... :txs [...]}}`."
+   starting from `initial-state`, returning `{:final-state ... :trace {:initial-state ... :txs [...] :outcome-cid ...}}`."
   [initial-state requests exec-fn]
   (let [{:keys [state txs]}
         (reduce (fn [{:keys [state txs idx]} req]
@@ -292,16 +301,29 @@
                      :txs (conj txs tx)
                      :idx (inc idx)}))
                 {:state initial-state :txs [] :idx 1}
-                requests)]
+                requests)
+        outcome-cid (compute-behavior-cid (mapv :outcome txs))]
     {:final-state state
      :trace {:contract-version executor-contract-version
              :initial-state initial-state
-             :txs txs}}))
+             :txs txs
+             :outcome-cid outcome-cid}}))
 
 (defn replay-tx-trace
   "Replays a recorded tx trace from `:initial-state` through `exec-fn` and
-   `commit-executor-outcome`, returning `{:final-state ... :txs [...]}`."
+   `commit-executor-outcome`, verifying `:outcome-cid` fail-closed against tampering."
   [trace exec-fn]
   (let [init-st (:initial-state trace)
-        reqs (mapv :request (:txs trace))]
-    (record-tx-trace init-st reqs exec-fn)))
+        reqs (mapv :request (:txs trace))
+        replayed (record-tx-trace init-st reqs exec-fn)
+        expected-cid (:outcome-cid trace)
+        actual-cid (get-in replayed [:trace :outcome-cid])
+        recorded-outcomes (mapv :outcome (:txs trace))
+        replayed-outcomes (mapv :outcome (get-in replayed [:trace :txs]))
+        verified? (and (string? expected-cid)
+                       (= expected-cid actual-cid)
+                       (= recorded-outcomes replayed-outcomes))]
+    (assoc replayed
+           :trace-verified? verified?
+           :expected-outcome-cid expected-cid
+           :replayed-outcome-cid actual-cid)))

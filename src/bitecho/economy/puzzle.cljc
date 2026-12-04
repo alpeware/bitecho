@@ -529,6 +529,7 @@
                        :deny ['loop 'recur 'while 'dotimes 'lazy-seq 'iterate 'repeat 'cycle
                               'def 'defn 'defmacro 'eval 'load-string 'resolve 'ns 'var
                               'alter-var-root! 'future 'pcalls 'pmap 'agent 'atom 'ref
+                              'swap! 'reset! 'send 'send-off 'commute 'alter 'ref-set
                               'volatile! 'vswap! 'vreset! 'rand 'rand-int 'rand-nth 'shuffle
                               'slurp 'spit 'read-line 'pr 'prn 'print 'println]
                        :bindings bindings}]
@@ -538,7 +539,7 @@
                  res (if (fn? raw-res)
                        (raw-res (or env-ctx {}) (or solution {}))
                        raw-res)]
-             (normalize-conditions res env-ctx))
+             (assoc (normalize-conditions res env-ctx) :steps (long @steps)))
            (catch #?(:clj Throwable :cljs :default) e
              (let [d (ex-data e)
                    cause-d (when-let [c #?(:clj (.getCause ^Throwable e) :cljs (.-cause e))]
