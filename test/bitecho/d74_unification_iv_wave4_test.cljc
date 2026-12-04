@@ -132,16 +132,13 @@
 ;; =============================================================================
 
 (deftest c7-rule6-cli-verb-completeness-test
-  (testing "Item 7 (Rule 6): supported-cli-verbs is sorted/unique and every verb in command-specs is registered"
+  (testing "Item 7 (Rule 6): EVERY verb in supported-cli-verbs has an explicit entry in cli/command-specs (zero unmapped verbs)"
     (let [verbs cli/supported-cli-verbs
           specs (cli/supported-command-specs)]
       (is (= verbs (vec (sort (distinct verbs))))
           "supported-cli-verbs must be strictly sorted and duplicate-free")
-      (doseq [v (keys specs)]
-        (is (contains? (set verbs) v) (str "command-spec verb missing from supported-cli-verbs: " v)))
-      (doseq [v verbs]
-        (let [m (cli/build-cmd-map v [])]
-          (is (string? (get m "cmd")) (str "build-cmd-map must produce string cmd for verb: " v)))))))
+      (is (= (set verbs) (set (keys specs)))
+          "Every verb in supported-cli-verbs must have an exact 1-to-1 entry in cli/command-specs"))))
 
 (deftest c8-protocol-mismatch-typed-record-test
   (testing "Item 8: unknown command and invalid directory descriptor emit typed :protocol-mismatch in diagnostics"
@@ -185,11 +182,13 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest c10-f3-alias-to-canonical-key-test
-  (testing "Item 10: --cap/--max-amount and --expiry-epoch/--expires-epoch resolve to canonical keys cap and expiry_epoch"
+  (testing "Item 10: --cap/--max-amount and --expiry-epoch/--expires-epoch resolve strictly to canonical keys cap and expiry_epoch (no parallel spellings)"
     (let [m1 (cli/build-cmd-map "spend-dac-issue" ["--dac-id" "d1" "--holder" "aa" "--max-amount" "5000" "--expires-epoch" "999"])
           m2 (cli/build-cmd-map "spend-dac-issue" ["--dac-id" "d2" "--holder" "bb" "--cap" "7500" "--expiry-epoch" "888"])]
       (is (= 5000 (get m1 "cap")))
+      (is (not (contains? m1 "max_amount")))
       (is (= 999 (get m1 "expiry_epoch")))
+      (is (not (contains? m1 "expires_epoch")))
       (is (= 7500 (get m2 "cap")))
       (is (= 888 (get m2 "expiry_epoch"))))))
 

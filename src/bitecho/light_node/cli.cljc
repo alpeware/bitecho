@@ -513,60 +513,80 @@
                :subargs cleaned-subargs})))))))
 
 (def command-specs
-  "Declarative core command-spec table (`BIP-037` Wave 2 #2) mapping domain verbs to
-   typed CLI flag definitions, file-read declarations, and effect metadata."
-  {"spend-dac-issue"
-   {:cmd "spend-dac-issue"
-    :flags [{:key "dac_id"       :flags ["--dac-id"] :type :string}
-            {:key "holder"       :flags ["--holder" "--holder-pubkey"] :type :string}
-            {:key "cap"          :flags ["--cap" "--max-amount"] :type :long :also-keys ["max_amount"]}
-            {:key "ttl_epochs"   :flags ["--ttl-epochs"] :type :long}
-            {:key "expiry_epoch" :flags ["--expiry-epoch" "--expires-epoch"] :type :long :also-keys ["expires_epoch"]}
-            {:key "allowed_ops"  :flags ["--allowed-ops"] :type :csv}]}
-   "spend-dac-spend"
-   {:cmd "spend-dac-spend"
-    :flags [{:key "dac_id"             :flags ["--dac-id"] :type :string}
-            {:key "op"                 :flags ["--op"] :type :string}
-            {:key "recipient"          :flags ["--recipient" "--receiver" "--to"] :type :string}
-            {:key "amount"             :flags ["--amount"] :type :long}
-            {:key "burn_fee"           :flags ["--burn-fee" "--burn"] :type :long}
-            {:key "nonce"              :flags ["--nonce"] :type :string}
-            {:key "holder_privkey_hex" :flags ["--holder-privkey-hex"] :type :string}]}
-   "spend-dac-revoke"
-   {:cmd "spend-dac-revoke"
-    :flags [{:key "dac_id" :flags ["--dac-id"] :type :string}]}
-   "spend-dac-list"
-   {:cmd "spend-dac-list"
-    :flags []}
-   "storage-put"
-   {:cmd "storage-put"
-    :flags [{:key "subnet_id"  :flags ["--subnet-id" "--subnet"] :type :string}
-            {:key "slot"       :flags ["--slot-id" "--slot"] :type :string :also-keys ["slot_id"]}
-            {:key "data"       :flags ["--data"] :type :string}
-            {:key "text"       :flags ["--text" "--message"] :type :string}
-            {:key "file"       :flags ["--file"] :type :string}
-            {:key "data_hex"   :flags ["--data-hex"] :type :string}
-            {:key "seq"        :flags ["--seq"] :type :long}
-            {:key "min_seq"    :flags ["--min-seq"] :type :long}
-            {:key "mode"       :flags ["--mode"] :type :string}
-            {:key "burn"       :flags ["--burn"] :type :long}
-            {:key "local_only" :flags ["--local-only"] :type :bool}]}
-   "directory-register"
-   {:cmd "directory-register"
-    :flags [{:key "nickname" :flags ["--nickname" "--name"] :type :string}
-            {:key "domain"   :flags ["--domain"] :type :string}]}
-   "capability-publish"
-   {:cmd "capability-publish"
-    :flags [{:key "subnet_id"       :flags ["--subnet-id" "--subnet"] :type :string}
-            {:key "capability_id"   :flags ["--capability-id"] :type :string}
-            {:key "capability_type" :flags ["--capability-type"] :type :string}
-            {:key "price_echo"      :flags ["--price-echo"] :type :long}
-            {:key "burn_floor"      :flags ["--burn-floor"] :type :long}
-            {:key "burn"            :flags ["--burn"] :type :long}
-            {:key "seq"             :flags ["--seq"] :type :long}]}
-   "protocols"
-   {:cmd "protocols"
-    :flags [{:key "subnet_id" :flags ["--subnet-id" "--subnet"] :type :string}]}})
+  "Declarative core command-spec table (`BIP-037` Wave 2 #2 & Wave 4 §C7/§C10) mapping
+   every supported domain verb to typed CLI flag definitions and parser metadata.
+   `spend-dac-issue` maps `--cap`/`--max-amount` strictly to canonical `\"cap\"` and
+   `--expiry-epoch`/`--expires-epoch` strictly to canonical `\"expiry_epoch\"` (no parallel keys)."
+  (merge
+   (into {}
+         (map (fn [v]
+                [v {:cmd v :parser :build-cmd-map}])
+              ["accept" "account" "ack" "anchor-subnet" "artifact-get" "artifact-list"
+               "artifact-put" "artifact-revoke" "bip-consent" "bip-object" "bip-status"
+               "bip-submit" "bounties" "bounty-create" "bounty-settle" "broadcast"
+               "capability-list" "capability-resolve" "close" "dac-attach" "dac-revoke"
+               "directory-lookup" "directory-verify" "discover" "epoch-tick" "escrows"
+               "export-ack" "export-offer" "export-poll" "export-send" "help" "identity"
+               "import" "import-poll" "inbox" "lock-intent" "offer" "p2p-answer"
+               "p2p-channel-state" "p2p-offer" "petname-list" "petname-remove"
+               "petname-resolve" "petname-set" "puzzle-eval" "puzzle-hash"
+               "query-chain-state" "refund-intent" "register-home-set" "release-intent"
+               "rendezvous-accept" "rendezvous-offer" "rendezvous-policy"
+               "retransmit-outbox" "send" "settle-intent" "status" "storage-get"
+               "storage-list" "submit-vouchers" "subscribe-subnets" "sync-account"
+               "transfer" "vault-status" "verify-subnet-anchor" "wait"]))
+   {"spend-dac-issue"
+    {:cmd "spend-dac-issue"
+     :flags [{:key "dac_id"       :flags ["--dac-id"] :type :string}
+             {:key "holder"       :flags ["--holder" "--holder-pubkey"] :type :string}
+             {:key "cap"          :flags ["--cap" "--max-amount"] :type :long}
+             {:key "ttl_epochs"   :flags ["--ttl-epochs"] :type :long}
+             {:key "expiry_epoch" :flags ["--expiry-epoch" "--expires-epoch"] :type :long}
+             {:key "allowed_ops"  :flags ["--allowed-ops"] :type :csv}]}
+    "spend-dac-spend"
+    {:cmd "spend-dac-spend"
+     :flags [{:key "dac_id"             :flags ["--dac-id"] :type :string}
+             {:key "op"                 :flags ["--op"] :type :string}
+             {:key "recipient"          :flags ["--recipient" "--receiver" "--to"] :type :string}
+             {:key "amount"             :flags ["--amount"] :type :long}
+             {:key "burn_fee"           :flags ["--burn-fee" "--burn"] :type :long}
+             {:key "nonce"              :flags ["--nonce"] :type :string}
+             {:key "holder_privkey_hex" :flags ["--holder-privkey-hex"] :type :string}]}
+    "spend-dac-revoke"
+    {:cmd "spend-dac-revoke"
+     :flags [{:key "dac_id" :flags ["--dac-id"] :type :string}]}
+    "spend-dac-list"
+    {:cmd "spend-dac-list"
+     :flags []}
+    "storage-put"
+    {:cmd "storage-put"
+     :flags [{:key "subnet_id"  :flags ["--subnet-id" "--subnet"] :type :string}
+             {:key "slot"       :flags ["--slot-id" "--slot"] :type :string :also-keys ["slot_id"]}
+             {:key "data"       :flags ["--data"] :type :string}
+             {:key "text"       :flags ["--text" "--message"] :type :string}
+             {:key "file"       :flags ["--file"] :type :string}
+             {:key "data_hex"   :flags ["--data-hex"] :type :string}
+             {:key "seq"        :flags ["--seq"] :type :long}
+             {:key "min_seq"    :flags ["--min-seq"] :type :long}
+             {:key "mode"       :flags ["--mode"] :type :string}
+             {:key "burn"       :flags ["--burn"] :type :long}
+             {:key "local_only" :flags ["--local-only"] :type :bool}]}
+    "directory-register"
+    {:cmd "directory-register"
+     :flags [{:key "nickname" :flags ["--nickname" "--name"] :type :string}
+             {:key "domain"   :flags ["--domain"] :type :string}]}
+    "capability-publish"
+    {:cmd "capability-publish"
+     :flags [{:key "subnet_id"       :flags ["--subnet-id" "--subnet"] :type :string}
+             {:key "capability_id"   :flags ["--capability-id"] :type :string}
+             {:key "capability_type" :flags ["--capability-type"] :type :string}
+             {:key "price_echo"      :flags ["--price-echo"] :type :long}
+             {:key "burn_floor"      :flags ["--burn-floor"] :type :long}
+             {:key "burn"            :flags ["--burn"] :type :long}
+             {:key "seq"             :flags ["--seq"] :type :long}]}
+    "protocols"
+    {:cmd "protocols"
+     :flags [{:key "subnet_id" :flags ["--subnet-id" "--subnet"] :type :string}]}}))
 
 (defn build-cmd-map-from-spec
   "Pure spec-driven CLI argument mapper (`BIP-037` Wave 2 #2). Converts `tokens` into a
