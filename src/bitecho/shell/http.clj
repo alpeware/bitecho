@@ -2168,65 +2168,74 @@
                                {:response/status 400
                                 :response/headers {"Content-Type" "application/json; charset=utf-8"}
                                 :response/body (json/write-str {"ok" false "error" "invalid-directory-pop"})})
-                (let [out-bytes (if (str/includes? ct "fressian")
-                                  body-bytes
-                                  (.getBytes ^String (json/write-str pop-map) StandardCharsets/UTF_8))
-                      media-type (if (str/includes? ct "fressian")
-                                   "application/fressian"
-                                   "application/json")
-                      blob (data/make-blob out-bytes media-type)
-                      ptr-path (str "dir/" net-uri "/" dir-path)
+                (let [ptr-path (str "dir/" net-uri "/" dir-path)
                       inst @(:subnet-atom target-rt)
                       sid (or (get-in inst [:policy :subnet/id]) net-uri)
                       prev-seq (long (or (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]) 0))
-                      peer-id (:peer-identity target-rt)
-                      kp (when-not (and (:privkey-bytes peer-id) (:pubkey-hex peer-id))
+                      resolved-auth (core-infra/resolve-directory-authority target-rt)
+                      kp (when-not resolved-auth
                            (crypto/generate-keypair (str "dir-authority-" sid)))
-                      auth-priv (or (:privkey-bytes peer-id) (:private kp))
-                      auth-pub (or (:pubkey-hex peer-id) (basalt/bytes->hex (:public kp)))
-                      pop-tuple ["bitecho-pointer-pop-v1"
-                                 (str/lower-case auth-pub)
-                                 (str sid)
-                                 ptr-path
-                                 (:blob/cid blob)
-                                 (str/lower-case auth-pub)
-                                 ""]
-                      pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
-                      pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
-                      ptr (data/sign-pointer auth-priv
-                                             {:pointer/subnet sid
-                                              :pointer/path ptr-path
-                                              :pointer/authority auth-pub
-                                              :pointer/seq (inc prev-seq)
-                                              :pointer/leader-term 1
-                                              :pointer/target (:blob/cid blob)
-                                              :pointer/proof {:proof/type :pop
-                                                              :agent-pubkey auth-pub
-                                                              :pop-sig pop-sig}
-                                              :pointer/timestamp now-ms})
-                      blob-res (infra/submit-event! target-rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
-                      ptr-res (when (:applied? blob-res)
-                                (infra/submit-event! target-rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
-                      pk (or (get pop-map "pubkey") (:pubkey pop-map))]
-                  (if (and (:applied? blob-res) (:applied? ptr-res))
+                      auth-priv (or (:auth-priv resolved-auth) (:private kp))
+                      auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
+                      node-ep (long (or (when-let [ea (:epoch-atom target-rt)] @ea) 0))
+                      cs (light-core/countersign-directory-pop auth-priv auth-pub pop-map node-ep)]
+                  (if-not (:ok? cs)
                     (send-response exchange
-                                   {:response/status 200
+                                   {:response/status 400
                                     :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                    :response/body (json/write-str {"ok" true
-                                                                    "network_uri" net-uri
-                                                                    "path" dir-path
-                                                                    "uri" (str net-uri "/" dir-path)
-                                                                    "pubkey" pk
-                                                                    "cid" (:blob/cid blob)})})
-                    (let [err-kw (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)]
-                      (when-let [da (:diagnostics-atom target-rt)]
-                        (swap! da update :http-directory-rejected (fnil inc 0)))
-                      (send-response exchange
-                                     {:response/status 403
-                                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                      :response/body (json/write-str {"ok" false
-                                                                      "error" (name err-kw)
-                                                                      "path" dir-path})})))))))))
+                                    :response/body (json/write-str {"ok" false "error" "invalid-directory-pop"})})
+                    (let [desc-wire (:wire-map cs)
+                          out-bytes (if (str/includes? ct "fressian")
+                                      (fressian/encode-wire (:descriptor cs))
+                                      (.getBytes ^String (json/write-str desc-wire) StandardCharsets/UTF_8))
+                          media-type (if (str/includes? ct "fressian")
+                                       "application/fressian"
+                                       "application/json")
+                          blob (data/make-blob out-bytes media-type)
+                          pop-tuple ["bitecho-pointer-pop-v1"
+                                     (str/lower-case auth-pub)
+                                     (str sid)
+                                     ptr-path
+                                     (:blob/cid blob)
+                                     (str/lower-case auth-pub)
+                                     ""]
+                          pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
+                          pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
+                          ptr (data/sign-pointer auth-priv
+                                                 {:pointer/subnet sid
+                                                  :pointer/path ptr-path
+                                                  :pointer/authority auth-pub
+                                                  :pointer/seq (inc prev-seq)
+                                                  :pointer/leader-term 1
+                                                  :pointer/target (:blob/cid blob)
+                                                  :pointer/proof {:proof/type :pop
+                                                                  :agent-pubkey auth-pub
+                                                                  :pop-sig pop-sig}
+                                                  :pointer/timestamp now-ms})
+                          blob-res (infra/submit-event! target-rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
+                          ptr-res (when (:applied? blob-res)
+                                    (infra/submit-event! target-rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
+                          pk (or (get pop-map "pubkey") (:pubkey pop-map))]
+                      (if (and (:applied? blob-res) (:applied? ptr-res))
+                        (send-response exchange
+                                       {:response/status 200
+                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                        :response/body (json/write-str {"ok" true
+                                                                        "network_uri" net-uri
+                                                                        "path" dir-path
+                                                                        "uri" (str net-uri "/" dir-path)
+                                                                        "pubkey" pk
+                                                                        "cid" (:blob/cid blob)
+                                                                        "descriptor" desc-wire})})
+                        (let [err-kw (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)]
+                          (when-let [da (:diagnostics-atom target-rt)]
+                            (swap! da update :http-directory-rejected (fnil inc 0)))
+                          (send-response exchange
+                                         {:response/status 403
+                                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                          :response/body (json/write-str {"ok" false
+                                                                          "error" (name err-kw)
+                                                                          "path" dir-path})})))))))))))
 
       (or (= method :GET) (= method :HEAD))
       (let [resolved (when (and target-rt dir-path)

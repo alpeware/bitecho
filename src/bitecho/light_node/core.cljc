@@ -1228,6 +1228,59 @@
         norm-prev (assoc :prev-pubkey norm-prev)
         (:rotation-signature pop-m) (assoc :rotation-signature (:rotation-signature pop-m))))))
 
+(def default-directory-descriptor-ttl-epochs
+  "Default validity window (in consensus epochs) for server-countersigned directory descriptors (~24h at 10s/epoch)."
+  8640)
+
+(defn directory-descriptor->wire-map
+  "Converts a canonical keywordized directory descriptor map into a canonical
+   snake_case string-keyed wire map suitable for JSON/Fressian HTTP responses."
+  [desc]
+  (when (map? desc)
+    (cond-> {"domain" (:domain desc)
+             "nickname" (:nickname desc)
+             "uri" (:uri desc)
+             "pubkey" (:pubkey desc)
+             "home_set" (vec (or (:home-set desc) []))
+             "epoch" (long (or (:epoch desc) (:issued-epoch desc) 0))
+             "issued_epoch" (long (:issued-epoch desc))
+             "expires_epoch" (long (:expires-epoch desc))
+             "pop_signature" (:pop-signature desc)
+             "directory_pubkey" (:directory-pubkey desc)
+             "directory_signature" (:directory-signature desc)}
+      (seq (:crypto-suites desc)) (assoc "crypto_suites" (vec (:crypto-suites desc)))
+      (seq (:mailbox desc)) (assoc "mailbox" (:mailbox desc))
+      (:prev-pubkey desc) (assoc "prev_pubkey" (:prev-pubkey desc))
+      (:rotation-signature desc) (assoc "rotation_signature" (:rotation-signature desc)))))
+
+(defn countersign-directory-pop
+  "Countersigns a verified agent PoP map into a canonical directory descriptor
+   (plus snake_case wire map) using the server's directory authority keypair.
+   Returns `{:ok? true :descriptor <kw-map> :wire-map <snake-str-map>}` or
+   `{:ok? false :error <reason>}`."
+  ([auth-priv auth-pub pop-map current-epoch]
+   (countersign-directory-pop auth-priv auth-pub pop-map current-epoch default-directory-descriptor-ttl-epochs))
+  ([auth-priv auth-pub pop-map current-epoch ttl-epochs]
+   (let [pop-ep (long (or (get pop-map "epoch") (:epoch pop-map) 0))
+         cur-ep (long (or current-epoch 0))
+         issued-ep (cond
+                     (> cur-ep 1) cur-ep
+                     (pos? pop-ep) pop-ep
+                     :else (max 1 cur-ep))
+         ttl (max 1 (long (or ttl-epochs default-directory-descriptor-ttl-epochs)))
+         expires-ep (+ issued-ep ttl)
+         mailbox (or (get pop-map "mailbox") (:mailbox pop-map))
+         desc (sign-directory-descriptor auth-priv auth-pub pop-map
+                                         {:mailbox mailbox
+                                          :issued-epoch issued-ep
+                                          :expires-epoch expires-ep})]
+     (if desc
+       {:ok? true
+        :descriptor desc
+        :wire-map (directory-descriptor->wire-map desc)}
+       {:ok? false
+        :error :invalid-directory-pop}))))
+
 (defn verify-directory-descriptor
   "Verifies a directory descriptor against a trusted directory authority public key and current epoch.
    Strictly fails closed returning {:ok? false :valid? false :error <reason>} on any validation failure."

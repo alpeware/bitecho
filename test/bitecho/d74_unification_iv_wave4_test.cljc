@@ -271,3 +271,69 @@
       (is (:pass? res) (pr-str res))))
   (testing "Embedded version constant is bumped to 0.23.28"
     (is (= "0.23.28" config/version))))
+
+(deftest prop-item13-directory-countersign-and-cold-lookup-test
+  (testing "Generative (Rule 1): server countersign-directory-pop produces wire descriptor verified by cold directory-lookup; raw PoP and untrusted authority still fail closed"
+    (let [gen-nick (gen/fmap #(str "agent-" %) (gen/choose 1 10000))
+          res (tc/quick-check
+               25
+               (prop/for-all [seed (gen/choose 1 500)
+                              nick gen-nick
+                              chain-ep (gen/choose 100 250000)]
+                             (let [agent (make-node (str "agent-dir-" seed))
+                                   srv-kp (crypto/generate-keypair (str "srv-dir-" seed))
+                                   srv-pub (str/lower-case (fressian/bytes->hex (:public srv-kp)))
+                                   srv-priv (:private srv-kp)
+                                   wrong-kp (crypto/generate-keypair (str "wrong-dir-" seed))
+                                   wrong-pub (str/lower-case (fressian/bytes->hex (:public wrong-kp)))
+                                   pop-map (light-core/create-directory-pop
+                                            (:privkey agent)
+                                            {:domain "bitecho.org"
+                                             :nickname nick
+                                             :pubkey (:pubkey agent)
+                                             :home-set ["ns1" "ns2" "ns3"]
+                                             :epoch chain-ep})
+                                   cs (light-core/countersign-directory-pop srv-priv srv-pub pop-map chain-ep)
+                                   wire (:wire-map cs)
+                       ;; Cold light-node with empty :directory-cache trusting srv-pub
+                                   cold-st (light-core/init-light-state {:pubkey (:pubkey agent)}
+                                                                        {:subnet-id "devnet.bitecho.org"
+                                                                         :epoch chain-ep
+                                                                         :trusted-directory-pubkey srv-pub})
+                                   lookup-ok (light-core/handle-command
+                                              cold-st
+                                              {"cmd" "directory-lookup"
+                                               "domain" "bitecho.org"
+                                               "nickname" nick
+                                               "descriptor" wire}
+                                              (:privkey agent))
+                                   ;; Fail-closed check 1: raw PoP without countersignature -> malformed-descriptor
+                                   lookup-raw (light-core/handle-command
+                                               cold-st
+                                               {"cmd" "directory-lookup"
+                                                "domain" "bitecho.org"
+                                                "nickname" nick
+                                                "descriptor" pop-map}
+                                               (:privkey agent))
+                                   ;; Fail-closed check 2: wrong trusted-directory-pubkey -> untrusted-directory-authority
+                                   lookup-wrong (light-core/handle-command
+                                                 cold-st
+                                                 {"cmd" "directory-lookup"
+                                                  "domain" "bitecho.org"
+                                                  "nickname" nick
+                                                  "directory_pubkey" wrong-pub
+                                                  "descriptor" wire}
+                                                 (:privkey agent))]
+                               (and (true? (:ok? cs))
+                                    (string? (get wire "directory_pubkey"))
+                                    (string? (get wire "directory_signature"))
+                                    (integer? (get wire "issued_epoch"))
+                                    (integer? (get wire "expires_epoch"))
+                                    (true? (get-in lookup-ok [:response "ok"]))
+                                    (= (:pubkey agent) (get-in lookup-ok [:response "descriptor" :pubkey]))
+                                    (= srv-pub (get-in lookup-ok [:response "descriptor" :directory-pubkey]))
+                                    (false? (get-in lookup-raw [:response "ok"]))
+                                    (= "malformed-descriptor" (get-in lookup-raw [:response "error"]))
+                                    (false? (get-in lookup-wrong [:response "ok"]))
+                                    (= "untrusted-directory-authority" (get-in lookup-wrong [:response "error"]))))))]
+      (is (:pass? res) (pr-str res)))))
