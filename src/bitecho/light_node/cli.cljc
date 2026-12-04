@@ -536,7 +536,33 @@
     :flags [{:key "dac_id" :flags ["--dac-id"] :type :string}]}
    "spend-dac-list"
    {:cmd "spend-dac-list"
-    :flags []}})
+    :flags []}
+   "storage-put"
+   {:cmd "storage-put"
+    :flags [{:key "subnet_id"  :flags ["--subnet-id" "--subnet"] :type :string}
+            {:key "slot"       :flags ["--slot-id" "--slot"] :type :string :also-keys ["slot_id"]}
+            {:key "data"       :flags ["--data"] :type :string}
+            {:key "text"       :flags ["--text" "--message"] :type :string}
+            {:key "file"       :flags ["--file"] :type :string}
+            {:key "data_hex"   :flags ["--data-hex"] :type :string}
+            {:key "seq"        :flags ["--seq"] :type :long}
+            {:key "min_seq"    :flags ["--min-seq"] :type :long}
+            {:key "mode"       :flags ["--mode"] :type :string}
+            {:key "burn"       :flags ["--burn"] :type :long}
+            {:key "local_only" :flags ["--local-only"] :type :bool}]}
+   "directory-register"
+   {:cmd "directory-register"
+    :flags [{:key "nickname" :flags ["--nickname" "--name"] :type :string}
+            {:key "domain"   :flags ["--domain"] :type :string}]}
+   "capability-publish"
+   {:cmd "capability-publish"
+    :flags [{:key "subnet_id"       :flags ["--subnet-id" "--subnet"] :type :string}
+            {:key "capability_id"   :flags ["--capability-id"] :type :string}
+            {:key "capability_type" :flags ["--capability-type"] :type :string}
+            {:key "price_echo"      :flags ["--price-echo"] :type :long}
+            {:key "burn_floor"      :flags ["--burn-floor"] :type :long}
+            {:key "burn"            :flags ["--burn"] :type :long}
+            {:key "seq"             :flags ["--seq"] :type :long}]}})
 
 (defn build-cmd-map-from-spec
   "Pure spec-driven CLI argument mapper (`BIP-037` Wave 2 #2). Converts `tokens` into a

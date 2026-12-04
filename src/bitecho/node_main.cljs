@@ -2636,6 +2636,36 @@
                     :error (or (when (map? parsed) (get parsed "error")) "directory-register-failed")
                     :body (:body resp)})))))))))
 
+(defn execute-planned-effects-async!
+  "BIP-037 Wave 2 #1/#2 (Node.js): Single mechanical effect runner over pure
+   `light-core/plan-command-effects`. Unconditionally forwards `:net/send-envelopes`
+   (when `send-envs-fn` is supplied), executes `:http/replicate-pointer` and
+   `:http/post-directory`, and commits outcomes via pure `commit-*-outcome` reducers."
+  [state-atom eff-domain-verb cmd-map res relay-url send-envs-fn done-cb]
+  (let [effects (light-core/plan-command-effects @state-atom eff-domain-verb cmd-map res)
+        net-eff (first (filter #(= :net/send-envelopes (:effect %)) effects))
+        rep-eff (first (filter #(= :http/replicate-pointer (:effect %)) effects))
+        dir-eff (first (filter #(= :http/post-directory (:effect %)) effects))]
+    (when (and send-envs-fn net-eff (seq (:envelopes net-eff)))
+      (send-envs-fn (:envelopes net-eff)))
+    (cond
+      rep-eff
+      (replicate-published-pointer-async!
+       state-atom eff-domain-verb res relay-url
+       (fn [outcome]
+         (done-cb (if (:skipped? outcome)
+                    res
+                    (light-core/commit-pointer-replication-outcome @state-atom res outcome)))))
+
+      dir-eff
+      (post-directory-register-async!
+       dir-eff relay-url
+       (fn [outcome]
+         (done-cb (light-core/commit-directory-register-outcome @state-atom res outcome))))
+
+      :else
+      (done-cb res))))
+
 (defn migrate-legacy-state-file!
   "BIP-025 §2.4 (V2, A1, A2): Crash-safe, idempotent extract-before-compact migration of legacy
    bloated `state.fressian` into `<state-dir>/cache/blobs/<2>/<cid>` + `<state-dir>/cache/index.fressian`."
@@ -5584,54 +5614,29 @@
                        (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
                      (finish-resp! res)))))
 
-              (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb)
+              (contains? #{"anchor-subnet" "capability-publish" "directory-register"} eff-domain-verb)
               (let [art-relay (or (get cmd-map "relay_url")
                                   (get cmd-map "relay-url")
                                   (:relay-url cmd-map)
                                   relay-url)
-                    res (light-core/process-jsonl-line @state-atom effective-line (:privkey-bytes identity))
-                    live-envs (vec (or (:net-envelopes res) []))]
+                    res (light-core/process-jsonl-line @state-atom effective-line (:privkey-bytes identity))]
                 (when (:state res)
                   (reset! state-atom (:state res))
                   (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
-                ;; BIP-037 Wave 2 #1: Unconditionally forward (:net-envelopes res)
-                (when (seq live-envs)
-                  (send-routed-envelopes! live-envs
-                                          (when (connection-live? @conn-atom @state-atom) (:send-fn @conn-atom))
-                                          p2p-peers-atom
-                                          ingress-peers-atom
-                                          state-atom
-                                          (:pubkey identity)))
-                (replicate-published-pointer-async!
-                 state-atom eff-domain-verb res art-relay
-                 (fn [outcome]
-                   (let [committed (if (:skipped? outcome)
-                                     res
-                                     (light-core/commit-pointer-replication-outcome @state-atom res outcome))]
-                     (when (:state committed)
-                       (reset! state-atom (:state committed))
-                       (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
-                     (finish-resp! committed)))))
-
-              (= "directory-register" eff-domain-verb)
-              (let [dir-relay (or (get cmd-map "relay_url")
-                                  (get cmd-map "relay-url")
-                                  (:relay-url cmd-map)
-                                  relay-url)
-                    res (light-core/process-jsonl-line @state-atom effective-line (:privkey-bytes identity))
-                    dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects res)))]
-                (when (:state res)
-                  (reset! state-atom (:state res)))
-                (if (and dir-eff (true? (get-in res [:response "ok"])))
-                  (post-directory-register-async!
-                   dir-eff dir-relay
-                   (fn [outcome]
-                     (let [committed (light-core/commit-directory-register-outcome @state-atom res outcome)]
-                       (when (:state committed)
-                         (reset! state-atom (:state committed))
-                         (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
-                       (finish-resp! committed))))
-                  (finish-resp! res)))
+                (execute-planned-effects-async!
+                 state-atom eff-domain-verb cmd-map res art-relay
+                 (fn [envs]
+                   (send-routed-envelopes! envs
+                                           (when (connection-live? @conn-atom @state-atom) (:send-fn @conn-atom))
+                                           p2p-peers-atom
+                                           ingress-peers-atom
+                                           state-atom
+                                           (:pubkey identity)))
+                 (fn [committed]
+                   (when (:state committed)
+                     (reset! state-atom (:state committed))
+                     (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
+                   (finish-resp! committed))))
 
               :else
               (let [st-before @state-atom
@@ -7708,46 +7713,20 @@
                                                    (emit-json-line! (:response res))
                                                    (.exit js/process (if (true? (get (:response res) "ok")) 0 1))))))
 
-                                            (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb)
+                                            (contains? #{"anchor-subnet" "capability-publish" "directory-register"} eff-domain-verb)
                                             (let [art-relay (or (get cmd-map "relay_url")
                                                                 (get cmd-map "relay-url")
                                                                 (:relay-url cmd-map)
                                                                 effective-relay-url)
                                                   res (light-core/handle-command @state-atom cmd-map (:privkey-bytes identity))]
                                               (when (:state res) (reset! state-atom (:state res)))
-                                              (when state-file (save-light-state! state-file @state-atom))
-                                              (replicate-published-pointer-async!
-                                               state-atom eff-domain-verb res art-relay
-                                               (fn [outcome]
-                                                 (let [committed (if (:skipped? outcome)
-                                                                   res
-                                                                   (light-core/commit-pointer-replication-outcome @state-atom res outcome))]
-                                                   (when (:state committed) (reset! state-atom (:state committed)))
-                                                   (when state-file (save-light-state! state-file @state-atom))
-                                                   (emit-json-line! (:response committed))
-                                                   (.exit js/process (if (true? (get (:response committed) "ok")) 0 1))))))
-
-                                            (= "directory-register" eff-domain-verb)
-                                            (let [dir-relay (or (get cmd-map "relay_url")
-                                                                (get cmd-map "relay-url")
-                                                                (:relay-url cmd-map)
-                                                                effective-relay-url)
-                                                  res (light-core/handle-command @state-atom cmd-map (:privkey-bytes identity))
-                                                  dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects res)))]
-                                              (when (:state res) (reset! state-atom (:state res)))
-                                              (if (and dir-eff (true? (get-in res [:response "ok"])))
-                                                (post-directory-register-async!
-                                                 dir-eff dir-relay
-                                                 (fn [outcome]
-                                                   (let [committed (light-core/commit-directory-register-outcome @state-atom res outcome)]
-                                                     (when (:state committed) (reset! state-atom (:state committed)))
-                                                     (when state-file (save-light-state! state-file @state-atom))
-                                                     (emit-json-line! (:response committed))
-                                                     (.exit js/process (if (true? (get (:response committed) "ok")) 0 1)))))
-                                                (do
-                                                  (when state-file (save-light-state! state-file @state-atom))
-                                                  (emit-json-line! (:response res))
-                                                  (.exit js/process (if (true? (get (:response res) "ok")) 0 1)))))
+                                              (execute-planned-effects-async!
+                                               state-atom eff-domain-verb cmd-map res art-relay nil
+                                               (fn [committed]
+                                                 (when (:state committed) (reset! state-atom (:state committed)))
+                                                 (when state-file (save-light-state! state-file @state-atom))
+                                                 (emit-json-line! (:response committed))
+                                                 (.exit js/process (if (true? (get (:response committed) "ok")) 0 1)))))
 
                                             :else
                                             (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)

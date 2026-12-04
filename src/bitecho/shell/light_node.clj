@@ -290,49 +290,9 @@
        (relay/normalize-relay-base-url candidate)))))
 
 (defn extract-subverb-and-args
-  "Extracts the subverb and remaining arguments, allowing global flags like
-   --state-dir <path> or --control-port <port> to appear before or after the subverb."
+  "Delegates to shared pure `.cljc` `bitecho.light-node.cli/extract-subverb-and-args` (`BIP-037` Wave 2 #2)."
   [tokens]
-  (let [pre-verb-valued-flags #{"--state-dir" "--control-port" "--bootstrap" "--relay-url"
-                                "--subnet-id" "--subnet" "--subscribe-subnets" "--subnets"
-                                "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
-                                "--cmd-file" "--events-out" "--session-id" "--session"
-                                "--min-seq" "--min-broadcast-seq" "--after-ts" "--min-balance"
-                                "--ingress-tcp-port" "--p2p-udp-port" "--stun-servers"
-                                "--trusted-dac-anchors" "--trusted-deploy-authorities" "--turn-server" "--turn-username"
-                                "--turn-password" "--turn-realm" "--sync-interval-ms"
-                                "--price" "--price-max" "--burn" "--to" "--from"
-                                "--callee" "--peer" "--receiver" "--recipient"
-                                "--amount" "--text" "--message" "--payload-hex"
-                                "--wait-open-ms" "--until-event"
-                                "--path" "--cid" "--file" "--out" "--out-file" "--hex" "--seq" "--authority" "--prefix"
-                                "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms"
-                                "--cold-root-recovery-cid"
-                                "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
-                                "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
-                                "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"}
-        runner-valued-flags #{"--state-dir" "--control-port" "--bootstrap"}]
-    (loop [rem (vec tokens)]
-      (if (empty? rem)
-        {:subverb nil :subargs []}
-        (let [tok (first rem)]
-          (if (contains? pre-verb-valued-flags tok)
-            (recur (vec (drop 2 rem)))
-            (if (str/starts-with? tok "--")
-              (recur (vec (rest rem)))
-              ;; Found the subverb
-              (let [subverb tok
-                    rest-tokens (vec (rest rem))
-                    cleaned-subargs (loop [in rest-tokens
-                                           out []]
-                                      (if (empty? in)
-                                        out
-                                        (let [t (first in)]
-                                          (if (contains? runner-valued-flags t)
-                                            (recur (vec (drop 2 in)) out)
-                                            (recur (vec (rest in)) (conj out t))))))]
-                {:subverb subverb
-                 :subargs cleaned-subargs}))))))))
+  (cli/extract-subverb-and-args tokens))
 
 (defn parse-light-node-args
   "Parses light-node command line arguments into an options map."
@@ -1097,14 +1057,15 @@
             @state-atom)))))
 
 (defn replicate-published-pointer!
-  "D2 (JVM): Replicates a locally published `anchor-subnet` or `capability-publish`
-   signed pointer + blob to `POST /artifact/v1/blob` and `POST /artifact/v1/pointer`
-   on `relay-url`, counting any failure in `:diagnostics` (Rule 5)."
+  "D2 / BIP-037 Wave 2 #1 (JVM): Replicates a locally published `anchor-subnet` or
+   `capability-publish` signed pointer + blob to `POST /artifact/v1/blob` and
+   `POST /artifact/v1/pointer` on `relay-url`, returning explicit `{:ok? bool :status int :stage kw}`."
   [state-atom eff-verb res relay-url]
   (let [pub-art (light-core/extract-publishable-pointer-artifact @state-atom eff-verb res)
         base (when (and (string? relay-url) (not (str/blank? relay-url)))
                (str/replace (str/trim relay-url) #"/+$" ""))]
-    (when (and pub-art base)
+    (if-not (and pub-art base)
+      {:ok? true :skipped? true}
       (try
         (let [^bytes bs (:blob-bytes pub-art)
               b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob")))
@@ -1114,17 +1075,65 @@
                         (.build))
               b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofString))]
           (if-not (<= 200 (.statusCode b-resp) 299)
-            (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+            {:ok? false :status (.statusCode b-resp) :stage :put-blob :body (.body b-resp)}
             (let [p-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/pointer")))
                             (.timeout (Duration/ofMillis 15000))
                             (.header "Content-Type" "application/edn")
                             (.POST (HttpRequest$BodyPublishers/ofString (pr-str (:pointer pub-art))))
                             (.build))
                   p-resp (.send ^HttpClient @shared-http11-client p-req (HttpResponse$BodyHandlers/ofString))]
-              (when-not (<= 200 (.statusCode p-resp) 299)
-                (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))))))
-        (catch Exception _
-          (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0)))))))
+              (if-not (<= 200 (.statusCode p-resp) 299)
+                {:ok? false :status (.statusCode p-resp) :stage :publish-pointer :body (.body p-resp)}
+                {:ok? true :status (.statusCode p-resp) :stage :publish-pointer}))))
+        (catch Exception e
+          {:ok? false :stage :put-blob :body (.getMessage e)})))))
+
+(defn post-directory-register!
+  "BIP-037 Wave 3 F4 (JVM): Executes `:http/post-directory` against `POST /directory/v1/<domain>/<nickname>`."
+  [eff relay-url]
+  (let [base (when (and (string? relay-url) (not (str/blank? relay-url)))
+               (str/replace (str/trim relay-url) #"/+$" ""))
+        path (or (:path eff) (str "/directory/v1/" (:domain eff) "/" (:nickname eff)))
+        pop-map (:pop eff)]
+    (if-not (and base pop-map)
+      {:ok? false :error "missing-relay-url-or-pop"}
+      (try
+        (let [req (-> (HttpRequest/newBuilder (URI/create (str base path)))
+                      (.timeout (Duration/ofMillis 15000))
+                      (.header "Content-Type" "application/json")
+                      (.POST (HttpRequest$BodyPublishers/ofString (json/write-str {"pop" pop-map})))
+                      (.build))
+              resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString))
+              status (.statusCode resp)
+              parsed (try (json/read-str (.body resp)) (catch Exception _ nil))]
+          (if (<= 200 status 299)
+            {:ok? true :status status :descriptor (when (map? parsed) (or (get parsed "descriptor") (:descriptor parsed)))}
+            {:ok? false :status status :error (or (when (map? parsed) (get parsed "error")) "directory-register-failed")}))
+        (catch Exception e
+          {:ok? false :error (.getMessage e)})))))
+
+(defn execute-planned-effects!
+  "BIP-037 Wave 2 #1/#2 (JVM): Mechanical effect runner over pure `light-core/plan-command-effects`."
+  [state-atom eff-domain-verb cmd-map res relay-url]
+  (let [effects (light-core/plan-command-effects @state-atom eff-domain-verb cmd-map res)
+        rep-eff (first (filter #(= :http/replicate-pointer (:effect %)) effects))
+        dir-eff (first (filter #(= :http/post-directory (:effect %)) effects))]
+    (cond
+      rep-eff
+      (let [outcome (replicate-published-pointer! state-atom eff-domain-verb res relay-url)]
+        (if (:skipped? outcome)
+          res
+          (let [committed (light-core/commit-pointer-replication-outcome @state-atom res outcome)]
+            (when (:state committed) (reset! state-atom (:state committed)))
+            (merge res committed))))
+
+      dir-eff
+      (let [outcome (post-directory-register! dir-eff relay-url)
+            committed (light-core/commit-directory-register-outcome @state-atom res outcome)]
+        (when (:state committed) (reset! state-atom (:state committed)))
+        (merge res committed))
+
+      :else res)))
 
 (defn load-or-rebuild-cache-index!
   "BIP-025 §2.2 (Axiom A2): Loads `<state-dir>/cache/index.fressian` or, if missing/corrupt,
@@ -4033,7 +4042,7 @@
                                                                         state-atom eff-domain-verb effective-map-with-now
                                                                         art-relay-urls)
 
-                                         (contains? #{"verify-subnet-anchor" "capability-resolve"} eff-domain-verb)
+                                         (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list"} eff-domain-verb)
                                          (hydrate-pointer-readthrough! state-atom eff-domain-verb effective-map-with-now art-relay-urls)
 
                                          :else
@@ -4057,12 +4066,12 @@
                                              (:relay-url effective-map)
                                              relay-url)]
                       (post-artifact-to-relay! art-relay eff-domain-verb (:response res))))
-                _ (when (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb)
-                    (when-let [art-relay (or (get effective-map "relay_url")
-                                             (get effective-map "relay-url")
-                                             (:relay-url effective-map)
-                                             relay-url)]
-                      (replicate-published-pointer! state-atom eff-domain-verb res art-relay)))
+                res (if-let [art-relay (or (get effective-map "relay_url")
+                                           (get effective-map "relay-url")
+                                           (:relay-url effective-map)
+                                           relay-url)]
+                      (execute-planned-effects! state-atom eff-domain-verb effective-map res art-relay)
+                      res)
                 finish-resp! (fn [resp]
                                (if (and (contains? #{"offer" "rendezvous-offer"} verb) (pos? wait-ms))
                                  (let [sid (or (get resp "session_id") (get resp "session-id") (get resp :session-id) (get-in res [:response "session_id"]))]
