@@ -134,6 +134,7 @@ Three OS-level verbs are explicitly unsupported in-browser and fail closed with 
 
 ---
 
-## 9. Delegated Capabilities, Relay-Only Sync & Diagnostics (`BIP-026`, `BIP-033`)
+## 9. Delegated Capabilities, Relay-Only Sync & Diagnostics (`BIP-026`, `BIP-033`, `BIP-035`)
 - **Delegated Agent Capabilities & Anchor/Pointer Files (`BIP-026`):** Supports `--dac`, `--dac-file`, `--revocation`, `--revocation-file`, `--dac-id`, `--agent-pubkey`, `--revoked-epoch`, `--anchor-pubkey`, `--pointer-file`, `--blob-file`, and `--anchor-file` for off-chain/on-chain capability delegation, revocation, and offline anchor/pointer verification.
 - **Relay-Only Sync & Fleet Diagnostics (`BIP-033`):** Pass `--relay-only` (auto-detected under `--transport connect` / `http-relay`) to skip direct UDP/TCP in-band chain-state fallback and fail over across `ns1 -> ns2 -> ns3` HTTPS relays. `ctl status` surfaces `auto_update`, non-sticky `transport_healthy`, coherent `peers.p2p_open_count` / `peers.session_open_count`, monotonic `ctl_latency_ms` / `state_save_latency_ms` (excluding `wait`/`wait-event`), and `off_heap_attribution.gc_attribution_mode`.
+- **Delta Storage Pointers (`BIP-035`, `put` / `storage-put`, `--mode`):** Pass `--mode <reset|swap|auto|full|delta>` (default `full` / `reset` when omitted) to publish compact encrypted `:edn-tree-v1` delta envelopes chained via `bitecho-pointer-v2` (`:pointer/mode :delta`, `:pointer/prev-cid`, `:pointer/anchor-cid`, `:pointer/chain-depth`, max depth `16`). Reconstructs in 1 RTT from warm `:storage-read-cache` or walks backward cold across disk-hydrated chain CIDs (`auto` compacts cleanly on high churn `>= 0.75 * full`, depth `16`, or chain bytes `>= 2.0 * base`).

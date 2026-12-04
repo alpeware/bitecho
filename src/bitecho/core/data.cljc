@@ -10,6 +10,7 @@
    100% pure `.cljc` portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.delta :as delta]
             [bitecho.core.protocol.acme :as acme]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -471,20 +472,30 @@
       h)))
 
 (defn canonical-pointer-map
-  "Produces the canonical Pointer map (without `:pointer/sig`) used for deterministic Fressian signing."
+  "Produces the canonical Pointer map (without `:pointer/sig`) used for deterministic Fressian signing.
+   BIP-035: Keeps `:full` (`reset!`) maps byte-identical to v1 (`0` extra keys);
+   `:delta` (`swap!`) pointers include `:pointer/mode :delta`, `:pointer/prev-cid`,
+   `:pointer/anchor-cid`, and `:pointer/chain-depth`."
   [pointer]
   (let [auth (normalize-hex (:pointer/authority pointer))
         sub (str (:pointer/subnet pointer))
         path (str (:pointer/path pointer))
         seq-num (long (:pointer/seq pointer 0))
         target (when-let [t (:pointer/target pointer)] (normalize-hex t))
-        proof (or (:pointer/proof pointer) {:proof/type :self})]
+        proof (or (:pointer/proof pointer) {:proof/type :self})
+        raw-mode (:pointer/mode pointer)
+        delta? (or (= raw-mode :delta) (= (str raw-mode) "delta"))]
     (cond-> {:pointer/authority auth
              :pointer/subnet sub
              :pointer/path path
              :pointer/seq seq-num
              :pointer/target target
              :pointer/proof proof}
+      delta?
+      (assoc :pointer/mode :delta
+             :pointer/prev-cid (normalize-hex (:pointer/prev-cid pointer))
+             :pointer/anchor-cid (normalize-hex (:pointer/anchor-cid pointer))
+             :pointer/chain-depth (long (or (:pointer/chain-depth pointer) 0)))
       (some? (:pointer/leader-term pointer))
       (assoc :pointer/leader-term (long (:pointer/leader-term pointer)))
       (some? (:pointer/expires pointer))
@@ -495,9 +506,15 @@
       (assoc :pointer/expires-epoch (long (:pointer/expires-epoch pointer))))))
 
 (defn canonical-pointer-signing-payload
-  "Returns the domain-separated canonical structure signed by `:pointer/authority`."
+  "Returns the domain-separated canonical structure signed by `:pointer/authority`.
+   Uses `\"bitecho-pointer-v1\"` for standard `:full` moves and `\"bitecho-pointer-v2\"`
+   for BIP-035 `:delta` (`swap!`) moves so legacy v1 validators fail closed."
   [pointer]
-  ["bitecho-pointer-v1" (canonical-pointer-map pointer)])
+  (let [canon (canonical-pointer-map pointer)
+        tag (if (= :delta (:pointer/mode canon))
+              "bitecho-pointer-v2"
+              "bitecho-pointer-v1")]
+    [tag canon]))
 
 (defn sign-pointer
   "Signs `pointer` with `authority-privkey` over its canonical Fressian payload."
@@ -1049,77 +1066,102 @@
       (str/starts-with? path "acme/challenge/") acme-pointer-skew-ms
       :else default-pointer-skew-ms)))
 
+(defn- cid64-hex?
+  [s]
+  (boolean (and (string? s)
+                (= 64 (count s))
+                (re-matches #"[0-9a-f]{64}" (str/lower-case s)))))
+
 (defn verify-pointer
   "Purely verifies a Pointer's structure, subnet match, path-prefix ACL, Ed25519 authority signature,
-   expiry window (with per-type skew tolerance), and typed proof.
+   expiry window (with per-type skew tolerance), BIP-035 `:delta` invariants, and typed proof.
    Returns `{:ok? true :pointer canon-ptr}` or `{:ok? false :error <kw>}`."
   ([pointer]
    (verify-pointer pointer nil))
   ([pointer ctx]
-   (if-not (and (map? pointer)
-                (string? (:pointer/authority pointer))
-                (not (str/blank? (:pointer/authority pointer)))
-                (string? (:pointer/subnet pointer))
-                (not (str/blank? (:pointer/subnet pointer)))
-                (string? (:pointer/path pointer))
-                (not (str/blank? (:pointer/path pointer)))
-                (integer? (:pointer/seq pointer))
-                (pos? (long (:pointer/seq pointer)))
-                (string? (:pointer/sig pointer))
-                (not (str/blank? (:pointer/sig pointer))))
-     {:ok? false :error :malformed-pointer}
-     (let [expected-subnet (:subnet ctx)
-           hosted-subnets (:hosted-subnets ctx)
-           ptr-subnet (str (:pointer/subnet pointer))
-           subnet-ok? (or (nil? expected-subnet)
-                          (= (str expected-subnet) ptr-subnet)
-                          (and (set? hosted-subnets)
-                               (contains? hosted-subnets ptr-subnet)))]
-       (if-not subnet-ok?
-         {:ok? false :error :pointer-subnet-mismatch}
-         (let [expires (:pointer/expires pointer)
-               expires-epoch (:pointer/expires-epoch pointer)
-               now-ms (:now-ms ctx)
-               current-epoch (:current-epoch ctx)
-               skew-ms (pointer-skew-tolerance-ms pointer ctx)
-               ms-expired? (and (some? expires) (some? now-ms)
-                                (>= (long now-ms) (+ (long expires) skew-ms)))
-               epoch-expired? (and (some? expires-epoch) (some? current-epoch)
-                                   (>= (long current-epoch) (long expires-epoch)))
-               prev-ptr (:prev-pointer ctx)
-               seq-regressed? (and (map? prev-ptr)
-                                   (<= (long (:pointer/seq pointer))
-                                       (long (:pointer/seq prev-ptr 0))))]
-           (cond
-             (or ms-expired? epoch-expired?)
-             {:ok? false :error :pointer-expired}
+   (let [raw-mode (:pointer/mode pointer)
+         delta? (and (some? raw-mode) (or (= raw-mode :delta) (= (str raw-mode) "delta")))
+         depth (when delta? (:pointer/chain-depth pointer))]
+     (cond
+       (not (and (map? pointer)
+                 (string? (:pointer/authority pointer))
+                 (not (str/blank? (:pointer/authority pointer)))
+                 (string? (:pointer/subnet pointer))
+                 (not (str/blank? (:pointer/subnet pointer)))
+                 (string? (:pointer/path pointer))
+                 (not (str/blank? (:pointer/path pointer)))
+                 (integer? (:pointer/seq pointer))
+                 (pos? (long (:pointer/seq pointer)))
+                 (string? (:pointer/sig pointer))
+                 (not (str/blank? (:pointer/sig pointer)))))
+       {:ok? false :error :malformed-pointer}
 
-             seq-regressed?
-             {:ok? false :error :non-monotonic-pointer-seq}
+       (and delta?
+            (integer? depth)
+            (> (long depth) (long delta/max-delta-depth)))
+       {:ok? false :error :delta-depth-exceeded}
 
-             :else
-             (let [dir-path? (str/starts-with? (str (:pointer/path pointer)) "dir/")
-                   acl-res (cond
-                             (and (nil? ctx) (not dir-path?))
-                             {:ok? true :principal-type :self-path-owner}
+       (and delta?
+            (not (and (cid64-hex? (:pointer/target pointer))
+                      (cid64-hex? (:pointer/prev-cid pointer))
+                      (cid64-hex? (:pointer/anchor-cid pointer))
+                      (integer? depth)
+                      (<= 1 (long depth) (long delta/max-delta-depth)))))
+       {:ok? false :error :malformed-pointer}
 
-                             (or (nil? ctx) (empty? (:path-acl ctx)))
-                             {:ok? false :error :missing-path-acl}
+       :else
+       (let [expected-subnet (:subnet ctx)
+             hosted-subnets (:hosted-subnets ctx)
+             ptr-subnet (str (:pointer/subnet pointer))
+             subnet-ok? (or (nil? expected-subnet)
+                            (= (str expected-subnet) ptr-subnet)
+                            (and (set? hosted-subnets)
+                                 (contains? hosted-subnets ptr-subnet)))]
+         (if-not subnet-ok?
+           {:ok? false :error :pointer-subnet-mismatch}
+           (let [expires (:pointer/expires pointer)
+                 expires-epoch (:pointer/expires-epoch pointer)
+                 now-ms (:now-ms ctx)
+                 current-epoch (:current-epoch ctx)
+                 skew-ms (pointer-skew-tolerance-ms pointer ctx)
+                 ms-expired? (and (some? expires) (some? now-ms)
+                                  (>= (long now-ms) (+ (long expires) skew-ms)))
+                 epoch-expired? (and (some? expires-epoch) (some? current-epoch)
+                                     (>= (long current-epoch) (long expires-epoch)))
+                 prev-ptr (:prev-pointer ctx)
+                 seq-regressed? (and (map? prev-ptr)
+                                     (<= (long (:pointer/seq pointer))
+                                         (long (:pointer/seq prev-ptr 0))))]
+             (cond
+               (or ms-expired? epoch-expired?)
+               {:ok? false :error :pointer-expired}
 
-                             :else
-                             (authorize-path-acl pointer ctx))]
-               (if-not (:ok? acl-res)
-                 acl-res
-                 (let [canon (canonical-pointer-map pointer)
-                       payload (canonical-pointer-signing-payload canon)
-                       auth (:pointer/authority canon)
-                       sig (:pointer/sig pointer)]
-                   (if-not (crypto/verify-with-fallback auth payload sig)
-                     {:ok? false :error :invalid-pointer-signature}
-                     (let [proof-res (verify-pointer-proof canon acl-res ctx)]
-                       (if-not (:ok? proof-res)
-                         proof-res
-                         {:ok? true :pointer (assoc canon :pointer/sig (normalize-hex sig))})))))))))))))
+               seq-regressed?
+               {:ok? false :error :non-monotonic-pointer-seq}
+
+               :else
+               (let [dir-path? (str/starts-with? (str (:pointer/path pointer)) "dir/")
+                     acl-res (cond
+                               (and (nil? ctx) (not dir-path?))
+                               {:ok? true :principal-type :self-path-owner}
+
+                               (or (nil? ctx) (empty? (:path-acl ctx)))
+                               {:ok? false :error :missing-path-acl}
+
+                               :else
+                               (authorize-path-acl pointer ctx))]
+                 (if-not (:ok? acl-res)
+                   acl-res
+                   (let [canon (canonical-pointer-map pointer)
+                         payload (canonical-pointer-signing-payload canon)
+                         auth (:pointer/authority canon)
+                         sig (:pointer/sig pointer)]
+                     (if-not (crypto/verify-with-fallback auth payload sig)
+                       {:ok? false :error :invalid-pointer-signature}
+                       (let [proof-res (verify-pointer-proof canon acl-res ctx)]
+                         (if-not (:ok? proof-res)
+                           proof-res
+                           {:ok? true :pointer (assoc canon :pointer/sig (normalize-hex sig))}))))))))))))))
 
 ;; =============================================================================
 ;; 3. Combined Pure Data State (Blobs + Pointers Table)
@@ -1154,11 +1196,15 @@
   "Verifies and applies a Pointer to `state` keyed by `[subnet path]`:
    - Invalid/unauthorized/expired -> fails closed with counted `:diagnose` effect (Rule 5).
    - Lower or equal `(leader-term, seq)` (or lower zone `:serial` on `:zone` proofs) -> idempotent stale no-op.
-   - Strictly newer -> replaces previous entry, unpins old target Blob CID (if any), and pins new target CID
-     (or leaves unpinned when `:pointer/target` is `nil` tombstone)."
+   - BIP-035 `:delta` (`swap!`): verifies optimistic CAS `:pointer/prev-cid == (:pointer/target existing)`,
+     authority match, `:full` anchor continuity (`depth 1`) / uniform `:anchor-cid` & monotonic depth (`depth > 1`),
+     and keeps `[:pointer-chains [subnet path]]` pinned (`B_0, D_1..D_k`).
+   - `:full` (`reset!`) / tombstone: unpins all obsolete CIDs in `[:pointer-chains [subnet path]]`
+     (or `old-target`) and pins new target CID."
   [state pointer ctx]
-  (let [full-ctx (cond-> (or ctx {})
-                   (nil? (:blobs ctx)) (assoc :blobs (:blobs state)))
+  (let [full-ctx (when (some? ctx)
+                   (cond-> ctx
+                     (nil? (:blobs ctx)) (assoc :blobs (:blobs state))))
         v-res (verify-pointer pointer full-ctx)]
     (if-not (:ok? v-res)
       (let [err (:error v-res)
@@ -1187,16 +1233,76 @@
            :effects []}
           (let [old-target (:pointer/target existing)
                 new-target (:pointer/target valid-ptr)
-                blobs1 (if old-target
-                         (unpin-blob (:blobs state) old-target)
-                         (:blobs state))
-                blobs2 (if new-target
-                         (pin-blob blobs1 new-target)
-                         blobs1)
-                st' (-> state
-                        (assoc :blobs blobs2)
-                        (assoc-in [:pointers k] valid-ptr))]
-            {:ok? true :applied? true :pointer valid-ptr :state st' :effects []}))))))
+                delta? (= :delta (:pointer/mode valid-ptr))]
+            (if delta?
+              (let [depth (long (or (:pointer/chain-depth valid-ptr) 0))
+                    prev-cid (:pointer/prev-cid valid-ptr)
+                    anchor-cid (:pointer/anchor-cid valid-ptr)
+                    prev-mode (when existing (if (= :delta (:pointer/mode existing)) :delta :full))
+                    prev-chain (vec (or (get-in state [:pointer-chains k])
+                                        (when old-target [old-target])
+                                        []))
+                    delta-err
+                    (cond
+                      (or (nil? existing) (nil? old-target))
+                      :delta-prev-mismatch
+
+                      (not= (:pointer/authority valid-ptr) (:pointer/authority existing))
+                      :delta-authority-mismatch
+
+                      (not= prev-cid old-target)
+                      :delta-prev-mismatch
+
+                      (and new-target (some #{new-target} prev-chain))
+                      :delta-cycle-detected
+
+                      (> depth (long delta/max-delta-depth))
+                      :delta-depth-exceeded
+
+                      (== depth 1)
+                      (cond
+                        (= :delta prev-mode) :delta-anchor-not-full
+                        (not= prev-cid anchor-cid) :delta-anchor-mismatch
+                        :else nil)
+
+                      :else
+                      (cond
+                        (not= :delta prev-mode) :delta-depth-mismatch
+                        (not= depth (inc (long (or (:pointer/chain-depth existing) 0)))) :delta-depth-mismatch
+                        (not= anchor-cid (:pointer/anchor-cid existing)) :delta-anchor-mismatch
+                        :else nil))]
+                (if delta-err
+                  (let [diag {:effect :diagnose
+                              :reason delta-err
+                              :subnet (:pointer/subnet valid-ptr)
+                              :path (:pointer/path valid-ptr)}
+                        st' (update-in state [:diagnostics :rejected-pointers] (fnil inc 0))]
+                    {:ok? false :applied? false :error delta-err :state st' :effects [diag]})
+                  (let [blobs' (if new-target
+                                 (pin-blob (:blobs state) new-target)
+                                 (:blobs state))
+                        next-chain (if new-target
+                                     (conj prev-chain new-target)
+                                     prev-chain)
+                        st' (-> state
+                                (assoc :blobs blobs')
+                                (assoc-in [:pointers k] valid-ptr)
+                                (assoc-in [:pointer-chains k] next-chain))]
+                    {:ok? true :applied? true :pointer valid-ptr :state st' :effects []})))
+              (let [prev-cids (vec (or (get-in state [:pointer-chains k])
+                                       (when old-target [old-target])
+                                       []))
+                    blobs1 (if new-target
+                             (pin-blob (:blobs state) new-target)
+                             (:blobs state))
+                    blobs2 (reduce (fn [bs cid] (unpin-blob bs cid))
+                                   blobs1
+                                   prev-cids)
+                    st' (-> state
+                            (assoc :blobs blobs2)
+                            (assoc-in [:pointers k] valid-ptr)
+                            (update :pointer-chains dissoc k))]
+                {:ok? true :applied? true :pointer valid-ptr :state st' :effects []}))))))))
 
 (defn pin-checkpoint-descriptors
   "BIP-024 §2.2 item 4: Pins verified genesis/checkpoint descriptor CIDs for `dir/root` and

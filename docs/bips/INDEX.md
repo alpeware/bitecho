@@ -28,6 +28,7 @@ Complete registry of committed Bitecho Improvement Proposals (**BIP-000** throug
 | **BIP-032** | D67-D68 / `v0.23.25` | `:draft` | [`bip-032-p2p-hardening.edn`](bip-032-p2p-hardening.edn) ([Spec](BIP-032.md) `7a3717eb85798a5a77c9c1df5e553bf713261406701bc912b8d555822584b09d`) | `654e39467a40b6e8ac1c793704d04b2d583703380bcab2d6e8a5dee5f2d9f9f8` |
 | **BIP-033** | D70-D71 / `v0.23.25` | `:consented` | [`bip-033-diagnostics-fixit.edn`](bip-033-diagnostics-fixit.edn) ([Spec](BIP-033.md) `3139e233c3a57bb7415d660c664508280ec1f0b9ec6fec080f76fe0a160faa05`) | `cdbb68576f930542b5b7534a04ea3db7ae1d830f11b44069485db0922beec781` |
 | **BIP-034** | D72 / `v0.23.26` | `:consented` | [`bip-034-datalog-read-indexes.edn`](bip-034-datalog-read-indexes.edn) ([Spec](BIP-034.md) `22a8b0e0b263489618a900c3669ec74904ba736df3336b5c8d3abe40ace9aadd`) | `a501db1428ab55dbcfbdd70e21b2ef88da61235d3495e7996fc54b4aa57cad1e` |
+| **BIP-035** | D72 / `v0.23.26` | `:consented` | [`bip-035-delta-storage-pointers.edn`](bip-035-delta-storage-pointers.edn) ([Spec](BIP-035.md) `d5ae6e31145ddf3a83f0736aa3585309977022c0655c57805abf1038c4c385c4`) | `ba79a8e2e194258a531c854039b3acce5b6b3736dc9df977218c884f33298960` |
 
 ## Active Staged Rollouts
 

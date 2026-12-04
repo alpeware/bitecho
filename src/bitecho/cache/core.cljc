@@ -257,6 +257,64 @@
 
         nil))))
 
+(defn resolve-read-chain-cids
+  "BIP-035 + BIP-025 (Pure Sans-IO): Returns ordered vector of missing lowercase 64-hex CIDs
+   needed to satisfy a read (`storage-get` / `artifact-get`). For `:delta` storage chains,
+   returns `[B_0 ... D_k]` (or the suffix after a warm `:storage-read-cache` hit) filtered to
+   CIDs missing from hot memory."
+  [state eff-verb cmd-map]
+  (if-not (and (map? state) (map? cmd-map))
+    []
+    (let [v (str (or eff-verb (get cmd-map "cmd") (:cmd cmd-map) ""))
+          mode-raw (or (get cmd-map "mode") (:mode cmd-map))
+          put-delta? (and (= v "storage-put")
+                          (contains? #{"swap" "delta" "auto"}
+                                     (some-> mode-raw str str/lower-case str/trim)))
+          subnet (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
+                          (:subnet-id cmd-map) (:subnet-id state) "global"))]
+      (if (or (= v "storage-get") put-delta?)
+        (let [slot (str (or (get cmd-map "slot_id") (get cmd-map "slot-id")
+                            (:slot_id cmd-map) (:slot-id cmd-map)
+                            (get cmd-map "slot") (:slot cmd-map) "default"))
+              path (str (or (get cmd-map "path") (:path cmd-map)
+                            (str "storage/" (:pubkey state) "/" slot)))
+              ptr (or (get cmd-map "pointer") (:pointer cmd-map)
+                      (get-in state [:storage-pointers [subnet path]]))
+              target-cid (normalize-cid (:pointer/target ptr))
+              chain-cids (->> (get-in state [:storage-chains [subnet path] :chain-cids] [])
+                              (keep normalize-cid)
+                              vec)
+              cached (get-in state [:storage-read-cache [subnet path]])
+              cached-cid (when (and (map? cached) (contains? cached :data))
+                           (normalize-cid (:cid cached)))
+              ordered (cond
+                        (empty? chain-cids)
+                        (if target-cid [target-cid] [])
+
+                        (and cached-cid (= cached-cid target-cid))
+                        []
+
+                        (and cached-cid (some #{cached-cid} chain-cids))
+                        (let [after-cache (vec (rest (drop-while #(not= % cached-cid) chain-cids)))]
+                          (if (and target-cid (not (some #{target-cid} after-cache)))
+                            (conj after-cache target-cid)
+                            after-cache))
+
+                        :else
+                        (if (and target-cid (not (some #{target-cid} chain-cids)))
+                          (conj chain-cids target-cid)
+                          chain-cids))]
+          (->> ordered
+               distinct
+               (filter (fn [cid]
+                         (and cid
+                              (nil? (get-in state [:storage-blobs cid]))
+                              (nil? (get-in state [:blobs cid])))))
+               vec))
+        (if-let [cid (resolve-read-target-cid state eff-verb cmd-map)]
+          [cid]
+          [])))))
+
 (defn inject-hydrated-blob
   "BIP-025 F7 (Pure Sans-IO): Ephemerally injects a hydrated blob (either a structured blob map
    or raw bytes) under `cid` into `:blobs`, `:storage-blobs`, and `:artifact-blobs` on a transient

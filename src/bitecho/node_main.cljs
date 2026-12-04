@@ -1392,7 +1392,7 @@
                                 "--callee" "--peer" "--receiver" "--recipient"
                                 "--amount" "--text" "--message" "--payload-hex"
                                 "--wait-open-ms" "--until-event"
-                                "--path" "--cid" "--file" "--out" "--out-file" "--hex" "--seq" "--authority" "--prefix"
+                                "--path" "--cid" "--file" "--out" "--out-file" "--hex" "--seq" "--authority" "--prefix" "--mode"
                                 "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms"
                                 "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
                                 "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
@@ -2453,24 +2453,28 @@
             :state (update-in state [:diagnostics :cache-miss] (fnil inc 0))}))))))
 
 (defn maybe-hydrate-state-for-read!
-  "BIP-025 F7: Production read-through hydration wrapper for `storage-get` / `artifact-get`.
-   If the target CID is absent from hot `:blobs`/`:storage-blobs`/`:artifact-blobs`, hydrates
-   it from `<state-dir>/cache/blobs/<2>/<cid>`, updates GDSF hit count (`cache/record-hit`),
-   and ephemerally injects it into the returned transient state map (leaving `state-atom` pruned)."
+  "BIP-025 F7 + BIP-035: Production read-through hydration wrapper for `storage-get` / `artifact-get`.
+   If target/ancestor CIDs are absent from hot `:blobs`/`:storage-blobs`/`:artifact-blobs`, hydrates
+   each missing CID from `<state-dir>/cache/blobs/<2>/<cid>`, updates GDSF hit counts,
+   and ephemerally injects them into the returned transient state map (leaving `state-atom` pruned)."
   ([state-file state eff-verb cmd-map] (maybe-hydrate-state-for-read! state-file state eff-verb cmd-map nil))
   ([state-file state eff-verb cmd-map opts]
-   (if-let [target-cid (and state-file (cache/resolve-read-target-cid state eff-verb cmd-map))]
-     (let [hyd (hydrate-cache-blob! state-file state target-cid opts)]
-       (if (:hit? hyd)
-         (do
-           (when-let [sa (:state-atom opts)]
-             (swap! sa update-in [:diagnostics :cache-hydrate] (fnil inc 0)))
-           (cache/inject-hydrated-blob (:state hyd) target-cid (:bytes hyd)))
-         (do
-           (when-let [sa (:state-atom opts)]
-             (swap! sa update-in [:diagnostics :cache-miss] (fnil inc 0)))
-           (:state hyd))))
-     state)))
+   (let [needed-cids (if state-file (cache/resolve-read-chain-cids state eff-verb cmd-map) [])]
+     (if (seq needed-cids)
+       (reduce (fn [cur-st target-cid]
+                 (let [hyd (hydrate-cache-blob! state-file cur-st target-cid opts)]
+                   (if (:hit? hyd)
+                     (do
+                       (when-let [sa (:state-atom opts)]
+                         (swap! sa update-in [:diagnostics :cache-hydrate] (fnil inc 0)))
+                       (cache/inject-hydrated-blob (:state hyd) target-cid (:bytes hyd)))
+                     (do
+                       (when-let [sa (:state-atom opts)]
+                         (swap! sa update-in [:diagnostics :cache-miss] (fnil inc 0)))
+                       (:state hyd)))))
+               state
+               needed-cids)
+       state))))
 
 (defn hydrate-artifact-get-async!
   "P0 Pointer-Layer Read-Through (Node.js):
@@ -5470,12 +5474,19 @@
                  (finish-resp! (dissoc res :ok?))))
 
               storage-put-net?
-              (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "global"))
-                    prep (light-core/prepare-storage-put @state-atom cmd-map (:privkey-bytes identity) sub-str)]
+              (let [st0 @state-atom
+                    hyd? (boolean (and state-file
+                                       (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map))))
+                    st-for-prep (if hyd?
+                                  (maybe-hydrate-state-for-read! state-file st0 "storage-put" cmd-map {:state-atom state-atom})
+                                  st0)
+                    sub-str (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global"))
+                    prep (light-core/prepare-storage-put st-for-prep cmd-map (:privkey-bytes identity) sub-str)]
                 (if-not (:ok? prep)
                   (do
-                    (when (:state prep)
-                      (reset! state-atom (:state prep))
+                    (when-let [pst (cond-> (:state prep)
+                                     hyd? (cache/prune-inline-hot-blobs 0))]
+                      (reset! state-atom pst)
                       (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
                     (finish-resp! (dissoc prep :ok?)))
                   (let [art-relay (or (get cmd-map "relay_url")
@@ -5489,6 +5500,9 @@
                              committed-st (if (and state-file (seq (:cache-effects committed0)))
                                             (execute-cache-effects! state-file (:state committed0) (:cache-effects committed0) {:state-atom state-atom})
                                             (:state committed0))
+                             committed-st (if hyd?
+                                            (cache/prune-inline-hot-blobs committed-st 0)
+                                            committed-st)
                              committed (assoc committed0 :state committed-st)]
                          (reset! state-atom committed-st)
                          (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil)))
@@ -5573,10 +5587,10 @@
               :else
               (let [st-before @state-atom
                     status-cmd? (= verb "status")
-                    read-blob-cmd? (contains? #{"storage-get" "artifact-get"} eff-domain-verb)
-                    hydrated-from-cache? (and read-blob-cmd?
-                                              state-file
-                                              (some? (cache/resolve-read-target-cid st-before eff-domain-verb cmd-map)))
+                    read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
+                    hydrated-from-cache? (boolean (and read-blob-cmd?
+                                                       state-file
+                                                       (seq (cache/resolve-read-chain-cids st-before eff-domain-verb cmd-map))))
                     line-with-now (if (contains? #{"send" "broadcast"} verb)
                                     (let [m (parse-json-safe effective-line)]
                                       (if (map? m)
@@ -5629,18 +5643,18 @@
                                  :else
                                  st-before)
                     raw-res0 (light-core/process-jsonl-line st-for-cmd line-with-now (:privkey-bytes identity))
+                    raw-res1 (if (and state-file (seq (:cache-effects raw-res0)))
+                               (assoc raw-res0 :state (execute-cache-effects! state-file (:state raw-res0) (:cache-effects raw-res0) {:state-atom state-atom}))
+                               raw-res0)
                     raw-res (cond
                               status-cmd?
-                              (assoc raw-res0 :state st-before)
+                              (assoc raw-res1 :state st-before)
 
                               hydrated-from-cache?
-                              (assoc raw-res0 :state (cache/prune-inline-hot-blobs (:state raw-res0) 0))
-
-                              (and state-file (seq (:cache-effects raw-res0)))
-                              (assoc raw-res0 :state (execute-cache-effects! state-file (:state raw-res0) (:cache-effects raw-res0) {:state-atom state-atom}))
+                              (assoc raw-res1 :state (cache/prune-inline-hot-blobs (:state raw-res1) 0))
 
                               :else
-                              raw-res0)
+                              raw-res1)
                     out-write-res (maybe-write-artifact-out-file! eff-domain-verb cmd-map (:response raw-res) state-atom)
                     res (if (:applied? out-write-res)
                           (assoc raw-res :response (:response out-write-res) :state @state-atom)
@@ -7542,11 +7556,19 @@
                                                (.exit js/process (if (:ok? res) 0 1))))
 
                                             storage-put-net?
-                                            (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "global"))
-                                                  prep (light-core/prepare-storage-put @state-atom cmd-map (:privkey-bytes identity) sub-str)]
+                                            (let [st0 @state-atom
+                                                  hyd? (boolean (and state-file
+                                                                     (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map))))
+                                                  st-for-prep (if hyd?
+                                                                (maybe-hydrate-state-for-read! state-file st0 "storage-put" cmd-map {:sync? true :state-atom state-atom})
+                                                                st0)
+                                                  sub-str (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global"))
+                                                  prep (light-core/prepare-storage-put st-for-prep cmd-map (:privkey-bytes identity) sub-str)]
                                               (if-not (:ok? prep)
                                                 (do
-                                                  (when (:state prep) (save-light-state! state-file (:state prep)))
+                                                  (when-let [pst (cond-> (:state prep)
+                                                                   hyd? (cache/prune-inline-hot-blobs 0))]
+                                                    (save-light-state! state-file pst))
                                                   (emit-json-line! (:response prep))
                                                   (.exit js/process 1))
                                                 (let [art-relay (or (get cmd-map "relay_url")
@@ -7560,6 +7582,9 @@
                                                            committed-st (if (and state-file (seq (:cache-effects committed0)))
                                                                           (execute-cache-effects-sync! state-file (:state committed0) (:cache-effects committed0))
                                                                           (:state committed0))
+                                                           committed-st (if hyd?
+                                                                          (cache/prune-inline-hot-blobs committed-st 0)
+                                                                          committed-st)
                                                            committed (assoc committed0 :state committed-st)]
                                                        (reset! state-atom committed-st)
                                                        (save-light-state! state-file @state-atom)
@@ -7642,10 +7667,10 @@
                                                  (.exit js/process (if (true? (get (:response res) "ok")) 0 1)))))
 
                                             :else
-                                            (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get"} eff-domain-verb)
-                                                  hydrated-from-cache? (and read-blob-cmd?
-                                                                            state-file
-                                                                            (some? (cache/resolve-read-target-cid @state-atom eff-domain-verb cmd-map)))
+                                            (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
+                                                  hydrated-from-cache? (boolean (and read-blob-cmd?
+                                                                                     state-file
+                                                                                     (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb cmd-map))))
                                                   st-for-cmd (cond
                                                                (= verb "status")
                                                                (let [s @state-atom]
@@ -7657,15 +7682,12 @@
                                                                :else
                                                                @state-atom)
                                                   raw-res0 (light-core/handle-command st-for-cmd cmd-map (:privkey-bytes identity))
-                                                  raw-res (cond
-                                                            hydrated-from-cache?
-                                                            (assoc raw-res0 :state (cache/prune-inline-hot-blobs (:state raw-res0) 0))
-
-                                                            (and state-file (seq (:cache-effects raw-res0)))
-                                                            (assoc raw-res0 :state (execute-cache-effects-sync! state-file (:state raw-res0) (:cache-effects raw-res0)))
-
-                                                            :else
-                                                            raw-res0)
+                                                  raw-res1 (if (and state-file (seq (:cache-effects raw-res0)))
+                                                             (assoc raw-res0 :state (execute-cache-effects-sync! state-file (:state raw-res0) (:cache-effects raw-res0)))
+                                                             raw-res0)
+                                                  raw-res (if hydrated-from-cache?
+                                                            (assoc raw-res1 :state (cache/prune-inline-hot-blobs (:state raw-res1) 0))
+                                                            raw-res1)
                                                   out-write-res (maybe-write-artifact-out-file! eff-domain-verb cmd-map (:response raw-res) state-atom)
                                                   res (if (:applied? out-write-res)
                                                         (assoc raw-res :response (:response out-write-res) :state @state-atom)

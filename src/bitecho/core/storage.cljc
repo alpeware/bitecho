@@ -8,6 +8,7 @@
    - Fractal capability advertising for UOp kernels, GPU access, relay, and weights."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.core.data :as data]
+            [bitecho.core.delta :as delta]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
@@ -102,75 +103,376 @@
 
 (defn pack-encrypted-state
   "Encodes and encrypts user state data on-device into a content-addressed Blob
-   and monotonic authority-signed Pointer."
-  [{:keys [privkey pubkey subnet-id slot seq leader-term nonce-bytes state-data context]}]
+   and monotonic authority-signed Pointer. Supports BIP-035 `:mode` (`:full`/`:reset`,
+   `:delta`/`:swap`, `:auto`)."
+  [{:keys [privkey pubkey subnet-id slot seq leader-term nonce-bytes state-data context
+           mode prev-state prev-pointer chain-bytes base-bytes]
+    :as opts}]
   (let [sub-id (str (or subnet-id "global"))
         slot-name (str (or slot "default"))
         ctx-str (str (or context slot-name "state"))
-        seq-num (long (or seq 1))
         term-num (long (or leader-term 1))
         pubkey-str (str pubkey)
         path (str "storage/" pubkey-str "/" slot-name)
-        data-bytes (if (fressian/bytes? state-data)
-                     state-data
-                     (fressian/encode-canonical state-data))
-        sym-key (derive-storage-key privkey ctx-str)
-        nonce (or nonce-bytes (crypto/random-bytes 24))
-        encrypted-bytes (encrypt-storage-payload sym-key nonce data-bytes)
-        blob (data/make-blob encrypted-bytes "application/x-bitecho-e2ee-fressian")
-        ptr-template {:pointer/subnet sub-id
-                      :pointer/path path
-                      :pointer/authority pubkey-str
-                      :pointer/seq seq-num
-                      :pointer/leader-term term-num
-                      :pointer/target (:blob/cid blob)
-                      :pointer/proof {:proof/type :self}}
-        pointer (data/sign-pointer privkey ptr-template)]
-    {:ok? true
-     :blob blob
-     :pointer pointer
-     :cid (:blob/cid blob)
-     :path path
-     :subnet-id sub-id
-     :seq seq-num}))
+        req-mode (if (contains? opts :mode)
+                   (delta/normalize-write-mode mode)
+                   :full)]
+    (if (nil? req-mode)
+      {:ok? false :error :invalid-storage-mode :mode mode}
+      (let [seq-num (long (or seq (when prev-pointer (inc (long (:pointer/seq prev-pointer 0)))) 1))
+            prev-depth (long (or (:pointer/chain-depth prev-pointer) 0))
+            has-prev-state? (contains? opts :prev-state)
+            raw-bytes? (fressian/bytes? state-data)
+            sym-key (derive-storage-key privkey ctx-str)
+            encrypt-doc (fn [doc-or-bytes]
+                          (let [bs (if (fressian/bytes? doc-or-bytes)
+                                     doc-or-bytes
+                                     (fressian/encode-canonical doc-or-bytes))
+                                nonce (or nonce-bytes (crypto/random-bytes 24))
+                                enc (encrypt-storage-payload sym-key nonce bs)]
+                            (data/make-blob enc "application/x-bitecho-e2ee-fressian")))]
+        (case req-mode
+          :full
+          (let [blob (encrypt-doc state-data)
+                b-len (fressian/count-bytes (:blob/bytes blob))
+                ptr-template {:pointer/subnet sub-id
+                              :pointer/path path
+                              :pointer/authority pubkey-str
+                              :pointer/seq seq-num
+                              :pointer/leader-term term-num
+                              :pointer/target (:blob/cid blob)
+                              :pointer/proof {:proof/type :self}}
+                pointer (data/sign-pointer privkey ptr-template)]
+            {:ok? true
+             :blob blob
+             :pointer pointer
+             :cid (:blob/cid blob)
+             :path path
+             :subnet-id sub-id
+             :seq seq-num
+             :mode :full
+             :base-bytes b-len
+             :chain-bytes b-len})
+
+          :delta
+          (cond
+            raw-bytes?
+            {:ok? false :error :unsupported-delta-kind :kind :raw-bytes}
+
+            (or (nil? prev-pointer) (not has-prev-state?))
+            {:ok? false :error :missing-delta-base}
+
+            (>= prev-depth delta/max-delta-depth)
+            {:ok? false :error :delta-depth-exceeded :chain-depth prev-depth}
+
+            :else
+            (let [anchor-cid (or (:pointer/anchor-cid prev-pointer)
+                                 (:pointer/target prev-pointer))
+                  prev-cid (:pointer/target prev-pointer)
+                  ops (delta/diff-values prev-state state-data)
+                  env (delta/build-delta-envelope {:anchor-cid anchor-cid
+                                                   :prev-cid prev-cid
+                                                   :ops ops
+                                                   :post-state state-data})
+                  delta-blob (encrypt-doc env)
+                  d-len (fressian/count-bytes (:blob/bytes delta-blob))
+                  b-bytes (long (or base-bytes
+                                    (when (and has-prev-state? (zero? prev-depth))
+                                      (fressian/count-bytes (:blob/bytes (encrypt-doc prev-state))))
+                                    d-len))
+                  c-bytes (long (if (some? chain-bytes)
+                                  (+ (long chain-bytes) d-len)
+                                  (+ b-bytes d-len)))
+                  ptr-template {:pointer/subnet sub-id
+                                :pointer/path path
+                                :pointer/authority pubkey-str
+                                :pointer/seq seq-num
+                                :pointer/leader-term term-num
+                                :pointer/target (:blob/cid delta-blob)
+                                :pointer/mode :delta
+                                :pointer/prev-cid prev-cid
+                                :pointer/anchor-cid anchor-cid
+                                :pointer/chain-depth (inc prev-depth)
+                                :pointer/proof {:proof/type :self}}
+                  pointer (data/sign-pointer privkey ptr-template)]
+              {:ok? true
+               :blob delta-blob
+               :pointer pointer
+               :cid (:blob/cid delta-blob)
+               :path path
+               :subnet-id sub-id
+               :seq seq-num
+               :mode :delta
+               :base-bytes b-bytes
+               :chain-bytes c-bytes}))
+
+          :auto
+          (if (or (nil? prev-pointer)
+                  (not has-prev-state?)
+                  raw-bytes?
+                  (>= prev-depth delta/max-delta-depth))
+            (let [blob (encrypt-doc state-data)
+                  b-len (fressian/count-bytes (:blob/bytes blob))
+                  ptr-template {:pointer/subnet sub-id
+                                :pointer/path path
+                                :pointer/authority pubkey-str
+                                :pointer/seq seq-num
+                                :pointer/leader-term term-num
+                                :pointer/target (:blob/cid blob)
+                                :pointer/proof {:proof/type :self}}
+                  pointer (data/sign-pointer privkey ptr-template)]
+              {:ok? true
+               :blob blob
+               :pointer pointer
+               :cid (:blob/cid blob)
+               :path path
+               :subnet-id sub-id
+               :seq seq-num
+               :mode :full
+               :base-bytes b-len
+               :chain-bytes b-len})
+            (let [full-blob (encrypt-doc state-data)
+                  anchor-cid (or (:pointer/anchor-cid prev-pointer)
+                                 (:pointer/target prev-pointer))
+                  prev-cid (:pointer/target prev-pointer)
+                  ops (delta/diff-values prev-state state-data)
+                  env (delta/build-delta-envelope {:anchor-cid anchor-cid
+                                                   :prev-cid prev-cid
+                                                   :ops ops
+                                                   :post-state state-data})
+                  delta-blob (encrypt-doc env)
+                  full-bytes (fressian/count-bytes (:blob/bytes full-blob))
+                  delta-bytes (fressian/count-bytes (:blob/bytes delta-blob))
+                  sel (delta/select-write-mode {:requested-mode :auto
+                                                :prev-pointer prev-pointer
+                                                :prev-depth prev-depth
+                                                :full-bytes full-bytes
+                                                :delta-bytes delta-bytes
+                                                :chain-bytes (or chain-bytes base-bytes full-bytes)
+                                                :base-bytes (or base-bytes full-bytes)})]
+              (if (= :delta (:effective-mode sel))
+                (let [b-bytes (long (or base-bytes full-bytes))
+                      c-bytes (long (if (some? chain-bytes)
+                                      (+ (long chain-bytes) delta-bytes)
+                                      (+ b-bytes delta-bytes)))
+                      ptr-template {:pointer/subnet sub-id
+                                    :pointer/path path
+                                    :pointer/authority pubkey-str
+                                    :pointer/seq seq-num
+                                    :pointer/leader-term term-num
+                                    :pointer/target (:blob/cid delta-blob)
+                                    :pointer/mode :delta
+                                    :pointer/prev-cid prev-cid
+                                    :pointer/anchor-cid anchor-cid
+                                    :pointer/chain-depth (inc prev-depth)
+                                    :pointer/proof {:proof/type :self}}
+                      pointer (data/sign-pointer privkey ptr-template)]
+                  {:ok? true
+                   :blob delta-blob
+                   :pointer pointer
+                   :cid (:blob/cid delta-blob)
+                   :path path
+                   :subnet-id sub-id
+                   :seq seq-num
+                   :mode :delta
+                   :base-bytes b-bytes
+                   :chain-bytes c-bytes})
+                (let [ptr-template {:pointer/subnet sub-id
+                                    :pointer/path path
+                                    :pointer/authority pubkey-str
+                                    :pointer/seq seq-num
+                                    :pointer/leader-term term-num
+                                    :pointer/target (:blob/cid full-blob)
+                                    :pointer/proof {:proof/type :self}}
+                      pointer (data/sign-pointer privkey ptr-template)]
+                  {:ok? true
+                   :blob full-blob
+                   :pointer pointer
+                   :cid (:blob/cid full-blob)
+                   :path path
+                   :subnet-id sub-id
+                   :seq seq-num
+                   :mode :full
+                   :base-bytes full-bytes
+                   :chain-bytes full-bytes})))))))))
+
+(defn- decode-decrypted-payload [pt]
+  (try
+    (fressian/decode-canonical pt)
+    (catch #?(:clj Exception :cljs :default) _ pt)))
+
+(defn unpack-delta-chain
+  "Reconstructs a BIP-035 delta storage chain (`B_0 -> D_1 -> ... -> D_k`) or `:full`
+   snapshot fail-closed. Uses `cached-entry` (`{:cid ... :data ...}`) for 1-RTT warm
+   reads, otherwise walks backward via `:delta/prev-cid` up to `delta/max-delta-depth`."
+  [{:keys [privkey pubkey pointer blob blobs-by-cid cached-entry min-expected-seq context]}]
+  (let [v-ptr (data/verify-pointer pointer)
+        ptr (or (:pointer v-ptr) pointer)]
+    (cond
+      (or (not (:ok? v-ptr))
+          (not= (:pointer/authority ptr) (str pubkey)))
+      {:ok? false :error :invalid-pointer-signature}
+
+      (< (long (:pointer/seq ptr 0)) (long (or min-expected-seq 0)))
+      {:ok? false :error :stale-pointer-rollback}
+
+      :else
+      (let [path (:pointer/path ptr)
+            pubkey-str (str pubkey)
+            slot (when (and path (str/starts-with? path (str "storage/" pubkey-str "/")))
+                   (subs path (count (str "storage/" pubkey-str "/"))))
+            ctx-str (str (or context slot "state"))
+            sym-key (derive-storage-key privkey ctx-str)
+            head-cid (:pointer/target ptr)
+            lookup-blob (fn [cid]
+                          (or (get blobs-by-cid cid)
+                              (when (and blob (= (:blob/cid blob) cid)) blob)))
+            decrypt-cid (fn [cid]
+                          (let [b (lookup-blob cid)]
+                            (cond
+                              (nil? b)
+                              {:ok? false :error :missing-delta-ancestor :cid cid}
+
+                              (or (not (data/verify-blob b))
+                                  (not= (:blob/cid b) cid))
+                              {:ok? false :error :invalid-blob-cid :cid cid}
+
+                              :else
+                              (let [dec-res (decrypt-storage-payload sym-key (:blob/bytes b))]
+                                (if-not (:ok? dec-res)
+                                  dec-res
+                                  {:ok? true
+                                   :decoded (decode-decrypted-payload (:plaintext dec-res))})))))]
+        (if (not= :delta (:pointer/mode ptr))
+          (if (and (map? cached-entry)
+                   (contains? cached-entry :data)
+                   (= head-cid (:cid cached-entry)))
+            {:ok? true
+             :data (:data cached-entry)
+             :seq (:pointer/seq ptr)
+             :cid head-cid
+             :path path
+             :mode :full
+             :hops 0}
+            (let [res (decrypt-cid head-cid)]
+              (if-not (:ok? res)
+                res
+                (let [decoded (:decoded res)]
+                  (if (delta/delta-envelope? decoded)
+                    {:ok? false :error :delta-anchor-not-full :cid head-cid}
+                    {:ok? true
+                     :data decoded
+                     :seq (:pointer/seq ptr)
+                     :cid head-cid
+                     :path path
+                     :mode :full
+                     :hops 0})))))
+          (let [walk-res
+                (loop [cid head-cid
+                       hops []
+                       visited #{}]
+                  (cond
+                    (and (map? cached-entry)
+                         (contains? cached-entry :data)
+                         (= cid (:cid cached-entry)))
+                    {:ok? true :base-state (:data cached-entry) :hops (rseq hops)}
+
+                    (contains? visited cid)
+                    {:ok? false :error :delta-cycle-detected :cid cid}
+
+                    :else
+                    (let [dec-res (decrypt-cid cid)]
+                      (if-not (:ok? dec-res)
+                        dec-res
+                        (let [decoded (:decoded dec-res)]
+                          (if (delta/delta-envelope? decoded)
+                            (cond
+                              (= cid (:pointer/anchor-cid ptr))
+                              {:ok? false :error :delta-anchor-not-full :cid cid}
+
+                              (not (contains? delta/supported-delta-kinds (:delta/kind decoded)))
+                              {:ok? false :error :unsupported-delta-kind :kind (:delta/kind decoded)}
+
+                              (>= (count hops) delta/max-delta-depth)
+                              {:ok? false :error :delta-depth-exceeded :chain-depth (inc (count hops))}
+
+                              (and (empty? hops)
+                                   (some? (:pointer/prev-cid ptr))
+                                   (not= (:delta/prev-cid decoded) (:pointer/prev-cid ptr)))
+                              {:ok? false :error :delta-prev-mismatch :cid cid}
+
+                              (and (some? (:pointer/anchor-cid ptr))
+                                   (not= (:delta/anchor-cid decoded) (:pointer/anchor-cid ptr)))
+                              {:ok? false :error :delta-anchor-mismatch :cid cid}
+
+                              :else
+                              (recur (:delta/prev-cid decoded)
+                                     (conj hops decoded)
+                                     (conj visited cid)))
+                            (if (and (some? (:pointer/anchor-cid ptr))
+                                     (not= cid (:pointer/anchor-cid ptr)))
+                              {:ok? false :error :delta-anchor-mismatch :cid cid}
+                              {:ok? true :base-state decoded :hops (rseq hops)})))))))]
+            (if-not (:ok? walk-res)
+              walk-res
+              (let [hops-seq (:hops walk-res)
+                    fold-res (reduce (fn [{:keys [state]} env]
+                                       (let [applied (delta/apply-delta-envelope state env)]
+                                         (if (:ok? applied)
+                                           {:ok? true :state (:state applied)}
+                                           (reduced applied))))
+                                     {:ok? true :state (:base-state walk-res)}
+                                     hops-seq)]
+                (if-not (:ok? fold-res)
+                  fold-res
+                  {:ok? true
+                   :data (:state fold-res)
+                   :seq (:pointer/seq ptr)
+                   :cid head-cid
+                   :path path
+                   :mode :delta
+                   :hops (count hops-seq)})))))))))
 
 (defn unpack-encrypted-state
-  "Verifies Blob and Pointer, checks anti-rollback monotonicity, decrypts, and decodes state."
-  [{:keys [privkey pubkey blob pointer min-expected-seq context]}]
-  (cond
-    (not (data/verify-blob blob))
-    {:ok? false :error :invalid-blob-cid}
+  "Verifies Blob and Pointer, checks anti-rollback monotonicity, decrypts, and decodes state.
+   Delegates to `unpack-delta-chain` when `:pointer/mode` is `:delta`."
+  [{:keys [privkey pubkey blob pointer min-expected-seq context] :as opts}]
+  (if (= :delta (:pointer/mode pointer))
+    (unpack-delta-chain opts)
+    (cond
+      (not (data/verify-blob blob))
+      {:ok? false :error :invalid-blob-cid}
 
-    (let [v-ptr (data/verify-pointer pointer)]
-      (or (not (:ok? v-ptr))
-          (not= (:pointer/authority pointer) (str pubkey))))
-    {:ok? false :error :invalid-pointer-signature}
+      (let [v-ptr (data/verify-pointer pointer)]
+        (or (not (:ok? v-ptr))
+            (not= (:pointer/authority pointer) (str pubkey))))
+      {:ok? false :error :invalid-pointer-signature}
 
-    (not= (:pointer/target pointer) (:blob/cid blob))
-    {:ok? false :error :pointer-target-mismatch}
+      (not= (:pointer/target pointer) (:blob/cid blob))
+      {:ok? false :error :pointer-target-mismatch}
 
-    (< (long (:pointer/seq pointer 0)) (long (or min-expected-seq 0)))
-    {:ok? false :error :stale-pointer-rollback}
+      (< (long (:pointer/seq pointer 0)) (long (or min-expected-seq 0)))
+      {:ok? false :error :stale-pointer-rollback}
 
-    :else
-    (let [path (:pointer/path pointer)
-          pubkey-str (str pubkey)
-          slot (when (and path (str/starts-with? path (str "storage/" pubkey-str "/")))
-                 (subs path (count (str "storage/" pubkey-str "/"))))
-          ctx-str (str (or context slot "state"))
-          sym-key (derive-storage-key privkey ctx-str)
-          dec-res (decrypt-storage-payload sym-key (:blob/bytes blob))]
-      (if-not (:ok? dec-res)
-        dec-res
-        (let [pt (:plaintext dec-res)
-              decoded (try
-                        (fressian/decode-canonical pt)
-                        (catch #?(:clj Exception :cljs :default) _ pt))]
-          {:ok? true
-           :data decoded
-           :seq (:pointer/seq pointer)
-           :cid (:blob/cid blob)
-           :path path})))))
+      :else
+      (let [path (:pointer/path pointer)
+            pubkey-str (str pubkey)
+            slot (when (and path (str/starts-with? path (str "storage/" pubkey-str "/")))
+                   (subs path (count (str "storage/" pubkey-str "/"))))
+            ctx-str (str (or context slot "state"))
+            sym-key (derive-storage-key privkey ctx-str)
+            dec-res (decrypt-storage-payload sym-key (:blob/bytes blob))]
+        (if-not (:ok? dec-res)
+          dec-res
+          (let [pt (:plaintext dec-res)
+                decoded (decode-decrypted-payload pt)]
+            (if (delta/delta-envelope? decoded)
+              {:ok? false :error :delta-anchor-not-full :cid (:blob/cid blob)}
+              {:ok? true
+               :data decoded
+               :seq (:pointer/seq pointer)
+               :cid (:blob/cid blob)
+               :path path})))))))
 
 ;; =============================================================================
 ;; 3. Fractal Capability Descriptors on Blob + Pointer

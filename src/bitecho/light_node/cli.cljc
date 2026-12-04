@@ -264,7 +264,7 @@
    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
    "--dac" "--dac-file" "--revocation" "--revocation-file" "--dac-id"
    "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
-   "--pointer-file" "--blob-file" "--anchor-file"])
+   "--pointer-file" "--blob-file" "--anchor-file" "--mode"])
 
 ;; =============================================================================
 ;; 2. Pure CLI Tokenizer & JSONL Command Splitter (Rule 2)
@@ -1108,6 +1108,7 @@
             out-file (or (extract-flag-value clean-tokens "--out" nil)
                          (extract-flag-value clean-tokens "--out-file" nil))
             local-only? (has-flag? clean-tokens "--local-only")
+            mode (extract-flag-value clean-tokens "--mode" nil)
             b (extract-long-flag clean-tokens "--burn" nil)
             m {"cmd" "storage-put" "slot" slot "slot_id" slot}]
         (cond-> m
@@ -1118,6 +1119,7 @@
           min-seq (assoc "min_seq" min-seq)
           out-file (assoc "out_file" out-file)
           local-only? (assoc "local_only" true)
+          mode (assoc "mode" mode)
           (some? b) (assoc "burn" b)))
 
       "storage-get"

@@ -61,6 +61,7 @@
             [bitecho.d69-datachannel-keepalive-and-live-count-test]
             [bitecho.d70-bip033-pr1-persistence-and-resilience-test]
             [bitecho.d71-bip033-pr2-telemetry-and-attribution-test]
+            [bitecho.d72-bip035-delta-storage-pointers-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]

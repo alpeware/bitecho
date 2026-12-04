@@ -1013,20 +1013,24 @@
        (when-let [req-path (or (get cmd-map "path") (:path cmd-map))]
          (let [req-sub (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom) "global")]
            (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub req-path))))
-     (let [st @state-atom]
-       (if-let [target-cid (and state-dir (cache/resolve-read-target-cid st eff-verb cmd-map))]
-         (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
-           (if (:ok? hyd)
-             (cache/inject-hydrated-blob @state-atom target-cid (:blob hyd))
-             (if (and (= eff-verb "artifact-get") (seq urls))
-               (let [rem (some (fn [u]
-                                 (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid)]
-                                   (when (:ok? r) r)))
-                               urls)]
-                 (if (:ok? rem)
-                   (cache/inject-hydrated-blob @state-atom target-cid (:blob rem))
-                   @state-atom))
-               @state-atom)))
+     (let [st @state-atom
+           chain-cids (if state-dir (cache/resolve-read-chain-cids st eff-verb cmd-map) [])]
+       (if (seq chain-cids)
+         (reduce (fn [cur-st target-cid]
+                   (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
+                     (if (:ok? hyd)
+                       (cache/inject-hydrated-blob cur-st target-cid (:blob hyd))
+                       (if (and (= eff-verb "artifact-get") (seq urls))
+                         (let [rem (some (fn [u]
+                                           (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid)]
+                                             (when (:ok? r) r)))
+                                         urls)]
+                           (if (:ok? rem)
+                             (cache/inject-hydrated-blob cur-st target-cid (:blob rem))
+                             cur-st))
+                         cur-st))))
+                 st
+                 chain-cids)
          st)))))
 
 (defn hydrate-pointer-readthrough!
@@ -3957,16 +3961,28 @@
                            (not (boolean (or (get effective-map-with-now "local_only")
                                              (get effective-map-with-now "local-only")
                                              (:local-only effective-map-with-now)))))
-                      (let [sub-str (str (or (get effective-map-with-now "subnet_id") (:subnet-id @state-atom) "global"))
-                            prep (light-core/prepare-storage-put @state-atom effective-map-with-now (:privkey-bytes identity) sub-str)]
+                      (let [st0 @state-atom
+                            art-relay (or (get effective-map-with-now "relay_url")
+                                          (get effective-map-with-now "relay-url")
+                                          (:relay-url effective-map-with-now)
+                                          relay-url)
+                            art-relay-urls (vec (remove str/blank? [art-relay]))
+                            hyd? (boolean (and state-file
+                                               (seq (cache/resolve-read-chain-cids st0 "storage-put" effective-map-with-now))))
+                            st-for-prep (if hyd?
+                                          (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")
+                                                                         state-atom "storage-put" effective-map-with-now
+                                                                         art-relay-urls)
+                                          st0)
+                            sub-str (str (or (get effective-map-with-now "subnet_id") (:subnet-id st-for-prep) "global"))
+                            prep (light-core/prepare-storage-put st-for-prep effective-map-with-now (:privkey-bytes identity) sub-str)]
                         (if-not (:ok? prep)
-                          (dissoc prep :ok?)
-                          (let [art-relay (or (get effective-map-with-now "relay_url")
-                                              (get effective-map-with-now "relay-url")
-                                              (:relay-url effective-map-with-now)
-                                              relay-url)
-                                net-receipt (post-artifact-to-relay! art-relay "storage-put" (:publish-intent prep))
-                                committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)]
+                          (cond-> (dissoc prep :ok?)
+                            (and hyd? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0)))
+                          (let [net-receipt (post-artifact-to-relay! art-relay "storage-put" (:publish-intent prep))
+                                committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
+                                committed (cond-> committed
+                                            (and hyd? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
                             (assoc (dissoc committed :ok?)
                                    :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))
 
@@ -3990,16 +4006,16 @@
                                    :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))
 
                       :else
-                      (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get"} eff-domain-verb)
+                      (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
                             art-relay-urls (vec (remove str/blank?
                                                         [(get effective-map-with-now "relay_url")
                                                          (get effective-map-with-now "relay-url")
                                                          (:relay-url effective-map-with-now)
                                                          relay-url]))
-                            hydrated-from-cache? (and read-blob-cmd?
-                                                      state-file
-                                                      (or (= eff-domain-verb "artifact-get")
-                                                          (some? (cache/resolve-read-target-cid @state-atom eff-domain-verb effective-map-with-now))))
+                            hydrated-from-cache? (boolean (and read-blob-cmd?
+                                                               state-file
+                                                               (or (= eff-domain-verb "artifact-get")
+                                                                   (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb effective-map-with-now)))))
                             st-for-cmd (cond
                                          (= eff-domain-verb "status")
                                          (assoc @state-atom :runtime-ctx (merge (:runtime-ctx @state-atom) (build-light-runtime-ctx)))
@@ -5675,16 +5691,28 @@
                              (not (boolean (or (get cmd-map "local_only")
                                                (get cmd-map "local-only")
                                                (:local-only cmd-map)))))
-                        (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "global"))
-                              prep (light-core/prepare-storage-put @state-atom cmd-map (:privkey-bytes identity) sub-str)]
+                        (let [st0 @state-atom
+                              art-relay (or (get cmd-map "relay_url")
+                                            (get cmd-map "relay-url")
+                                            (:relay-url cmd-map)
+                                            effective-relay-url)
+                              art-relay-urls (vec (remove str/blank? [art-relay]))
+                              hyd? (boolean (and state-file
+                                                 (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map))))
+                              st-for-prep (if hyd?
+                                            (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")
+                                                                           state-atom "storage-put" cmd-map
+                                                                           art-relay-urls)
+                                            st0)
+                              sub-str (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global"))
+                              prep (light-core/prepare-storage-put st-for-prep cmd-map (:privkey-bytes identity) sub-str)]
                           (if-not (:ok? prep)
-                            (dissoc prep :ok?)
-                            (let [art-relay (or (get cmd-map "relay_url")
-                                                (get cmd-map "relay-url")
-                                                (:relay-url cmd-map)
-                                                effective-relay-url)
-                                  net-receipt (post-artifact-to-relay! art-relay "storage-put" (:publish-intent prep))
-                                  committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)]
+                            (cond-> (dissoc prep :ok?)
+                              (and hyd? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0)))
+                            (let [net-receipt (post-artifact-to-relay! art-relay "storage-put" (:publish-intent prep))
+                                  committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
+                                  committed (cond-> committed
+                                              (and hyd? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
                               (assoc (dissoc committed :ok?)
                                      :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))
 
@@ -5708,16 +5736,16 @@
                                      :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))
 
                         :else
-                        (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get"} eff-domain-verb)
+                        (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
                               art-relay-urls (vec (remove str/blank?
                                                           [(get cmd-map "relay_url")
                                                            (get cmd-map "relay-url")
                                                            (:relay-url cmd-map)
                                                            effective-relay-url]))
-                              hydrated-from-cache? (and read-blob-cmd?
-                                                        state-file
-                                                        (or (= eff-domain-verb "artifact-get")
-                                                            (some? (cache/resolve-read-target-cid @state-atom eff-domain-verb cmd-map))))
+                              hydrated-from-cache? (boolean (and read-blob-cmd?
+                                                                 state-file
+                                                                 (or (= eff-domain-verb "artifact-get")
+                                                                     (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb cmd-map)))))
                               st-for-cmd (cond
                                            hydrated-from-cache?
                                            (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")

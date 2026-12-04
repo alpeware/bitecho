@@ -626,7 +626,27 @@
             sig (or (:pointer/sig p) (get p "pointer/sig") (:sig p) (get p "sig")
                     (:pointer/signature p) (get p "signature"))
             proof (normalize-artifact-proof
-                   (or (:pointer/proof p) (get p "pointer/proof") (:proof p) (get p "proof")))]
+                   (or (:pointer/proof p) (get p "pointer/proof") (:proof p) (get p "proof")))
+            mode-raw (or (:pointer/mode p) (get p "pointer/mode") (:mode p) (get p "mode"))
+            mode (when (some? mode-raw)
+                   (let [m (keyword (str/lower-case (str/trim (if (keyword? mode-raw)
+                                                                (name mode-raw)
+                                                                (str mode-raw)))))]
+                     m))
+            prev-cid-raw (or (:pointer/prev-cid p) (get p "pointer/prev-cid")
+                             (:prev-cid p) (get p "prev-cid"))
+            prev-cid (when (and (some? prev-cid-raw) (not (str/blank? (str prev-cid-raw))))
+                       (str/lower-case (str/trim (str prev-cid-raw))))
+            anchor-cid-raw (or (:pointer/anchor-cid p) (get p "pointer/anchor-cid")
+                               (:anchor-cid p) (get p "anchor-cid"))
+            anchor-cid (when (and (some? anchor-cid-raw) (not (str/blank? (str anchor-cid-raw))))
+                         (str/lower-case (str/trim (str anchor-cid-raw))))
+            depth-raw (or (:pointer/chain-depth p) (get p "pointer/chain-depth")
+                          (:chain-depth p) (get p "chain-depth"))
+            has-depth? (or (contains? p :pointer/chain-depth)
+                           (contains? p "pointer/chain-depth")
+                           (contains? p :chain-depth)
+                           (contains? p "chain-depth"))]
         (cond-> {:pointer/authority (when auth (str/lower-case (str/trim (str auth))))
                  :pointer/subnet (str sub)
                  :pointer/path (when path (str/replace (str/trim (str path)) #"^/+" ""))
@@ -639,7 +659,15 @@
           (and has-exp? (some? exp-raw))
           (assoc :pointer/expires (long (parse-long-safe exp-raw 0)))
           (and has-ts? (some? ts-raw))
-          (assoc :pointer/timestamp (long (parse-long-safe ts-raw 0))))))))
+          (assoc :pointer/timestamp (long (parse-long-safe ts-raw 0)))
+          (some? mode)
+          (assoc :pointer/mode mode)
+          (some? prev-cid)
+          (assoc :pointer/prev-cid prev-cid)
+          (some? anchor-cid)
+          (assoc :pointer/anchor-cid anchor-cid)
+          (and has-depth? (some? depth-raw))
+          (assoc :pointer/chain-depth (long (parse-long-safe depth-raw 0))))))))
 
 (defn normalize-artifact-blob
   "Normalizes an EDN/JSON/raw artifact blob map and verifies optional declared CID."

@@ -1,0 +1,17 @@
+{:bip-id "BIP-035"
+ :bip/id "BIP-035"
+ :title "BIP-035: Delta Publishing (swap!) vs Full (reset!) for Encrypted Storage Pointer Moves (:edn-tree-v1)"
+ :bip/title "BIP-035: Delta Publishing (swap!) vs Full (reset!) for Encrypted Storage Pointer Moves (:edn-tree-v1)"
+ :version "v0.23.26"
+ :bip/version "v0.23.26"
+ :milestone "D72"
+ :bip/milestone "D72"
+ :bip/status :consented
+ :date "2026-12-03"
+ :subnet-id "bitecho.org/dev"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :storage-protocol-extension
+ :spec-cid "d5ae6e31145ddf3a83f0736aa3585309977022c0655c57805abf1038c4c385c4"
+ :consensus-impact :backwards-compatible-v2-pointer
+ :consensus-impact-note "Zero wire-format breaking change for existing full snapshots (bitecho-pointer-v1 remains bit-exact for reset!/full). Introduces fail-closed domain tag bitecho-pointer-v2 when optional delta fields (:pointer/mode, :pointer/prev-cid, :pointer/anchor-cid, :pointer/chain-depth <= 16) are present, validator [:pointer-chains k] pinning + optimistic CAS (:delta-prev-mismatch), pure Sans-IO structural EDN diff/patch (:edn-tree-v1, bounded Myers LCS <= 256, canonical Fressian SHA-256 post-hash verification), warm 1-RTT & cold chain reconstruction across JVM & CLJS caches, and writer --mode <reset|swap|auto> compaction thresholds."
+ :open-findings []}

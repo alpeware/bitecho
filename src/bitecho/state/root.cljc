@@ -129,7 +129,8 @@
     :socket
     :channel
     :node
-    :read-index})
+    :read-index
+    :storage-read-cache})
 
 (defn defense-sources-registry-spec
   "BIP-030 §2.1.1 / BIP-028: Canonical 3-question bounded resource-registry spec for

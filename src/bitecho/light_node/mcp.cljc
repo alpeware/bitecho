@@ -126,6 +126,9 @@
                                          "description" "Alias for text."}
                                  "hex" {"type" "string"
                                         "description" "Hex-encoded binary payload to store."}
+                                 "mode" {"type" "string"
+                                         "enum" ["reset" "swap" "auto" "full" "delta"]
+                                         "description" "BIP-035 write mode for storage put (reset/full, swap/delta, or auto)."}
                                  "burn" {"type" "integer"
                                          "description" "Anti-Sybil burn in ECH."}}}}
    {"name" "bitecho_escrow"
@@ -351,6 +354,7 @@
                                  "slot" (or (get args "slot_id") (get args "slot"))
                                  "data" txt
                                  "data_hex" hex
+                                 "mode" (get args "mode")
                                  "subnet_id" (get args "subnet_id")
                                  "seq" (get args "seq")
                                  "burn" (get args "burn"))
