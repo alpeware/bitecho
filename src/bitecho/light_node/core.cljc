@@ -11,6 +11,7 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.delta :as delta]
+            [bitecho.core.executor :as executor]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as core-subnet]
@@ -701,6 +702,10 @@
                                            (cond-> config/default-trusted-directory-pubkeys
                                              bp (conj bp))))
             :trusted-dac-anchors (set (keep normalize-pubkey-hex (:trusted-dac-anchors opts)))
+            :behavior-cid (or (executor/normalize-cid64 (:behavior-cid opts))
+                              (executor/compute-behavior-cid {:runtime-role :light-node
+                                                              :version config/version
+                                                              :verbs cli/supported-cli-verbs}))
             :home-set []
             :petnames {}
             :dac nil
@@ -6892,17 +6897,41 @@
                      :timeout-epoch to-epoch
                      :epoch epoch
                      :escrow-id intent-id}
-            res (puzzle/eval-puzzle (str src) solution env-ctx)]
-        {:state state
-         :response {"ok" true
-                    "valid" (boolean (:valid? res))
-                    "puzzle_hash" puzzle-hash
-                    "conditions" (mapv (fn [c] (cond-> {"type" (name (:type c))}
-                                                 (:receiver c) (assoc "receiver" (:receiver c))
-                                                 (:amount c) (assoc "amount" (:amount c))
-                                                 (:epoch c) (assoc "epoch" (:epoch c))))
-                                       (:conditions res))
-                    "error" (some-> (:error res) name)}
+            fuel-budget (long (or (parse-long-safe (or (get cmd-map "fuel_budget")
+                                                       (get cmd-map "fuel-budget")
+                                                       (get cmd-map "max_steps")
+                                                       (get cmd-map "max-steps")
+                                                       (:fuel_budget cmd-map)
+                                                       (:fuel-budget cmd-map)
+                                                       (:max_steps cmd-map)
+                                                       (:max-steps cmd-map))
+                                                   nil)
+                                  executor/default-fuel-budget))
+            req (executor/make-exec-request
+                 {:behavior-cid puzzle-hash
+                  :behavior-source (str src)
+                  :state-ref {:epoch epoch :subnet-id (:subnet-id state)}
+                  :message solution
+                  :env env-ctx
+                  :fuel-budget fuel-budget})
+            outcome (executor/execute-sci-puzzle req)
+            committed (executor/commit-executor-outcome state outcome)
+            valid? (true? (:committed? committed))
+            conds (get-in committed [:proposal :conditions])]
+        {:state (:state committed)
+         :response (cond-> {"ok" true
+                            "valid" valid?
+                            "puzzle_hash" puzzle-hash
+                            "behavior_cid" (:behavior-cid outcome)
+                            "fuel_budget" (:fuel-budget outcome)
+                            "fuel_used" (:fuel-used outcome)
+                            "conditions" (mapv (fn [c] (cond-> {"type" (name (:type c))}
+                                                         (:receiver c) (assoc "receiver" (:receiver c))
+                                                         (:amount c) (assoc "amount" (:amount c))
+                                                         (:epoch c) (assoc "epoch" (:epoch c))))
+                                               conds)
+                            "error" (some-> (:error outcome) name)}
+                     (:failure-type outcome) (assoc "failure_type" (name (:failure-type outcome))))
          :net-envelopes []
          :stdout-events []}))))
 
@@ -8526,16 +8555,23 @@
       (assoc :events-cursor (merge {:seq 0 :offset 0} (or cursor-map {})))))
 
 (defn- exec-protocols
-  "BIP-037 Wave 4 §B #5: Protocol introspection verb returning supported verbs,
-   core-declared command specs, wire protocol versions, and indexed capabilities."
+  "BIP-037 Wave 4 §B #5 & Wave 5 §C #6: Protocol introspection verb returning supported verbs,
+   core-declared command specs, wire protocol versions, canonical behavior CID,
+   executor boundary contract version, and indexed capabilities."
   [state effective-map]
   (let [sub-filter (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
         caps (if (and (:read-index state) (map? (:read-index state)))
                (read-index/query-capabilities (:read-index state) (cond-> {} sub-filter (assoc :subnet (str sub-filter))))
-               [])]
+               [])
+        b-cid (or (executor/normalize-cid64 (:behavior-cid state))
+                  (executor/compute-behavior-cid {:runtime-role :light-node
+                                                  :version config/version
+                                                  :verbs cli/supported-cli-verbs}))]
     {:state state
      :response {"ok" true
                 "schema_version" "bitecho.protocols/v1"
+                "behavior_cid" b-cid
+                "executor_contract" executor/executor-contract-version
                 "verbs" cli/supported-cli-verbs
                 "command_specs" (vec (sort (keys (cli/supported-command-specs))))
                 "wire_versions" {"min" 1 "max" 2 "current" current-wire-version}

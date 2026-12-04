@@ -39,6 +39,7 @@
             [bitecho.d72-bip035-delta-storage-pointers-test]
             [bitecho.d73-unification-iv-cljs-seam-test]
             [bitecho.d74-unification-iv-wave4-test]
+            [bitecho.d75-unification-iv-wave5-executor-test]
             [bitecho.economy.account-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
@@ -129,6 +130,7 @@
              'bitecho.d72-bip035-delta-storage-pointers-test
              'bitecho.d73-unification-iv-cljs-seam-test
              'bitecho.d74-unification-iv-wave4-test
+             'bitecho.d75-unification-iv-wave5-executor-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

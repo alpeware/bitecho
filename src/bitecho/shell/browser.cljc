@@ -831,7 +831,7 @@
     "x25519-pubkey" "x25519-public-key" "ed25519-pubkey" "ed25519-public-key"
     "ed25519" "xpub" "ypub" "zpub" "tpub" "vpub" "upub" "vk" "verification-key"
     "peer-pubkey" "agent-pubkey" "hot-pubkey" "anchor-pubkey" "authority-pubkey"
-    "directory-pubkey" "trusted-directory-pubkey" "trusted-directory-pubkeys" "caller-pubkey" "callee-pubkey"
+    "directory-pubkey" "trusted-directory-pubkey" "trusted-directory-pubkeys" "behavior-cid" "caller-pubkey" "callee-pubkey"
     "treasury-pubkey" "custody-pubkey" "alice-pubkey" "bob-pubkey" "carol-pubkey"
     "validator-pubkey" "node-pubkey" "sender-pubkey" "recipient-pubkey" "remote-pubkey"
     "local-pubkey" "target-pubkey" "signer-pubkey" "owner-pubkey" "issuer-pubkey"
