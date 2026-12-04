@@ -11,7 +11,7 @@
  :subnet-id "bitecho.org/dev"
  :bip/subnet-id "bitecho.org/dev"
  :change-class :architecture-shell-thinning
- :spec-cid "4eedaf709c2cf3cc4e9e32907cf7a390a599d163c6b69c36496dc508c5d34a5e"
+ :spec-cid "254e7b8d33077978ceb93a15e074aea5bf6fbdc9c7501e5fae2f136ed48acf61"
  :consensus-impact :none
  :consensus-impact-note "Zero wire-format breaking change for consensus, pointer, or relay protocols. Thins JVM/CLJS shells via core-declared command specs in cli.cljc, declarative :effects + commit-*-outcome reducers, pure :pending-transfer-seq, expands self-path-owner ACL/MIME for capability/* (including /*/ wildcard matching), wires /directory/v1/ registration without weakening verify-directory-descriptor, and establishes periodic metric-driven Unification Sweeps (X=50 feat: commits across 7 repos)."
  :open-findings []}

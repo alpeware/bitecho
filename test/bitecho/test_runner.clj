@@ -63,6 +63,7 @@
             [bitecho.d71-bip033-pr2-telemetry-and-attribution-test]
             [bitecho.d72-bip035-delta-storage-pointers-test]
             [bitecho.d73-unification-iv-cljs-seam-test]
+            [bitecho.d74-unification-iv-wave4-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]

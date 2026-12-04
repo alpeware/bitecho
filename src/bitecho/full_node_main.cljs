@@ -9,7 +9,14 @@
    - Inbound SMTP (`:25` via `node:net`) delegated to `bitecho.core.protocol.smtp`
    - Byte-for-byte on-disk compatibility with `/var/lib/clj-web/{subnet-pointers.fressian,blobs/,certs/,identity/,mail/}`
      and AES-256-GCM decryption of `tls/current-cert` via `/etc/clj-web/tls-secret.key`
-   - Single-authority generation-tagged lifecycle state (`bitecho.core.infra/transition-shell`, Rules 4 & 5)."
+   - Single-authority generation-tagged lifecycle state (`bitecho.core.infra/transition-shell`, Rules 4 & 5).
+
+   Written Shell Allowlist (`BIP-037` Wave 4 §A1):
+   - MAY: bind OS sockets (UDP/TCP/HTTP/HTTPS/DNS/SMTP), read/write disk blobs & atomic state snapshots,
+     run wall-clock timers/signals, execute declared `:effects` from pure `.cljc` cores, and feed typed
+     IO outcomes back to pure `commit-*-outcome` reducers.
+   - MAY NOT: originate consensus/economic/ACL state transitions, duplicate protocol/URL/CLI parsing logic
+     that belongs in shared `.cljc`, or silently swallow non-2xx / verification failures (Rule 5)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]

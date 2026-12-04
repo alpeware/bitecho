@@ -56,6 +56,7 @@
    "petname-remove"
    "petname-resolve"
    "petname-set"
+   "protocols"
    "puzzle-eval"
    "puzzle-hash"
    "query-chain-state"
@@ -562,7 +563,10 @@
             {:key "price_echo"      :flags ["--price-echo"] :type :long}
             {:key "burn_floor"      :flags ["--burn-floor"] :type :long}
             {:key "burn"            :flags ["--burn"] :type :long}
-            {:key "seq"             :flags ["--seq"] :type :long}]}})
+            {:key "seq"             :flags ["--seq"] :type :long}]}
+   "protocols"
+   {:cmd "protocols"
+    :flags [{:key "subnet_id" :flags ["--subnet-id" "--subnet"] :type :string}]}})
 
 (defn build-cmd-map-from-spec
   "Pure spec-driven CLI argument mapper (`BIP-037` Wave 2 #2). Converts `tokens` into a

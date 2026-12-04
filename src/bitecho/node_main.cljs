@@ -22,6 +22,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.snapshot.core :as snap]
@@ -2518,51 +2519,85 @@
                        (fetch-blob-or-done! (:pointer/target ptr))))))))))))))
 
 (defn hydrate-pointer-readthrough-async!
-  "D2 (Node.js): Fail-closed HTTP pointer-layer read-through on local cache miss for
-   `verify-subnet-anchor` and `capability-resolve`. Uses pure `light-core/plan-pointer-readthrough`
-   and `light-core/hydrate-fetched-pointer-and-blob`, counting any verification/fetch failures
-   in `:diagnostics` (Rule 5)."
+  "D2 / BIP-037 Wave 4 (Node.js): Fail-closed HTTP pointer-layer read-through on local cache miss for
+   `verify-subnet-anchor`, `capability-resolve`, and `capability-list`. Uses pure
+   `light-core/plan-pointer-readthrough`, `relay/normalize-relay-base-url` (strips `/relay/v1`),
+   and `light-core/hydrate-fetched-pointer-and-blob`, counting any failures in `:diagnostics` (Rule 5)."
   [state-atom eff-verb cmd-map relay-url cb]
   (let [plan (light-core/plan-pointer-readthrough @state-atom eff-verb cmd-map)
-        base (when (and (string? relay-url) (not (str/blank? relay-url)))
-               (str/replace (str/trim relay-url) #"/+$" ""))]
+        base (relay/normalize-relay-base-url relay-url)]
     (if-not (and (:needed? plan) base)
       (cb @state-atom)
       (let [kind (:kind plan)
-            sub (:subnet plan)
-            path (:path plan)
-            ptr-url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
-                         "&path=" (js/encodeURIComponent (str path)))]
-        (http-get-string!
-         ptr-url 10000
-         (fn [body]
-           (if-not (and (string? body) (not (str/blank? body)))
-             (cb @state-atom)
-             (let [parsed (or (try (edn/read-string body) (catch :default _ nil))
-                              (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
-                   raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
-                   norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-                   cid (when norm-ptr (:pointer/target norm-ptr))]
-               (if-not (and cid (string? cid) (not (str/blank? cid)))
-                 (do
-                   (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
-                   (cb @state-atom))
-                 (http-get-bytes!
-                  (str base "/artifact/v1/blob/" cid)
-                  nil 15000
-                  (fn [res]
-                    (if-not (:ok? res)
-                      (cb @state-atom)
-                      (let [u8 (crypto/compact-u8 (:bytes res))
-                            hyd (light-core/hydrate-fetched-pointer-and-blob
-                                 @state-atom kind sub path raw-ptr u8)]
-                        (if (:ok? hyd)
-                          (do
-                            (reset! state-atom (:state hyd))
-                            (cb @state-atom))
-                          (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
-                            (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
-                            (cb @state-atom))))))))))))))))
+            sub (:subnet plan)]
+        (if (= :capability-list kind)
+          (let [prefix (str (or (:prefix plan) ""))
+                list-url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str sub))
+                              "&prefix=" (js/encodeURIComponent prefix))]
+            (http-get-string!
+             list-url 10000
+             (fn [body]
+               (let [parsed (when (and (string? body) (not (str/blank? body)))
+                              (or (try (js->clj (js/JSON.parse body)) (catch :default _ nil))
+                                  (try (edn/read-string body) (catch :default _ nil))))
+                     entries (vec (take 32 (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
+                                               (when (sequential? parsed) parsed)
+                                               [])))]
+                 (letfn [(step [rem]
+                           (if (empty? rem)
+                             (cb @state-atom)
+                             (let [e (first rem)
+                                   raw-ptr (or (get e "pointer") (:pointer e) e)
+                                   norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                   p-path (when norm-ptr (:pointer/path norm-ptr))
+                                   cid (when norm-ptr (:pointer/target norm-ptr))]
+                               (if (and cid p-path (not (get-in @state-atom [:capability-blobs cid])))
+                                 (http-get-bytes!
+                                  (str base "/artifact/v1/blob/" cid)
+                                  nil 15000
+                                  (fn [res]
+                                    (when (:ok? res)
+                                      (let [u8 (crypto/compact-u8 (:bytes res))
+                                            hyd (light-core/hydrate-fetched-pointer-and-blob
+                                                 @state-atom :capability sub p-path raw-ptr u8)]
+                                        (when (:ok? hyd)
+                                          (reset! state-atom (:state hyd)))))
+                                    (step (rest rem))))
+                                 (step (rest rem))))))]
+                   (step entries))))))
+          (let [path (:path plan)
+                ptr-url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
+                             "&path=" (js/encodeURIComponent (str path)))]
+            (http-get-string!
+             ptr-url 10000
+             (fn [body]
+               (if-not (and (string? body) (not (str/blank? body)))
+                 (cb @state-atom)
+                 (let [parsed (or (try (edn/read-string body) (catch :default _ nil))
+                                  (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
+                       raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                       norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                       cid (when norm-ptr (:pointer/target norm-ptr))]
+                   (if-not (and cid (string? cid) (not (str/blank? cid)))
+                     (do
+                       (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+                       (cb @state-atom))
+                     (http-get-bytes!
+                      (str base "/artifact/v1/blob/" cid)
+                      nil 15000
+                      (fn [res]
+                        (if-not (:ok? res)
+                          (cb @state-atom)
+                          (let [u8 (crypto/compact-u8 (:bytes res))
+                                hyd (light-core/hydrate-fetched-pointer-and-blob
+                                     @state-atom kind sub path raw-ptr u8)]
+                            (if (:ok? hyd)
+                              (do
+                                (reset! state-atom (:state hyd))
+                                (cb @state-atom))
+                              (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                                (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
+                                (cb @state-atom))))))))))))))))))
 
 (defn replicate-published-pointer-async!
   "D2 / BIP-037 Wave 2 #1 (Node.js): Replicates a locally published `anchor-subnet` or
@@ -2571,8 +2606,7 @@
    explicit `{:ok? bool :status int :stage kw :body str}` — never silently swallows non-2xx."
   [state-atom eff-verb res relay-url cb]
   (let [pub-art (light-core/extract-publishable-pointer-artifact @state-atom eff-verb res)
-        base (when (and (string? relay-url) (not (str/blank? relay-url)))
-               (str/replace (str/trim relay-url) #"/+$" ""))]
+        base (relay/normalize-relay-base-url relay-url)]
     (if-not (and pub-art base)
       (cb {:ok? true :skipped? true})
       (let [blob-url (str base "/artifact/v1/blob")
@@ -2611,8 +2645,7 @@
    authority-signing endpoint `POST /directory/v1/<domain>/<nickname>` (Axiom M1: never weakens
    `verify-directory-descriptor`). Invokes `(cb outcome-map)`."
   [eff relay-url cb]
-  (let [base (when (and (string? relay-url) (not (str/blank? relay-url)))
-               (str/replace (str/trim relay-url) #"/+$" ""))
+  (let [base (relay/normalize-relay-base-url relay-url)
         path (or (:path eff) (str "/directory/v1/" (:domain eff) "/" (:nickname eff)))
         pop-map (:pop eff)]
     (if-not (and base pop-map)
@@ -3278,207 +3311,14 @@
               (subvec base-candidates 0 rot))))))
 
 (defn init-conn-state
-  "Initializes the pure single-authority connection lifecycle state map."
+  "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)."
   []
-  {:generation 0
-   :phase :down
-   :ok? false
-   :channel-id nil
-   :send-fn nil
-   :node nil
-   :error nil
-   :last-error nil
-   :dropped 0
-   :ignored-stale 0
-   :consecutive-send-failures 0
-   :validator-id nil
-   :validator-cursor 0
-   :failover-count 0
-   :diagnostics []})
-
-(defn- push-diagnostic
-  [conn eff]
-  (-> conn
-      (assoc :last-diagnostic eff)
-      (update :diagnostics (fn [ds] (vec (take-last 64 (conj (vec ds) eff)))))))
+  (conn-core/init-conn-state))
 
 (defn transition-conn
-  "Pure reducer transitioning connection lifecycle state and returning `[new-conn effects]`."
+  "Delegates to shared pure `.cljc` `bitecho.light-node.conn/transition-conn` (`BIP-037` Wave 4 §A4)."
   [conn event]
-  (let [conn (merge (init-conn-state) conn)]
-    (if (and (contains? event :generation)
-             (some? (:generation event))
-             (< (:generation event) (:generation conn 0)))
-      (let [eff {:effect :ignore-stale :generation (:generation event)}]
-        [(-> conn
-             (update :ignored-stale (fnil inc 0))
-             (push-diagnostic eff))
-         [eff]])
-      (case (:type event)
-        :dial-started
-        (let [next-gen (or (:generation event) (inc (:generation conn 0)))
-              node-to-close (:node conn)
-              effects (if node-to-close
-                        [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
-                        [])
-              new-conn (assoc conn
-                              :generation next-gen
-                              :phase :dialing
-                              :ok? false
-                              :channel-id nil
-                              :send-fn nil
-                              :node nil
-                              :error nil)]
-          [new-conn effects])
-
-        :dial-ok
-        (let [node-to-close (:node conn)
-              target-gen (or (:generation event) (:generation conn 0))
-              failed-nodes (vec (or (:failed-nodes event) []))
-              failover-attempts (or (:failover-attempts event) (count failed-nodes))
-              failed-drop-count (count failed-nodes)
-              diag-effects (mapv (fn [fn-info]
-                                   {:effect :diagnose
-                                    :reason :dial-failover
-                                    :validator-id (:validator-id fn-info)
-                                    :error (or (:error fn-info) "listener-disabled")})
-                                 failed-nodes)
-              effects (cond-> (if (and node-to-close (not= node-to-close (:node event)))
-                                [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
-                                [])
-                        (seq diag-effects) (into diag-effects))
-              new-conn (-> (assoc conn
-                                  :generation target-gen
-                                  :phase :open
-                                  :ok? true
-                                  :channel-id (:channel-id event)
-                                  :send-fn (:send-fn event)
-                                  :node (:node event)
-                                  :validator-id (:validator-id event)
-                                  :failover-count (+ (:failover-count conn 0) failover-attempts)
-                                  :dropped (+ (:dropped conn 0) failed-drop-count)
-                                  :consecutive-send-failures 0
-                                  :error nil)
-                           (as-> c (reduce push-diagnostic c diag-effects)))]
-          [new-conn effects])
-
-        :dial-failed
-        (let [err (or (:error event) "listener-disabled")
-              node-to-close (or (:node event) (:node conn))
-              diag-eff {:effect :diagnose :reason :dial-failed :error err}
-              effects (cond-> []
-                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
-                        true (conj diag-eff))
-              new-conn (-> conn
-                           (assoc :phase :failed
-                                  :ok? false
-                                  :channel-id nil
-                                  :send-fn nil
-                                  :node nil
-                                  :validator-id nil
-                                  :validator-cursor (inc (:validator-cursor conn 0))
-                                  :error err
-                                  :last-error err
-                                  :dropped (inc (:dropped conn 0)))
-                           (push-diagnostic diag-eff))]
-          [new-conn effects])
-
-        :on-close
-        (let [err (or (:error event) "connection-closed")
-              node-to-close (:node conn)
-              diag-eff {:effect :diagnose :reason :on-close :error err}
-              effects (cond-> []
-                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
-                        true (conj diag-eff))
-              new-conn (-> conn
-                           (assoc :phase :failed
-                                  :ok? false
-                                  :channel-id nil
-                                  :send-fn nil
-                                  :node nil
-                                  :validator-id nil
-                                  :validator-cursor (inc (:validator-cursor conn 0))
-                                  :error err
-                                  :last-error err)
-                           (push-diagnostic diag-eff))]
-          [new-conn effects])
-
-        :encode-failed
-        (let [err (or (:error event) "encode-failed")
-              diag-eff {:effect :diagnose :reason :encode-failed :error err}
-              new-conn (-> conn
-                           (assoc :last-error err
-                                  :dropped (inc (:dropped conn 0))
-                                  :consecutive-send-failures (inc (:consecutive-send-failures conn 0)))
-                           (push-diagnostic diag-eff))]
-          [new-conn [diag-eff]])
-
-        :send-failed
-        (let [err (or (:error event) "send-failed")
-              node-to-close (:node conn)
-              diag-eff {:effect :diagnose :reason :send-failed :error err}
-              effects (cond-> []
-                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
-                        true (conj diag-eff))
-              new-conn (-> conn
-                           (assoc :phase :failed
-                                  :ok? false
-                                  :channel-id nil
-                                  :send-fn nil
-                                  :node nil
-                                  :validator-id nil
-                                  :validator-cursor (inc (:validator-cursor conn 0))
-                                  :error err
-                                  :last-error err
-                                  :dropped (inc (:dropped conn 0))
-                                  :consecutive-send-failures (inc (:consecutive-send-failures conn 0)))
-                           (push-diagnostic diag-eff))]
-          [new-conn effects])
-
-        :persist-failed
-        (let [err (or (:error event) "persist-failed")
-              diag-eff {:effect :diagnose :reason :persist-failed :error err}
-              new-conn (-> conn
-                           (assoc :last-error err
-                                  :dropped (inc (:dropped conn 0)))
-                           (push-diagnostic diag-eff))]
-          [new-conn [diag-eff]])
-
-        :auto-sync-failed
-        (let [err (or (:error event) "auto-sync-failed")
-              diag-eff {:effect :diagnose :reason :auto-sync-failed :error err}
-              new-conn (-> conn
-                           (assoc :last-error err)
-                           (push-diagnostic diag-eff))]
-          [new-conn [diag-eff]])
-
-        :finalized-epoch-stalled
-        (let [diag-eff (or (:diagnose event)
-                           {:effect :diagnose
-                            :type :diagnose
-                            :reason :finalized-epoch-stalled
-                            :finalized-epoch (:finalized-epoch event)
-                            :stall-duration-ms (:stall-duration-ms event)})
-              new-conn (-> conn
-                           (assoc :last-error "finalized-epoch-stalled")
-                           (push-diagnostic diag-eff))]
-          [new-conn [diag-eff]])
-
-        :shutdown
-        (let [node-to-close (:node conn)
-              effects (if node-to-close
-                        [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
-                        [])
-              new-conn (assoc conn
-                              :phase :down
-                              :ok? false
-                              :channel-id nil
-                              :send-fn nil
-                              :node nil
-                              :error nil)]
-          [new-conn effects])
-
-        [conn []]))))
+  (conn-core/transition-conn conn event))
 
 (defn execute-conn-effects!
   "Executes boundary side-effects resulting from connection state machine transitions."

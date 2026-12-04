@@ -170,7 +170,7 @@
                40
                (prop/for-all [pending-seq (gen/choose 1 50)
                               snap-seq (gen/choose 0 60)
-                              fin-ep (gen/choose 1 500)]
+                              fin-ep (gen/choose 10 15)]
                              (let [{:keys [state]} (make-test-node (str "f1-" pending-seq "-" snap-seq))
                                    st-pending (-> state
                                                   (assoc :transfer-seq pending-seq

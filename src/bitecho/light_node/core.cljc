@@ -1965,7 +1965,15 @@
             local-pending-seq (if gen-incremented?
                                 0
                                 (long (or (:pending-transfer-seq state) 0)))
+            pending-ep (long (or (:pending-transfer-epoch state) 0))
+            pending-ttl-epochs 5
+            pending-expired? (and (not gen-incremented?)
+                                  (pos? local-pending-seq)
+                                  (< snap-seq local-pending-seq)
+                                  (pos? pending-ep)
+                                  (> (- fin-epoch pending-ep) pending-ttl-epochs))
             pending-still-in-flight? (and (not gen-incremented?)
+                                          (not pending-expired?)
                                           (pos? local-pending-seq)
                                           (< snap-seq local-pending-seq))
             effective-seq (if pending-still-in-flight?
@@ -2020,6 +2028,8 @@
                            :escrows merged-escrows)
                     (cond-> (not pending-still-in-flight?)
                       (dissoc :pending-transfer-seq :pending-transfer-epoch))
+                    (cond-> pending-expired?
+                      (update-in [:diagnostics :pending-transfer-seq-expired] (fnil inc 0)))
                     (update :credited-tx-ids (fn [c] (into (or c #{}) (map str (:deps new-account))))))
           (and (map? snap-vsh) (seq snap-vsh))
           (update :validator-set-history (fnil merge {}) snap-vsh)
@@ -8126,6 +8136,16 @@
            :path (str path)
            :local-cid cid}))
 
+      "capability-list"
+      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+            prefix (if (= subnet "global")
+                     "capability/"
+                     (str "subnet/" subnet "/capability/"))]
+        {:needed? true
+         :kind :capability-list
+         :subnet subnet
+         :prefix prefix})
+
       {:needed? false})))
 
 (defn hydrate-fetched-pointer-and-blob
@@ -8342,7 +8362,9 @@
                               "verified" true
                               "descriptor" raw-desc)
              :effects []}
-            {:state (update-in state [:diagnostics :directory-register-verify-failed] (fnil inc 0))
+            {:state (-> state
+                        (update-in [:diagnostics :directory-register-verify-failed] (fnil inc 0))
+                        (update-in [:diagnostics :protocol-mismatch] (fnil inc 0)))
              :response (assoc resp
                               "ok" false
                               "registered" false
@@ -8350,7 +8372,8 @@
                               "failure_type" "protocol-mismatch")
              :effects [{:effect :diagnose
                         :type :diagnose
-                        :reason :directory-register-verify-failed}]}))
+                        :reason :protocol-mismatch
+                        :detail :directory-register-verify-failed}]}))
         {:state state
          :response (cond-> (assoc resp "ok" true "registered" true)
                      status (assoc "http_status" status))
@@ -8378,6 +8401,47 @@
       (conj {:effect :http/replicate-pointer
              :verb eff-verb
              :artifact pub-art}))))
+
+(def current-state-schema-version
+  "Current light-node persistence schema version (`BIP-037` Wave 4 §A3)."
+  2)
+
+(defn migrate-light-state-schema
+  "Pure schema migration (`BIP-037` Wave 4 §A3): upgrades persisted light-node state
+   from v1 (or unversioned) to `current-state-schema-version` while preserving all
+   durable state and initializing atomic `:events-cursor`."
+  [state]
+  (let [v (long (or (:state-schema-version state) 1))]
+    (cond-> (or state {})
+      (< v 2) (assoc :state-schema-version current-state-schema-version)
+      (nil? (:events-cursor state)) (assoc :events-cursor {:seq 0 :offset 0}))))
+
+(defn record-events-cursor
+  "Pure atomic state+events-cursor update (`BIP-037` Wave 4 §A3): binds the latest
+   `events.jsonl` cursor directly into `state` so atomic `state.fressian` rename commits
+   state and cursor in one crash-safe step."
+  [state cursor-map]
+  (-> (migrate-light-state-schema state)
+      (assoc :events-cursor (merge {:seq 0 :offset 0} (or cursor-map {})))))
+
+(defn- exec-protocols
+  "BIP-037 Wave 4 §B #5: Protocol introspection verb returning supported verbs,
+   core-declared command specs, wire protocol versions, and indexed capabilities."
+  [state effective-map]
+  (let [sub-filter (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
+        caps (if (and (:read-index state) (map? (:read-index state)))
+               (read-index/query-capabilities (:read-index state) (cond-> {} sub-filter (assoc :subnet (str sub-filter))))
+               [])]
+    {:state state
+     :response {"ok" true
+                "schema_version" "bitecho.protocols/v1"
+                "verbs" cli/supported-cli-verbs
+                "command_specs" (vec (sort (keys (cli/supported-command-specs))))
+                "wire_versions" {"min" 1 "max" 2 "current" current-wire-version}
+                "capabilities_count" (count caps)
+                "capabilities" (vec caps)}
+     :net-envelopes []
+     :stdout-events []}))
 
 (defn- canonical-governance-replicate-payload
   [subnet-id op sender epoch body]
@@ -9145,6 +9209,7 @@
                   "capability-publish" (exec-capability-publish state effective-map privkey-bytes sub-id-str)
                   "capability-resolve" (exec-capability-resolve state effective-map privkey-bytes sub-id-str)
                   "capability-list" (exec-capability-list state effective-map)
+                  "protocols" (exec-protocols state effective-map)
                   "puzzle-hash" (exec-puzzle-hash state effective-map)
                   "puzzle-eval" (exec-puzzle-eval state effective-map)
                   "bip-submit" (exec-bip-submit state effective-map privkey-bytes sub-id-str)
@@ -9168,7 +9233,16 @@
                   "rolodex-status" (exec-rolodex-status state)
                   "rolodex-restore" (exec-rolodex-restore state effective-map)
                   "backup-status" (exec-backup-status state)
-                  {:state state :response {"ok" false "error" "unknown-command"} :net-envelopes [] :stdout-events []})
+                  {:state (update-in state [:diagnostics :protocol-mismatch] (fnil inc 0))
+                   :response {"ok" false
+                              "error" "unknown-command"
+                              "failure_type" "protocol-mismatch"}
+                   :effects [{:effect :diagnose
+                              :type :diagnose
+                              :reason :protocol-mismatch
+                              :cmd (or (get effective-map "cmd") (:cmd effective-map))}]
+                   :net-envelopes []
+                   :stdout-events []})
             res' (if (seq (:net-envelopes res))
                    (update res :net-envelopes (fn [envs]
                                                 (mapv (fn [e]

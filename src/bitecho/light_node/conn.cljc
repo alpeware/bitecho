@@ -1,0 +1,220 @@
+(ns bitecho.light-node.conn
+  "Shared pure Sans-IO single-authority connection lifecycle reducer (`Rule 4`, `BIP-037` Wave 4 §A4).
+   Consumed identically by Node.js (`node_main.cljs`), JVM (`shell/light_node.clj`),
+   and browser/sim shells so zero connection state-machine logic is duplicated across shells.")
+
+(defn init-conn-state
+  "Initializes the pure single-authority connection lifecycle state map."
+  []
+  {:generation 0
+   :phase :down
+   :ok? false
+   :channel-id nil
+   :send-fn nil
+   :node nil
+   :error nil
+   :last-error nil
+   :dropped 0
+   :ignored-stale 0
+   :consecutive-send-failures 0
+   :validator-id nil
+   :validator-cursor 0
+   :failover-count 0
+   :diagnostics []})
+
+(defn push-diagnostic
+  "Appends a bounded diagnostic effect (max 64) to `conn`."
+  [conn eff]
+  (-> conn
+      (assoc :last-diagnostic eff)
+      (update :diagnostics (fn [ds] (vec (take-last 64 (conj (vec ds) eff)))))))
+
+(defn transition-conn
+  "Pure reducer transitioning connection lifecycle state and returning `[new-conn effects]`.
+   Phases: `:down`, `:dialing`, `:open`, `:closing`, `:failed`.
+   Ignores stale generation callbacks (`< (:generation event) (:generation conn)`) without mutating
+   connection phase, liveness, or active resources, incrementing only `:ignored-stale`."
+  [conn event]
+  (let [conn (merge (init-conn-state) conn)]
+    (if (and (contains? event :generation)
+             (some? (:generation event))
+             (< (:generation event) (:generation conn 0)))
+      (let [eff {:effect :ignore-stale :generation (:generation event)}]
+        [(-> conn
+             (update :ignored-stale (fnil inc 0))
+             (push-diagnostic eff))
+         [eff]])
+      (case (:type event)
+        :dial-started
+        (let [next-gen (long (or (:generation event) (inc (:generation conn 0))))
+              node-to-close (:node conn)
+              effects (if node-to-close
+                        [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
+                        [])
+              new-conn (assoc conn
+                              :generation next-gen
+                              :phase :dialing
+                              :ok? false
+                              :channel-id nil
+                              :send-fn nil
+                              :node nil
+                              :error nil)]
+          [new-conn effects])
+
+        :dial-ok
+        (let [node-to-close (:node conn)
+              target-gen (long (or (:generation event) (:generation conn 0)))
+              failed-nodes (vec (or (:failed-nodes event) []))
+              failover-attempts (long (or (:failover-attempts event) (count failed-nodes)))
+              failed-drop-count (long (count failed-nodes))
+              diag-effects (mapv (fn [fn-info]
+                                   {:effect :diagnose
+                                    :reason :dial-failover
+                                    :validator-id (:validator-id fn-info)
+                                    :error (or (:error fn-info) "listener-disabled")})
+                                 failed-nodes)
+              effects (cond-> (if (and node-to-close (not= node-to-close (:node event)))
+                                [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
+                                [])
+                        (seq diag-effects) (into diag-effects))
+              new-conn (-> (assoc conn
+                                  :generation target-gen
+                                  :phase :open
+                                  :ok? true
+                                  :channel-id (:channel-id event)
+                                  :send-fn (:send-fn event)
+                                  :node (:node event)
+                                  :validator-id (:validator-id event)
+                                  :failover-count (+ (:failover-count conn 0) failover-attempts)
+                                  :dropped (+ (:dropped conn 0) failed-drop-count)
+                                  :consecutive-send-failures 0
+                                  :error nil)
+                           (as-> c (reduce push-diagnostic c diag-effects)))]
+          [new-conn effects])
+
+        :dial-failed
+        (let [err (or (:error event) "listener-disabled")
+              node-to-close (or (:node event) (:node conn))
+              diag-eff {:effect :diagnose :reason :dial-failed :error err}
+              effects (cond-> []
+                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
+                        true (conj diag-eff))
+              new-conn (-> conn
+                           (assoc :phase :failed
+                                  :ok? false
+                                  :channel-id nil
+                                  :send-fn nil
+                                  :node nil
+                                  :validator-id nil
+                                  :validator-cursor (inc (:validator-cursor conn 0))
+                                  :error err
+                                  :last-error err
+                                  :dropped (inc (:dropped conn 0)))
+                           (push-diagnostic diag-eff))]
+          [new-conn effects])
+
+        :on-close
+        (let [err (or (:error event) "connection-closed")
+              node-to-close (:node conn)
+              diag-eff {:effect :diagnose :reason :on-close :error err}
+              effects (cond-> []
+                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
+                        true (conj diag-eff))
+              new-conn (-> conn
+                           (assoc :phase :failed
+                                  :ok? false
+                                  :channel-id nil
+                                  :send-fn nil
+                                  :node nil
+                                  :validator-id nil
+                                  :validator-cursor (inc (:validator-cursor conn 0))
+                                  :error err
+                                  :last-error err)
+                           (push-diagnostic diag-eff))]
+          [new-conn effects])
+
+        :encode-failed
+        (let [err (or (:error event) "encode-failed")
+              diag-eff {:effect :diagnose :reason :encode-failed :error err}
+              new-conn (-> conn
+                           (assoc :last-error err
+                                  :dropped (inc (:dropped conn 0))
+                                  :consecutive-send-failures (inc (:consecutive-send-failures conn 0)))
+                           (push-diagnostic diag-eff))]
+          [new-conn [diag-eff]])
+
+        :send-failed
+        (let [err (or (:error event) "send-failed")
+              node-to-close (:node conn)
+              diag-eff {:effect :diagnose :reason :send-failed :error err}
+              effects (cond-> []
+                        node-to-close (conj {:effect :close-node :node node-to-close :generation (:generation conn 0)})
+                        true (conj diag-eff))
+              new-conn (-> conn
+                           (assoc :phase :failed
+                                  :ok? false
+                                  :channel-id nil
+                                  :send-fn nil
+                                  :node nil
+                                  :validator-id nil
+                                  :validator-cursor (inc (:validator-cursor conn 0))
+                                  :error err
+                                  :last-error err
+                                  :dropped (inc (:dropped conn 0))
+                                  :consecutive-send-failures (inc (:consecutive-send-failures conn 0)))
+                           (push-diagnostic diag-eff))]
+          [new-conn effects])
+
+        :persist-failed
+        (let [err (or (:error event) "persist-failed")
+              diag-eff {:effect :diagnose :reason :persist-failed :error err}
+              new-conn (-> conn
+                           (assoc :last-error err
+                                  :dropped (inc (long (:dropped conn 0))))
+                           (push-diagnostic diag-eff))]
+          [new-conn [diag-eff]])
+
+        :legacy-nippy-snapshot-rejected
+        (let [err (or (:error event) "legacy-nippy-snapshot-rejected")
+              diag-eff {:effect :diagnose :reason :legacy-nippy-snapshot-rejected :error err}
+              new-conn (-> conn
+                           (assoc :last-error err
+                                  :dropped (inc (long (:dropped conn 0))))
+                           (push-diagnostic diag-eff))]
+          [new-conn [diag-eff]])
+
+        :auto-sync-failed
+        (let [err (or (:error event) "auto-sync-failed")
+              diag-eff {:effect :diagnose :reason :auto-sync-failed :error err}
+              new-conn (-> conn
+                           (assoc :last-error err)
+                           (push-diagnostic diag-eff))]
+          [new-conn [diag-eff]])
+
+        :finalized-epoch-stalled
+        (let [diag-eff (or (:diagnose event)
+                           {:effect :diagnose
+                            :type :diagnose
+                            :reason :finalized-epoch-stalled
+                            :finalized-epoch (:finalized-epoch event)
+                            :stall-duration-ms (:stall-duration-ms event)})
+              new-conn (-> conn
+                           (assoc :last-error "finalized-epoch-stalled")
+                           (push-diagnostic diag-eff))]
+          [new-conn [diag-eff]])
+
+        :shutdown
+        (let [node-to-close (:node conn)
+              effects (if node-to-close
+                        [{:effect :close-node :node node-to-close :generation (:generation conn 0)}]
+                        [])
+              new-conn (assoc conn
+                              :phase :down
+                              :ok? false
+                              :channel-id nil
+                              :send-fn nil
+                              :node nil
+                              :error nil)]
+          [new-conn effects])
+
+        [conn []]))))

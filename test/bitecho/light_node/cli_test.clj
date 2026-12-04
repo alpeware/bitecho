@@ -12,8 +12,8 @@
 ;; =============================================================================
 
 (deftest test-supported-verbs-inventory
-  (testing "Exact 73 canonical verbs in supported-cli-verbs"
-    (is (= 73 (count cli/supported-cli-verbs)))
+  (testing "Exact 74 canonical verbs in supported-cli-verbs"
+    (is (= 74 (count cli/supported-cli-verbs)))
     (is (= (count (distinct cli/supported-cli-verbs)) (count cli/supported-cli-verbs)))
     (is (= cli/supported-cli-verbs (vec (sort cli/supported-cli-verbs))))
     (is (every? #(re-matches #"^[a-z0-9]+(-[a-z0-9]+)*$" %) cli/supported-cli-verbs))
