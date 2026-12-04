@@ -1,0 +1,17 @@
+{:bip-id "BIP-037"
+ :bip/id "BIP-037"
+ :title "BIP-037: Unification IV — Mechanical Shells, High-Fidelity Harness & Periodic Unification Sweeps"
+ :bip/title "BIP-037: Unification IV — Mechanical Shells, High-Fidelity Harness & Periodic Unification Sweeps"
+ :version "v0.23.27"
+ :bip/version "v0.23.27"
+ :milestone "D73"
+ :bip/milestone "D73"
+ :bip/status :consented
+ :date "2026-12-04"
+ :subnet-id "bitecho.org/dev"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :architecture-shell-thinning
+ :spec-cid "4eedaf709c2cf3cc4e9e32907cf7a390a599d163c6b69c36496dc508c5d34a5e"
+ :consensus-impact :none
+ :consensus-impact-note "Zero wire-format breaking change for consensus, pointer, or relay protocols. Thins JVM/CLJS shells via core-declared command specs in cli.cljc, declarative :effects + commit-*-outcome reducers, pure :pending-transfer-seq, expands self-path-owner ACL/MIME for capability/* (including /*/ wildcard matching), wires /directory/v1/ registration without weakening verify-directory-descriptor, and establishes periodic metric-driven Unification Sweeps (X=50 feat: commits across 7 repos)."
+ :open-findings []}

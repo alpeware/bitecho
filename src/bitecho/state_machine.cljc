@@ -2152,7 +2152,7 @@
           non-releases (remove #(= :release (:type %)) conditions)
           apportioned (escrow/apportion-settlement-take releases configured-bps)
           after-releases (reduce (fn [acc c]
-                                   (let [rec (:receiver c)
+                                   (let [rec (escrow/normalize-party (:receiver c))
                                          net-amt (long (:net c))
                                          take-amt (long (:take c))
                                          rec-acct (get-in (:ledger acc) [rec]
@@ -2165,7 +2165,7 @@
                                  {:ledger ledger :total-take 0 :total-net 0}
                                  apportioned)
           after-all (reduce (fn [acc c]
-                              (let [rec (:receiver c)
+                              (let [rec (escrow/normalize-party (:receiver c))
                                     amt (long (:amount c))
                                     rec-acct (get-in (:ledger acc) [rec]
                                                      (account/map->AccountState {:balance 0 :seq 0 :deps []}))

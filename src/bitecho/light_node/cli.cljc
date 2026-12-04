@@ -454,6 +454,112 @@
 ;; 4. Command Map Construction
 ;; =============================================================================
 
+;; =============================================================================
+;; Unification IV Wave 2 (BIP-037 #2): Core-Declared Command Specs & Shared Argv Extraction
+;; =============================================================================
+
+(def pre-verb-valued-flags
+  "Canonical set of valued CLI flags that may appear before a subverb across all Bitecho shells."
+  #{"--state-dir" "--control-port" "--bootstrap" "--relay-url"
+    "--subnet-id" "--subnet" "--subscribe-subnets" "--subnets"
+    "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
+    "--cmd-file" "--events-out" "--session-id" "--session"
+    "--min-seq" "--min-broadcast-seq" "--min-balance"
+    "--after-ts" "--ingress-tcp-port" "--p2p-udp-port" "--stun-servers"
+    "--trusted-dac-anchors" "--trusted-deploy-authorities" "--turn-server" "--turn-username"
+    "--turn-password" "--turn-realm" "--sync-interval-ms"
+    "--price" "--price-max" "--burn" "--burn-fee" "--to" "--from"
+    "--callee" "--peer" "--receiver" "--recipient"
+    "--amount" "--text" "--message" "--payload-hex" "--data" "--data-hex"
+    "--wait-open-ms" "--until-event"
+    "--path" "--cid" "--file" "--out" "--out-file" "--hex" "--seq" "--authority" "--prefix" "--mode"
+    "--slot" "--slot-id" "--nickname" "--domain" "--capability-id" "--capability-type"
+    "--price-echo" "--burn-floor" "--dac-id" "--holder" "--holder-pubkey" "--cap" "--max-amount"
+    "--allowed-ops" "--ttl-epochs" "--expiry-epoch" "--expires-epoch" "--op" "--nonce"
+    "--holder-privkey-hex"
+    "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms"
+    "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
+    "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
+    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"})
+
+(def runner-valued-flags
+  "Valued runner flags stripped from subargs after subverb extraction."
+  #{"--state-dir" "--control-port" "--bootstrap"})
+
+(defn extract-subverb-and-args
+  "Pure shared `.cljc` extractor (`BIP-037` Wave 2 #2): extracts the subverb and remaining
+   arguments, allowing global flags like `--state-dir <path>` to appear before or after the subverb."
+  [tokens]
+  (loop [rem (vec tokens)]
+    (if (empty? rem)
+      {:subverb nil :subargs []}
+      (let [tok (first rem)]
+        (if (contains? pre-verb-valued-flags tok)
+          (recur (vec (drop 2 rem)))
+          (if (str/starts-with? (str tok) "--")
+            (recur (vec (rest rem)))
+            (let [subverb tok
+                  rest-tokens (vec (rest rem))
+                  cleaned-subargs (loop [in rest-tokens
+                                         out []]
+                                    (if (empty? in)
+                                      out
+                                      (let [t (first in)]
+                                        (if (contains? runner-valued-flags t)
+                                          (recur (vec (drop 2 in)) out)
+                                          (recur (vec (rest in)) (conj out t))))))]
+              {:subverb subverb
+               :subargs cleaned-subargs})))))))
+
+(def command-specs
+  "Declarative core command-spec table (`BIP-037` Wave 2 #2) mapping domain verbs to
+   typed CLI flag definitions, file-read declarations, and effect metadata."
+  {"spend-dac-issue"
+   {:cmd "spend-dac-issue"
+    :flags [{:key "dac_id"       :flags ["--dac-id"] :type :string}
+            {:key "holder"       :flags ["--holder" "--holder-pubkey"] :type :string}
+            {:key "cap"          :flags ["--cap" "--max-amount"] :type :long :also-keys ["max_amount"]}
+            {:key "ttl_epochs"   :flags ["--ttl-epochs"] :type :long}
+            {:key "expiry_epoch" :flags ["--expiry-epoch" "--expires-epoch"] :type :long :also-keys ["expires_epoch"]}
+            {:key "allowed_ops"  :flags ["--allowed-ops"] :type :csv}]}
+   "spend-dac-spend"
+   {:cmd "spend-dac-spend"
+    :flags [{:key "dac_id"             :flags ["--dac-id"] :type :string}
+            {:key "op"                 :flags ["--op"] :type :string}
+            {:key "recipient"          :flags ["--recipient" "--receiver" "--to"] :type :string}
+            {:key "amount"             :flags ["--amount"] :type :long}
+            {:key "burn_fee"           :flags ["--burn-fee" "--burn"] :type :long}
+            {:key "nonce"              :flags ["--nonce"] :type :string}
+            {:key "holder_privkey_hex" :flags ["--holder-privkey-hex"] :type :string}]}
+   "spend-dac-revoke"
+   {:cmd "spend-dac-revoke"
+    :flags [{:key "dac_id" :flags ["--dac-id"] :type :string}]}
+   "spend-dac-list"
+   {:cmd "spend-dac-list"
+    :flags []}})
+
+(defn build-cmd-map-from-spec
+  "Pure spec-driven CLI argument mapper (`BIP-037` Wave 2 #2). Converts `tokens` into a
+   command map using `spec` from `command-specs`."
+  [spec tokens]
+  (reduce (fn [acc {:keys [key flags type also-keys]}]
+            (let [raw (case type
+                        :long (some #(extract-long-flag tokens % nil) flags)
+                        :bool (when (some #(has-flag? tokens %) flags) true)
+                        :csv (when-let [s (some #(extract-flag-value tokens % nil) flags)]
+                               (vec (remove str/blank? (map str/trim (str/split (str s) #",")))))
+                        (some #(extract-flag-value tokens % nil) flags))]
+              (if (some? raw)
+                (reduce (fn [m k] (assoc m k raw)) (assoc acc key raw) also-keys)
+                acc)))
+          {"cmd" (:cmd spec)}
+          (:flags spec)))
+
+(defn supported-command-specs
+  "Returns the core-declared command-spec map for shell/Hive introspection (`BIP-037`)."
+  []
+  command-specs)
+
 (defn build-cmd-map
   "Pure helper constructing a JSON command map from verb and arg tokens."
   [verb tokens]
@@ -1102,6 +1208,9 @@
                      (extract-flag-value clean-tokens "--slot" nil)
                      "default")
             data (extract-flag-value clean-tokens "--data" nil)
+            text (or (extract-flag-value clean-tokens "--text" nil)
+                     (extract-flag-value clean-tokens "--message" nil))
+            file-path (extract-flag-value clean-tokens "--file" nil)
             data-hex (extract-flag-value clean-tokens "--data-hex" nil)
             seq-num (extract-long-flag clean-tokens "--seq" nil)
             min-seq (extract-long-flag clean-tokens "--min-seq" nil)
@@ -1113,7 +1222,9 @@
             m {"cmd" "storage-put" "slot" slot "slot_id" slot}]
         (cond-> m
           sub (assoc "subnet_id" sub)
-          data (assoc "data" data)
+          (some? data) (assoc "data" data)
+          (and (nil? data) (some? text)) (assoc "text" text "data" text)
+          file-path (assoc "file" file-path)
           data-hex (assoc "data_hex" data-hex)
           seq-num (assoc "seq" seq-num)
           min-seq (assoc "min_seq" min-seq)
@@ -1804,7 +1915,9 @@
       "wait-event"
       (assoc (build-cmd-map "wait" clean-tokens) "canonical_cmd" "wait")
 
-      {"cmd" verb})))
+      (if-let [spec (get command-specs verb)]
+        (build-cmd-map-from-spec spec clean-tokens)
+        {"cmd" verb}))))
 
 (defn desugar-cli-cmd-map
   "Pure desugaring transformation (`F-U1`): maps any command map (using one of the 12

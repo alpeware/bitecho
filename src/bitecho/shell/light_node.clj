@@ -242,6 +242,14 @@
                              (catch Exception _ nil))]
                   (if h {"hex" h "data_hex" h} {})))
 
+          (and (= cmd "storage-put")
+               (nil? (get raw-map "data"))
+               (nil? (get raw-map "text"))
+               (nil? (get raw-map "data_hex"))
+               file-arg
+               (.exists (io/file file-arg)))
+          (assoc "data" (try (slurp file-arg) (catch Exception _ nil)))
+
           (and (= cmd "import-poll") file-arg)
           (assoc "file_content" (or (try (slurp file-arg) (catch Exception _ nil)) ""))
 

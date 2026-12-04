@@ -403,6 +403,7 @@
       (let [blob (:blob event)
             media-type (:blob/media-type blob)
             self-storage-blob? (or (= "application/x-bitecho-e2ee-fressian" media-type)
+                                   (= "application/x-bitecho-capability" media-type)
                                    (true? (:self-path-owner? event)))
             max-bytes (long (or (get-in policy [:subnet/storage :max-chunk-bytes])
                                 default-self-owner-max-blob-bytes))

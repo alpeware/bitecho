@@ -1328,6 +1328,14 @@
                              (catch :default _ nil))]
                   (if h {"hex" h "data_hex" h} {})))
 
+          (and (= cmd "storage-put")
+               (nil? (get raw-map "data"))
+               (nil? (get raw-map "text"))
+               (nil? (get raw-map "data_hex"))
+               file-arg
+               (.existsSync node-fs file-arg))
+          (assoc "data" (try (.readFileSync node-fs file-arg "utf8") (catch :default _ nil)))
+
           (and (= cmd "artifact-manifest-verify")
                file-arg
                (.existsSync node-fs file-arg))
@@ -1377,48 +1385,9 @@
        (relay/normalize-relay-base-url candidate)))))
 
 (defn- extract-subverb-and-args
-  "Extracts the subverb and remaining arguments, allowing global flags like
-   --state-dir <path> or --control-port <port> to appear before or after the subverb."
+  "Delegates to shared pure `.cljc` `bitecho.light-node.cli/extract-subverb-and-args` (`BIP-037` Wave 2 #2)."
   [tokens]
-  (let [pre-verb-valued-flags #{"--state-dir" "--control-port" "--bootstrap" "--relay-url"
-                                "--subnet-id" "--subnet" "--subscribe-subnets" "--subnets"
-                                "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
-                                "--cmd-file" "--events-out" "--session-id" "--session"
-                                "--min-seq" "--min-broadcast-seq" "--min-balance"
-                                "--after-ts" "--ingress-tcp-port" "--p2p-udp-port" "--stun-servers"
-                                "--trusted-dac-anchors" "--trusted-deploy-authorities" "--turn-server" "--turn-username"
-                                "--turn-password" "--turn-realm" "--sync-interval-ms"
-                                "--price" "--price-max" "--burn" "--to" "--from"
-                                "--callee" "--peer" "--receiver" "--recipient"
-                                "--amount" "--text" "--message" "--payload-hex"
-                                "--wait-open-ms" "--until-event"
-                                "--path" "--cid" "--file" "--out" "--out-file" "--hex" "--seq" "--authority" "--prefix" "--mode"
-                                "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms"
-                                "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
-                                "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
-                                "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"}
-        runner-valued-flags #{"--state-dir" "--control-port" "--bootstrap"}]
-    (loop [rem (vec tokens)]
-      (if (empty? rem)
-        {:subverb nil :subargs []}
-        (let [tok (first rem)]
-          (if (contains? pre-verb-valued-flags tok)
-            (recur (vec (drop 2 rem)))
-            (if (str/starts-with? tok "--")
-              (recur (vec (rest rem)))
-              ;; Found the subverb
-              (let [subverb tok
-                    rest-tokens (vec (rest rem))
-                    cleaned-subargs (loop [in rest-tokens
-                                           out []]
-                                      (if (empty? in)
-                                        out
-                                        (let [t (first in)]
-                                          (if (contains? runner-valued-flags t)
-                                            (recur (vec (drop 2 in)) out)
-                                            (recur (vec (rest in)) (conj out t))))))]
-                {:subverb subverb
-                 :subargs cleaned-subargs}))))))))
+  (cli/extract-subverb-and-args tokens))
 
 (defn parse-light-node-args
   "Parses light-node command line arguments into an options map."
@@ -1578,7 +1547,10 @@
                              :else [])
               :raw-args clean-args)
        ctl? (assoc :ctl-subverb (:subverb ctl-sub)
-                   :ctl-args (or (:subargs ctl-sub) []))
+                   :ctl-args (or (:subargs ctl-sub) [])
+                   :ctl-from-cmd-file? (boolean (and (nil? (:subverb ctl-sub))
+                                                     (string? cmd-file)
+                                                     (not (str/blank? cmd-file)))))
        sync-interval-ms (assoc :sync-interval-ms sync-interval-ms)
        home-set-price (assoc :home-set-price home-set-price)
        cmd-file (assoc :cmd-file cmd-file)
@@ -2593,15 +2565,16 @@
                             (cb @state-atom))))))))))))))))
 
 (defn replicate-published-pointer-async!
-  "D2 (Node.js): Replicates a locally published `anchor-subnet` or `capability-publish`
-   signed pointer + blob to `POST /artifact/v1/blob` and `POST /artifact/v1/pointer` on
-   `relay-url` so late-joining peers can discover it via HTTP read-through (Rule 5)."
+  "D2 / BIP-037 Wave 2 #1 (Node.js): Replicates a locally published `anchor-subnet` or
+   `capability-publish` signed pointer + blob to `POST /artifact/v1/blob` and
+   `POST /artifact/v1/pointer` on `relay-url`. Always invokes `(cb outcome-map)` with
+   explicit `{:ok? bool :status int :stage kw :body str}` — never silently swallows non-2xx."
   [state-atom eff-verb res relay-url cb]
   (let [pub-art (light-core/extract-publishable-pointer-artifact @state-atom eff-verb res)
         base (when (and (string? relay-url) (not (str/blank? relay-url)))
                (str/replace (str/trim relay-url) #"/+$" ""))]
     (if-not (and pub-art base)
-      (cb)
+      (cb {:ok? true :skipped? true})
       (let [blob-url (str base "/artifact/v1/blob")
             ptr-url (str base "/artifact/v1/pointer")
             ptr-edn (pr-str (:pointer pub-art))]
@@ -2613,15 +2586,55 @@
            (if-not (and (:status b-res) (<= 200 (:status b-res) 299))
              (do
                (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
-               (cb))
+               (cb {:ok? false
+                    :status (:status b-res)
+                    :stage :put-blob
+                    :body (:body b-res)}))
              (http-post-bytes-detailed!
               ptr-url ptr-edn
               {"Content-Type" "application/edn"}
               15000
               (fn [p-res]
-                (when-not (and (:status p-res) (<= 200 (:status p-res) 299))
-                  (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0)))
-                (cb))))))))))
+                (if-not (and (:status p-res) (<= 200 (:status p-res) 299))
+                  (do
+                    (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                    (cb {:ok? false
+                         :status (:status p-res)
+                         :stage :publish-pointer
+                         :body (:body p-res)}))
+                  (cb {:ok? true
+                       :status (:status p-res)
+                       :stage :publish-pointer})))))))))))
+
+(defn post-directory-register-async!
+  "BIP-037 Wave 3 F4 (Node.js): Executes `:http/post-directory` effect against the full-node
+   authority-signing endpoint `POST /directory/v1/<domain>/<nickname>` (Axiom M1: never weakens
+   `verify-directory-descriptor`). Invokes `(cb outcome-map)`."
+  [eff relay-url cb]
+  (let [base (when (and (string? relay-url) (not (str/blank? relay-url)))
+               (str/replace (str/trim relay-url) #"/+$" ""))
+        path (or (:path eff) (str "/directory/v1/" (:domain eff) "/" (:nickname eff)))
+        pop-map (:pop eff)]
+    (if-not (and base pop-map)
+      (cb {:ok? false :error "missing-relay-url-or-pop"})
+      (let [url (str base path)
+            body (.stringify js/JSON (clj->js {"pop" pop-map}))]
+        (http-post-bytes-detailed!
+         url body
+         {"Content-Type" "application/json"}
+         15000
+         (fn [resp]
+           (let [status (:status resp)
+                 parsed (when (string? (:body resp))
+                          (try (parse-json-safe (:body resp)) (catch :default _ nil)))]
+             (if (and status (<= 200 status 299))
+               (cb {:ok? true
+                    :status status
+                    :descriptor (when (map? parsed) (or (get parsed "descriptor") (:descriptor parsed)))})
+               (cb {:ok? false
+                    :status status
+                    :error (or (when (map? parsed) (get parsed "error")) "directory-register-failed")
+                    :body (:body resp)})))))))))
 
 (defn migrate-legacy-state-file!
   "BIP-025 §2.4 (V2, A1, A2): Crash-safe, idempotent extract-before-compact migration of legacy
@@ -5557,7 +5570,7 @@
                        (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
                      (finish-resp! res)))))
 
-              (contains? #{"verify-subnet-anchor" "capability-resolve"} eff-domain-verb)
+              (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list"} eff-domain-verb)
               (let [art-relay (or (get cmd-map "relay_url")
                                   (get cmd-map "relay-url")
                                   (:relay-url cmd-map)
@@ -5576,13 +5589,49 @@
                                   (get cmd-map "relay-url")
                                   (:relay-url cmd-map)
                                   relay-url)
-                    res (light-core/process-jsonl-line @state-atom effective-line (:privkey-bytes identity))]
+                    res (light-core/process-jsonl-line @state-atom effective-line (:privkey-bytes identity))
+                    live-envs (vec (or (:net-envelopes res) []))]
                 (when (:state res)
                   (reset! state-atom (:state res))
                   (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
+                ;; BIP-037 Wave 2 #1: Unconditionally forward (:net-envelopes res)
+                (when (seq live-envs)
+                  (send-routed-envelopes! live-envs
+                                          (when (connection-live? @conn-atom @state-atom) (:send-fn @conn-atom))
+                                          p2p-peers-atom
+                                          ingress-peers-atom
+                                          state-atom
+                                          (:pubkey identity)))
                 (replicate-published-pointer-async!
                  state-atom eff-domain-verb res art-relay
-                 (fn [] (finish-resp! res))))
+                 (fn [outcome]
+                   (let [committed (if (:skipped? outcome)
+                                     res
+                                     (light-core/commit-pointer-replication-outcome @state-atom res outcome))]
+                     (when (:state committed)
+                       (reset! state-atom (:state committed))
+                       (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
+                     (finish-resp! committed)))))
+
+              (= "directory-register" eff-domain-verb)
+              (let [dir-relay (or (get cmd-map "relay_url")
+                                  (get cmd-map "relay-url")
+                                  (:relay-url cmd-map)
+                                  relay-url)
+                    res (light-core/process-jsonl-line @state-atom effective-line (:privkey-bytes identity))
+                    dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects res)))]
+                (when (:state res)
+                  (reset! state-atom (:state res)))
+                (if (and dir-eff (true? (get-in res [:response "ok"])))
+                  (post-directory-register-async!
+                   dir-eff dir-relay
+                   (fn [outcome]
+                     (let [committed (light-core/commit-directory-register-outcome @state-atom res outcome)]
+                       (when (:state committed)
+                         (reset! state-atom (:state committed))
+                         (when state-file (try (save-light-state-async! state-file @state-atom) (catch :default _ nil))))
+                       (finish-resp! committed))))
+                  (finish-resp! res)))
 
               :else
               (let [st-before @state-atom
@@ -6032,15 +6081,22 @@
             port (or (:control-port opts) (get control-data "port") (get control-data :port))
             token (or (get control-data "token") (get control-data :token))
             subverb (:ctl-subverb opts)
-            subargs (:ctl-args opts)]
-        (if-not (and port token subverb)
+            subargs (:ctl-args opts)
+            cmd-file-path (when (:ctl-from-cmd-file? opts) (:cmd-file opts))
+            file-cmd-map (when (and cmd-file-path (.existsSync node-fs cmd-file-path))
+                           (try (parse-json-safe (.readFileSync node-fs cmd-file-path "utf8"))
+                                (catch :default _ nil)))]
+        (if-not (and port token (or subverb (map? file-cmd-map)))
           (let [err {"ok" false "error" "invalid-control-metadata-or-subverb"}]
             (emit-json-line! err)
             (.exit js/process 1))
-          (let [cmd-map (build-one-shot-cmd-map subverb subargs)
+          (let [cmd-map (if (map? file-cmd-map)
+                          file-cmd-map
+                          (build-one-shot-cmd-map subverb subargs))
+                eff-subverb (or subverb (get cmd-map "cmd") "ctl")
                 body-json (write-json-str cmd-map)
                 body-buf (.from (.-Buffer js/globalThis) body-json "utf8")
-                timeout-ms (cli/compute-ctl-request-timeout-ms subverb cmd-map)
+                timeout-ms (cli/compute-ctl-request-timeout-ms eff-subverb cmd-map)
                 req-opts (cond-> #js {:hostname "127.0.0.1"
                                       :port (int port)
                                       :path "/ctl"
@@ -7638,7 +7694,7 @@
                                                    (emit-json-line! (:response res))
                                                    (.exit js/process (if (true? (get (:response res) "ok")) 0 1))))))
 
-                                            (contains? #{"verify-subnet-anchor" "capability-resolve"} eff-domain-verb)
+                                            (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list"} eff-domain-verb)
                                             (let [art-relay (or (get cmd-map "relay_url")
                                                                 (get cmd-map "relay-url")
                                                                 (:relay-url cmd-map)
@@ -7662,9 +7718,36 @@
                                               (when state-file (save-light-state! state-file @state-atom))
                                               (replicate-published-pointer-async!
                                                state-atom eff-domain-verb res art-relay
-                                               (fn []
-                                                 (emit-json-line! (:response res))
-                                                 (.exit js/process (if (true? (get (:response res) "ok")) 0 1)))))
+                                               (fn [outcome]
+                                                 (let [committed (if (:skipped? outcome)
+                                                                   res
+                                                                   (light-core/commit-pointer-replication-outcome @state-atom res outcome))]
+                                                   (when (:state committed) (reset! state-atom (:state committed)))
+                                                   (when state-file (save-light-state! state-file @state-atom))
+                                                   (emit-json-line! (:response committed))
+                                                   (.exit js/process (if (true? (get (:response committed) "ok")) 0 1))))))
+
+                                            (= "directory-register" eff-domain-verb)
+                                            (let [dir-relay (or (get cmd-map "relay_url")
+                                                                (get cmd-map "relay-url")
+                                                                (:relay-url cmd-map)
+                                                                effective-relay-url)
+                                                  res (light-core/handle-command @state-atom cmd-map (:privkey-bytes identity))
+                                                  dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects res)))]
+                                              (when (:state res) (reset! state-atom (:state res)))
+                                              (if (and dir-eff (true? (get-in res [:response "ok"])))
+                                                (post-directory-register-async!
+                                                 dir-eff dir-relay
+                                                 (fn [outcome]
+                                                   (let [committed (light-core/commit-directory-register-outcome @state-atom res outcome)]
+                                                     (when (:state committed) (reset! state-atom (:state committed)))
+                                                     (when state-file (save-light-state! state-file @state-atom))
+                                                     (emit-json-line! (:response committed))
+                                                     (.exit js/process (if (true? (get (:response committed) "ok")) 0 1)))))
+                                                (do
+                                                  (when state-file (save-light-state! state-file @state-atom))
+                                                  (emit-json-line! (:response res))
+                                                  (.exit js/process (if (true? (get (:response res) "ok")) 0 1)))))
 
                                             :else
                                             (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)

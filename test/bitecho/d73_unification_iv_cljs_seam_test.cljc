@@ -6,12 +6,17 @@
    `F2`, `F3`, `F4`, and `F5` deterministically BEFORE Wave 2/3 fixes land."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            [bitecho.core.infra :as core-infra]
+            [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             #?(:cljs [bitecho.node-main :as node-main])
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
 
 (defn- make-test-node
   "Builds a deterministic fresh light-node state + keypair for seam testing."
@@ -154,3 +159,64 @@
                   (false? (:ok? @cb-arg))
                   (= 403 (:status @cb-arg)))
              "F2 (CLJS): replicate-published-pointer-async! must pass {:ok? false :status 403} to callback instead of swallowing 403 with 0-arg (cb)")))))
+
+;; =============================================================================
+;; Rule 1 Generative Invariants (F1 Monotonic Pending Seq, Wave 2 #1/#8 Outcomes, F2 ACL)
+;; =============================================================================
+
+(deftest prop-f1-pending-transfer-seq-never-regresses-test
+  (testing "Generative (Rule 1): apply-verified-chain-state-snapshot never regresses in-flight :pending-transfer-seq unless :network-generation increments"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [pending-seq (gen/choose 1 50)
+                              snap-seq (gen/choose 0 60)
+                              fin-ep (gen/choose 1 500)]
+                             (let [{:keys [state]} (make-test-node (str "f1-" pending-seq "-" snap-seq))
+                                   st-pending (-> state
+                                                  (assoc :transfer-seq pending-seq
+                                                         :pending-transfer-seq pending-seq
+                                                         :pending-transfer-epoch 10)
+                                                  (assoc-in [:account :seq] pending-seq))
+                                   st-synced (light-core/apply-verified-chain-state-snapshot
+                                              st-pending
+                                              {:balance 50000 :spendable 50000 :seq snap-seq :deps [] :finalized-epoch fin-ep})
+                                   expected-seq (max pending-seq snap-seq)]
+                               (and (= expected-seq (get-in st-synced [:account :seq]))
+                                    (= expected-seq (:transfer-seq st-synced))
+                                    (if (>= snap-seq pending-seq)
+                                      (nil? (:pending-transfer-seq st-synced))
+                                      (= pending-seq (:pending-transfer-seq st-synced)))))))]
+      (is (:pass? res) (str "F1 generative check failed: " (pr-str res))))))
+
+(deftest wave2-mechanical-outcomes-and-f2-capability-acl-test
+  (testing "commit-pointer-replication-outcome fails closed with typed :capability-denied on HTTP 403"
+    (let [{:keys [state]} (make-test-node "w2-403")
+          res {:response {"ok" true "cid" "abc"}}
+          committed (light-core/commit-pointer-replication-outcome
+                     state res {:ok? false :status 403 :stage :put-blob})]
+      (is (false? (get-in committed [:response "ok"])))
+      (is (= "capability-denied" (get-in committed [:response "error"])))
+      (is (= 403 (get-in committed [:response "http_status"])))
+      (is (= 1 (get-in committed [:state :diagnostics :capability-denied])))))
+  (testing "F2: default infra policy admits application/x-bitecho-capability blobs and capability/<pubkey>/* pointers"
+    (let [{:keys [pubkey privkey state]} (make-test-node "f2-acl")
+          pol (core-infra/default-infra-policy {:subnet-id "bitecho.org/lab-01"
+                                                :owner-pubkey pubkey
+                                                :allowlist #{}})
+          sub-st (core-subnet/init-subnet-instance pol)
+          pub-res (light-core/handle-command state
+                                             {"cmd" "capability-publish"
+                                              "subnet_id" "bitecho.org/lab-01"
+                                              "capability_id" "cap-acl-01"
+                                              "capability_type" "storage/blob-pinning"
+                                              "price_echo" 10
+                                              "burn_floor" 1
+                                              "seq" 1}
+                                             privkey)
+          blob (get-in pub-res [:response "blob"])
+          ptr (get-in pub-res [:response "pointer"])
+          r-blob (core-subnet/reduce-subnet sub-st {:type :put-blob :blob blob :sender pubkey})
+          r-ptr (core-subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer ptr :sender pubkey})]
+      (is (:applied? r-blob) (str "F2: capability blob must be admitted: " (pr-str (:error r-blob))))
+      (is (:applied? r-ptr) (str "F2: capability pointer must be admitted: " (pr-str (:error r-ptr)))))))
+

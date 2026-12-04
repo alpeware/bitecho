@@ -619,6 +619,23 @@
       (= pat p)
       {:matched? true}
 
+      (and (str/ends-with? pat "/<pubkey>/*")
+           (str/includes? pat "/*/"))
+      (let [star-idx (str/index-of pat "/*/")
+            pre (subs pat 0 (inc star-idx))
+            after-star (subs pat (+ star-idx 2))
+            mid (subs after-star 0 (- (count after-star) (count "<pubkey>/*")))]
+        (if (str/starts-with? p pre)
+          (let [mid-idx (str/index-of p mid (count pre))]
+            (if (and mid-idx (> mid-idx (count pre)))
+              (let [rest-p (subs p (+ mid-idx (count mid)))
+                    slash-idx (str/index-of rest-p "/")]
+                (if (and slash-idx (pos? slash-idx) (< (inc slash-idx) (count rest-p)))
+                  {:matched? true :owner (normalize-hex (subs rest-p 0 slash-idx))}
+                  {:matched? false}))
+              {:matched? false}))
+          {:matched? false}))
+
       (str/ends-with? pat "/<pubkey>/*")
       (let [prefix (subs pat 0 (- (count pat) (count "<pubkey>/*")))]
         (if (str/starts-with? p prefix)

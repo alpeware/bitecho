@@ -1961,9 +1961,19 @@
                                    0)]
     (if (and (not gen-incremented?) (< fin-epoch curr-fin-ep))
       state
-      (let [new-account {:balance (long (or (:balance snapshot) (get snapshot "balance") 0))
+      (let [snap-seq (long (or (:seq snapshot) (get snapshot "seq") 0))
+            local-pending-seq (if gen-incremented?
+                                0
+                                (long (or (:pending-transfer-seq state) 0)))
+            pending-still-in-flight? (and (not gen-incremented?)
+                                          (pos? local-pending-seq)
+                                          (< snap-seq local-pending-seq))
+            effective-seq (if pending-still-in-flight?
+                            local-pending-seq
+                            snap-seq)
+            new-account {:balance (long (or (:balance snapshot) (get snapshot "balance") 0))
                          :spendable (long (or (:spendable snapshot) (get snapshot "spendable") 0))
-                         :seq (long (or (:seq snapshot) (get snapshot "seq") 0))
+                         :seq effective-seq
                          :deps (vec (or (:deps snapshot) (get snapshot "deps") []))
                          :finalized-epoch fin-epoch}
             has-escrows? (or (contains? snapshot :escrows) (contains? snapshot "escrows"))
@@ -1998,14 +2008,18 @@
         (cond-> (-> state
                     (assoc :account new-account
                            :network-generation snap-gen
-                           :transfer-seq (:seq new-account)
-                           :last-transfer-hash (last (:deps new-account))
+                           :transfer-seq effective-seq
+                           :last-transfer-hash (if pending-still-in-flight?
+                                                 (or (:last-transfer-hash state) (last (:deps new-account)))
+                                                 (last (:deps new-account)))
                            :epoch (if (or gen-incremented?
                                           (> (long (or (:epoch state) 0)) (+ fin-epoch 1000)))
                                     fin-epoch
                                     (max (long (or (:epoch state) 0)) fin-epoch))
                            :epoch-initialized? true
                            :escrows merged-escrows)
+                    (cond-> (not pending-still-in-flight?)
+                      (dissoc :pending-transfer-seq :pending-transfer-epoch))
                     (update :credited-tx-ids (fn [c] (into (or c #{}) (map str (:deps new-account))))))
           (and (map? snap-vsh) (seq snap-vsh))
           (update :validator-set-history (fnil merge {}) snap-vsh)
@@ -4797,6 +4811,8 @@
                                      privkey-bytes)
                         new-state (cond-> (-> state
                                               (assoc :transfer-seq seq-num
+                                                     :pending-transfer-seq (max (long (or (:pending-transfer-seq state) 0)) seq-num)
+                                                     :pending-transfer-epoch (effective-chain-epoch state)
                                                      :last-transfer-hash (:transfer-hash res)
                                                      :dac-spend (:new-dac-spend dac-auth))
                                               (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
@@ -5420,14 +5436,19 @@
                     (:pubkey resolved)
                     raw-holder)
         cur-ep (effective-chain-epoch state)
-        cap (long (or (parse-long-safe (or (get cmd-map "cap") (:cap cmd-map)) nil)
+        cap (long (or (parse-long-safe (or (get cmd-map "cap") (:cap cmd-map)
+                                           (get cmd-map "max_amount") (get cmd-map "max-amount")
+                                           (:max_amount cmd-map) (:max-amount cmd-map))
+                                       nil)
                       default-faucet-spend-dac-cap-ech))
         ttl (long (or (parse-long-safe (or (get cmd-map "ttl_epochs") (get cmd-map "ttl-epochs")
                                            (:ttl_epochs cmd-map) (:ttl-epochs cmd-map))
                                        nil)
                       default-faucet-spend-dac-ttl-epochs))
         exp-ep (long (or (parse-long-safe (or (get cmd-map "expiry_epoch") (get cmd-map "expiry-epoch")
-                                              (:expiry_epoch cmd-map) (:expiry-epoch cmd-map))
+                                              (:expiry_epoch cmd-map) (:expiry-epoch cmd-map)
+                                              (get cmd-map "expires_epoch") (get cmd-map "expires-epoch")
+                                              (:expires_epoch cmd-map) (:expires-epoch cmd-map))
                                           nil)
                          (+ cur-ep ttl)))
         allowed-ops (normalize-allowed-ops (or (get cmd-map "allowed_ops") (get cmd-map "allowed-ops")
@@ -5751,6 +5772,12 @@
                         "domain" norm-domain
                         "uri" (str norm-domain "/" norm-nick)
                         "pop" pop-str-map}
+             :effects [{:effect :http/post-directory
+                        :domain norm-domain
+                        :nickname norm-nick
+                        :uri (str norm-domain "/" norm-nick)
+                        :path (str "/directory/v1/" norm-domain "/" norm-nick)
+                        :pop pop-str-map}]
              :net-envelopes []
              :stdout-events []}))))))
 
@@ -6790,200 +6817,218 @@
          :net-envelopes []
          :stdout-events []})
       (let [st-after-burn (:state burn-chk)
-            raw-data (get effective-map "data" (get effective-map "payload" (get effective-map :data (:payload effective-map))))
+            raw-data (or (get effective-map "data")
+                         (get effective-map "payload")
+                         (get effective-map "text")
+                         (:data effective-map)
+                         (:payload effective-map)
+                         (:text effective-map))
             raw-hex (or (get effective-map "data_hex") (get effective-map "data-hex")
                         (:data_hex effective-map) (:data-hex effective-map))
             data (cond
                    (some? raw-data) raw-data
                    (and (string? raw-hex) (not (str/blank? raw-hex))) (fressian/hex->bytes raw-hex)
-                   :else nil)
-            slot (str (or (get effective-map "slot_id") (get effective-map "slot-id")
-                          (:slot_id effective-map) (:slot-id effective-map)
-                          (get effective-map "slot") (:slot effective-map)
-                          "default"))
-            subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) _sub-id "global"))
-            path (str "storage/" (:pubkey state) "/" slot)
-            min-seq (long (get-in state [:storage-min-seqs [subnet path]] 0))
-            seq-num (long (or (get effective-map "seq") (:seq effective-map) (inc min-seq)))
-            context (or (get effective-map "context") (:context effective-map))
-            nonce (or (get effective-map "nonce") (:nonce effective-map))
-            local-only? (boolean (or (get effective-map "local_only")
-                                     (get effective-map "local-only")
-                                     (:local-only effective-map)
-                                     (:local_only effective-map)))
-            raw-mode (or (get effective-map "mode") (:mode effective-map))
-            req-mode (if (some? raw-mode)
-                       (delta/normalize-write-mode raw-mode)
-                       :full)
-            prev-ptr (or (get-in state [:storage-pointers [subnet path]])
-                         (get-in state [:pointers [subnet path]]))
-            chain-info (get-in state [:storage-chains [subnet path]])
-            cached (get-in state [:storage-read-cache [subnet path]])
-            prev-res (when (and (contains? #{:delta :auto} req-mode) (some? prev-ptr))
-                       (if (and (map? cached)
-                                (contains? cached :data)
-                                (= (:pointer/target prev-ptr) (:cid cached)))
-                         {:ok? true :data (:data cached)}
-                         (storage/unpack-delta-chain {:privkey privkey-bytes
-                                                      :pubkey (:pubkey state)
-                                                      :pointer prev-ptr
-                                                      :blobs-by-cid (merge (:blobs state) (:storage-blobs state))
-                                                      :cached-entry cached
-                                                      :context context})))
-            pack-opts (cond-> {:privkey privkey-bytes
-                               :pubkey (:pubkey state)
-                               :subnet-id subnet
-                               :slot slot
-                               :seq seq-num
-                               :mode (or req-mode raw-mode :full)
-                               :state-data data
-                               :context context
-                               :nonce-bytes nonce}
-                        prev-ptr (assoc :prev-pointer prev-ptr)
-                        (:ok? prev-res) (assoc :prev-state (:data prev-res))
-                        chain-info (assoc :chain-bytes (:chain-bytes chain-info)
-                                          :base-bytes (:base-bytes chain-info)))
-            pack-res (if (and (= req-mode :delta) prev-res (not (:ok? prev-res)))
-                       {:ok? false :error (or (:error prev-res) :missing-delta-base)}
-                       (storage/pack-encrypted-state pack-opts))]
-        (if-not (:ok? pack-res)
-          (let [reason (:error pack-res)
-                diag {:effect :diagnose
-                      :type :diagnose
-                      :reason reason
-                      :path path
-                      :subnet-id subnet}]
+                   :else nil)]
+        (if (nil? data)
+          (let [err (errors/canonical-error :missing-storage-data {:failure-type :missing-payload})
+                st-err (-> state
+                           (update-in [:diagnostics :storage-put-missing-payload] (fnil inc 0))
+                           (errors/record-error-diagnostic err))]
             {:ok? false
-             :state (update-in state [:diagnostics :storage-put-failed] (fnil inc 0))
-             :response {"ok" false "error" (name reason)}
-             :effects [diag]
+             :state st-err
+             :response (assoc (errors/canonical-error->wire err)
+                              "error" "missing-storage-data"
+                              "failure_type" "missing-payload")
+             :effects [(errors/diagnose-effect err)]
              :net-envelopes []
              :stdout-events []})
-          (let [cid (:cid pack-res)
-                blob (:blob pack-res)
-                ptr (:pointer pack-res)
-                eff-mode (or (:mode pack-res) :full)
-                size-bytes (if blob (fressian/count-bytes (:blob/bytes blob)) 0)
-                prev-cids (vec (or (:chain-cids chain-info)
-                                   (when prev-ptr [(:pointer/target prev-ptr)])
-                                   []))
-                next-chain (if (= :delta eff-mode)
-                             {:anchor-cid (or (:pointer/anchor-cid ptr) (:anchor-cid chain-info))
-                              :chain-cids (conj prev-cids cid)
-                              :chain-bytes (:chain-bytes pack-res)
-                              :base-bytes (:base-bytes pack-res)}
-                             {:anchor-cid cid
-                              :chain-cids [cid]
-                              :chain-bytes size-bytes
-                              :base-bytes size-bytes})
-                obsolete-cids (if (= :full eff-mode)
-                                (vec (remove #{cid} prev-cids))
-                                [])
-                rep-payload {:protocol-version current-wire-version
-                             :wire-format current-wire-format
-                             :bitecho/type :storage-replicate
-                             :subnet-id subnet
-                             :path path
-                             :blob blob
-                             :pointer ptr
-                             :sender (:pubkey state)
-                             :epoch (or (:epoch state) 0)
-                             :timestamp (now-utc-ms)}
-                outer-sub (if (pos? burn-amt) "*" subnet)
-                rep-envelope (when privkey-bytes
-                               (let [gossip-env (build-gossip-envelope
-                                                 (normalize-pubkey-hex (:pubkey state))
-                                                 privkey-bytes
-                                                 (freeze-payload rep-payload)
-                                                 burn-amt
-                                                 outer-sub)]
-                                 (merge rep-payload gossip-env {:p2p-broadcast? true})))
-                cache-eff (when blob
-                            {:effect :cache-put
-                             :cid cid
-                             :blob blob
-                             :size-bytes size-bytes
-                             :media-type (:blob/media-type blob)
-                             :tier :active-pointer})]
-            (if local-only?
-              (let [diag {:effect :diagnose
+          (let [slot (str (or (get effective-map "slot_id") (get effective-map "slot-id")
+                              (:slot_id effective-map) (:slot-id effective-map)
+                              (get effective-map "slot") (:slot effective-map)
+                              "default"))
+                subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) _sub-id "global"))
+                path (str "storage/" (:pubkey state) "/" slot)
+                min-seq (long (get-in state [:storage-min-seqs [subnet path]] 0))
+                seq-num (long (or (get effective-map "seq") (:seq effective-map) (inc min-seq)))
+                context (or (get effective-map "context") (:context effective-map))
+                nonce (or (get effective-map "nonce") (:nonce effective-map))
+                local-only? (boolean (or (get effective-map "local_only")
+                                         (get effective-map "local-only")
+                                         (:local-only effective-map)
+                                         (:local_only effective-map)))
+                raw-mode (or (get effective-map "mode") (:mode effective-map))
+                req-mode (if (some? raw-mode)
+                           (delta/normalize-write-mode raw-mode)
+                           :full)
+                prev-ptr (or (get-in state [:storage-pointers [subnet path]])
+                             (get-in state [:pointers [subnet path]]))
+                chain-info (get-in state [:storage-chains [subnet path]])
+                cached (get-in state [:storage-read-cache [subnet path]])
+                prev-res (when (and (contains? #{:delta :auto} req-mode) (some? prev-ptr))
+                           (if (and (map? cached)
+                                    (contains? cached :data)
+                                    (= (:pointer/target prev-ptr) (:cid cached)))
+                             {:ok? true :data (:data cached)}
+                             (storage/unpack-delta-chain {:privkey privkey-bytes
+                                                          :pubkey (:pubkey state)
+                                                          :pointer prev-ptr
+                                                          :blobs-by-cid (merge (:blobs state) (:storage-blobs state))
+                                                          :cached-entry cached
+                                                          :context context})))
+                pack-opts (cond-> {:privkey privkey-bytes
+                                   :pubkey (:pubkey state)
+                                   :subnet-id subnet
+                                   :slot slot
+                                   :seq seq-num
+                                   :mode (or req-mode raw-mode :full)
+                                   :state-data data
+                                   :context context
+                                   :nonce-bytes nonce}
+                            prev-ptr (assoc :prev-pointer prev-ptr)
+                            (:ok? prev-res) (assoc :prev-state (:data prev-res))
+                            chain-info (assoc :chain-bytes (:chain-bytes chain-info)
+                                              :base-bytes (:base-bytes chain-info)))
+                pack-res (if (and (= req-mode :delta) prev-res (not (:ok? prev-res)))
+                           {:ok? false :error (or (:error prev-res) :missing-delta-base)}
+                           (storage/pack-encrypted-state pack-opts))]
+            (if-not (:ok? pack-res)
+              (let [reason (:error pack-res)
+                    diag {:effect :diagnose
                           :type :diagnose
-                          :reason :storage-put-local-only
-                          :cid cid
+                          :reason reason
                           :path path
-                          :seq seq-num}
-                    st-base (if (seq obsolete-cids)
-                              (-> st-after-burn
-                                  (update :blobs #(apply dissoc (or % {}) obsolete-cids))
-                                  (update :storage-blobs #(apply dissoc (or % {}) obsolete-cids)))
-                              st-after-burn)
-                    st-local (-> st-base
-                                 (assoc-in [:blobs cid] blob)
-                                 (assoc-in [:pointers [subnet path]] ptr)
-                                 (assoc-in [:storage-blobs cid] blob)
-                                 (assoc-in [:storage-pointers [subnet path]] ptr)
-                                 (assoc-in [:storage-min-seqs [subnet path]] seq-num)
-                                 (assoc-in [:storage-chains [subnet path]] next-chain)
-                                 (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data data})
-                                 (update-in [:diagnostics :storage-put-local-only] (fnil inc 0))
-                                 (sync-read-index-pointer st-after-burn subnet path :storage ptr))]
-                {:ok? true
-                 :local-only? true
-                 :pending-publish? false
-                 :state st-local
-                 :response {"ok" true
-                            "cid" cid
-                            "path" path
-                            "seq" seq-num
-                            "slot" slot
-                            "slot_id" slot
-                            "subnet_id" subnet
-                            "mode" (name eff-mode)
-                            "size_bytes" size-bytes
-                            "burn" burn-amt
-                            "replicated" false
-                            "local_only" true
-                            "blob" blob
-                            "pointer" ptr}
+                          :subnet-id subnet}]
+                {:ok? false
+                 :state (update-in state [:diagnostics :storage-put-failed] (fnil inc 0))
+                 :response {"ok" false "error" (name reason)}
                  :effects [diag]
-                 :cache-effects (if cache-eff [cache-eff] [])
-                 :net-envelopes (if rep-envelope [rep-envelope] [])
+                 :net-envelopes []
                  :stdout-events []})
-              {:ok? true
-               :local-only? false
-               :pending-publish? true
-               :state state
-               :publish-intent {:cid cid
-                                :path path
-                                :subnet subnet
-                                :slot slot
-                                :seq seq-num
-                                :mode eff-mode
-                                :chain-info next-chain
-                                :obsolete-cids obsolete-cids
-                                :plain-data data
-                                :size-bytes size-bytes
-                                :burn burn-amt
-                                :blob blob
-                                :pointer ptr
-                                :state-after-burn st-after-burn}
-               :response {"ok" false
-                          "pending" true
-                          "cid" cid
-                          "path" path
-                          "seq" seq-num
-                          "slot" slot
-                          "slot_id" slot
-                          "subnet_id" subnet
-                          "mode" (name eff-mode)
-                          "size_bytes" size-bytes
-                          "burn" burn-amt
-                          "replicated" false
-                          "blob" blob
-                          "pointer" ptr}
-               :effects []
-               :net-envelopes (if rep-envelope [rep-envelope] [])
-               :stdout-events []})))))))
+              (let [cid (:cid pack-res)
+                    blob (:blob pack-res)
+                    ptr (:pointer pack-res)
+                    eff-mode (or (:mode pack-res) :full)
+                    size-bytes (if blob (fressian/count-bytes (:blob/bytes blob)) 0)
+                    prev-cids (vec (or (:chain-cids chain-info)
+                                       (when prev-ptr [(:pointer/target prev-ptr)])
+                                       []))
+                    next-chain (if (= :delta eff-mode)
+                                 {:anchor-cid (or (:pointer/anchor-cid ptr) (:anchor-cid chain-info))
+                                  :chain-cids (conj prev-cids cid)
+                                  :chain-bytes (:chain-bytes pack-res)
+                                  :base-bytes (:base-bytes pack-res)}
+                                 {:anchor-cid cid
+                                  :chain-cids [cid]
+                                  :chain-bytes size-bytes
+                                  :base-bytes size-bytes})
+                    obsolete-cids (if (= :full eff-mode)
+                                    (vec (remove #{cid} prev-cids))
+                                    [])
+                    rep-payload {:protocol-version current-wire-version
+                                 :wire-format current-wire-format
+                                 :bitecho/type :storage-replicate
+                                 :subnet-id subnet
+                                 :path path
+                                 :blob blob
+                                 :pointer ptr
+                                 :sender (:pubkey state)
+                                 :epoch (or (:epoch state) 0)
+                                 :timestamp (now-utc-ms)}
+                    outer-sub (if (pos? burn-amt) "*" subnet)
+                    rep-envelope (when privkey-bytes
+                                   (let [gossip-env (build-gossip-envelope
+                                                     (normalize-pubkey-hex (:pubkey state))
+                                                     privkey-bytes
+                                                     (freeze-payload rep-payload)
+                                                     burn-amt
+                                                     outer-sub)]
+                                     (merge rep-payload gossip-env {:p2p-broadcast? true})))
+                    cache-eff (when blob
+                                {:effect :cache-put
+                                 :cid cid
+                                 :blob blob
+                                 :size-bytes size-bytes
+                                 :media-type (:blob/media-type blob)
+                                 :tier :active-pointer})]
+                (if local-only?
+                  (let [diag {:effect :diagnose
+                              :type :diagnose
+                              :reason :storage-put-local-only
+                              :cid cid
+                              :path path
+                              :seq seq-num}
+                        st-base (if (seq obsolete-cids)
+                                  (-> st-after-burn
+                                      (update :blobs #(apply dissoc (or % {}) obsolete-cids))
+                                      (update :storage-blobs #(apply dissoc (or % {}) obsolete-cids)))
+                                  st-after-burn)
+                        st-local (-> st-base
+                                     (assoc-in [:blobs cid] blob)
+                                     (assoc-in [:pointers [subnet path]] ptr)
+                                     (assoc-in [:storage-blobs cid] blob)
+                                     (assoc-in [:storage-pointers [subnet path]] ptr)
+                                     (assoc-in [:storage-min-seqs [subnet path]] seq-num)
+                                     (assoc-in [:storage-chains [subnet path]] next-chain)
+                                     (assoc-in [:storage-read-cache [subnet path]] {:cid cid :data data})
+                                     (update-in [:diagnostics :storage-put-local-only] (fnil inc 0))
+                                     (sync-read-index-pointer st-after-burn subnet path :storage ptr))]
+                    {:ok? true
+                     :local-only? true
+                     :pending-publish? false
+                     :state st-local
+                     :response {"ok" true
+                                "cid" cid
+                                "path" path
+                                "seq" seq-num
+                                "slot" slot
+                                "slot_id" slot
+                                "subnet_id" subnet
+                                "mode" (name eff-mode)
+                                "size_bytes" size-bytes
+                                "burn" burn-amt
+                                "replicated" false
+                                "local_only" true
+                                "blob" blob
+                                "pointer" ptr}
+                     :effects [diag]
+                     :cache-effects (if cache-eff [cache-eff] [])
+                     :net-envelopes (if rep-envelope [rep-envelope] [])
+                     :stdout-events []})
+                  {:ok? true
+                   :local-only? false
+                   :pending-publish? true
+                   :state state
+                   :publish-intent {:cid cid
+                                    :path path
+                                    :subnet subnet
+                                    :slot slot
+                                    :seq seq-num
+                                    :mode eff-mode
+                                    :chain-info next-chain
+                                    :obsolete-cids obsolete-cids
+                                    :plain-data data
+                                    :size-bytes size-bytes
+                                    :burn burn-amt
+                                    :blob blob
+                                    :pointer ptr
+                                    :state-after-burn st-after-burn}
+                   :response {"ok" false
+                              "pending" true
+                              "cid" cid
+                              "path" path
+                              "seq" seq-num
+                              "slot" slot
+                              "slot_id" slot
+                              "subnet_id" subnet
+                              "mode" (name eff-mode)
+                              "size_bytes" size-bytes
+                              "burn" burn-amt
+                              "replicated" false
+                              "blob" blob
+                              "pointer" ptr}
+                   :effects []
+                   :net-envelopes (if rep-envelope [rep-envelope] [])
+                   :stdout-events []})))))))))
 
 (defn commit-storage-put-outcome
   "Pure shell-confirmation reducer for `storage-put` (BIP-022 Stage A, Row 7; Rules 2 & 5).
@@ -7851,6 +7896,13 @@
                     "seq" seq-num
                     "blob" blob
                     "pointer" ptr}
+         :effects (cond-> [{:effect :http/replicate-pointer
+                            :verb "capability-publish"
+                            :subnet-id subnet
+                            :path path
+                            :cid cid}]
+                    rep-envelope (conj {:effect :net/send-envelopes
+                                        :envelopes [rep-envelope]}))
          :net-envelopes (if rep-envelope [rep-envelope] [])
          :stdout-events []}))))
 
@@ -8217,6 +8269,115 @@
              :media-type (or (:blob/media-type blob) "application/x-bitecho-capability")}))
 
         nil))))
+
+(defn commit-pointer-replication-outcome
+  "Pure shell-outcome commit reducer (`BIP-037` Wave 2 #1 & #8; Rules 2 & 5).
+   Takes the shell's HTTP replication outcome `{:ok? bool :status int :stage kw :body str}`
+   for `capability-publish` / `anchor-subnet` and returns `{:state st' :response resp' :effects [...]}`.
+   Never silently swallows non-2xx HTTP responses: `403` emits typed `:capability-denied`,
+   other failures emit `:remote-pointer-publish-failed` and fail closed (`ok: false`)."
+  [state res outcome]
+  (let [resp (or (:response res) {})
+        ok? (true? (:ok? outcome))
+        status (:status outcome)
+        stage (:stage outcome)]
+    (if ok?
+      {:state state
+       :response (cond-> (assoc resp "replicated" true)
+                   status (assoc "http_status" status))
+       :effects []}
+      (let [failure-type (if (= 403 status) :capability-denied :remote-pointer-publish-failed)
+            err-str (if (= 403 status) "capability-denied" "remote-pointer-publish-failed")
+            diag {:effect :diagnose
+                  :type :diagnose
+                  :reason failure-type
+                  :status status
+                  :stage stage}
+            st' (-> state
+                    (update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                    (cond-> (= 403 status)
+                      (update-in [:diagnostics :capability-denied] (fnil inc 0))))]
+        {:state st'
+         :response (cond-> (assoc resp
+                                  "ok" false
+                                  "replicated" false
+                                  "error" err-str
+                                  "failure_type" (name failure-type))
+                     status (assoc "http_status" status)
+                     stage (assoc "stage" (name stage)))
+         :effects [diag]}))))
+
+(defn commit-directory-register-outcome
+  "Pure shell-outcome commit reducer (`BIP-037` Wave 2 #1 & Wave 3 F4; Axiom M1).
+   Ingests the full-node `POST /directory/v1/<domain>/<nickname>` HTTP outcome.
+   When a signed `:descriptor` is returned, verifies it via `exec-directory-verify`
+   without ever weakening `verify-directory-descriptor`."
+  [state res outcome]
+  (let [resp (or (:response res) {})
+        ok? (true? (:ok? outcome))
+        status (:status outcome)
+        raw-desc (or (:descriptor outcome)
+                     (get outcome "descriptor"))]
+    (if-not ok?
+      (let [st' (update-in state [:diagnostics :directory-register-failed] (fnil inc 0))]
+        {:state st'
+         :response (cond-> (assoc resp
+                                  "ok" false
+                                  "registered" false
+                                  "error" (or (:error outcome) "directory-register-failed")
+                                  "failure_type" (if (= 403 status) "capability-denied" "directory-register-failed"))
+                     status (assoc "http_status" status))
+         :effects [{:effect :diagnose
+                    :type :diagnose
+                    :reason :directory-register-failed
+                    :status status}]})
+      (if (some? raw-desc)
+        (let [nick (or (get resp "nickname") (:nickname outcome))
+              v-res (exec-directory-verify state {"nickname" nick "descriptor" raw-desc})]
+          (if (true? (get-in v-res [:response "ok"]))
+            {:state (:state v-res)
+             :response (assoc resp
+                              "ok" true
+                              "registered" true
+                              "verified" true
+                              "descriptor" raw-desc)
+             :effects []}
+            {:state (update-in state [:diagnostics :directory-register-verify-failed] (fnil inc 0))
+             :response (assoc resp
+                              "ok" false
+                              "registered" false
+                              "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
+                              "failure_type" "protocol-mismatch")
+             :effects [{:effect :diagnose
+                        :type :diagnose
+                        :reason :directory-register-verify-failed}]}))
+        {:state state
+         :response (cond-> (assoc resp "ok" true "registered" true)
+                     status (assoc "http_status" status))
+         :effects []}))))
+
+(defn plan-command-effects
+  "Pure declarative shell-effect planner (`BIP-037` Wave 2 #1 & #2).
+   Computes the canonical `:effects` vector for any command result so JVM, CLJS, and Hive
+   shells execute identically with zero per-verb envelope-dropping branches:
+   - ALWAYS emits `:net/send-envelopes` whenever `(seq (:net-envelopes res))`.
+   - Emits `:http/replicate-pointer` for `capability-publish` / `anchor-subnet`.
+   - Emits `:http/post-directory` for `directory-register`."
+  [state eff-verb _cmd-map res]
+  (let [base-effs (vec (or (:effects res) []))
+        has-eff? (fn [k] (boolean (some #(= k (:effect %)) base-effs)))
+        envs (vec (or (:net-envelopes res) []))
+        pub-art (when (and (contains? #{"anchor-subnet" "capability-publish"} eff-verb)
+                           (true? (get-in res [:response "ok"])))
+                  (extract-publishable-pointer-artifact (or (:state res) state) eff-verb res))]
+    (cond-> base-effs
+      (and (seq envs) (not (has-eff? :net/send-envelopes)))
+      (conj {:effect :net/send-envelopes :envelopes envs})
+
+      (and pub-art (not (has-eff? :http/replicate-pointer)))
+      (conj {:effect :http/replicate-pointer
+             :verb eff-verb
+             :artifact pub-art}))))
 
 (defn- canonical-governance-replicate-payload
   [subnet-id op sender epoch body]
