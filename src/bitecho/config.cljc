@@ -55,6 +55,15 @@
   "Fail-closed default set of pinned Ed25519 deploy authority public keys (HEX)."
   #{infra-cold-root-pubkey devnet-deploy-authority-pubkey})
 
+(def default-trusted-directory-pubkeys
+  "Shipped default set of trusted directory authority Ed25519 public keys (HEX):
+   the three official Bitecho infra relays (`ns1`, `ns2`, `ns3`).
+   Each node owns its `:trusted-directory-pubkeys` config set and may override
+   or extend these defaults."
+  #{"302a300506032b6570032100cd5be4b2c2f08ac78178db2e8f7d57ea3e01b09373a18a15c17f64294033ce3a"
+    "302a300506032b6570032100e4e5921c1b4bd6444da44493d2e63fcb916b91dad7ad32f10e92d850c8ba501c"
+    "302a300506032b6570032100c9cee982d272e9761035aea742378daebf06e20bf1edead46254c8c8b0c90013"})
+
 (def legacy-unbound-offer-hash-sunset
   "Sunset ISO timestamp after which unbound offer hashes (|net:<uri> missing) are strictly rejected."
   "2026-12-31")

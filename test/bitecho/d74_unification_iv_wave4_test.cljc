@@ -14,6 +14,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.core :as light-core]
+            [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -336,4 +337,93 @@
                                     (= "malformed-descriptor" (get-in lookup-raw [:response "error"]))
                                     (false? (get-in lookup-wrong [:response "ok"]))
                                     (= "untrusted-directory-authority" (get-in lookup-wrong [:response "error"]))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-item13-option-b-trusted-directory-pubkeys-config-test
+  (testing "Shipped defaults pre-populate ns1..ns3 pubkeys and node-owned :trusted-directory-pubkeys overrides cleanly"
+    (is (= 3 (count config/default-trusted-directory-pubkeys)))
+    (let [agent (make-node "optb-default-agent")
+          st-default (light-core/init-light-state {:pubkey (:pubkey agent)}
+                                                  {:subnet-id "devnet.bitecho.org"
+                                                   :epoch 100})
+          st-empty (light-core/init-light-state {:pubkey (:pubkey agent)}
+                                                {:subnet-id "devnet.bitecho.org"
+                                                 :epoch 100
+                                                 :trusted-directory-pubkeys #{}})]
+      (is (= config/default-trusted-directory-pubkeys (:trusted-directory-pubkeys st-default)))
+      (is (= #{} (:trusted-directory-pubkeys st-empty)))))
+  (testing "Generative (Rule 1): multi-authority trusted-directory-pubkeys set admits any configured authority, rejects outsiders/empty/expired, and supports legacy state upgrade"
+    (let [res (tc/quick-check
+               25
+               (prop/for-all [seed (gen/choose 1 500)
+                              idx (gen/choose 0 2)
+                              chain-ep (gen/choose 100 250000)]
+                             (let [agent (make-node (str "optb-agent-" seed))
+                                   kps (mapv #(crypto/generate-keypair (str "optb-relay-" seed "-" %)) [0 1 2])
+                                   pubs (mapv #(str/lower-case (fressian/bytes->hex (:public %))) kps)
+                                   chosen-kp (nth kps idx)
+                                   chosen-pub (nth pubs idx)
+                                   outsider-kp (crypto/generate-keypair (str "optb-outsider-" seed))
+                                   outsider-pub (str/lower-case (fressian/bytes->hex (:public outsider-kp)))
+                                   nick (str "optb-nick-" seed)
+                                   pop-map (light-core/create-directory-pop
+                                            (:privkey agent)
+                                            {:domain "bitecho.org"
+                                             :nickname nick
+                                             :pubkey (:pubkey agent)
+                                             :home-set ["ns1" "ns2" "ns3"]
+                                             :epoch chain-ep})
+                                   cs-ok (light-core/countersign-directory-pop (:private chosen-kp) chosen-pub pop-map chain-ep)
+                                   cs-out (light-core/countersign-directory-pop (:private outsider-kp) outsider-pub pop-map chain-ep)
+                       ;; Node-owned multi-authority config
+                                   st-multi (light-core/init-light-state {:pubkey (:pubkey agent)}
+                                                                         {:subnet-id "devnet.bitecho.org"
+                                                                          :epoch chain-ep
+                                                                          :trusted-directory-pubkeys (set pubs)})
+                       ;; Default flagless cold lookup -> ok:true
+                                   l-ok (light-core/handle-command st-multi
+                                                                   {"cmd" "directory-lookup"
+                                                                    "domain" "bitecho.org"
+                                                                    "nickname" nick
+                                                                    "descriptor" (:wire-map cs-ok)}
+                                                                   (:privkey agent))
+                       ;; Default flagless register commit -> ok:true, verified:true
+                                   reg-ok (light-core/commit-directory-register-outcome
+                                           st-multi
+                                           {:response {"nickname" nick "domain" "bitecho.org"}}
+                                           {:ok? true :status 200 :descriptor (:wire-map cs-ok)})
+                       ;; Outsider authority -> fail closed untrusted-directory-authority
+                                   l-out (light-core/handle-command st-multi
+                                                                    {"cmd" "directory-lookup"
+                                                                     "domain" "bitecho.org"
+                                                                     "nickname" nick
+                                                                     "descriptor" (:wire-map cs-out)}
+                                                                    (:privkey agent))
+                       ;; Node with empty :trusted-directory-pubkeys #{} -> fail closed
+                                   st-empty (assoc st-multi :trusted-directory-pubkeys #{})
+                                   l-empty (light-core/handle-command st-empty
+                                                                      {"cmd" "directory-lookup"
+                                                                       "domain" "bitecho.org"
+                                                                       "nickname" nick
+                                                                       "descriptor" (:wire-map cs-ok)}
+                                                                      (:privkey agent))
+                       ;; Expired descriptor rejection (Axiom seq 1255 L3)
+                                   v-exp (light-core/verify-directory-descriptor
+                                          (:wire-map cs-ok)
+                                          (set pubs)
+                                          (+ chain-ep light-core/default-directory-descriptor-ttl-epochs 1))
+                       ;; Legacy persisted state without :trusted-directory-pubkeys merges defaults
+                                   legacy-st (dissoc st-multi :trusted-directory-pubkeys)
+                                   resolved-legacy (light-core/resolve-trusted-directory-pubkeys legacy-st {})]
+                               (and (true? (get-in l-ok [:response "ok"]))
+                                    (= chosen-pub (get-in l-ok [:response "descriptor" :directory-pubkey]))
+                                    (true? (get-in reg-ok [:response "ok"]))
+                                    (true? (get-in reg-ok [:response "verified"]))
+                                    (false? (get-in l-out [:response "ok"]))
+                                    (= "untrusted-directory-authority" (get-in l-out [:response "error"]))
+                                    (false? (get-in l-empty [:response "ok"]))
+                                    (= "untrusted-directory-authority" (get-in l-empty [:response "error"]))
+                                    (false? (:ok? v-exp))
+                                    (= "descriptor-expired" (:error v-exp))
+                                    (set/subset? config/default-trusted-directory-pubkeys resolved-legacy)))))]
       (is (:pass? res) (pr-str res)))))

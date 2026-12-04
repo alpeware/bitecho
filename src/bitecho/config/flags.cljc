@@ -46,6 +46,12 @@
     :default #{}
     :shells all-shells
     :security-relevant? true}
+   {:flag "--trusted-directory-pubkeys"
+    :config-key :trusted-directory-pubkeys
+    :type :string-list
+    :default #{}
+    :shells light-cli-shells
+    :security-relevant? true}
    {:flag "--pin-version"
     :config-key :pin-version
     :type :string

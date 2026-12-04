@@ -1477,6 +1477,18 @@
                                                         (when-not (str/blank? s)
                                                           (str/lower-case s)))
                                                      (str/split trimmed #","))))))
+         trusted-dir-pubkeys-present? (boolean (some #(or (= % "--trusted-directory-pubkeys")
+                                                          (str/starts-with? (str %) "--trusted-directory-pubkeys="))
+                                                     clean-args))
+         trusted-dir-pubkeys-raw (extract-flag-value clean-args "--trusted-directory-pubkeys" nil)
+         trusted-directory-pubkeys (when trusted-dir-pubkeys-present?
+                                     (let [trimmed (str/trim (str (or trusted-dir-pubkeys-raw "")))]
+                                       (if (or (str/blank? trimmed) (= "none" (str/lower-case trimmed)))
+                                         #{}
+                                         (set (keep #(let [s (str/trim (str %))]
+                                                       (when-not (str/blank? s)
+                                                         (str/lower-case s)))
+                                                    (str/split trimmed #","))))))
          relay-cli (extract-flag-value clean-args "--relay-url" nil)
          relay-url (resolve-relay-url relay-cli getenv-fn)
          subnet-id (extract-flag-value clean-args "--subnet-id" nil)
@@ -1581,6 +1593,7 @@
        auto-update-interval-ms (assoc :auto-update-interval-ms auto-update-interval-ms)
        auto-update-force-http? (assoc :auto-update-force-http? true)
        trusted-deploy-auths-present? (assoc :trusted-deploy-authorities trusted-deploy-authorities)
+       trusted-dir-pubkeys-present? (assoc :trusted-directory-pubkeys trusted-directory-pubkeys)
        relay-url (assoc :relay-url relay-url)
        turn-config (assoc :turn-config turn-config)))))
 
@@ -6717,6 +6730,7 @@
                                       (some? (:autonomous? opts)) (assoc :autonomous? (boolean (:autonomous? opts)))
                                       (seq (:nodes bootstrap)) (assoc :bootstrap bootstrap)
                                       (:directory-pubkey bootstrap) (assoc :trusted-directory-pubkey (:directory-pubkey bootstrap))
+                                      (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts))
                                       (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
                                       (:fingerprint identity) (assoc :fingerprint (:fingerprint identity))
                                       (:ice-creds identity) (assoc :ice-creds (:ice-creds identity))
@@ -6728,6 +6742,7 @@
                                                                           (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
                                                                           (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
                                                                           (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
+                                                                          (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts))
                                                                           (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
                                                                           (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
                                                                           (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap))))))
@@ -7362,6 +7377,7 @@
                                          (some? (:autonomous? opts)) (assoc :autonomous? (boolean (:autonomous? opts)))
                                          (seq (:nodes bootstrap)) (assoc :bootstrap bootstrap)
                                          (:directory-pubkey bootstrap) (assoc :trusted-directory-pubkey (:directory-pubkey bootstrap))
+                                         (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts))
                                          (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
                                          (:fingerprint identity) (assoc :fingerprint (:fingerprint identity))
                                          (:ice-creds identity) (assoc :ice-creds (:ice-creds identity))
@@ -7373,6 +7389,7 @@
                                                                              (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
                                                                              (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
                                                                              (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
+                                                                             (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts))
                                                                              (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
                                                                              (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
                                                                              (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap))))))

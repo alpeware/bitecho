@@ -396,6 +396,18 @@
                                                         (when-not (str/blank? s)
                                                           (str/lower-case s)))
                                                      (str/split trimmed #","))))))
+         trusted-dir-pubkeys-present? (boolean (some #(or (= % "--trusted-directory-pubkeys")
+                                                          (str/starts-with? (str %) "--trusted-directory-pubkeys="))
+                                                     clean-args))
+         trusted-dir-pubkeys-raw (extract-flag-value clean-args "--trusted-directory-pubkeys" nil)
+         trusted-directory-pubkeys (when trusted-dir-pubkeys-present?
+                                     (let [trimmed (str/trim (str (or trusted-dir-pubkeys-raw "")))]
+                                       (if (or (str/blank? trimmed) (= "none" (str/lower-case trimmed)))
+                                         #{}
+                                         (set (keep #(let [s (str/trim (str %))]
+                                                       (when-not (str/blank? s)
+                                                         (str/lower-case s)))
+                                                    (str/split trimmed #","))))))
          turn-username (extract-flag-value clean-args "--turn-username" nil)
          turn-password (extract-flag-value clean-args "--turn-password" nil)
          turn-realm (extract-flag-value clean-args "--turn-realm" nil)
@@ -485,7 +497,8 @@
        auto-update-pointer (assoc :auto-update-pointer auto-update-pointer)
        auto-update-interval-ms (assoc :auto-update-interval-ms auto-update-interval-ms)
        auto-update-force-http? (assoc :auto-update-force-http? true)
-       trusted-deploy-auths-present? (assoc :trusted-deploy-authorities trusted-deploy-authorities)))))
+       trusted-deploy-auths-present? (assoc :trusted-deploy-authorities trusted-deploy-authorities)
+       trusted-dir-pubkeys-present? (assoc :trusted-directory-pubkeys trusted-directory-pubkeys)))))
 
 ;; -----------------------------------------------------------------------------
 ;; State Persistence & Identity Loading
@@ -4834,7 +4847,8 @@
                                 (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))
                                 (:pin-version opts) (assoc :pin-version (:pin-version opts))
                                 (:auto-update-pointer opts) (assoc :auto-update-pointer (:auto-update-pointer opts))
-                                (seq (:trusted-deploy-authorities opts)) (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts)))
+                                (seq (:trusted-deploy-authorities opts)) (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
+                                (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts)))
             dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
                                                          (:trusted-dac-anchors-spec opts)
                                                          (:trusted-dac-anchors bootstrap))
@@ -5433,7 +5447,8 @@
                                 (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))
                                 (:pin-version opts) (assoc :pin-version (:pin-version opts))
                                 (:auto-update-pointer opts) (assoc :auto-update-pointer (:auto-update-pointer opts))
-                                (seq (:trusted-deploy-authorities opts)) (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts)))
+                                (seq (:trusted-deploy-authorities opts)) (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
+                                (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts)))
             dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
                                                          (:trusted-dac-anchors-spec opts)
                                                          (:trusted-dac-anchors bootstrap))

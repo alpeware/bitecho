@@ -688,6 +688,18 @@
             :trusted-directory-pubkey (or (:directory-pubkey opts)
                                           (get-in opts [:bootstrap :directory-pubkey])
                                           (:trusted-directory-pubkey opts))
+            :trusted-directory-pubkeys (cond
+                                         (contains? opts :trusted-directory-pubkeys)
+                                         (set (keep normalize-pubkey-hex (:trusted-directory-pubkeys opts)))
+
+                                         (or (:directory-pubkey opts) (:trusted-directory-pubkey opts))
+                                         (let [p (normalize-pubkey-hex (or (:directory-pubkey opts) (:trusted-directory-pubkey opts)))]
+                                           (if p #{p} #{}))
+
+                                         :else
+                                         (let [bp (normalize-pubkey-hex (get-in opts [:bootstrap :directory-pubkey]))]
+                                           (cond-> config/default-trusted-directory-pubkeys
+                                             bp (conj bp))))
             :trusted-dac-anchors (set (keep normalize-pubkey-hex (:trusted-dac-anchors opts)))
             :home-set []
             :petnames {}
@@ -1282,11 +1294,28 @@
         :error :invalid-directory-pop}))))
 
 (defn verify-directory-descriptor
-  "Verifies a directory descriptor against a trusted directory authority public key and current epoch.
+  "Verifies a directory descriptor against a trusted directory authority public key
+   (single HEX string) or a non-empty collection/set of trusted directory authority
+   public keys (per-node `:trusted-directory-pubkeys` config) and current epoch.
    Strictly fails closed returning {:ok? false :valid? false :error <reason>} on any validation failure."
   [descriptor trusted-directory-pubkey current-epoch]
   (try
-    (let [desc (normalize-wire-map descriptor)]
+    (let [desc (normalize-wire-map descriptor)
+          trusted-set (cond
+                        (string? trusted-directory-pubkey)
+                        (when (valid-pubkey-hex? trusted-directory-pubkey)
+                          #{(normalize-pubkey-hex trusted-directory-pubkey)})
+
+                        (coll? trusted-directory-pubkey)
+                        (let [ks (set (keep #(when (and (string? %) (valid-pubkey-hex? %))
+                                               (normalize-pubkey-hex %))
+                                            trusted-directory-pubkey))]
+                          (when (seq ks) ks))
+
+                        :else nil)
+          desc-dir-pub (when (and (map? desc) (string? (:directory-pubkey desc))
+                                  (valid-pubkey-hex? (:directory-pubkey desc)))
+                         (normalize-pubkey-hex (:directory-pubkey desc)))]
       (cond
         (or (not (map? desc))
             (not (string? (:domain desc))) (str/blank? (:domain desc))
@@ -1307,11 +1336,9 @@
             (and (some? (:mailbox desc)) (not (string? (:mailbox desc)))))
         {:ok? false :valid? false :error "malformed-descriptor"}
 
-        (or (not (string? trusted-directory-pubkey))
-            (not (valid-pubkey-hex? trusted-directory-pubkey))
-            (not (valid-pubkey-hex? (:directory-pubkey desc)))
-            (not= (normalize-pubkey-hex (:directory-pubkey desc))
-                  (normalize-pubkey-hex trusted-directory-pubkey)))
+        (or (nil? trusted-set)
+            (nil? desc-dir-pub)
+            (not (contains? trusted-set desc-dir-pub)))
         {:ok? false :valid? false :error "untrusted-directory-authority"}
 
         (or (< (long (:expires-epoch desc)) (long (:issued-epoch desc)))
@@ -1348,7 +1375,7 @@
               canonical-str (if (seq suites-str)
                               (str base-canonical "|" suites-str)
                               base-canonical)
-              dir-pub-bytes (try (basalt/hex->bytes (normalize-pubkey-hex trusted-directory-pubkey)) (catch #?(:clj Exception :cljs :default) _ nil))
+              dir-pub-bytes (try (basalt/hex->bytes desc-dir-pub) (catch #?(:clj Exception :cljs :default) _ nil))
               dir-sig-bytes (try (basalt/hex->bytes (:directory-signature desc)) (catch #?(:clj Exception :cljs :default) _ nil))]
           (if-not (and dir-pub-bytes dir-sig-bytes
                        (crypto/verify dir-pub-bytes (fressian/utf8->bytes canonical-str) dir-sig-bytes))
@@ -1363,7 +1390,7 @@
                                           :issued-epoch iss-ep
                                           :expires-epoch exp-ep
                                           :pop-signature pop-sig
-                                          :directory-pubkey (normalize-pubkey-hex trusted-directory-pubkey)
+                                          :directory-pubkey desc-dir-pub
                                           :directory-signature (:directory-signature desc)}
                                    (seq suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) suites)))
                                    (seq mbox) (assoc :mailbox mbox)
@@ -5737,12 +5764,35 @@
         [non-blank-dom trimmed]))
     [explicit-domain raw-nick]))
 
+(defn resolve-trusted-directory-pubkeys
+  "Resolves the effective trusted directory authority pubkey (string) or set of
+   pubkeys for directory verification/lookup.
+   Precedence (per-node-owned config with `ns1..ns3` shipped defaults):
+   1. Explicit per-command `directory_pubkey` / `directory-pubkey` (pinned to that single key).
+   2. Node-owned `:trusted-directory-pubkeys` set on `state` (may be empty `#{}` to distrust all).
+   3. Legacy persisted state without `:trusted-directory-pubkeys`: union of
+      `config/default-trusted-directory-pubkeys` (`ns1..ns3`) plus any legacy
+      `(:trusted-directory-pubkey state)` / bootstrap `:directory-pubkey`."
+  [state cmd-map]
+  (let [cmd-pub (or (get cmd-map "directory_pubkey") (get cmd-map "directory-pubkey")
+                    (:directory_pubkey cmd-map) (:directory-pubkey cmd-map))]
+    (cond
+      (some? cmd-pub)
+      cmd-pub
+
+      (contains? state :trusted-directory-pubkeys)
+      (:trusted-directory-pubkeys state)
+
+      :else
+      (into config/default-trusted-directory-pubkeys
+            (keep #(when (and (string? %) (valid-pubkey-hex? %))
+                     (normalize-pubkey-hex %))
+                  [(:trusted-directory-pubkey state)
+                   (get-in state [:bootstrap :directory-pubkey])])))))
+
 (defn- exec-directory-verify [state cmd-map]
   (let [raw-desc (or (get cmd-map "descriptor") (:descriptor cmd-map) cmd-map)
-        dir-pub (or (get cmd-map "directory_pubkey") (get cmd-map "directory-pubkey")
-                    (:directory_pubkey cmd-map) (:directory-pubkey cmd-map)
-                    (:trusted-directory-pubkey state)
-                    (get-in state [:bootstrap :directory-pubkey]))
+        dir-pub (resolve-trusted-directory-pubkeys state cmd-map)
         cur-ep (when (:epoch-initialized? state) (:epoch state))
         res (verify-directory-descriptor raw-desc dir-pub cur-ep)]
     (if-not (:ok? res)
@@ -5856,12 +5906,10 @@
        :net-envelopes []
        :stdout-events []}
       (let [norm-nick (normalize-directory-path nick)
-            trusted-pub (or (get cmd-map "directory_pubkey") (get cmd-map "directory-pubkey")
-                            (:directory_pubkey cmd-map) (:directory-pubkey cmd-map)
-                            (:trusted-directory-pubkey state)
-                            (get-in state [:bootstrap :directory-pubkey]))]
+            trusted-pub (resolve-trusted-directory-pubkeys state cmd-map)]
         (if (some? raw-desc)
-          (let [verify-map (assoc cmd-map "nickname" norm-nick "directory_pubkey" trusted-pub)
+          (let [verify-map (cond-> (assoc cmd-map "nickname" norm-nick)
+                             (string? trusted-pub) (assoc "directory_pubkey" trusted-pub))
                 v-res (exec-directory-verify state verify-map)]
             (if-not (get-in v-res [:response "ok"])
               v-res
