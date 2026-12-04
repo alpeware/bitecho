@@ -6154,7 +6154,7 @@
            updater-atom (atom (deploy/init-light-updater-state
                                (cond-> {:node-id (or (:peer-id identity) "light-node")
                                         :artifact-role :light-node
-                                        :current-version "0.23.24"
+                                        :current-version config/version
                                         :current-cid current-cid
                                         :pointer-url pointer-url
                                         :force-http? (boolean (:auto-update-force-http? opts))

@@ -72,7 +72,7 @@
 
 (def full-node-version
   "Current Node.js Full / Infra Node release version."
-  "0.23.24")
+  config/version)
 
 (def ^:private obs-router-atom (atom (obs/init-sink-router {:node-id "full-node"})))
 (def ^:private defense-state-atom (atom (defense/init-defense-state)))
@@ -2919,11 +2919,11 @@
                        inst @(:subnet-atom rt)
                        sid (or (get-in inst [:policy :subnet/id]) net-uri)
                        prev-seq (long (or (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]) 0))
-                       peer-id (:peer-identity rt)
-                       kp (when-not (and (:privkey-bytes peer-id) (:pubkey-hex peer-id))
+                       resolved-auth (core-infra/resolve-directory-authority rt)
+                       kp (when-not resolved-auth
                             (crypto/generate-keypair (str "dir-authority-" sid)))
-                       auth-priv (or (:privkey-bytes peer-id) (:private kp))
-                       auth-pub (or (:pubkey-hex peer-id) (basalt/bytes->hex (:public kp)))
+                       auth-priv (or (:auth-priv resolved-auth) (:private kp))
+                       auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
                        pop-tuple ["bitecho-pointer-pop-v1"
                                   (str/lower-case auth-pub)
                                   (str sid)
@@ -6514,6 +6514,7 @@
                                           :threshold (or (:release-threshold config) 2)
                                           :max-bytes (:app-release-max-bytes config)}))
                 :epoch-atom (atom 1)
+                :peer-identity ident
                 :default-sender pk
                 :node-privkey sk
                 :key-provider (:key-provider ident)

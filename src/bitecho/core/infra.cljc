@@ -1333,3 +1333,17 @@
      "relay_queue_bytes" (nn :relay-queue-bytes "relay_queue_bytes")
      "array_buffers_bytes" (nn :array-buffers-bytes "array_buffers_bytes")
      "external_bytes" (nn :external-bytes "external_bytes")}))
+
+(defn resolve-directory-authority
+  "Resolves the signing authority `{:auth-priv bytes :auth-pub hex}` for a
+   `POST /directory/v1/` submission from runtime map `rt`.
+   Prefers `(:peer-identity rt)` (JVM/CLJS parity with `shell/infra.clj`),
+   falling back to `(:node-privkey rt)` + `(:default-sender rt)` before
+   returning nil."
+  [rt]
+  (let [peer-id (:peer-identity rt)
+        priv (or (:privkey-bytes peer-id) (:node-privkey rt))
+        pub (or (:pubkey-hex peer-id) (:default-sender rt))]
+    (when (and priv (string? pub) (not (str/blank? pub)))
+      {:auth-priv priv
+       :auth-pub (str/lower-case (str/trim pub))})))

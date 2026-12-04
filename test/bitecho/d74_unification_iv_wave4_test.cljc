@@ -3,8 +3,12 @@
    and Carried Flags (§C 7–12) Generative & Contract Verification Suite."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            [bitecho.config :as config]
             [bitecho.core.caretaker :as ct]
+            [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
@@ -204,3 +208,66 @@
       (is (= :capability-list (:kind plan)))
       (is (= "bitecho.org/lab-01" (:subnet plan)))
       (is (= "subnet/bitecho.org/lab-01/capability/" (:prefix plan))))))
+
+;; =============================================================================
+;; Item 13 (F4): Directory Authority Resolution & dir/* Admission + Version Bump
+;; =============================================================================
+
+(deftest prop-item13-directory-authority-resolution-and-admission-test
+  (testing "Generative (Rule 1): resolve-directory-authority admits dir/* pointers for node identity and rejects untrusted fallback"
+    (let [gen-nick (gen/fmap #(str "nick-" %) (gen/choose 1 10000))
+          res (tc/quick-check
+               25
+               (prop/for-all [seed (gen/choose 1 500)
+                              nick gen-nick]
+                             (let [kp (crypto/generate-keypair (str "ns1-dir-node-" seed))
+                                   pk (str/lower-case (fressian/bytes->hex (:public kp)))
+                                   sk (:private kp)
+                                   ephem (crypto/generate-keypair (str "dir-authority-ephem-" seed))
+                                   ephem-pk (str/lower-case (fressian/bytes->hex (:public ephem)))
+                                   pol (core-infra/default-infra-policy {:trust-anchors #{pk} :threshold 1})
+                                   inst0 (:instance (subnet/init-subnet-instance pol {:node-id :ns1 :all-nodes #{:ns1}}))
+                       ;; Both :peer-identity (JVM/Node parity) and :node-privkey/:default-sender fallback shapes
+                                   rt-peer {:peer-identity {:privkey-bytes sk :pubkey-hex pk}}
+                                   rt-fallback {:node-privkey sk :default-sender pk}
+                                   a1 (core-infra/resolve-directory-authority rt-peer)
+                                   a2 (core-infra/resolve-directory-authority rt-fallback)
+                                   a-nil (core-infra/resolve-directory-authority {})
+                                   blob (data/make-blob (fressian/utf8->bytes (str "{\"nickname\":\"" nick "\"}"))
+                                                        "application/json")
+                                   ptr-path (str "dir/bitecho.org/" nick)
+                                   sid (get-in inst0 [:policy :subnet/id])
+                                   pop-tuple ["bitecho-pointer-pop-v1"
+                                              (:auth-pub a1)
+                                              (str sid)
+                                              ptr-path
+                                              (:blob/cid blob)
+                                              (:auth-pub a1)
+                                              ""]
+                                   pop-sig-raw (crypto/sign-canonical (:auth-priv a1) pop-tuple)
+                                   pop-sig (if (string? pop-sig-raw) pop-sig-raw (fressian/bytes->hex pop-sig-raw))
+                                   ptr (data/sign-pointer (:auth-priv a1)
+                                                          {:pointer/subnet sid
+                                                           :pointer/path ptr-path
+                                                           :pointer/authority (:auth-pub a1)
+                                                           :pointer/seq 1
+                                                           :pointer/leader-term 1
+                                                           :pointer/target (:blob/cid blob)
+                                                           :pointer/proof {:proof/type :pop
+                                                                           :agent-pubkey (:auth-pub a1)
+                                                                           :pop-sig pop-sig}
+                                                           :pointer/timestamp 1700000000000})
+                                   r-blob (subnet/reduce-subnet inst0 {:type :put-blob :blob blob :sender (:auth-pub a1) :now-ms 1700000000000})
+                                   r-ptr (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer ptr :sender (:auth-pub a1) :now-ms 1700000000000})
+                       ;; Untrusted ephemeral keypair must fail closed with :not-in-allowlist
+                                   r-untrusted (subnet/reduce-subnet inst0 {:type :put-blob :blob blob :sender ephem-pk :now-ms 1700000000000})]
+                               (and (= pk (:auth-pub a1))
+                                    (= pk (:auth-pub a2))
+                                    (nil? a-nil)
+                                    (true? (:applied? r-blob))
+                                    (true? (:applied? r-ptr))
+                                    (false? (:applied? r-untrusted))
+                                    (= :not-in-allowlist (:error r-untrusted))))))]
+      (is (:pass? res) (pr-str res))))
+  (testing "Embedded version constant is bumped to 0.23.28"
+    (is (= "0.23.28" config/version))))
