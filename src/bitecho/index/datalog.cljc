@@ -52,7 +52,31 @@
    :contact/tombstoned? {:db/cardinality :db.cardinality/one}
    :contact/notes {:db/cardinality :db.cardinality/one}
    :rolodex-subnet/id {:db/cardinality :db.cardinality/one}
-   :rolodex-session/id {:db/cardinality :db.cardinality/one}})
+   :rolodex-session/id {:db/cardinality :db.cardinality/one}
+   ;; BIP-034 PR 3: Bounties, Governance (BIPs), Directory Cache, and Metadata-Only Sessions
+   :bounty/key {:db/cardinality :db.cardinality/one}
+   :bounty/id {:db/cardinality :db.cardinality/one}
+   :bounty/subnet {:db/cardinality :db.cardinality/one}
+   :bounty/status {:db/cardinality :db.cardinality/one}
+   :bounty/amount {:db/cardinality :db.cardinality/one}
+   :bounty/creator {:db/cardinality :db.cardinality/one}
+   :bounty/escrowed? {:db/cardinality :db.cardinality/one}
+   :bip/key {:db/cardinality :db.cardinality/one}
+   :bip/id {:db/cardinality :db.cardinality/one}
+   :bip/subnet {:db/cardinality :db.cardinality/one}
+   :bip/status {:db/cardinality :db.cardinality/one}
+   :bip/author {:db/cardinality :db.cardinality/one}
+   :bip/title {:db/cardinality :db.cardinality/one}
+   :dir/uri {:db/cardinality :db.cardinality/one}
+   :dir/domain {:db/cardinality :db.cardinality/one}
+   :dir/nickname {:db/cardinality :db.cardinality/one}
+   :dir/pubkey {:db/cardinality :db.cardinality/one}
+   :dir/issued-epoch {:db/cardinality :db.cardinality/one}
+   :dir/expires-epoch {:db/cardinality :db.cardinality/one}
+   :session/id {:db/cardinality :db.cardinality/one}
+   :session/peer {:db/cardinality :db.cardinality/one}
+   :session/state {:db/cardinality :db.cardinality/one}
+   :session/subnet {:db/cardinality :db.cardinality/one}})
 
 (defn- norm-str
   [x]
@@ -96,6 +120,22 @@
   [petname]
   [:contact/petname (or (norm-lower petname) "")])
 
+(defn- bounty-eid
+  [subnet bounty-id]
+  [:bounty/key [(or (norm-str subnet) "") (or (norm-str bounty-id) "")]])
+
+(defn- bip-eid
+  [subnet bip-id]
+  [:bip/key [(or (norm-str subnet) "") (or (norm-str bip-id) "")]])
+
+(defn- dir-eid
+  [uri]
+  [:dir/uri (or (norm-lower uri) "")])
+
+(defn- session-eid
+  [session-id]
+  [:session/id (or (norm-str session-id) "")])
+
 (defn- next-tx
   [ri]
   (let [n (inc (long (or (:tx-counter ri) 0)))]
@@ -129,7 +169,11 @@
    :blobs (:blobs state)
    :subscribed-subnets (:subscribed-subnets state)
    :petnames (:petnames state)
-   :petname-meta (:petname-meta state)})
+   :petname-meta (:petname-meta state)
+   :directory-cache (:directory-cache state)
+   :governance (:governance state)
+   :bounty-escrows (:bounty-escrows state)
+   :sessions (:sessions state)})
 
 (defn source-refs-fresh?
   "Returns true iff `ri`'s recorded `:source-refs` match all canonical persistent map
@@ -146,7 +190,11 @@
           (identical? (:blobs refs) (:blobs state))
           (identical? (:subscribed-subnets refs) (:subscribed-subnets state))
           (identical? (:petnames refs) (:petnames state))
-          (identical? (:petname-meta refs) (:petname-meta state))))))
+          (identical? (:petname-meta refs) (:petname-meta state))
+          (identical? (:directory-cache refs) (:directory-cache state))
+          (identical? (:governance refs) (:governance state))
+          (identical? (:bounty-escrows refs) (:bounty-escrows state))
+          (identical? (:sessions refs) (:sessions state))))))
 
 (defn- pointer-tombstone?
   "Canonical Bitecho tombstone predicate: matches explicit `:pointer/tombstone? true`
@@ -365,7 +413,11 @@
       (str/starts-with? p "dir/") :dir
       :else :generic)))
 
-(declare upsert-contact)
+(declare upsert-contact
+         upsert-bounty
+         upsert-bip
+         upsert-directory-entry
+         upsert-session-meta)
 
 (defn hydrate-read-index
   "Hydrates a fresh derived `clj-datalog` read index from canonical light-node `state`.
@@ -441,8 +493,47 @@
                             (upsert-contact ri pname entry))
                           ri))
                       ri6
-                      (or (:petnames state) {}))]
-      (with-source-refs ri7 state))))
+                      (or (:petnames state) {}))
+          ;; 8. Directory Cache (BIP-034 PR 3)
+          ri8 (reduce (fn [ri [uri entry]]
+                        (if (and (some? uri) (map? entry))
+                          (upsert-directory-entry ri uri entry)
+                          ri))
+                      ri7
+                      (or (:directory-cache state) {}))
+          ;; 9. Governance Bounties (BIP-034 PR 3, supports both [subnet id] and bare id keys)
+          escrows (or (:bounty-escrows state) {})
+          ri9 (reduce (fn [ri [k entry]]
+                        (if (map? entry)
+                          (let [[sub bid] (if (and (vector? k) (= 2 (count k)))
+                                            k
+                                            [(or (:subnet entry) (:subnet-id entry) (:bounty/subnet entry) "global") k])
+                                esc? (if (contains? entry :escrowed?)
+                                       (boolean (:escrowed? entry))
+                                       (boolean (or (contains? escrows [sub bid])
+                                                    (contains? escrows bid))))]
+                            (upsert-bounty ri sub bid (assoc entry :escrowed? esc?)))
+                          ri))
+                      ri8
+                      (or (get-in state [:governance :bounties]) {}))
+          ;; 10. Governance BIPs (BIP-034 PR 3, supports both [subnet id] and bare id keys)
+          ri10 (reduce (fn [ri [k entry]]
+                         (if (map? entry)
+                           (let [[sub bid] (if (and (vector? k) (= 2 (count k)))
+                                             k
+                                             [(or (:subnet entry) (:subnet-id entry) (:bip/subnet entry) "global") k])]
+                             (upsert-bip ri sub bid entry))
+                           ri))
+                       ri9
+                       (or (get-in state [:governance :bips]) {}))
+          ;; 11. Metadata-Only Sessions (BIP-034 PR 3, hard secrets boundary)
+          ri11 (reduce (fn [ri [sid entry]]
+                         (if (and (some? sid) (map? entry))
+                           (upsert-session-meta ri sid entry)
+                           ri))
+                       ri10
+                       (or (:sessions state) {}))]
+      (with-source-refs ri11 state))))
 
 (defn ensure-read-index
   "Returns a guaranteed-fresh derived `:read-index` for `state`.
@@ -713,4 +804,292 @@
                               (or (nil? act-f) (contains? (:contact/allowed-actions row) act-f)))
                      row))))
          (sort-by :contact/petname cmp/compare-values)
+         vec)))
+
+;; =============================================================================
+;; BIP-034 PR 3: Bounties, Governance (BIPs), Directory Cache, Metadata Sessions
+;; =============================================================================
+
+(defn retract-bounty
+  "Monotonically retracts all datoms for bounty `[subnet bounty-id]`."
+  [ri subnet bounty-id]
+  (let [ri0 (or ri (init-read-index))]
+    (update ri0 :db retract-entity (bounty-eid subnet bounty-id))))
+
+(defn upsert-bounty
+  "BIP-034 PR 3: Atomically retracts prior datoms for `[subnet bounty-id]` and asserts
+   normalized scalar bounty projection attributes."
+  [ri subnet bounty-id entry]
+  (let [ri0 (or ri (init-read-index))
+        sub-s (or (norm-str subnet) "global")
+        bid-s (or (norm-str bounty-id) "")
+        e (or entry {})
+        status (let [s (or (:status e) (:bounty/status e) :open)]
+                 (if (keyword? s) s (keyword (str s))))
+        amt (long (or (:amount e) (:bounty/amount e) 0))
+        creator (norm-lower (or (:creator e) (:bounty/creator e)))
+        esc? (boolean (or (:escrowed? e) (:bounty/escrowed? e)))
+        eid (bounty-eid sub-s bid-s)
+        [ri1 tx] (next-tx ri0)
+        db1 (retract-entity (:db ri1) eid)
+        attrs (cond-> {:bounty/key [sub-s bid-s]
+                       :bounty/id bid-s
+                       :bounty/subnet sub-s
+                       :bounty/status status
+                       :bounty/amount amt
+                       :bounty/escrowed? esc?}
+                (and (some? creator) (not (str/blank? creator)))
+                (assoc :bounty/creator creator))
+        db2 (:db (idx/transact-map db1 eid attrs tx))]
+    (assoc ri1 :db db2)))
+
+(defn query-bounties
+  "Indexed bounty query supporting optional `:subnet`, `:status`, `:creator`, `:escrowed?`."
+  [ri {:keys [subnet status creator escrowed?]}]
+  (let [db (:db (or ri (init-read-index)))
+        sub-f (when (some? subnet) (norm-str subnet))
+        st-f (when (some? status) (if (keyword? status) status (keyword (str status))))
+        cr-f (when (some? creator) (norm-lower creator))
+        eids (cond
+               (some? st-f)
+               (map #(nth % 2) (idx/avet-lookup db :bounty/status st-f))
+
+               (some? sub-f)
+               (map #(nth % 2) (idx/avet-lookup db :bounty/subnet sub-f))
+
+               (some? cr-f)
+               (map #(nth % 2) (idx/avet-lookup db :bounty/creator cr-f))
+
+               :else
+               (map #(nth % 1)
+                    (btree/range-slice (:aevt db)
+                                       [:bounty/key nil nil nil]
+                                       [:bounty/key cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                                       idx/compare-aevt)))]
+    (->> eids
+         distinct
+         (keep (fn [eid]
+                 (when-let [row (entity->map db eid)]
+                   (when (and (or (nil? sub-f) (= (:bounty/subnet row) sub-f))
+                              (or (nil? st-f) (= (:bounty/status row) st-f))
+                              (or (nil? cr-f) (= (:bounty/creator row) cr-f))
+                              (or (nil? escrowed?) (= (:bounty/escrowed? row) (boolean escrowed?))))
+                     row))))
+         (sort-by :bounty/key cmp/compare-values)
+         vec)))
+
+(defn retract-bip
+  "Monotonically retracts all datoms for governance BIP `[subnet bip-id]`."
+  [ri subnet bip-id]
+  (let [ri0 (or ri (init-read-index))]
+    (update ri0 :db retract-entity (bip-eid subnet bip-id))))
+
+(defn upsert-bip
+  "BIP-034 PR 3: Atomically retracts prior datoms for `[subnet bip-id]` and asserts
+   normalized scalar governance BIP attributes."
+  [ri subnet bip-id entry]
+  (let [ri0 (or ri (init-read-index))
+        sub-s (or (norm-str subnet) "global")
+        bid-s (or (norm-str bip-id) "")
+        e (or entry {})
+        status (let [s (or (:status e) (:bip/status e) :draft)]
+                 (if (keyword? s) s (keyword (str s))))
+        author (norm-lower (or (:author e) (:bip/author e)))
+        title (norm-str (or (:title e) (:bip/title e)))
+        eid (bip-eid sub-s bid-s)
+        [ri1 tx] (next-tx ri0)
+        db1 (retract-entity (:db ri1) eid)
+        attrs (cond-> {:bip/key [sub-s bid-s]
+                       :bip/id bid-s
+                       :bip/subnet sub-s
+                       :bip/status status}
+                (and (some? author) (not (str/blank? author)))
+                (assoc :bip/author author)
+                (and (some? title) (not (str/blank? title)))
+                (assoc :bip/title title))
+        db2 (:db (idx/transact-map db1 eid attrs tx))]
+    (assoc ri1 :db db2)))
+
+(defn query-bips
+  "Indexed governance BIP query supporting optional `:subnet`, `:status`, `:author`."
+  [ri {:keys [subnet status author]}]
+  (let [db (:db (or ri (init-read-index)))
+        sub-f (when (some? subnet) (norm-str subnet))
+        st-f (when (some? status) (if (keyword? status) status (keyword (str status))))
+        au-f (when (some? author) (norm-lower author))
+        eids (cond
+               (some? st-f)
+               (map #(nth % 2) (idx/avet-lookup db :bip/status st-f))
+
+               (some? au-f)
+               (map #(nth % 2) (idx/avet-lookup db :bip/author au-f))
+
+               (some? sub-f)
+               (map #(nth % 2) (idx/avet-lookup db :bip/subnet sub-f))
+
+               :else
+               (map #(nth % 1)
+                    (btree/range-slice (:aevt db)
+                                       [:bip/key nil nil nil]
+                                       [:bip/key cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                                       idx/compare-aevt)))]
+    (->> eids
+         distinct
+         (keep (fn [eid]
+                 (when-let [row (entity->map db eid)]
+                   (when (and (or (nil? sub-f) (= (:bip/subnet row) sub-f))
+                              (or (nil? st-f) (= (:bip/status row) st-f))
+                              (or (nil? au-f) (= (:bip/author row) au-f)))
+                     row))))
+         (sort-by :bip/key cmp/compare-values)
+         vec)))
+
+(defn retract-directory-entry
+  "Monotonically retracts all datoms for directory cache URI `uri`."
+  [ri uri]
+  (let [ri0 (or ri (init-read-index))
+        u (norm-lower uri)]
+    (if (or (nil? u) (str/blank? u))
+      ri0
+      (update ri0 :db retract-entity (dir-eid u)))))
+
+(defn upsert-directory-entry
+  "BIP-034 PR 3: Atomically retracts prior datoms for `uri` and asserts normalized
+   directory cache scalar attributes."
+  [ri uri entry]
+  (let [ri0 (or ri (init-read-index))
+        u (norm-lower uri)]
+    (if (or (nil? u) (str/blank? u))
+      ri0
+      (let [e (or entry {})
+            domain (norm-lower (or (:domain e) (:dir/domain e)))
+            nick (norm-lower (or (:nickname e) (:dir/nickname e)))
+            pub (norm-lower (or (:pubkey e) (:dir/pubkey e)))
+            issued (or (:issued-epoch e) (:dir/issued-epoch e))
+            expires (or (:expires-epoch e) (:dir/expires-epoch e))
+            eid (dir-eid u)
+            [ri1 tx] (next-tx ri0)
+            db1 (retract-entity (:db ri1) eid)
+            attrs (cond-> {:dir/uri u}
+                    (and (some? domain) (not (str/blank? domain)))
+                    (assoc :dir/domain domain)
+                    (and (some? nick) (not (str/blank? nick)))
+                    (assoc :dir/nickname nick)
+                    (and (some? pub) (not (str/blank? pub)))
+                    (assoc :dir/pubkey pub)
+                    (number? issued)
+                    (assoc :dir/issued-epoch (long issued))
+                    (number? expires)
+                    (assoc :dir/expires-epoch (long expires)))
+            db2 (:db (idx/transact-map db1 eid attrs tx))]
+        (assoc ri1 :db db2)))))
+
+(defn query-directory
+  "Indexed directory cache query supporting `:domain`, `:prefix`, `:pubkey` (O(log N) AVET),
+   and `:nickname` filters."
+  [ri {:keys [domain prefix pubkey nickname]}]
+  (let [db (:db (or ri (init-read-index)))
+        dom-f (when (some? domain) (norm-lower domain))
+        pub-f (when (some? pubkey) (norm-lower pubkey))
+        nick-f (when (some? nickname) (norm-lower nickname))
+        pref-f (when (and (some? prefix) (not (str/blank? (str prefix))))
+                 (norm-lower prefix))
+        eids (cond
+               (some? pub-f)
+               (map #(nth % 2) (idx/avet-lookup db :dir/pubkey pub-f))
+
+               (some? nick-f)
+               (map #(nth % 2) (idx/avet-lookup db :dir/nickname nick-f))
+
+               (some? dom-f)
+               (map #(nth % 2) (idx/avet-lookup db :dir/domain dom-f))
+
+               :else
+               (map #(nth % 1)
+                    (btree/range-slice (:aevt db)
+                                       [:dir/uri nil nil nil]
+                                       [:dir/uri cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                                       idx/compare-aevt)))]
+    (->> eids
+         distinct
+         (keep (fn [eid]
+                 (when-let [row (entity->map db eid)]
+                   (when (and (or (nil? dom-f) (= (:dir/domain row) dom-f))
+                              (or (nil? pub-f) (= (:dir/pubkey row) pub-f))
+                              (or (nil? nick-f) (= (:dir/nickname row) nick-f))
+                              (or (nil? pref-f)
+                                  (str/starts-with? (or (:dir/nickname row) (:dir/uri row) "") pref-f)))
+                     row))))
+         (sort-by :dir/uri cmp/compare-values)
+         vec)))
+
+(defn retract-session-meta
+  "Monotonically retracts all metadata datoms for session `session-id`."
+  [ri session-id]
+  (let [ri0 (or ri (init-read-index))
+        sid (norm-str session-id)]
+    (if (or (nil? sid) (str/blank? sid))
+      ri0
+      (update ri0 :db retract-entity (session-eid sid)))))
+
+(defn upsert-session-meta
+  "BIP-034 PR 3: Metadata-only session projection with a hard secrets boundary.
+   Transacts ONLY allowlisted non-secret fields (`:session/id`, `:session/peer`,
+   `:session/state`, `:session/subnet`); never indexes ephemeral keys, ratchets,
+   PQ keys, tx/rx keys, nonces, or handshake secrets."
+  [ri session-id entry]
+  (let [ri0 (or ri (init-read-index))
+        sid (norm-str session-id)]
+    (if (or (nil? sid) (str/blank? sid))
+      ri0
+      (let [e (or entry {})
+            peer (norm-lower (or (:peer e) (:session/peer e)))
+            st (when-let [raw-s (or (:state e) (:session/state e))]
+                 (if (keyword? raw-s) raw-s (keyword (str raw-s))))
+            sub (norm-str (or (:subnet-id e) (:subnet e) (:session/subnet e)))
+            eid (session-eid sid)
+            [ri1 tx] (next-tx ri0)
+            db1 (retract-entity (:db ri1) eid)
+            attrs (cond-> {:session/id sid}
+                    (and (some? peer) (not (str/blank? peer)))
+                    (assoc :session/peer peer)
+                    (some? st)
+                    (assoc :session/state st)
+                    (and (some? sub) (not (str/blank? sub)))
+                    (assoc :session/subnet sub))
+            db2 (:db (idx/transact-map db1 eid attrs tx))]
+        (assoc ri1 :db db2)))))
+
+(defn query-sessions-meta
+  "Indexed metadata-only session query supporting optional `:peer`, `:state`, `:subnet`."
+  [ri {:keys [peer state subnet]}]
+  (let [db (:db (or ri (init-read-index)))
+        peer-f (when (some? peer) (norm-lower peer))
+        st-f (when (some? state) (if (keyword? state) state (keyword (str state))))
+        sub-f (when (some? subnet) (norm-str subnet))
+        eids (cond
+               (some? peer-f)
+               (map #(nth % 2) (idx/avet-lookup db :session/peer peer-f))
+
+               (some? st-f)
+               (map #(nth % 2) (idx/avet-lookup db :session/state st-f))
+
+               (some? sub-f)
+               (map #(nth % 2) (idx/avet-lookup db :session/subnet sub-f))
+
+               :else
+               (map #(nth % 1)
+                    (btree/range-slice (:aevt db)
+                                       [:session/id nil nil nil]
+                                       [:session/id cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                                       idx/compare-aevt)))]
+    (->> eids
+         distinct
+         (keep (fn [eid]
+                 (when-let [row (entity->map db eid)]
+                   (when (and (or (nil? peer-f) (= (:session/peer row) peer-f))
+                              (or (nil? st-f) (= (:session/state row) st-f))
+                              (or (nil? sub-f) (= (:session/subnet row) sub-f)))
+                     row))))
+         (sort-by :session/id cmp/compare-values)
          vec)))
