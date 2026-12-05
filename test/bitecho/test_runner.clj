@@ -66,6 +66,7 @@
             [bitecho.d74-unification-iv-wave4-test]
             [bitecho.d75-unification-iv-wave5-executor-test]
             [bitecho.d76-wave6-shell-diet-test]
+            [bitecho.d77-bip039-wave-a-single-root-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]
