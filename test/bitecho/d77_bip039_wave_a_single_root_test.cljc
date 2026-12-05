@@ -103,32 +103,80 @@
                                          (some #(and (= :diagnose (:effect %))
                                                      (= :rpc-unknown-or-settled (:reason %)))
                                                effs)
+                                         true)
+                                       rpc-dup-ok?
+                                       (if (and (= :rpc-register (:type ev))
+                                                (contains? (get-in rt [:rpc :pending]) (:req-id ev)))
+                                         (and (= (get-in rt [:rpc :pending (:req-id ev)])
+                                                 (get-in rt' [:rpc :pending (:req-id ev)]))
+                                              (some #(and (= :diagnose (:effect %))
+                                                          (= :rpc-duplicate-register (:reason %)))
+                                                    effs))
+                                         true)
+                                       reopen-ok?
+                                       (if (and (= :conn-open (:type ev))
+                                                (= (long (:generation ev)) (long prev-gen))
+                                                (not= :connecting (get-in rt [:conn :phase])))
+                                         (and (= prev-conn (:conn rt'))
+                                              (some #(and (= :diagnose (:effect %))
+                                                          (= :unexpected-runtime-phase (:reason %)))
+                                                    effs))
+                                         true)
+                                       ctrl-ok?
+                                       (case (:type ev)
+                                         :control-enqueue
+                                         (if (true? (get-in rt [:control :processing?]))
+                                           (and (empty? effs)
+                                                (= (inc (count (get-in rt [:control :queue])))
+                                                   (count (get-in rt' [:control :queue]))))
+                                           (and (true? (get-in rt' [:control :processing?]))
+                                                (= 1 (count (filter #(= :process-control-line (:effect %)) effs)))))
+                                         :control-complete
+                                         (if (empty? (get-in rt [:control :queue]))
+                                           (and (false? (get-in rt' [:control :processing?]))
+                                                (empty? effs))
+                                           (and (true? (get-in rt' [:control :processing?]))
+                                                (= 1 (count (filter #(= :process-control-line (:effect %)) effs)))))
                                          true)]
-                                   (if (and gen-mono? stale-ok? rpc-idemp-ok?)
+                                   (if (and gen-mono? stale-ok? rpc-idemp-ok? rpc-dup-ok? reopen-ok? ctrl-ok?)
                                      (recur rt' (rest remaining) (+ shutdown-emits sh-count))
                                      false))))))]
       (is (:pass? res) (pr-str res)))))
 
 (deftest bip039-wave-a-single-root-concrete-edge-cases-test
-  (testing "Concrete edge cases: stale generation, duplicate RPC settle, control queue serialization, and double shutdown"
-    (let [rt0 (light-rt/init-node-runtime {:core {:pubkey "pk-1"}})
+  (testing "Concrete edge cases: shape-preserving :conn-start (M1), no same-gen reopen after close (L1), duplicate :rpc-register diagnose (L2), stale gen, and double shutdown"
+    (let [rt0 (light-rt/init-node-runtime {:core {:pubkey "pk-1"}
+                                           :conn {:node :live-handle :validator-cursor 2}})
           [rt1 eff1] (light-rt/reduce-runtime-event rt0 {:type :conn-start :transport :udp :target "ns1"})
           [rt2 _] (light-rt/reduce-runtime-event rt1 {:type :conn-open :generation 1})
           ;; Stale generation callback (gen 0 < 1) must not mutate :conn and must emit :diagnose
           [rt3 eff3] (light-rt/reduce-runtime-event rt2 {:type :conn-close :generation 0 :reason :eof})
-          ;; Register & settle RPC, then duplicate settle must diagnose
-          [rt4 _] (light-rt/reduce-runtime-event rt3 {:type :rpc-register :req-id "r-1" :op :chain-state})
-          [rt5 _] (light-rt/reduce-runtime-event rt4 {:type :rpc-complete :req-id "r-1"})
+          ;; Same-gen close then same-gen reopen must fail-closed with :unexpected-runtime-phase (L1)
+          [rt3c _] (light-rt/reduce-runtime-event rt3 {:type :conn-close :generation 1 :reason :eof})
+          [rt3r eff3r] (light-rt/reduce-runtime-event rt3c {:type :conn-open :generation 1})
+          ;; Register, duplicate register (L2), settle, then duplicate settle must diagnose
+          [rt4 _] (light-rt/reduce-runtime-event rt3r {:type :rpc-register :req-id "r-1" :op :chain-state})
+          [rt4d eff4d] (light-rt/reduce-runtime-event rt4 {:type :rpc-register :req-id "r-1" :op :pointer-get})
+          [rt5 _] (light-rt/reduce-runtime-event rt4d {:type :rpc-complete :req-id "r-1"})
           [rt6 eff6] (light-rt/reduce-runtime-event rt5 {:type :rpc-complete :req-id "r-1"})
           ;; Double shutdown emits cleanup exactly once
           [rt7 eff7] (light-rt/reduce-runtime-event rt6 {:type :shutdown})
           [rt8 eff8] (light-rt/reduce-runtime-event rt7 {:type :shutdown})]
       (is (= 1 (get-in rt1 [:conn :generation])))
+      ;; M1: shape-preserving merge keeps :node and :validator-cursor intact
+      (is (= :live-handle (get-in rt1 [:conn :node])))
+      (is (= 2 (get-in rt1 [:conn :validator-cursor])))
       (is (some #(= :dial-transport (:effect %)) eff1))
       (is (= :open (get-in rt2 [:conn :phase])))
       (is (= :open (get-in rt3 [:conn :phase])))
       (is (= 1 (get-in rt3 [:diagnostics :ignored-stale])))
       (is (some #(= :stale-runtime-generation (:reason %)) eff3))
+      ;; L1: closed conn cannot reopen on same gen
+      (is (= :closed (get-in rt3r [:conn :phase])))
+      (is (some #(= :unexpected-runtime-phase (:reason %)) eff3r))
+      ;; L2: duplicate rpc-register preserves original op and diagnoses
+      (is (= :chain-state (get-in rt4d [:rpc :pending "r-1" :op])))
+      (is (some #(= :rpc-duplicate-register (:reason %)) eff4d))
       (is (empty? (get-in rt5 [:rpc :pending])))
       (is (some #(= :rpc-unknown-or-settled (:reason %)) eff6))
       (is (true? (get-in rt7 [:control :shutting-down?])))

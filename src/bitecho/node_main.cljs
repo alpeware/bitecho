@@ -4335,7 +4335,11 @@
                                       (if-let [rurl (first urls)]
                                         (hydrate-pointer-readthrough-async! sa verb m rurl (fn [_] (on-done @sa)))
                                         (on-done @sa)))
-      :build-runtime-ctx build-light-runtime-ctx
+      :build-runtime-ctx (fn []
+                           (let [base (build-light-runtime-ctx)]
+                             (if-let [ra (:runtime-atom ctx)]
+                               (assoc base :runtime-root (light-rt/runtime-atom-summary @ra))
+                               base)))
       :post-artifact! (fn [rurl verb intent on-done]
                         (post-artifact-to-relay!
                          rurl verb
@@ -5245,7 +5249,7 @@
                                          :default-p2p-candidates (stun-proto/build-light-node-p2p-candidates
                                                                   {:mdns-host mdns-host :lan-ip lan-ip :udp-port p2p-udp-port
                                                                    :srflx-ip srflx-ip :srflx-port srflx-port :tcp-port ingress-port})))))))
-                       ctx {:state-atom state-atom :state-root-atom state-root-atom :conn-atom conn-atom
+                       ctx {:runtime-atom runtime-atom :state-atom state-atom :state-root-atom state-root-atom :conn-atom conn-atom
                             :events-out events-out :state-file state-file :identity identity :bootstrap bootstrap
                             :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom
                             :mdns-atom mdns-atom :conn-opts conn-opts}
@@ -5325,8 +5329,7 @@
                               polling? (cursor runtime-atom [:control :polling?])
                               poll-tick!
                               (fn poll-tick! []
-                                (when-not @polling?
-                                  (reset! polling? true)
+                                (when (cas! polling? false true)
                                   (let [subnets (or (:subnets opts) (vec (sort (light-core/effective-subscribed-subnets @state-atom))))]
                                     (poll-relay-envelopes!
                                      effective-relay-url (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity)

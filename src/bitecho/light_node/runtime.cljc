@@ -580,13 +580,19 @@
                      :shutting-down? false}
                     (:control opts))
     :diagnostics {:ignored-stale 0
-                  :rpc-unknown-or-settled 0}}))
+                  :rpc-unknown-or-settled 0
+                  :rpc-duplicate-register 0
+                  :unexpected-runtime-phase 0}}))
 
 (defn reduce-runtime-event
   "Pure generation-tagged state reducer `(reduce-runtime-event rt event) -> [new-rt effects]`
    for the unified light-node single-root runtime (BIP-039 Wave A, Rules 2, 4, 5).
-   Stale-generation callbacks (`gen < current`) and unknown/duplicate RPC settlements
-   never mutate authority state and always emit counted `:diagnose` effects."
+   Wave A wires `:control-enqueue`, `:control-complete`, and `:shutdown` in `node_main.cljs`;
+   `:conn-*`, `:rpc-*`, and `:p2p-*`/`:ingress-*` transitions are shape-preserving and ready
+   for Wave C (`bitecho.transport.rpc`) wiring.
+   Stale-generation callbacks (`gen < current`), invalid phase transitions, and unknown or
+   duplicate RPC registrations/settlements never corrupt authority state and always emit
+   counted `:diagnose` effects."
   [rt event]
   (let [etype (:type event)
         cur-gen (long (get-in rt [:conn :generation] 0))]
@@ -595,24 +601,34 @@
       (let [next-gen (inc cur-gen)
             tr (:transport event)
             target (:target event)
-            rt' (assoc rt :conn {:phase :connecting
-                                 :generation next-gen
-                                 :transport tr
-                                 :target target
-                                 :last-error nil})]
+            rt' (update rt :conn merge {:phase :connecting
+                                        :generation next-gen
+                                        :transport tr
+                                        :target target
+                                        :last-error nil})]
         [rt' [{:effect :dial-transport :generation next-gen :transport tr :target target}]])
 
       :conn-open
-      (let [ev-gen (long (or (:generation event) 0))]
-        (if (< ev-gen cur-gen)
+      (let [ev-gen (long (or (:generation event) 0))
+            cur-phase (get-in rt [:conn :phase])]
+        (cond
+          (< ev-gen cur-gen)
           (let [diag {:effect :diagnose :reason :stale-runtime-generation
                       :event-type :conn-open :event-gen ev-gen :current-gen cur-gen}]
             [(update-in rt [:diagnostics :ignored-stale] (fnil inc 0)) [diag]])
-          (if (or (> ev-gen cur-gen) (= :idle (get-in rt [:conn :phase])))
-            (let [diag {:effect :diagnose :reason :unexpected-runtime-generation
-                        :event-type :conn-open :event-gen ev-gen :current-gen cur-gen}]
-              [rt [diag]])
-            [(assoc-in rt [:conn :phase] :open) []])))
+
+          (> ev-gen cur-gen)
+          (let [diag {:effect :diagnose :reason :unexpected-runtime-generation
+                      :event-type :conn-open :event-gen ev-gen :current-gen cur-gen}]
+            [rt [diag]])
+
+          (not= :connecting cur-phase)
+          (let [diag {:effect :diagnose :reason :unexpected-runtime-phase
+                      :event-type :conn-open :phase cur-phase :generation cur-gen}]
+            [(update-in rt [:diagnostics :unexpected-runtime-phase] (fnil inc 0)) [diag]])
+
+          :else
+          [(assoc-in rt [:conn :phase] :open) []]))
 
       :conn-close
       (let [ev-gen (long (or (:generation event) 0))
@@ -633,7 +649,11 @@
       :rpc-register
       (let [req-id (str (:req-id event))
             op (:op event)]
-        [(assoc-in rt [:rpc :pending req-id] {:op op :registered? true}) []])
+        (if (contains? (get-in rt [:rpc :pending]) req-id)
+          (let [diag {:effect :diagnose :reason :rpc-duplicate-register
+                      :req-id req-id :op op}]
+            [(update-in rt [:diagnostics :rpc-duplicate-register] (fnil inc 0)) [diag]])
+          [(assoc-in rt [:rpc :pending req-id] {:op op :registered? true}) []]))
 
       (:rpc-complete :rpc-timeout)
       (let [req-id (str (:req-id event))]
@@ -698,4 +718,6 @@
    :control_queue_depth (count (get-in rt [:control :queue] []))
    :shutting_down (boolean (get-in rt [:control :shutting-down?]))
    :ignored_stale (long (get-in rt [:diagnostics :ignored-stale] 0))
-   :rpc_unknown_or_settled (long (get-in rt [:diagnostics :rpc-unknown-or-settled] 0))})
+   :rpc_unknown_or_settled (long (get-in rt [:diagnostics :rpc-unknown-or-settled] 0))
+   :rpc_duplicate_register (long (get-in rt [:diagnostics :rpc-duplicate-register] 0))
+   :unexpected_runtime_phase (long (get-in rt [:diagnostics :unexpected-runtime-phase] 0))})
