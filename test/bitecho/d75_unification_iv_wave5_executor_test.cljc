@@ -257,8 +257,8 @@
   (testing "Axiom L1: fuel_used reports real SCI steps on :puzzle-eval-error path (not hardcoded 1)"
     (let [{:keys [pubkey]} (make-node "w6-l1")
           env {:amount 100 :receiver pubkey :payer pubkey :epoch 100}
-          ;; Does >1 metered step before throwing arithmetic/runtime error (division by zero)
-          err-src "(fn [env sol] (let [n (reduce + 0 [1 2 3 4 5])] (/ n 0)))"
+          ;; Does >1 metered step before throwing a runtime error identically on JVM and CLJS
+          err-src "(fn [env sol] (let [n (reduce + 0 [1 2 3 4 5])] (first n)))"
           req (exec/make-exec-request {:behavior-source err-src
                                        :message {}
                                        :env env
