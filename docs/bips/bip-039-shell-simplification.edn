@@ -1,0 +1,17 @@
+{:bip-id "BIP-039"
+ :bip/id "BIP-039"
+ :title "BIP-039: Light-Node Simplification — Transport-Agnostic Actions, 13 Canonical Verbs & Single-Root State"
+ :bip/title "BIP-039: Light-Node Simplification — Transport-Agnostic Actions, 13 Canonical Verbs & Single-Root State"
+ :version "v0.23.29"
+ :bip/version "v0.23.29"
+ :milestone "D77"
+ :bip/milestone "D77"
+ :bip/status :consented
+ :date "2026-12-05"
+ :subnet-id "bitecho.org/dev"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :architecture-shell-simplification
+ :spec-cid "de1712cc6d2a1039fc1ffcc71e655d473fc6d86bfd3cc789cd3c567e6c479f0e"
+ :consensus-impact :none
+ :consensus-impact-note "Zero wire-format breaking change for consensus. Wave A consolidates Node.js light-node shell state into a single authoritative runtime root (91 -> <= 3 atom constructors hard CI gate) with pure Sans-IO generation-tagged lifecycle reducer. Wave B collapses light-node CLI to 13 canonical verbs (adding query). Wave C separates transport from action via pluggable bitecho.transport.rpc (UDP/DataChannel wire default + Tier 2 voucher-enforced HTTP fallback)."
+ :open-findings []}

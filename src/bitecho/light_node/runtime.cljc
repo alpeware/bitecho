@@ -546,3 +546,156 @@
              :remote-ice-pwd (or (:ice-pwd node) "pwd")}
       (= transport :connect)
       (assoc :proxy (or (:proxy opts) (resolve-proxy-fn))))))
+
+;; =============================================================================
+;; 7. BIP-039 Wave A: Pure Single-Root Node Runtime Reducer (Rules 2, 4, 5)
+;; =============================================================================
+
+(defn init-node-runtime
+  "Initializes the single authoritative generation-tagged runtime root map for a
+   light-node shell (BIP-039 Wave A, Rule 4)."
+  ([] (init-node-runtime {}))
+  ([opts]
+   {:core (or (:core opts) {})
+    :conn (merge {:phase :idle
+                  :generation 0
+                  :transport nil
+                  :target nil
+                  :last-error nil}
+                 (:conn opts))
+    :sync (or (:sync opts) {})
+    :updater (or (:updater opts) {})
+    :p2p (merge {:peers {} :ingress {} :mdns nil}
+                (:p2p opts))
+    :rpc (merge {:pending {}}
+                (:rpc opts))
+    :writer (or (:writer opts) {})
+    :telemetry (merge {:ab-baseline nil
+                       :post-gc-anchor {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}
+                       :attr-gap-hysteresis-high? false
+                       :events-out-errors 0}
+                      (:telemetry opts))
+    :control (merge {:queue []
+                     :processing? false
+                     :shutting-down? false}
+                    (:control opts))
+    :diagnostics {:ignored-stale 0
+                  :rpc-unknown-or-settled 0}}))
+
+(defn reduce-runtime-event
+  "Pure generation-tagged state reducer `(reduce-runtime-event rt event) -> [new-rt effects]`
+   for the unified light-node single-root runtime (BIP-039 Wave A, Rules 2, 4, 5).
+   Stale-generation callbacks (`gen < current`) and unknown/duplicate RPC settlements
+   never mutate authority state and always emit counted `:diagnose` effects."
+  [rt event]
+  (let [etype (:type event)
+        cur-gen (long (get-in rt [:conn :generation] 0))]
+    (case etype
+      :conn-start
+      (let [next-gen (inc cur-gen)
+            tr (:transport event)
+            target (:target event)
+            rt' (assoc rt :conn {:phase :connecting
+                                 :generation next-gen
+                                 :transport tr
+                                 :target target
+                                 :last-error nil})]
+        [rt' [{:effect :dial-transport :generation next-gen :transport tr :target target}]])
+
+      :conn-open
+      (let [ev-gen (long (or (:generation event) 0))]
+        (if (< ev-gen cur-gen)
+          (let [diag {:effect :diagnose :reason :stale-runtime-generation
+                      :event-type :conn-open :event-gen ev-gen :current-gen cur-gen}]
+            [(update-in rt [:diagnostics :ignored-stale] (fnil inc 0)) [diag]])
+          (if (or (> ev-gen cur-gen) (= :idle (get-in rt [:conn :phase])))
+            (let [diag {:effect :diagnose :reason :unexpected-runtime-generation
+                        :event-type :conn-open :event-gen ev-gen :current-gen cur-gen}]
+              [rt [diag]])
+            [(assoc-in rt [:conn :phase] :open) []])))
+
+      :conn-close
+      (let [ev-gen (long (or (:generation event) 0))
+            reason (or (:reason event) :closed)]
+        (if (< ev-gen cur-gen)
+          (let [diag {:effect :diagnose :reason :stale-runtime-generation
+                      :event-type :conn-close :event-gen ev-gen :current-gen cur-gen :close-reason reason}]
+            [(update-in rt [:diagnostics :ignored-stale] (fnil inc 0)) [diag]])
+          (if (> ev-gen cur-gen)
+            (let [diag {:effect :diagnose :reason :unexpected-runtime-generation
+                        :event-type :conn-close :event-gen ev-gen :current-gen cur-gen :close-reason reason}]
+              [rt [diag]])
+            [(-> rt
+                 (assoc-in [:conn :phase] :closed)
+                 (assoc-in [:conn :last-error] reason))
+             [{:effect :close-node :generation cur-gen :reason reason}]])))
+
+      :rpc-register
+      (let [req-id (str (:req-id event))
+            op (:op event)]
+        [(assoc-in rt [:rpc :pending req-id] {:op op :registered? true}) []])
+
+      (:rpc-complete :rpc-timeout)
+      (let [req-id (str (:req-id event))]
+        (if-not (contains? (get-in rt [:rpc :pending]) req-id)
+          (let [diag {:effect :diagnose :reason :rpc-unknown-or-settled
+                      :event-type etype :req-id req-id}]
+            [(update-in rt [:diagnostics :rpc-unknown-or-settled] (fnil inc 0)) [diag]])
+          [(update-in rt [:rpc :pending] dissoc req-id)
+           (if (= etype :rpc-timeout)
+             [{:effect :diagnose :reason :rpc-timeout :req-id req-id}]
+             [])]))
+
+      :p2p-peer-put
+      [(assoc-in rt [:p2p :peers (:session-id event)] (:peer event)) []]
+
+      :p2p-peer-remove
+      [(update-in rt [:p2p :peers] dissoc (:session-id event)) []]
+
+      :ingress-peer-put
+      [(assoc-in rt [:p2p :ingress (:peer-id event)] (:peer event)) []]
+
+      :ingress-peer-remove
+      [(update-in rt [:p2p :ingress] dissoc (:peer-id event)) []]
+
+      :control-enqueue
+      (let [q (conj (vec (get-in rt [:control :queue] [])) (:line event))
+            busy? (boolean (get-in rt [:control :processing?]))]
+        (if busy?
+          [(assoc-in rt [:control :queue] q) []]
+          [(-> rt
+               (assoc-in [:control :queue] (vec (rest q)))
+               (assoc-in [:control :processing?] true))
+           [{:effect :process-control-line :line (first q)}]]))
+
+      :control-complete
+      (let [q (vec (get-in rt [:control :queue] []))]
+        (if (empty? q)
+          [(assoc-in rt [:control :processing?] false) []]
+          [(-> rt
+               (assoc-in [:control :queue] (vec (rest q)))
+               (assoc-in [:control :processing?] true))
+           [{:effect :process-control-line :line (first q)}]]))
+
+      :shutdown
+      (if (true? (get-in rt [:control :shutting-down?]))
+        [rt []]
+        [(assoc-in rt [:control :shutting-down?] true)
+         [{:effect :shutdown-cleanup :generation cur-gen}]])
+
+      ;; Unrecognized event -> counted :diagnose (Rule 5)
+      [rt [{:effect :diagnose :reason :unknown-runtime-event :event-type etype}]])))
+
+(defn runtime-atom-summary
+  "Pure projection of the single-root runtime state for status/diagnostics reporting."
+  [rt]
+  {:phase (get-in rt [:conn :phase] :idle)
+   :generation (long (get-in rt [:conn :generation] 0))
+   :transport (get-in rt [:conn :transport])
+   :pending_rpc_count (count (get-in rt [:rpc :pending] {}))
+   :p2p_peers_count (count (get-in rt [:p2p :peers] {}))
+   :ingress_peers_count (count (get-in rt [:p2p :ingress] {}))
+   :control_queue_depth (count (get-in rt [:control :queue] []))
+   :shutting_down (boolean (get-in rt [:control :shutting-down?]))
+   :ignored_stale (long (get-in rt [:diagnostics :ignored-stale] 0))
+   :rpc_unknown_or_settled (long (get-in rt [:diagnostics :rpc-unknown-or-settled] 0))})
