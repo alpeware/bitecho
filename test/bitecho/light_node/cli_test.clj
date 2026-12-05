@@ -189,7 +189,8 @@
     (let [res (cli/parse-cli-command {"cmd" "status"})]
       (is (true? (:ok? res)))
       (is (= "status" (:verb res)))
-      (is (= {"cmd" "status"} (:cmd-map res))))
+      (is (true? (:deprecated? res)))
+      (is (= {"cmd" "status" "canonical_cmd" "get"} (:cmd-map res))))
     (let [res2 (cli/parse-cli-command {:verb "transfer" :to "alice" :amount 100})]
       (is (true? (:ok? res2)))
       (is (= "transfer" (:verb res2)))

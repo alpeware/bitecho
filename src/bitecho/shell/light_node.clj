@@ -2995,11 +2995,21 @@
                 (try (.delete ctrl-file) (catch Exception _ nil))))}))
 
 (defn run-ctl!
-  "Executes a CLI command against a running light-node daemon via loopback control socket."
+  "Executes a CLI command against a running light-node daemon via loopback control socket.
+   BIP-039 Wave B (Lumen L4 / M3): supports `--cmd-file <json>` without a positional subverb."
   [opts]
-  (let [out-writer (PrintWriter. System/out true)]
+  (let [out-writer (PrintWriter. System/out true)
+        eff-opts (if (and (nil? (:ctl-subverb opts))
+                          (nil? (:ctl-cmd-map opts))
+                          (string? (:cmd-file opts))
+                          (.exists (io/file (:cmd-file opts))))
+                   (if-let [m (try (json/read-str (slurp (:cmd-file opts)))
+                                   (catch Exception _ nil))]
+                     (if (map? m) (assoc opts :ctl-cmd-map m) opts)
+                     opts)
+                   opts)]
     (ln-shared/run-ctl!
-     opts
+     eff-opts
      {:emit! (fn [p] (emit-json-line! out-writer p))
       :emit-raw! (fn [s] (.println out-writer s))
       :finish! (fn [r _code] r)

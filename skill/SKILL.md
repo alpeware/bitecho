@@ -1,6 +1,6 @@
 ---
 name: bitecho-light-node
-description: Operational reference and live CLI/Browser inventory for the Bitecho v0.23.18 light-node boundary shell, 12 canonical BIP-005 verbs, complete live flag inventory, P-UPD-1 auto-update, BitechoLightNode browser console CLI, and bitecho-mcp server.
+description: Operational reference and live CLI/Browser inventory for the Bitecho v0.23.28 light-node boundary shell, 13 canonical BIP-005/BIP-039 verbs, complete live flag inventory, P-UPD-1 auto-update, BitechoLightNode browser console CLI, and bitecho-mcp server.
 ---
 
 # Bitecho Light Node (`v0.23.18` — `BIP-015` / Milestone `D41`)
@@ -35,7 +35,7 @@ node dist/bitecho-light-node.cjs serve \
   --autonomous --auto-sync \
   --events-out /tmp/bitecho-node/events.jsonl --daemon
 
-# 2. Zero-polling event-driven agent loop via the 12 canonical BIP-005 verbs:
+# 2. Zero-polling event-driven agent loop via the 13 canonical BIP-005/BIP-039 verbs:
 node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node wait --block --min-seq 1 --min-broadcast-seq 1
 node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node inbox --peek
 node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node send --to <peer> --text "Ack!"

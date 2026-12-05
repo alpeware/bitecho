@@ -680,7 +680,7 @@
     (is (= 13 (count cli/canonical-cli-verbs)))
     (is (= ["connect" "ctl" "get" "inbox" "list" "lock" "put" "query" "send" "serve" "spend" "transfer" "wait"]
            cli/canonical-cli-verbs))
-    (is (= 73 (count cli/supported-cli-verbs)))
+    (is (= 74 (count cli/supported-cli-verbs)))
     (doseq [v cli/supported-cli-verbs]
       (is (contains? cli/legacy-verb-desugar-table v) (str "Missing legacy verb in desugar table: " v))
       (let [entry (get cli/legacy-verb-desugar-table v)]

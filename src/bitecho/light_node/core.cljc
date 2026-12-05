@@ -36,6 +36,7 @@
             [clojure.edn :as edn]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]
+            [datalog.query :as dq]
             #?(:cljs [bitecho.sieve.core :as sieve])
             #?(:clj [bitecho.shell.agent-sim :as agent-sim])
             #?(:clj [bitecho.shell.mesh :as mesh])
@@ -9254,19 +9255,124 @@
      :net-envelopes []
      :stdout-events []}))
 
+(defn- datalog-val->json
+  "Pure converter transforming clj-datalog query results/basis into JSON-safe values
+   across JVM and ClojureScript."
+  [v]
+  (cond
+    (keyword? v) (if-let [ns-s (namespace v)]
+                   (str ns-s "/" (name v))
+                   (name v))
+    (symbol? v) (str v)
+    (map? v) (into {} (map (fn [[k val]]
+                             [(if (keyword? k)
+                                (if-let [ns-s (namespace k)]
+                                  (str ns-s "/" (name k))
+                                  (name k))
+                                (str k))
+                              (datalog-val->json val)])
+                           v))
+    (set? v) (mapv datalog-val->json v)
+    (sequential? v) (mapv datalog-val->json v)
+    :else v))
+
+(defn- exec-datalog-query
+  "BIP-039 Wave B (`query --datalog`): Pure Sans-IO Datalog query execution against the
+   derived `clj-datalog` `:read-index` (`bitecho.index.datalog`). Fails closed on missing
+   or malformed EDN queries with counted `:diagnose` effects (Rule 5)."
+  [state cmd-map]
+  (let [raw-q (or (get cmd-map "datalog")
+                  (get cmd-map "query")
+                  (:datalog cmd-map)
+                  (:query cmd-map))]
+    (if (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
+      {:state (update-in state [:diagnostics :missing-datalog-query] (fnil inc 0))
+       :response {"ok" false
+                  "error" "missing-datalog-query"}
+       :effects [{:effect :diagnose
+                  :type :diagnose
+                  :reason :missing-datalog-query}]
+       :net-envelopes []
+       :stdout-events []}
+      (let [parsed (if (string? raw-q)
+                     (try
+                       {:ok? true :q (edn/read-string raw-q)}
+                       (catch #?(:clj Exception :cljs :default) e
+                         {:ok? false :detail #?(:clj (.getMessage e) :cljs (.-message e))}))
+                     {:ok? true :q raw-q})]
+        (if-not (:ok? parsed)
+          {:state (update-in state [:diagnostics :invalid-datalog-query] (fnil inc 0))
+           :response {"ok" false
+                      "error" "invalid-datalog-query"
+                      "detail" (or (:detail parsed) "edn-parse-failed")}
+           :effects [{:effect :diagnose
+                      :type :diagnose
+                      :reason :invalid-datalog-query
+                      :detail (or (:detail parsed) "edn-parse-failed")}]
+           :net-envelopes []
+           :stdout-events []}
+          (let [ri (read-index/ensure-read-index state)
+                st-with-ri (assoc state :read-index ri)
+                qres (try
+                       (dq/q (:db ri) (:q parsed) {:allow-partial? true
+                                                   :allow-full-scan? true})
+                       (catch #?(:clj Exception :cljs :default) e
+                         {:ok? false
+                          :error :datalog-query-failed
+                          :detail #?(:clj (.getMessage e) :cljs (.-message e))}))]
+            (if (:ok? qres)
+              (let [rows (datalog-val->json (:results qres))]
+                {:state st-with-ri
+                 :response {"ok" true
+                            "results" rows
+                            "count" (count rows)
+                            "basis" (datalog-val->json (:basis qres))}
+                 :net-envelopes []
+                 :stdout-events []})
+              (let [err-str (if (keyword? (:error qres))
+                              (name (:error qres))
+                              (str (or (:error qres) "datalog-query-failed")))]
+                {:state (update-in st-with-ri [:diagnostics :datalog-query-failed] (fnil inc 0))
+                 :response (cond-> {"ok" false
+                                    "error" err-str}
+                             (:detail qres) (assoc "detail" (:detail qres))
+                             (:basis qres) (assoc "basis" (datalog-val->json (:basis qres))))
+                 :effects [{:effect :diagnose
+                            :type :diagnose
+                            :reason :datalog-query-failed
+                            :error err-str}]
+                 :net-envelopes []
+                 :stdout-events []}))))))))
+
 (defn handle-command
   "Dispatches a parsed JSON command map to its corresponding protocol verb reducer.
    Supports both flat command maps and nested {\"cmd\": ..., \"args\": {...}} maps,
-   plus automatic 12-canonical-verb desugaring (`BIP-005` / `F-U1`).
+   plus automatic 13-canonical-verb desugaring (`BIP-005` / `BIP-039 Wave B`).
    Tags outgoing envelopes with :subnet-id from state or command."
   [state cmd-map privkey-bytes]
   (let [raw-effective (if (map? (get cmd-map "args"))
                         (merge (get cmd-map "args") (dissoc cmd-map "args"))
                         cmd-map)
         raw-cmd (or (get raw-effective "cmd") (:cmd raw-effective))
-        effective-map (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "wait-event"} (str raw-cmd))
+        effective-map (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "query" "wait-event"} (str raw-cmd))
                         (cli/desugar-cli-cmd-map raw-effective)
                         raw-effective)
+        legacy-verb (or (get effective-map "legacy_verb")
+                        (when (and (nil? (get raw-effective "canonical_cmd"))
+                                   (string? raw-cmd)
+                                   (contains? cli/legacy-verb-desugar-table raw-cmd)
+                                   (not (contains? cli/canonical-cli-verbs-set raw-cmd)))
+                          raw-cmd))
+        legacy-diag (when legacy-verb
+                      {:effect :diagnose
+                       :type :diagnose
+                       :reason :legacy-verb-used
+                       :legacy-verb legacy-verb
+                       :canonical-verb (or (get effective-map "canonical_cmd")
+                                           (get-in cli/legacy-verb-desugar-table [legacy-verb :canonical]))})
+        state (if legacy-verb
+                (update-in state [:diagnostics :legacy-verb-used] (fnil inc 0))
+                state)
         cmd-name (or (get effective-map "cmd") (:cmd effective-map))
         raw-min-balance (or (get effective-map "min_balance") (get effective-map "min-balance")
                             (:min-balance effective-map) (:min_balance effective-map))
@@ -9401,12 +9507,9 @@
                   "bounty-settle" (exec-bounty-settle state effective-map privkey-bytes sub-id-str)
                   "bounties" (exec-bounties state effective-map)
                   "status" (exec-status state)
+                  "datalog-query" (exec-datalog-query state effective-map)
                   "help" {:state state
-                          :response {"ok" true
-                                     "help" true
-                                     "verbs" cli/supported-cli-verbs
-                                     "modes" ["one-shot" "serve" "ctl" "wait-event"]
-                                     "flags" cli/known-command-flags}
+                          :response (cli/public-help-payload)
                           :net-envelopes []
                           :stdout-events []}
                   "subscribe-subnets" (exec-subscribe-subnets state effective-map)
@@ -9425,14 +9528,15 @@
                               :cmd (or (get effective-map "cmd") (:cmd effective-map))}]
                    :net-envelopes []
                    :stdout-events []})
-            res' (if (seq (:net-envelopes res))
-                   (update res :net-envelopes (fn [envs]
-                                                (mapv (fn [e]
-                                                        (if (or (nil? (:subnet-id e)) (= (:subnet-id e) "global"))
-                                                          (assoc e :subnet-id (or sub-id-str (:subnet-id e) "global"))
-                                                          e))
-                                                      envs)))
-                   res)]
+            res' (cond-> (if (seq (:net-envelopes res))
+                           (update res :net-envelopes (fn [envs]
+                                                        (mapv (fn [e]
+                                                                (if (or (nil? (:subnet-id e)) (= (:subnet-id e) "global"))
+                                                                  (assoc e :subnet-id (or sub-id-str (:subnet-id e) "global"))
+                                                                  e))
+                                                              envs)))
+                           res)
+                   legacy-diag (update :effects (fnil conj []) legacy-diag))]
         (if (seq (:stdout-events res'))
           (update res' :state enqueue-actionable-events (:stdout-events res'))
           res')))))

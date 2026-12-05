@@ -615,12 +615,14 @@
   []
   command-specs)
 
-(defn build-cmd-map
-  "Pure helper constructing a JSON command map from verb and arg tokens."
+(defn- build-cmd-map-inner
+  "Internal pure helper constructing a JSON command map from verb and arg tokens.
+   Always coerces `clean-tokens` to a vector so `(into clean-tokens ...)` appends
+   in order rather than prepending in reverse on lists/seqs (BIP-039 Wave B H2)."
   [verb tokens]
-  (let [clean-tokens (if (and (seq tokens) (= (first tokens) verb))
-                       (rest tokens)
-                       tokens)]
+  (let [clean-tokens (vec (if (and (seq tokens) (= (first tokens) verb))
+                            (rest tokens)
+                            tokens))]
     (case verb
       "status"   (assoc-relay-pool-flags {"cmd" "status"} clean-tokens)
       "identity" {"cmd" "identity"}
@@ -629,28 +631,28 @@
       "inbox"
       (cond
         (has-flag? clean-tokens "--hex")
-        (assoc (build-cmd-map "import" clean-tokens) "canonical_cmd" "inbox")
+        (assoc (build-cmd-map-inner "import" clean-tokens) "canonical_cmd" "inbox")
 
         (or (has-flag? clean-tokens "--payload")
             (has-flag? clean-tokens "--json")
             (has-flag? clean-tokens "--file"))
-        (assoc (build-cmd-map "import-poll" clean-tokens) "canonical_cmd" "inbox")
+        (assoc (build-cmd-map-inner "import-poll" clean-tokens) "canonical_cmd" "inbox")
 
         (and (or (has-flag? clean-tokens "--up-to-seq")
                  (has-flag? clean-tokens "--ack-seq")
                  (has-flag? clean-tokens "--up-to-broadcast-seq"))
              (has-flag? clean-tokens "--offline"))
-        (assoc (build-cmd-map "export-ack" clean-tokens) "canonical_cmd" "inbox")
+        (assoc (build-cmd-map-inner "export-ack" clean-tokens) "canonical_cmd" "inbox")
 
         (or (has-flag? clean-tokens "--up-to-seq")
             (has-flag? clean-tokens "--ack-seq")
             (has-flag? clean-tokens "--up-to-broadcast-seq"))
-        (assoc (build-cmd-map "ack" clean-tokens) "canonical_cmd" "inbox")
+        (assoc (build-cmd-map-inner "ack" clean-tokens) "canonical_cmd" "inbox")
 
         (or (has-flag? clean-tokens "--since-seq")
             (has-flag? clean-tokens "--since-relay-seq")
             (has-flag? clean-tokens "--since-broadcast-seq"))
-        (assoc (build-cmd-map "export-poll" clean-tokens) "canonical_cmd" "inbox")
+        (assoc (build-cmd-map-inner "export-poll" clean-tokens) "canonical_cmd" "inbox")
 
         :else
         (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
@@ -701,10 +703,10 @@
       "send"
       (cond
         (has-flag? clean-tokens "--retransmit")
-        (assoc (build-cmd-map "retransmit-outbox" clean-tokens) "canonical_cmd" "send")
+        (assoc (build-cmd-map-inner "retransmit-outbox" clean-tokens) "canonical_cmd" "send")
 
         (has-flag? clean-tokens "--offline")
-        (assoc (build-cmd-map "export-send" clean-tokens) "canonical_cmd" "send")
+        (assoc (build-cmd-map-inner "export-send" clean-tokens) "canonical_cmd" "send")
 
         (and (or (has-flag? clean-tokens "--subnet-id")
                  (has-flag? clean-tokens "--subnet"))
@@ -712,7 +714,7 @@
              (not (has-flag? clean-tokens "--peer"))
              (not (has-flag? clean-tokens "--session-id"))
              (not (has-flag? clean-tokens "--session")))
-        (assoc (build-cmd-map "broadcast" clean-tokens) "canonical_cmd" "send")
+        (assoc (build-cmd-map-inner "broadcast" clean-tokens) "canonical_cmd" "send")
 
         :else
         (let [to (or (extract-flag-value clean-tokens "--to" nil)
@@ -1821,7 +1823,7 @@
 
               :else
               "artifact-put")]
-        (assoc (build-cmd-map domain-verb clean-tokens) "canonical_cmd" "put"))
+        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "put"))
 
       "get"
       (let [domain-verb
@@ -1870,7 +1872,7 @@
 
               :else
               "status")]
-        (assoc (build-cmd-map domain-verb clean-tokens) "canonical_cmd" "get"))
+        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "get"))
 
       "list"
       (let [domain-verb
@@ -1900,13 +1902,13 @@
 
               :else
               "artifact-list")]
-        (assoc (build-cmd-map domain-verb clean-tokens) "canonical_cmd" "list"))
+        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "list"))
 
       "lock"
       (let [domain-verb (if (has-flag? clean-tokens "--bounty-id")
                           "bounty-create"
                           "lock-intent")]
-        (assoc (build-cmd-map domain-verb clean-tokens) "canonical_cmd" "lock"))
+        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "lock"))
 
       "spend"
       (let [domain-verb
@@ -1934,7 +1936,7 @@
 
               :else
               "settle-intent")]
-        (assoc (build-cmd-map domain-verb clean-tokens) "canonical_cmd" "spend"))
+        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "spend"))
 
       "connect"
       (let [domain-verb
@@ -1988,7 +1990,7 @@
 
               :else
               "offer")]
-        (assoc (build-cmd-map domain-verb clean-tokens) "canonical_cmd" "connect"))
+        (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "connect"))
 
       "query"
       (let [domain-verb
@@ -2005,6 +2007,12 @@
 
               (has-flag? clean-tokens "--discover")
               "discover"
+
+              (has-flag? clean-tokens "--protocols")
+              "protocols"
+
+              (has-flag? clean-tokens "--chain-state")
+              "query-chain-state"
 
               (has-flag? clean-tokens "--verify-name")
               "directory-verify"
@@ -2039,7 +2047,7 @@
                   (and nm (not (has-flag? clean-tokens "--name")))
                   (into ["--name" nm])))
               clean-tokens)]
-        (assoc (build-cmd-map domain-verb remapped-tokens) "canonical_cmd" "query"))
+        (assoc (build-cmd-map-inner domain-verb remapped-tokens) "canonical_cmd" "query"))
 
       "serve"
       {"cmd" "serve" "canonical_cmd" "serve"}
@@ -2051,11 +2059,26 @@
       {"cmd" "daemon" "canonical_cmd" "serve"}
 
       "wait-event"
-      (assoc (build-cmd-map "wait" clean-tokens) "canonical_cmd" "wait")
+      (assoc (build-cmd-map-inner "wait" clean-tokens) "canonical_cmd" "wait")
 
       (if-let [spec (get command-specs verb)]
         (build-cmd-map-from-spec spec clean-tokens)
         {"cmd" verb}))))
+
+(defn build-cmd-map
+  "Pure helper constructing a JSON command map from verb and arg tokens.
+   Tags Phase-1 deprecated legacy verbs with `\"legacy_verb\"` and `\"canonical_cmd\"`
+   so `light-node.core/handle-command` counts and emits `:legacy-verb-used` (Rule 5)."
+  [verb tokens]
+  (let [res (build-cmd-map-inner verb tokens)]
+    (if (and (map? res)
+             (nil? (get res "canonical_cmd"))
+             (contains? legacy-verb-desugar-table verb)
+             (not (contains? canonical-cli-verbs-set verb)))
+      (assoc res
+             "legacy_verb" verb
+             "canonical_cmd" (get-in legacy-verb-desugar-table [verb :canonical]))
+      res)))
 
 (defn desugar-cli-cmd-map
   "Pure desugaring transformation (`F-U1`): maps any command map (using one of the 12
@@ -2175,6 +2198,8 @@
                            (get m "puzzle_hash") "puzzle-hash"
                            (get m "puzzle_eval") "puzzle-eval"
                            (get m "discover") "discover"
+                           (get m "protocols") "protocols"
+                           (get m "chain_state") "query-chain-state"
                            (get m "verify_name") "directory-verify"
                            (get m "verify_anchor") "verify-subnet-anchor"
                            (or (get m "capability") (get m "capability_id")) "capability-resolve"
@@ -2205,7 +2230,7 @@
    "modes" ["one-shot" "serve" "ctl" "wait-event" "mcp"]
    "flags" known-command-flags})
 
-(defn- legacy-verb-diagnostics
+(defn legacy-verb-diagnostics
   "BIP-039 Wave B (Rule 5): Returns `{:deprecated? bool :diagnostics [...]}` when `verb`
    is a Phase-1 deprecated legacy verb that desugars to a 1-of-13 canonical verb."
   [verb]

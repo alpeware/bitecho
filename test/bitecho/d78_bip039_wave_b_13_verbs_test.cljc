@@ -15,6 +15,7 @@
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -127,7 +128,59 @@
                 :finish! (fn [r code] {:resp r :code code})})]
       (is (= 0 (:code res)))
       (is (= {"cmd" "status"} (:cmd-map @posted)))
-      (is (true? (get @emitted "ok"))))))
+      (is (true? (get @emitted "ok")))))
+
+  (testing "H1 + H2 + L1: query --datalog, --puzzle-hash, --puzzle-eval, --protocols, --chain-state, --help live handle-command roundtrips"
+    (let [id (make-id "d78-query-roundtrip")
+          st0 (-> (light-core/init-light-state id
+                                               {:subnet-id "bitecho.org/dev"
+                                                :subscribed-subnets #{"bitecho.org/dev" "bitecho.org/lab-01"}})
+                  (assoc :account {:balance 10000 :spendable 10000 :epoch 10}))
+          ;; H1: query --datalog via args/parse-light-node-args -> handle-command
+          dl-opts (args/parse-light-node-args ["query" "--datalog" "[:find ?s :where [?e :subnet/id ?s]]"] {})
+          dl-res (light-core/handle-command st0 (:cmd-map dl-opts) (:privkey-bytes id))
+          ;; H1 fail-closed: missing query and malformed EDN
+          bad-dl-res (light-core/handle-command st0 {"cmd" "query" "datalog" "[:find ?s :where ("} (:privkey-bytes id))
+          empty-dl-res (light-core/handle-command st0 {"cmd" "query"} (:privkey-bytes id))
+          ;; H2: query --puzzle-hash with list/seq rest args (exact args.cljc path)
+          ph-opts (args/parse-light-node-args ["query" "--state-dir" "/tmp/fake" "--puzzle-hash" "(fn [e s] true)"] {})
+          ph-res (light-core/handle-command st0 (:cmd-map ph-opts) (:privkey-bytes id))
+          ;; H2: query --puzzle-eval with list/seq rest args
+          pe-opts (args/parse-light-node-args ["query" "--state-dir" "/tmp/fake" "--puzzle-eval" "(fn [e s] true)" "--solution" "{}"] {})
+          pe-res (light-core/handle-command st0 (:cmd-map pe-opts) (:privkey-bytes id))
+          ;; L1: query --protocols, --chain-state, --help
+          proto-opts (args/parse-light-node-args ["query" "--protocols"] {})
+          proto-res (light-core/handle-command st0 (:cmd-map proto-opts) (:privkey-bytes id))
+          cs-opts (args/parse-light-node-args ["query" "--chain-state"] {})
+          cs-res (light-core/handle-command st0 (:cmd-map cs-opts) (:privkey-bytes id))
+          help-res (light-core/handle-command st0 {"cmd" "help"} (:privkey-bytes id))]
+      (is (true? (get-in dl-res [:response "ok"])) (pr-str (:response dl-res)))
+      (is (= #{"bitecho.org/dev" "bitecho.org/lab-01"}
+             (set (map first (get-in dl-res [:response "results"])))))
+      (is (false? (get-in bad-dl-res [:response "ok"])))
+      (is (= "invalid-datalog-query" (get-in bad-dl-res [:response "error"])))
+      (is (= 1 (get-in bad-dl-res [:state :diagnostics :invalid-datalog-query])))
+      (is (false? (get-in empty-dl-res [:response "ok"])))
+      (is (= "missing-datalog-query" (get-in empty-dl-res [:response "error"])))
+      (is (true? (get-in ph-res [:response "ok"])) (pr-str (:response ph-res)))
+      (is (string? (get-in ph-res [:response "puzzle_hash"])))
+      (is (true? (get-in pe-res [:response "ok"])) (pr-str (:response pe-res)))
+      (is (true? (get-in proto-res [:response "ok"])) (pr-str (:response proto-res)))
+      (is (true? (get-in cs-res [:response "ok"])) (pr-str (:response cs-res)))
+      (is (= expected-13-canonical-verbs (get-in help-res [:response "verbs"])))))
+
+  (testing "M2 (Rule 5): legacy verb via args/parse-light-node-args + handle-command counts and emits :legacy-verb-used; canonical verb does not"
+    (let [id (make-id "d78-legacy-diag")
+          st0 (light-core/init-light-state id {:subnet-id "bitecho.org/dev"})
+          legacy-opts (args/parse-light-node-args ["status" "--state-dir" "/tmp/fake"] {})
+          legacy-res (light-core/handle-command st0 (:cmd-map legacy-opts) (:privkey-bytes id))
+          canon-opts (args/parse-light-node-args ["get" "--state-dir" "/tmp/fake"] {})
+          canon-res (light-core/handle-command st0 (:cmd-map canon-opts) (:privkey-bytes id))]
+      (is (= 1 (get-in legacy-res [:state :diagnostics :legacy-verb-used])))
+      (is (= 1 (get-in legacy-res [:response "diagnostics" :legacy-verb-used])))
+      (is (some #(= :legacy-verb-used (:reason %)) (:effects legacy-res)))
+      (is (nil? (get-in canon-res [:state :diagnostics :legacy-verb-used])))
+      (is (not-any? #(= :legacy-verb-used (:reason %)) (:effects canon-res))))))
 
 #?(:clj
    (deftest bip039-wave-b-skill-md-13-verbs-and-acl-docs-test

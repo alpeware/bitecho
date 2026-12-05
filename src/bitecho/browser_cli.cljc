@@ -229,7 +229,7 @@
                  "await BitechoLightNode.cli(\"inbox --peek\")"
                  "await BitechoLightNode.peers()"
                  "await BitechoLightNode.verbs()"]
-        "verbs" cli/supported-cli-verbs
+        "verbs" cli/canonical-cli-verbs
         "canonical_verbs" cli/canonical-cli-verbs
         "browser_supported_verbs" supported
         "browser_unsupported_verbs" unsupported
