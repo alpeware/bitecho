@@ -66,7 +66,7 @@
 
                                         :revoke
                                         (let [[_ pname rev-acts] op]
-                                          (if-let [cur (get ref pname)]
+                                          (if (contains? ref pname)
                                             {:ri (didx/revoke-contact-actions ri pname rev-acts)
                                              :ref (update-in ref [pname :allowed-actions]
                                                              #(set/difference (or % #{}) (set rev-acts)))}
