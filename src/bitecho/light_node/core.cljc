@@ -5193,15 +5193,16 @@
             ;; Runs whenever `eff-psrc` is known (both local puzzle escrows, even with missing solution,
             ;; and remote/unseen escrows supplied with `puzzle_source`).
             local-eval (when eff-psrc
-                         (puzzle/eval-puzzle eff-psrc
-                                             (or solution {})
-                                             {:amount eff-amount
-                                              :receiver eff-receiver
-                                              :payer eff-payer
-                                              :deliverable-hash d-hash
-                                              :puzzle-hash p-hash
-                                              :epoch (effective-chain-epoch state)
-                                              :escrow-id escrow-id}))]
+                         (executor/eval-puzzle-via-boundary
+                          eff-psrc
+                          (or solution {})
+                          {:amount eff-amount
+                           :receiver eff-receiver
+                           :payer eff-payer
+                           :deliverable-hash d-hash
+                           :puzzle-hash p-hash
+                           :epoch (effective-chain-epoch state)
+                           :escrow-id escrow-id}))]
         (if (and local-eval (not (:valid? local-eval)))
           {:state (update-in state [:diagnostics :release-intent-preeval-rejected] (fnil inc 0))
            :response (cond-> {"ok" false
@@ -6856,6 +6857,13 @@
          :stdout-events []}))))
 
 (defn- exec-puzzle-eval
+  "Evaluates an SCI puzzle behind the `#9` isolated fuel-bounded executor boundary.
+   Response contract (settled per Wave 6 A4 / Lumen L3):
+   - `\"ok\"` indicates command/RPC execution succeeded (`true` whenever the request
+     was well-formed and evaluated; `false` only on missing/invalid CLI arguments).
+   - `\"valid\"` indicates whether the puzzle itself satisfied all conditions and
+     boundary invariants (`false` with typed `\"error\"` and `\"failure_type\"` on
+     `:fuel-exhausted`, `:store-write-denied`, `:behavior-cid-mismatch`, etc.)."
   [state cmd-map]
   (let [src (or (get cmd-map "puzzle_source") (get cmd-map "puzzle-source")
                 (:puzzle_source cmd-map) (:puzzle-source cmd-map))]

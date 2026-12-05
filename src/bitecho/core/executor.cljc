@@ -220,9 +220,41 @@
                                          :puzzle-hash-mismatch :behavior-cid-mismatch
                                          (or raw-err :executor-failed))]
                         (make-error-outcome mapped-err actual-cid budget
-                                            (if (= :fuel-exhausted mapped-err) budget 1)
+                                            (long (or (:steps res)
+                                                      (if (= :fuel-exhausted mapped-err) budget 1)))
                                             (cond-> {:raw-error raw-err}
                                               (:message res) (assoc :message (:message res))))))))))))))))
+
+(defn eval-puzzle-via-boundary
+  "Evaluates an SCI puzzle source through the `#9` isolated fuel-bounded executor
+   boundary (`make-exec-request` -> `execute-sci-puzzle`), returning a
+   `puzzle/eval-puzzle`-compatible map `{:valid? bool :conditions [...] :error kw :steps n :behavior-cid hex}`.
+   Used by light-node pre-validation (`release-intent`) so untrusted puzzle sources
+   always pass through the 3-layer no-store-write boundary.
+   (Note: consensus `bitecho.state-machine` calls step-bounded, zero-interop
+   `puzzle/eval-puzzle` directly as an explicit Wave 6 exception to keep consensus
+   impact strictly `:none`.)"
+  ([puzzle-source solution env-ctx]
+   (eval-puzzle-via-boundary puzzle-source solution env-ctx nil))
+  ([puzzle-source solution env-ctx opts]
+   (let [req (make-exec-request
+              (cond-> {:behavior-source puzzle-source
+                       :message solution
+                       :env env-ctx
+                       :fuel-budget (long (or (:max-steps opts) (:fuel-budget opts) default-fuel-budget))}
+                (:puzzle-hash env-ctx) (assoc :behavior-cid (:puzzle-hash env-ctx))))
+         out (execute-sci-puzzle req)]
+     (if (:ok? out)
+       {:valid? true
+        :conditions (get-in out [:proposal :conditions] [])
+        :steps (:fuel-used out)
+        :behavior-cid (:behavior-cid out)}
+       (cond-> {:valid? false
+                :error (:error out)
+                :failure-type (:failure-type out)
+                :steps (:fuel-used out)
+                :behavior-cid (:behavior-cid out)}
+         (:message out) (assoc :message (:message out)))))))
 
 ;; =============================================================================
 ;; 4. Pure Runtime Commit Reducer (`commit-executor-outcome`)
@@ -311,7 +343,9 @@
 
 (defn replay-tx-trace
   "Replays a recorded tx trace from `:initial-state` through `exec-fn` and
-   `commit-executor-outcome`, verifying `:outcome-cid` fail-closed against tampering."
+   `commit-executor-outcome`, gating `:ok?` on `:trace-verified?` fail-closed.
+   When `:outcome-cid` or recorded tx outcomes do not match the replayed run,
+   returns `{:ok? false :trace-verified? false :error :tx-trace-tampered :failure-type :tx-trace-tampered ...}`."
   [trace exec-fn]
   (let [init-st (:initial-state trace)
         reqs (mapv :request (:txs trace))
@@ -323,7 +357,11 @@
         verified? (and (string? expected-cid)
                        (= expected-cid actual-cid)
                        (= recorded-outcomes replayed-outcomes))]
-    (assoc replayed
-           :trace-verified? verified?
-           :expected-outcome-cid expected-cid
-           :replayed-outcome-cid actual-cid)))
+    (cond-> (assoc replayed
+                   :ok? verified?
+                   :trace-verified? verified?
+                   :expected-outcome-cid expected-cid
+                   :replayed-outcome-cid actual-cid)
+      (not verified?)
+      (assoc :error :tx-trace-tampered
+             :failure-type :tx-trace-tampered))))

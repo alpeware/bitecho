@@ -547,6 +547,7 @@
                    budget-exceeded? (or (= :puzzle-budget-exceeded (:reason d))
                                         (= :puzzle-budget-exceeded (:reason cause-d)))]
                (if budget-exceeded?
-                 {:valid? false :error :puzzle-budget-exceeded}
+                 {:valid? false :error :puzzle-budget-exceeded :steps (long @steps)}
                  {:valid? false :error :puzzle-eval-error
+                  :steps (long @steps)
                   :message #?(:clj (.getMessage ^Throwable e) :cljs (str e))})))))))))
