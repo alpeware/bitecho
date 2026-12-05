@@ -989,11 +989,15 @@
       (str/lower-case stripped))))
 
 (defn pubkey->petname
-  "Reverse lookup in (:petnames state) returning the canonical petname
-   bound to (normalize-pubkey-hex pubkey), or nil."
+  "Reverse lookup returning the canonical petname bound to `(normalize-pubkey-hex pubkey)`,
+   or nil. Uses O(log N) BIP-034 AVET `:read-index` when fresh, falling back cleanly to
+   native `(:petnames state)` scan when unhydrated."
   [state pubkey]
   (when-let [norm-pub (normalize-pubkey-hex pubkey)]
-    (some (fn [[p k]] (when (= (normalize-pubkey-hex k) norm-pub) p)) (:petnames state))))
+    (let [ri (:read-index state)]
+      (if (and (map? ri) (read-index/source-refs-fresh? ri state))
+        (read-index/query-petname-by-pubkey ri norm-pub)
+        (some (fn [[p k]] (when (= (normalize-pubkey-hex k) norm-pub) p)) (:petnames state))))))
 
 (defn petname->pubkey
   "Forward lookup in (:petnames state) returning the pubkey

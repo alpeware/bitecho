@@ -43,7 +43,16 @@
    :capability/target-cid {:db/cardinality :db.cardinality/one}
    :capability/blob-cid {:db/cardinality :db.cardinality/one}
    :capability/verified? {:db/cardinality :db.cardinality/one}
-   :subnet/id {:db/cardinality :db.cardinality/one}})
+   :subnet/id {:db/cardinality :db.cardinality/one}
+   ;; BIP-034 PR 2: Petnames & Rolodex Bidirectional AVET Read Index
+   :contact/petname {:db/cardinality :db.cardinality/one}
+   :contact/pubkey {:db/cardinality :db.cardinality/one}
+   :contact/advisory-twin? {:db/cardinality :db.cardinality/one}
+   :contact/allowed-action {:db/cardinality :db.cardinality/many}
+   :contact/tombstoned? {:db/cardinality :db.cardinality/one}
+   :contact/notes {:db/cardinality :db.cardinality/one}
+   :rolodex-subnet/id {:db/cardinality :db.cardinality/one}
+   :rolodex-session/id {:db/cardinality :db.cardinality/one}})
 
 (defn- norm-str
   [x]
@@ -83,6 +92,10 @@
   [subnet]
   [:subnet/id (or (norm-str subnet) "")])
 
+(defn- contact-eid
+  [petname]
+  [:contact/petname (or (norm-lower petname) "")])
+
 (defn- next-tx
   [ri]
   (let [n (inc (long (or (:tx-counter ri) 0)))]
@@ -114,7 +127,9 @@
    :capabilities (:capabilities state)
    :capability-blobs (:capability-blobs state)
    :blobs (:blobs state)
-   :subscribed-subnets (:subscribed-subnets state)})
+   :subscribed-subnets (:subscribed-subnets state)
+   :petnames (:petnames state)
+   :petname-meta (:petname-meta state)})
 
 (defn source-refs-fresh?
   "Returns true iff `ri`'s recorded `:source-refs` match all canonical persistent map
@@ -129,7 +144,9 @@
           (identical? (:capabilities refs) (:capabilities state))
           (identical? (:capability-blobs refs) (:capability-blobs state))
           (identical? (:blobs refs) (:blobs state))
-          (identical? (:subscribed-subnets refs) (:subscribed-subnets state))))))
+          (identical? (:subscribed-subnets refs) (:subscribed-subnets state))
+          (identical? (:petnames refs) (:petnames state))
+          (identical? (:petname-meta refs) (:petname-meta state))))))
 
 (defn- pointer-tombstone?
   "Canonical Bitecho tombstone predicate: matches explicit `:pointer/tombstone? true`
@@ -348,6 +365,8 @@
       (str/starts-with? p "dir/") :dir
       :else :generic)))
 
+(declare upsert-contact)
+
 (defn hydrate-read-index
   "Hydrates a fresh derived `clj-datalog` read index from canonical light-node `state`.
    Handles both current and pre-BIP-034 legacy 4-map states deterministically without
@@ -410,8 +429,20 @@
                       ri4
                       cap-ptrs)
           ;; 6. Subscribed subnets
-          ri6 (sync-subscribed-subnets ri5 (:subscribed-subnets state))]
-      (with-source-refs ri6 state))))
+          ri6 (sync-subscribed-subnets ri5 (:subscribed-subnets state))
+          ;; 7. Petnames & Rolodex contacts (BIP-034 PR 2)
+          pmeta (or (:petname-meta state) {})
+          ri7 (reduce (fn [ri [pname pk]]
+                        (if (and (some? pname) (some? pk))
+                          (let [meta-entry (get pmeta pname)
+                                entry (if (map? meta-entry)
+                                        (assoc meta-entry :pubkey pk)
+                                        {:pubkey pk})]
+                            (upsert-contact ri pname entry))
+                          ri))
+                      ri6
+                      (or (:petnames state) {}))]
+      (with-source-refs ri7 state))))
 
 (defn ensure-read-index
   "Returns a guaranteed-fresh derived `:read-index` for `state`.
@@ -548,3 +579,138 @@
                :capability/metadata (:metadata m)
                :capability/raw (:capability m)
                :cid (or (:cid m) (:capability/blob-cid matched)))))))
+
+;; =============================================================================
+;; BIP-034 PR 2: Petnames & Rolodex Bidirectional AVET Read Index
+;; =============================================================================
+
+(defn- contact-entity->map
+  "Materializes a contact entity from EAVT, collecting multi-valued
+   `:contact/allowed-action` datoms into `:contact/allowed-actions` set."
+  [db eid]
+  (let [datoms (btree/range-slice (:eavt db)
+                                  [eid nil nil nil]
+                                  [eid cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                                  idx/compare-eavt)]
+    (when (seq datoms)
+      (reduce (fn [m [_ a v _]]
+                (if (= a :contact/allowed-action)
+                  (update m :contact/allowed-actions (fnil conj #{}) v)
+                  (assoc m a v)))
+              {:contact/allowed-actions #{}}
+              datoms))))
+
+(defn retract-contact
+  "Monotonically retracts all datoms (including `:contact/allowed-action`) for `petname`."
+  [ri petname]
+  (let [ri0 (or ri (init-read-index))
+        pname (norm-lower petname)]
+    (if (or (nil? pname) (str/blank? pname))
+      ri0
+      (update ri0 :db retract-entity (contact-eid pname)))))
+
+(defn upsert-contact
+  "BIP-034 PR 2: Monotonically upserts a contact/petname into the derived AVET index.
+   Hard secrets boundary: transacts ONLY allowlisted non-secret scalar fields and
+   recomputed `(set/difference allowed-actions revoked-actions)` datoms after retracting
+   any prior entity datoms (M2 Revocation Retraction Rule)."
+  [ri petname contact-or-pubkey]
+  (let [ri0 (or ri (init-read-index))
+        pname (norm-lower petname)]
+    (if (or (nil? pname) (str/blank? pname))
+      ri0
+      (let [entry (if (map? contact-or-pubkey)
+                    contact-or-pubkey
+                    {:pubkey contact-or-pubkey})
+            pub (norm-lower (or (:pubkey entry) (:contact/pubkey entry)))
+            twin? (boolean (or (:advisory-twin? entry) (:contact/advisory-twin? entry)))
+            tomb? (boolean (or (:tombstoned? entry) (:contact/tombstoned? entry)))
+            notes (norm-str (or (:notes entry) (:contact/notes entry)))
+            allowed (into #{} (keep #(when (some? %) (keyword %)))
+                          (or (:allowed-actions entry) (:contact/allowed-actions entry) #{}))
+            revoked (into #{} (keep #(when (some? %) (keyword %)))
+                          (or (:revoked-actions entry) (:contact/revoked-actions entry) #{}))
+            eff-allowed (if tomb? #{} (set/difference allowed revoked))
+            eid (contact-eid pname)
+            [ri1 tx] (next-tx ri0)
+            db1 (retract-entity (:db ri1) eid)
+            scalar-attrs (cond-> {:contact/petname pname
+                                  :contact/advisory-twin? twin?
+                                  :contact/tombstoned? tomb?}
+                           (and (some? pub) (not (str/blank? pub)))
+                           (assoc :contact/pubkey pub)
+                           (and (some? notes) (not (str/blank? notes)))
+                           (assoc :contact/notes notes))
+            db2 (:db (idx/transact-map db1 eid scalar-attrs tx))
+            db3 (reduce (fn [d act]
+                          (:db (idx/assert-datom d eid :contact/allowed-action act tx)))
+                        db2
+                        (sort cmp/compare-values eff-allowed))]
+        (assoc ri1 :db db3)))))
+
+(defn query-contact-by-petname
+  "O(log N) EAVT lookup returning the normalized contact map for `petname`, or nil."
+  [ri petname]
+  (let [pname (norm-lower petname)]
+    (when (and (some? pname) (not (str/blank? pname)))
+      (contact-entity->map (:db (or ri (init-read-index))) (contact-eid pname)))))
+
+(defn revoke-contact-actions
+  "BIP-034 PR 2 M2: Explicitly retracts `newly-revoked-actions` from `petname` so zero
+   stale revoked actions remain in EAVT/AVET."
+  [ri petname newly-revoked-actions]
+  (let [ri0 (or ri (init-read-index))]
+    (if-let [existing (query-contact-by-petname ri0 petname)]
+      (upsert-contact ri0 petname
+                      {:pubkey (:contact/pubkey existing)
+                       :advisory-twin? (:contact/advisory-twin? existing)
+                       :tombstoned? (:contact/tombstoned? existing)
+                       :notes (:contact/notes existing)
+                       :allowed-actions (:contact/allowed-actions existing)
+                       :revoked-actions (set newly-revoked-actions)})
+      ri0)))
+
+(defn query-petname-by-pubkey
+  "O(log N) AVET reverse lookup returning the canonical petname bound to `pubkey`
+   for a non-tombstoned contact, or nil."
+  [ri pubkey]
+  (let [norm-pk (norm-lower pubkey)]
+    (when (and (some? norm-pk) (not (str/blank? norm-pk)))
+      (let [db (:db (or ri (init-read-index)))]
+        (some (fn [[_ _ eid _]]
+                (when-let [row (contact-entity->map db eid)]
+                  (when (false? (:contact/tombstoned? row))
+                    (:contact/petname row))))
+              (idx/avet-lookup db :contact/pubkey norm-pk))))))
+
+(defn query-contacts
+  "Indexed contact query supporting optional `:pubkey`, `:advisory-twin?`,
+   `:allowed-action`, and `:include-tombstoned?` filters."
+  [ri {:keys [pubkey advisory-twin? allowed-action include-tombstoned?]}]
+  (let [db (:db (or ri (init-read-index)))
+        pub-f (when (some? pubkey) (norm-lower pubkey))
+        act-f (when (some? allowed-action) (keyword allowed-action))
+        eids (cond
+               (some? pub-f)
+               (map #(nth % 2) (idx/avet-lookup db :contact/pubkey pub-f))
+
+               (some? act-f)
+               (map #(nth % 2) (idx/avet-lookup db :contact/allowed-action act-f))
+
+               :else
+               (map #(nth % 1)
+                    (btree/range-slice (:aevt db)
+                                       [:contact/petname nil nil nil]
+                                       [:contact/petname cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                                       idx/compare-aevt)))]
+    (->> eids
+         distinct
+         (keep (fn [eid]
+                 (when-let [row (contact-entity->map db eid)]
+                   (when (and (or include-tombstoned? (false? (:contact/tombstoned? row)))
+                              (or (nil? pub-f) (= (:contact/pubkey row) pub-f))
+                              (or (nil? advisory-twin?) (= (:contact/advisory-twin? row) (boolean advisory-twin?)))
+                              (or (nil? act-f) (contains? (:contact/allowed-actions row) act-f)))
+                     row))))
+         (sort-by :contact/petname cmp/compare-values)
+         vec)))

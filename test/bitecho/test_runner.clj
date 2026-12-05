@@ -78,6 +78,7 @@
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
             [bitecho.governance.core-test]
+            [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
             [bitecho.light-node.cli-flag-inventory-test]
             [bitecho.light-node.cli-test]
