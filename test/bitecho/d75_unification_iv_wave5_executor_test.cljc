@@ -252,3 +252,60 @@
       (is (= :behavior-cid-mismatch (:error bad-cid-out)))
       (is (false? (:ok? bad-budget-out)))
       (is (= :invalid-fuel-budget (:error bad-budget-out))))))
+
+(deftest wave6-a4-bitecho-lows-contract-test
+  (testing "Axiom L1: fuel_used reports real SCI steps on :puzzle-eval-error path (not hardcoded 1)"
+    (let [{:keys [pubkey]} (make-node "w6-l1")
+          env {:amount 100 :receiver pubkey :payer pubkey :epoch 100}
+          ;; Does >1 metered step before throwing arithmetic/runtime error (division by zero)
+          err-src "(fn [env sol] (let [n (reduce + 0 [1 2 3 4 5])] (/ n 0)))"
+          req (exec/make-exec-request {:behavior-source err-src
+                                       :message {}
+                                       :env env
+                                       :fuel-budget 500})
+          out (exec/execute-sci-puzzle req)]
+      (is (false? (:ok? out)))
+      (is (= :puzzle-eval-error (:error out)))
+      (is (> (:fuel-used out) 1))))
+  (testing "Axiom L2: replay-tx-trace gates :ok? on :trace-verified? and returns :tx-trace-tampered on mismatch"
+    (let [{:keys [state pubkey]} (make-node "w6-l2")
+          env {:amount 100 :receiver pubkey :payer pubkey :epoch 100}
+          reqs [(exec/make-exec-request {:behavior-source puzzle/standard-htlc-puzzle-source
+                                         :message {:mode :payer-authorized}
+                                         :env env
+                                         :fuel-budget 500})]
+          live (exec/record-tx-trace state reqs exec/execute-sci-puzzle)
+          ok-replay (exec/replay-tx-trace (:trace live) exec/execute-sci-puzzle)
+          bad-replay (exec/replay-tx-trace (assoc-in (:trace live) [:txs 0 :outcome :ok?] false)
+                                           exec/execute-sci-puzzle)]
+      (is (true? (:ok? ok-replay)))
+      (is (true? (:trace-verified? ok-replay)))
+      (is (false? (:ok? bad-replay)))
+      (is (false? (:trace-verified? bad-replay)))
+      (is (= :tx-trace-tampered (:error bad-replay)))
+      (is (= :tx-trace-tampered (:failure-type bad-replay)))))
+  (testing "Lumen L2 & L3: eval-puzzle-via-boundary gates release-intent pre-eval (rejecting store-write attempts) and puzzle-eval ok/valid contract is explicit"
+    (let [{:keys [state privkey pubkey]} (make-node "w6-lumen-l2")
+          res-ok (exec/eval-puzzle-via-boundary
+                  puzzle/standard-htlc-puzzle-source
+                  {:mode :payer-authorized}
+                  {:amount 100 :receiver pubkey :payer pubkey :epoch 100})
+          res-deny (exec/eval-puzzle-via-boundary
+                    "(fn [env sol] (spit \"/tmp/pwn\" \"1\"))"
+                    {}
+                    {:amount 100 :receiver pubkey :payer pubkey :epoch 100})
+          ;; release-intent local pre-eval now routes through executor boundary
+          rel-deny (light-core/handle-command
+                    state
+                    {"cmd" "release-intent"
+                     "escrow_id" "esc-w6-1"
+                     "puzzle_source" "(fn [env sol] (spit \"/tmp/pwn\" \"1\"))"
+                     "amount" 100
+                     "receiver" pubkey}
+                    privkey)]
+      (is (true? (:valid? res-ok)))
+      (is (string? (:behavior-cid res-ok)))
+      (is (false? (:valid? res-deny)))
+      (is (= :store-write-denied (:error res-deny)))
+      (is (false? (get-in rel-deny [:response "ok"])))
+      (is (= "store-write-denied" (get-in rel-deny [:response "error"]))))))
