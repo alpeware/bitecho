@@ -1250,13 +1250,17 @@
             port (or (:control-port opts) (get control-data "port") (get control-data :port))
             token (or (get control-data "token") (get control-data :token))
             subverb (:ctl-subverb opts)
-            subargs (:ctl-args opts)]
-        (if-not (and port token subverb)
+            subargs (:ctl-args opts)
+            explicit-cmd-map (:ctl-cmd-map opts)]
+        (if-not (and port token (or subverb (map? explicit-cmd-map)))
           (let [err {"ok" false "error" "invalid-control-metadata-or-subverb"}]
             (emit! err)
             (finish! err 1))
-          (let [cmd-map ((:build-cmd-map io) subverb subargs)
-                timeout-ms (compute-ctl-timeout-ms subverb cmd-map)]
+          (let [cmd-map (if (map? explicit-cmd-map)
+                          explicit-cmd-map
+                          ((:build-cmd-map io) subverb subargs))
+                eff-subverb (or subverb (get cmd-map "cmd") (:cmd cmd-map) "ctl")
+                timeout-ms (compute-ctl-timeout-ms eff-subverb cmd-map)]
             ((:http-post-ctl! io)
              port token cmd-map timeout-ms
              (fn [{:keys [ok? status body error]}]

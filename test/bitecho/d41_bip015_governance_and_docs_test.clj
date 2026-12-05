@@ -244,7 +244,7 @@
       (is (str/includes? skill-md "--auto-update-pointer"))
       (is (str/includes? skill-md "--auto-update-interval-ms"))
       (is (str/includes? skill-md "--pin-version"))
-      (is (= (count cli/canonical-cli-verbs) 12))
+      (is (= (count cli/canonical-cli-verbs) 13))
       (is (= (count browser-cli/browser-unsupported-verbs) 3)))))
 
 (deftest test-s-d41-3-docs-links-staleness-and-bip-index

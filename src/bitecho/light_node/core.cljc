@@ -5046,12 +5046,22 @@
         has-ph? (and (string? raw-ph) (not (str/blank? raw-ph)))
         has-psrc? (and (string? raw-psrc) (not (str/blank? raw-psrc)))
         ph-cid (when has-psrc? (puzzle/puzzle-cid (str raw-psrc)))
-        norm-ph (when has-ph? (escrow/normalize-hex (str raw-ph)))]
+        norm-ph (when has-ph? (escrow/normalize-hex (str raw-ph)))
+        ;; BIP-039 Wave B (welcome-01 Friction #3): custom SCI puzzles may omit --receiver
+        ;; (e.g. bearer invites where receiver is supplied at claim time in solution).
+        ;; Auto-supply a deterministic non-payer bearer placeholder receiver.
+        effective-receiver (if (and (or (nil? raw-receiver)
+                                        (and (string? raw-receiver) (str/blank? raw-receiver)))
+                                    (or has-ph? has-psrc?))
+                             (let [p1 "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000001"
+                                   p2 "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000002"]
+                               (if (= (str/lower-case (str (:pubkey state))) p1) p2 p1))
+                             raw-receiver)]
     (cond
       (and has-ph? has-psrc? (not= ph-cid norm-ph))
       {:state state :response {"ok" false "error" "puzzle-hash-mismatch"} :net-envelopes [] :stdout-events []}
 
-      (or (nil? raw-receiver) (and (string? raw-receiver) (str/blank? raw-receiver)))
+      (or (nil? effective-receiver) (and (string? effective-receiver) (str/blank? effective-receiver)))
       {:state state :response {"ok" false "error" "missing-receiver"} :net-envelopes [] :stdout-events []}
 
       (or (nil? amount) (= amount :invalid) (<= amount 0))
@@ -5077,7 +5087,7 @@
               {:state state :response {"ok" false "error" "invalid-expires-epoch"} :net-envelopes [] :stdout-events []}
 
               :else
-              (let [resolved (resolve-counterparty state raw-receiver)]
+              (let [resolved (resolve-counterparty state effective-receiver)]
                 (if-not (:ok? resolved)
                   {:state state :response {"ok" false "error" (:error resolved)} :net-envelopes [] :stdout-events []}
                   (let [receiver-pub (:pubkey resolved)
@@ -9104,6 +9114,28 @@
      :net-envelopes []
      :stdout-events []}))
 
+(defn- exec-unsubscribe-subnets
+  "BIP-039 Wave B (Lumen seq 91): Removes specified subnets from `:subscribed-subnets`."
+  [state cmd-map]
+  (let [raw-subs (or (get cmd-map "subnets") (:subnets cmd-map)
+                     (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map))
+        items (cond
+                (coll? raw-subs) raw-subs
+                (string? raw-subs) (str/split raw-subs #",")
+                :else [])
+        remove-set (into #{} (remove str/blank? (map (comp str/trim str) items)))
+        cur-subs (or (:subscribed-subnets state) #{})
+        new-subs (reduce disj cur-subs remove-set)]
+    {:state (-> state
+                (assoc :subscribed-subnets new-subs)
+                (sync-read-index-subnets state))
+     :response {"ok" true
+                "subnet_id" (or (:subnet-id state) "global")
+                "removed" (vec (sort remove-set))
+                "subscribed_subnets" (vec (sort new-subs))}
+     :net-envelopes []
+     :stdout-events []}))
+
 (defn- sanitize-rolodex-snapshot
   "Builds a deterministic, secret-free BIP-016 Rolodex snapshot from light-node state."
   [state next-seq node-role]
@@ -9378,6 +9410,7 @@
                           :net-envelopes []
                           :stdout-events []}
                   "subscribe-subnets" (exec-subscribe-subnets state effective-map)
+                  "unsubscribe-subnets" (exec-unsubscribe-subnets state effective-map)
                   "rolodex-put" (exec-rolodex-put state effective-map)
                   "rolodex-status" (exec-rolodex-status state)
                   "rolodex-restore" (exec-rolodex-restore state effective-map)

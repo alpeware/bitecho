@@ -140,7 +140,7 @@
              'bitecho.d75-unification-iv-wave5-executor-test
              'bitecho.d76-wave6-shell-diet-test
              'bitecho.d77-bip039-wave-a-single-root-test
-   'bitecho.d78-bip039-wave-b-13-verbs-test
+             'bitecho.d78-bip039-wave-b-13-verbs-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

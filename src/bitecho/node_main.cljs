@@ -4530,38 +4530,48 @@
                 (catch :default _ nil)))}))
 
 (defn run-ctl!
-  "Executes a CLI command against a running light-node daemon via loopback control socket on Node.js."
+  "Executes a CLI command against a running light-node daemon via loopback control socket on Node.js.
+   BIP-039 Wave B (Lumen L4): supports `--cmd-file <json>` without a positional subverb."
   [opts]
-  (ln-shared/run-ctl!
-   opts
-   {:emit! (fn [p] (emit-json-line! p))
-    :emit-raw! (fn [s] (println s))
-    :finish! (fn [_r code] (.exit js/process code))
-    :control-exists? (fn [sd] (.existsSync node-fs (.join node-path sd "control.json")))
-    :read-control-json (fn [sd]
-                         (try (parse-json-safe (.readFileSync node-fs (.join node-path sd "control.json") "utf8"))
-                              (catch :default e {"error" (.-message e)})))
-    :build-cmd-map build-one-shot-cmd-map
-    :parse-json-or-raw (fn [s] (or (parse-json-safe s) s))
-    :http-post-ctl! (fn [port token cmd-map timeout-ms on-res]
-                      (let [body-str (write-json-str cmd-map)
-                            req (.request node-http
-                                          #js {:hostname "127.0.0.1" :port (int port) :path "/ctl" :method "POST"
-                                               :timeout (int (min timeout-ms 2147483647))
-                                               :headers #js {"Authorization" (str "Bearer " token)
-                                                             "Content-Type" "application/json"
-                                                             "Content-Length" (.byteLength js/Buffer body-str "utf8")}}
-                                          (fn [res]
-                                            (let [chunks #js []]
-                                              (.on res "data" #(.push chunks %))
-                                              (.on res "end" (fn []
-                                                               (on-res {:ok? true
-                                                                        :status (.-statusCode res)
-                                                                        :body (.toString (.concat js/Buffer chunks) "utf8")}))))))]
-                        (.on req "error" (fn [e] (on-res {:ok? false :error (.-message e)})))
-                        (.on req "timeout" (fn [] (.destroy req) (on-res {:ok? false :error "timeout"})))
-                        (.write req body-str)
-                        (.end req)))}))
+  (let [eff-opts (if (and (nil? (:ctl-subverb opts))
+                          (nil? (:ctl-cmd-map opts))
+                          (string? (:cmd-file opts))
+                          (.existsSync node-fs (:cmd-file opts)))
+                   (if-let [m (try (parse-json-safe (.readFileSync node-fs (:cmd-file opts) "utf8"))
+                                   (catch :default _ nil))]
+                     (if (map? m) (assoc opts :ctl-cmd-map m) opts)
+                     opts)
+                   opts)]
+    (ln-shared/run-ctl!
+     eff-opts
+     {:emit! (fn [p] (emit-json-line! p))
+      :emit-raw! (fn [s] (println s))
+      :finish! (fn [_r code] (.exit js/process code))
+      :control-exists? (fn [sd] (.existsSync node-fs (.join node-path sd "control.json")))
+      :read-control-json (fn [sd]
+                           (try (parse-json-safe (.readFileSync node-fs (.join node-path sd "control.json") "utf8"))
+                                (catch :default e {"error" (.-message e)})))
+      :build-cmd-map build-one-shot-cmd-map
+      :parse-json-or-raw (fn [s] (or (parse-json-safe s) s))
+      :http-post-ctl! (fn [port token cmd-map timeout-ms on-res]
+                        (let [body-str (write-json-str cmd-map)
+                              req (.request node-http
+                                            #js {:hostname "127.0.0.1" :port (int port) :path "/ctl" :method "POST"
+                                                 :timeout (int (min timeout-ms 2147483647))
+                                                 :headers #js {"Authorization" (str "Bearer " token)
+                                                               "Content-Type" "application/json"
+                                                               "Content-Length" (.byteLength js/Buffer body-str "utf8")}}
+                                            (fn [res]
+                                              (let [chunks #js []]
+                                                (.on res "data" #(.push chunks %))
+                                                (.on res "end" (fn []
+                                                                 (on-res {:ok? true
+                                                                          :status (.-statusCode res)
+                                                                          :body (.toString (.concat js/Buffer chunks) "utf8")}))))))]
+                          (.on req "error" (fn [e] (on-res {:ok? false :error (.-message e)})))
+                          (.on req "timeout" (fn [] (.destroy req) (on-res {:ok? false :error "timeout"})))
+                          (.write req body-str)
+                          (.end req)))})))
 
 (defn run-auto-sync-tick!
   "Executes a single non-blocking background chain-state quorum sync tick on Node.js
@@ -5684,12 +5694,8 @@
   (let [parsed (parse-light-node-args args)]
     (case (:mode parsed)
       :help
-      (let [res {"ok" true
-                 "help" true
-                 "verbs" cli/supported-cli-verbs
-                 "modes" ["one-shot" "serve" "ctl" "wait-event" "mcp"]
-                 "flags" cli/known-command-flags}]
-        (emit-json-line! res)
+      (do
+        (emit-json-line! (cli/public-help-payload))
         (.exit js/process 0))
       :mcp (run-mcp! parsed)
       :daemon (run-daemon! parsed)

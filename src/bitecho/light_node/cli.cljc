@@ -90,7 +90,7 @@
   (set supported-cli-verbs))
 
 (def canonical-cli-verbs
-  "Canonical sorted vector of the 12 unified CLI verbs (BIP-005 / Milestone D31)."
+  "Canonical sorted vector of the 13 unified CLI verbs (BIP-005 + BIP-039 Wave B `query`)."
   ["connect"
    "ctl"
    "get"
@@ -98,6 +98,7 @@
    "list"
    "lock"
    "put"
+   "query"
    "send"
    "serve"
    "spend"
@@ -105,7 +106,7 @@
    "wait"])
 
 (def canonical-cli-verbs-set
-  "Set of the 12 canonical CLI verbs (BIP-005)."
+  "Set of the 13 canonical CLI verbs (BIP-005 + BIP-039 Wave B)."
   (set canonical-cli-verbs))
 
 (def legacy-verb-desugar-table
@@ -133,10 +134,11 @@
    "close"                {:canonical "connect"  :domain-cmd "close"}
    "dac-attach"           {:canonical "ctl"      :domain-cmd "dac-attach"}
    "dac-revoke"           {:canonical "ctl"      :domain-cmd "dac-revoke"}
+   "datalog-query"        {:canonical "query"    :domain-cmd "datalog-query"}
    "directory-lookup"     {:canonical "get"      :domain-cmd "directory-lookup"}
    "directory-register"   {:canonical "put"      :domain-cmd "directory-register"}
-   "directory-verify"     {:canonical "get"      :domain-cmd "directory-verify"}
-   "discover"             {:canonical "list"     :domain-cmd "discover"}
+   "directory-verify"     {:canonical "query"    :domain-cmd "directory-verify"}
+   "discover"             {:canonical "query"    :domain-cmd "discover"}
    "epoch-tick"           {:canonical "ctl"      :domain-cmd "epoch-tick"}
    "escrows"              {:canonical "list"     :domain-cmd "escrows"}
    "export-ack"           {:canonical "inbox"    :domain-cmd "export-ack"}
@@ -157,9 +159,10 @@
    "petname-remove"       {:canonical "put"      :domain-cmd "petname-remove"}
    "petname-resolve"      {:canonical "get"      :domain-cmd "petname-resolve"}
    "petname-set"          {:canonical "put"      :domain-cmd "petname-set"}
-   "puzzle-eval"          {:canonical "spend"    :domain-cmd "puzzle-eval"}
-   "puzzle-hash"          {:canonical "spend"    :domain-cmd "puzzle-hash"}
-   "query-chain-state"    {:canonical "get"      :domain-cmd "query-chain-state"}
+   "protocols"            {:canonical "query"    :domain-cmd "protocols"}
+   "puzzle-eval"          {:canonical "query"    :domain-cmd "puzzle-eval"}
+   "puzzle-hash"          {:canonical "query"    :domain-cmd "puzzle-hash"}
+   "query-chain-state"    {:canonical "query"    :domain-cmd "query-chain-state"}
    "refund-intent"        {:canonical "spend"    :domain-cmd "refund-intent"}
    "register-home-set"    {:canonical "connect"  :domain-cmd "register-home-set"}
    "release-intent"       {:canonical "spend"    :domain-cmd "release-intent"}
@@ -178,11 +181,12 @@
    "storage-list"         {:canonical "list"     :domain-cmd "storage-list"}
    "storage-put"          {:canonical "put"      :domain-cmd "storage-put"}
    "submit-vouchers"      {:canonical "spend"    :domain-cmd "submit-vouchers"}
-   "subscribe-subnets"    {:canonical "list"     :domain-cmd "subscribe-subnets"}
+   "subscribe-subnets"    {:canonical "connect"  :domain-cmd "subscribe-subnets"}
    "sync-account"         {:canonical "get"      :domain-cmd "sync-account"}
    "transfer"             {:canonical "transfer" :domain-cmd "transfer"}
+   "unsubscribe-subnets"  {:canonical "connect"  :domain-cmd "unsubscribe-subnets"}
    "vault-status"         {:canonical "get"      :domain-cmd "vault-status"}
-   "verify-subnet-anchor" {:canonical "get"      :domain-cmd "verify-subnet-anchor"}
+   "verify-subnet-anchor" {:canonical "query"    :domain-cmd "verify-subnet-anchor"}
    "wait"                 {:canonical "wait"     :domain-cmd "wait"}})
 
 (def runner-alias-desugar-table
@@ -231,6 +235,7 @@
    BIP-017a chunked-artifact verbs, BIP-017b web-release verbs, and BIP-022 Stage C backup/identity verbs."
   (-> supported-cli-verbs-set
       (into canonical-cli-verbs-set)
+      (into (keys legacy-verb-desugar-table))
       (into (keys runner-alias-desugar-table))
       (into (keys memento-verb-desugar-table))
       (into (keys chunked-artifact-verb-desugar-table))
@@ -794,12 +799,33 @@
             pre (extract-flag-value clean-tokens "--preimage" nil)
             psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
             sol (extract-flag-value clean-tokens "--solution" nil)
+            amt (extract-long-flag clean-tokens "--amount" nil)
             m {"cmd" "release-intent"}]
         (cond-> m
           eid (assoc "escrow_id" eid "intent_id" eid)
           pre (assoc "preimage" pre)
           psrc (assoc "puzzle_source" psrc)
-          sol (assoc "solution" sol)))
+          sol (assoc "solution" sol)
+          (some? amt) (assoc "amount" amt)))
+
+      "unsubscribe-subnets"
+      (let [raw (or (extract-flag-value clean-tokens "--subscribe-subnets" nil)
+                    (extract-flag-value clean-tokens "--subnets" nil)
+                    (extract-flag-value clean-tokens "--subnet-id" nil)
+                    (extract-flag-value clean-tokens "--subnet" nil))
+            subs (when (and (string? raw) (not (str/blank? raw)))
+                   (vec (remove str/blank? (map str/trim (str/split raw #",")))))]
+        (cond-> {"cmd" "unsubscribe-subnets"}
+          (seq subs) (assoc "subnets" subs)))
+
+      "datalog-query"
+      (let [q (or (extract-flag-value clean-tokens "--datalog" nil)
+                  (extract-flag-value clean-tokens "--query" nil))
+            sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                    (extract-flag-value clean-tokens "--subnet" nil))]
+        (cond-> {"cmd" "datalog-query"}
+          q (assoc "query" q "datalog" q)
+          sub (assoc "subnet_id" sub)))
 
       "refund-intent"
       (let [eid (or (extract-flag-value clean-tokens "--intent-id" nil)
@@ -1925,6 +1951,17 @@
                   (has-flag? clean-tokens "--endpoint"))
               "p2p-offer"
 
+              (and (has-flag? clean-tokens "--leave")
+                   (or (has-flag? clean-tokens "--subnet")
+                       (has-flag? clean-tokens "--subnet-id")
+                       (has-flag? clean-tokens "--subnets")))
+              "unsubscribe-subnets"
+
+              (or (has-flag? clean-tokens "--subnet")
+                  (has-flag? clean-tokens "--subnet-id")
+                  (has-flag? clean-tokens "--subnets"))
+              "subscribe-subnets"
+
               (has-flag? clean-tokens "--close")
               "close"
 
@@ -1952,6 +1989,57 @@
               :else
               "offer")]
         (assoc (build-cmd-map domain-verb clean-tokens) "canonical_cmd" "connect"))
+
+      "query"
+      (let [domain-verb
+            (cond
+              (or (has-flag? clean-tokens "--datalog")
+                  (has-flag? clean-tokens "--query"))
+              "datalog-query"
+
+              (has-flag? clean-tokens "--puzzle-hash")
+              "puzzle-hash"
+
+              (has-flag? clean-tokens "--puzzle-eval")
+              "puzzle-eval"
+
+              (has-flag? clean-tokens "--discover")
+              "discover"
+
+              (has-flag? clean-tokens "--verify-name")
+              "directory-verify"
+
+              (has-flag? clean-tokens "--verify-anchor")
+              "verify-subnet-anchor"
+
+              (or (has-flag? clean-tokens "--capability")
+                  (has-flag? clean-tokens "--capability-id"))
+              "capability-resolve"
+
+              (has-flag? clean-tokens "--help")
+              "help"
+
+              :else
+              "datalog-query")
+            remapped-tokens
+            (case domain-verb
+              "puzzle-hash"
+              (let [src (extract-flag-value clean-tokens "--puzzle-hash" nil)]
+                (cond-> clean-tokens
+                  (and src (not (has-flag? clean-tokens "--puzzle-source")))
+                  (into ["--puzzle-source" src])))
+              "puzzle-eval"
+              (let [src (extract-flag-value clean-tokens "--puzzle-eval" nil)]
+                (cond-> clean-tokens
+                  (and src (not (has-flag? clean-tokens "--puzzle-source")))
+                  (into ["--puzzle-source" src])))
+              "directory-verify"
+              (let [nm (extract-flag-value clean-tokens "--verify-name" nil)]
+                (cond-> clean-tokens
+                  (and nm (not (has-flag? clean-tokens "--name")))
+                  (into ["--name" nm])))
+              clean-tokens)]
+        (assoc (build-cmd-map domain-verb remapped-tokens) "canonical_cmd" "query"))
 
       "serve"
       {"cmd" "serve" "canonical_cmd" "serve"}
@@ -2082,6 +2170,16 @@
                            :else "inbox")
               "transfer" "transfer"
               "wait"     "wait"
+              "query"    (cond
+                           (or (get m "datalog") (get m "query")) "datalog-query"
+                           (get m "puzzle_hash") "puzzle-hash"
+                           (get m "puzzle_eval") "puzzle-eval"
+                           (get m "discover") "discover"
+                           (get m "verify_name") "directory-verify"
+                           (get m "verify_anchor") "verify-subnet-anchor"
+                           (or (get m "capability") (get m "capability_id")) "capability-resolve"
+                           (get m "help") "help"
+                           :else "datalog-query")
               "serve"    "serve"
               "ctl"      "ctl"
               raw-verb)]
@@ -2093,12 +2191,37 @@
       (assoc m "canonical_cmd" raw-verb))))
 
 ;; =============================================================================
-;; 5. Pure CLI Command Parser (Entry Point)
+;; 5. Pure CLI Command Parser & Public Help Payload (Entry Point)
 ;; =============================================================================
+
+(defn public-help-payload
+  "BIP-039 Wave B: Canonical public `--help` payload exposing strictly the 13 canonical
+   CLI verbs (`connect`, `ctl`, `get`, `inbox`, `list`, `lock`, `put`, `query`, `send`,
+   `serve`, `spend`, `transfer`, `wait`), keeping agent/user context windows compact."
+  []
+  {"ok" true
+   "help" true
+   "verbs" canonical-cli-verbs
+   "modes" ["one-shot" "serve" "ctl" "wait-event" "mcp"]
+   "flags" known-command-flags})
+
+(defn- legacy-verb-diagnostics
+  "BIP-039 Wave B (Rule 5): Returns `{:deprecated? bool :diagnostics [...]}` when `verb`
+   is a Phase-1 deprecated legacy verb that desugars to a 1-of-13 canonical verb."
+  [verb]
+  (let [entry (get legacy-verb-desugar-table verb)]
+    (if (and entry (not (contains? canonical-cli-verbs-set verb)))
+      {:deprecated? true
+       :diagnostics [{:effect :diagnose
+                      :reason :legacy-verb-used
+                      :legacy-verb verb
+                      :canonical-verb (:canonical entry)}]}
+      {:deprecated? false
+       :diagnostics []})))
 
 (defn parse-cli-command
   "Parses a CLI command from string, vector of token strings, or map.
-   Returns {:ok? true :verb ... :cmd ... :args [...] :opts {...} :cmd-map {...}}
+   Returns {:ok? true :verb ... :cmd ... :args [...] :opts {...} :cmd-map {...} :deprecated? ... :diagnostics [...]}
    or {:ok? false :error :invalid-verb :verb ... :supported-verbs supported-cli-verbs} (Rule 5 & 6)."
   [input]
   (cond
@@ -2107,13 +2230,16 @@
           verb (if (str/blank? verb) "status" (str/lower-case (str/trim verb)))]
       (if (all-recognized-cli-verbs-set verb)
         (let [str-map (into {} (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) input))
-              cmd-map (assoc str-map "cmd" verb)]
+              cmd-map (desugar-cli-cmd-map (assoc str-map "cmd" verb))
+              {:keys [deprecated? diagnostics]} (legacy-verb-diagnostics verb)]
           {:ok? true
            :verb verb
            :cmd verb
            :args []
            :opts (dissoc str-map "cmd")
-           :cmd-map cmd-map})
+           :cmd-map cmd-map
+           :deprecated? deprecated?
+           :diagnostics diagnostics})
         {:ok? false
          :error :invalid-verb
          :verb verb
@@ -2129,7 +2255,9 @@
          :cmd "status"
          :args []
          :opts {}
-         :cmd-map {"cmd" "status"}}
+         :cmd-map {"cmd" "status" "canonical_cmd" "get"}
+         :deprecated? true
+         :diagnostics (:diagnostics (legacy-verb-diagnostics "status"))}
         (let [first-tok (str/lower-case (first tokens))
               verb (if (str/starts-with? first-tok "--")
                      ;; Check if verb follows flags, or default to status
@@ -2139,13 +2267,16 @@
           (if (all-recognized-cli-verbs-set verb)
             (let [subargs (if (= first-tok verb) (vec (rest tokens)) tokens)
                   {:keys [opts args]} (parse-tokens-into-opts-and-args subargs)
-                  cmd-map (build-cmd-map verb tokens)]
+                  cmd-map (desugar-cli-cmd-map (build-cmd-map verb tokens))
+                  {:keys [deprecated? diagnostics]} (legacy-verb-diagnostics verb)]
               {:ok? true
                :verb verb
                :cmd verb
                :args args
                :opts opts
-               :cmd-map cmd-map})
+               :cmd-map cmd-map
+               :deprecated? deprecated?
+               :diagnostics diagnostics})
             {:ok? false
              :error :invalid-verb
              :verb verb

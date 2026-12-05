@@ -3697,11 +3697,7 @@
   (let [parsed (parse-light-node-args args)]
     (case (:mode parsed)
       :help
-      (let [res {"ok" true
-                 "help" true
-                 "verbs" cli/supported-cli-verbs
-                 "modes" ["one-shot" "serve" "ctl" "wait-event" "mcp"]
-                 "flags" cli/known-command-flags}]
+      (let [res (cli/public-help-payload)]
         (println (json/write-str res))
         res)
       :mcp (run-mcp! parsed)

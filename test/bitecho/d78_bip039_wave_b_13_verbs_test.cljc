@@ -121,7 +121,8 @@
                 :http-post-ctl! (fn [port token cmd-map _timeout cb]
                                   (reset! posted {:port port :token token :cmd-map cmd-map})
                                   (cb {:ok? true :status 200 :body "{\"ok\":true,\"version\":\"0.23.28\"}"}))
-                :parse-json-safe (fn [_] {"ok" true "version" "0.23.28"})
+                :parse-json-or-raw (fn [_] {"ok" true "version" "0.23.28"})
+                :emit-raw! (fn [_] nil)
                 :emit! #(reset! emitted %)
                 :finish! (fn [r code] {:resp r :code code})})]
       (is (= 0 (:code res)))
