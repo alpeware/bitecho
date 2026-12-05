@@ -3581,9 +3581,8 @@
       :post-artifact-fire-and-forget! post-artifact-to-relay!
       :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
       :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
-      :replicate-pointer! (fn [sa verb res rurl on-done]
-                            (replicate-published-pointer! sa verb res rurl)
-                            (on-done))
+      :execute-planned-effects! (fn [sa verb m res rurl on-done]
+                                  (on-done (execute-planned-effects! sa verb m res rurl)))
       :connect-validators! (fn [id bs o on-done] (binding [*out* *err*] (on-done (connect-validators! id bs o))))
       :send-and-close! (fn [conn-res envs on-done]
                          (let [sent? (send-all-envelopes! (:send-fn conn-res) envs)]

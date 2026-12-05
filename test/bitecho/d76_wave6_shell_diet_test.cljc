@@ -173,3 +173,92 @@
       (is (some? (:instance hyd)))
       (is (= 7 (count specs)))
       (is (= :shell/http-waiters (:registry/name (first specs)))))))
+
+(deftest wave6-b-m1-m2-l3-regression-test
+  (testing "Axiom M1 + L3: run-one-shot! executes :execute-planned-effects! unconditionally for directory-register (even with nil relay) and emits committed outcome"
+    (let [ident (make-id "w6-m1-oneshot")
+          emitted (atom [])
+          planned-calls (atom [])
+          res (ln-shared/run-one-shot!
+               {:state-dir "/tmp/w6-m1"
+                :cmd-map {"cmd" "directory-register" "nickname" "alice" "domain" "bitecho.org"}}
+               {:emit! #(swap! emitted conj %)
+                :emit-stderr! (fn [_] nil)
+                :finish-exit! (fn [r _] r)
+                :try-delegate! (fn [_ _ _ on-done] (on-done nil))
+                :state-file-path (fn [_] nil)
+                :load-identity! (fn [_ _] ident)
+                :load-bootstrap! (fn [_ on-done] (on-done {:ok? true :descriptor {:nodes {}}}))
+                :load-state! (fn [_ _] nil)
+                :on-subnet-blocked! (fn [_] nil)
+                :apply-startup-diagnostics! (fn [st _] st)
+                :save-state! (fn [_ _] nil)
+                :make-state-atom atom
+                :resolve-relay-url (fn [_ _] nil)
+                :enrich-artifact-cmd-map (fn [_ m _] m)
+                :maybe-write-artifact-out-file! (fn [_ _ _ _] {:applied? false})
+                :execute-planned-effects! (fn [_sa verb _m _r rurl on-done]
+                                            (swap! planned-calls conj {:verb verb :relay-url rurl})
+                                            (on-done {:response {"ok" false "error" "no-relay-configured"}
+                                                      :net-envelopes []}))})]
+      (is (= [{:verb "directory-register" :relay-url nil}] @planned-calls))
+      (is (false? (get res "ok")))
+      (is (= "no-relay-configured" (get res "error")))
+      (is (= res (last @emitted)))))
+
+  (testing "Axiom L3: handle-serve-line! invokes :execute-planned-effects! even when art-relay is nil"
+    (let [ident (make-id "w6-l3-serve")
+          st0 (light-core/init-light-state ident {:subnet-id "devnet.bitecho.org"})
+          state-atom (atom st0)
+          conn-atom (atom {:phase :disconnected :generation 0})
+          planned-calls (atom [])
+          resp (ln-shared/handle-serve-line!
+                {"cmd" "directory-register" "nickname" "alice" "domain" "bitecho.org"}
+                {:state-atom state-atom :conn-atom conn-atom :identity ident :bootstrap {} :conn-opts {}}
+                {:emit! (fn [_] nil)
+                 :parse-json (fn [_] nil)
+                 :resolve-relay-url (fn [_ _] nil)
+                 :enrich-artifact-cmd-map (fn [_ m _] m)
+                 :maybe-write-artifact-out-file! (fn [_ _ _ _] {:applied? false})
+                 :execute-planned-effects! (fn [_sa verb _m _r rurl on-done]
+                                             (swap! planned-calls conj {:verb verb :relay-url rurl})
+                                             (on-done {:response {"ok" false "error" "directory-post-failed"}
+                                                       :net-envelopes []}))
+                 :connection-live? (fn [_ _] false)
+                 :sync-conn-diagnostics! (fn [_ _] nil)
+                 :save-state-async! (fn [_ _] nil)})]
+      (is (= [{:verb "directory-register" :relay-url nil}] @planned-calls))
+      (is (false? (get resp "ok")))
+      (is (= "directory-post-failed" (get resp "error")))))
+
+  (testing "Axiom M2: maybe-auto-restore-corrupt-state! handles no-relay, backup-not-found, and restored branches with counted diagnostics"
+    (let [diags1 (atom [])
+          sa1 (atom {:pending-corrupt-auto-restore? true :diagnostics {}})
+          _ (ln-shared/maybe-auto-restore-corrupt-state!
+             sa1 {} {}
+             {:emit-stderr-diagnose! #(swap! diags1 conj %)
+              :backup-restore! (fn [_ _] (throw (ex-info "should-not-call" {})))})
+          diags2 (atom [])
+          sa2 (atom {:pending-corrupt-auto-restore? true :diagnostics {}})
+          _ (ln-shared/maybe-auto-restore-corrupt-state!
+             sa2 {:domain "bitecho.org"} {}
+             {:emit-stderr-diagnose! #(swap! diags2 conj %)
+              :backup-restore! (fn [_ on-res] (on-res {:ok? false :response {"error" "backup-not-found"}}))})
+          diags3 (atom [])
+          saved3 (atom 0)
+          sa3 (atom {:pending-corrupt-auto-restore? true :diagnostics {}})
+          _ (ln-shared/maybe-auto-restore-corrupt-state!
+             sa3 {:domain "bitecho.org"} {}
+             {:emit-stderr-diagnose! #(swap! diags3 conj %)
+              :save-state-async! (fn [_] (swap! saved3 inc))
+              :backup-restore! (fn [_ on-res] (on-res {:ok? true :response {"cid" "abc123"}}))})]
+      (is (not (contains? @sa1 :pending-corrupt-auto-restore?)))
+      (is (= 1 (get-in @sa1 [:diagnostics :local-state-corrupt-auto-restore-failed])))
+      (is (= :local-state-corrupt-auto-restore-failed (:reason (first @diags1))))
+      (is (not (contains? @sa2 :pending-corrupt-auto-restore?)))
+      (is (= 1 (get-in @sa2 [:diagnostics :local-state-corrupt-no-backup])))
+      (is (= :local-state-corrupt-no-backup (:reason (first @diags2))))
+      (is (not (contains? @sa3 :pending-corrupt-auto-restore?)))
+      (is (= 1 (get-in @sa3 [:diagnostics :local-state-corrupt-auto-restored])))
+      (is (= 1 @saved3))
+      (is (= :local-state-corrupt-auto-restored (:reason (first @diags3)))))))

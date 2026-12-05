@@ -449,8 +449,8 @@
                                                                         (swap! state-atom #(light-rt/merge-p2p-sessions-on-rollback prev-state % err))
                                                                         ((:sync-conn-diagnostics! io) state-atom conn-atom)
                                                                         (finish-immediate! (light-rt/build-send-failure-response verb res err :dial-failed)))))))))))))))))))]
-                                    (if art-relay
-                                      ((:execute-planned-effects! io) state-atom eff-domain-verb effective-map res1 art-relay after-planned!)
+                                    (if-let [exec-planned! (:execute-planned-effects! io)]
+                                      (exec-planned! state-atom eff-domain-verb effective-map res1 art-relay after-planned!)
                                       (after-planned! res1)))))]
                           (cond
                             (:stage-c-verb? cls2)
@@ -757,12 +757,13 @@
                                                       ((:execute-cache-effects! io) state-file (:cache-effects res0) state-atom))
                                                     (let [out-write-res ((:maybe-write-artifact-out-file! io)
                                                                          eff-domain-verb cmd-map (:response res0) state-atom)
-                                                          res (if (:applied? out-write-res)
-                                                                (assoc res0 :response (:response out-write-res) :state @state-atom)
-                                                                res0)
+                                                          res1 (if (:applied? out-write-res)
+                                                                 (assoc res0 :response (:response out-write-res) :state @state-atom)
+                                                                 res0)
                                                           art-relay (light-rt/extract-cmd-relay-url cmd-map effective-relay-url)
                                                           after-net-prep!
-                                                          (fn []
+                                                          (fn [res]
+                                                            (when (:state res) (reset! state-atom (:state res)))
                                                             (let [new-state (or (:state res) @state-atom)
                                                                   all-envs (into (vec (or poll-auto-envs [])) (:net-envelopes res))
                                                                   connect-wanted? (if (contains? opts :connect?)
@@ -795,10 +796,12 @@
                                                                             (emit! err)
                                                                             (finish-exit! err 0)))))))))))]
                                                       (when (and (= "artifact-revoke" eff-domain-verb) art-relay)
-                                                        ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res)))
-                                                      (if (and art-relay (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb))
-                                                        ((:replicate-pointer! io) state-atom eff-domain-verb res art-relay after-net-prep!)
-                                                        (after-net-prep!))))]
+                                                        ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res1)))
+                                                      (if-let [exec-planned! (:execute-planned-effects! io)]
+                                                        (exec-planned! state-atom eff-domain-verb cmd-map res1 art-relay after-net-prep!)
+                                                        (if (and art-relay (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb) (:replicate-pointer! io))
+                                                          ((:replicate-pointer! io) state-atom eff-domain-verb res1 art-relay #(after-net-prep! res1))
+                                                          (after-net-prep! res1)))))]
                                               (cond
                                                 (:stage-c-verb? cls)
                                                 ((:handle-stage-c-verb! io) verb cmd-map state-atom identity state-file effective-relay-url opts after-cmd!)
@@ -1846,3 +1849,44 @@
                :effects [{:effect :diagnose
                           :reason :migration-insufficient-disk-space
                           :detail (or (ex-message e) (str e))}]})))))))
+
+;; =============================================================================
+;; 13. Shared Corrupt-State Auto-Restore (`BIP-022 F3b`)
+;; =============================================================================
+
+(defn maybe-auto-restore-corrupt-state!
+  "BIP-022 F3b: When startup detected a corrupt local state file
+   (`:pending-corrupt-auto-restore?` true) and networking is enabled, attempts
+   `backup-restore` from the configured/bootstrap relay and records counted
+   Rule 5 diagnostics (`:local-state-corrupt-auto-restored`,
+   `:local-state-corrupt-no-backup`, or `:local-state-corrupt-auto-restore-failed`)."
+  [state-atom bootstrap opts io]
+  (when (and (:pending-corrupt-auto-restore? @state-atom)
+             (not= (:connect? opts) false))
+    (let [auto-relay (or (:relay-url opts)
+                         (:relay_url opts)
+                         (:relay-url bootstrap)
+                         (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))]
+      (if (str/blank? (str auto-relay))
+        (do
+          (swap! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?)
+                                 (update-in [:diagnostics :local-state-corrupt-auto-restore-failed] (fnil inc 0))))
+          ((:emit-stderr-diagnose! io) {:reason :local-state-corrupt-auto-restore-failed :detail "no-relay-url"}))
+        ((:backup-restore! io)
+         auto-relay
+         (fn [res]
+           (if (:ok? res)
+             (do
+               (swap! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?)
+                                      (update-in [:diagnostics :local-state-corrupt-auto-restored] (fnil inc 0))))
+               (when-let [save! (:save-state-async! io)]
+                 (try (save! @state-atom) (catch #?(:clj Throwable :cljs :default) _ nil)))
+               ((:emit-stderr-diagnose! io) {:reason :local-state-corrupt-auto-restored
+                                             :detail (get-in res [:response "cid"] "restored")}))
+             (let [err-str (get-in res [:response "error"] "backup-restore-failed")
+                   reason (if (= "backup-not-found" err-str)
+                            :local-state-corrupt-no-backup
+                            :local-state-corrupt-auto-restore-failed)]
+               (swap! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?)
+                                      (update-in [:diagnostics reason] (fnil inc 0))))
+               ((:emit-stderr-diagnose! io) {:reason reason :detail err-str})))))))))

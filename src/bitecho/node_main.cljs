@@ -5098,6 +5098,15 @@
                        _ (.write (.-stderr js/process) (str (write-json-str (:security-flags-event hyd)) "\n"))
                        _ (when (:needs-save? hyd) (try (save-light-state! state-file initial-state) (catch :default _ nil)))
                        state-atom (atom initial-state)
+                       _ (ln-shared/maybe-auto-restore-corrupt-state!
+                          state-atom bootstrap opts
+                          {:emit-stderr-diagnose! emit-stderr-diagnose!
+                           :save-state-async! (fn [st] (save-light-state-async! state-file st))
+                           :backup-restore! (fn [auto-relay on-res]
+                                              (handle-node-stage-c-verb!
+                                               "backup-restore"
+                                               {"cmd" "backup-restore" "relay_url" auto-relay}
+                                               state-atom identity state-dir state-file auto-relay opts on-res))})
                        conn-atom (atom (init-conn-state))
                        event-out (fn [ev] (emit-json-line! ev events-out))
                        conn-opts-atom (atom nil)
@@ -5422,8 +5431,8 @@
     :post-artifact-fire-and-forget! (fn [rurl verb resp] (post-artifact-to-relay! rurl verb resp (fn [_] nil)))
     :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
     :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
-    :replicate-pointer! (fn [sa verb res rurl on-done]
-                          (execute-planned-effects-async! sa verb {} res rurl nil (fn [_] (on-done))))
+    :execute-planned-effects! (fn [sa verb m res rurl on-done]
+                                (execute-planned-effects-async! sa verb m res rurl nil on-done))
     :connect-validators! connect-validators!
     :send-and-close! (fn [conn-res envs on-done]
                        (let [close-and-done! (fn [sent?]
