@@ -1,0 +1,327 @@
+(ns bitecho.light-node.args
+  "Shared pure Sans-IO `.cljc` CLI argument parser for Bitecho light nodes
+   (`BIP-037` Wave 6 §B / §A4 Shell Diet; Rules 2 & 6).
+   Shared across Node.js (`bitecho.node-main`) and JVM (`bitecho.shell.light-node`)
+   so both shells maintain 100% identical flag semantics with zero duplicated code."
+  (:require [bitecho.config.flags :as flags]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.core :as light-core]
+            [clojure.string :as str]))
+
+(defn parse-long-safe
+  "Parses `s` into a long, returning `default-val` on nil/blank/invalid input."
+  [s default-val]
+  (cond
+    (integer? s) (long s)
+    (number? s) (long s)
+    (and (string? s) (not (str/blank? s)))
+    (try
+      #?(:clj (Long/parseLong (str/trim s))
+         :cljs (let [n (js/parseInt (str/trim s) 10)]
+                 (if (js/isNaN n) default-val (long n))))
+      (catch #?(:clj Exception :cljs :default) _ default-val))
+    :else default-val))
+
+(defn extract-flag-value
+  "Returns the token immediately following `flag` in `args`, or `default-val`."
+  [args flag default-val]
+  (let [v (vec args)
+        n (count v)]
+    (loop [i 0]
+      (cond
+        (>= i n) default-val
+        (= (nth v i) flag) (if (< (inc i) n) (nth v (inc i)) default-val)
+        :else (recur (inc i))))))
+
+(defn extract-long-flag
+  "Extracts a long integer flag value from `args`, returning `default-val` if absent/invalid."
+  [args flag default-val]
+  (if-let [v (extract-flag-value args flag nil)]
+    (parse-long-safe v default-val)
+    default-val))
+
+(defn resolve-proxy-url
+  "Pure helper resolving proxy URL from explicit flag or environment variables."
+  [explicit-proxy getenv-fn]
+  (or (when (and (string? explicit-proxy) (seq (str/trim explicit-proxy)))
+        (str/trim explicit-proxy))
+      (some (fn [env-var]
+              (when-let [val (when getenv-fn (getenv-fn env-var))]
+                (when (seq (str/trim (str val)))
+                  (str/trim (str val)))))
+            ["HTTPS_PROXY" "https_proxy" "HTTP_PROXY" "http_proxy"])))
+
+(defn resolve-relay-url
+  "Pure helper resolving relay URL from explicit flag or `BITECHO_RELAY_URL`
+   environment variable, normalized via `relay/normalize-relay-base-url`."
+  [explicit-relay getenv-fn]
+  (let [candidate (or (when (and (string? explicit-relay) (seq (str/trim explicit-relay)))
+                        (str/trim explicit-relay))
+                      (when-let [val (when getenv-fn (getenv-fn "BITECHO_RELAY_URL"))]
+                        (when (seq (str/trim (str val)))
+                          (str/trim (str val)))))]
+    (when candidate
+      (relay/normalize-relay-base-url candidate))))
+
+(defn- parse-csv-pubkey-set-flag
+  [clean-args flag-name]
+  (let [prefix (str flag-name "=")
+        present? (boolean (some #(or (= % flag-name)
+                                     (str/starts-with? (str %) prefix))
+                                clean-args))
+        raw (extract-flag-value clean-args flag-name nil)
+        val (when present?
+              (let [trimmed (str/trim (str (or raw "")))]
+                (if (or (str/blank? trimmed) (= "none" (str/lower-case trimmed)))
+                  #{}
+                  (set (keep #(let [s (str/trim (str %))]
+                                (when-not (str/blank? s)
+                                  (str/lower-case s)))
+                             (str/split trimmed #","))))))]
+    {:present? present? :value val}))
+
+(defn build-one-shot-cmd-map
+  "Constructs a JSON command map from parsed CLI arguments by delegating to
+   `bitecho.light-node.cli/build-cmd-map`, enriching platform file arguments
+   (`--file`, `--spec-file`, `--claim-file`) via injected IO callbacks
+   `{:parse-json fn :file-exists? fn :read-utf8! fn :read-hex! fn}`."
+  [verb args {:keys [parse-json file-exists? read-utf8! read-hex!]}]
+  (let [first-arg (first args)
+        json-args (when (and parse-json (string? first-arg) (str/starts-with? (str/trim first-arg) "{"))
+                    (parse-json first-arg))
+        raw-map (cli/build-cmd-map verb args)
+        cmd (get raw-map "cmd")
+        file-arg (extract-flag-value args "--file" nil)
+        spec-file (extract-flag-value args "--spec-file" nil)
+        claim-file (extract-flag-value args "--claim-file" nil)
+        exists? (fn [p] (and p file-exists? (file-exists? p)))
+        read-str (fn [p] (when (and p read-utf8!) (read-utf8! p)))
+        base-map
+        (cond-> raw-map
+          (and (= cmd "bip-submit") (nil? (get raw-map "spec_edn")) spec-file)
+          (assoc "spec_edn" (read-str spec-file))
+
+          (and (= cmd "bounty-settle") (nil? (get raw-map "claim_edn")) claim-file)
+          (assoc "claim_edn" (read-str claim-file))
+
+          (and (= cmd "artifact-put")
+               (nil? (get raw-map "hex"))
+               (nil? (get raw-map "text"))
+               (exists? file-arg))
+          (into (let [h (when read-hex! (read-hex! file-arg))]
+                  (if h {"hex" h "data_hex" h} {})))
+
+          (and (= cmd "storage-put")
+               (nil? (get raw-map "data"))
+               (nil? (get raw-map "text"))
+               (nil? (get raw-map "data_hex"))
+               (exists? file-arg))
+          (assoc "data" (read-str file-arg))
+
+          (and (= cmd "artifact-manifest-verify")
+               (exists? file-arg))
+          (assoc "manifest_json" (read-str file-arg))
+
+          (and (contains? #{"web-release-publish" "web-release-rollback" "web-release-verify"} cmd)
+               (exists? file-arg))
+          (assoc "release_json" (read-str file-arg))
+
+          (and (= cmd "import-poll") file-arg)
+          (assoc "file_content" (or (read-str file-arg) ""))
+
+          (and (contains? #{"import" "import-envelope"} cmd)
+               (nil? (extract-flag-value args "--hex" nil))
+               file-arg)
+          (assoc "hex" (or (read-str file-arg) "")))]
+    (if (map? json-args)
+      (merge base-map json-args {"cmd" (get base-map "cmd")})
+      base-map)))
+
+(defn parse-light-node-args
+  "Shared pure light-node CLI argument parser (`BIP-037` Wave 6 §B).
+   Runtime shells supply `{:getenv fn :default-state-dir str :build-cmd-map-fn fn :default-verb str}`."
+  [args {:keys [getenv default-state-dir build-cmd-map-fn default-verb]}]
+  (let [clean-args (if (= (first args) "light-node") (vec (rest args)) (vec args))
+        first-tok (first clean-args)
+        first-non-flag (if (and (string? first-tok) (str/starts-with? first-tok "--"))
+                         (:subverb (cli/extract-subverb-and-args clean-args))
+                         first-tok)
+        help? (boolean (or (some #{"--help" "-h"} clean-args) (= first-non-flag "help")))
+        mcp? (boolean (or (some #{"--mcp"} clean-args) (= first-non-flag "mcp")))
+        verb (cond help? "help" mcp? "mcp" :else (or first-non-flag default-verb))
+        no-poll? (boolean (some #{"--no-poll"} clean-args))
+        ctl? (= verb "ctl")
+        serve? (= verb "serve")
+        daemon? (= verb "daemon")
+        wait-event? (= verb "wait-event")
+        keep-alive-eof? (boolean (some #{"--keep-alive-eof"} clean-args))
+        serve-daemon? (and serve? (boolean (some #{"--daemon"} clean-args)))
+        ctl-sub (when ctl? (cli/extract-subverb-and-args (rest clean-args)))
+        daemon-sub (when daemon? (cli/extract-subverb-and-args (rest clean-args)))
+        ctl-ensure? (and ctl? (= (:subverb ctl-sub) "ensure"))
+        default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"
+        state-dir (or (extract-flag-value clean-args "--state-dir" nil) default-state-dir)
+        bootstrap-path (or (extract-flag-value clean-args "--bootstrap" nil) default-bootstrap)
+        autonomous? (boolean (some #{"--autonomous"} clean-args))
+        no-auto-sync? (boolean (some #{"--no-auto-sync"} clean-args))
+        explicit-auto-sync? (boolean (some #{"--auto-sync"} clean-args))
+        auto-sync? (and (not no-auto-sync?) (or explicit-auto-sync? serve?))
+        relay-only? (boolean (some #{"--relay-only"} clean-args))
+        sync? (boolean (some #{"--sync"} clean-args))
+        connect? (cond
+                   (some #{"--no-connect"} clean-args) false
+                   (some #{"--connect"} clean-args) true
+                   :else nil)
+        sync-interval-ms (extract-long-flag clean-args "--sync-interval-ms" (when auto-sync? 15000))
+        no-auto-reg? (boolean (some #{"--no-auto-register-home-set"} clean-args))
+        explicit-auto-reg? (boolean (some #{"--auto-register-home-set"} clean-args))
+        auto-register-home-set? (and (not no-auto-reg?) (or explicit-auto-reg? (and serve? autonomous?)))
+        home-set-price (extract-long-flag clean-args "--price" (when auto-register-home-set? 10))
+        control-port (extract-long-flag clean-args "--control-port" (if serve? 5020 nil))
+        raw-skew (extract-long-flag clean-args "--max-epoch-skew" nil)
+        max-epoch-skew (when raw-skew (max 1 (long raw-skew)))
+        cmd-file (extract-flag-value clean-args "--cmd-file" nil)
+        events-out (extract-flag-value clean-args "--events-out" nil)
+        wait-session-id (or (extract-flag-value clean-args "--session-id" nil)
+                            (extract-flag-value clean-args "--session" nil))
+        min-seq (extract-long-flag clean-args "--min-seq" nil)
+        min-broadcast-seq (extract-long-flag clean-args "--min-broadcast-seq" nil)
+        min-balance (extract-long-flag clean-args "--min-balance" nil)
+        after-ts (extract-long-flag clean-args "--after-ts" nil)
+        transport-str (extract-flag-value clean-args "--transport" "udp")
+        transport (case (str/lower-case transport-str)
+                    "tcp" :tcp
+                    "connect" :connect
+                    :udp)
+        timeout-ms (extract-long-flag clean-args "--timeout-ms" nil)
+        ingress-tcp-port (extract-long-flag clean-args "--ingress-tcp-port" nil)
+        p2p-udp-port (extract-long-flag clean-args "--p2p-udp-port" nil)
+        stun-servers (extract-flag-value clean-args "--stun-servers" nil)
+        proxy-cli (extract-flag-value clean-args "--proxy" nil)
+        proxy-url (resolve-proxy-url proxy-cli getenv)
+        pin-version (extract-flag-value clean-args "--pin-version" nil)
+        auto-update-pointer (extract-flag-value clean-args "--auto-update-pointer" nil)
+        auto-update-interval-ms (extract-long-flag clean-args "--auto-update-interval-ms" nil)
+        auto-update-force-http? (boolean (some #{"--auto-update-force-http"} clean-args))
+        cold-root-recovery-cid (extract-flag-value clean-args "--cold-root-recovery-cid" nil)
+        max-cache-bytes (extract-long-flag clean-args "--max-cache-bytes" nil)
+        min-free-disk-bytes (extract-long-flag clean-args "--min-free-disk-bytes" nil)
+        min-free-disk-pct (extract-long-flag clean-args "--min-free-disk-pct" nil)
+        max-events-log-bytes (extract-long-flag clean-args "--max-events-log-bytes" nil)
+        state-save-warn-ms (extract-long-flag clean-args "--state-save-warn-ms" nil)
+        ctl-warn-ms (extract-long-flag clean-args "--ctl-warn-ms" nil)
+        event-loop-lag-warn-ms (extract-long-flag clean-args "--event-loop-lag-warn-ms" nil)
+        snapshot-encode-warn-ms (extract-long-flag clean-args "--snapshot-encode-warn-ms" nil)
+        deploy-auths (parse-csv-pubkey-set-flag clean-args "--trusted-deploy-authorities")
+        dir-pubkeys (parse-csv-pubkey-set-flag clean-args "--trusted-directory-pubkeys")
+        relay-cli (extract-flag-value clean-args "--relay-url" nil)
+        relay-url (resolve-relay-url relay-cli getenv)
+        subnet-id (extract-flag-value clean-args "--subnet-id" nil)
+        subscribe-subnets (or (extract-flag-value clean-args "--subscribe-subnets" nil)
+                              (extract-flag-value clean-args "--subnets" nil))
+        keystore-passphrase-file (or (extract-flag-value clean-args "--keystore-passphrase-file" nil)
+                                     (extract-flag-value clean-args "--passphrase-file" nil))
+        backup-slot (extract-flag-value clean-args "--slot" nil)
+        reset-network-state? (boolean (some #(= % "--reset-network-state") clean-args))
+        trusted-dac-anchors-spec (flags/parse-trusted-dac-anchors-arg clean-args)
+        trusted-dac-anchors (when (= :set (:action trusted-dac-anchors-spec))
+                              (set (map #(or (light-core/normalize-pubkey-hex %) %)
+                                        (:anchors trusted-dac-anchors-spec))))
+        turn-server (extract-flag-value clean-args "--turn-server" nil)
+        turn-username (extract-flag-value clean-args "--turn-username" nil)
+        turn-password (extract-flag-value clean-args "--turn-password" nil)
+        turn-realm (extract-flag-value clean-args "--turn-realm" nil)
+        turn-force-relay? (boolean (some #{"--turn-force-relay"} clean-args))
+        turn-config (when (or turn-server turn-username turn-password turn-realm turn-force-relay?)
+                      (let [[h p] (when turn-server (str/split turn-server #":" 2))]
+                        {:server-host (or h "127.0.0.1")
+                         :server-port (if (and p (seq p)) (parse-long-safe p 3478) 3478)
+                         :username turn-username
+                         :password turn-password
+                         :realm turn-realm
+                         :force-relay? turn-force-relay?}))]
+    (cond-> {:mode (cond
+                     help? :help
+                     mcp? :mcp
+                     (or daemon? ctl-ensure? serve-daemon?) :daemon
+                     ctl? :ctl
+                     serve? :serve
+                     wait-event? :wait-event
+                     :else :one-shot)
+             :verb verb
+             :state-dir state-dir
+             :bootstrap bootstrap-path
+             :autonomous? autonomous?
+             :auto-sync? (boolean auto-sync?)
+             :auto-register-home-set? (boolean auto-register-home-set?)
+             :keep-alive-eof? keep-alive-eof?
+             :transport transport
+             :cmd-map (let [m (when-not (or help? mcp? ctl? serve? wait-event? daemon? ctl-ensure? serve-daemon?)
+                                ((or build-cmd-map-fn cli/build-cmd-map)
+                                 verb
+                                 (if (and (string? first-tok) (str/starts-with? first-tok "--"))
+                                   (:subargs (cli/extract-subverb-and-args clean-args))
+                                   (rest clean-args))))]
+                        (cond-> m
+                          (and subnet-id (nil? (get m "subnet_id"))) (assoc "subnet_id" subnet-id)))}
+      no-poll? (assoc :no-poll? true)
+      relay-only? (assoc :relay-only? true)
+      control-port (assoc :control-port control-port)
+      max-epoch-skew (assoc :max-epoch-skew max-epoch-skew)
+      max-cache-bytes (assoc :max-cache-bytes max-cache-bytes)
+      min-free-disk-bytes (assoc :min-free-disk-bytes min-free-disk-bytes)
+      min-free-disk-pct (assoc :min-free-disk-pct min-free-disk-pct)
+      max-events-log-bytes (assoc :max-events-log-bytes max-events-log-bytes)
+      state-save-warn-ms (assoc :state-save-warn-ms state-save-warn-ms)
+      ctl-warn-ms (assoc :ctl-warn-ms ctl-warn-ms)
+      event-loop-lag-warn-ms (assoc :event-loop-lag-warn-ms event-loop-lag-warn-ms)
+      snapshot-encode-warn-ms (assoc :snapshot-encode-warn-ms snapshot-encode-warn-ms)
+      (or daemon? ctl-ensure? serve-daemon?)
+      (assoc :daemon-action (cond
+                              serve-daemon? "start"
+                              ctl-ensure? "ensure"
+                              daemon? (or (:subverb daemon-sub) "start")
+                              :else "start")
+             :daemon-args (cond
+                            daemon? (or (:subargs daemon-sub) [])
+                            ctl-ensure? (or (:subargs ctl-sub) [])
+                            :else [])
+             :raw-args clean-args)
+      ctl? (assoc :ctl-subverb (:subverb ctl-sub)
+                  :ctl-args (or (:subargs ctl-sub) [])
+                  :ctl-from-cmd-file? (boolean (and (nil? (:subverb ctl-sub))
+                                                    (string? cmd-file)
+                                                    (not (str/blank? cmd-file)))))
+      sync-interval-ms (assoc :sync-interval-ms sync-interval-ms)
+      home-set-price (assoc :home-set-price home-set-price)
+      cmd-file (assoc :cmd-file cmd-file)
+      events-out (assoc :events-out events-out)
+      wait-session-id (assoc :session-id wait-session-id)
+      min-seq (assoc :min-seq min-seq)
+      min-broadcast-seq (assoc :min-broadcast-seq min-broadcast-seq)
+      min-balance (assoc :min-balance min-balance)
+      after-ts (assoc :after-ts after-ts)
+      cold-root-recovery-cid (assoc :cold-root-recovery-cid cold-root-recovery-cid)
+      subnet-id (assoc :subnet-id subnet-id)
+      (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)
+      keystore-passphrase-file (assoc :keystore-passphrase-file keystore-passphrase-file)
+      backup-slot (assoc :slot backup-slot)
+      reset-network-state? (assoc :reset-network-state? true)
+      timeout-ms (assoc :timeout-ms timeout-ms)
+      ingress-tcp-port (assoc :ingress-tcp-port (int ingress-tcp-port))
+      p2p-udp-port (assoc :p2p-udp-port (int p2p-udp-port))
+      stun-servers (assoc :stun-servers stun-servers)
+      (seq trusted-dac-anchors) (assoc :trusted-dac-anchors trusted-dac-anchors)
+      trusted-dac-anchors-spec (assoc :trusted-dac-anchors-spec trusted-dac-anchors-spec)
+      (:present? deploy-auths) (assoc :trusted-deploy-authorities (:value deploy-auths))
+      (:present? dir-pubkeys) (assoc :trusted-directory-pubkeys (:value dir-pubkeys))
+      (some? sync?) (assoc :sync? sync?)
+      (some? connect?) (assoc :connect? connect?)
+      proxy-url (assoc :proxy proxy-url)
+      pin-version (assoc :pin-version pin-version)
+      auto-update-pointer (assoc :auto-update-pointer auto-update-pointer)
+      auto-update-interval-ms (assoc :auto-update-interval-ms auto-update-interval-ms)
+      auto-update-force-http? (assoc :auto-update-force-http? true)
+      relay-url (assoc :relay-url relay-url)
+      turn-config (assoc :turn-config turn-config))))

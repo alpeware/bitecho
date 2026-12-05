@@ -6422,38 +6422,9 @@
             ident (load-or-create-node-identity! state-dir node-id rt-shell-atom)
             pk (:pubkey-hex ident)
             sk (:privkey-bytes ident)
-            cluster-nodes (get-in config [:cluster :nodes] {})
-            all-nodes (if (seq cluster-nodes) (set (keys cluster-nodes)) #{node-id})
-            trust-anchors (into #{pk} (keep :pubkey (vals cluster-nodes)))
-            default-pol (core-infra/default-infra-policy {:trust-anchors trust-anchors
-                                                          :cold-pubkey (:cold-pubkey config)
-                                                          :threshold (max 1 (min 2 (count trust-anchors)))})
-            init-res (subnet/init-subnet-instance
-                      default-pol
-                      {:node-id node-id
-                       :all-nodes all-nodes
-                       :max-hot-bytes (or (get-in config [:http :max-hot-bytes])
-                                          (* 16 1024 1024))
-                       :hot-evict-low-water-ratio (or (get-in config [:http :hot-evict-low-water-ratio]) 0.85)
-                       :scan-resistant-admission? (if (contains? (get config :http {}) :scan-resistant-admission?)
-                                                    (boolean (get-in config [:http :scan-resistant-admission?]))
-                                                    true)
-                       :max-hot-blob-bytes (or (get-in config [:http :max-hot-blob-bytes])
-                                               data/default-infra-max-hot-blob-bytes)
-                       :max-pinned-app-bytes (or (get-in config [:http :max-pinned-app-bytes])
-                                                 data/default-pinned-app-max-bytes)})
             snap (load-pointers-snapshot state-dir rt-shell-atom)
-            inst0 (if (and snap (= (:subnet-id (:instance init-res)) (:subnet-id snap)))
-                    (reduce (fn [acc [k ptr]]
-                              (-> acc
-                                  (assoc-in [:data :pointers k] ptr)
-                                  (update-in [:data :blobs] #(if (:pointer/target ptr)
-                                                               (data/pin-blob % (:pointer/target ptr))
-                                                               %))))
-                            (cond-> (:instance init-res)
-                              (:policy snap) (assoc :policy (core-infra/merge-upgraded-policy default-pol (:policy snap))))
-                            (:pointers snap))
-                    (:instance init-res))
+            {:keys [instance]} (core-infra/hydrate-infra-subnet-instance config node-id pk snap)
+            inst0 instance
             tls-secret (resolve-tls-secret config)
             tls-ctx-atom (atom nil)
             tls-pem-atom (atom nil)
@@ -6464,46 +6435,31 @@
                                        (seq (:validators raw-val-cfg))
                                        (:enable-validator? config)))
             rt-atom (atom nil)
-            state-root-atom (atom
-                             (reduce (fn [r spec]
-                                       (first (state-root/register-resource-registry r spec)))
-                                     (state-root/register-persistence-sanitizer
-                                      (state-root/init-state-root {:node-id node-id :runtime :full-node})
-                                      core-mesh/strip-unserializable-state)
-                                     [{:registry/name :shell/http-waiters
-                                       :registry/bound {:max-entries state-root/default-max-waiters :max-bytes nil :eviction :reject-503}
-                                       :registry/reaper {:timeout-ms 30000 :on-close true}
-                                       :registry/destroy! (fn [wake-fn] (when (fn? wake-fn) (try (wake-fn) (catch :default _ nil))))}
-                                      {:registry/name :shell/http-passthrough
-                                       :registry/bound {:max-entries 256 :max-bytes nil :eviction :drain-oldest}
-                                       :registry/reaper {:drain-timeout-ms 5000}
-                                       :registry/destroy! (fn [destroy-fn] (when (fn? destroy-fn) (try (destroy-fn) (catch :default _ nil))))}
-                                      {:registry/name :shell/mesh-agent-conns
-                                       :registry/bound {:max-entries state-root/default-max-agent-conns :max-bytes nil :eviction :oldest-idle}
-                                       :registry/reaper {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
-                                       :registry/destroy! (fn [conn] (when-let [n (:node conn)] (try (api/close! n) (catch :default _ nil))))}
-                                      {:registry/name :shell/mesh-peer-ice-pwds
-                                       :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
-                                       :registry/reaper {:on-insert-evict true}
-                                       :registry/destroy! (fn [x]
-                                                            (when-let [pwds-atom (get-in @rt-atom [:validator-node :peer-ice-pwds])]
-                                                              (when-let [u (if (map? x) (:ufrag x) x)]
-                                                                (swap! pwds-atom
-                                                                       (fn [m]
-                                                                         (let [m' (dissoc (or m {}) u [:owner u])]
-                                                                           (assoc m' :order (vec (remove #{u} (or (:order m') []))))))))))}
-                                      {:registry/name :shell/mesh-chunk-handlers
-                                       :registry/bound {:max-entries state-root/default-max-chunk-handlers :max-bytes nil :eviction :timeout}
-                                       :registry/reaper {:timeout-ms 15000}
-                                       :registry/destroy! (fn [h] (when-let [t (:timer h)] (try (js/clearTimeout t) (catch :default _ nil))))}
-                                      {:registry/name :shell/smtp-line-buffer
-                                       :registry/bound {:max-entries nil :max-bytes state-root/default-max-smtp-line-bytes :eviction :destroy-socket}
-                                       :registry/reaper {:socket-timeout-ms 30000}
-                                       :registry/destroy! (fn [^js s] (when s (try (.destroy s) (catch :default _ nil))))}
-                                      {:registry/name :shell/persistence-writers
-                                       :registry/bound {:max-entries 16 :max-bytes nil :eviction :coalesce}
-                                       :registry/reaper {:on-flush-complete true}
-                                       :registry/destroy! (fn [tmp-path] (when tmp-path (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))))}]))
+            state-root-atom
+            (atom
+             (reduce (fn [r spec]
+                       (first (state-root/register-resource-registry r spec)))
+                     (state-root/register-persistence-sanitizer
+                      (state-root/init-state-root {:node-id node-id :runtime :full-node})
+                      core-mesh/strip-unserializable-state)
+                     (core-infra/build-infra-state-root-specs
+                      {:max-waiters state-root/default-max-waiters
+                       :max-agent-conns state-root/default-max-agent-conns
+                       :max-chunk-handlers state-root/default-max-chunk-handlers
+                       :max-smtp-line-bytes state-root/default-max-smtp-line-bytes}
+                      {:http-waiters (fn [wake-fn] (when (fn? wake-fn) (try (wake-fn) (catch :default _ nil))))
+                       :http-passthrough (fn [destroy-fn] (when (fn? destroy-fn) (try (destroy-fn) (catch :default _ nil))))
+                       :mesh-agent-conns (fn [conn] (when-let [n (:node conn)] (try (api/close! n) (catch :default _ nil))))
+                       :mesh-peer-ice-pwds (fn [x]
+                                             (when-let [pwds-atom (get-in @rt-atom [:validator-node :peer-ice-pwds])]
+                                               (when-let [u (if (map? x) (:ufrag x) x)]
+                                                 (swap! pwds-atom
+                                                        (fn [m]
+                                                          (let [m' (dissoc (or m {}) u [:owner u])]
+                                                            (assoc m' :order (vec (remove #{u} (or (:order m') []))))))))))
+                       :mesh-chunk-handlers (fn [h] (when-let [t (:timer h)] (try (js/clearTimeout t) (catch :default _ nil))))
+                       :smtp-line-buffer (fn [^js s] (when s (try (.destroy s) (catch :default _ nil))))
+                       :persistence-writers (fn [tmp-path] (when tmp-path (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))))})))
             rt {:config config
                 :node-id node-id
                 :state-dir state-dir

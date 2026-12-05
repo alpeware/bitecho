@@ -17,13 +17,15 @@
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.lifecycle.lock-core :as lock-core]
+            [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.core :as light-core]
-            [bitecho.light-node.mcp :as mcp]
+            [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.updater :as updater]
             [bitecho.snapshot.core :as snap]
             [bitecho.state.root :as state-root]
@@ -198,97 +200,29 @@
   [state]
   (light-core/strip-sensitive-keys state))
 
-(defn- extract-flag-value
-  "Extracts the value following a flag from an argument vector."
-  [args flag default-val]
-  (let [idx (.indexOf ^java.util.List (vec args) flag)]
-    (if (and (>= idx 0) (< (inc idx) (count args)))
-      (nth args (inc idx))
-      default-val)))
-
-(defn- extract-long-flag
-  "Extracts a numeric long value following a flag, or nil if missing."
-  [args flag default-val]
-  (if-let [v (extract-flag-value args flag nil)]
-    (try (Long/parseLong (str v)) (catch Exception _ default-val))
-    default-val))
-
 (defn build-one-shot-cmd-map
-  "Constructs a JSON command map from parsed CLI arguments by delegating to the
-   shared pure `.cljc` parser `bitecho.light-node.cli/build-cmd-map` (`BIP-005` / `D31.3`),
-   enriching platform file arguments (`--file`, `--spec-file`, `--claim-file`) on JVM."
+  "Constructs a JSON command map from parsed CLI arguments via shared `bitecho.light-node.args`."
   [verb args]
-  (let [first-arg (first args)
-        json-args (when (and (string? first-arg) (str/starts-with? (str/trim first-arg) "{"))
-                    (try (json/read-str first-arg) (catch Exception _ nil)))
-        raw-map (cli/build-cmd-map verb args)
-        cmd (get raw-map "cmd")
-        file-arg (extract-flag-value args "--file" nil)
-        spec-file (extract-flag-value args "--spec-file" nil)
-        claim-file (extract-flag-value args "--claim-file" nil)
-        base-map
-        (cond-> raw-map
-          (and (= cmd "bip-submit") (nil? (get raw-map "spec_edn")) spec-file)
-          (assoc "spec_edn" (try (slurp spec-file) (catch Exception _ nil)))
-
-          (and (= cmd "bounty-settle") (nil? (get raw-map "claim_edn")) claim-file)
-          (assoc "claim_edn" (try (slurp claim-file) (catch Exception _ nil)))
-
-          (and (= cmd "artifact-put")
-               (nil? (get raw-map "hex"))
-               (nil? (get raw-map "text"))
-               file-arg
-               (.exists (io/file file-arg)))
-          (into (let [h (try (basalt/bytes->hex (Files/readAllBytes (.toPath (io/file file-arg))))
-                             (catch Exception _ nil))]
-                  (if h {"hex" h "data_hex" h} {})))
-
-          (and (= cmd "storage-put")
-               (nil? (get raw-map "data"))
-               (nil? (get raw-map "text"))
-               (nil? (get raw-map "data_hex"))
-               file-arg
-               (.exists (io/file file-arg)))
-          (assoc "data" (try (slurp file-arg) (catch Exception _ nil)))
-
-          (and (= cmd "import-poll") file-arg)
-          (assoc "file_content" (or (try (slurp file-arg) (catch Exception _ nil)) ""))
-
-          (and (contains? #{"import" "import-envelope"} cmd)
-               (nil? (extract-flag-value args "--hex" nil))
-               file-arg)
-          (assoc "hex" (or (try (slurp file-arg) (catch Exception _ nil)) "")))]
-    (if (map? json-args)
-      (merge base-map json-args {"cmd" (get base-map "cmd")})
-      base-map)))
+  (light-args/build-one-shot-cmd-map
+   verb args
+   {:parse-json #(try (json/read-str %) (catch Exception _ nil))
+    :file-exists? #(.exists (io/file %))
+    :read-utf8! #(try (slurp %) (catch Exception _ nil))
+    :read-hex! #(try (basalt/bytes->hex (Files/readAllBytes (.toPath (io/file %)))) (catch Exception _ nil))}))
 
 (defn resolve-proxy-url
-  "Pure helper. Returns explicit proxy url, or resolves from environment variables
-   in order: HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy."
+  "Pure helper resolving proxy URL via shared `bitecho.light-node.args`."
   ([explicit-proxy]
    (resolve-proxy-url explicit-proxy #(System/getenv %)))
   ([explicit-proxy getenv-fn]
-   (or (when (and (string? explicit-proxy) (seq (str/trim explicit-proxy)))
-         (str/trim explicit-proxy))
-       (some (fn [env-var]
-               (when-let [val (getenv-fn env-var)]
-                 (when (seq (str/trim val))
-                   (str/trim val))))
-             ["HTTPS_PROXY" "https_proxy" "HTTP_PROXY" "http_proxy"]))))
+   (light-args/resolve-proxy-url explicit-proxy getenv-fn)))
 
 (defn resolve-relay-url
-  "Pure helper. Returns normalized explicit relay url, or resolves from environment variable
-   BITECHO_RELAY_URL, normalized via relay/normalize-relay-base-url."
+  "Pure helper resolving relay URL via shared `bitecho.light-node.args`."
   ([explicit-relay]
    (resolve-relay-url explicit-relay #(System/getenv %)))
   ([explicit-relay getenv-fn]
-   (let [candidate (or (when (and (string? explicit-relay) (seq (str/trim explicit-relay)))
-                         (str/trim explicit-relay))
-                       (when-let [val (getenv-fn "BITECHO_RELAY_URL")]
-                         (when (seq (str/trim val))
-                           (str/trim val))))]
-     (when candidate
-       (relay/normalize-relay-base-url candidate)))))
+   (light-args/resolve-relay-url explicit-relay getenv-fn)))
 
 (defn extract-subverb-and-args
   "Delegates to shared pure `.cljc` `bitecho.light-node.cli/extract-subverb-and-args` (`BIP-037` Wave 2 #2)."
@@ -296,209 +230,16 @@
   (cli/extract-subverb-and-args tokens))
 
 (defn parse-light-node-args
-  "Parses light-node command line arguments into an options map."
+  "Parses light-node command line arguments via shared `bitecho.light-node.args`."
   ([args]
    (parse-light-node-args args #(System/getenv %)))
   ([args getenv-fn]
-   (let [clean-args (if (= (first args) "light-node") (vec (rest args)) (vec args))
-         first-tok (first clean-args)
-         first-non-flag (if (and (string? first-tok) (str/starts-with? first-tok "--"))
-                          (:subverb (extract-subverb-and-args clean-args))
-                          first-tok)
-         verb first-non-flag
-         help? (boolean (or (some #{"--help" "-h"} clean-args) (= verb "help")))
-         mcp? (boolean (or (some #{"--mcp"} clean-args) (= verb "mcp")))
-         no-poll? (boolean (some #{"--no-poll"} clean-args))
-         ctl? (= verb "ctl")
-         serve? (= verb "serve")
-         daemon? (= verb "daemon")
-         wait-event? (= verb "wait-event")
-         keep-alive-eof? (boolean (some #{"--keep-alive-eof"} clean-args))
-         serve-daemon? (and serve? (boolean (some #{"--daemon"} clean-args)))
-         ctl-sub (when ctl? (extract-subverb-and-args (rest clean-args)))
-         daemon-sub (when daemon? (extract-subverb-and-args (rest clean-args)))
-         ctl-ensure? (and ctl? (= (:subverb ctl-sub) "ensure"))
-         default-state-dir (str (System/getProperty "user.home") "/.bitecho/light-node")
-         default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"
-         state-dir (or (extract-flag-value clean-args "--state-dir" nil) default-state-dir)
-         bootstrap-path (or (extract-flag-value clean-args "--bootstrap" nil) default-bootstrap)
-         autonomous? (boolean (some #{"--autonomous"} clean-args))
-         no-auto-sync? (boolean (some #{"--no-auto-sync"} clean-args))
-         explicit-auto-sync? (boolean (some #{"--auto-sync"} clean-args))
-         auto-sync? (and (not no-auto-sync?) (or explicit-auto-sync? serve?))
-         sync? (boolean (some #{"--sync"} clean-args))
-         connect? (cond
-                    (some #{"--no-connect"} clean-args) false
-                    (some #{"--connect"} clean-args) true
-                    :else nil)
-         sync-interval-ms (extract-long-flag clean-args "--sync-interval-ms" (when auto-sync? 15000))
-         control-port (extract-long-flag clean-args "--control-port" (if serve? 5020 nil))
-         raw-skew (extract-long-flag clean-args "--max-epoch-skew" nil)
-         max-epoch-skew (when raw-skew (max 1 (long raw-skew)))
-         no-auto-reg? (boolean (some #{"--no-auto-register-home-set"} clean-args))
-         explicit-auto-reg? (boolean (some #{"--auto-register-home-set"} clean-args))
-         auto-register-home-set? (and (not no-auto-reg?) (or explicit-auto-reg? (and serve? autonomous?)))
-         home-set-price (extract-long-flag clean-args "--price" (when auto-register-home-set? 10))
-         cmd-file (extract-flag-value clean-args "--cmd-file" nil)
-         events-out (extract-flag-value clean-args "--events-out" nil)
-         wait-session-id (or (extract-flag-value clean-args "--session-id" nil)
-                             (extract-flag-value clean-args "--session" nil))
-         min-seq (extract-long-flag clean-args "--min-seq" nil)
-         min-broadcast-seq (extract-long-flag clean-args "--min-broadcast-seq" nil)
-         min-balance (extract-long-flag clean-args "--min-balance" nil)
-         after-ts (extract-long-flag clean-args "--after-ts" nil)
-         transport-str (extract-flag-value clean-args "--transport" "udp")
-         transport (case (str/lower-case transport-str)
-                     "tcp" :tcp
-                     "connect" :connect
-                     :udp)
-         timeout-ms (extract-long-flag clean-args "--timeout-ms" nil)
-         ingress-tcp-port (extract-long-flag clean-args "--ingress-tcp-port" nil)
-         p2p-udp-port (extract-long-flag clean-args "--p2p-udp-port" nil)
-         stun-servers (extract-flag-value clean-args "--stun-servers" nil)
-         proxy-cli (extract-flag-value clean-args "--proxy" nil)
-         proxy-url (resolve-proxy-url proxy-cli getenv-fn)
-         relay-cli (extract-flag-value clean-args "--relay-url" nil)
-         relay-url (resolve-relay-url relay-cli getenv-fn)
-         subnet-id (extract-flag-value clean-args "--subnet-id" nil)
-         subscribe-subnets (or (extract-flag-value clean-args "--subscribe-subnets" nil)
-                               (extract-flag-value clean-args "--subnets" nil))
-         keystore-passphrase-file (extract-flag-value clean-args "--keystore-passphrase-file" nil)
-         backup-slot (extract-flag-value clean-args "--slot" nil)
-         reset-network-state? (boolean (some #(= % "--reset-network-state") clean-args))
-         trusted-dac-anchors-spec (flags/parse-trusted-dac-anchors-arg clean-args)
-         trusted-dac-anchors (when (= :set (:action trusted-dac-anchors-spec))
-                               (set (map #(or (light-core/normalize-pubkey-hex %) %)
-                                         (:anchors trusted-dac-anchors-spec))))
-         turn-server (extract-flag-value clean-args "--turn-server" nil)
-         pin-version (extract-flag-value clean-args "--pin-version" nil)
-         auto-update-pointer (extract-flag-value clean-args "--auto-update-pointer" nil)
-         auto-update-interval-ms (extract-long-flag clean-args "--auto-update-interval-ms" nil)
-         auto-update-force-http? (boolean (some #{"--auto-update-force-http"} clean-args))
-         cold-root-recovery-cid (extract-flag-value clean-args "--cold-root-recovery-cid" nil)
-         max-cache-bytes (extract-long-flag clean-args "--max-cache-bytes" nil)
-         min-free-disk-bytes (extract-long-flag clean-args "--min-free-disk-bytes" nil)
-         min-free-disk-pct (extract-long-flag clean-args "--min-free-disk-pct" nil)
-         max-events-log-bytes (extract-long-flag clean-args "--max-events-log-bytes" nil)
-         state-save-warn-ms (extract-long-flag clean-args "--state-save-warn-ms" nil)
-         ctl-warn-ms (extract-long-flag clean-args "--ctl-warn-ms" nil)
-         event-loop-lag-warn-ms (extract-long-flag clean-args "--event-loop-lag-warn-ms" nil)
-         snapshot-encode-warn-ms (extract-long-flag clean-args "--snapshot-encode-warn-ms" nil)
-         trusted-deploy-auths-present? (boolean (some #(or (= % "--trusted-deploy-authorities")
-                                                           (str/starts-with? (str %) "--trusted-deploy-authorities="))
-                                                      clean-args))
-         trusted-deploy-auths-raw (extract-flag-value clean-args "--trusted-deploy-authorities" nil)
-         trusted-deploy-authorities (when trusted-deploy-auths-present?
-                                      (let [trimmed (str/trim (str (or trusted-deploy-auths-raw "")))]
-                                        (if (or (str/blank? trimmed) (= "none" (str/lower-case trimmed)))
-                                          #{}
-                                          (set (keep #(let [s (str/trim (str %))]
-                                                        (when-not (str/blank? s)
-                                                          (str/lower-case s)))
-                                                     (str/split trimmed #","))))))
-         trusted-dir-pubkeys-present? (boolean (some #(or (= % "--trusted-directory-pubkeys")
-                                                          (str/starts-with? (str %) "--trusted-directory-pubkeys="))
-                                                     clean-args))
-         trusted-dir-pubkeys-raw (extract-flag-value clean-args "--trusted-directory-pubkeys" nil)
-         trusted-directory-pubkeys (when trusted-dir-pubkeys-present?
-                                     (let [trimmed (str/trim (str (or trusted-dir-pubkeys-raw "")))]
-                                       (if (or (str/blank? trimmed) (= "none" (str/lower-case trimmed)))
-                                         #{}
-                                         (set (keep #(let [s (str/trim (str %))]
-                                                       (when-not (str/blank? s)
-                                                         (str/lower-case s)))
-                                                    (str/split trimmed #","))))))
-         turn-username (extract-flag-value clean-args "--turn-username" nil)
-         turn-password (extract-flag-value clean-args "--turn-password" nil)
-         turn-realm (extract-flag-value clean-args "--turn-realm" nil)
-         turn-force-relay? (boolean (some #{"--turn-force-relay"} clean-args))
-         turn-config (when (or turn-server turn-username turn-password turn-realm turn-force-relay?)
-                       (let [[h p] (when turn-server (str/split turn-server #":" 2))]
-                         {:server-host (or h "127.0.0.1")
-                          :server-port (if (and p (seq p)) (try (Integer/parseInt p) (catch Exception _ 3478)) 3478)
-                          :username turn-username
-                          :password turn-password
-                          :realm turn-realm
-                          :force-relay? turn-force-relay?}))]
-     (cond-> {:mode (cond
-                      help? :help
-                      mcp? :mcp
-                      (or daemon? ctl-ensure? serve-daemon?) :daemon
-                      ctl? :ctl
-                      serve? :serve
-                      wait-event? :wait-event
-                      :else :one-shot)
-              :verb verb
-              :state-dir state-dir
-              :bootstrap bootstrap-path
-              :autonomous? autonomous?
-              :auto-sync? (boolean auto-sync?)
-              :auto-register-home-set? (boolean auto-register-home-set?)
-              :keep-alive-eof? keep-alive-eof?
-              :transport transport
-              :cmd-map (let [m (when-not (or help? mcp? ctl? serve? wait-event? daemon? ctl-ensure? serve-daemon?)
-                                 (build-one-shot-cmd-map verb (if (and (string? first-tok) (str/starts-with? first-tok "--"))
-                                                                (:subargs (extract-subverb-and-args clean-args))
-                                                                (rest clean-args))))]
-                         (cond-> m
-                           (and subnet-id (nil? (get m "subnet_id"))) (assoc "subnet_id" subnet-id)))}
-       no-poll? (assoc :no-poll? true)
-       (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)
-       control-port (assoc :control-port control-port)
-       max-epoch-skew (assoc :max-epoch-skew max-epoch-skew)
-       (or daemon? ctl-ensure? serve-daemon?)
-       (assoc :daemon-action (cond
-                               serve-daemon? "start"
-                               ctl-ensure? "ensure"
-                               daemon? (or (:subverb daemon-sub) "start")
-                               :else "start")
-              :daemon-args (cond
-                             daemon? (or (:subargs daemon-sub) [])
-                             ctl-ensure? (or (:subargs ctl-sub) [])
-                             :else [])
-              :raw-args clean-args)
-       ctl? (assoc :ctl-subverb (:subverb ctl-sub)
-                   :ctl-args (or (:subargs ctl-sub) []))
-       sync-interval-ms (assoc :sync-interval-ms sync-interval-ms)
-       home-set-price (assoc :home-set-price home-set-price)
-       max-cache-bytes (assoc :max-cache-bytes max-cache-bytes)
-       min-free-disk-bytes (assoc :min-free-disk-bytes min-free-disk-bytes)
-       min-free-disk-pct (assoc :min-free-disk-pct min-free-disk-pct)
-       max-events-log-bytes (assoc :max-events-log-bytes max-events-log-bytes)
-       state-save-warn-ms (assoc :state-save-warn-ms state-save-warn-ms)
-       ctl-warn-ms (assoc :ctl-warn-ms ctl-warn-ms)
-       event-loop-lag-warn-ms (assoc :event-loop-lag-warn-ms event-loop-lag-warn-ms)
-       snapshot-encode-warn-ms (assoc :snapshot-encode-warn-ms snapshot-encode-warn-ms)
-       cmd-file (assoc :cmd-file cmd-file)
-       events-out (assoc :events-out events-out)
-       wait-session-id (assoc :session-id wait-session-id)
-       min-seq (assoc :min-seq min-seq)
-       min-broadcast-seq (assoc :min-broadcast-seq min-broadcast-seq)
-       min-balance (assoc :min-balance min-balance)
-       after-ts (assoc :after-ts after-ts)
-       cold-root-recovery-cid (assoc :cold-root-recovery-cid cold-root-recovery-cid)
-       subnet-id (assoc :subnet-id subnet-id)
-       keystore-passphrase-file (assoc :keystore-passphrase-file keystore-passphrase-file)
-       backup-slot (assoc :slot backup-slot)
-       reset-network-state? (assoc :reset-network-state? true)
-       timeout-ms (assoc :timeout-ms timeout-ms)
-       ingress-tcp-port (assoc :ingress-tcp-port (int ingress-tcp-port))
-       p2p-udp-port (assoc :p2p-udp-port (int p2p-udp-port))
-       stun-servers (assoc :stun-servers stun-servers)
-       (seq trusted-dac-anchors) (assoc :trusted-dac-anchors trusted-dac-anchors)
-       trusted-dac-anchors-spec (assoc :trusted-dac-anchors-spec trusted-dac-anchors-spec)
-       (seq trusted-deploy-authorities) (assoc :trusted-deploy-authorities trusted-deploy-authorities)
-       (some? sync?) (assoc :sync? sync?)
-       (some? connect?) (assoc :connect? connect?)
-       proxy-url (assoc :proxy proxy-url)
-       relay-url (assoc :relay-url relay-url)
-       turn-config (assoc :turn-config turn-config)
-       pin-version (assoc :pin-version pin-version)
-       auto-update-pointer (assoc :auto-update-pointer auto-update-pointer)
-       auto-update-interval-ms (assoc :auto-update-interval-ms auto-update-interval-ms)
-       auto-update-force-http? (assoc :auto-update-force-http? true)
-       trusted-deploy-auths-present? (assoc :trusted-deploy-authorities trusted-deploy-authorities)
-       trusted-dir-pubkeys-present? (assoc :trusted-directory-pubkeys trusted-directory-pubkeys)))))
+   (light-args/parse-light-node-args
+    args
+    {:getenv getenv-fn
+     :default-state-dir (str (System/getProperty "user.home") "/.bitecho/light-node")
+     :build-cmd-map-fn build-one-shot-cmd-map
+     :default-verb nil})))
 
 ;; -----------------------------------------------------------------------------
 ;; State Persistence & Identity Loading
@@ -1183,77 +924,20 @@
          rebuilt)))))
 
 (defn migrate-legacy-state-file!
-  "BIP-025 §2.4 (V2, A1, A2): Crash-safe, idempotent extract-before-compact migration of legacy
-   bloated `state.fressian` into `<state-dir>/cache/blobs/<2>/<cid>` + `<state-dir>/cache/index.fressian`.
-   Checks host free bytes before and during extraction; spills Tier 2 when tight; fails closed on
-   ENOSPC / insufficient headroom leaving original `state.fressian` byte-for-byte intact."
+  "BIP-025 §2.4: Crash-safe, idempotent extract-before-compact migration of legacy bloated `state.fressian`,
+   delegating to `ln-shared/migrate-legacy-state-file!`."
   ([state-file decoded-state] (migrate-legacy-state-file! state-file decoded-state nil))
   ([state-file decoded-state opts]
-   (let [ex (light-core/extract-legacy-inline-blobs decoded-state)]
-     (if-not (:had-inline-blobs? ex)
-       {:ok? true :migrated? false :state (:compacted-state ex) :effects []}
-       (let [f (io/file state-file)
-             state-dir (or (.getParent f) ".")
-             compacted (:compacted-state ex)
-             compacted-bytes (light-core/encode-light-state compacted)
-             pinned (set (or (:pinned-cids compacted) #{}))
-             active (into #{} (keep :pointer/target) (vals (or (:pointers compacted) {})))
-             host-free (if (contains? opts :host-free-bytes)
-                         (:host-free-bytes opts)
-                         (try (.getUsableSpace (io/file state-dir)) (catch Exception _ nil)))
-             min-free (if (contains? opts :min-free-disk-bytes)
-                        (:min-free-disk-bytes opts)
-                        cache/default-min-free-disk-bytes)
-             plan (cache/plan-migration-spill (:unique-blobs ex)
-                                              {:pinned-cids pinned
-                                               :active-pointer-cids active
-                                               :host-free-bytes host-free
-                                               :compacted-core-bytes (alength ^bytes compacted-bytes)
-                                               :min-free-disk-bytes min-free
-                                               :legacy-state-bytes (if (.exists f) (.length f) 0)})]
-         (if-not (:ok? plan)
-           (do
-             (swap! light-state-load-diagnostics-atom update :migration-insufficient-disk-space (fnil inc 0))
-             {:ok? false
-              :error :migration-insufficient-disk-space
-              :state decoded-state
-              :effects (:effects plan)})
-           (try
-             (let [retained-set (set (:retained-cids plan))
-                   idx0 (reduce (fn [idx cid]
-                                  (let [info (get (:unique-blobs ex) cid)
-                                        _ (write-cache-blob! state-dir cid (:bytes info))
-                                        tier (cache/classify-tier cid pinned active)]
-                                    (cache/record-put idx {:cid cid
-                                                           :size-bytes (:size-bytes info)
-                                                           :media-type (:media-type info)
-                                                           :tier tier})))
-                                (cache/init-cache-index)
-                                (sort retained-set))
-                   _ (save-cache-index! state-dir idx0)
-                   _ (write-state-bytes-atomic! f compacted-bytes)
-                   mig-diag {:effect :diagnose
-                             :reason :legacy-blobs-migrated-to-cache
-                             :migrated-count (count retained-set)
-                             :deduplicated-count (:deduplicated-count ex)
-                             :spilled-tier2-count (count (:spilled-cids plan))
-                             :corrupt-skipped-count (:corrupt-skipped-count ex)
-                             :reclaimed-bytes (:reclaimed-bytes ex)}]
-               (swap! light-state-load-diagnostics-atom update :legacy-blobs-migrated-to-cache (fnil inc 0))
-               {:ok? true
-                :migrated? true
-                :state compacted
-                :cache-index idx0
-                :effects (conj (vec (:effects plan)) mig-diag)})
-             (catch Exception e
-               (swap! light-state-load-diagnostics-atom update :migration-insufficient-disk-space (fnil inc 0))
-               {:ok? false
-                :error :migration-insufficient-disk-space
-                :detail (.getMessage e)
-                :state decoded-state
-                :effects [{:effect :diagnose
-                           :reason :migration-insufficient-disk-space
-                           :detail (.getMessage e)}]}))))))))
+   (ln-shared/migrate-legacy-state-file!
+    state-file decoded-state opts
+    {:parent-dir #(or (.getParent (io/file %)) ".")
+     :host-free-bytes #(try (.getUsableSpace (io/file %)) (catch Exception _ nil))
+     :bytes-length (fn [^bytes bs] (alength bs))
+     :file-size (fn [sf] (let [f (io/file sf)] (if (.exists f) (.length f) 0)))
+     :write-cache-blob! write-cache-blob!
+     :save-cache-index! save-cache-index!
+     :write-state-atomic! (fn [sf bs] (write-state-bytes-atomic! (io/file sf) bs))
+     :inc-diag! (fn [k] (swap! light-state-load-diagnostics-atom update k (fnil inc 0)))})))
 
 (defn load-light-state!
   "Loads persisted light-node state strictly from `state.fressian`.
@@ -1963,72 +1647,23 @@
   "Dials a single validator node over Port 5010/DTLS, sends :query-chain-state,
    awaits and returns the signed :chain-state-snapshot map (or nil on timeout/error)."
   [identity node pubkey privkey-bytes opts]
-  (let [query-ice-creds (identity/generate-random-ice-creds)
-        turn-cfg (or (:turn-config opts) (:turn-config node))
-        client-node (api/create-node (cond-> {:port 0
-                                              :cert-data (:cert-data identity)
-                                              :ice-creds query-ice-creds
-                                              :setup "active"}
-                                       turn-cfg (assoc :turn-config turn-cfg)
-                                       (some? (:use-turn-relay? opts))
-                                       (assoc :use-turn-relay? (boolean (:use-turn-relay? opts)))
-                                       (and (nil? (:use-turn-relay? opts)) (some? (:use-turn-relay? turn-cfg)))
-                                       (assoc :use-turn-relay? (boolean (:use-turn-relay? turn-cfg)))
-                                       (and (nil? (:use-turn-relay? opts)) (nil? (:use-turn-relay? turn-cfg)) (true? (:force-relay? turn-cfg)))
-                                       (assoc :use-turn-relay? true)))
+  (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts (identity/generate-random-ice-creds)))
         snapshot-promise (promise)
         nonce (or (:nonce opts) (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID)))
         transport (or (:transport opts) :datachannel)
-        target-host (if (= transport :connect)
-                      (or (:ingress-host node) (:ip node) "127.0.0.1")
-                      (or (:ip node) "127.0.0.1"))
-        target-port (case transport
-                      :connect (int (or (:ingress-port node) (:agent-tcp-port node) (:agent-port node) 443))
-                      :tcp (int (or (:agent-tcp-port node) (:agent-port node) (:port node) 5010))
-                      (int (or (:agent-port node) (:port node) 5010)))
-        remote-sdp (cond-> {:ip target-host
-                            :port target-port
-                            :fingerprint (identity/normalize-fingerprint (:fingerprint node))
-                            :remote-ice-ufrag (or (:ice-ufrag node) "ufrag")
-                            :remote-ice-pwd (or (:ice-pwd node) "pwd")}
-                     (= transport :connect)
-                     (assoc :proxy (or (:proxy opts) (resolve-proxy-url nil))))
-        callbacks {:on-open
-                   (fn [evt]
-                     (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)
-                           signer-pk (or (:pubkey-hex identity) (:pubkey identity) pubkey)
-                           query-env (light-core/build-chain-state-query-envelope signer-pk privkey-bytes {:nonce nonce :target-pubkey pubkey})
-                           frozen (fressian/encode-wire query-env)]
-                       (try
-                         (api/send! client-node frozen cid)
-                         (catch Exception _
-                           (deliver snapshot-promise nil)))))
-                   :on-message
-                   (fn [evt]
-                     (try
-                       (let [payload (:payload evt)
-                             msg (if (bytes? payload) (fressian/decode-wire payload) (fressian/strip-untrusted-crypto-tags payload))]
-                         (when (and (map? msg) (= :chain-state-snapshot (or (:bitecho/type msg) (:type msg))))
-                           (deliver snapshot-promise msg)))
-                       (catch Exception _ nil)))
-                   :on-error
-                   (fn [_] (deliver snapshot-promise nil))
-                   :on-close
-                   (fn [_] (deliver snapshot-promise nil))}]
+        remote-sdp (light-rt/build-validator-remote-sdp node opts identity/normalize-fingerprint #(resolve-proxy-url nil))
+        callbacks (ln-shared/make-chain-state-query-callbacks
+                   client-node identity pubkey privkey-bytes nonce #(deliver snapshot-promise %)
+                   {:api-send! api/send! :bytes-pred bytes?})]
     (try
       (if (or (= transport :tcp) (= transport :connect))
         (api/start-tcp! client-node remote-sdp callbacks)
-        (do
-          (api/start! client-node remote-sdp callbacks)
-          (configure-udp-receive-buffer! client-node)))
+        (do (api/start! client-node remote-sdp callbacks) (configure-udp-receive-buffer! client-node)))
       (api/set-max-message-size! client-node)
-      (let [timeout-ms (long (or (:timeout-ms opts) 4000))]
-        (try
-          (deref snapshot-promise timeout-ms nil)
-          (catch InterruptedException _ nil)))
+      (try (deref snapshot-promise (long (or (:timeout-ms opts) 4000)) nil)
+           (catch InterruptedException _ nil))
       (catch Exception _ nil)
-      (finally
-        (try (api/close! client-node) (catch Exception _ nil))))))
+      (finally (try (api/close! client-node) (catch Exception _ nil))))))
 
 (defn fetch-directory-descriptor!
   "Fetches and parses a directory descriptor for nickname under domain.
@@ -2138,102 +1773,18 @@
         u))))
 
 (defn maybe-sync-account-state!
-  "Attempts fast HTTPS `/relay/v1/chain-state` 2f+1 quorum verification first when a relay URL is configured
-   or present on `bootstrap` (`P-NET-1`), falling back to in-band validator quorum sync over Port 5010/DTLS
-   via `fetch-inband-chain-state-quorum!`.
-   If quorum verification succeeds, updates state-atom and returns {:ok? true :state @state-atom :quorum-result q-res}."
+  "Attempts fast HTTPS `/relay/v1/chain-state` 2f+1 quorum verification first, falling back to
+   in-band validator quorum sync over Port 5010/DTLS. Delegates to `ln-shared/maybe-sync-account-state!`."
   [state-atom bootstrap pubkey privkey-bytes opts]
-  (if (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
-    (let [nonce (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))
-          relay-resp (fetch-relay-chain-state! (:relay-url opts) {:pubkey pubkey :nonce nonce :timeout-ms (:timeout-ms opts)})
-          raw-snaps (or (get relay-resp "snapshots") (get relay-resp :snapshots) [])
-          signed-snaps (filterv #(or (get % "signature") (get % :signature)) raw-snaps)]
-      (if (seq signed-snaps)
-        (let [snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) signed-snaps))
-              trusted (light-core/trusted-validators-for-epoch (assoc @state-atom :bootstrap (or (:bootstrap @state-atom) bootstrap)) snap-ep)
-              verify-opts (assoc opts
-                                 :expected-pubkey pubkey
-                                 :expected-nonce nonce
-                                 :trusted-validators trusted
-                                 :min-finalized-epoch (long (or (:min-finalized-epoch opts) 0)))
-              q-res (light-core/verify-chain-state-quorum signed-snaps verify-opts)]
-          (if (:ok? q-res)
-            (do
-              (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st (:snapshot q-res))))
-              {:ok? true :state @state-atom :quorum-result q-res})
-            (do
-              (swap! state-atom update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0))
-              {:ok? false :error (:error q-res)})))
-        (do
-          (swap! state-atom update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0))
-          {:ok? false :error (or (when-not (or (true? (get relay-resp "ok")) (true? (get relay-resp :ok)))
-                                   (or (get relay-resp "error") (get relay-resp :error)))
-                                 "no-verified-relay-snapshots")})))
-    (let [fast-relay-url (infer-bootstrap-relay-url bootstrap opts)
-          fast-res (when fast-relay-url
-                     (try
-                       (let [nonce (str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))
-                             relay-resp (fetch-relay-chain-state! fast-relay-url {:pubkey pubkey :nonce nonce :timeout-ms (or (:timeout-ms opts) 3000)})
-                             raw-snaps (or (get relay-resp "snapshots") (get relay-resp :snapshots) [])
-                             signed-snaps (filterv #(or (get % "signature") (get % :signature)) raw-snaps)]
-                         (when (seq signed-snaps)
-                           (let [snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (get % "finalized-epoch") (get % "finalized_epoch") 0)) signed-snaps))
-                                 trusted (light-core/trusted-validators-for-epoch (assoc @state-atom :bootstrap (or (:bootstrap @state-atom) bootstrap)) snap-ep)
-                                 verify-opts (assoc opts
-                                                    :expected-pubkey pubkey
-                                                    :expected-nonce nonce
-                                                    :trusted-validators trusted
-                                                    :min-finalized-epoch (long (or (:min-finalized-epoch opts) 0)))
-                                 q-res (light-core/verify-chain-state-quorum signed-snaps verify-opts)]
-                             (when (:ok? q-res)
-                               (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st (:snapshot q-res))))
-                               {:ok? true :state @state-atom :quorum-result q-res}))))
-                       (catch Exception _ nil)))]
-      (if (:ok? fast-res)
-        fast-res
-        (let [id (or (:identity opts) {:pubkey-hex pubkey :privkey-bytes privkey-bytes})
-              inband-res (fetch-inband-chain-state-quorum! id bootstrap pubkey privkey-bytes opts)]
-          (cond
-            (:ok? inband-res)
-            (let [snap (:snapshot inband-res)]
-              (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st snap)))
-              {:ok? true :state @state-atom :quorum-result inband-res})
-
-            (and (or (:auto-relay-fallback? opts)
-                     (:relay-url bootstrap)
-                     (get-in bootstrap [:relay :url]))
-                 (not (:relay-url opts)))
-            (let [fallback-url (or (:relay-url bootstrap)
-                                   (get-in bootstrap [:relay :url])
-                                   "https://bitecho.org/relay/v1")]
-              (maybe-sync-account-state! state-atom bootstrap pubkey privkey-bytes (assoc opts :relay-url fallback-url)))
-
-            (and (not= (:error inband-res) "no-inband-snapshots-returned")
-                 (not= (:error inband-res) "empty-bootstrap-nodes"))
-            {:ok? false :error (:error inband-res)}
-
-            (:accountz-fetcher opts)
-            (if-let [resp ((:accountz-fetcher opts) bootstrap pubkey opts)]
-              (if (:account resp)
-                (let [cmd {"cmd" "sync-account"
-                           "balance" (get-in resp [:account :balance] 0)
-                           "spendable" (:spendable resp)
-                           "seq" (get-in resp [:account :seq] 0)
-                           "deps" (vec (get-in resp [:account :deps] []))
-                           "finalized_epoch" (:finalized-epoch resp 0)}
-                      res (light-core/handle-command @state-atom cmd privkey-bytes)]
-                  (reset! state-atom (:state res))
-                  {:ok? true :state @state-atom :accountz resp})
-                {:ok? false :error "no-account-in-accountz"})
-              {:ok? false :error "accountz-fetcher-returned-nil"})
-
-            :else
-            (let [err (or (:error inband-res) "no-inband-snapshots-returned")]
-              (swap! state-atom (fn [st]
-                                  (-> st
-                                      (update-in [:diagnostics :account-sync-inband-failed] (fnil inc 0))
-                                      (update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0)))))
-              {:synced false :ok? false :reason err :error err})))))))
+  (ln-shared/maybe-sync-account-state!
+   state-atom bootstrap pubkey privkey-bytes opts
+   {:gen-nonce! #(str (System/currentTimeMillis) "-" (java.util.UUID/randomUUID))
+    :infer-bootstrap-relay-url infer-bootstrap-relay-url
+    :fetch-relay-chain-state! (fn [url ropts on-res]
+                                (on-res (try (fetch-relay-chain-state! url ropts) (catch Exception _ nil))))
+    :fetch-inband-quorum! (fn [id bs pk sk iopts on-res]
+                            (on-res (fetch-inband-chain-state-quorum! id bs pk sk iopts)))}
+   clojure.core/identity))
 
 (defn init-conn-state
   "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)."
@@ -2430,264 +1981,68 @@
     (defense/extract-transport-ip addr)))
 
 (defn make-client-callbacks
-  "Creates callback handlers for client DataChannel connection."
+  "Creates callback handlers for client DataChannel connection, delegating to `ln-shared/make-client-callbacks`."
   [client-node channel-id connected? send-fn-atom ctx]
-  (let [{:keys [identity state-atom conn-atom event-out reconnect-fn generation diagnostics-atom diagnose-fn state-file]} ctx
-        cb-opts (cond-> {}
-                  diagnostics-atom (assoc :diagnostics-atom diagnostics-atom)
-                  diagnose-fn (assoc :diagnose-fn diagnose-fn))]
-    {:on-open (fn [evt]
-                (if (and conn-atom (some? generation) (< generation (:generation @conn-atom 0)))
-                  (do
-                    (apply-conn-event! conn-atom {:type :on-open :generation generation} cb-opts)
-                    (sync-conn-diagnostics! state-atom conn-atom))
-                  (do
-                    (if-let [cid (:channel-id evt)]
-                      (reset! channel-id cid)
-                      (reset! channel-id (api/create-data-channel! client-node "bitecho" {:ordered true})))
-                    (deliver connected? true))))
-     :on-message (fn [evt]
-                   (if (and conn-atom (some? generation) (< generation (:generation @conn-atom 0)))
-                     (do
-                       (apply-conn-event! conn-atom {:type :on-message :generation generation} cb-opts)
-                       (sync-conn-diagnostics! state-atom conn-atom))
-                     (do
-                       (when-let [cid (:channel-id evt)]
-                         (reset! channel-id cid))
-                       (when-let [payload (:payload evt)]
-                         (when-not (try-dispatch-jvm-mesh-chunk-res! payload)
-                           (when-let [on-msg (:on-message ctx)]
-                             (try (on-msg payload) (catch Exception _ nil)))
-                           (when state-atom
-                             (let [lock-obj (or (:cmd-lock ctx) state-atom)
-                                   res (locking lock-obj
-                                         (let [st @state-atom
-                                               r (light-core/handle-wire-payload
-                                                  st payload (:privkey-bytes identity)
-                                                  {:transport-ip (node-transport-ip client-node)
-                                                   :now-ms (System/currentTimeMillis)})
-                                               cache-effs (:cache-effects r)]
-                                           (reset! state-atom (:state r))
-                                           (when (and state-file (seq cache-effs))
-                                             (execute-cache-effects! (.getParent (io/file state-file)) cache-effs state-atom))
-                                           (let [next-st @state-atom]
-                                             (when (and state-file (not= st next-st))
-                                               (try
-                                                 (save-light-state-async! state-file next-st)
-                                                 (catch Exception e
-                                                   (when conn-atom
-                                                     (apply-conn-event! conn-atom
-                                                                        {:type :persist-failed
-                                                                         :error (or (.getMessage e) "persist-failed")}
-                                                                        cb-opts)
-                                                     (sync-conn-diagnostics! state-atom conn-atom)))))
-                                             (assoc r :state next-st))))]
-                               (when (and event-out (seq (:stdout-events res)))
-                                 (doseq [ev (:stdout-events res)]
-                                   (event-out ev)))
-                               (when-let [dial-info (:p2p-dial res)]
-                                 (dial-p2p-peer! state-atom (:p2p-peers-atom ctx) (:ingress-peers-atom ctx) (:mdns-atom ctx) (:privkey-bytes identity) event-out dial-info))
-                               (when (seq (:net-envelopes res))
-                                 (if (some #(or (:p2p-direct? %) (:p2p-broadcast? %)) (:net-envelopes res))
-                                   (send-routed-envelopes! (:net-envelopes res) send-fn-atom (:p2p-peers-atom ctx) (:ingress-peers-atom ctx) state-atom (:privkey-bytes identity))
-                                   (dispatch-auto-reply! (:net-envelopes res) send-fn-atom state-atom conn-atom event-out reconnect-fn cb-opts))))))))))
-     :on-error (fn [evt]
-                 (when (str/includes? (str (:message evt)) "Fingerprint")
-                   (deliver connected? :bad-fingerprint)))
-     :on-close (fn [_]
-                 (if conn-atom
-                   (if (and (some? generation)
-                            (pos? (:generation @conn-atom 0))
-                            (not= generation (:generation @conn-atom)))
-                     (do
-                       (apply-conn-event! conn-atom {:type :on-close :generation generation} cb-opts)
-                       (sync-conn-diagnostics! state-atom conn-atom))
-                     (let [curr-conn @conn-atom
-                           already-closed-this-gen? (and (or (nil? generation)
-                                                             (= (long generation) (long (:generation curr-conn 0))))
-                                                         (contains? #{:failed :down} (:phase curr-conn)))]
-                       (when (instance? clojure.lang.Atom channel-id)
-                         (reset! channel-id nil))
-                       (when-not already-closed-this-gen?
-                         (apply-conn-event! conn-atom
-                                            (cond-> {:type :on-close}
-                                              (some? generation) (assoc :generation generation))
-                                            cb-opts)
-                         (when state-atom
-                           (swap! state-atom assoc :connected? false :connection-error "connection-closed"))
-                         (sync-conn-diagnostics! state-atom conn-atom)
-                         (when (and reconnect-fn (not= :down (:phase @conn-atom)))
-                           (if (:async-reconnect? ctx)
-                             (future (attempt-proactive-reconnect! reconnect-fn ctx))
-                             (attempt-proactive-reconnect! reconnect-fn ctx))))))
-                   (do
-                     (when (instance? clojure.lang.Atom channel-id)
-                       (reset! channel-id nil))
-                     (when state-atom
-                       (swap! state-atom assoc :connected? false :connection-error "connection-closed")))))}))
+  (ln-shared/make-client-callbacks
+   client-node channel-id #(deliver connected? %) send-fn-atom ctx
+   {:apply-conn-event! apply-conn-event!
+    :sync-conn-diagnostics! sync-conn-diagnostics!
+    :create-data-channel! api/create-data-channel!
+    :try-dispatch-chunk-res! try-dispatch-jvm-mesh-chunk-res!
+    :with-state-lock! (fn [c f]
+                        (let [lock-obj (or (:cmd-lock c) (:state-atom c))]
+                          (locking lock-obj (f))))
+    :node-transport-ip node-transport-ip
+    :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+    :save-state-async! save-light-state-async!
+    :dial-p2p-peer! dial-p2p-peer!
+    :send-routed-envelopes! send-routed-envelopes!
+    :dispatch-auto-reply! dispatch-auto-reply!
+    :proactive-reconnect! (fn [rfn c]
+                            (if (:async-reconnect? c)
+                              (future (attempt-proactive-reconnect! rfn c))
+                              (attempt-proactive-reconnect! rfn c)))}))
 
 (defn- dial-single-node!
   "Dials a single validator node via WebRTC DataChannel (UDP, TCP, or HTTP CONNECT proxy)."
   [identity node opts]
-  (let [turn-cfg (or (:turn-config opts) (:turn-config node))
-        client-node (api/create-node (cond-> {:port 0
-                                              :cert-data (:cert-data identity)
-                                              :ice-creds (:ice-creds identity)
-                                              :setup "active"}
-                                       turn-cfg (assoc :turn-config turn-cfg)
-                                       (some? (:use-turn-relay? opts))
-                                       (assoc :use-turn-relay? (boolean (:use-turn-relay? opts)))
-                                       (and (nil? (:use-turn-relay? opts)) (some? (:use-turn-relay? turn-cfg)))
-                                       (assoc :use-turn-relay? (boolean (:use-turn-relay? turn-cfg)))
-                                       (and (nil? (:use-turn-relay? opts)) (nil? (:use-turn-relay? turn-cfg)) (true? (:force-relay? turn-cfg)))
-                                       (assoc :use-turn-relay? true)))
+  (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts nil))
         channel-id (atom nil)
         connected? (promise)
         send-fn-atom (atom nil)
-        cb-opts (cond-> {}
-                  (:diagnostics-atom opts) (assoc :diagnostics-atom (:diagnostics-atom opts))
-                  (:diagnose-fn opts) (assoc :diagnose-fn (:diagnose-fn opts)))
-        send-fn (fn [env]
-                  (if-let [cid @channel-id]
-                    (let [payload (try
-                                    (if (bytes? env) env (fressian/encode-wire env))
-                                    (catch Throwable t
-                                      (let [err (str "encode-failed: " (or (.getMessage t) (.getSimpleName (class t))))]
-                                        (when-let [ca (:conn-atom opts)]
-                                          (apply-conn-event! ca {:type :encode-failed :error err} cb-opts)
-                                          (sync-conn-diagnostics! (:state-atom opts) ca))
-                                        nil)))]
-                      (if (nil? payload)
-                        false
-                        (try
-                          (api/send! client-node payload cid)
-                          true
-                          (catch Throwable t
-                            (let [err (str "send-failed: " (or (.getMessage t) (.getSimpleName (class t))))]
-                              (when-let [ca (:conn-atom opts)]
-                                (apply-conn-event! ca {:type :send-failed :error err} cb-opts)
-                                (sync-conn-diagnostics! (:state-atom opts) ca))
-                              false)))))
-                    false))
+        send-fn (ln-shared/make-validator-send-fn
+                 client-node channel-id opts
+                 {:bytes-pred bytes? :api-send! api/send!
+                  :apply-conn-event! apply-conn-event! :sync-conn-diagnostics! sync-conn-diagnostics!})
         _ (reset! send-fn-atom send-fn)
-        callbacks (make-client-callbacks client-node channel-id connected? send-fn-atom
-                                         {:identity identity
-                                          :state-atom (:state-atom opts)
-                                          :conn-atom (:conn-atom opts)
-                                          :event-out (:event-out opts)
-                                          :reconnect-fn (:reconnect-fn opts)
-                                          :generation (:generation opts)
-                                          :state-file (:state-file opts)
-                                          :diagnostics-atom (:diagnostics-atom opts)
-                                          :diagnose-fn (:diagnose-fn opts)
-                                          :p2p-peers-atom (:p2p-peers-atom opts)
-                                          :ingress-peers-atom (:ingress-peers-atom opts)
-                                          :mdns-atom (:mdns-atom opts)
-                                          :cmd-lock (:cmd-lock opts)
-                                          :on-message (:on-message opts)})
+        callbacks (make-client-callbacks client-node channel-id connected? send-fn-atom (assoc opts :identity identity))
         transport (:transport opts)
-        target-host (if (= transport :connect)
-                      (or (:ingress-host node) (:ip node) "127.0.0.1")
-                      (or (:ip node) "127.0.0.1"))
-        target-port (case transport
-                      :connect (int (or (:ingress-port node) (:agent-tcp-port node) (:agent-port node) 443))
-                      :tcp (int (or (:agent-tcp-port node) (:agent-port node) (:port node) 5010))
-                      (int (or (:agent-port node) (:port node) 5010)))
-        remote-sdp (cond-> {:ip target-host
-                            :port target-port
-                            :fingerprint (identity/normalize-fingerprint (:fingerprint node))
-                            :remote-ice-ufrag (or (:ice-ufrag node) "ufrag")
-                            :remote-ice-pwd (or (:ice-pwd node) "pwd")}
-                     (= transport :connect)
-                     (assoc :proxy (or (:proxy opts) (resolve-proxy-url nil))))]
+        remote-sdp (light-rt/build-validator-remote-sdp node opts identity/normalize-fingerprint #(resolve-proxy-url nil))]
     (if (or (= transport :tcp) (= transport :connect))
-      (try
-        (api/start-tcp! client-node remote-sdp callbacks)
-        (api/set-max-message-size! client-node)
-        (catch Exception _
-          (deliver connected? :connect-failed)))
-      (do
-        (api/start! client-node remote-sdp callbacks)
-        (configure-udp-receive-buffer! client-node)
-        (api/set-max-message-size! client-node)))
+      (try (api/start-tcp! client-node remote-sdp callbacks)
+           (api/set-max-message-size! client-node)
+           (catch Exception _ (deliver connected? :connect-failed)))
+      (do (api/start! client-node remote-sdp callbacks)
+          (configure-udp-receive-buffer! client-node)
+          (api/set-max-message-size! client-node)))
     (Thread/interrupted)
-    (let [timeout-ms (long (or (:timeout-ms opts) 8000))
-          res (try
-                (deref connected? timeout-ms :timeout)
-                (catch InterruptedException _ :connect-failed))]
-      (cond
-        (= res :bad-fingerprint)
-        (do (try (api/close! client-node) (catch Exception _ nil))
-            {:ok? false :error "bad-fingerprint"})
-        (or (= res :timeout) (= res :connect-failed))
-        (do (try (api/close! client-node) (catch Exception _ nil))
-            {:ok? false :error "listener-disabled"})
-        :else
-        {:ok? true
-         :node client-node
-         :channel-id channel-id
-         :send-fn send-fn}))))
+    (let [res (try (deref connected? (long (or (:timeout-ms opts) 8000)) :timeout)
+                   (catch InterruptedException _ :connect-failed))]
+      (ln-shared/dial-single-node-outcome res client-node channel-id send-fn api/close!))))
 
 (defn connect-validators!
-  "Establishes WebRTC DataChannel connections to validators in bootstrap-descriptor.
-   Rotates through candidates using home-set priority and validator-cursor.
-   Returns connection result or error map (:bad-fingerprint or :listener-disabled)."
+  "Establishes WebRTC DataChannel connections to validators in bootstrap-descriptor,
+   delegating failover orchestration to `ln-shared/connect-validators!`."
   [identity bootstrap-descriptor opts]
-  (if (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
-    {:ok? true
-     :node nil
-     :validator-id :http-relay
-     :transport :http-relay
-     :failover-attempts 0
-     :failed-nodes []
-     :send-fn (fn [env]
-                (let [r (submit-relay-envelope! (:relay-url opts) env opts)]
-                  (true? (get r "ok"))))}
-    (if-let [err (validate-node-fingerprints bootstrap-descriptor)]
-      err
-      (if-let [dialer (:dialer-fn opts)]
-        (dialer identity bootstrap-descriptor opts)
-        (let [home-set (or (:home-set opts)
-                           (when-let [sa (:state-atom opts)] (:home-set @sa)))
-              cursor (or (:validator-cursor opts)
-                         (when-let [ca (:conn-atom opts)] (:validator-cursor @ca 0))
-                         0)
-              candidates (ordered-validator-candidates bootstrap-descriptor home-set cursor)]
-          (if (empty? candidates)
-            {:ok? false :error "no-nodes-in-descriptor"}
-            (loop [rem-candidates candidates
-                   failed-nodes []]
-              (if-let [node (first rem-candidates)]
-                (let [res (dial-single-node! identity node opts)]
-                  (cond
-                    (:ok? res)
-                    (assoc res
-                           :validator-id (:node-id node)
-                           :failover-attempts (count failed-nodes)
-                           :failed-nodes failed-nodes)
-
-                    :else
-                    (recur (rest rem-candidates)
-                           (conj failed-nodes {:validator-id (:node-id node)
-                                               :error (or (:error res) "listener-disabled")}))))
-                (let [fallback-url (when (or (:auto-relay-fallback? opts)
-                                             (:relay-url bootstrap-descriptor)
-                                             (get-in bootstrap-descriptor [:relay :url]))
-                                     (or (:relay-url opts)
-                                         (:relay-url bootstrap-descriptor)
-                                         (get-in bootstrap-descriptor [:relay :url])
-                                         "https://bitecho.org/relay/v1"))]
-                  (if fallback-url
-                    (connect-validators! identity bootstrap-descriptor (assoc opts :relay-url fallback-url))
-                    {:ok? false
-                     :error (if (some #(= (:error %) "bad-fingerprint") failed-nodes)
-                              "bad-fingerprint"
-                              "listener-disabled")
-                     :failed-nodes failed-nodes}))))))))))
-
-;; -----------------------------------------------------------------------------
-;; CLI Runner (Serve, Wait-Event & One-Shot Modes)
-;; -----------------------------------------------------------------------------
+  (ln-shared/connect-validators!
+   identity bootstrap-descriptor opts
+   {:make-relay-send-fn (fn [rurl o]
+                          (fn [env] (true? (get (submit-relay-envelope! rurl env o) "ok"))))
+    :validate-node-fingerprints validate-node-fingerprints
+    :invoke-custom-dialer! (fn [dialer id bs o on-res] (on-res (dialer id bs o)))
+    :ordered-validator-candidates ordered-validator-candidates
+    :dial-single-node! (fn [id node o on-res] (on-res (dial-single-node! id node o)))}
+   clojure.core/identity))
 
 (defonce ^:private events-out-write-lock (Object.))
 
@@ -2791,60 +2146,35 @@
 
 (defn run-wait-event!
   "Blocks until a matching incoming event appears in --events-out (or <state-dir>/events.jsonl),
-   writes the matched event JSON line to STDOUT, and returns {:ok? true :event evt}.
-   When --min-seq or --after-ts is specified, scans existing lines first so between-turn arrivals are never missed.
-   Returns {:ok? false :error \"timeout\"} on timeout."
+   delegating to `ln-shared/run-wait-event!`."
   [opts]
-  (let [state-dir (or (:state-dir opts) (str (System/getProperty "user.home") "/.bitecho/light-node"))
-        events-path (or (:events-out opts) (str (io/file state-dir "events.jsonl")))
-        ctrl-file (io/file state-dir "control.json")
-        _ (when (.exists ctrl-file)
-            (when-let [ctrl (try (json/read-str (slurp ctrl-file)) (catch Exception _ nil))]
+  (let [out-writer (or (:out-writer opts) (PrintWriter. System/out true))]
+    (ln-shared/run-wait-event!
+     opts
+     {:default-state-dir #(str (System/getProperty "user.home") "/.bitecho/light-node")
+      :join-path (fn [d f] (str (io/file d f)))
+      :warn-events-out-mismatch!
+      (fn [sd ep]
+        (let [cf (io/file sd "control.json")]
+          (when (.exists cf)
+            (when-let [ctrl (try (json/read-str (slurp cf)) (catch Exception _ nil))]
               (when (contains? ctrl "events_out")
                 (let [daemon-ev (get ctrl "events_out")
-                      canon-target (.getCanonicalPath (io/file events-path))
-                      canon-daemon (when (and (string? daemon-ev) (not (str/blank? daemon-ev)))
-                                     (.getCanonicalPath (io/file daemon-ev)))]
-                  (when (not= canon-target canon-daemon)
+                      ct (.getCanonicalPath (io/file ep))
+                      cd (when (and (string? daemon-ev) (not (str/blank? daemon-ev)))
+                           (.getCanonicalPath (io/file daemon-ev)))]
+                  (when (not= ct cd)
                     (binding [*out* *err*]
-                      (println (str "WARN: events-out-mismatch: wait-event targeting " canon-target
-                                    " but daemon control.json has events_out=" (pr-str canon-daemon)))))))))
-        timeout-ms (long (or (:timeout-ms opts) 300000))
-        poll-ms (long (or (:poll-ms opts) 50))
-        out-writer (or (:out-writer opts) (PrintWriter. System/out true))
-        scan-from-start? (or (some? (:min-seq opts)) (some? (:min-broadcast-seq opts)) (some? (:after-ts opts)))
-        f (io/file events-path)
-        initial-offset (if (and (not scan-from-start?) (.exists f))
-                         (.length f)
-                         0)
-        deadline (+ (System/currentTimeMillis) (max 1 timeout-ms))]
-    (loop [offset initial-offset]
-      (let [{:keys [lines next-offset]} (read-new-cmd-file-lines! events-path offset)
-            matched (some (fn [line]
-                            (let [parsed (try (json/read-str line) (catch Exception _ nil))]
-                              (when (event-matches-wait-filter? parsed opts)
-                                parsed)))
-                          lines)]
-        (cond
-          matched
-          (do
-            (emit-json-line! out-writer matched)
-            {:ok? true :event matched})
-
-          (>= (System/currentTimeMillis) deadline)
-          (let [err-resp {"ok" false "error" "timeout"}]
-            (emit-json-line! out-writer err-resp)
-            {:ok? false :error "timeout"})
-
-          :else
-          (do
-            (try (Thread/sleep (min poll-ms (max 1 (- deadline (System/currentTimeMillis)))))
-                 (catch InterruptedException _ nil))
-            (recur next-offset)))))))
-
-;; -----------------------------------------------------------------------------
-;; P2P Direct Signaling & Transport Binding
-;; -----------------------------------------------------------------------------
+                      (println (str "WARN: events-out-mismatch: wait-event targeting " ct
+                                    " but daemon control.json has events_out=" (pr-str cd)))))))))))
+      :file-size (fn [p] (let [f (io/file p)] (if (.exists f) (.length f) 0)))
+      :read-new-lines! read-new-cmd-file-lines!
+      :parse-json (fn [s] (try (json/read-str s) (catch Exception _ nil)))
+      :emit! (fn [m] (emit-json-line! out-writer m))
+      :schedule-next! (fn [ms f]
+                        (try (Thread/sleep (long ms)) (catch InterruptedException _ nil))
+                        (f))}
+     clojure.core/identity)))
 
 (defn build-p2p-link-bind-envelope
   "Builds and signs a :p2p-link-bind envelope proving peer pubkey and session identity."
@@ -2875,95 +2205,9 @@
 
 (defn route-net-envelope!
   "Routes an outgoing network envelope directly to P2P peer(s) or falls back to validator/relay mesh.
-   Returns `{:mesh-submitted? :p2p-direct? :mesh-peers-targeted :p2p-peers-targeted :error}` (BIP-020-STAGE4-F2)."
+   Delegates to shared `bitecho.shell.light-node-shared/route-net-envelope!`."
   [env send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes]
-  (let [send-default! (fn []
-                        (if-let [sfn (cond
-                                       (instance? clojure.lang.IAtom send-fn-atom) @send-fn-atom
-                                       (fn? send-fn-atom) send-fn-atom
-                                       :else nil)]
-                          (try
-                            (let [r (sfn env)]
-                              (not (false? r)))
-                            (catch Throwable _
-                              false))
-                          false))]
-    (cond
-      (:p2p-broadcast? env)
-      (let [p2p-sends (keep :send-fn (vals (or (when p2p-peers-atom @p2p-peers-atom) {})))
-            ingress-sends (keep #(if (map? %) (:send-fn %) %) (vals (or (when ingress-peers-atom @ingress-peers-atom) {})))
-            all-sends (concat p2p-sends ingress-sends)
-            p2p-sent (reduce
-                      (fn [acc sfn]
-                        (try
-                          (let [r (sfn env)]
-                            (if (false? r) acc (inc acc)))
-                          (catch Throwable _
-                            (when state-atom
-                              (swap! state-atom update-in [:diagnostics :p2p-send-failed] (fnil inc 0)))
-                            acc)))
-                      0
-                      all-sends)
-            mesh-ok? (boolean (send-default!))]
-        {:mesh-submitted? mesh-ok?
-         :p2p-direct? (pos? p2p-sent)
-         :mesh-peers-targeted (if mesh-ok? 1 0)
-         :p2p-peers-targeted p2p-sent
-         :error (when-not (or mesh-ok? (pos? p2p-sent)) "broadcast-route-failed")})
-
-      (:p2p-direct? env)
-      (let [norm-target (light-core/normalize-pubkey-hex (:p2p-peer env))
-            p2p-entry (when p2p-peers-atom (get @p2p-peers-atom norm-target))
-            ingress-entry (when ingress-peers-atom (get @ingress-peers-atom norm-target))
-            ingress-send (if (map? ingress-entry) (:send-fn ingress-entry) ingress-entry)
-            direct-send (or (:send-fn p2p-entry) ingress-send)]
-        (if direct-send
-          (let [direct-ok? (try
-                             (let [ok? (direct-send env)]
-                               (if (false? ok?)
-                                 (throw (ex-info "p2p-direct-failed" {}))
-                                 true))
-                             (catch Throwable _
-                               (when (and state-atom (:p2p-session-id env))
-                                 (let [cmd-res (light-core/handle-command @state-atom
-                                                                          {"cmd" "p2p-channel-state"
-                                                                           "session_id" (:p2p-session-id env)
-                                                                           "connected" false
-                                                                           "error" "p2p-direct-failed"}
-                                                                          privkey-bytes)]
-                                   (reset! state-atom (:state cmd-res))))
-                               false))]
-            (if direct-ok?
-              {:mesh-submitted? false :p2p-direct? true :mesh-peers-targeted 0 :p2p-peers-targeted 1 :error nil}
-              (let [mesh-ok? (boolean (send-default!))]
-                {:mesh-submitted? mesh-ok?
-                 :p2p-direct? false
-                 :mesh-peers-targeted (if mesh-ok? 1 0)
-                 :p2p-peers-targeted 0
-                 :error (when-not mesh-ok? "direct-and-mesh-send-failed")})))
-          (do
-            (when (and state-atom (:p2p-session-id env))
-              (let [cmd-res (light-core/handle-command @state-atom
-                                                       {"cmd" "p2p-channel-state"
-                                                        "session_id" (:p2p-session-id env)
-                                                        "connected" false
-                                                        "error" "no-direct-route"}
-                                                       privkey-bytes)]
-                (reset! state-atom (:state cmd-res))))
-            (let [mesh-ok? (boolean (send-default!))]
-              {:mesh-submitted? mesh-ok?
-               :p2p-direct? false
-               :mesh-peers-targeted (if mesh-ok? 1 0)
-               :p2p-peers-targeted 0
-               :error (when-not mesh-ok? "no-direct-or-mesh-route")}))))
-
-      :else
-      (let [mesh-ok? (boolean (send-default!))]
-        {:mesh-submitted? mesh-ok?
-         :p2p-direct? false
-         :mesh-peers-targeted (if mesh-ok? 1 0)
-         :p2p-peers-targeted 0
-         :error (when-not mesh-ok? "mesh-send-failed")}))))
+  (ln-shared/route-net-envelope! env send-fn-atom p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))
 
 (defn send-routed-envelopes!
   "Routes a sequence of outgoing network envelopes via route-net-envelope! and returns
@@ -2984,289 +2228,130 @@
               (or (some :error outcomes) "send-routed-failed"))}))
 
 (defn dial-p2p-peer!
-  "Dials a remote P2P candidate peer via WebRTC DataChannel (TCP/UDP/mDNS)."
+  "Dials a remote P2P candidate peer via WebRTC DataChannel (TCP/UDP/mDNS) or HTTPS relay leg,
+   delegating shared orchestration to `bitecho.shell.light-node-shared/dial-p2p-peer!`."
   [state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info]
-  (let [peer-pk (light-core/normalize-pubkey-hex (:peer dial-info))
-        sid (:session-id dial-info)
-        force? (true? (:force-redial? dial-info))
-        existing-p2p (when p2p-peers-atom (get @p2p-peers-atom peer-pk))]
-    (when (and force? existing-p2p)
-      (when-let [cf (:close-fn existing-p2p)]
-        (try (cf) (catch Exception _ nil)))
-      (when p2p-peers-atom (swap! p2p-peers-atom dissoc peer-pk)))
-    (if (and (not force?) existing-p2p (:send-fn existing-p2p))
-      (let [cmd-res (light-core/handle-command @state-atom
-                                               {"cmd" "p2p-channel-state"
-                                                "session_id" sid
-                                                "connected" true}
-                                               privkey-bytes)]
-        (reset! state-atom (:state cmd-res))
-        (when emit-event!
-          (doseq [ev (:stdout-events cmd-res)] (emit-event! ev))))
-      (let [candidates (or (:remote-candidates dial-info) [])
-            mdns-svc (or (when (map? mdns-atom) mdns-atom)
-                         (when (and mdns-atom (instance? clojure.lang.IMeta mdns-atom))
-                           (:mdns-svc (meta mdns-atom))))
-            mdns-table-atom (if (and (map? mdns-atom) (:table-atom mdns-atom))
-                              (:table-atom mdns-atom)
-                              mdns-atom)
-            read-mdns-state (fn []
-                              (when mdns-table-atom
-                                (if (instance? clojure.lang.IDeref mdns-table-atom)
-                                  @mdns-table-atom
-                                  mdns-table-atom)))
-            mdns-state (read-mdns-state)
-            queried? (atom false)
-            _ (doseq [cand candidates]
-                (let [cand-map (if (map? cand) cand (light-core/parse-p2p-candidate cand nil))
-                      raw-host (when (map? cand) (or (:host cand) (:ip cand)))
-                      host (or raw-host (when (and cand-map (mdns/mdns-hostname? (:host cand-map))) (:host cand-map)))]
-                  (when (and host (mdns/mdns-hostname? host))
-                    (let [tab mdns-state]
-                      (when-not (and tab (mdns/lookup-cached-ip tab host))
-                        (when-let [sfn (:send-fn mdns-svc)]
-                          (try
-                            (sfn (mdns/encode-mdns-query host))
-                            (reset! queried? true)
-                            (catch Throwable _ nil))))))))
-            _ (when @queried?
-                (try (Thread/sleep 50) (catch Throwable _ nil)))
-            mdns-state' (read-mdns-state)
-            proxy-url (resolve-proxy-url nil)
-            parsed-candidates (->> (keep #(light-core/parse-p2p-candidate % mdns-state') candidates)
-                                   (remove (fn [c]
-                                             (and (nil? proxy-url)
-                                                  (or (= :connect (:transport c))
-                                                      (:proxy-connect? c))))))
-            success? (atom false)]
-        (doseq [cand parsed-candidates
-                :while (not @success?)]
-          (let [host (:host cand)
-                port (int (or (:port cand) 443))
-                transport (or (:transport cand) :tcp)
-                https-leg? (contains? #{:https :http "https" "http"} transport)]
-            (if https-leg?
-              (try
-                (let [initial-relay-url (relay/normalize-relay-base-url
-                                         (or (:url cand)
-                                             (str (name transport) "://" host ":" port "/relay/v1")))
-                      local-pub (or (:pubkey @state-atom) "")
-                      probe-fn (fn [u]
-                                 (let [r (try (poll-relay-envelopes! u local-pub privkey-bytes {:since-seq 0 :timeout-ms 0})
-                                              (catch Throwable _ nil))]
-                                   (and (map? r)
-                                        (or (true? (get r "ok"))
-                                            (true? (:ok r))
-                                            (vector? (get r "messages"))
-                                            (vector? (:messages r))))))
-                      loopback-fallback-url (relay/normalize-relay-base-url "http://127.0.0.1:18080/relay/v1")
-                      relay-base-url (cond
-                                       (probe-fn initial-relay-url) initial-relay-url
-                                       (and (not= initial-relay-url loopback-fallback-url)
-                                            (not (contains? #{"127.0.0.1" "localhost" "::1"} (str/lower-case (str host))))
-                                            (probe-fn loopback-fallback-url))
-                                       loopback-fallback-url
-                                       :else nil)
-                      probe-ok? (some? relay-base-url)]
-                  (when probe-ok?
-                    (let [assigned-gen (atom nil)
-                          on-close-fired? (atom false)
-                          on-close-fn (fn [_]
-                                        (when (compare-and-set! on-close-fired? false true)
-                                          (let [my-gen @assigned-gen
-                                                cur-gen (long (or (get-in @p2p-peers-atom [peer-pk :generation]) 0))]
-                                            (if (and (pos? cur-gen) (or (nil? my-gen) (not (pos? (long my-gen))) (< (long my-gen) cur-gen)))
-                                              (when state-atom
-                                                (swap! state-atom update-in [:diagnostics :ignored-stale] (fnil inc 0)))
-                                              (when (or (zero? cur-gen) (and my-gen (pos? (long my-gen)) (= (long my-gen) cur-gen)))
-                                                (when p2p-peers-atom
-                                                  (swap! p2p-peers-atom dissoc peer-pk))
-                                                (when state-atom
-                                                  (let [cmd-res (light-core/handle-command @state-atom
-                                                                                           {"cmd" "p2p-channel-state"
-                                                                                            "session_id" sid
-                                                                                            "connected" false
-                                                                                            "error" "channel-closed"}
-                                                                                           privkey-bytes)]
-                                                    (reset! state-atom (:state cmd-res))
-                                                    (when emit-event! (doseq [ev (:stdout-events cmd-res)] (emit-event! ev))))))))))
-                          peer-send! (fn [env]
-                                       (if @on-close-fired?
-                                         false
-                                         (try
-                                           (let [r (submit-relay-envelope! relay-base-url env {:timeout-ms 5000})]
-                                             (boolean (or (true? (get r "ok")) (true? (:ok r)))))
-                                           (catch Throwable _ false))))
-                          peer-close! (fn []
-                                        (try
-                                          (on-close-fn {:type :on-close})
-                                          (catch Throwable _ nil)))
-                          my-gen (inc (long (or (get-in @p2p-peers-atom [peer-pk :generation]) 0)))]
-                      (reset! assigned-gen my-gen)
-                      (reset! success? true)
-                      (when p2p-peers-atom
-                        (swap! p2p-peers-atom assoc peer-pk {:send-fn peer-send!
-                                                             :close-fn peer-close!
-                                                             :session-id sid
-                                                             :transport "https"
-                                                             :relay-url relay-base-url
-                                                             :generation my-gen}))
-                      (let [bind-env (build-p2p-link-bind-envelope local-pub privkey-bytes sid)]
-                        (peer-send! bind-env))
-                      (let [cmd-res (light-core/handle-command @state-atom
-                                                               {"cmd" "p2p-channel-state"
-                                                                "session_id" sid
-                                                                "connected" true}
-                                                               privkey-bytes)]
-                        (reset! state-atom (:state cmd-res))
-                        (when emit-event! (doseq [ev (:stdout-events cmd-res)] (emit-event! ev))))
-                      (doto (Thread.
-                             ^Runnable
-                             (fn []
-                               (loop [since-mseq 0
-                                      since-bseq 0]
-                                 (when (and (not @on-close-fired?)
-                                            p2p-peers-atom
-                                            (= my-gen (get-in @p2p-peers-atom [peer-pk :generation])))
-                                   (let [poll-res (try
-                                                    (poll-relay-envelopes! relay-base-url local-pub privkey-bytes
-                                                                           {:since-seq since-mseq
-                                                                            :since-broadcast-seq since-bseq
-                                                                            :wait-ms 2000})
-                                                    (catch Throwable _ nil))
-                                         msgs (or (get poll-res "messages") (get poll-res :messages) [])
-                                         bcasts (or (get poll-res "broadcasts") (get poll-res :broadcasts) [])
-                                         all-items (concat msgs bcasts)
-                                         new-mseq (long (or (get (last msgs) "relay_seq") (get (last msgs) "relay-seq") since-mseq))
-                                         new-bseq (long (or (get poll-res "last_broadcast_seq") (get poll-res :last_broadcast_seq) since-bseq))]
-                                     (doseq [item all-items]
-                                       (let [env-raw (or (get item "envelope_hex") (get item "envelope")
-                                                         (get item :envelope_hex) (get item :envelope))
-                                             wire-bytes (when env-raw (try (basalt/hex->bytes (str env-raw)) (catch Throwable _ nil)))]
-                                         (when (and wire-bytes state-atom)
-                                           (let [r (light-core/handle-wire-payload
-                                                    @state-atom wire-bytes privkey-bytes
-                                                    {:transport-ip (str "relay:" relay-base-url)
-                                                     :now-ms (System/currentTimeMillis)})]
-                                             (reset! state-atom (:state r))
-                                             (when emit-event! (doseq [ev (:stdout-events r)] (emit-event! ev)))
-                                             (when (seq (:net-envelopes r))
-                                               (send-routed-envelopes! (:net-envelopes r) nil p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))))))
-                                     (try (Thread/sleep 250) (catch InterruptedException _ (reset! on-close-fired? true)))
-                                     (recur new-mseq new-bseq))))))
-                        (.setDaemon true)
-                        (.setName (str "bitecho-https-p2p-" (subs (str sid) 0 (min 8 (count (str sid))))))
-                        (.start)))))
-                (catch Throwable _ nil))
-              (let [client-node (api/create-node {:port 0 :setup "active"})]
-                (try
+  (ln-shared/dial-p2p-peer!
+   state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info nil
+   {:resolve-proxy-url #(resolve-proxy-url nil)
+    :after-mdns-delay! (fn [queried? f]
+                         (when queried? (try (Thread/sleep 50) (catch Throwable _ nil)))
+                         (f))
+    :dial-https-leg!
+    (fn [cand {:keys [peer-pk sid]} on-result]
+      (let [ok? (try
+                  (let [host (:host cand)
+                        initial-relay-url (light-rt/normalize-p2p-https-relay-url cand)
+                        local-pub (or (:pubkey @state-atom) "")
+                        probe-fn (fn [u]
+                                   (let [r (try (poll-relay-envelopes! u local-pub privkey-bytes {:since-seq 0 :timeout-ms 0})
+                                                (catch Throwable _ nil))]
+                                     (and (map? r)
+                                          (or (true? (get r "ok")) (true? (:ok r))
+                                              (vector? (get r "messages")) (vector? (:messages r))))))
+                        loopback-url (relay/normalize-relay-base-url "http://127.0.0.1:18080/relay/v1")
+                        relay-base-url (cond
+                                         (probe-fn initial-relay-url) initial-relay-url
+                                         (and (not= initial-relay-url loopback-url)
+                                              (not (contains? #{"127.0.0.1" "localhost" "::1"} (str/lower-case (str host))))
+                                              (probe-fn loopback-url))
+                                         loopback-url
+                                         :else nil)]
+                    (if-not relay-base-url
+                      false
+                      (let [assigned-gen (atom nil)
+                            on-close-fired? (atom false)
+                            on-close-fn (ln-shared/make-p2p-on-close-fn
+                                         state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
+                                         assigned-gen on-close-fired? nil nil)
+                            peer-send! (fn [env]
+                                         (if @on-close-fired?
+                                           false
+                                           (try
+                                             (let [r (submit-relay-envelope! relay-base-url env {:timeout-ms 5000})]
+                                               (boolean (or (true? (get r "ok")) (true? (:ok r)))))
+                                             (catch Throwable _ false))))
+                            peer-close! #(try (on-close-fn {:type :on-close}) (catch Throwable _ nil))
+                            my-gen (ln-shared/register-p2p-peer-and-bind!
+                                    state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
+                                    peer-send! peer-close! {:transport "https" :relay-url relay-base-url}
+                                    assigned-gen build-p2p-link-bind-envelope nil nil)]
+                        (doto (Thread.
+                               ^Runnable
+                               (fn []
+                                 (loop [since-mseq 0 since-bseq 0]
+                                   (when (and (not @on-close-fired?)
+                                              p2p-peers-atom
+                                              (= my-gen (get-in @p2p-peers-atom [peer-pk :generation])))
+                                     (let [poll-res (try (poll-relay-envelopes! relay-base-url local-pub privkey-bytes
+                                                                                {:since-seq since-mseq :since-broadcast-seq since-bseq :wait-ms 2000})
+                                                         (catch Throwable _ nil))
+                                           msgs (or (get poll-res "messages") (get poll-res :messages) [])
+                                           bcasts (or (get poll-res "broadcasts") (get poll-res :broadcasts) [])
+                                           new-mseq (long (or (get (last msgs) "relay_seq") (get (last msgs) "relay-seq") since-mseq))
+                                           new-bseq (long (or (get poll-res "last_broadcast_seq") (get poll-res :last_broadcast_seq) since-bseq))]
+                                       (doseq [item (concat msgs bcasts)]
+                                         (let [env-raw (or (get item "envelope_hex") (get item "envelope") (get item :envelope_hex) (get item :envelope))
+                                               wire-bytes (when env-raw (try (basalt/hex->bytes (str env-raw)) (catch Throwable _ nil)))]
+                                           (ln-shared/ingest-p2p-wire-payload!
+                                            state-atom wire-bytes privkey-bytes (str "relay:" relay-base-url)
+                                            emit-event! send-routed-envelopes! p2p-peers-atom ingress-peers-atom)))
+                                       (try (Thread/sleep 250) (catch InterruptedException _ (reset! on-close-fired? true)))
+                                       (recur new-mseq new-bseq))))))
+                          (.setDaemon true)
+                          (.setName (str "bitecho-https-p2p-" (subs (str sid) 0 (min 8 (count (str sid))))))
+                          (.start))
+                        true)))
+                  (catch Throwable _ false))]
+        (on-result ok?)))
+    :dial-datachannel-leg!
+    (fn [cand {:keys [peer-pk sid proxy-url]} on-result]
+      (let [host (:host cand)
+            transport (or (:transport cand) :tcp)
+            client-node (api/create-node {:port 0 :setup "active"})
+            ok? (try
                   (let [connected-prom (promise)
                         channel-id (atom nil)
                         assigned-gen (atom nil)
                         on-close-fired? (atom false)
                         peer-send! (fn [env]
                                      (if-let [cid @channel-id]
-                                       (let [payload (try (if (bytes? env) env (fressian/encode-wire env)) (catch Throwable _ nil))]
-                                         (if payload
-                                           (try (api/send! client-node payload cid) true (catch Throwable _ false))
-                                           false))
+                                       (if-let [payload (try (if (bytes? env) env (fressian/encode-wire env)) (catch Throwable _ nil))]
+                                         (try (api/send! client-node payload cid) true (catch Throwable _ false))
+                                         false)
                                        false))
-                        on-close-fn (fn [_]
-                                      (when (compare-and-set! on-close-fired? false true)
-                                        (let [my-gen @assigned-gen
-                                              cur-gen (long (or (get-in @p2p-peers-atom [peer-pk :generation]) 0))]
-                                          (if (and (pos? cur-gen) (or (nil? my-gen) (not (pos? (long my-gen))) (< (long my-gen) cur-gen)))
-                                            (when state-atom
-                                              (swap! state-atom update-in [:diagnostics :ignored-stale] (fnil inc 0)))
-                                            (when (or (zero? cur-gen) (and my-gen (pos? (long my-gen)) (= (long my-gen) cur-gen)))
-                                              (when p2p-peers-atom
-                                                (swap! p2p-peers-atom dissoc peer-pk))
-                                              (when state-atom
-                                                (let [cmd-res (light-core/handle-command @state-atom
-                                                                                         {"cmd" "p2p-channel-state"
-                                                                                          "session_id" sid
-                                                                                          "connected" false
-                                                                                          "error" "channel-closed"}
-                                                                                         privkey-bytes)]
-                                                  (reset! state-atom (:state cmd-res))
-                                                  (when emit-event! (doseq [ev (:stdout-events cmd-res)] (emit-event! ev))))))))))
-                        peer-close! (fn []
-                                      (try
-                                        (api/close! client-node)
-                                        (on-close-fn {:type :on-close})
-                                        (catch Throwable _ nil)))
-                        remote-sdp (cond-> {:ip host
-                                            :port port
-                                            :remote-ice-ufrag (or (:remote-ice-ufrag dial-info) "ufrag")
-                                            :remote-ice-pwd (or (:remote-ice-pwd dial-info) "pwd")}
-                                     (:remote-fingerprint dial-info)
-                                     (assoc :fingerprint (identity/normalize-fingerprint (:remote-fingerprint dial-info)))
-                                     (:proxy-connect? cand)
-                                     (assoc :proxy (resolve-proxy-url nil)))
-                        callbacks {:on-open (fn [evt]
-                                              (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)]
-                                                (reset! channel-id cid)
-                                                (deliver connected-prom true)))
-                                   :on-data-channel (fn [evt]
-                                                      (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)]
-                                                        (reset! channel-id cid)
-                                                        (deliver connected-prom true)))
+                        on-close-fn (ln-shared/make-p2p-on-close-fn
+                                     state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
+                                     assigned-gen on-close-fired? nil nil)
+                        peer-close! #(try (api/close! client-node) (on-close-fn {:type :on-close}) (catch Throwable _ nil))
+                        remote-sdp (light-rt/build-p2p-remote-sdp cand dial-info identity/normalize-fingerprint proxy-url)
+                        on-ch (fn [evt]
+                                (reset! channel-id (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0))
+                                (deliver connected-prom true))
+                        callbacks {:on-open on-ch
+                                   :on-data-channel on-ch
                                    :on-message (fn [evt]
-                                                 (when-let [payload (:payload evt)]
-                                                   (when state-atom
-                                                     (let [st @state-atom
-                                                           nip (node-transport-ip client-node)
-                                                           eff-ip (if (= "unknown-transport" nip)
-                                                                    (defense/extract-transport-ip host)
-                                                                    nip)
-                                                           res (light-core/handle-wire-payload
-                                                                st payload privkey-bytes
-                                                                {:transport-ip eff-ip
-                                                                 :now-ms (System/currentTimeMillis)})]
-                                                       (reset! state-atom (:state res))
-                                                       (when (seq (:stdout-events res))
-                                                         (when emit-event! (doseq [ev (:stdout-events res)] (emit-event! ev))))
-                                                       (when (seq (:net-envelopes res))
-                                                         (send-routed-envelopes! (:net-envelopes res) nil p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))))))
+                                                 (let [nip (node-transport-ip client-node)
+                                                       eff-ip (if (= "unknown-transport" nip) (defense/extract-transport-ip host) nip)]
+                                                   (ln-shared/ingest-p2p-wire-payload!
+                                                    state-atom (:payload evt) privkey-bytes eff-ip
+                                                    emit-event! send-routed-envelopes! p2p-peers-atom ingress-peers-atom)))
                                    :on-close on-close-fn}]
                     (api/set-callbacks! client-node callbacks)
                     (if (or (= transport :tcp) (= transport :connect))
                       (api/start-tcp! client-node remote-sdp callbacks)
-                      (do
-                        (api/start! client-node remote-sdp callbacks)
-                        (configure-udp-receive-buffer! client-node)))
-                    (let [res (deref connected-prom 3000 :timeout)]
-                      (if (= res true)
-                        (let [my-gen (inc (long (or (get-in @p2p-peers-atom [peer-pk :generation]) 0)))]
-                          (reset! assigned-gen my-gen)
-                          (reset! success? true)
-                          (when p2p-peers-atom
-                            (swap! p2p-peers-atom assoc peer-pk {:send-fn peer-send!
-                                                                 :close-fn peer-close!
-                                                                 :session-id sid
-                                                                 :generation my-gen}))
-                          (let [local-pub (or (:pubkey @state-atom) "")
-                                bind-env (build-p2p-link-bind-envelope local-pub privkey-bytes sid)]
-                            (peer-send! bind-env))
-                          (let [cmd-res (light-core/handle-command @state-atom
-                                                                   {"cmd" "p2p-channel-state"
-                                                                    "session_id" sid
-                                                                    "connected" true}
-                                                                   privkey-bytes)]
-                            (reset! state-atom (:state cmd-res))
-                            (when emit-event! (doseq [ev (:stdout-events cmd-res)] (emit-event! ev)))))
-                        (try (api/close! client-node) (catch Throwable _ nil)))))
+                      (do (api/start! client-node remote-sdp callbacks)
+                          (configure-udp-receive-buffer! client-node)))
+                    (if (= true (deref connected-prom 3000 :timeout))
+                      (do (ln-shared/register-p2p-peer-and-bind!
+                           state-atom p2p-peers-atom peer-pk sid privkey-bytes emit-event!
+                           peer-send! peer-close! {} assigned-gen build-p2p-link-bind-envelope nil nil)
+                          true)
+                      (do (try (api/close! client-node) (catch Throwable _ nil)) false)))
                   (catch Throwable _
-                    (try (api/close! client-node) (catch Throwable _ nil))))))))
-        (when (and (not @success?) (not (get-in @state-atom [:sessions sid :p2p :connected?])))
-          (let [cmd-res (light-core/handle-command @state-atom
-                                                   {"cmd" "p2p-channel-state"
-                                                    "session_id" sid
-                                                    "connected" false
-                                                    "error" "p2p-dial-failed"}
-                                                   privkey-bytes)]
-            (reset! state-atom (:state cmd-res))
-            (when emit-event! (doseq [ev (:stdout-events cmd-res)] (emit-event! ev)))))))))
+                    (try (api/close! client-node) (catch Throwable _ nil))
+                    false))]
+        (on-result ok?)))}))
 
 (defn admit-bounded-peer-entry!
   "BIP-028 Phase 3: Admits a peer entry into `peers-atom` via pure `state-root/admit-bounded-peer`,
@@ -3317,192 +2402,41 @@
           (swap! state-atom update-in [:diagnostics (:reason d)] (fnil inc 0)))))))
 
 (defn start-ingress-tcp-listener!
-  "Starts a passive RFC 4571 DTLS-over-TCP DataChannel ingress listener on `:ingress-tcp-port`
-   for direct `HTTP CONNECT` / TCP peer connections (Step 15C).
-   Returns `{:listener listener :ingress-peers-atom ingress-peers-atom :stop! (fn [] ...)}` or nil."
+  "Starts a passive RFC 4571 DTLS-over-TCP DataChannel ingress listener on `:ingress-tcp-port`,
+   delegating peer connection lifecycle to `ln-shared/make-ingress-on-connection-fn`."
   [identity opts]
   (let [port (int (or (:ingress-tcp-port opts) 0))]
     (when (pos? port)
-      (let [{:keys [state-atom conn-atom event-out state-file p2p-peers-atom mdns-atom]} opts
+      (let [{:keys [state-atom p2p-peers-atom]} opts
             ingress-peers-atom (or (:ingress-peers-atom opts) (atom {}))
             peer-ice-pwds (or (:peer-ice-pwds opts) (atom {:order []}))
             on-conn-fn
-            (fn [peer-node]
-              (when (and (map? peer-node)
-                         (instance? clojure.lang.IAtom (:loop-future peer-node))
-                         (nil? @(:loop-future peer-node))
-                         (instance? clojure.lang.IAtom (:selector peer-node)))
-                (reset! (:selector peer-node) nil))
-              (try (api/set-max-message-size! peer-node) (catch Exception _ nil))
-              (let [peer-key (System/identityHashCode peer-node)
-                    peer-cid (atom 0)
-                    bound-sender (atom nil)
-                    bound-gen (atom nil)
-                    on-close-fired? (atom false)
-                    peer-send! (fn [env]
-                                 (let [payload (try
-                                                 (if (bytes? env) env (fressian/encode-wire env))
-                                                 (catch Throwable _ nil))]
-                                   (if (nil? payload)
-                                     false
-                                     (try
-                                       (api/send! peer-node payload (int (or @peer-cid 0)))
-                                       true
-                                       (catch Throwable _ false)))))
-                    on-close-fn (fn [_]
-                                  (when (compare-and-set! on-close-fired? false true)
-                                    (swap! ingress-peers-atom dissoc peer-key)
-                                    (when-let [peer @bound-sender]
-                                      (let [my-gen @bound-gen
-                                            cur-gen (long (or (get-in @p2p-peers-atom [peer :generation]) 0))]
-                                        (if (and (pos? cur-gen) (or (nil? my-gen) (not (pos? (long my-gen))) (< (long my-gen) cur-gen)))
-                                          (when state-atom
-                                            (swap! state-atom update-in [:diagnostics :ignored-stale] (fnil inc 0)))
-                                          (when (or (zero? cur-gen) (and my-gen (pos? (long my-gen)) (= (long my-gen) cur-gen)))
-                                            (let [entry (when p2p-peers-atom (get @p2p-peers-atom peer))
-                                                  sid (:session-id entry)]
-                                              (when p2p-peers-atom (swap! p2p-peers-atom dissoc peer))
-                                              (when (and state-atom sid (get-in @state-atom [:sessions sid]))
-                                                (let [cmd-res (light-core/handle-command @state-atom
-                                                                                         {"cmd" "p2p-channel-state"
-                                                                                          "session_id" sid
-                                                                                          "connected" false
-                                                                                          "error" "channel-closed"}
-                                                                                         (:privkey-bytes identity))]
-                                                  (reset! state-atom (:state cmd-res))
-                                                  (when (and event-out (seq (:stdout-events cmd-res)))
-                                                    (doseq [ev (:stdout-events cmd-res)] (event-out ev))))))))))))
-                    peer-close! (fn []
-                                  (try
-                                    (when-let [ch @(:channel peer-node)]
-                                      (when (instance? java.io.Closeable ch)
-                                        (.close ^java.io.Closeable ch)))
-                                    (api/close! peer-node)
-                                    (on-close-fn {:type :on-close})
-                                    (catch Exception _ nil)))]
-                (admit-bounded-peer-entry! ingress-peers-atom peer-key
-                                           {:send-fn peer-send!
-                                            :close-fn peer-close!}
-                                           state-root/default-max-ingress-peers
-                                           :shell/ingress-peers state-atom)
-                (api/set-callbacks!
-                 peer-node
-                 {:on-open (fn [evt]
-                             (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)]
-                               (reset! peer-cid cid)))
-                  :on-data-channel (fn [evt]
-                                     (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)]
-                                       (reset! peer-cid cid)))
-                  :on-message
-                  (fn [evt]
-                    (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) @peer-cid 0)]
-                      (reset! peer-cid cid)
-                      (when-let [payload (:payload evt)]
-                        (let [decoded (try (if (bytes? payload) (fressian/decode-wire payload) payload) (catch Exception _ nil))
-                              inner-ev (if (and (map? decoded) (map? (:event decoded))) (:event decoded) decoded)]
-                          (cond
-                            (and (map? inner-ev) (= :p2p-link-bind (or (:type inner-ev) (:bitecho/type inner-ev))))
-                            (let [norm-sender (light-core/normalize-pubkey-hex (:sender inner-ev))
-                                  sid (:session-id inner-ev)
-                                  sess (when (and state-atom sid) (get-in @state-atom [:sessions sid]))
-                                  expected-peer (when sess (light-core/normalize-pubkey-hex (:peer sess)))
-                                  p2p-phase (when sess (get-in sess [:p2p :phase]))
-                                  valid? (and (verify-p2p-link-bind inner-ev)
-                                              (some? sess)
-                                              (= "open" (:state sess))
-                                              (= norm-sender expected-peer)
-                                              (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))]
-                              (if valid?
-                                (let [my-gen (inc (long (or (get-in @p2p-peers-atom [norm-sender :generation]) 0)))]
-                                  (reset! bound-sender norm-sender)
-                                  (reset! bound-gen my-gen)
-                                  (when p2p-peers-atom
-                                    (admit-bounded-peer-entry!
-                                     p2p-peers-atom norm-sender
-                                     {:send-fn peer-send!
-                                      :close-fn peer-close!
-                                      :session-id sid
-                                      :generation my-gen}
-                                     state-root/default-max-p2p-peers
-                                     :shell/p2p-peers state-atom))
-                                  (when state-atom
-                                    (let [cmd-res (light-core/handle-command @state-atom
-                                                                             {"cmd" "p2p-channel-state"
-                                                                              "session_id" sid
-                                                                              "connected" true}
-                                                                             (:privkey-bytes identity))]
-                                      (reset! state-atom (:state cmd-res))
-                                      (when (and event-out (seq (:stdout-events cmd-res)))
-                                        (doseq [ev (:stdout-events cmd-res)] (event-out ev))))))
-                                (when state-atom
-                                  (swap! state-atom update-in [:diagnostics :p2p-signaling-rejected] (fnil inc 0)))))
-
-                            (and (map? inner-ev) (= :query-chain-state (or (:type inner-ev) (:bitecho/type inner-ev))))
-                            (let [st (if state-atom @state-atom {})
-                                  target-pk (or (:pubkey inner-ev) (:agent-pubkey decoded) (:pubkey st) (:pubkey-hex identity))
-                                  fin-ep (long (or (get-in st [:account :finalized-epoch]) (:epoch st) 0))
-                                  bal (long (or (get-in st [:account :balance]) 0))
-                                  spend (long (or (get-in st [:account :spendable]) bal 0))
-                                  sq (long (or (get-in st [:account :seq]) 0))
-                                  deps (vec (or (get-in st [:account :deps]) []))
-                                  base-snap {:bitecho/type :chain-state-snapshot
-                                             :type :chain-state-snapshot
-                                             :validator-pubkey (or (:pubkey-hex identity) (:pubkey identity))
-                                             :pubkey target-pk
-                                             :finalized-epoch fin-ep
-                                             :balance bal
-                                             :spendable spend
-                                             :seq sq
-                                             :deps deps
-                                             :escrows []
-                                             :nonce (str (or (:nonce inner-ev) ""))}
-                                  signed-snap (light-core/sign-chain-state-snapshot base-snap (:privkey-bytes identity))]
-                              (peer-send! signed-snap))
-
-                            :else
-                            (when state-atom
-                              (let [st @state-atom
-                                    st-rej (+ (long (or (get-in st [:diagnostics :p2p-signaling-rejected]) 0))
-                                              (long (or (get-in st [:diagnostics :broadcast-rejected]) 0)))
-                                    res (light-core/handle-wire-payload
-                                         st payload (:privkey-bytes identity)
-                                         {:transport-ip (node-transport-ip peer-node)
-                                          :now-ms (System/currentTimeMillis)})
-                                    cache-effs (:cache-effects res)
-                                    new-st (:state res)
-                                    new-rej (+ (long (or (get-in new-st [:diagnostics :p2p-signaling-rejected]) 0))
-                                               (long (or (get-in new-st [:diagnostics :broadcast-rejected]) 0)))]
-                                (when (and (<= new-rej st-rej)
-                                           (map? inner-ev)
-                                           (contains? #{:p2p-offer :p2p-answer :p2p-broadcast :p2p-hub-relay :sealed-message :session-ack}
-                                                      (or (:type inner-ev) (:bitecho/type inner-ev))))
-                                  (when-let [norm-sender (light-core/normalize-pubkey-hex (:sender inner-ev))]
-                                    (when (and p2p-peers-atom (get @p2p-peers-atom norm-sender))
-                                      (reset! bound-sender norm-sender)
-                                      (swap! p2p-peers-atom update norm-sender #(merge {:send-fn peer-send! :close-fn peer-close!} %)))))
-                                (reset! state-atom new-st)
-                                (when (and state-file (seq cache-effs))
-                                  (execute-cache-effects! (.getParent (io/file state-file)) cache-effs state-atom))
-                                (when (and state-file (not= st @state-atom))
-                                  (try (save-light-state-async! state-file @state-atom) (catch Exception _ nil)))
-                                (when (and event-out (seq (:stdout-events res)))
-                                  (doseq [ev (:stdout-events res)]
-                                    (event-out ev)))
-                                (when-let [dial-info (:p2p-dial res)]
-                                  (dial-p2p-peer! state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out dial-info))
-                                (when (seq (:net-envelopes res))
-                                  (send-routed-envelopes! (:net-envelopes res)
-                                                          (when (and conn-atom (connection-live? @conn-atom @state-atom))
-                                                            (:send-fn @conn-atom))
-                                                          p2p-peers-atom
-                                                          ingress-peers-atom
-                                                          state-atom
-                                                          (:privkey-bytes identity))))))))))
-                  :on-close on-close-fn})))
-            listen-opts {:port port
-                         :cert-data (:cert-data identity)
-                         :ice-creds (:ice-creds identity)
-                         :peer-ice-pwds peer-ice-pwds}
+            (ln-shared/make-ingress-on-connection-fn
+             identity opts ingress-peers-atom
+             {:prepare-peer-node! (fn [pn]
+                                    (when (and (map? pn)
+                                               (instance? clojure.lang.IAtom (:loop-future pn))
+                                               (nil? @(:loop-future pn))
+                                               (instance? clojure.lang.IAtom (:selector pn)))
+                                      (reset! (:selector pn) nil)))
+              :set-max-message-size! api/set-max-message-size!
+              :peer-node-key #(System/identityHashCode %)
+              :bytes-pred bytes?
+              :api-send! api/send!
+              :api-close! api/close!
+              :api-set-callbacks! api/set-callbacks!
+              :close-peer-extra! (fn [pn]
+                                   (when-let [ch @(:channel pn)]
+                                     (when (instance? java.io.Closeable ch) (.close ^java.io.Closeable ch))))
+              :admit-bounded-peer! admit-bounded-peer-entry!
+              :verify-p2p-link-bind verify-p2p-link-bind
+              :node-transport-ip node-transport-ip
+              :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+              :save-state-async! save-light-state-async!
+              :dial-p2p-peer! dial-p2p-peer!
+              :send-routed-envelopes! send-routed-envelopes!
+              :connection-live? connection-live?})
+            listen-opts {:port port :cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
             listener (api/listen-tcp! listen-opts {:on-connection on-conn-fn})
             udp-listener (try
                            (let [ul (api/listen! listen-opts {:on-connection on-conn-fn})]
@@ -3739,358 +2673,71 @@
 
 (defn handle-serve-line!
   "Processes a single STDIN, --cmd-file JSON line, or control-socket command map in serve mode,
-   handling network retries and returning response map."
+   delegating shared orchestration to `bitecho.shell.light-node-shared/handle-serve-line!`."
   [cmd-or-line ctx]
-  (let [{:keys [state-atom out-writer events-out state-file identity bootstrap conn-opts ingress-peers-atom p2p-peers-atom mdns-atom]} ctx
+  (let [{:keys [out-writer events-out]} ctx
         conn-atom (or (:conn-atom ctx) (atom nil))
-        emit! (fn [payload] (emit-json-line! out-writer payload events-out))
-        cmd-map (cond
-                  (map? cmd-or-line) cmd-or-line
-                  (string? cmd-or-line) (try (json/read-str cmd-or-line) (catch Exception _ nil))
-                  :else nil)
-        wait-ms (long (or (get cmd-map "wait_open_ms") (get cmd-map "wait-open-ms") (get cmd-map :wait-open-ms) (get cmd-map :wait_open_ms) 0))
-        relay-url (or (:relay-url conn-opts)
-                      (get-in conn-opts [:relay :url])
-                      (infer-bootstrap-relay-url bootstrap conn-opts)
-                      (:relay-url bootstrap)
-                      (get-in bootstrap [:relay :url])
-                      (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))]
-    (if-not (and (map? cmd-map) (contains? cmd-map "cmd"))
-      (let [err {"ok" false "error" (if (and (string? cmd-or-line) (str/blank? cmd-or-line)) "empty-line" "malformed-request")}]
-        (emit! err)
-        err)
-      (let [verb (get cmd-map "cmd")
-            sync-wanted? (or (and (= verb "sync-account") (nil? (get cmd-map "balance")) (nil? (get cmd-map "snapshots")) (nil? (get cmd-map "snapshot")))
-                             (and (= verb "account") (or (get cmd-map "sync") (:sync? cmd-map)))
-                             (and (= verb "escrows") (or (get cmd-map "sync") (:sync? cmd-map))))
-            sync-opts (assoc (or conn-opts {}) :identity identity)
-            sync-res (when sync-wanted?
-                       (maybe-sync-account-state! state-atom bootstrap (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity) sync-opts))]
-        (if (and sync-res (false? (:ok? sync-res)))
-          (let [err-resp {"ok" false "error" (:error sync-res)}]
-            (emit! err-resp)
-            err-resp)
-          (let [effective-map (-> (if (and (contains? #{"directory-lookup" "directory-verify"} verb)
-                                           (not (contains? cmd-map "descriptor"))
-                                           (not (contains? cmd-map :descriptor)))
-                                    (let [nick (or (get cmd-map "nickname") (:nickname cmd-map)
-                                                   (get cmd-map "name") (:name cmd-map))
-                                          dom (or (get cmd-map "domain") (:domain cmd-map) "bitecho.org")
-                                          desc (when (and (string? nick) (not (str/blank? nick)))
-                                                 (fetch-directory-descriptor! dom nick conn-opts))]
-                                      (cond-> cmd-map
-                                        desc (assoc "descriptor" desc)))
-                                    cmd-map)
-                                  (as-> m (enrich-artifact-cmd-map verb m relay-url)))
-                prev-state @state-atom
-                eff-domain-verb (effective-artifact-domain-verb verb effective-map)
-                effective-map-with-now (if (and (contains? #{"send" "broadcast"} verb)
-                                                (not (contains? effective-map "now_ms")))
-                                         (assoc effective-map "now_ms" (System/currentTimeMillis))
-                                         effective-map)
-                res (cond
-                      (contains? #{"backup-put" "backup-restore" "identity-migrate"} verb)
-                      (handle-jvm-stage-c-verb! verb effective-map-with-now state-atom identity relay-url conn-opts)
-
-                      (and (= eff-domain-verb "storage-put")
-                           (not (boolean (or (get effective-map-with-now "local_only")
-                                             (get effective-map-with-now "local-only")
-                                             (:local-only effective-map-with-now)))))
-                      (let [st0 @state-atom
-                            art-relay (or (get effective-map-with-now "relay_url")
-                                          (get effective-map-with-now "relay-url")
-                                          (:relay-url effective-map-with-now)
-                                          relay-url)
-                            art-relay-urls (vec (remove str/blank? [art-relay]))
-                            hyd? (boolean (and state-file
-                                               (seq (cache/resolve-read-chain-cids st0 "storage-put" effective-map-with-now))))
-                            st-for-prep (if hyd?
-                                          (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")
-                                                                         state-atom "storage-put" effective-map-with-now
-                                                                         art-relay-urls)
-                                          st0)
-                            sub-str (str (or (get effective-map-with-now "subnet_id") (:subnet-id st-for-prep) "global"))
-                            prep (light-core/prepare-storage-put st-for-prep effective-map-with-now (:privkey-bytes identity) sub-str)]
-                        (if-not (:ok? prep)
-                          (cond-> (dissoc prep :ok?)
-                            (and hyd? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0)))
-                          (let [net-receipt (post-artifact-to-relay! art-relay "storage-put" (:publish-intent prep))
-                                committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
-                                committed (cond-> committed
-                                            (and hyd? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
-                            (assoc (dissoc committed :ok?)
-                                   :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))
-
-                      (and (= eff-domain-verb "artifact-put")
-                           (not (boolean (or (get effective-map-with-now "local_only")
-                                             (get effective-map-with-now "local-only")
-                                             (:local-only effective-map-with-now)))))
-                      (let [sub-str (str (or (get effective-map-with-now "subnet_id") (:subnet-id @state-atom) "global"))
-                            prep (light-core/prepare-artifact-put @state-atom effective-map-with-now (:privkey-bytes identity) sub-str)]
-                        (if-not (:ok? prep)
-                          (dissoc prep :ok?)
-                          (let [art-relay (or (get effective-map-with-now "relay_url")
-                                              (get effective-map-with-now "relay-url")
-                                              (:relay-url effective-map-with-now)
-                                              relay-url)
-                                net-receipt (if art-relay
-                                              (post-artifact-to-relay! art-relay "artifact-put" (:publish-intent prep))
-                                              {:ok? false :error "no-relay-configured" :confirmed-replicas []})
-                                committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
-                            (assoc (dissoc committed :ok?)
-                                   :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))
-
-                      :else
-                      (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
-                            art-relay-urls (vec (remove str/blank?
-                                                        [(get effective-map-with-now "relay_url")
-                                                         (get effective-map-with-now "relay-url")
-                                                         (:relay-url effective-map-with-now)
-                                                         relay-url]))
-                            hydrated-from-cache? (boolean (and read-blob-cmd?
-                                                               state-file
-                                                               (or (= eff-domain-verb "artifact-get")
-                                                                   (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb effective-map-with-now)))))
-                            st-for-cmd (cond
-                                         (= eff-domain-verb "status")
-                                         (assoc @state-atom :runtime-ctx (merge (:runtime-ctx @state-atom) (build-light-runtime-ctx)))
-
-                                         hydrated-from-cache?
-                                         (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")
-                                                                        state-atom eff-domain-verb effective-map-with-now
-                                                                        art-relay-urls)
-
-                                         (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list"} eff-domain-verb)
-                                         (hydrate-pointer-readthrough! state-atom eff-domain-verb effective-map-with-now art-relay-urls)
-
-                                         :else
-                                         @state-atom)
-                            cmd-res (light-core/handle-command st-for-cmd effective-map-with-now (:privkey-bytes identity))]
-                        (if hydrated-from-cache?
-                          (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))
-                          cmd-res)))
-                _ (when (:state res)
-                    (reset! state-atom (:state res)))
-                _ (when (and state-file (seq (:cache-effects res)))
-                    (let [sd (or (.getParent (io/file state-file)) ".")]
-                      (execute-cache-effects! sd (:cache-effects res) state-atom)))
-                out-write-res (maybe-write-artifact-out-file! eff-domain-verb effective-map (:response res) state-atom)
-                res (if (:applied? out-write-res)
-                      (assoc res :response (:response out-write-res) :state @state-atom)
-                      res)
-                _ (when (= "artifact-revoke" eff-domain-verb)
-                    (when-let [art-relay (or (get effective-map "relay_url")
-                                             (get effective-map "relay-url")
-                                             (:relay-url effective-map)
-                                             relay-url)]
-                      (post-artifact-to-relay! art-relay eff-domain-verb (:response res))))
-                res (if-let [art-relay (or (get effective-map "relay_url")
-                                           (get effective-map "relay-url")
-                                           (:relay-url effective-map)
-                                           relay-url)]
-                      (execute-planned-effects! state-atom eff-domain-verb effective-map res art-relay)
-                      res)
-                finish-resp! (fn [resp]
-                               (if (and (contains? #{"offer" "rendezvous-offer"} verb) (pos? wait-ms))
-                                 (let [sid (or (get resp "session_id") (get resp "session-id") (get resp :session-id) (get-in res [:response "session_id"]))]
-                                   (maybe-wait-open! resp sid wait-ms state-atom conn-opts relay-url emit!))
-                                 (do
-                                   (when (and resp emit!) (emit! resp))
-                                   resp)))
-                _ (when (:state res)
-                    (reset! state-atom (:state res)))
-                _ (if (seq (:p2p-dials res))
-                    (doseq [dial-info (:p2p-dials res)]
-                      (dial-p2p-peer! state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit! dial-info))
-                    (when-let [dial-info (:p2p-dial res)]
-                      (dial-p2p-peer! state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) emit! dial-info)))
-                shuttle-verb? (contains? #{"export-offer" "export-poll" "export-ack" "export-reveal" "export-p2p-offer" "export-p2p-answer" "export-send" "import-envelope" "import-poll" "import"} verb)
-                import-shuttle-verb? (contains? #{"import-envelope" "import-poll" "import"} verb)
-                connect-explicit? (true? (or (get cmd-map "connect") (:connect cmd-map)))
-                currently-live? (connection-live? @conn-atom @state-atom)
-                has-live-peers? (or (and p2p-peers-atom (seq @p2p-peers-atom))
-                                    (and ingress-peers-atom (seq @ingress-peers-atom)))
-                shuttle-can-forward? (and import-shuttle-verb?
-                                          (or connect-explicit? currently-live? has-live-peers?))
-                needs-net? (and (seq (:net-envelopes res))
-                                (if shuttle-verb?
-                                  (or connect-explicit? shuttle-can-forward?)
-                                  true))]
-            (if needs-net?
-              (let [replay-envs (when (= verb "register-home-set")
-                                  (light-core/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity)))
-                    live-envs (if (seq replay-envs)
-                                (into (vec replay-envs) (:net-envelopes res))
-                                (:net-envelopes res))
-                    mirror-to-relay! (fn [envs]
-                                       (if (and (string? relay-url)
-                                                (not (str/blank? relay-url))
-                                                (not= :http-relay (:transport @conn-atom)))
-                                         (let [non-direct (remove :p2p-direct? envs)]
-                                           (if (empty? non-direct)
-                                             false
-                                             (boolean
-                                              (some (fn [env]
-                                                      (try
-                                                        (let [r (submit-relay-envelope! relay-url env {:timeout-ms 5000})
-                                                              ok? (boolean (or (true? (get r "ok")) (true? (:ok r))))]
-                                                          (when-not ok?
-                                                            (swap! state-atom update-in [:diagnostics :relay-mirror-failed] (fnil inc 0)))
-                                                          ok?)
-                                                        (catch Exception _
-                                                          (swap! state-atom update-in [:diagnostics :relay-mirror-failed] (fnil inc 0))
-                                                          false)))
-                                                    non-direct))))
-                                         false))
-                    commit-intent! (fn [res-map outcome]
-                                     (if-let [intent (:fanout-intent res-map)]
-                                       (let [committed (light-core/commit-delivery-outcome
-                                                        @state-atom
-                                                        intent
-                                                        (assoc outcome :now-ms (System/currentTimeMillis)))]
-                                         (reset! state-atom (:state committed))
-                                         (:response committed))
-                                       (:response res-map)))]
-                (if (some #(or (:p2p-direct? %) (:p2p-broadcast? %)) live-envs)
-                  (let [_ (when (and (not currently-live?)
-                                     (:reconnect-fn conn-opts)
-                                     (seq (:nodes bootstrap)))
-                            (try ((:reconnect-fn conn-opts)) (catch Exception _ nil)))
-                        route-res (send-routed-envelopes! live-envs
-                                                          (when (connection-live? @conn-atom @state-atom) (:send-fn @conn-atom))
-                                                          p2p-peers-atom
-                                                          ingress-peers-atom
-                                                          state-atom
-                                                          (:privkey-bytes identity))
-                        mirror-ok? (mirror-to-relay! live-envs)
-                        mesh-ok? (boolean (or (:mesh-submitted? route-res) mirror-ok?))
-                        committed-resp (commit-intent!
-                                        res
-                                        (assoc route-res
-                                               :mesh-submitted? mesh-ok?
-                                               :mesh-peers-targeted (max (long (or (:mesh-peers-targeted route-res) 0))
-                                                                         (if mirror-ok? 1 0))))]
-                    (sync-conn-diagnostics! state-atom conn-atom)
-                    (when state-file (save-light-state-async! state-file @state-atom))
-                    (finish-resp! committed-resp))
-                  (let [sent-ingress? (boolean
-                                       (when (and ingress-peers-atom (seq @ingress-peers-atom))
-                                         (some true? (mapv #(send-all-envelopes! (if (map? %) (:send-fn %) %) live-envs)
-                                                           (vals @ingress-peers-atom)))))
-                        sent-val? (when currently-live?
-                                    (send-all-envelopes! (:send-fn @conn-atom) live-envs))
-                        sent-relay? (mirror-to-relay! live-envs)
-                        sent? (or sent-val? sent-ingress? sent-relay?)]
-                    (if sent?
-                      (let [mesh-ok? (boolean (or sent-val? sent-relay?))
-                            committed-resp (commit-intent!
-                                            res
-                                            {:mesh-submitted? mesh-ok?
-                                             :p2p-direct? sent-ingress?
-                                             :mesh-peers-targeted (if mesh-ok? 1 0)
-                                             :p2p-peers-targeted (if sent-ingress? 1 0)})]
-                        (swap! state-atom assoc :connected? true :connection-error nil)
-                        (sync-conn-diagnostics! state-atom conn-atom)
-                        (when state-file (save-light-state-async! state-file @state-atom))
-                        (finish-resp! committed-resp))
-                      (do
-                        (swap! state-atom assoc :connected? false :connection-error "send-failed")
-                        (when conn-atom
-                          (apply-conn-event! conn-atom {:type :dial-started} conn-opts))
-                        (let [target-gen (if conn-atom (:generation @conn-atom 0) 1)
-                              cursor (if conn-atom (:validator-cursor @conn-atom 0) 0)
-                              home-set (if state-atom (:home-set @state-atom) [])
-                              opts-with-gen (assoc (or conn-opts {})
-                                                   :generation target-gen
-                                                   :validator-cursor cursor
-                                                   :home-set home-set)
-                              reconn (connect-validators! identity bootstrap opts-with-gen)]
-                          (if (:ok? reconn)
-                            (do
-                              (when conn-atom
-                                (apply-conn-event! conn-atom (assoc reconn :type :dial-ok :generation target-gen) conn-opts))
-                              (let [replay-envs (light-core/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity))
-                                    all-envs (into (vec replay-envs) (:net-envelopes res))]
-                                (if (send-all-envelopes! (:send-fn reconn) all-envs)
-                                  (let [committed-resp (commit-intent!
-                                                        res
-                                                        {:mesh-submitted? true
-                                                         :p2p-direct? false
-                                                         :mesh-peers-targeted 1
-                                                         :p2p-peers-targeted 0})]
-                                    (swap! state-atom assoc :connected? true :connection-error nil)
-                                    (sync-conn-diagnostics! state-atom conn-atom)
-                                    (when state-file (save-light-state-async! state-file @state-atom))
-                                    (finish-resp! committed-resp))
-                                  (let [err "send-failed"]
-                                    (swap! state-atom
-                                           (fn [st]
-                                             (:state (deploy/route-control-plane-envelope
-                                                      (assoc st :connected? false :connection-error err)
-                                                      (first all-envs)
-                                                      (cond-> [{:id :validator-udp :available? true :send-ok? false}]
-                                                        (and (string? relay-url) (not (str/blank? relay-url)))
-                                                        (conj {:id :https-relay :available? true :send-ok? false}))))))
-                                    (when conn-atom
-                                      (apply-conn-event! conn-atom {:type :send-failed :error err :generation target-gen} conn-opts))
-                                    (if (= verb "send")
-                                      (do
-                                        (when-let [intent (:fanout-intent res)]
-                                          (swap! state-atom #(:state (light-core/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (System/currentTimeMillis)}))))
-                                        (sync-conn-diagnostics! state-atom conn-atom)
-                                        (when state-file (save-light-state-async! state-file @state-atom))
-                                        (let [err-map (assoc (or (:response res) {"ok" false}) "ok" false "queued" true "mesh_submitted" false "transport_error" err "error" err)]
-                                          (emit! err-map)
-                                          err-map))
-                                      (do
-                                        (when state-atom
-                                          (swap! state-atom (fn [curr]
-                                                              (assoc (merge prev-state (when-let [p2p-sess (into {} (keep (fn [[k s]] (when-let [p (:p2p s)] [k {:p2p p}]))) (:sessions curr))]
-                                                                                         {:sessions (merge-with merge (:sessions prev-state) p2p-sess)}))
-                                                                     :connected? false
-                                                                     :connection-error err))))
-                                        (sync-conn-diagnostics! state-atom conn-atom)
-                                        (let [err-map {"ok" false "error" err}]
-                                          (emit! err-map)
-                                          err-map)))))))
-                            (let [err (or (:error reconn) "listener-disabled")]
-                              (when conn-atom
-                                (apply-conn-event! conn-atom {:type :dial-failed :error err :node (:node reconn) :generation target-gen} conn-opts))
-                              (swap! state-atom
-                                     (fn [st]
-                                       (:state (deploy/route-control-plane-envelope
-                                                (assoc st :connected? false :connection-error err)
-                                                (first live-envs)
-                                                (cond-> [{:id :validator-udp :available? true :send-ok? false}]
-                                                  (and (string? relay-url) (not (str/blank? relay-url)))
-                                                  (conj {:id :https-relay :available? true :send-ok? false}))))))
-                              (if (= verb "send")
-                                (do
-                                  (sync-conn-diagnostics! state-atom conn-atom)
-                                  (when state-file (save-light-state-async! state-file @state-atom))
-                                  (let [err-map (assoc (or (:response res) {"ok" true}) "ok" true "queued" true "transport_error" err)]
-                                    (emit! err-map)
-                                    err-map))
-                                (do
-                                  (when state-atom
-                                    (swap! state-atom (fn [curr]
-                                                        (assoc (merge prev-state (when-let [p2p-sess (into {} (keep (fn [[k s]] (when-let [p (:p2p s)] [k {:p2p p}]))) (:sessions curr))]
-                                                                                   {:sessions (merge-with merge (:sessions prev-state) p2p-sess)}))
-                                                               :connected? false
-                                                               :connection-error err))))
-                                  (sync-conn-diagnostics! state-atom conn-atom)
-                                  (let [err-map {"ok" false "error" err}]
-                                    (emit! err-map)
-                                    err-map)))))))))))
-              (let [deferred-forward? (and import-shuttle-verb? (seq (:net-envelopes res)))
-                    final-resp (if deferred-forward?
-                                 (do
-                                   (swap! state-atom update-in [:diagnostics :shuttle-import-forward-deferred] (fnil inc 0))
-                                   (assoc (:response res) "pending_forward_count" (count (:net-envelopes res))))
-                                 (:response res))]
-                (sync-conn-diagnostics! state-atom conn-atom)
-                (when state-file (save-light-state-async! state-file @state-atom))
-                (finish-resp! final-resp)))))))))
+        emit! (fn [payload] (emit-json-line! out-writer payload events-out))]
+    (ln-shared/handle-serve-line!
+     cmd-or-line
+     (assoc ctx :conn-atom conn-atom)
+     {:emit! emit!
+      :parse-json (fn [s] (try (json/read-str s) (catch Exception _ nil)))
+      :resolve-relay-url (fn [bs copts]
+                           (light-rt/resolve-effective-relay-url
+                            copts bs (infer-bootstrap-relay-url bs copts)))
+      :sync-account! (fn [sa bs pk sk sopts on-done]
+                       (on-done (maybe-sync-account-state! sa bs pk sk sopts)))
+      :fetch-directory-descriptor! (fn [dom nick copts on-done]
+                                     (on-done (fetch-directory-descriptor! dom nick copts)))
+      :enrich-artifact-cmd-map enrich-artifact-cmd-map
+      :handle-stage-c-verb! (fn [v m sa id rurl copts on-done]
+                              (on-done (handle-jvm-stage-c-verb! v m sa id rurl copts)))
+      :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
+                                 (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
+      :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
+                                      (on-done (hydrate-pointer-readthrough! sa verb m urls)))
+      :build-runtime-ctx build-light-runtime-ctx
+      :post-artifact! (fn [rurl verb intent on-done]
+                        (on-done (post-artifact-to-relay! rurl verb intent)))
+      :post-artifact-fire-and-forget! post-artifact-to-relay!
+      :execute-cache-effects! (fn [sf effs sa]
+                                (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
+      :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
+      :execute-planned-effects! (fn [sa verb m res rurl on-done]
+                                  (on-done (execute-planned-effects! sa verb m res rurl)))
+      :dial-p2p-peer! dial-p2p-peer!
+      :maybe-wait-open! (fn [resp sid wms sa copts rurl em on-done]
+                          (on-done (maybe-wait-open! resp sid wms sa copts rurl em)))
+      :connection-live? connection-live?
+      :send-routed-envelopes! send-routed-envelopes!
+      :send-all-envelopes! send-all-envelopes!
+      :reconnect-cps! (fn [rfn on-done] (on-done (try (rfn) (catch Exception _ nil))))
+      :connect-validators! (fn [id bs copts on-done] (on-done (connect-validators! id bs copts)))
+      :apply-conn-event! apply-conn-event!
+      :sync-conn-diagnostics! sync-conn-diagnostics!
+      :save-state-async! save-light-state-async!
+      :mirror-to-relay! (fn [rurl catom sa envs on-done]
+                          (on-done
+                           (if (and (string? rurl)
+                                    (not (str/blank? rurl))
+                                    (not= :http-relay (:transport @catom)))
+                             (let [non-direct (remove :p2p-direct? envs)]
+                               (if (empty? non-direct)
+                                 false
+                                 (boolean
+                                  (some (fn [env]
+                                          (try
+                                            (let [r (submit-relay-envelope! rurl env {:timeout-ms 5000})
+                                                  ok? (boolean (or (true? (get r "ok")) (true? (:ok r))))]
+                                              (when-not ok?
+                                                (swap! sa update-in [:diagnostics :relay-mirror-failed] (fnil inc 0)))
+                                              ok?)
+                                            (catch Exception _
+                                              (swap! sa update-in [:diagnostics :relay-mirror-failed] (fnil inc 0))
+                                              false)))
+                                        non-direct))))
+                             false)))})))
 
 (defn- extract-pid []
   (try
@@ -4350,183 +2997,54 @@
 (defn run-ctl!
   "Executes a CLI command against a running light-node daemon via loopback control socket."
   [opts]
-  (let [state-dir (:state-dir opts)
-        control-file (io/file state-dir "control.json")
-        out-writer (PrintWriter. System/out true)]
-    (if-not (.exists control-file)
-      (let [err {"ok" false "error" "daemon-not-running" "hint" "start daemon with 'serve' first"}]
-        (emit-json-line! out-writer err)
-        err)
-      (let [control-data (try
-                           (json/read-str (slurp control-file))
-                           (catch Exception e
-                             {"error" (.getMessage e)}))
-            port (or (:control-port opts) (get control-data "port") (get control-data :port))
-            token (or (get control-data "token") (get control-data :token))
-            subverb (:ctl-subverb opts)
-            subargs (:ctl-args opts)]
-        (if-not (and port token subverb)
-          (let [err {"ok" false "error" "invalid-control-metadata-or-subverb"}]
-            (emit-json-line! out-writer err)
-            err)
-          (let [cmd-map (build-one-shot-cmd-map subverb subargs)
-                body-json (json/write-str cmd-map)
-                block? (boolean (or (get cmd-map "block") (get cmd-map :block) (get cmd-map "until_event") (get cmd-map "until-event")))
-                timeout (cond
-                          (= subverb "wait")
-                          (if block?
-                            (Duration/ofDays 365)
-                            (Duration/ofMillis (+ 5000 (long (or (get cmd-map "timeout_ms") (get cmd-map "timeout-ms") 30000)))))
-                          (contains? #{"put" "artifact-put"} subverb)
-                          (Duration/ofSeconds 60)
-                          :else
-                          (Duration/ofSeconds 10))
-                client (default-http11-client)
-                req (-> (HttpRequest/newBuilder)
-                        (.uri (URI/create (str "http://127.0.0.1:" port "/ctl")))
-                        (.timeout timeout)
-                        (.header "Authorization" (str "Bearer " token))
-                        (.header "Content-Type" "application/json")
-                        (.POST (HttpRequest$BodyPublishers/ofString body-json StandardCharsets/UTF_8))
-                        (.build))]
-            (try
-              (let [resp (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
-                    status-code (.statusCode resp)
-                    resp-body (.body resp)]
-                (if (= status-code 200)
-                  (let [parsed (try (json/read-str resp-body) (catch Exception _ resp-body))]
-                    (if (map? parsed)
-                      (emit-json-line! out-writer parsed)
-                      (.println out-writer resp-body))
-                    parsed)
-                  (let [err {"ok" false "status" status-code "error" resp-body}]
-                    (emit-json-line! out-writer err)
-                    err)))
-              (catch Exception e
-                (let [err {"ok" false "error" "control-request-failed" "message" (.getMessage e)}]
-                  (emit-json-line! out-writer err)
-                  err)))))))))
+  (let [out-writer (PrintWriter. System/out true)]
+    (ln-shared/run-ctl!
+     opts
+     {:emit! (fn [p] (emit-json-line! out-writer p))
+      :emit-raw! (fn [s] (.println out-writer s))
+      :finish! (fn [r _code] r)
+      :control-exists? (fn [sd] (.exists (io/file sd "control.json")))
+      :read-control-json (fn [sd]
+                           (try (json/read-str (slurp (io/file sd "control.json")))
+                                (catch Exception e {"error" (.getMessage e)})))
+      :build-cmd-map build-one-shot-cmd-map
+      :parse-json-or-raw (fn [s] (try (json/read-str s) (catch Exception _ s)))
+      :http-post-ctl! (fn [port token cmd-map timeout-ms on-res]
+                        (try
+                          (let [req (-> (HttpRequest/newBuilder)
+                                        (.uri (URI/create (str "http://127.0.0.1:" port "/ctl")))
+                                        (.timeout (Duration/ofMillis (long timeout-ms)))
+                                        (.header "Authorization" (str "Bearer " token))
+                                        (.header "Content-Type" "application/json")
+                                        (.POST (HttpRequest$BodyPublishers/ofString (json/write-str cmd-map) StandardCharsets/UTF_8))
+                                        (.build))
+                                resp (.send (default-http11-client) req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
+                            (on-res {:ok? true :status (.statusCode resp) :body (.body resp)}))
+                          (catch Exception e
+                            (on-res {:ok? false :error (.getMessage e)}))))})))
 
 (defn run-auto-sync-tick!
   "Executes a single non-blocking background chain-state quorum sync tick driven by
-   `bitecho.sync.core/step-auto-sync` (BIP-022 Stage B, Row 5; Rules 2, 4, 5).
-   Updates state-atom, persists to state-file when sync succeeds, detects F-EPOCH-1
-   stalls loudly, emits structured `auto-sync` JSONL events, diagnoses failures loudly,
-   and optionally renews `register-home-set` when `:auto-register-home-set?` is enabled."
+   `bitecho.shell.light-node-shared/run-auto-sync-tick!`."
   [state-atom bootstrap identity state-file conn-opts]
-  (let [pubkey (or (:pubkey-hex identity) (:pubkey identity))
-        privkey (:privkey-bytes identity)
-        conn-atom (:conn-atom conn-opts)
-        event-out (:event-out conn-opts)
-        now-fn (or (:now-ms-fn conn-opts) #(System/currentTimeMillis))
-        sync-atom (or (:sync-atom conn-opts)
+  (let [sync-atom (or (:sync-atom conn-opts)
                       (atom (sync-core/init-sync-state
                              {:interval-ms (or (:sync-interval-ms conn-opts) sync-core/default-sync-interval-ms)
-                              :stall-threshold-ms (or (:stall-threshold-ms conn-opts) sync-core/default-stall-threshold-ms)})))
-        cur-gen (:generation @sync-atom 1)
-        [tick-st tick-effs] (sync-core/step-auto-sync @sync-atom
-                                                      {:type :tick
-                                                       :generation cur-gen
-                                                       :now-ms (now-fn)
-                                                       :active? true})
-        _ (check-jvm-fd-pressure! state-atom event-out)
-        _ (reset! sync-atom tick-st)
-        _ (swap! state-atom assoc-in [:runtime-ctx :sync-state] tick-st)
-        should-fetch? (boolean (some #(= :fetch-quorum-sync (:effect %)) tick-effs))]
-    (if-not should-fetch?
-      {:ok? true :skipped? true}
-      (let [sync-opts (assoc (or conn-opts {}) :identity identity)
-            res (try
-                  (maybe-sync-account-state! state-atom bootstrap pubkey privkey sync-opts)
-                  (catch Exception e
-                    {:ok? false :error (or (.getMessage e) "auto-sync-tick-failed")}))]
-        (if (:ok? res)
-          (let [_ (when (:auto-register-home-set? conn-opts)
-                    (let [price (long (or (:home-set-price conn-opts) 10))
-                          hs-res (light-core/handle-command @state-atom {"cmd" "register-home-set" "price" price} privkey)
-                          replay-envs (light-core/build-unacked-replay-envelopes @state-atom privkey)
-                          envs (into (vec replay-envs) (:net-envelopes hs-res))]
-                      (when (seq envs)
-                        (let [live? (and conn-atom (connection-live? @conn-atom @state-atom))
-                              sent? (if live?
-                                      (send-all-envelopes! (:send-fn @conn-atom) envs)
-                                      (when-let [rfn (:reconnect-fn conn-opts)]
-                                        (let [reconn (rfn)]
-                                          (and (:ok? reconn)
-                                               (send-all-envelopes! (:send-fn reconn) envs)))))]
-                          (if sent?
-                            (reset! state-atom (assoc (:state hs-res) :connected? true :connection-error nil))
-                            (when conn-atom
-                              (apply-conn-event! conn-atom {:type :send-failed :error "auto-register-home-set-send-failed"} conn-opts)
-                              (sync-conn-diagnostics! state-atom conn-atom)))))))
-                st0 @state-atom
-                fin-ep (long (or (get-in st0 [:account :finalized-epoch]) (:epoch st0) 0))
-                bal (long (or (get-in st0 [:account :balance]) 0))
-                spend (long (or (get-in st0 [:account :spendable]) bal 0))
-                [sync-st' effs] (sync-core/step-auto-sync @sync-atom
-                                                          {:type :fetch-ok
-                                                           :generation cur-gen
-                                                           :now-ms (now-fn)
-                                                           :finalized-epoch fin-ep
-                                                           :head-epoch (:head-epoch res)
-                                                           :balance bal
-                                                           :spendable spend})
-                _ (reset! sync-atom sync-st')
-                _ (swap! state-atom
-                         (fn [s]
-                           (let [tracker {:last-finalized-epoch (:last-finalized-epoch sync-st')
-                                          :last-advanced-ms (:last-advanced-ms sync-st')
-                                          :stalled? (:stalled? sync-st')
-                                          :stall-started-ms (:stall-started-ms sync-st')
-                                          :stall-duration-ms (:stall-duration-ms sync-st')}]
-                             (cond-> (-> s
-                                         (assoc :auto-sync-stall-tracker tracker
-                                                :auto-sync-last-error (:last-error sync-st'))
-                                         (assoc-in [:runtime-ctx :sync-state] sync-st'))
-                               (:stalled? sync-st')
-                               (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
-                                   (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0)))))))
-                _ (when state-file
-                    (try (save-light-state-async! state-file @state-atom) (catch Exception _ nil)))]
-            (doseq [eff effs]
-              (case (:effect eff)
-                :diagnose
-                (when (= :auto-sync-stalled (:reason eff))
-                  (when conn-atom
-                    (apply-conn-event! conn-atom
-                                       {:type :finalized-epoch-stalled
-                                        :finalized-epoch fin-ep
-                                        :stall-duration-ms (:stall-duration-ms eff)
-                                        :diagnose eff}
-                                       conn-opts)
-                    (sync-conn-diagnostics! state-atom conn-atom)))
-
-                :emit-event
-                (when event-out
-                  (event-out (:event eff)))
-
-                nil))
-            (assoc res
-                   :stalled? (:stalled? sync-st')
-                   :stall-duration-ms (:stall-duration-ms sync-st')))
-          (let [err (str (or (:error res) "auto-sync-tick-failed"))
-                [sync-st' effs] (sync-core/step-auto-sync @sync-atom
-                                                          {:type :fetch-error
-                                                           :generation cur-gen
-                                                           :now-ms (now-fn)
-                                                           :error err})]
-            (reset! sync-atom sync-st')
-            (swap! state-atom (fn [s]
-                                (-> s
-                                    (assoc :auto-sync-last-error err)
-                                    (assoc-in [:runtime-ctx :sync-state] sync-st'))))
-            (when conn-atom
-              (apply-conn-event! conn-atom {:type :auto-sync-failed :error err} conn-opts)
-              (sync-conn-diagnostics! state-atom conn-atom))
-            (doseq [eff effs]
-              (when (and (= :emit-event (:effect eff)) event-out)
-                (event-out (:event eff))))
-            res))))))
+                              :stall-threshold-ms (or (:stall-threshold-ms conn-opts) sync-core/default-stall-threshold-ms)})))]
+    (ln-shared/run-auto-sync-tick!
+     state-atom bootstrap identity state-file conn-opts sync-atom
+     {:check-fd-pressure! check-jvm-fd-pressure!
+      :sync-account! (fn [sa bs pk sk opts on-res]
+                       (on-res (try
+                                 (maybe-sync-account-state! sa bs pk sk opts)
+                                 (catch Exception e
+                                   {:ok? false :error (or (.getMessage e) "auto-sync-tick-failed")}))))
+      :connection-live? connection-live?
+      :send-all-envelopes! send-all-envelopes!
+      :reconnect-cps! (fn [rfn on-reconn] (on-reconn (rfn)))
+      :apply-conn-event! apply-conn-event!
+      :sync-conn-diagnostics! sync-conn-diagnostics!
+      :save-state-async! save-light-state-async!})))
 
 (defn- detect-lan-ipv4
   "Finds the first up, non-loopback IPv4 host address, preferring site-local addresses,
@@ -4758,7 +3276,8 @@
 
 (defn run-serve!
   "Runs the light node in continuous JSONL serve mode reading STDIN (and optional --cmd-file) and writing STDOUT (and optional --events-out).
-   Enforces the atomic single-instance serve lock (`BIP-010` / `P-OPS-3`, Rule 5)."
+   Enforces the atomic single-instance serve lock (`BIP-010` / `P-OPS-3`, Rule 5),
+   delegating shared startup/reconnect/poll/maintenance/teardown to `bitecho.light-node.runtime` & `bitecho.shell.light-node-shared`."
   [opts]
   (let [state-dir (:state-dir opts)
         out-writer (or (:out-writer opts)
@@ -4770,29 +3289,17 @@
                    {:ok? true :locked-pid (current-jvm-pid)}
                    (acquire-serve-lock! state-dir opts))]
     (if-not (:ok? lock-res)
-      (let [canon-wire (errors/canonical-error->wire
-                        (or (:canonical-error lock-res)
-                            (errors/canonical-error :duplicate-instance
-                                                    {:locked-pid (:locked-pid lock-res)
-                                                     :attempted-pid (:attempted-pid lock-res)
-                                                     :lock-file (str (io/file state-dir "serve.lock"))})))
-            err-ev (merge canon-wire
-                          {"event" "duplicate-serve-rejected"
-                           "ok" false
-                           "error" "duplicate-instance"
-                           "legacy_error" "already-running"
-                           "locked_pid" (:locked-pid lock-res)
-                           "diagnose" "duplicate-serve-instance-rejected"})]
-        (emit-json-line! out-writer err-ev events-out)
+      (do
+        (emit-json-line! out-writer
+                         (light-rt/build-duplicate-serve-error-event lock-res (str (io/file state-dir "serve.lock")))
+                         events-out)
         lock-res)
       (let [my-lock-pid (:locked-pid lock-res)
             my-lock-token (:token lock-res)
             lock-state (:lock-state lock-res)
             _ (when (:reclaimed-stale-lock? lock-res)
                 (emit-json-line! out-writer
-                                 {"event" "stale-serve-lock-reclaimed"
-                                  "stale_pid" (:stale-pid lock-res)
-                                  "pid" my-lock-pid}
+                                 {"event" "stale-serve-lock-reclaimed" "stale_pid" (:stale-pid lock-res) "pid" my-lock-pid}
                                  events-out))
             state-file (str (io/file state-dir "state.fressian"))
             cmd-file (:cmd-file opts)
@@ -4802,137 +3309,45 @@
             loaded-state (load-light-state! state-file
                                             (cond-> {:diagnostics-atom load-diags-atom}
                                               (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))
-            reconciled-res (when loaded-state
-                             (light-core/reconcile-startup-subnet-id
-                              loaded-state
-                              (:subnet-id opts)
-                              (:subscribe-subnets opts)
-                              {:reset-network-state? (boolean (:reset-network-state? opts))}))
-            _ (when (and reconciled-res (false? (:ok? reconciled-res)))
-                (emit-json-line! out-writer
-                                 {"event" "cross-network-subnet-switch-blocked"
-                                  "ok" false
-                                  "error" "cross-network-subnet-switch-blocked"
-                                  "from" (:subnet-id loaded-state)
-                                  "to" (:subnet-id opts)}
-                                 (:events-out opts))
+            hyd (light-rt/hydrate-startup-state loaded-state identity bootstrap opts
+                                                {:reset-network-state? (boolean (:reset-network-state? opts))})
+            _ (when-not (:ok? hyd)
+                (emit-json-line! out-writer (:blocked-event hyd) events-out)
                 (throw (ex-info "Cross-network subnet switch blocked (pass --reset-network-state to override)"
                                 {:error :cross-network-subnet-switch-blocked})))
-            _ (when (and reconciled-res (:reconciled? reconciled-res))
-                (doseq [ev (:stdout-events reconciled-res)]
-                  (emit-json-line! out-writer ev (:events-out opts))))
-            loaded-reconciled (if reconciled-res (:state reconciled-res) loaded-state)
-            base-state (or (when loaded-reconciled
-                             (cond-> loaded-reconciled
-                               (some? (:autonomous? opts)) (assoc :autonomous? (boolean (:autonomous? opts)))
-                               (seq (:nodes bootstrap)) (assoc :bootstrap bootstrap)
-                               (:directory-pubkey bootstrap) (assoc :trusted-directory-pubkey (:directory-pubkey bootstrap))
-                               (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
-                               (:fingerprint identity) (assoc :fingerprint (:fingerprint identity))
-                               (:ice-creds identity) (assoc :ice-creds (:ice-creds identity))
-                               (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
-                               (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
-                               (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))))
-                           (light-core/init-light-state identity (cond-> {:bootstrap bootstrap
-                                                                          :autonomous? (boolean (:autonomous? opts false))}
-                                                                   (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
-                                                                   (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
-                                                                   (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
-                                                                   (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
-                                                                   (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
-                                                                   (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap))))))
-            initial-state-raw (cond-> (assoc base-state :max-epoch-skew (long (or (:max-epoch-skew opts) (:max-epoch-skew base-state) 15)))
-                                (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
-                                (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
-                                (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))
-                                (:pin-version opts) (assoc :pin-version (:pin-version opts))
-                                (:auto-update-pointer opts) (assoc :auto-update-pointer (:auto-update-pointer opts))
-                                (seq (:trusted-deploy-authorities opts)) (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
-                                (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts)))
-            dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
-                                                         (:trusted-dac-anchors-spec opts)
-                                                         (:trusted-dac-anchors bootstrap))
-            initial-state (apply-jvm-startup-diagnostics! (:state dac-rec) identity @load-diags-atom)
-            _ (doseq [ev (:stdout-events dac-rec)]
-                (emit-json-line! out-writer ev (:events-out opts)))
-            _ (let [sec-echo (flags/security-flags->wire
-                              (flags/build-security-flags-echo
-                               {:subnet-id (:subnet-id initial-state)
-                                :subnet-id-overridden? (boolean (:subnet-id-overridden? initial-state false))
-                                :trusted-dac-anchors (:trusted-dac-anchors initial-state)
-                                :trusted-dac-anchors-provenance (:trusted-dac-anchors-provenance initial-state)
-                                :trusted-deploy-authorities (:trusted-deploy-authorities initial-state)
-                                :pin-version (:pin-version initial-state)
-                                :auto-update-pointer (:auto-update-pointer initial-state)
-                                :keystore-security-tier (:keystore-security-tier initial-state)}))]
-                (binding [*out* *err*]
-                  (println (json/write-str {"event" "startup-security-flags" "security_flags" sec-echo}))))
-            _ (when (or (and reconciled-res (:reconciled? reconciled-res))
-                        (seq (:effects dac-rec)))
-                (try (save-light-state! state-file initial-state) (catch Exception _ nil)))
+            _ (doseq [ev (:stdout-events hyd)] (emit-json-line! out-writer ev events-out))
+            initial-state (apply-jvm-startup-diagnostics! (:state hyd) identity @load-diags-atom)
+            _ (binding [*out* *err*] (println (json/write-str (:security-flags-event hyd))))
+            _ (when (:needs-save? hyd) (try (save-light-state! state-file initial-state) (catch Exception _ nil)))
             state-atom (atom initial-state)
-            _ (when (and (:pending-corrupt-auto-restore? @state-atom)
-                         (not= (:connect? opts) false))
-                (let [auto-relay (or (:relay-url opts)
-                                     (:relay_url opts)
-                                     (infer-bootstrap-relay-url bootstrap opts)
-                                     (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))]
-                  (maybe-auto-restore-corrupt-state! state-atom identity state-file auto-relay opts)))
+            _ (when (and (:pending-corrupt-auto-restore? @state-atom) (not= (:connect? opts) false))
+                (maybe-auto-restore-corrupt-state!
+                 state-atom identity state-file
+                 (light-rt/resolve-effective-relay-url opts bootstrap (infer-bootstrap-relay-url bootstrap opts))
+                 opts))
             conn-atom (atom (init-conn-state))
             event-out (fn [ev] (emit-json-line! out-writer ev events-out))
             serve-cmd-lock (Object.)
             conn-opts-atom (atom nil)
             reconnect-fn (fn []
-                           (when conn-atom
-                             (apply-conn-event! conn-atom {:type :dial-started} @conn-opts-atom))
-                           (let [target-gen (if conn-atom (:generation @conn-atom 0) 1)
-                                 cursor (if conn-atom (:validator-cursor @conn-atom 0) 0)
-                                 home-set (if state-atom (:home-set @state-atom) [])
-                                 opts-with-gen (assoc (or @conn-opts-atom {})
-                                                      :generation target-gen
-                                                      :validator-cursor cursor
-                                                      :home-set home-set)
-                                 reconn (connect-validators! identity bootstrap opts-with-gen)]
-                             (if (:ok? reconn)
-                               (do
-                                 (when conn-atom
-                                   (apply-conn-event! conn-atom (assoc reconn :type :dial-ok :generation target-gen) @conn-opts-atom))
-                                 (swap! state-atom assoc
-                                        :connected? true
-                                        :connection-error nil)
-                                 (sync-conn-diagnostics! state-atom conn-atom)
-                                 (let [recovery-envs (build-reconnect-recovery-envelopes @state-atom (:privkey-bytes identity))]
-                                   (when (seq recovery-envs)
-                                     (send-all-envelopes! (:send-fn reconn) recovery-envs)))
-                                 reconn)
-                               (let [err (or (:error reconn) "listener-disabled")]
-                                 (when conn-atom
-                                   (apply-conn-event! conn-atom {:type :dial-failed :error err :node (:node reconn) :generation target-gen} @conn-opts-atom))
-                                 (swap! state-atom assoc
-                                        :connected? false
-                                        :connection-error err)
-                                 (sync-conn-diagnostics! state-atom conn-atom)
-                                 reconn))))
+                           (ln-shared/run-serve-reconnect!
+                            state-atom conn-atom conn-opts-atom identity bootstrap
+                            {:apply-conn-event! apply-conn-event!
+                             :connect-validators! (fn [id bs copts on-done] (on-done (connect-validators! id bs copts)))
+                             :sync-conn-diagnostics! sync-conn-diagnostics!
+                             :build-recovery-envelopes build-reconnect-recovery-envelopes
+                             :send-all-envelopes! send-all-envelopes!}
+                            clojure.core/identity))
             mdns-host (mdns/generate-mdns-hostname)
             lan-ip (detect-lan-ipv4)
-            ingress-port (int (or (:ingress-tcp-port opts) 0))
-            default-cands (if (pos? ingress-port)
-                            [(str "udp://" mdns-host ":" ingress-port)
-                             (str "udp://" lan-ip ":" ingress-port)
-                             (str "tcp://" lan-ip ":" ingress-port)]
-                            [])
+            default-cands (light-rt/build-default-p2p-candidates mdns-host lan-ip (:ingress-tcp-port opts))
             sync-interval-ms (max 1000 (long (or (:sync-interval-ms opts) sync-core/default-sync-interval-ms)))
             sync-atom (atom (sync-core/init-sync-state {:interval-ms sync-interval-ms
-                                                        :stall-threshold-ms (or (:stall-threshold-ms opts)
-                                                                                sync-core/default-stall-threshold-ms)
+                                                        :stall-threshold-ms (or (:stall-threshold-ms opts) sync-core/default-stall-threshold-ms)
                                                         :enabled? (boolean (:auto-sync? opts true))}))
             _ (swap! state-atom assoc
-                     :mdns-hostname mdns-host
-                     :lan-ip lan-ip
-                     :default-p2p-candidates default-cands
-                     :runtime-ctx {:runtime :jvm
-                                   :lock-state lock-state
-                                   :sync-state @sync-atom})
+                     :mdns-hostname mdns-host :lan-ip lan-ip :default-p2p-candidates default-cands
+                     :runtime-ctx {:runtime :jvm :lock-state lock-state :sync-state @sync-atom})
             mdns-svc (try (mdns/start-mdns-service! {:initial-hosts {mdns-host lan-ip}}) (catch Exception _ nil))
             stop-updater! (when (:auto-update-pointer opts)
                             (updater/start-jvm-auto-updater!
@@ -4943,334 +3358,130 @@
                                       :force-http? (boolean (:auto-update-force-http? opts))
                                       :mesh-connected-fn (fn [] (fn? (:send-fn @conn-atom)))
                                       :mesh-chunk-fetch-fn (fn [cid eff] (fetch-mesh-chunks-jvm! conn-atom identity cid eff))
-                                      :on-event (fn [ev] (event-out ev))
+                                      :on-event event-out
                                       :stop-node-fn! (fn [] (try (save-light-state! state-file @state-atom) (catch Exception _ nil)))}
                                (contains? opts :trusted-deploy-authorities)
                                (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts)))))
-            _ (when stop-updater!
-                (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable stop-updater!)))
+            _ (when stop-updater! (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable stop-updater!)))
             mdns-atom (or mdns-svc (atom (mdns/init-mdns-table)))
             p2p-peers-atom (atom {})
             ingress-peers-atom (atom {})
             peer-ice-pwds (atom {:order []})
             cas-retry-atom (atom (state-root/init-cas-retry-window))
-            state-root-atom (atom
-                             (reduce (fn [r spec]
-                                       (first (state-root/register-resource-registry r spec)))
-                                     (state-root/register-persistence-sanitizer
-                                      (state-root/init-state-root {:node-id (:pubkey-hex identity) :runtime :jvm-light-node})
-                                      light-core/sanitize-core-state-for-persistence)
-                                     [{:registry/name :shell/p2p-peers
-                                       :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :fifo}
-                                       :registry/reaper {:on-close true :on-shutdown true}
-                                       :registry/destroy! (fn [entry] (when-let [cf (:close-fn entry)] (when (fn? cf) (try (cf) (catch Exception _ nil)))))}
-                                      {:registry/name :shell/ingress-peers
-                                       :registry/bound {:max-entries state-root/default-max-ingress-peers :max-bytes nil :eviction :fifo}
-                                       :registry/reaper {:on-close true :on-shutdown true}
-                                       :registry/destroy! (fn [entry] (when-let [cf (:close-fn entry)] (when (fn? cf) (try (cf) (catch Exception _ nil)))))}
-                                      {:registry/name :shell/peer-ice-pwds
-                                       :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
-                                       :registry/reaper {:on-insert-evict true}
-                                       :registry/destroy! (fn [x]
-                                                            (when-let [u (if (map? x) (:ufrag x) x)]
-                                                              (swap! peer-ice-pwds
-                                                                     (fn [m]
-                                                                       (let [m' (dissoc (or m {}) u [:owner u])]
-                                                                         (assoc m' :order (vec (remove #{u} (or (:order m') [])))))))))}]))
+            state-root-atom (atom (ln-shared/init-light-state-root (:pubkey-hex identity) :jvm-light-node peer-ice-pwds))
             conn-opts (assoc opts
-                             :state-atom state-atom
-                             :state-root-atom state-root-atom
-                             :cas-retry-atom cas-retry-atom
-                             :conn-atom conn-atom
-                             :sync-atom sync-atom
-                             :event-out event-out
-                             :reconnect-fn reconnect-fn
-                             :state-file state-file
-                             :ingress-peers-atom ingress-peers-atom
-                             :p2p-peers-atom p2p-peers-atom
-                             :peer-ice-pwds peer-ice-pwds
-                             :mdns-atom mdns-atom
-                             :mdns-svc mdns-svc
-                             :cmd-lock serve-cmd-lock
-                             :async-reconnect? true)
+                             :state-atom state-atom :state-root-atom state-root-atom :cas-retry-atom cas-retry-atom
+                             :conn-atom conn-atom :sync-atom sync-atom :event-out event-out :reconnect-fn reconnect-fn
+                             :state-file state-file :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom
+                             :peer-ice-pwds peer-ice-pwds :mdns-atom mdns-atom :mdns-svc mdns-svc
+                             :cmd-lock serve-cmd-lock :async-reconnect? true)
             _ (reset! conn-opts-atom conn-opts)
             ingress-listener (start-ingress-tcp-listener! identity conn-opts)
             conn-res (reconnect-fn)
             daemon-running? (atom true)
-            auto-sync-enabled? (boolean (:auto-sync? opts true))
-            sync-interval-ms (max 1000 (long (or (:sync-interval-ms opts) 15000)))
-            ctx {:state-atom state-atom
-                 :conn-atom conn-atom
-                 :out-writer out-writer
-                 :events-out events-out
-                 :state-file state-file
-                 :identity identity
-                 :bootstrap bootstrap
-                 :ingress-peers-atom ingress-peers-atom
-                 :p2p-peers-atom p2p-peers-atom
-                 :mdns-atom mdns-atom
-                 :conn-opts conn-opts
-                 :cmd-lock serve-cmd-lock
-                 :serve-cmd-lock serve-cmd-lock
-                 :daemon-running? daemon-running?}
-            _ (when auto-sync-enabled?
-                (doto (Thread.
-                       ^Runnable
-                       (fn []
-                         (while @daemon-running?
-                           (run-auto-sync-tick! state-atom bootstrap identity state-file conn-opts)
-                           (try
-                             (Thread/sleep sync-interval-ms)
-                             (catch InterruptedException _
-                               (reset! daemon-running? false))))))
-                  (.setDaemon true)
-                  (.setName "bitecho-light-node-auto-sync")
-                  (.start)))
+            ctx {:state-atom state-atom :conn-atom conn-atom :out-writer out-writer :events-out events-out
+                 :state-file state-file :identity identity :bootstrap bootstrap :ingress-peers-atom ingress-peers-atom
+                 :p2p-peers-atom p2p-peers-atom :mdns-atom mdns-atom :conn-opts conn-opts
+                 :cmd-lock serve-cmd-lock :serve-cmd-lock serve-cmd-lock :daemon-running? daemon-running?}
+            start-daemon-thread! (fn [tname f]
+                                   (doto (Thread. ^Runnable f) (.setDaemon true) (.setName tname) (.start)))
+            _ (when (boolean (:auto-sync? opts true))
+                (start-daemon-thread!
+                 "bitecho-light-node-auto-sync"
+                 (fn []
+                   (while @daemon-running?
+                     (run-auto-sync-tick! state-atom bootstrap identity state-file conn-opts)
+                     (try (Thread/sleep sync-interval-ms) (catch InterruptedException _ (reset! daemon-running? false)))))))
             _ (when (and cmd-file (not (str/blank? (str cmd-file))))
                 (let [cf (io/file cmd-file)
                       _ (when-let [p (.getParentFile cf)] (.mkdirs p))
                       _ (when-not (.exists cf) (spit cf ""))
                       start-offset (.length cf)]
-                  (doto (Thread.
-                         ^Runnable
-                         (fn []
-                           (loop [offset start-offset]
-                             (when @daemon-running?
-                               (let [{:keys [lines next-offset]} (try
-                                                                   (read-new-cmd-file-lines! cmd-file offset)
-                                                                   (catch Exception _
-                                                                     {:lines [] :next-offset offset}))]
-                                 (doseq [line lines]
-                                   (locking serve-cmd-lock
-                                     (binding [*out* *err*]
-                                       (handle-serve-line! line ctx))))
-                                 (try
-                                   (Thread/sleep 50)
-                                   (catch InterruptedException _
-                                     (reset! daemon-running? false)))
-                                 (recur next-offset))))))
-                    (.setDaemon true)
-                    (.setName "bitecho-light-node-cmd-file")
-                    (.start))))
+                  (start-daemon-thread!
+                   "bitecho-light-node-cmd-file"
+                   (fn []
+                     (loop [offset start-offset]
+                       (when @daemon-running?
+                         (let [{:keys [lines next-offset]} (try (read-new-cmd-file-lines! cmd-file offset)
+                                                                (catch Exception _ {:lines [] :next-offset offset}))]
+                           (doseq [line lines]
+                             (locking serve-cmd-lock (binding [*out* *err*] (handle-serve-line! line ctx))))
+                           (try (Thread/sleep 50) (catch InterruptedException _ (reset! daemon-running? false)))
+                           (recur next-offset))))))))
             effective-relay-url (when-not (:no-poll? opts)
-                                  (or (when (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
-                                        (:relay-url opts))
-                                      (:relay-url bootstrap)
-                                      (get-in bootstrap [:relay :url])
-                                      (when (= (:domain bootstrap) "bitecho.org")
-                                        "https://ns1.bitecho.org")))
-            _ (when (and (string? effective-relay-url) (not (str/blank? effective-relay-url)))
-                (doto (Thread.
-                       ^Runnable
-                       (fn []
-                         (loop [since-mseq (long (or (:relay-since-seq @state-atom) 0))
-                                since-bseq (long (or (:relay-since-broadcast-seq @state-atom) 0))]
-                           (when @daemon-running?
-                             (let [eff-subnets (vec (sort (light-core/effective-subscribed-subnets @state-atom)))
-                                   subnets (or (:subnets opts) eff-subnets)
-                                   poll-res (try
-                                              (poll-relay-envelopes! effective-relay-url
-                                                                     (:pubkey-hex identity)
-                                                                     (:privkey-bytes identity)
-                                                                     (cond-> {:since-seq since-mseq
-                                                                              :since-broadcast-seq since-bseq
-                                                                              :wait-ms 5000}
-                                                                       subnets (assoc :subnets subnets)))
-                                              (catch Exception _ nil))
-                                   msgs (or (get poll-res "messages") (get poll-res :messages) [])
-                                   bcasts (or (get poll-res "broadcasts") (get poll-res :broadcasts) [])
-                                   last-bseq (or (get poll-res "last_broadcast_seq")
-                                                 (get poll-res "last-broadcast-seq")
-                                                 (get poll-res :last_broadcast_seq))
-                                   all-items (concat msgs bcasts)
-                                   new-mseq (long (or (get (last msgs) "relay_seq") (get (last msgs) "relay-seq") since-mseq))
-                                   new-bseq (long (or last-bseq (get (last bcasts) "broadcast_seq") (get (last bcasts) "broadcast-seq") since-bseq))]
-                               (when (or (not= new-mseq since-mseq) (not= new-bseq since-bseq))
-                                 (swap! state-atom assoc :relay-since-seq new-mseq :relay-since-broadcast-seq new-bseq))
-                               (doseq [item all-items]
-                                 (let [env-raw (or (get item "envelope_hex") (get item "envelope")
-                                                   (get item :envelope_hex) (get item :envelope))
-                                       wire-bytes (when env-raw (try (basalt/hex->bytes (str env-raw)) (catch Exception _ nil)))]
-                                   (when wire-bytes
-                                     (let [r-box (atom nil)
-                                           _ (swap! state-atom
-                                                    (fn [st]
-                                                      (let [r (light-core/handle-wire-payload
-                                                               st wire-bytes (:privkey-bytes identity)
-                                                               {:transport-ip (str "relay:" (or (:relay-url st) "http-relay"))
-                                                                :now-ms (System/currentTimeMillis)})]
-                                                        (reset! r-box r)
-                                                        (:state r))))
-                                           r @r-box
-                                           _ (when (and state-file (seq (:cache-effects r)))
-                                               (execute-cache-effects! (.getParent (io/file state-file)) (:cache-effects r) state-atom))
-                                           new-st @state-atom]
-                                       (when state-file
-                                         (try (save-light-state-async! state-file new-st) (catch Exception _ nil)))
-                                       (when r
-                                         (doseq [ev (:stdout-events r)]
-                                           (event-out ev))
-                                         (when-let [dial-info (:p2p-dial r)]
-                                           (dial-p2p-peer! state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out dial-info))
-                                         (when (seq (:net-envelopes r))
-                                           (send-routed-envelopes! (:net-envelopes r)
-                                                                   (:send-fn conn-res)
-                                                                   p2p-peers-atom
-                                                                   ingress-peers-atom
-                                                                   state-atom
-                                                                   (:privkey-bytes identity))
-                                           (when (not= :http-relay (:transport conn-res))
-                                             (doseq [env (remove :p2p-direct? (:net-envelopes r))]
-                                               (try
-                                                 (submit-relay-envelope! effective-relay-url env {:timeout-ms 5000})
-                                                 (catch Exception _ nil))))))))))
-                               (when (or (seq msgs) (seq bcasts) (> new-bseq since-bseq))
-                                 (try
-                                   (ack-relay-envelopes! effective-relay-url
-                                                         (:pubkey-hex identity)
-                                                         (:privkey-bytes identity)
-                                                         new-mseq
-                                                         {:ack-broadcast-seq new-bseq})
-                                   (catch Exception _ nil)))
-                               (recur new-mseq new-bseq))))))
-                  (.setDaemon true)
-                  (.setName "bitecho-light-node-relay-poll")
-                  (.start)))
-            ctrl-svc (try
-                       (start-control-server! state-dir ctx conn-opts)
-                       (catch Exception e
-                         (binding [*out* *err*]
-                           (println (str "ERROR: Could not start control server: " (.getMessage e))))
-                         (when-let [st (:state-atom ctx)]
-                           (swap! st update-in [:diagnostics :control-server-fatal] (fnil inc 0)))
-                         nil))
-            shutdown-hook (Thread. ^Runnable (fn []
-                                               (release-serve-lock! state-dir my-lock-pid my-lock-token)
-                                               (when ctrl-svc
-                                                 (try ((:stop! ctrl-svc)) (catch Exception _ nil)))))
-            _ (.addShutdownHook (Runtime/getRuntime) shutdown-hook)
-            _ (doto (Thread.
-                     ^Runnable
-                     (fn []
-                       (while @daemon-running?
-                         (try
-                           (let [now-ms (System/currentTimeMillis)
-                                 st @state-atom
-                                 sessions (:sessions st)]
-                         ;; F-5: 30s Outbox RTO Retransmit Loop across all open sessions
-                             (doseq [[sid _] sessions]
-                               (try
-                                 (let [rx-res (light-core/retransmit-unacked-outbox @state-atom sid now-ms 30000)]
-                                   (when (not= @state-atom (:state rx-res))
-                                     (reset! state-atom (:state rx-res))
-                                     (when (some? state-file)
-                                       (save-light-state-async! state-file @state-atom))
-                                     (when (seq (:net-envelopes rx-res))
-                                       (send-routed-envelopes! (:net-envelopes rx-res)
-                                                               (:send-fn @conn-atom)
-                                                               p2p-peers-atom
-                                                               ingress-peers-atom
-                                                               state-atom
-                                                               (:privkey-bytes identity)))
-                                     (when (seq (:stdout-events rx-res))
-                                       (doseq [evt (:stdout-events rx-res)]
-                                         (emit-json-line! out-writer evt events-out)))))
-                                 (catch Exception _ nil)))
-                         ;; F-6: Gated Autonomous P2P Re-Offers with exponential backoff & tie-breaker protection
-                             (let [reconn-sids (for [[sid _] (:sessions @state-atom)
-                                                     :when (light-core/should-auto-reoffer? @state-atom sid now-ms (:autonomous? opts))]
-                                                 sid)]
-                               (doseq [sid reconn-sids]
-                                 (let [sess (get-in @state-atom [:sessions sid])
-                                       pref-cands (or (get-in sess [:p2p-meta :local-candidates])
-                                                      (get-in sess [:p2p-meta :preferred-candidates])
-                                                      (get-in sess [:p2p :local-candidates])
-                                                      (:default-p2p-candidates @state-atom))
-                                       pref-tr (or (get-in sess [:p2p-meta :preferred-transport]) "udp")
-                                       cmd {"cmd" "p2p-offer" "session_id" sid "candidates" pref-cands "transport" pref-tr}]
-                                   (swap! state-atom light-core/record-reoffer-attempt sid now-ms)
-                                   (when (some? state-file)
-                                     (save-light-state-async! state-file @state-atom))
-                                   (locking serve-cmd-lock
-                                     (handle-serve-line! cmd ctx))))))
-                           (catch Exception _ nil))
-                         (try (Thread/sleep 5000) (catch InterruptedException _ (reset! daemon-running? false))))))
-                (.setDaemon true)
-                (.setName "bitecho-light-node-maintenance")
-                (.start))]
-        (if (:ok? conn-res)
-          (emit-json-line! out-writer {"event" "ready"
-                                       "connected" true
-                                       "transport" (if (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
-                                                     "http-relay"
-                                                     (name (or (:transport opts) :udp)))}
-                           events-out)
-          (emit-json-line! out-writer {"event" "connection-failed"
-                                       "connected" false
-                                       "error" (:error conn-res)}
-                           events-out))
+                                  (light-rt/resolve-effective-relay-url opts bootstrap nil))
+            _ (when effective-relay-url
+                (start-daemon-thread!
+                 "bitecho-light-node-relay-poll"
+                 (fn []
+                   (loop [since-mseq (long (or (:relay-since-seq @state-atom) 0))
+                          since-bseq (long (or (:relay-since-broadcast-seq @state-atom) 0))]
+                     (when @daemon-running?
+                       (let [subnets (or (:subnets opts) (vec (sort (light-core/effective-subscribed-subnets @state-atom))))
+                             poll-res (try (poll-relay-envelopes! effective-relay-url (:pubkey-hex identity) (:privkey-bytes identity)
+                                                                  (cond-> {:since-seq since-mseq :since-broadcast-seq since-bseq :wait-ms 5000}
+                                                                    subnets (assoc :subnets subnets)))
+                                           (catch Exception _ nil))
+                             {:keys [new-mseq new-bseq had-items?]}
+                             (ln-shared/ingest-relay-poll-batch!
+                              poll-res since-mseq since-bseq state-atom state-file identity
+                              p2p-peers-atom ingress-peers-atom mdns-atom conn-res effective-relay-url
+                              {:hex->bytes basalt/hex->bytes
+                               :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+                               :save-state-async! save-light-state-async!
+                               :event-out event-out
+                               :dial-p2p-peer! dial-p2p-peer!
+                               :send-routed-envelopes! send-routed-envelopes!
+                               :submit-relay! (fn [rurl env] (submit-relay-envelope! rurl env {:timeout-ms 5000}))})]
+                         (when had-items?
+                           (try (ack-relay-envelopes! effective-relay-url (:pubkey-hex identity) (:privkey-bytes identity)
+                                                      new-mseq {:ack-broadcast-seq new-bseq})
+                                (catch Exception _ nil)))
+                         (recur new-mseq new-bseq)))))))
+            ctrl-svc (try (start-control-server! state-dir ctx conn-opts)
+                          (catch Exception e
+                            (binding [*out* *err*] (println (str "ERROR: Could not start control server: " (.getMessage e))))
+                            (swap! state-atom update-in [:diagnostics :control-server-fatal] (fnil inc 0))
+                            nil))
+            cleanup! (fn []
+                       (ln-shared/cleanup-serve-resources!
+                        {:daemon-running? daemon-running?
+                         :release-lock! #(release-serve-lock! state-dir my-lock-pid my-lock-token)
+                         :p2p-peers-atom p2p-peers-atom :ingress-peers-atom ingress-peers-atom
+                         :peer-ice-pwds peer-ice-pwds :conn-atom conn-atom :conn-opts conn-opts
+                         :apply-conn-event! apply-conn-event! :ctrl-svc ctrl-svc
+                         :stop-mdns! (when mdns-svc #(mdns/stop-mdns-service! mdns-svc))
+                         :ingress-listener ingress-listener}))
+            _ (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn []
+                                                                          (release-serve-lock! state-dir my-lock-pid my-lock-token)
+                                                                          (when ctrl-svc (try ((:stop! ctrl-svc)) (catch Exception _ nil))))))
+            _ (start-daemon-thread!
+               "bitecho-light-node-maintenance"
+               (fn []
+                 (while @daemon-running?
+                   (ln-shared/run-serve-maintenance-tick!
+                    state-atom conn-atom p2p-peers-atom ingress-peers-atom identity state-file opts
+                    {:save-state-async! save-light-state-async!
+                     :send-routed-envelopes! send-routed-envelopes!
+                     :emit! event-out
+                     :dispatch-cmd! (fn [cmd] (locking serve-cmd-lock (handle-serve-line! cmd ctx)))})
+                   (try (Thread/sleep 5000) (catch InterruptedException _ (reset! daemon-running? false))))))]
+        (emit-json-line! out-writer (light-rt/build-serve-ready-event conn-res opts) events-out)
         (if (:embedded? opts)
-          {:state-atom state-atom
-           :state-root-atom state-root-atom
-           :cas-retry-atom cas-retry-atom
-           :conn-atom conn-atom
-           :control-server ctrl-svc
-           :port (:port ctrl-svc)
-           :token (:token ctrl-svc)
-           :daemon-running? daemon-running?
-           :stop! (fn []
-                    (reset! daemon-running? false)
-                    (release-serve-lock! state-dir my-lock-pid my-lock-token)
-                    (doseq [[_ entry] @p2p-peers-atom]
-                      (when-let [cf (:close-fn entry)]
-                        (when (fn? cf) (try (cf) (catch Exception _ nil)))))
-                    (doseq [[_ entry] @ingress-peers-atom]
-                      (when-let [cf (when (map? entry) (:close-fn entry))]
-                        (when (fn? cf) (try (cf) (catch Exception _ nil)))))
-                    (reset! p2p-peers-atom {})
-                    (reset! ingress-peers-atom {})
-                    (reset! peer-ice-pwds {:order []})
-                    (when conn-atom
-                      (apply-conn-event! conn-atom {:type :shutdown} conn-opts))
-                    (when ctrl-svc
-                      (try ((:stop! ctrl-svc)) (catch Exception _ nil)))
-                    (when mdns-svc
-                      (try (mdns/stop-mdns-service! mdns-svc) (catch Exception _ nil)))
-                    (when-let [stop-fn (:stop! ingress-listener)]
-                      (try (stop-fn) (catch Exception _ nil))))}
+          {:state-atom state-atom :state-root-atom state-root-atom :cas-retry-atom cas-retry-atom
+           :conn-atom conn-atom :control-server ctrl-svc :port (:port ctrl-svc) :token (:token ctrl-svc)
+           :daemon-running? daemon-running? :stop! cleanup!}
           (try
             (binding [*out* *err*]
               (let [reader (BufferedReader. (InputStreamReader. System/in "UTF-8"))]
                 (loop []
                   (if-let [line (.readLine reader)]
-                    (do
-                      (when-not (str/blank? line)
-                        (locking serve-cmd-lock
-                          (handle-serve-line! line ctx)))
-                      (recur))
+                    (do (when-not (str/blank? line) (locking serve-cmd-lock (handle-serve-line! line ctx)))
+                        (recur))
                     (when (or (:keep-alive-eof? opts) (and cmd-file (not (str/blank? (str cmd-file)))))
                       (while @daemon-running?
                         (try (Thread/sleep 1000) (catch InterruptedException _ (reset! daemon-running? false)))))))))
-            (finally
-              (reset! daemon-running? false)
-              (release-serve-lock! state-dir my-lock-pid my-lock-token)
-              (doseq [[_ entry] @p2p-peers-atom]
-                (when-let [cf (:close-fn entry)]
-                  (when (fn? cf) (try (cf) (catch Exception _ nil)))))
-              (doseq [[_ entry] @ingress-peers-atom]
-                (when-let [cf (when (map? entry) (:close-fn entry))]
-                  (when (fn? cf) (try (cf) (catch Exception _ nil)))))
-              (reset! p2p-peers-atom {})
-              (reset! ingress-peers-atom {})
-              (reset! peer-ice-pwds {:order []})
-              (when conn-atom
-                (apply-conn-event! conn-atom {:type :shutdown} conn-opts))
-              (when ctrl-svc
-                (try ((:stop! ctrl-svc)) (catch Exception _ nil)))
-              (when mdns-svc
-                (try (mdns/stop-mdns-service! mdns-svc) (catch Exception _ nil)))
-              (when-let [stop-fn (:stop! ingress-listener)]
-                (try (stop-fn) (catch Exception _ nil))))))))))
+            (finally (cleanup!))))))))
 
 (defn- pid-alive? [pid]
   (try
@@ -5315,339 +3526,69 @@
         (catch Exception _ nil)))))
 
 (defn poll-and-ingest-relay-once!
-  "Polls the relay once, ingests incoming messages/broadcasts, saves state to disk,
-   and acks to the relay. Returns a vector of net-envelopes generated during ingestion."
+  "Polls the relay once, ingests incoming messages/broadcasts, saves state, and acks."
   [relay-url identity state-atom state-file opts]
-  (let [pk-hex (or (:pubkey-hex identity) (:pubkey identity))
-        priv-bytes (:privkey-bytes identity)
-        since-mseq (long (or (:relay-since-seq @state-atom) 0))
-        since-bseq (long (or (:relay-since-broadcast-seq @state-atom) 0))
-        eff-subnets (vec (sort (light-core/effective-subscribed-subnets @state-atom)))
-        subnets (or (:subnets opts) eff-subnets)
-        poll-res (try
-                   (poll-relay-envelopes! relay-url
-                                          pk-hex
-                                          priv-bytes
-                                          (cond-> {:since-seq since-mseq
-                                                   :since-broadcast-seq since-bseq
-                                                   :timeout-ms 0}
-                                            subnets (assoc :subnets subnets)))
-                   (catch Exception _ nil))
-        msgs (or (get poll-res "messages") (get poll-res :messages) [])
-        bcasts (or (get poll-res "broadcasts") (get poll-res :broadcasts) [])
-        last-bseq (or (get poll-res "last_broadcast_seq")
-                      (get poll-res "last-broadcast-seq")
-                      (get poll-res :last_broadcast_seq))
-        new-mseq (long (or (get (last msgs) "relay_seq") (get (last msgs) "relay-seq") since-mseq))
-        new-bseq (long (or last-bseq (get (last bcasts) "broadcast_seq") (get (last bcasts) "broadcast-seq") since-bseq))
-        all-items (concat msgs bcasts)
-        auto-net-envs (atom [])]
-    (when (and (not (:peek? opts))
-               (or (not= new-mseq since-mseq) (not= new-bseq since-bseq)))
-      (swap! state-atom assoc :relay-since-seq new-mseq :relay-since-broadcast-seq new-bseq))
-    (doseq [item all-items]
-      (let [env-raw (or (get item "envelope_hex") (get item "envelope")
-                        (get item :envelope_hex) (get item :envelope))
-            wire-bytes (when env-raw (try (basalt/hex->bytes (str env-raw)) (catch Exception _ nil)))]
-        (when wire-bytes
-          (let [r (light-core/handle-wire-payload
-                   @state-atom wire-bytes priv-bytes
-                   {:transport-ip (str "relay:" (or (:relay-url opts) "http-relay"))
-                    :now-ms (System/currentTimeMillis)})
-                cache-effs (:cache-effects r)]
-            (reset! state-atom (:state r))
-            (when (and state-file (seq cache-effs))
-              (execute-cache-effects! (.getParent (io/file state-file)) cache-effs state-atom))
-            (when (and (:p2p-dial r) (:p2p-peers-atom opts))
-              (dial-p2p-peer! state-atom
-                              (:p2p-peers-atom opts)
-                              (:ingress-peers-atom opts)
-                              (:mdns-atom opts)
-                              priv-bytes
-                              (:event-out opts)
-                              (:p2p-dial r)))
-            (when (seq (:net-envelopes r))
-              (swap! auto-net-envs into (:net-envelopes r)))))))
-    (when (and (not (:peek? opts))
-               (or (not= new-mseq since-mseq) (not= new-bseq since-bseq) (seq all-items)))
-      (when state-file
-        (try (save-light-state-async! state-file @state-atom) (catch Exception _ nil))))
-    (when (and (not (:peek? opts))
-               (or (seq msgs) (seq bcasts) (> new-bseq since-bseq)))
-      (try
-        (ack-relay-envelopes! relay-url
-                              pk-hex
-                              priv-bytes
-                              new-mseq
-                              {:ack-broadcast-seq new-bseq})
-        (catch Exception _ nil)))
-    @auto-net-envs))
+  (ln-shared/poll-and-ingest-relay-once!
+   relay-url identity state-atom state-file opts
+   {:poll-relay! (fn [u pk sk popts on-res]
+                   (on-res (try (poll-relay-envelopes! u pk sk popts) (catch Exception _ nil))))
+    :hex->bytes basalt/hex->bytes
+    :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+    :dial-p2p-peer! dial-p2p-peer!
+    :save-state-async! save-light-state-async!
+    :ack-relay! ack-relay-envelopes!}
+   clojure.core/identity))
 
 (defn run-one-shot!
-  "Executes a single one-shot light-node command and outputs JSON response.
-   When <state-dir>/control.json is present and reachable, automatically delegates
-   to the running serve daemon over /ctl (Rule 4)."
+  "Executes a single one-shot light-node command and outputs JSON response,
+   delegating shared orchestration to `bitecho.shell.light-node-shared/run-one-shot!`."
   [opts]
-  (let [state-dir (:state-dir opts)
-        raw-cmd-map (:cmd-map opts)
-        out-writer (PrintWriter. System/out true)]
-    (if-let [delegated (try-delegate-one-shot-to-daemon! state-dir raw-cmd-map opts)]
-      (do
-        (emit-json-line! out-writer delegated)
-        delegated)
-      (let [state-file (str (io/file state-dir "state.fressian"))
-            identity (load-or-create-light-identity! state-dir opts)
-            bootstrap (discovery/load-bootstrap-descriptor! (:bootstrap opts))
-            load-diags-atom (atom [])
-            loaded-state (load-light-state! state-file
-                                            (cond-> {:diagnostics-atom load-diags-atom}
-                                              (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))
-            reconciled-res (when loaded-state
-                             (light-core/reconcile-startup-subnet-id
-                              loaded-state
-                              (:subnet-id opts)
-                              (:subscribe-subnets opts)
-                              {:reset-network-state? (boolean (:reset-network-state? opts))}))
-            _ (when (and reconciled-res (false? (:ok? reconciled-res)))
-                (emit-json-line! out-writer
-                                 {"event" "cross-network-subnet-switch-blocked"
-                                  "ok" false
-                                  "error" "cross-network-subnet-switch-blocked"
-                                  "from" (:subnet-id loaded-state)
-                                  "to" (:subnet-id opts)}
-                                 (:events-out opts))
-                (throw (ex-info "Cross-network subnet switch blocked (pass --reset-network-state to override)"
-                                {:error :cross-network-subnet-switch-blocked})))
-            _ (when (and reconciled-res (:reconciled? reconciled-res))
-                (doseq [ev (:stdout-events reconciled-res)]
-                  (emit-json-line! out-writer ev (:events-out opts))))
-            loaded-reconciled (if reconciled-res (:state reconciled-res) loaded-state)
-            base-state (or (when loaded-reconciled
-                             (cond-> loaded-reconciled
-                               (some? (:autonomous? opts)) (assoc :autonomous? (boolean (:autonomous? opts)))
-                               (seq (:nodes bootstrap)) (assoc :bootstrap bootstrap)
-                               (:directory-pubkey bootstrap) (assoc :trusted-directory-pubkey (:directory-pubkey bootstrap))
-                               (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
-                               (:fingerprint identity) (assoc :fingerprint (:fingerprint identity))
-                               (:ice-creds identity) (assoc :ice-creds (:ice-creds identity))
-                               (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
-                               (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
-                               (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))))
-                           (light-core/init-light-state identity (cond-> {:bootstrap bootstrap
-                                                                          :autonomous? (boolean (:autonomous? opts false))}
-                                                                   (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
-                                                                   (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
-                                                                   (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
-                                                                   (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
-                                                                   (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
-                                                                   (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap))))))
-            initial-state-raw (cond-> (assoc base-state :max-epoch-skew (long (or (:max-epoch-skew opts) (:max-epoch-skew base-state) 15)))
-                                (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
-                                (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
-                                (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))
-                                (:pin-version opts) (assoc :pin-version (:pin-version opts))
-                                (:auto-update-pointer opts) (assoc :auto-update-pointer (:auto-update-pointer opts))
-                                (seq (:trusted-deploy-authorities opts)) (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
-                                (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts)))
-            dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
-                                                         (:trusted-dac-anchors-spec opts)
-                                                         (:trusted-dac-anchors bootstrap))
-            initial-state (apply-jvm-startup-diagnostics! (:state dac-rec) identity @load-diags-atom)
-            _ (doseq [ev (:stdout-events dac-rec)]
-                (emit-json-line! out-writer ev (:events-out opts)))
-            _ (let [sec-echo (flags/security-flags->wire
-                              (flags/build-security-flags-echo
-                               {:subnet-id (:subnet-id initial-state)
-                                :subnet-id-overridden? (boolean (:subnet-id-overridden? initial-state false))
-                                :trusted-dac-anchors (:trusted-dac-anchors initial-state)
-                                :trusted-dac-anchors-provenance (:trusted-dac-anchors-provenance initial-state)
-                                :trusted-deploy-authorities (:trusted-deploy-authorities initial-state)
-                                :pin-version (:pin-version initial-state)
-                                :auto-update-pointer (:auto-update-pointer initial-state)
-                                :keystore-security-tier (:keystore-security-tier initial-state)}))]
-                (binding [*out* *err*]
-                  (println (json/write-str {"event" "startup-security-flags" "security_flags" sec-echo}))))
-            _ (when (or (and reconciled-res (:reconciled? reconciled-res))
-                        (seq (:effects dac-rec)))
-                (try (save-light-state! state-file initial-state) (catch Exception _ nil)))
-            state-atom (atom initial-state)
-            verb (when (map? raw-cmd-map) (get raw-cmd-map "cmd"))
-            cmd-map (-> (if (and (contains? #{"directory-lookup" "directory-verify"} verb)
-                                 (not (contains? raw-cmd-map "descriptor"))
-                                 (not (contains? raw-cmd-map :descriptor)))
-                          (let [nick (or (get raw-cmd-map "nickname") (:nickname raw-cmd-map)
-                                         (get raw-cmd-map "name") (:name raw-cmd-map))
-                                dom (or (get raw-cmd-map "domain") (:domain raw-cmd-map) "bitecho.org")
-                                desc (when (and (string? nick) (not (str/blank? nick)))
-                                       (fetch-directory-descriptor! dom nick opts))]
-                            (cond-> raw-cmd-map
-                              desc (assoc "descriptor" desc)))
-                          raw-cmd-map)
-                        (as-> m (enrich-artifact-cmd-map verb m (:relay-url opts))))
-            shuttle-verb? (contains? #{"export-offer" "export-poll" "export-ack" "export-reveal"
-                                       "export-p2p-offer" "export-p2p-answer" "export-send"
-                                       "import-envelope" "import-poll" "import"}
-                                     verb)
-            sync-explicit? (boolean (or (:sync? opts) (get cmd-map "sync") (:sync? cmd-map)))
-            sync-wanted? (if shuttle-verb?
-                           sync-explicit?
-                           (or (boolean (:auto-sync? opts))
-                               (and (= verb "sync-account") (nil? (get cmd-map "balance")) (nil? (get cmd-map "snapshots")) (nil? (get cmd-map "snapshot")))
-                               (and (= verb "account") sync-explicit?)
-                               (and (= verb "escrows") sync-explicit?)))
-            sync-opts (assoc opts :identity identity)
-            sync-res (when sync-wanted?
-                       (maybe-sync-account-state! state-atom bootstrap (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity) sync-opts))
-            effective-relay-url (or (:relay-url opts)
-                                    (:relay_url opts)
-                                    (when-let [u (resolve-relay-url nil #(System/getenv %))] u)
-                                    (when-let [u (:relay-url bootstrap)] (resolve-relay-url u #(System/getenv %)))
-                                    (infer-bootstrap-relay-url bootstrap opts)
-                                    (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))
-            poll-verb? (and (not (:no-poll? opts))
-                            effective-relay-url
-                            (not= (:connect? opts) false)
-                            (or (contains? #{"inbox" "wait" "accept" "rendezvous-accept" "send"
-                                             "p2p-offer" "p2p-answer" "close" "sync-account"
-                                             "account" "escrows"} verb)
-                                (and (= verb "status") (or (:sync? opts) (get cmd-map "sync") (:poll? opts) (get cmd-map "poll")))))
-            poll-auto-envs (if poll-verb?
-                             (poll-and-ingest-relay-once! effective-relay-url identity state-atom state-file opts)
-                             [])]
-        (if (and sync-res (false? (:ok? sync-res)))
-          (let [err-resp {"ok" false "error" (:error sync-res)}]
-            (emit-json-line! out-writer err-resp)
-            err-resp)
-          (binding [*out* *err*]
-            (let [eff-domain-verb (effective-artifact-domain-verb verb cmd-map)
-                  res (cond
-                        (contains? #{"backup-put" "backup-restore" "identity-migrate"} verb)
-                        (handle-jvm-stage-c-verb! verb cmd-map state-atom identity effective-relay-url opts)
-
-                        (and (= eff-domain-verb "storage-put")
-                             (not (boolean (or (get cmd-map "local_only")
-                                               (get cmd-map "local-only")
-                                               (:local-only cmd-map)))))
-                        (let [st0 @state-atom
-                              art-relay (or (get cmd-map "relay_url")
-                                            (get cmd-map "relay-url")
-                                            (:relay-url cmd-map)
-                                            effective-relay-url)
-                              art-relay-urls (vec (remove str/blank? [art-relay]))
-                              hyd? (boolean (and state-file
-                                                 (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map))))
-                              st-for-prep (if hyd?
-                                            (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")
-                                                                           state-atom "storage-put" cmd-map
-                                                                           art-relay-urls)
-                                            st0)
-                              sub-str (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global"))
-                              prep (light-core/prepare-storage-put st-for-prep cmd-map (:privkey-bytes identity) sub-str)]
-                          (if-not (:ok? prep)
-                            (cond-> (dissoc prep :ok?)
-                              (and hyd? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0)))
-                            (let [net-receipt (post-artifact-to-relay! art-relay "storage-put" (:publish-intent prep))
-                                  committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
-                                  committed (cond-> committed
-                                              (and hyd? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
-                              (assoc (dissoc committed :ok?)
-                                     :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))
-
-                        (and (= eff-domain-verb "artifact-put")
-                             (not (boolean (or (get cmd-map "local_only")
-                                               (get cmd-map "local-only")
-                                               (:local-only cmd-map)))))
-                        (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "global"))
-                              prep (light-core/prepare-artifact-put @state-atom cmd-map (:privkey-bytes identity) sub-str)]
-                          (if-not (:ok? prep)
-                            (dissoc prep :ok?)
-                            (let [art-relay (or (get cmd-map "relay_url")
-                                                (get cmd-map "relay-url")
-                                                (:relay-url cmd-map)
-                                                effective-relay-url)
-                                  net-receipt (if art-relay
-                                                (post-artifact-to-relay! art-relay "artifact-put" (:publish-intent prep))
-                                                {:ok? false :error "no-relay-configured" :confirmed-replicas []})
-                                  committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
-                              (assoc (dissoc committed :ok?)
-                                     :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))
-
-                        :else
-                        (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
-                              art-relay-urls (vec (remove str/blank?
-                                                          [(get cmd-map "relay_url")
-                                                           (get cmd-map "relay-url")
-                                                           (:relay-url cmd-map)
-                                                           effective-relay-url]))
-                              hydrated-from-cache? (boolean (and read-blob-cmd?
-                                                                 state-file
-                                                                 (or (= eff-domain-verb "artifact-get")
-                                                                     (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb cmd-map)))))
-                              st-for-cmd (cond
-                                           hydrated-from-cache?
-                                           (maybe-hydrate-state-for-read! (or (.getParent (io/file state-file)) ".")
-                                                                          state-atom eff-domain-verb cmd-map
-                                                                          art-relay-urls)
-
-                                           (contains? #{"verify-subnet-anchor" "capability-resolve"} eff-domain-verb)
-                                           (hydrate-pointer-readthrough! state-atom eff-domain-verb cmd-map art-relay-urls)
-
-                                           :else
-                                           @state-atom)
-                              cmd-res (light-core/handle-command st-for-cmd cmd-map (:privkey-bytes identity))]
-                          (if hydrated-from-cache?
-                            (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))
-                            cmd-res)))
-                  _ (when (:state res) (reset! state-atom (:state res)))
-                  _ (when (and state-file (seq (:cache-effects res)))
-                      (let [sd (or (.getParent (io/file state-file)) ".")]
-                        (execute-cache-effects! sd (:cache-effects res) state-atom)))
-                  out-write-res (maybe-write-artifact-out-file! eff-domain-verb cmd-map (:response res) state-atom)
-                  res (if (:applied? out-write-res)
-                        (assoc res :response (:response out-write-res) :state @state-atom)
-                        res)
-                  _ (when (= "artifact-revoke" eff-domain-verb)
-                      (when-let [art-relay (or (get cmd-map "relay_url")
-                                               (get cmd-map "relay-url")
-                                               (:relay-url cmd-map)
-                                               effective-relay-url)]
-                        (post-artifact-to-relay! art-relay eff-domain-verb (:response res))))
-                  _ (when (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb)
-                      (when-let [art-relay (or (get cmd-map "relay_url")
-                                               (get cmd-map "relay-url")
-                                               (:relay-url cmd-map)
-                                               effective-relay-url)]
-                        (replicate-published-pointer! state-atom eff-domain-verb res art-relay)))
-                  new-state (:state res)
-                  all-net-envs (into (vec poll-auto-envs) (:net-envelopes res))
-                  connect-explicit? (contains? opts :connect?)
-                  connect-wanted? (if connect-explicit?
-                                    (boolean (:connect? opts))
-                                    (not shuttle-verb?))
-                  needs-network? (and (seq all-net-envs) connect-wanted?)]
-              (if needs-network?
-                (let [conn-res (connect-validators! identity bootstrap opts)]
-                  (if-not (:ok? conn-res)
-                    (let [err-resp {"ok" false "error" (or (:error conn-res) "listener-disabled")}]
-                      (emit-json-line! out-writer err-resp)
-                      err-resp)
-                    (let [sent? (send-all-envelopes! (:send-fn conn-res) all-net-envs)]
-                      (when-let [n (:node conn-res)]
-                        (try (api/close! n) (catch Exception _ nil)))
-                      (if sent?
-                        (do
-                          (when-not (get cmd-map "peek")
-                            (save-light-state! state-file new-state))
-                          (emit-json-line! out-writer (:response res))
-                          (:response res))
-                        (let [err-resp {"ok" false "error" "connection-closed"}]
-                          (emit-json-line! out-writer err-resp)
-                          err-resp)))))
-                (do
-                  (when-not (get cmd-map "peek")
-                    (save-light-state! state-file new-state))
-                  (emit-json-line! out-writer (:response res))
-                  (:response res))))))))))
+  (let [out-writer (PrintWriter. System/out true)
+        load-diags-atom (atom [])]
+    (ln-shared/run-one-shot!
+     opts
+     {:emit! (fn [p] (emit-json-line! out-writer p (:events-out opts)))
+      :emit-stderr! (fn [p] (binding [*out* *err*] (println (json/write-str p))))
+      :finish-exit! (fn [resp _code] resp)
+      :try-delegate! (fn [sd rcm o on-done] (on-done (try-delegate-one-shot-to-daemon! sd rcm o)))
+      :state-file-path (fn [sd] (str (io/file sd "state.fressian")))
+      :load-identity! load-or-create-light-identity!
+      :load-bootstrap! (fn [bpath on-done] (on-done {:ok? true :descriptor (discovery/load-bootstrap-descriptor! bpath)}))
+      :load-state! (fn [sf o]
+                     (load-light-state! sf (cond-> {:diagnostics-atom load-diags-atom}
+                                             (some? (:min-free-disk-bytes o)) (assoc :min-free-disk-bytes (:min-free-disk-bytes o)))))
+      :on-subnet-blocked! (fn [_]
+                            (throw (ex-info "Cross-network subnet switch blocked (pass --reset-network-state to override)"
+                                            {:error :cross-network-subnet-switch-blocked})))
+      :apply-startup-diagnostics! (fn [st id] (apply-jvm-startup-diagnostics! st id @load-diags-atom))
+      :save-state! save-light-state!
+      :make-state-atom atom
+      :resolve-relay-url (fn [o bs]
+                           (light-rt/resolve-effective-relay-url
+                            o bs (or (resolve-relay-url nil #(System/getenv %))
+                                     (infer-bootstrap-relay-url bs o))))
+      :enrich-artifact-cmd-map enrich-artifact-cmd-map
+      :fetch-directory-descriptor! (fn [dom nick o on-done] (on-done (fetch-directory-descriptor! dom nick o)))
+      :sync-account! (fn [sa bs pk sk sopts on-done] (on-done (maybe-sync-account-state! sa bs pk sk sopts)))
+      :poll-relay-once! (fn [rurl id sa sf o on-done] (on-done (poll-and-ingest-relay-once! rurl id sa sf o)))
+      :handle-stage-c-verb! (fn [v m sa id _sf rurl o on-done]
+                              (binding [*out* *err*] (on-done (handle-jvm-stage-c-verb! v m sa id rurl o))))
+      :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
+                                 (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
+      :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
+                                      (on-done (hydrate-pointer-readthrough! sa verb m urls)))
+      :post-artifact! (fn [rurl verb intent on-done] (on-done (post-artifact-to-relay! rurl verb intent)))
+      :post-artifact-fire-and-forget! post-artifact-to-relay!
+      :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
+      :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
+      :replicate-pointer! (fn [sa verb res rurl on-done]
+                            (replicate-published-pointer! sa verb res rurl)
+                            (on-done))
+      :connect-validators! (fn [id bs o on-done] (binding [*out* *err*] (on-done (connect-validators! id bs o))))
+      :send-and-close! (fn [conn-res envs on-done]
+                         (let [sent? (send-all-envelopes! (:send-fn conn-res) envs)]
+                           (when-let [n (:node conn-res)] (try (api/close! n) (catch Exception _ nil)))
+                           (on-done sent?)))})))
 
 (defn- check-daemon-status
   "Checks if a daemon is running and responsive via control.json. Returns parsed status map or nil."
@@ -5676,108 +3617,53 @@
         (catch Exception _ nil)))))
 
 (defn run-daemon!
-  "Zero-glue process supervisor managing the light-node serve daemon (start, stop, status, restart, ensure)."
+  "Zero-glue process supervisor managing the light-node serve daemon,
+   delegating shared orchestration to `ln-shared/run-daemon!`."
   [opts]
-  (let [state-dir (:state-dir opts)
-        _ (when state-dir (let [d (io/file state-dir)] (when-not (.exists d) (.mkdirs d))))
-        action (or (:daemon-action opts) "start")
-        pid-file (io/file state-dir "daemon.pid")
-        log-file (io/file state-dir "daemon.log")
-        out-writer (PrintWriter. System/out true)]
-    (case action
-      "status"
-      (if-let [st (check-daemon-status state-dir)]
-        (do (emit-json-line! out-writer st) st)
-        (let [res {"ok" false "running" false "error" "daemon-not-running"}]
-          (emit-json-line! out-writer res)
-          res))
-
-      "stop"
-      (let [ctrl-file (io/file state-dir "control.json")
-            pid (or (when (.exists pid-file)
-                      (try (Long/parseLong (str/trim (slurp pid-file))) (catch Exception _ nil)))
-                    (when (.exists ctrl-file)
-                      (try (get (json/read-str (slurp ctrl-file)) "pid") (catch Exception _ nil))))]
-        (if (and pid (pos? (long pid)))
-          (do
-            (try
-              (let [ph-opt (ProcessHandle/of (long pid))]
-                (when (.isPresent ph-opt)
-                  (let [ph (.get ph-opt)]
-                    (.destroy ph)
-                    (try (.get (.onExit ph) 3 java.util.concurrent.TimeUnit/SECONDS)
-                         (catch Exception _ (.destroyForcibly ph))))))
-              (catch Exception _ nil))
-            (when (.exists pid-file) (try (.delete pid-file) (catch Exception _ nil)))
-            (when (.exists ctrl-file) (try (.delete ctrl-file) (catch Exception _ nil)))
-            (let [res {"ok" true "stopped" true "pid" pid}]
-              (emit-json-line! out-writer res)
-              res))
-          (let [res {"ok" true "stopped" false "status" "not-running"}]
-            (emit-json-line! out-writer res)
-            res)))
-
-      ("start" "ensure")
-      (if-let [st (check-daemon-status state-dir)]
-        ;; Idempotent: already running and healthy
-        (let [res (assoc st "already_running" true)]
-          (emit-json-line! out-writer res)
-          res)
-        ;; Not running: spawn background serve daemon
-        (let [raw-args (or (:raw-args opts) [])
-              filtered-args (vec (remove #(or (= % "--daemon")
-                                              (= % "daemon")
-                                              (= % "ensure")
-                                              (= % "start")
-                                              (= % "ctl"))
-                                         raw-args))
-              serve-args (into ["serve" "--keep-alive-eof"] (filter #(not= % "serve") filtered-args))
-              serve-args (if (some #{"--state-dir"} serve-args)
-                           serve-args
-                           (into serve-args ["--state-dir" state-dir]))
-              java-bin (str (System/getProperty "java.home") "/bin/java")
-              cp (System/getProperty "java.class.path")
-              jvm-flags ["--enable-native-access=ALL-UNNAMED"
-                         "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
-                         "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"]
-              cmd (into (into [java-bin] jvm-flags)
-                        (into ["-cp" cp "clojure.main" "-m" "bitecho.main" "light-node"] serve-args))
-              pb (doto (ProcessBuilder. (into-array String cmd))
-                   (.redirectErrorStream true)
-                   (.redirectOutput (ProcessBuilder$Redirect/appendTo log-file)))
-              proc (.start pb)
-              pid (.pid proc)]
-          (spit pid-file (str pid "\n"))
-          ;; Wait up to 30s for daemon to become ready
-          (loop [attempts 0]
-            (if-let [st (check-daemon-status state-dir)]
-              (do
-                (emit-json-line! out-writer st)
-                st)
-              (if (not (.isAlive proc))
-                (let [exit-code (.exitValue proc)
-                      log-tail (try (slurp log-file) (catch Exception _ ""))
-                      err {"ok" false "error" "daemon-exited-early" "exit_code" exit-code "log" log-tail}]
-                  (emit-json-line! out-writer err)
-                  err)
-                (if (>= attempts 60)
-                  (let [err {"ok" false "error" "daemon-start-timeout" "pid" pid}]
-                    (emit-json-line! out-writer err)
-                    err)
-                  (do
-                    (Thread/sleep 500)
-                    (recur (inc attempts)))))))))
-
-      "restart"
-      (do
-        (run-daemon! (assoc opts :daemon-action "stop"))
-        (Thread/sleep 500)
-        (run-daemon! (assoc opts :daemon-action "start"))))))
+  (let [out-writer (PrintWriter. System/out true)]
+    (ln-shared/run-daemon!
+     opts
+     {:ensure-dir! (fn [sd] (let [d (io/file sd)] (when-not (.exists d) (.mkdirs d))))
+      :emit! (fn [m] (emit-json-line! out-writer m))
+      :check-status! (fn [sd on-st] (on-st (check-daemon-status sd)))
+      :read-daemon-pid (fn [sd]
+                         (let [pf (io/file sd "daemon.pid") cf (io/file sd "control.json")]
+                           (or (when (.exists pf) (try (Long/parseLong (str/trim (slurp pf))) (catch Exception _ nil)))
+                               (when (.exists cf) (try (get (json/read-str (slurp cf)) "pid") (catch Exception _ nil))))))
+      :kill-pid-and-clean! (fn [sd pid on-done]
+                             (try
+                               (let [ph-opt (ProcessHandle/of (long pid))]
+                                 (when (.isPresent ph-opt)
+                                   (let [ph (.get ph-opt)]
+                                     (.destroy ph)
+                                     (try (.get (.onExit ph) 3 TimeUnit/SECONDS)
+                                          (catch Exception _ (.destroyForcibly ph))))))
+                               (catch Exception _ nil))
+                             (doseq [f [(io/file sd "daemon.pid") (io/file sd "control.json")]]
+                               (when (.exists f) (try (.delete f) (catch Exception _ nil))))
+                             (on-done))
+      :spawn-serve! (fn [sd serve-args]
+                      (let [pf (io/file sd "daemon.pid")
+                            lf (io/file sd "daemon.log")
+                            cmd (into [(str (System/getProperty "java.home") "/bin/java")
+                                       "--enable-native-access=ALL-UNNAMED"
+                                       "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
+                                       "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"
+                                       "-cp" (System/getProperty "java.class.path")
+                                       "clojure.main" "-m" "bitecho.main" "light-node"]
+                                      serve-args)
+                            proc (.start (doto (ProcessBuilder. (into-array String cmd))
+                                           (.redirectErrorStream true)
+                                           (.redirectOutput (ProcessBuilder$Redirect/appendTo lf))))
+                            pid (.pid proc)]
+                        (spit pf (str pid "\n"))
+                        {:pid pid :alive? #(.isAlive proc) :exit-code-fn #(.exitValue proc)
+                         :log-tail-fn #(try (slurp lf) (catch Exception _ ""))}))
+      :delay! (fn [ms f] (Thread/sleep (long ms)) (f))}
+     clojure.core/identity)))
 
 (defn run-mcp!
-  "Runs the Bitecho MCP JSON-RPC 2.0 server over stdio (`--mcp` / `mcp` mode, BIP-006 Part 1).
-   All diagnostics/logging are bound to `*err*` so `stdout` carries strictly newline-delimited
-   JSON-RPC 2.0 frames."
+  "Runs the Bitecho MCP JSON-RPC 2.0 server over stdio (`--mcp` / `mcp` mode)."
   [opts]
   (let [state-dir (:state-dir opts)
         state-file (str (io/file state-dir "state.fressian"))
@@ -5785,45 +3671,25 @@
         in-reader (or (:in-reader opts) (BufferedReader. (InputStreamReader. System/in StandardCharsets/UTF_8)))]
     (binding [*out* *err*]
       (let [identity (load-or-create-light-identity! state-dir)
-            bootstrap (try (discovery/load-bootstrap-descriptor! (:bootstrap opts))
-                           (catch Exception _ nil))
-            loaded-state (load-light-state! state-file
-                                            (cond-> {}
-                                              (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))
-            base-state (or loaded-state
-                           (light-core/init-light-state identity (cond-> {:bootstrap bootstrap}
-                                                                   (:subnet-id opts) (assoc :subnet-id (:subnet-id opts)))))
-            state-atom (atom base-state)
-            effective-relay-url (or (:relay-url opts)
-                                    (:relay-url bootstrap)
-                                    (when (= (:domain bootstrap) "bitecho.org") "https://ns1.bitecho.org"))
+            bootstrap (try (discovery/load-bootstrap-descriptor! (:bootstrap opts)) (catch Exception _ nil))
+            loaded-state (load-light-state! state-file (cond-> {} (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))
+            state-atom (atom (or loaded-state (light-core/init-light-state identity (cond-> {:bootstrap bootstrap} (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))))))
+            effective-relay-url (light-rt/resolve-effective-relay-url opts bootstrap nil)
             exec-cmd-fn (fn [cmd-map]
                           (if-let [delegated (try-delegate-one-shot-to-daemon! state-dir cmd-map opts)]
                             delegated
-                            (let [verb (get cmd-map "cmd")
-                                  enriched (enrich-artifact-cmd-map verb cmd-map)
+                            (let [enriched (enrich-artifact-cmd-map (get cmd-map "cmd") cmd-map)
                                   res (light-core/handle-command @state-atom enriched (:privkey-bytes identity))]
                               (reset! state-atom (:state res))
-                              (when-not (get enriched "peek")
-                                (try (save-light-state-async! state-file (:state res)) (catch Exception _ nil)))
+                              (when-not (get enriched "peek") (try (save-light-state-async! state-file (:state res)) (catch Exception _ nil)))
                               (when (and effective-relay-url (seq (:net-envelopes res)))
-                                (doseq [env (:net-envelopes res)]
-                                  (try (submit-relay-envelope! effective-relay-url env {:timeout-ms 5000})
-                                       (catch Exception _ nil))))
+                                (doseq [env (:net-envelopes res)] (try (submit-relay-envelope! effective-relay-url env {:timeout-ms 5000}) (catch Exception _ nil))))
                               (:response res))))]
         (loop []
           (when-let [line (.readLine ^BufferedReader in-reader)]
-            (let [trimmed (str/trim line)]
-              (when-not (str/blank? trimmed)
-                (let [req-map (try (json/read-str trimmed) (catch Exception _ nil))
-                      rpc-resp (if (map? req-map)
-                                 (mcp/handle-jsonrpc-request req-map exec-cmd-fn json/write-str)
-                                 {"jsonrpc" "2.0"
-                                  "id" nil
-                                  "error" {"code" -32700 "message" "Parse error"}})]
-                  (when rpc-resp
-                    (.println ^PrintWriter out-writer (json/write-str rpc-resp))
-                    (.flush ^PrintWriter out-writer)))))
+            (when-let [rpc-resp (ln-shared/handle-mcp-jsonrpc-line! line #(try (json/read-str %) (catch Exception _ nil)) json/write-str exec-cmd-fn)]
+              (.println ^PrintWriter out-writer (json/write-str rpc-resp))
+              (.flush ^PrintWriter out-writer))
             (recur)))))))
 
 (defn run-light-node-cli!

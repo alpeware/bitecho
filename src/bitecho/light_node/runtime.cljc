@@ -1,0 +1,548 @@
+(ns bitecho.light-node.runtime
+  "Shared pure Sans-IO `.cljc` runtime lifecycle & command-routing helpers for
+   Bitecho light nodes (`BIP-037` Wave 6 §B / §A4 Shell Diet; Rules 2, 4, 5).
+   Eliminates cross-shell duplication between `bitecho.node-main` (Node.js) and
+   `bitecho.shell.light-node` (JVM) across `run-serve!`, `run-one-shot!`,
+   `handle-serve-line!`, `dial-p2p-peer!`, `route-net-envelope!`, and
+   `run-auto-sync-tick!`."
+  (:require [bitecho.config.flags :as flags]
+            [bitecho.core.protocol.relay :as relay]
+            [bitecho.errors.core :as errors]
+            [bitecho.light-node.core :as light-core]
+            [bitecho.sync.core :as sync-core]
+            [clojure.string :as str]
+            [datachannel.mdns :as mdns]))
+
+;; =============================================================================
+;; 1. Startup State Hydration & Security-Flags Echo (`run-serve!` + `run-one-shot!`)
+;; =============================================================================
+
+(defn hydrate-startup-state
+  "Pure startup state hydration shared by `run-serve!` and `run-one-shot!` across
+   JVM and Node.js shells.
+   Reconciles persisted `loaded-state` (or initializes fresh state via
+   `light-core/init-light-state`), applies bootstrap economy/policy fields,
+   reconciles trusted DAC anchors, and constructs the canonical
+   `startup-security-flags` stderr event.
+   Returns:
+   - On cross-network subnet block: `{:ok? false :blocked-event {...}}`
+   - On success: `{:ok? true :state st :stdout-events [...] :security-flags-event {...} :needs-save? bool}`"
+  ([loaded-state identity bootstrap opts]
+   (hydrate-startup-state loaded-state identity bootstrap opts nil))
+  ([loaded-state identity bootstrap opts reconcile-opts]
+   (let [reconciled-res (when loaded-state
+                          (if reconcile-opts
+                            (light-core/reconcile-startup-subnet-id
+                             loaded-state
+                             (:subnet-id opts)
+                             (:subscribe-subnets opts)
+                             reconcile-opts)
+                            (light-core/reconcile-startup-subnet-id
+                             loaded-state
+                             (:subnet-id opts)
+                             (:subscribe-subnets opts))))]
+     (if (and reconciled-res (false? (:ok? reconciled-res)))
+       {:ok? false
+        :blocked-event {"event" "cross-network-subnet-switch-blocked"
+                        "ok" false
+                        "error" "cross-network-subnet-switch-blocked"
+                        "from" (:subnet-id loaded-state)
+                        "to" (:subnet-id opts)}}
+       (let [loaded-reconciled (if reconciled-res (:state reconciled-res) loaded-state)
+             base-state (or (when loaded-reconciled
+                              (cond-> loaded-reconciled
+                                (some? (:autonomous? opts)) (assoc :autonomous? (boolean (:autonomous? opts)))
+                                (seq (:nodes bootstrap)) (assoc :bootstrap bootstrap)
+                                (:directory-pubkey bootstrap) (assoc :trusted-directory-pubkey (:directory-pubkey bootstrap))
+                                (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts))
+                                (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
+                                (:fingerprint identity) (assoc :fingerprint (:fingerprint identity))
+                                (:ice-creds identity) (assoc :ice-creds (:ice-creds identity))
+                                (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
+                                (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
+                                (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))))
+                            (light-core/init-light-state
+                             identity
+                             (cond-> {:bootstrap bootstrap
+                                      :autonomous? (boolean (:autonomous? opts false))}
+                               (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
+                               (some? (:subscribe-subnets opts)) (assoc :subscribe-subnets (:subscribe-subnets opts))
+                               (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
+                               (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts))
+                               (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
+                               (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
+                               (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap))))))
+             initial-state-raw (cond-> (assoc base-state :max-epoch-skew (long (or (:max-epoch-skew opts) (:max-epoch-skew base-state) 15)))
+                                 (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
+                                 (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
+                                 (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))
+                                 (:pin-version opts) (assoc :pin-version (:pin-version opts))
+                                 (:auto-update-pointer opts) (assoc :auto-update-pointer (:auto-update-pointer opts))
+                                 (seq (:trusted-deploy-authorities opts)) (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
+                                 (contains? opts :trusted-directory-pubkeys) (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys opts)))
+             dac-rec (flags/reconcile-trusted-dac-anchors initial-state-raw
+                                                          (:trusted-dac-anchors-spec opts)
+                                                          (:trusted-dac-anchors bootstrap))
+             st (:state dac-rec)
+             sec-echo (flags/security-flags->wire
+                       (flags/build-security-flags-echo
+                        {:subnet-id (:subnet-id st)
+                         :subnet-id-overridden? (boolean (:subnet-id-overridden? st false))
+                         :trusted-dac-anchors (:trusted-dac-anchors st)
+                         :trusted-dac-anchors-provenance (:trusted-dac-anchors-provenance st)
+                         :trusted-deploy-authorities (:trusted-deploy-authorities st)
+                         :pin-version (:pin-version st)
+                         :auto-update-pointer (:auto-update-pointer st)
+                         :keystore-security-tier (:keystore-security-tier st)}))
+             stdout-evs (into (vec (when (and reconciled-res (:reconciled? reconciled-res))
+                                     (:stdout-events reconciled-res)))
+                              (:stdout-events dac-rec))]
+         {:ok? true
+          :state st
+          :stdout-events stdout-evs
+          :security-flags-event {"event" "startup-security-flags" "security_flags" sec-echo}
+          :needs-save? (boolean (or (and reconciled-res (:reconciled? reconciled-res))
+                                    (seq (:effects dac-rec))))})))))
+
+;; =============================================================================
+;; 2. Relay URL & Command Execution Classification (`handle-serve-line!` + `run-one-shot!`)
+;; =============================================================================
+
+(defn resolve-effective-relay-url
+  "Resolves the effective normalized relay base URL from CLI opts, environment,
+   bootstrap descriptor, or canonical `bitecho.org` default."
+  [opts bootstrap env-relay-url]
+  (let [raw (or (:relay-url opts)
+                (:relay_url opts)
+                (get-in opts [:relay :url])
+                env-relay-url
+                (:relay-url bootstrap)
+                (get-in bootstrap [:relay :url])
+                (when (= "bitecho.org" (:domain bootstrap)) "https://ns1.bitecho.org"))]
+    (when (and (string? raw) (not (str/blank? raw)))
+      (relay/normalize-relay-base-url raw))))
+
+(defn effective-artifact-domain-verb
+  "Maps canonical alias verbs (`put`/`get`/`list`) with artifact/storage targets
+   to their domain verb string."
+  [verb cmd-map]
+  (let [v (str (or verb (when (map? cmd-map) (get cmd-map "cmd")) ""))]
+    (case v
+      "put" (if (or (get cmd-map "path") (:path cmd-map)) "artifact-put" "storage-put")
+      "get" (if (or (get cmd-map "path") (:path cmd-map)) "artifact-get" "storage-get")
+      "list" (if (or (get cmd-map "prefix") (:prefix cmd-map)) "artifact-list" "storage-list")
+      v)))
+
+(def shuttle-verbs
+  "Set of offline shuttle/airgap CLI verbs."
+  #{"export-offer" "export-poll" "export-ack" "export-reveal"
+    "export-p2p-offer" "export-p2p-answer" "export-send"
+    "import-envelope" "import-poll" "import"})
+
+(def stage-c-verbs
+  "Set of BIP-022 Stage C backup/identity verbs."
+  #{"backup-put" "backup-restore" "identity-migrate"})
+
+(def relay-poll-verbs
+  "Set of CLI verbs that trigger an immediate relay poll in one-shot mode."
+  #{"inbox" "wait" "accept" "rendezvous-accept" "send"
+    "p2p-offer" "p2p-answer" "close" "sync-account"
+    "account" "escrows"})
+
+(defn classify-command-execution
+  "Pure classifier shared by `handle-serve-line!` and `run-one-shot!` across shells.
+   Determines sync/poll/stage-c/networked-put flags without side effects."
+  [verb cmd-map opts effective-relay-url]
+  (let [v (str (or verb ""))
+        m (if (map? cmd-map) cmd-map {})
+        eff-domain-verb (effective-artifact-domain-verb v m)
+        local-only? (boolean (or (get m "local_only") (get m "local-only") (:local-only m)))
+        shuttle-verb? (contains? shuttle-verbs v)
+        sync-explicit? (boolean (or (:sync? opts) (get m "sync") (:sync? m)))
+        sync-wanted? (if shuttle-verb?
+                       sync-explicit?
+                       (or (boolean (:auto-sync? opts))
+                           (and (= v "sync-account")
+                                (nil? (get m "balance"))
+                                (nil? (get m "snapshots"))
+                                (nil? (get m "snapshot")))
+                           (and (= v "account") sync-explicit?)
+                           (and (= v "escrows") sync-explicit?)))
+        poll-verb? (boolean (and (not (:no-poll? opts))
+                                 effective-relay-url
+                                 (not= (:connect? opts) false)
+                                 (or (contains? relay-poll-verbs v)
+                                     (and (= v "status")
+                                          (or (:sync? opts) (get m "sync") (:poll? opts) (get m "poll"))))))]
+    {:eff-domain-verb eff-domain-verb
+     :shuttle-verb? shuttle-verb?
+     :sync-wanted? sync-wanted?
+     :poll-verb? poll-verb?
+     :stage-c-verb? (contains? stage-c-verbs v)
+     :storage-put-net? (and (= eff-domain-verb "storage-put") (not local-only?))
+     :artifact-put-net? (and (= eff-domain-verb "artifact-put") (not local-only?))
+     :directory-fetch? (and (contains? #{"directory-lookup" "directory-verify"} v)
+                            (not (contains? m "descriptor"))
+                            (not (contains? m :descriptor)))}))
+
+;; =============================================================================
+;; 3. P2P Candidate Filtering, mDNS Query Planning & Envelope Routing (`dial-p2p-peer!` + `route-net-envelope!`)
+;; =============================================================================
+
+(defn extract-mdns-queries
+  "Returns vector of encoded mDNS query payloads needed for unresolved `.local`
+   candidate hostnames in `candidates`."
+  [candidates mdns-state]
+  (vec
+   (keep (fn [cand]
+           (let [cand-map (if (map? cand) cand (light-core/parse-p2p-candidate cand nil))
+                 raw-host (when (map? cand) (or (:host cand) (:ip cand)))
+                 host (or raw-host (when (and cand-map (mdns/mdns-hostname? (:host cand-map))) (:host cand-map)))]
+             (when (and host
+                        (mdns/mdns-hostname? host)
+                        (not (and mdns-state (mdns/lookup-cached-ip mdns-state host))))
+               (mdns/encode-mdns-query host))))
+         (or candidates []))))
+
+(defn filter-p2p-candidates
+  "Parses and filters P2P candidates, dropping proxy-connect candidates when no
+   `proxy-url` is configured."
+  [candidates mdns-state proxy-url]
+  (->> (keep #(light-core/parse-p2p-candidate % mdns-state) (or candidates []))
+       (remove (fn [c]
+                 (and (nil? proxy-url)
+                      (or (= :connect (:transport c))
+                          (:proxy-connect? c)))))
+       vec))
+
+(defn normalize-p2p-https-relay-url
+  "Computes the normalized base relay URL for an HTTPS/HTTP P2P candidate leg."
+  [cand]
+  (let [host (:host cand)
+        port (int (or (:port cand) 443))
+        transport (or (:transport cand) :https)]
+    (relay/normalize-relay-base-url
+     (or (:url cand)
+         (str (name transport) "://" host ":" port "/relay/v1")))))
+
+(defn build-p2p-channel-state-cmd
+  "Builds the canonical `p2p-channel-state` command map for `light-core/handle-command`."
+  [sid connected? {:keys [transport error]}]
+  (cond-> {"cmd" "p2p-channel-state"
+           "session_id" sid
+           "connected" (boolean connected?)}
+    transport (assoc "transport" (if (keyword? transport) (name transport) (str transport)))
+    error (assoc "error" (if (keyword? error) (name error) (str error)))))
+
+(defn plan-net-envelope-route
+  "Pure envelope routing planner shared by `route-net-envelope!` across shells.
+   Precedence: direct P2P peer > ingress peer > open mesh validators > HTTP relay fallback."
+  [env p2p-peers ingress-peers mesh-peers relay-url]
+  (let [raw-to (or (:to env) (:target-pubkey env) (:peer env))
+        to-pk (when (string? raw-to) (light-core/normalize-pubkey-hex raw-to))
+        p2p-entry (when (and to-pk (map? p2p-peers)) (get p2p-peers to-pk))
+        ing-entry (when (and to-pk (map? ingress-peers)) (get ingress-peers to-pk))
+        open-mesh (when (map? mesh-peers)
+                    (into {} (filter (fn [[_ v]] (and (map? v) (:send-fn v))) mesh-peers)))]
+    (cond
+      (and p2p-entry (:send-fn p2p-entry))
+      {:route :p2p :peer-pk to-pk :entry p2p-entry}
+
+      (and ing-entry (:send-fn ing-entry))
+      {:route :ingress :peer-pk to-pk :entry ing-entry}
+
+      (seq open-mesh)
+      {:route :mesh :peers open-mesh}
+
+      (and (string? relay-url) (not (str/blank? relay-url)))
+      {:route :relay :relay-url relay-url}
+
+      :else
+      {:route :dropped :reason :no-route-available})))
+
+;; =============================================================================
+;; 4. Auto-Sync Event Builder (`run-auto-sync-tick!`)
+;; =============================================================================
+
+(defn build-auto-sync-result-event
+  "Constructs the canonical `auto-sync` JSONL event map from a sync outcome."
+  [res stalled? stall-duration-ms]
+  (if (:ok? res)
+    {"event" "auto-sync"
+     "ok" true
+     "synced" true
+     "stalled" (boolean stalled?)
+     "stall_duration_ms" (long (or stall-duration-ms 0))
+     "finalized_epoch" (long (or (:finalized-epoch res) 0))
+     "balance" (long (or (:balance res) 0))
+     "spendable" (long (or (:spendable res) (:balance res) 0))}
+    {"event" "auto-sync"
+     "ok" false
+     "synced" false
+     "stalled" (boolean stalled?)
+     "stall_duration_ms" (long (or stall-duration-ms 0))
+     "error" (or (:error res) "auto-sync-failed")}))
+
+(defn apply-auto-sync-fetch-ok
+  "Pure transition for a successful auto-sync tick (`run-auto-sync-tick!`).
+   Returns `{:sync-state sync-st' :state state' :effects effs :finalized-epoch fin-ep}`."
+  [sync-st state res cur-gen now-ms]
+  (let [fin-ep (long (or (get-in state [:account :finalized-epoch]) (:epoch state) 0))
+        bal (long (or (get-in state [:account :balance]) 0))
+        spend (long (or (get-in state [:account :spendable]) bal 0))
+        [sync-st' effs] (sync-core/step-auto-sync sync-st
+                                                  {:type :fetch-ok
+                                                   :generation cur-gen
+                                                   :now-ms now-ms
+                                                   :finalized-epoch fin-ep
+                                                   :head-epoch (:head-epoch res)
+                                                   :balance bal
+                                                   :spendable spend})
+        tracker {:last-finalized-epoch (:last-finalized-epoch sync-st')
+                 :last-advanced-ms (:last-advanced-ms sync-st')
+                 :stalled? (:stalled? sync-st')
+                 :stall-started-ms (:stall-started-ms sync-st')
+                 :stall-duration-ms (:stall-duration-ms sync-st')}
+        state' (cond-> (-> state
+                           (assoc :auto-sync-stall-tracker tracker
+                                  :auto-sync-last-error (:last-error sync-st'))
+                           (assoc-in [:runtime-ctx :sync-state] sync-st'))
+                 (:stalled? sync-st')
+                 (-> (update-in [:diagnostics :auto-sync-stalled] (fnil inc 0))
+                     (update-in [:diagnostics :finalized-epoch-stalled] (fnil inc 0))))]
+    {:sync-state sync-st'
+     :state state'
+     :effects effs
+     :finalized-epoch fin-ep}))
+
+(defn apply-auto-sync-fetch-error
+  "Pure transition for a failed auto-sync tick (`run-auto-sync-tick!`).
+   Returns `{:sync-state sync-st' :state state' :effects effs :error err}`."
+  [sync-st state err-raw cur-gen now-ms]
+  (let [err (str (or err-raw "auto-sync-tick-failed"))
+        [sync-st' effs] (sync-core/step-auto-sync sync-st
+                                                  {:type :fetch-error
+                                                   :generation cur-gen
+                                                   :now-ms now-ms
+                                                   :error err})
+        state' (-> state
+                   (assoc :auto-sync-last-error err)
+                   (assoc-in [:runtime-ctx :sync-state] sync-st'))]
+    {:sync-state sync-st'
+     :state state'
+     :effects effs
+     :error err}))
+
+;; =============================================================================
+;; 5. Serve-Line & Delivery Rollback Pure Helpers (`handle-serve-line!`)
+;; =============================================================================
+
+(def import-shuttle-verbs
+  "Set of offline shuttle import verbs that can defer forwarding."
+  #{"import-envelope" "import-poll" "import"})
+
+(defn extract-wait-open-ms
+  "Extracts optional `wait_open_ms` / `wait-open-ms` timeout from a command map."
+  [cmd-map]
+  (long (or (get cmd-map "wait_open_ms")
+            (get cmd-map "wait-open-ms")
+            (get cmd-map :wait-open-ms)
+            (get cmd-map :wait_open_ms)
+            0)))
+
+(defn extract-cmd-relay-url
+  "Resolves the effective relay URL for a command map, falling back to `default-relay-url`."
+  [cmd-map default-relay-url]
+  (or (get cmd-map "relay_url")
+      (get cmd-map "relay-url")
+      (:relay-url cmd-map)
+      default-relay-url))
+
+(defn extract-cmd-relay-urls
+  "Returns a vector of non-blank relay URLs from `cmd-map` and `default-relay-url`."
+  [cmd-map default-relay-url]
+  (vec (remove str/blank?
+               [(get cmd-map "relay_url")
+                (get cmd-map "relay-url")
+                (:relay-url cmd-map)
+                default-relay-url])))
+
+(defn compute-serve-line-net-decision
+  "Pure routing decision for `handle-serve-line!` after command execution.
+   Returns `{:shuttle-verb? :import-shuttle-verb? :needs-net? :deferred-forward? :has-p2p-env?}`."
+  [verb cmd-map res currently-live? has-live-peers?]
+  (let [envs (:net-envelopes res)
+        has-envs? (boolean (seq envs))
+        shuttle-verb? (contains? shuttle-verbs verb)
+        import-shuttle-verb? (contains? import-shuttle-verbs verb)
+        connect-explicit? (true? (or (get cmd-map "connect") (:connect cmd-map)))
+        shuttle-can-forward? (and import-shuttle-verb?
+                                  (or connect-explicit? currently-live? has-live-peers?))
+        needs-net? (boolean (and has-envs?
+                                 (if shuttle-verb?
+                                   (or connect-explicit? shuttle-can-forward?)
+                                   true)))]
+    {:shuttle-verb? shuttle-verb?
+     :import-shuttle-verb? import-shuttle-verb?
+     :needs-net? needs-net?
+     :deferred-forward? (boolean (and (not needs-net?) import-shuttle-verb? has-envs?))
+     :has-p2p-env? (boolean (some #(or (:p2p-direct? %) (:p2p-broadcast? %)) envs))}))
+
+(defn merge-p2p-sessions-on-rollback
+  "Rolls back light-node state to `prev-state` while preserving any `:p2p` sub-maps
+   established in `curr-state`, marking `:connected? false` and `:connection-error err`."
+  [prev-state curr-state err]
+  (let [p2p-sess (into {}
+                       (keep (fn [[k s]]
+                               (when-let [p (:p2p s)]
+                                 [k {:p2p p}])))
+                       (:sessions curr-state))]
+    (assoc (merge prev-state
+                  (when (seq p2p-sess)
+                    {:sessions (merge-with merge (:sessions prev-state) p2p-sess)}))
+           :connected? false
+           :connection-error err)))
+
+(defn build-control-plane-failure-channels
+  "Builds the failed transport channel descriptors for `deploy/route-control-plane-envelope`."
+  [relay-url]
+  (cond-> [{:id :validator-udp :available? true :send-ok? false}]
+    (and (string? relay-url) (not (str/blank? relay-url)))
+    (conj {:id :https-relay :available? true :send-ok? false})))
+
+(defn build-send-failure-response
+  "Builds the canonical error response map when a `send` or non-`send` command fails delivery.
+   `kind` is `:send-failed` or `:dial-failed`."
+  [verb res err kind]
+  (if (= verb "send")
+    (if (= kind :send-failed)
+      (assoc (or (:response res) {"ok" false})
+             "ok" false
+             "queued" true
+             "mesh_submitted" false
+             "transport_error" err
+             "error" err)
+      (assoc (or (:response res) {"ok" true})
+             "ok" true
+             "queued" true
+             "transport_error" err))
+    {"ok" false "error" err}))
+
+(defn finalize-route-net-outcome
+  "Builds the canonical `route-net-envelope!` outcome map."
+  [mesh-ok? p2p-direct? p2p-peers-targeted error]
+  {:mesh-submitted? (boolean mesh-ok?)
+   :p2p-direct? (boolean p2p-direct?)
+   :mesh-peers-targeted (if mesh-ok? 1 0)
+   :p2p-peers-targeted (long (or p2p-peers-targeted 0))
+   :error error})
+
+(defn build-p2p-remote-sdp
+  "Builds the remote SDP connection map for a P2P DataChannel dial attempt."
+  [cand dial-info normalize-fingerprint-fn proxy-url]
+  (cond-> {:ip (:host cand)
+           :port (int (or (:port cand) 443))
+           :remote-ice-ufrag (or (:remote-ice-ufrag dial-info) "ufrag")
+           :remote-ice-pwd (or (:remote-ice-pwd dial-info) "pwd")}
+    (:remote-fingerprint dial-info)
+    (assoc :fingerprint (normalize-fingerprint-fn (:remote-fingerprint dial-info)))
+    (:proxy-connect? cand)
+    (assoc :proxy proxy-url)))
+
+;; =============================================================================
+;; 6. Serve-Mode Startup & Maintenance Pure Builders (`run-serve!`)
+;; =============================================================================
+
+(defn build-duplicate-serve-error-event
+  "Builds the canonical `duplicate-serve-rejected` JSONL error event map."
+  [lock-res lock-file-path]
+  (let [canon-wire (errors/canonical-error->wire
+                    (or (:canonical-error lock-res)
+                        (errors/canonical-error :duplicate-instance
+                                                {:locked-pid (:locked-pid lock-res)
+                                                 :attempted-pid (:attempted-pid lock-res)
+                                                 :lock-file lock-file-path})))]
+    (merge canon-wire
+           {"event" "duplicate-serve-rejected"
+            "ok" false
+            "error" "duplicate-instance"
+            "legacy_error" "already-running"
+            "locked_pid" (:locked-pid lock-res)
+            "diagnose" "duplicate-serve-instance-rejected"})))
+
+(defn build-default-p2p-candidates
+  "Builds default LAN/mDNS P2P candidate URIs when `ingress-port` is positive."
+  [mdns-host lan-ip ingress-port]
+  (let [p (int (or ingress-port 0))]
+    (if (pos? p)
+      [(str "udp://" mdns-host ":" p)
+       (str "udp://" lan-ip ":" p)
+       (str "tcp://" lan-ip ":" p)]
+      [])))
+
+(defn build-serve-ready-event
+  "Builds the canonical `ready` or `connection-failed` event emitted at `run-serve!` startup."
+  [conn-res opts]
+  (if (:ok? conn-res)
+    {"event" "ready"
+     "connected" true
+     "transport" (if (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
+                   "http-relay"
+                   (name (or (:transport opts) :udp)))}
+    {"event" "connection-failed"
+     "connected" false
+     "error" (:error conn-res)}))
+
+(defn plan-auto-reoffer-commands
+  "Pure F-6 planner: returns vector of `{:session-id sid :cmd {...}}` maps for
+   sessions eligible for autonomous P2P re-offer at `now-ms`."
+  [state now-ms autonomous?]
+  (vec
+   (for [[sid sess] (:sessions state)
+         :when (light-core/should-auto-reoffer? state sid now-ms autonomous?)]
+     (let [pref-cands (or (get-in sess [:p2p-meta :local-candidates])
+                          (get-in sess [:p2p-meta :preferred-candidates])
+                          (get-in sess [:p2p :local-candidates])
+                          (:default-p2p-candidates state))
+           pref-tr (or (get-in sess [:p2p-meta :preferred-transport]) "udp")]
+       {:session-id sid
+        :cmd {"cmd" "p2p-offer" "session_id" sid "candidates" pref-cands "transport" pref-tr}}))))
+
+;; =============================================================================
+;; 7. Validator Dial & Chain-State Query Pure Config Builders
+;; =============================================================================
+
+(defn build-validator-node-config
+  "Builds the `datachannel.api/create-node` config map for dialing a validator."
+  [identity node opts ice-creds]
+  (let [turn-cfg (or (:turn-config opts) (:turn-config node))]
+    (cond-> {:port 0
+             :cert-data (:cert-data identity)
+             :ice-creds (or ice-creds (:ice-creds identity))
+             :setup "active"}
+      turn-cfg (assoc :turn-config turn-cfg)
+      (some? (:use-turn-relay? opts))
+      (assoc :use-turn-relay? (boolean (:use-turn-relay? opts)))
+      (and (nil? (:use-turn-relay? opts)) (some? (:use-turn-relay? turn-cfg)))
+      (assoc :use-turn-relay? (boolean (:use-turn-relay? turn-cfg)))
+      (and (nil? (:use-turn-relay? opts)) (nil? (:use-turn-relay? turn-cfg)) (true? (:force-relay? turn-cfg)))
+      (assoc :use-turn-relay? true))))
+
+(defn build-validator-remote-sdp
+  "Builds the remote SDP map for dialing a validator over UDP, TCP, or HTTP CONNECT."
+  [node opts normalize-fingerprint-fn resolve-proxy-fn]
+  (let [transport (or (:transport opts) :datachannel)
+        target-host (if (= transport :connect)
+                      (or (:ingress-host node) (:ip node) "127.0.0.1")
+                      (or (:ip node) "127.0.0.1"))
+        target-port (case transport
+                      :connect (int (or (:ingress-port node) (:agent-tcp-port node) (:agent-port node) 443))
+                      :tcp (int (or (:agent-tcp-port node) (:agent-port node) (:port node) 5010))
+                      (int (or (:agent-port node) (:port node) 5010)))]
+    (cond-> {:ip target-host
+             :port target-port
+             :fingerprint (normalize-fingerprint-fn (:fingerprint node))
+             :remote-ice-ufrag (or (:ice-ufrag node) "ufrag")
+             :remote-ice-pwd (or (:ice-pwd node) "pwd")}
+      (= transport :connect)
+      (assoc :proxy (or (:proxy opts) (resolve-proxy-fn))))))

@@ -1347,3 +1347,80 @@
     (when (and priv (string? pub) (not (str/blank? pub)))
       {:auth-priv priv
        :auth-pub (str/lower-case (str/trim pub))})))
+
+(defn hydrate-infra-subnet-instance
+  "Pure Sans-IO helper shared by `start-infra-node!` across full-node shells.
+   Builds the canonical `bitecho.org/infra` policy, initializes the subnet instance
+   with bounded hot-blob cache parameters, and hydrates any persisted pointer snapshot
+   (pinning targets and merging upgraded policy)."
+  [config node-id self-pubkey snap]
+  (let [cluster-nodes (get-in config [:cluster :nodes] {})
+        all-nodes (if (seq cluster-nodes) (set (keys cluster-nodes)) #{node-id})
+        trust-anchors (into #{self-pubkey} (keep :pubkey (vals cluster-nodes)))
+        default-pol (default-infra-policy {:trust-anchors trust-anchors
+                                           :cold-pubkey (:cold-pubkey config)
+                                           :threshold (max 1 (min 2 (count trust-anchors)))})
+        http-cfg (get config :http {})
+        init-res (subnet/init-subnet-instance
+                  default-pol
+                  {:node-id node-id
+                   :all-nodes all-nodes
+                   :max-hot-bytes (or (:max-hot-bytes http-cfg) (* 16 1024 1024))
+                   :hot-evict-low-water-ratio (or (:hot-evict-low-water-ratio http-cfg) 0.85)
+                   :scan-resistant-admission? (if (contains? http-cfg :scan-resistant-admission?)
+                                                (boolean (:scan-resistant-admission? http-cfg))
+                                                true)
+                   :max-hot-blob-bytes (or (:max-hot-blob-bytes http-cfg)
+                                           data/default-infra-max-hot-blob-bytes)
+                   :max-pinned-app-bytes (or (:max-pinned-app-bytes http-cfg)
+                                             data/default-pinned-app-max-bytes)})
+        inst0 (if (and snap (= (:subnet-id (:instance init-res)) (:subnet-id snap)))
+                (reduce (fn [acc [k ptr]]
+                          (-> acc
+                              (assoc-in [:data :pointers k] ptr)
+                              (update-in [:data :blobs] #(if (:pointer/target ptr)
+                                                           (data/pin-blob % (:pointer/target ptr))
+                                                           %))))
+                        (cond-> (:instance init-res)
+                          (:policy snap) (assoc :policy (merge-upgraded-policy default-pol (:policy snap))))
+                        (:pointers snap))
+                (:instance init-res))]
+    {:all-nodes all-nodes
+     :trust-anchors trust-anchors
+     :default-policy default-pol
+     :instance inst0}))
+
+(defn build-infra-state-root-specs
+  "Pure builder for the 7 canonical full-node `state-root` resource registry specs,
+   parameterized by bounds (`default-bounds`) and platform destroy callbacks (`destroy-fns`)."
+  [{:keys [max-waiters max-agent-conns max-chunk-handlers max-smtp-line-bytes]}
+   {:keys [http-waiters http-passthrough mesh-agent-conns mesh-peer-ice-pwds
+           mesh-chunk-handlers smtp-line-buffer persistence-writers]}]
+  [{:registry/name :shell/http-waiters
+    :registry/bound {:max-entries max-waiters :max-bytes nil :eviction :reject-503}
+    :registry/reaper {:timeout-ms 30000 :on-close true}
+    :registry/destroy! http-waiters}
+   {:registry/name :shell/http-passthrough
+    :registry/bound {:max-entries 256 :max-bytes nil :eviction :drain-oldest}
+    :registry/reaper {:drain-timeout-ms 5000}
+    :registry/destroy! http-passthrough}
+   {:registry/name :shell/mesh-agent-conns
+    :registry/bound {:max-entries max-agent-conns :max-bytes nil :eviction :oldest-idle}
+    :registry/reaper {:interval-ms 10000 :anon-idle-ms 10000 :auth-idle-ms 300000}
+    :registry/destroy! mesh-agent-conns}
+   {:registry/name :shell/mesh-peer-ice-pwds
+    :registry/bound {:max-entries 512 :max-bytes nil :eviction :fifo}
+    :registry/reaper {:on-insert-evict true}
+    :registry/destroy! mesh-peer-ice-pwds}
+   {:registry/name :shell/mesh-chunk-handlers
+    :registry/bound {:max-entries max-chunk-handlers :max-bytes nil :eviction :timeout}
+    :registry/reaper {:timeout-ms 15000}
+    :registry/destroy! mesh-chunk-handlers}
+   {:registry/name :shell/smtp-line-buffer
+    :registry/bound {:max-entries nil :max-bytes max-smtp-line-bytes :eviction :destroy-socket}
+    :registry/reaper {:socket-timeout-ms 30000}
+    :registry/destroy! smtp-line-buffer}
+   {:registry/name :shell/persistence-writers
+    :registry/bound {:max-entries 16 :max-bytes nil :eviction :coalesce}
+    :registry/reaper {:on-flush-complete true}
+    :registry/destroy! persistence-writers}])
