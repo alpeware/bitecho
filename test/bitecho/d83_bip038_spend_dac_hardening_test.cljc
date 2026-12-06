@@ -16,6 +16,7 @@
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
+            [bitecho.state-machine :as sm]
             [bitecho.transport.rpc :as rpc]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -83,12 +84,27 @@
              sdac (spend-dac/issue-spend-dac (:pubkey-hex anchor) (:privkey-bytes anchor)
                                              {:dac-id "sd-wrong-schema" :holder (:pubkey-hex agent) :cap 500 :issued-epoch 5 :expiry-epoch 100})
              res-wrong (light-core/handle-command st0 {"cmd" "dac-attach" "dac" sdac} (:privkey-bytes agent))
-             res-bad (light-core/handle-command st0 {"cmd" "dac-attach" "dac" "{not-valid-json"} (:privkey-bytes agent))]
+             res-bad (light-core/handle-command st0 {"cmd" "dac-attach" "dac" "{not-valid-json"} (:privkey-bytes agent))
+             ;; Lumen M1: exec-dac-revoke parses inline JSON/EDN string revocation payloads
+             rev-map (light-core/create-dac-revocation (:privkey-bytes anchor)
+                                                       {:anchor-pubkey (:pubkey-hex anchor)
+                                                        :agent-pubkey (:pubkey-hex agent)
+                                                        :dac-id (:dac-id anchor-dac)
+                                                        :revoked-epoch 12})
+             rev-json (json/write-str
+                       {"dac_id" (:dac-id rev-map)
+                        "anchor_pubkey" (:anchor-pubkey rev-map)
+                        "agent_pubkey" (:agent-pubkey rev-map)
+                        "revoked_epoch" (:revoked-epoch rev-map)
+                        "signature" (:signature rev-map)})
+             res-rev-ok (light-core/handle-command (:state res-ok) {"cmd" "dac-revoke" "revocation" rev-json} (:privkey-bytes agent))]
          (is (true? (get-in res-ok [:response "ok"])) (pr-str (:response res-ok)))
          (is (= (:dac-id anchor-dac) (get-in res-ok [:response "dac_id"])))
          (is (false? (get-in res-wrong [:response "ok"])))
          (is (= "wrong-dac-schema-use-spend-dac" (get-in res-wrong [:response "error"])))
-         (is (false? (get-in res-bad [:response "ok"])))))))
+         (is (false? (get-in res-bad [:response "ok"])))
+         (is (true? (get-in res-rev-ok [:response "ok"])) (pr-str (:response res-rev-ok)))
+         (is (nil? (:dac (:state res-rev-ok))))))))
 
 ;; =============================================================================
 ;; Gate 2: Local-Only vs Wired Consensus :vault-spend-dac-* Reconciliation
@@ -175,7 +191,27 @@
       (is (= :vault-spend-dac-revoke (:type rev-inner)))
       (is (true? (:ok? v-after-rev)) (pr-str v-after-rev))
 
-      (is (false? (:ok? v-post-rev-spend))))))
+      (is (false? (:ok? v-post-rev-spend))
+          "post-revocation spend must fail closed")
+
+      ;; Lumen H1 + H2 + H3: valid-network-event?, sm/handle-event, cross-epoch closing-ep != cur-ep, and [:bootstrap :network-uri]
+      (is (true? (core-mesh/valid-network-event? iss-inner)))
+      (is (true? (core-mesh/valid-network-event? spd-inner)))
+      (is (true? (core-mesh/valid-network-event? rev-inner)))
+      (let [sm0 (assoc v-st0 :epoch 15) ;; closing/validator epoch 15 != client cur-ep 10/12 (Lumen H2!)
+            sm1 (:state (sm/handle-event sm0 iss-inner))
+            sm2 (:state (sm/handle-event sm1 spd-inner))
+            sm3 (:state (sm/handle-event sm2 rev-inner))]
+        (is (some? (get-in sm1 [:vault-spend-dacs "vdac-1"])))
+        (is (< (get-in sm2 [:vaults vid :balance]) 100000))
+        (is (true? (get-in sm3 [:vault-spend-dacs "vdac-1" :revoked?]))))
+      ;; Lumen H3 + L1: [:bootstrap :network-uri] fallback + non-colliding receipt-ids for equal amounts
+      (let [st-bs (assoc st-holder :network-uri nil :bootstrap {:network-uri "devnet.bitecho.org"})
+            r-s1 (light-core/handle-command st-bs {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50 "nonce" "n1"} (:privkey-bytes holder))
+            r-s2 (light-core/handle-command st-bs {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50 "nonce" "n2"} (:privkey-bytes holder))
+            id1 (:receipt-id (core-mesh/unwrap-authenticated-agent-event (first (:net-envelopes r-s1))))
+            id2 (:receipt-id (core-mesh/unwrap-authenticated-agent-event (first (:net-envelopes r-s2))))]
+        (is (not= id1 id2))))))
 
 ;; =============================================================================
 ;; Gate 4: Paid-Read Voucher Hardening (N4 Fail-Closed Defaults + L3 Nullifier)
@@ -193,7 +229,33 @@
       (is (false? (rpc/valid-rpc-voucher? dac {:current-epoch 50 :trusted-dac-anchors #{}})))
       (is (false? (rpc/valid-rpc-voucher? dac {:trusted-dac-anchors #{(:pubkey-hex issuer)}})))
       ;; Providing both valid epoch and trusted anchor succeeds
-      (is (true? (rpc/valid-rpc-voucher? dac {:current-epoch 50 :trusted-dac-anchors #{(:pubkey-hex issuer)}}))))))
+      (is (true? (rpc/valid-rpc-voucher? dac {:current-epoch 50 :trusted-dac-anchors #{(:pubkey-hex issuer)}})))))
+
+  (testing "Lumen M2: enforce-rpc-voucher-policy enforces :allowed-ops and wires :voucher-ledger-atom replay protection"
+    (let [issuer (gen-kp)
+          holder (gen-kp)
+          scoped-dac (spend-dac/issue-spend-dac (:pubkey-hex issuer) (:privkey-bytes issuer)
+                                                {:dac-id "dac-m2-1"
+                                                 :holder (:pubkey-hex holder)
+                                                 :cap 100
+                                                 :issued-epoch 1
+                                                 :expiry-epoch 100
+                                                 :allowed-ops #{:blob-get-chunk}})
+          ledger-atom (atom (rpc/init-voucher-ledger-state))
+          opts {:paid-reads-enabled? true
+                :current-epoch 50
+                :trusted-dac-anchors #{(:pubkey-hex issuer)}
+                :voucher-ledger-atom ledger-atom
+                :charge-amount 20}
+          req-ok (rpc/make-rpc-req "m2-1" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} scoped-dac)
+          req-wrong-op (rpc/make-rpc-req "m2-2" :datalog-query {:query []} scoped-dac)
+          r1 (rpc/enforce-rpc-voucher-policy :http req-ok opts)
+          r-replay (rpc/enforce-rpc-voucher-policy :http req-ok opts)
+          r-wrong-op (rpc/enforce-rpc-voucher-policy :http req-wrong-op opts)]
+      (is (true? (:ok? r1)))
+      (is (false? (:ok? r-replay)))
+      (is (= :voucher-replay (:error r-replay)))
+      (is (false? (:ok? r-wrong-op))))))
 
 (deftest bip038-gate4-l3-server-side-voucher-nullifier-and-cap-prop-test
   (testing "L3: pure reduce-rpc-voucher-charge rejects replayed nullifiers and over-cap spends with counted :diagnose"

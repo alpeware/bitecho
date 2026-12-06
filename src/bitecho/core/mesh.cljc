@@ -1954,7 +1954,10 @@
     :query-chain-state
     :artifact-blob-chunk-req
     :submit-transcript
-    :receive-transcript-sig})
+    :receive-transcript-sig
+    :vault-spend-dac-issue
+    :vault-spend-dac-spend
+    :vault-spend-dac-revoke})
 
 (defn valid-network-event?
   "Validates if an incoming event map from the external network is in the whitelist."

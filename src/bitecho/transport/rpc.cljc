@@ -310,7 +310,7 @@
    is empty/omitted. Shape-only / forged vouchers always fail closed."
   ([voucher]
    (valid-rpc-voucher? voucher {}))
-  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs]}]
+  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op]}]
    (boolean
     (when-let [dac (normalize-spend-dac-voucher voucher)]
       (let [cap (long (or (:cap dac) 0))
@@ -319,7 +319,13 @@
             issuer-lc (when (string? (:issuer dac)) (str/lower-case (:issuer dac)))
             trusted-set (when (seq trusted-dac-anchors)
                           (set (map #(str/lower-case (str %)) trusted-dac-anchors)))
-            revoked-set (or revoked-dacs #{})]
+            revoked-set (or revoked-dacs #{})
+            raw-ops (:allowed-ops dac)
+            allowed-ops-set (when (seq raw-ops)
+                              (set (map #(if (keyword? %) % (keyword (str %))) raw-ops)))
+            op-allowed? (or (nil? op)
+                            (nil? allowed-ops-set)
+                            (contains? allowed-ops-set (if (keyword? op) op (keyword (str op)))))]
         (and (= :spend-dac (:type dac))
              (integer? current-epoch)
              (seq trusted-set)
@@ -330,66 +336,95 @@
              (<= (long current-epoch) expiry)
              issuer-lc
              (contains? trusted-set issuer-lc)
+             op-allowed?
              (spend-dac/verify-spend-dac-signature dac)))))))
 
 (defn init-voucher-ledger-state
-  "BIP-038 Gate 4 (L3): Initializes pure server-side Spend-DAC spend & nullifier ledger."
+  "BIP-038 Gate 4 (L3): Initializes pure server-side Spend-DAC spend & epoch-scoped nullifier ledger."
   []
   {:spent {}
-   :seen-nullifiers #{}
+   :seen-nullifiers-by-epoch {}
    :diagnostics {:charged 0
                  :replayed 0
                  :cap-exceeded 0
                  :invalid-voucher 0}})
 
+(def ^:private nullifier-retention-epochs 16)
+
 (defn reduce-rpc-voucher-charge
-  "BIP-038 Gate 4 (L3): Pure Sans-IO server-side Spend-DAC spend & nullifier reducer.
+  "BIP-038 Gate 4 (L3 / Lumen M2): Pure Sans-IO server-side Spend-DAC spend & epoch-scoped
+   nullifier reducer.
    Returns `[new-ledger-state result]`:
-   - Rejects invalid/untrusted/expired vouchers (`:voucher-required` + `:diagnose`).
-   - Rejects replayed `[dac-id nullifier]` pairs (`:voucher-replay` + `:diagnose`).
+   - Rejects invalid/untrusted/expired/disallowed-op vouchers (`:voucher-required` + `:diagnose`).
+   - Rejects replayed `[dac-id nonce]` pairs within `current-epoch` (`:voucher-replay` + `:diagnose`),
+     pruning nullifier buckets older than `(- current-epoch 16)` for bounded memory.
    - Rejects spends exceeding `(:cap dac)` (`:voucher-cap-exceeded` + `:diagnose`).
-   - Otherwise records `[dac-id nullifier]` and increments `[:spent dac-id]`."
-  [ledger-state req {:keys [charge-amount] :as opts}]
+   - Otherwise records `[dac-id nonce]` under `[:seen-nullifiers-by-epoch cur-ep]` and increments `[:spent dac-id]`."
+  [ledger-state req {:keys [charge-amount current-epoch] :as opts}]
   (let [st (or ledger-state (init-voucher-ledger-state))
         voucher (:voucher req)
         dac (normalize-spend-dac-voucher voucher)
-        amt (long (or charge-amount 1))]
-    (if-not (and dac (valid-rpc-voucher? voucher opts))
+        amt (long (or charge-amount 1))
+        check-opts (assoc opts :op (:op req))]
+    (if-not (and dac (valid-rpc-voucher? voucher check-opts))
       [(update-in st [:diagnostics :invalid-voucher] (fnil inc 0))
        (fail-diagnose :voucher-required {:op (:op req)})]
       (let [dac-id (str (:dac-id dac))
+            cur-ep (long current-epoch)
             cap (long (or (:cap dac) 0))
             nonce (str (or (:nonce voucher) (get voucher "nonce") (:req-id req) ""))
             nullifier [dac-id nonce]
+            min-keep-ep (- cur-ep nullifier-retention-epochs)
+            pruned-buckets (into {}
+                                 (filter (fn [[ep _]] (>= (long ep) min-keep-ep)))
+                                 (or (:seen-nullifiers-by-epoch st) {}))
+            epoch-seen (get pruned-buckets cur-ep #{})
             prior-spent (long (max (long (or (:spent dac) 0))
                                    (long (get-in st [:spent dac-id] 0))))
             next-spent (+ prior-spent amt)]
         (cond
-          (contains? (:seen-nullifiers st) nullifier)
-          [(update-in st [:diagnostics :replayed] (fnil inc 0))
-           (fail-diagnose :voucher-replay {:dac-id dac-id :nonce nonce})]
+          (contains? epoch-seen nullifier)
+          [(-> st
+               (assoc :seen-nullifiers-by-epoch pruned-buckets)
+               (update-in [:diagnostics :replayed] (fnil inc 0)))
+           (fail-diagnose :voucher-replay {:dac-id dac-id :epoch cur-ep :nonce nonce})]
 
           (> next-spent cap)
-          [(update-in st [:diagnostics :cap-exceeded] (fnil inc 0))
+          [(-> st
+               (assoc :seen-nullifiers-by-epoch pruned-buckets)
+               (update-in [:diagnostics :cap-exceeded] (fnil inc 0)))
            (fail-diagnose :voucher-cap-exceeded {:dac-id dac-id :spent prior-spent :charge amt :cap cap})]
 
           :else
           [(-> st
+               (assoc :seen-nullifiers-by-epoch (assoc pruned-buckets cur-ep (conj epoch-seen nullifier)))
                (assoc-in [:spent dac-id] next-spent)
-               (update :seen-nullifiers (fnil conj #{}) nullifier)
                (update-in [:diagnostics :charged] (fnil inc 0)))
-           {:ok? true :dac-id dac-id :spent next-spent :remaining (- cap next-spent)}])))))
+           {:ok? true :dac-id dac-id :epoch cur-ep :spent next-spent :remaining (- cap next-spent)}])))))
 
 (defn enforce-rpc-voucher-policy
   "Enforces identical Tier 2 cryptographic Spend-DAC `:voucher` verification across
-   `:wire` (UDP/DataChannel) and `:http` (`POST /relay/v1/send`). Output is transport-invariant."
-  [_transport req {:keys [paid-reads-enabled?] :as opts}]
+   `:wire` (UDP/DataChannel) and `:http` (`POST /relay/v1/send`). Output is transport-invariant.
+   When `:voucher-ledger-atom` is provided in `opts`, enforces server-side spend/nullifier
+   accounting via `reduce-rpc-voucher-charge` (BIP-038 Gate 4 L3)."
+  [_transport req {:keys [paid-reads-enabled? voucher-ledger-atom] :as opts}]
   (let [op (:op req)]
     (if (and (true? paid-reads-enabled?)
              (contains? paid-read-rpc-ops op))
-      (if (valid-rpc-voucher? (:voucher req) opts)
-        {:ok? true :charged? true :op op}
-        (fail-diagnose :voucher-required {:op op}))
+      (if voucher-ledger-atom
+        (let [res-box (volatile! nil)]
+          (swap! voucher-ledger-atom
+                 (fn [st]
+                   (let [[st' r] (reduce-rpc-voucher-charge st req opts)]
+                     (vreset! res-box r)
+                     st')))
+          (let [r @res-box]
+            (if (:ok? r)
+              (assoc r :charged? true :op op)
+              r)))
+        (if (valid-rpc-voucher? (:voucher req) (assoc opts :op op))
+          {:ok? true :charged? true :op op}
+          (fail-diagnose :voucher-required {:op op})))
       {:ok? true :charged? false :op op})))
 
 (defn tier-1-legacy-http-allowed?

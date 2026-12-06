@@ -5559,6 +5559,19 @@
      :net-envelopes []
      :stdout-events []}))
 
+(defn- effective-network-domain
+  "BIP-038 (H3): Resolves the active network URI and genesis CID for domain-separated
+   vault Spend-DAC signing tuples, falling back to `[:bootstrap :network-uri]` /
+   `config/resolve-network-uri` just like `exec-transfer`."
+  [state]
+  {:network-uri (str (or (:network-uri state)
+                         (get-in state [:bootstrap :network-uri])
+                         (config/resolve-network-uri (:bootstrap state))
+                         ""))
+   :network-genesis-cid (str (or (:network-genesis-cid state)
+                                 (get-in state [:bootstrap :network-genesis-cid])
+                                 ""))})
+
 (defn- exec-spend-dac-issue
   "D4 + BIP-038 Gate 2: Pure `/ctl` handler issuing a Spend-DAC.
    - When `vault_id` is supplied: signs and emits a consensus `:vault-spend-dac-issue`
@@ -5606,11 +5619,10 @@
       {:state state :response {"ok" false "error" "missing-holder"} :net-envelopes [] :stdout-events []}
 
       (and (string? vault-id) (not (str/blank? vault-id)))
-      (let [net-uri (str (or (:network-uri state) ""))
-            gen-cid (str (or (:network-genesis-cid state) ""))
+      (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
             tuple (vault/dac-issue-signing-tuple
-                   {:network-uri net-uri
-                    :network-genesis-cid gen-cid
+                   {:network-uri network-uri
+                    :network-genesis-cid network-genesis-cid
                     :dac-id (str dac-id)
                     :vault-id (str vault-id)
                     :holder-pubkey (str holder-pk)
@@ -5703,7 +5715,9 @@
                       "revoked" (boolean (:revoked? d))}))]
     {:state state
      :response {"ok" true
-                "count" (count items)
+                "count" (+ (count items) (count vdacs) (if (:dac state) 1 0))
+                "spend_dacs_count" (count items)
+                "vault_spend_dacs_count" (count vdacs)
                 "spend_dacs" items
                 "vault_spend_dacs" vdacs
                 "anchor_dac" (:dac state)}
@@ -5743,11 +5757,12 @@
         {:state state :response {"ok" false "error" "invalid-amount"} :net-envelopes [] :stdout-events []}
 
         :else
-        (let [net-uri (str (or (:network-uri state) ""))
-              gen-cid (str (or (:network-genesis-cid state) ""))
+        (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
+              nonce (str (or (get cmd-map "nonce") (:nonce cmd-map)
+                             (str cur-ep "-" amount "-" (count (or (:used-spend-dac-nonces state) #{})))))
               tuple (vault/dac-spend-signing-tuple
-                     {:network-uri net-uri
-                      :network-genesis-cid gen-cid
+                     {:network-uri network-uri
+                      :network-genesis-cid network-genesis-cid
                       :dac-id (str dac-id)
                       :vault-id (str vault-id)
                       :receiver recip-pk
@@ -5760,8 +5775,9 @@
                        :receiver recip-pk
                        :amount amount
                        :epoch cur-ep
+                       :nonce nonce
                        :signature sig-hex
-                       :receipt-id (str "vdac-spend:" vault-id ":" dac-id ":" cur-ep ":" amount)}
+                       :receipt-id (str "vdac-spend:" vault-id ":" dac-id ":" cur-ep ":" amount ":" nonce)}
               envelope (wrap-agent-event payload (:pubkey state) privkey-bytes)]
           {:state state
            :response {"ok" true
@@ -5848,11 +5864,10 @@
       {:state state :response {"ok" false "error" "missing-dac-id"} :net-envelopes [] :stdout-events []}
 
       (and (string? vault-id) (not (str/blank? vault-id)))
-      (let [net-uri (str (or (:network-uri state) ""))
-            gen-cid (str (or (:network-genesis-cid state) ""))
+      (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
             tuple (vault/dac-revoke-signing-tuple
-                   {:network-uri net-uri
-                    :network-genesis-cid gen-cid
+                   {:network-uri network-uri
+                    :network-genesis-cid network-genesis-cid
                     :dac-id (str dac-id)
                     :vault-id (str vault-id)})
             sig-hex (basalt/bytes->hex (crypto/sign-canonical privkey-bytes tuple))
@@ -5948,8 +5963,9 @@
              :stdout-events []}))))))
 
 (defn- exec-dac-revoke [state cmd-map]
-  (let [raw-rev (or (get cmd-map "revocation") (:revocation cmd-map) cmd-map)]
-    (if-not (verify-dac-revocation raw-rev)
+  (let [raw-input (or (get cmd-map "revocation") (:revocation cmd-map) cmd-map)
+        raw-rev (or (parse-dac-payload-map raw-input) raw-input)]
+    (if-not (and (map? raw-rev) (verify-dac-revocation raw-rev))
       {:state state
        :response {"ok" false "error" "invalid-dac-revocation"}
        :net-envelopes []

@@ -2648,14 +2648,14 @@
                                                (update :failed-receipts-count (fnil inc 0)))))
 
                                        :vault-spend-dac-issue
-                                       (let [res (vault/issue-vault-spend-dac s (assoc r :issued-epoch closing-ep))]
+                                       (let [res (vault/issue-vault-spend-dac s (assoc r :issued-epoch (or (:issued-epoch r) closing-ep)))]
                                          (if (:ok? res)
                                            (:state res)
                                            (-> (:state res)
                                                (update :failed-receipts-count (fnil inc 0)))))
 
                                        :vault-spend-dac-spend
-                                       (let [res (vault/spend-via-vault-dac s (assoc r :epoch closing-ep))]
+                                       (let [res (vault/spend-via-vault-dac s (assoc r :epoch (or (:epoch r) closing-ep)))]
                                          (if (:ok? res)
                                            (:state res)
                                            (-> (:state res)
@@ -4995,6 +4995,40 @@
         :lock-intent (handle-lock-intent state event)
         :release-intent (handle-release-intent state event)
         :refund-intent (handle-refund-intent state event)
+        :vault-spend-dac-issue (let [cur-ep (long (or (:epoch state) 0))
+                                     rcpt (assoc event :issued-epoch (or (:issued-epoch event) cur-ep))
+                                     chk (vault/issue-vault-spend-dac state rcpt)]
+                                 (if-not (:ok? chk)
+                                   {:state (:state chk) :commands []}
+                                   (if (consensus-mode? state)
+                                     (let [rid (or (:receipt-id rcpt) (str "vdac-issue:" (:vault-id rcpt) ":" (:dac-id rcpt)))
+                                           staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-issue))]
+                                       (if (:ok? staged)
+                                         {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                         {:state state :commands []}))
+                                     {:state (:state chk) :commands []})))
+        :vault-spend-dac-spend (let [cur-ep (long (or (:epoch state) 0))
+                                     rcpt (assoc event :epoch (or (:epoch event) cur-ep))
+                                     chk (vault/spend-via-vault-dac state rcpt)]
+                                 (if-not (:ok? chk)
+                                   {:state (:state chk) :commands []}
+                                   (if (consensus-mode? state)
+                                     (let [rid (or (:receipt-id rcpt) (str "vdac-spend:" (:vault-id rcpt) ":" (:dac-id rcpt) ":" (:epoch rcpt) ":" (:amount rcpt)))
+                                           staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-spend))]
+                                       (if (:ok? staged)
+                                         {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                         {:state state :commands []}))
+                                     {:state (:state chk) :commands []})))
+        :vault-spend-dac-revoke (let [chk (vault/revoke-vault-spend-dac state event)]
+                                  (if-not (:ok? chk)
+                                    {:state (:state chk) :commands []}
+                                    (if (consensus-mode? state)
+                                      (let [rid (or (:receipt-id event) (str "vdac-revoke:" (:vault-id event) ":" (:dac-id event)))
+                                            staged (stage-receipt state (assoc event :receipt-id rid :type :vault-spend-dac-revoke))]
+                                        (if (:ok? staged)
+                                          {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                          {:state state :commands []}))
+                                      {:state (:state chk) :commands []})))
         :reconfigure-membership (handle-reconfigure-membership state event)
         :receive-receipt (handle-receive-receipt state event)
         :request-checkpoint (handle-request-checkpoint state event)
