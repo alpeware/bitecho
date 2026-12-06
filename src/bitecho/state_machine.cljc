@@ -2648,18 +2648,36 @@
                                                (update :failed-receipts-count (fnil inc 0)))))
 
                                        :vault-spend-dac-issue
-                                       (let [res (vault/issue-vault-spend-dac s (assoc r :issued-epoch (or (:issued-epoch r) closing-ep)))]
-                                         (if (:ok? res)
-                                           (:state res)
-                                           (-> (:state res)
-                                               (update :failed-receipts-count (fnil inc 0)))))
+                                       (let [signed-ep (long (or (:issued-epoch r) closing-ep))
+                                             skew-ok? (<= (abs (- closing-ep signed-ep)) 5)]
+                                         (if-not skew-ok?
+                                           (-> s
+                                               (update :failed-receipts-count (fnil inc 0))
+                                               (update-in [:diagnostics :vault-dac-epoch-skew-rejected] (fnil inc 0)))
+                                           (let [res (vault/issue-vault-spend-dac s (assoc r :issued-epoch signed-ep))]
+                                             (if (:ok? res)
+                                               (:state res)
+                                               (-> (:state res)
+                                                   (update :failed-receipts-count (fnil inc 0)))))))
 
                                        :vault-spend-dac-spend
-                                       (let [res (vault/spend-via-vault-dac s (assoc r :epoch (or (:epoch r) closing-ep)))]
-                                         (if (:ok? res)
-                                           (:state res)
-                                           (-> (:state res)
-                                               (update :failed-receipts-count (fnil inc 0)))))
+                                       (let [signed-ep (long (or (:epoch r) closing-ep))
+                                             dac (get-in s [:vault-spend-dacs (:dac-id r)])
+                                             expired-at-closing? (and dac
+                                                                      (>= closing-ep (long (or (:expires-epoch dac) 0))))
+                                             skew-ok? (<= (abs (- closing-ep signed-ep)) 5)]
+                                         (if (or (not skew-ok?) expired-at-closing?)
+                                           (-> s
+                                               (update :failed-receipts-count (fnil inc 0))
+                                               (update-in [:diagnostics (if expired-at-closing?
+                                                                          :vault-dac-expired-at-closing
+                                                                          :vault-dac-epoch-skew-rejected)]
+                                                          (fnil inc 0)))
+                                           (let [res (vault/spend-via-vault-dac s (assoc r :epoch signed-ep))]
+                                             (if (:ok? res)
+                                               (:state res)
+                                               (-> (:state res)
+                                                   (update :failed-receipts-count (fnil inc 0)))))))
 
                                        :vault-spend-dac-revoke
                                        (let [res (vault/revoke-vault-spend-dac s r)]
@@ -4996,29 +5014,42 @@
         :release-intent (handle-release-intent state event)
         :refund-intent (handle-refund-intent state event)
         :vault-spend-dac-issue (let [cur-ep (long (or (:epoch state) 0))
-                                     rcpt (assoc event :issued-epoch (or (:issued-epoch event) cur-ep))
-                                     chk (vault/issue-vault-spend-dac state rcpt)]
-                                 (if-not (:ok? chk)
-                                   {:state (:state chk) :commands []}
-                                   (if (consensus-mode? state)
-                                     (let [rid (or (:receipt-id rcpt) (str "vdac-issue:" (:vault-id rcpt) ":" (:dac-id rcpt)))
-                                           staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-issue))]
-                                       (if (:ok? staged)
-                                         {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                                         {:state state :commands []}))
-                                     {:state (:state chk) :commands []})))
+                                     signed-ep (long (or (:issued-epoch event) cur-ep))]
+                                 (if (> (abs (- cur-ep signed-ep)) 5)
+                                   {:state (update-in state [:diagnostics :vault-dac-epoch-skew-rejected] (fnil inc 0))
+                                    :commands []}
+                                   (let [rcpt (assoc event :issued-epoch signed-ep)
+                                         chk (vault/issue-vault-spend-dac state rcpt)]
+                                     (if-not (:ok? chk)
+                                       {:state (:state chk) :commands []}
+                                       (if (consensus-mode? state)
+                                         (let [rid (or (:receipt-id rcpt) (str "vdac-issue:" (:vault-id rcpt) ":" (:dac-id rcpt)))
+                                               staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-issue))]
+                                           (if (:ok? staged)
+                                             {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                             {:state state :commands []}))
+                                         {:state (:state chk) :commands []})))))
         :vault-spend-dac-spend (let [cur-ep (long (or (:epoch state) 0))
-                                     rcpt (assoc event :epoch (or (:epoch event) cur-ep))
-                                     chk (vault/spend-via-vault-dac state rcpt)]
-                                 (if-not (:ok? chk)
-                                   {:state (:state chk) :commands []}
-                                   (if (consensus-mode? state)
-                                     (let [rid (or (:receipt-id rcpt) (str "vdac-spend:" (:vault-id rcpt) ":" (:dac-id rcpt) ":" (:epoch rcpt) ":" (:amount rcpt)))
-                                           staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-spend))]
-                                       (if (:ok? staged)
-                                         {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                                         {:state state :commands []}))
-                                     {:state (:state chk) :commands []})))
+                                     signed-ep (long (or (:epoch event) cur-ep))
+                                     dac (get-in state [:vault-spend-dacs (:dac-id event)])
+                                     expired-now? (and dac (>= cur-ep (long (or (:expires-epoch dac) 0))))]
+                                 (if (or (> (abs (- cur-ep signed-ep)) 5) expired-now?)
+                                   {:state (update-in state [:diagnostics (if expired-now?
+                                                                            :vault-dac-expired-at-admission
+                                                                            :vault-dac-epoch-skew-rejected)]
+                                                      (fnil inc 0))
+                                    :commands []}
+                                   (let [rcpt (assoc event :epoch signed-ep)
+                                         chk (vault/spend-via-vault-dac state rcpt)]
+                                     (if-not (:ok? chk)
+                                       {:state (:state chk) :commands []}
+                                       (if (consensus-mode? state)
+                                         (let [rid (or (:receipt-id rcpt) (str "vdac-spend:" (:vault-id rcpt) ":" (:dac-id rcpt) ":" (:epoch rcpt) ":" (:amount rcpt)))
+                                               staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-spend))]
+                                           (if (:ok? staged)
+                                             {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                             {:state state :commands []}))
+                                         {:state (:state chk) :commands []})))))
         :vault-spend-dac-revoke (let [chk (vault/revoke-vault-spend-dac state event)]
                                   (if-not (:ok? chk)
                                     {:state (:state chk) :commands []}

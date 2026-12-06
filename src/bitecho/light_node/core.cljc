@@ -5782,8 +5782,9 @@
                        :nonce nonce
                        :signature sig-hex
                        :receipt-id (str "vdac-spend:" vault-id ":" dac-id ":" cur-ep ":" amount ":" nonce)}
-              envelope (wrap-agent-event payload (:pubkey state) privkey-bytes)]
-          {:state state
+              envelope (wrap-agent-event payload (:pubkey state) privkey-bytes)
+              next-st (update state :used-spend-dac-nonces (fnil conj #{}) nonce)]
+          {:state next-st
            :response {"ok" true
                       "mode" "consensus-vault"
                       "status" "submitted"
@@ -5791,7 +5792,8 @@
                       "vault_id" (str vault-id)
                       "receiver" recip-pk
                       "amount" amount
-                      "epoch" cur-ep}
+                      "epoch" cur-ep
+                      "nonce" nonce}
            :net-envelopes [envelope]
            :stdout-events []}))
       (let [rec (when dac-id (get-in state [:spend-dacs (str dac-id)]))]

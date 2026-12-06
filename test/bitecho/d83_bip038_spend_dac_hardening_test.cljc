@@ -217,17 +217,21 @@
       (is (true? (core-mesh/valid-network-event? iss-inner)))
       (is (true? (core-mesh/valid-network-event? spd-inner)))
       (is (true? (core-mesh/valid-network-event? rev-inner)))
-      (let [sm0 (assoc v-st0 :epoch 15) ;; closing/validator epoch 15 != client cur-ep 10/12 (Lumen H2!)
+      (let [sm0 (assoc v-st0 :epoch 14) ;; closing/validator epoch 14 != client cur-ep 10/12 (within <=5 skew, Lumen H2+M1!)
             sm1 (:state (sm/handle-event sm0 iss-inner))
             sm2 (:state (sm/handle-event sm1 spd-inner))
+            ;; Lumen M1: backdated spend past DAC expiry (validator at epoch 60, spend signed at epoch 12) MUST fail closed!
+            sm-backdated (:state (sm/handle-event (assoc sm1 :epoch 60) spd-inner))
             sm3 (:state (sm/handle-event sm2 rev-inner))]
         (is (some? (get-in sm1 [:vault-spend-dacs "vdac-1"])))
         (is (< (get-in sm2 [:vaults vid :balance]) 100000))
+        (is (= 100000 (get-in sm-backdated [:vaults vid :balance])))
+        (is (pos? (get-in sm-backdated [:diagnostics :vault-dac-expired-at-admission] 0)))
         (is (true? (get-in sm3 [:vault-spend-dacs "vdac-1" :revoked?]))))
-      ;; Lumen H3 + L1: [:bootstrap :network-uri] fallback + non-colliding receipt-ids for equal amounts
+      ;; Lumen H3 + L1 + L2: [:bootstrap :network-uri] fallback + auto-incrementing default nonce avoids receipt-id collisions
       (let [st-bs (assoc st-holder :network-uri nil :bootstrap {:network-uri "devnet.bitecho.org"})
-            r-s1 (light-core/handle-command st-bs {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50 "nonce" "n1"} (:privkey-bytes holder))
-            r-s2 (light-core/handle-command st-bs {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50 "nonce" "n2"} (:privkey-bytes holder))
+            r-s1 (light-core/handle-command st-bs {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50} (:privkey-bytes holder))
+            r-s2 (light-core/handle-command (:state r-s1) {"cmd" "spend-dac-spend" "dac_id" "vdac-1" "vault_id" vid "to" (:pubkey-hex recv) "amount" 50} (:privkey-bytes holder))
             id1 (:receipt-id (core-mesh/unwrap-authenticated-agent-event (first (:net-envelopes r-s1))))
             id2 (:receipt-id (core-mesh/unwrap-authenticated-agent-event (first (:net-envelopes r-s2))))]
         (is (not= id1 id2))))))
