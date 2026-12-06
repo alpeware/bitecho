@@ -5023,11 +5023,14 @@
                             signed-ep (long (or (:created-epoch event) cur-ep))]
                         (if (> (abs (- cur-ep signed-ep)) 5)
                           {:state (update-in state [:diagnostics :vault-create-epoch-skew-rejected] (fnil inc 0))
-                           :commands []}
-                          (let [rcpt (assoc event :created-epoch signed-ep)
+                           :commands [{:type :diagnose :effect :diagnose :reason :vault-create-epoch-skew-rejected :cur-ep cur-ep :signed-ep signed-ep}]}
+                          (let [rcpt (-> (select-keys event [:type :receipt-id :vault-id :entity-uri :custody-bucket
+                                                             :puzzle-hash :balance :created-epoch :payer :signature
+                                                             :funding-source :root-signatures :signatures :owner-signatures])
+                                         (assoc :created-epoch signed-ep))
                                 chk (vault/create-vault state rcpt)]
                             (if-not (:ok? chk)
-                              {:state (:state chk) :commands []}
+                              {:state (:state chk) :commands (vec (or (:effects chk) []))}
                               (if (consensus-mode? state)
                                 (let [rid (or (:receipt-id rcpt) (str "vault-create:" (:vault-id rcpt) ":" signed-ep))
                                       staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-create))]
@@ -5039,11 +5042,15 @@
                                      signed-ep (long (or (:issued-epoch event) cur-ep))]
                                  (if (> (abs (- cur-ep signed-ep)) 5)
                                    {:state (update-in state [:diagnostics :vault-dac-epoch-skew-rejected] (fnil inc 0))
-                                    :commands []}
-                                   (let [rcpt (assoc event :issued-epoch signed-ep)
+                                    :commands [{:type :diagnose :effect :diagnose :reason :vault-dac-epoch-skew-rejected :cur-ep cur-ep :signed-ep signed-ep}]}
+                                   (let [rcpt (-> (select-keys event [:type :receipt-id :dac-id :vault-id :holder-pubkey
+                                                                      :max-per-epoch-bps :issued-epoch :expires-epoch
+                                                                      :signer-pubkey :issuer-pubkey :revoker-pubkey
+                                                                      :signature :signatures :owner-signatures :root-signatures])
+                                                  (assoc :issued-epoch signed-ep))
                                          chk (vault/issue-vault-spend-dac state rcpt)]
                                      (if-not (:ok? chk)
-                                       {:state (:state chk) :commands []}
+                                       {:state (:state chk) :commands (vec (or (:effects chk) []))}
                                        (if (consensus-mode? state)
                                          (let [rid (or (:receipt-id rcpt) (str "vdac-issue:" (:vault-id rcpt) ":" (:dac-id rcpt)))
                                                staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-issue))]
@@ -5056,15 +5063,17 @@
                                      dac (get-in state [:vault-spend-dacs (:dac-id event)])
                                      expired-now? (and dac (>= cur-ep (long (or (:expires-epoch dac) 0))))]
                                  (if (or (> (abs (- cur-ep signed-ep)) 5) expired-now?)
-                                   {:state (update-in state [:diagnostics (if expired-now?
-                                                                            :vault-dac-expired-at-admission
-                                                                            :vault-dac-epoch-skew-rejected)]
-                                                      (fnil inc 0))
-                                    :commands []}
-                                   (let [rcpt (assoc event :epoch signed-ep)
+                                   (let [reason (if expired-now?
+                                                  :vault-dac-expired-at-admission
+                                                  :vault-dac-epoch-skew-rejected)]
+                                     {:state (update-in state [:diagnostics reason] (fnil inc 0))
+                                      :commands [{:type :diagnose :effect :diagnose :reason reason :cur-ep cur-ep :signed-ep signed-ep}]})
+                                   (let [rcpt (-> (select-keys event [:type :receipt-id :dac-id :vault-id :receiver
+                                                                      :amount :epoch :signature :holder-signature])
+                                                  (assoc :epoch signed-ep))
                                          chk (vault/spend-via-vault-dac state rcpt)]
                                      (if-not (:ok? chk)
-                                       {:state (:state chk) :commands []}
+                                       {:state (:state chk) :commands (vec (or (:effects chk) []))}
                                        (if (consensus-mode? state)
                                          (let [rid (or (:receipt-id rcpt) (str "vdac-spend:" (:vault-id rcpt) ":" (:dac-id rcpt) ":" (:epoch rcpt) ":" (:amount rcpt)))
                                                staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-spend))]
@@ -5072,12 +5081,15 @@
                                              {:state (:state staged) :commands (receipt-gossip-commands state staged)}
                                              {:state state :commands []}))
                                          {:state (:state chk) :commands []})))))
-        :vault-spend-dac-revoke (let [chk (vault/revoke-vault-spend-dac state event)]
+        :vault-spend-dac-revoke (let [rcpt (select-keys event [:type :receipt-id :dac-id :vault-id
+                                                               :signer-pubkey :issuer-pubkey :revoker-pubkey
+                                                               :signature :signatures :owner-signatures :root-signatures])
+                                      chk (vault/revoke-vault-spend-dac state rcpt)]
                                   (if-not (:ok? chk)
-                                    {:state (:state chk) :commands []}
+                                    {:state (:state chk) :commands (vec (or (:effects chk) []))}
                                     (if (consensus-mode? state)
-                                      (let [rid (or (:receipt-id event) (str "vdac-revoke:" (:vault-id event) ":" (:dac-id event)))
-                                            staged (stage-receipt state (assoc event :receipt-id rid :type :vault-spend-dac-revoke))]
+                                      (let [rid (or (:receipt-id rcpt) (str "vdac-revoke:" (:vault-id rcpt) ":" (:dac-id rcpt)))
+                                            staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-spend-dac-revoke))]
                                         (if (:ok? staged)
                                           {:state (:state staged) :commands (receipt-gossip-commands state staged)}
                                           {:state state :commands []}))
