@@ -5644,6 +5644,7 @@
         {:state state
          :response {"ok" true
                     "mode" "consensus-vault"
+                    "status" "submitted"
                     "dac_id" (str dac-id)
                     "vault_id" (str vault-id)
                     "issuer" (:pubkey state)
@@ -5659,15 +5660,18 @@
       {:state state :response {"ok" false "error" "invalid-cap"} :net-envelopes [] :stdout-events []}
 
       :else
-      (let [rec (spend-dac/issue-spend-dac
+      (let [eff-allowed-ops (if (seq allowed-ops)
+                              allowed-ops
+                              spend-dac/default-faucet-allowed-ops)
+            rec (spend-dac/issue-spend-dac
                  (:pubkey state)
                  privkey-bytes
-                 (cond-> {:dac-id (str dac-id)
-                          :holder (str holder-pk)
-                          :cap cap
-                          :issued-epoch cur-ep
-                          :expiry-epoch exp-ep}
-                   (seq allowed-ops) (assoc :allowed-ops allowed-ops)))
+                 {:dac-id (str dac-id)
+                  :holder (str holder-pk)
+                  :cap cap
+                  :issued-epoch cur-ep
+                  :expiry-epoch exp-ep
+                  :allowed-ops eff-allowed-ops})
             next-st (assoc-in state [:spend-dacs (str dac-id)] rec)]
         {:state next-st
          :response (cond-> {"ok" true
@@ -5782,6 +5786,7 @@
           {:state state
            :response {"ok" true
                       "mode" "consensus-vault"
+                      "status" "submitted"
                       "dac_id" (str dac-id)
                       "vault_id" (str vault-id)
                       "receiver" recip-pk
@@ -5879,7 +5884,7 @@
                      :receipt-id (str "vdac-revoke:" vault-id ":" dac-id)}
             envelope (wrap-agent-event payload (:pubkey state) privkey-bytes)]
         {:state state
-         :response {"ok" true "mode" "consensus-vault" "dac_id" (str dac-id) "vault_id" (str vault-id) "revoked" true}
+         :response {"ok" true "mode" "consensus-vault" "status" "submitted" "dac_id" (str dac-id) "vault_id" (str vault-id) "pending_revocation" true}
          :net-envelopes [envelope]
          :stdout-events []})
 

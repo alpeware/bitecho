@@ -268,7 +268,8 @@
    "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
    "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
-   "--dac" "--dac-file" "--revocation" "--revocation-file" "--dac-id"
+   "--dac" "--dac-file" "--attach" "--revocation" "--revocation-file" "--dac-id"
+   "--spend-dac" "--dacs" "--spend-dacs" "--vault-id" "--max-per-epoch-bps"
    "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
    "--pointer-file" "--blob-file" "--anchor-file" "--mode"])
 

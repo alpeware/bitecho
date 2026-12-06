@@ -3022,11 +3022,16 @@
               (js->clj (js/JSON.parse s) :keywordize-keys true))))
       (catch :default _ nil))))
 
+(defonce ^:private default-voucher-ledger-atom
+  (atom (transport-rpc/init-voucher-ledger-state)))
+
 (defn- build-full-node-rpc-ctx
-  "BIP-039 Wave C/D (H1/H2/L3): Unified 13-op RPC handler context shared identically between
-   HTTP `POST /relay/v1/send` (`:http`) and UDP/DataChannel wire listeners (`:wire`).
-   Populates `:current-epoch`, `:trusted-dac-anchors`, and `:revoked-dacs` so cryptographic
-   Spend-DAC verification cannot be bypassed live."
+  "BIP-039 Wave C/D (H1/H2/L3) + BIP-038 Gate 4 (Axiom H1): Unified 13-op RPC handler
+   context shared identically between HTTP `POST /relay/v1/send` (`:http`) and
+   UDP/DataChannel wire listeners (`:wire`).
+   Populates `:current-epoch`, `:trusted-dac-anchors`, `:revoked-dacs`, and
+   `:voucher-ledger-atom` so cryptographic Spend-DAC verification and server-side
+   spend/nullifier tracking cannot be bypassed live."
   [rt relay-atom state-atom]
   (let [now-ms (.now js/Date)
         inst (when-let [sa (or (:subnet-atom rt) state-atom)] @sa)
@@ -3042,6 +3047,7 @@
      :current-epoch cur-ep
      :trusted-dac-anchors anchors
      :revoked-dacs revoked
+     :voucher-ledger-atom (or (:voucher-ledger-atom rt) default-voucher-ledger-atom)
      :handlers
      {:chain-state
       (fn [_]

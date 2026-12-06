@@ -1450,11 +1450,14 @@
                                         :now-ms now-ms})))))))
       (catch Exception _ nil))))
 
+(defonce ^:private default-voucher-ledger-atom
+  (atom (transport-rpc/init-voucher-ledger-state)))
+
 (defn build-jvm-rpc-ctx
-  "BIP-039 Wave E (Axiom H1): Production JVM RPC context builder invoked by
-   `handle-relay-send` (`POST /relay/v1/send`) when `:rpc-ctx` is not overridden.
-   Binds all 13 canonical RPC ops directly to `relay-atom`, `subnet-runtime`,
-   and `config`, healing JVM vs Node full-node RPC parity."
+  "BIP-039 Wave E (Axiom H1) + BIP-038 Gate 4 (Axiom H1): Production JVM RPC context builder
+   invoked by `handle-relay-send` (`POST /relay/v1/send`) when `:rpc-ctx` is not overridden.
+   Binds all 13 canonical RPC ops directly to `relay-atom`, `subnet-runtime`, and `config`,
+   and threads `:voucher-ledger-atom` for server-side Spend-DAC spend/nullifier tracking."
   [relay-atom subnet-runtime config]
   (let [subnet-st (when (and subnet-runtime (:subnet-atom subnet-runtime))
                     @(:subnet-atom subnet-runtime))
@@ -1472,6 +1475,7 @@
      :current-epoch cur-ep
      :trusted-dac-anchors trusted-anchors
      :revoked-dacs revoked-dacs
+     :voucher-ledger-atom (or (:voucher-ledger-atom config) default-voucher-ledger-atom)
      :handlers
      {:relay-send
       (fn [p]

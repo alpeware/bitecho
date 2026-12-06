@@ -8,6 +8,7 @@
      empty `:trusted-dac-anchors` + `L3` pure server-side spend/nullifier replay & cap accounting)."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [bitecho.shell.light-node :as jvm-ln])
             #?(:clj [clojure.data.json :as json])
             [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
@@ -97,7 +98,23 @@
                         "agent_pubkey" (:agent-pubkey rev-map)
                         "revoked_epoch" (:revoked-epoch rev-map)
                         "signature" (:signature rev-map)})
-             res-rev-ok (light-core/handle-command (:state res-ok) {"cmd" "dac-revoke" "revocation" rev-json} (:privkey-bytes agent))]
+             res-rev-ok (light-core/handle-command (:state res-ok) {"cmd" "dac-revoke" "revocation" rev-json} (:privkey-bytes agent))
+             ;; Axiom L3: real temp-file --dac-file / --revocation-file roundtrip through enrich-artifact-cmd-map
+             tmp-dac (java.io.File/createTempFile "bip038-dac" ".json")
+             tmp-rev (java.io.File/createTempFile "bip038-rev" ".json")]
+         (try
+           (spit tmp-dac json-dac)
+           (spit tmp-rev rev-json)
+           (let [enriched-att (#'jvm-ln/enrich-artifact-cmd-map "dac-attach" {"cmd" "dac-attach" "dac_file" (.getAbsolutePath tmp-dac)})
+                 res-file-att (light-core/handle-command st0 enriched-att (:privkey-bytes agent))
+                 enriched-rev (#'jvm-ln/enrich-artifact-cmd-map "dac-revoke" {"cmd" "dac-revoke" "revocation_file" (.getAbsolutePath tmp-rev)})
+                 res-file-rev (light-core/handle-command (:state res-file-att) enriched-rev (:privkey-bytes agent))]
+             (is (true? (get-in res-file-att [:response "ok"])) (pr-str (:response res-file-att)))
+             (is (true? (get-in res-file-rev [:response "ok"])) (pr-str (:response res-file-rev)))
+             (is (nil? (:dac (:state res-file-rev)))))
+           (finally
+             (.delete tmp-dac)
+             (.delete tmp-rev)))
          (is (true? (get-in res-ok [:response "ok"])) (pr-str (:response res-ok)))
          (is (= (:dac-id anchor-dac) (get-in res-ok [:response "dac_id"])))
          (is (false? (get-in res-wrong [:response "ok"])))
@@ -123,6 +140,8 @@
                                            (:privkey-bytes issuer))]
       (is (true? (get-in r-iss [:response "ok"])))
       (is (= "local-only" (get-in r-iss [:response "mode"])))
+      ;; Axiom M1: bare spend-dac-issue defaults to default-faucet-allowed-ops (never unrestricted nil)
+      (is (seq (get-in r-iss [:response "allowed_ops"])))
       (is (empty? (:net-envelopes r-iss)))
       (is (true? (get-in r-rev [:response "ok"])))
       (is (= "local-only" (get-in r-rev [:response "mode"])))
