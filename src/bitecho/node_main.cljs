@@ -1021,7 +1021,11 @@
                    (cb res)))]
      (try
        (let [https? (str/starts-with? (str/lower-case url-str) "https://")
-             body-buf (.from (.-Buffer js/globalThis) (str json-body-str) "utf8")
+             buf-ctor (.-Buffer js/globalThis)
+             body-buf (cond
+                        (.isBuffer buf-ctor json-body-str) json-body-str
+                        (instance? js/Uint8Array json-body-str) (.from buf-ctor json-body-str)
+                        :else (.from buf-ctor (str json-body-str) "utf8"))
              url-obj (js/URL. url-str)
              target-host (.-hostname url-obj)
              target-port (int (or (not-empty (str (.-port url-obj))) (if https? 443 80)))
@@ -3618,10 +3622,10 @@
                                            (let [kp (crypto/generate-keypair)]
                                              [(basalt/bytes->hex (:public kp)) (:private kp)]))
                 signed-env (core-mesh/wrap-agent-event req signer-pub signer-priv)
-                env-hex (basalt/bytes->hex (fressian/encode-wire signed-env))
-                body-str (.stringify js/JSON (clj->js {:envelope_hex env-hex}))]
+                wire-bytes (fressian/encode-wire signed-env)
+                body-buf (.from (.-Buffer js/globalThis) wire-bytes)]
             (http-post-json!
-             endpoint body-str (or (:timeout-ms opts) 15000)
+             endpoint body-buf {"Content-Type" "application/octet-stream"} (or (:timeout-ms opts) 15000)
              (fn [resp-body]
                (let [final-res (if (string? resp-body)
                                  (let [parsed (try (js->clj (js/JSON.parse resp-body))

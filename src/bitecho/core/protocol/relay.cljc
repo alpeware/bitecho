@@ -887,3 +887,43 @@
    (reduce-relay state (assoc event :type :relay-submit)))
   ([state envelope now-ms]
    (reduce-relay state {:type :relay-submit :envelope envelope :now-ms now-ms})))
+
+(defn enqueue-rpc-res-item
+  "BIP-039 Wave E (M2): Pure helper enqueueing an async `:rpc-res` Fressian byte payload
+   into `recipient-pubkey`'s relay inbox using the exact canonical inbox entry schema
+   expected by `reduce-relay` `:relay-poll` (`:relay-seq`, `:envelope` hex, `:byte-size`,
+   `:received-at`, normalized recipient pubkey)."
+  [state recipient-pubkey rpc-res-bytes req-id now-ms]
+  (let [recipient (normalize-pubkey-hex recipient-pubkey)
+        now-l (long (or now-ms 0))
+        next-seq (inc (long (get-in state [:inbox-seqs recipient] 0)))
+        wire-hex (basalt/bytes->hex rpc-res-bytes)
+        payload-size #?(:clj (alength ^bytes rpc-res-bytes)
+                        :cljs (.-length rpc-res-bytes))
+        envelope-id (str "rpc-res:" (or req-id "") ":" next-seq)
+        entry {:relay-seq next-seq
+               :relay_seq next-seq
+               :envelope-id envelope-id
+               :envelope_id envelope-id
+               :envelope wire-hex
+               :envelope-hex wire-hex
+               :envelope_hex wire-hex
+               :sender recipient
+               :recipient recipient
+               :received-at now-l
+               :received_at now-l
+               :byte-size (long payload-size)}
+        max-inbox (long (get state :max-inbox-size 256))
+        existing (get-in state [:inboxes recipient] [])
+        new-inbox (conj existing entry)
+        trimmed (if (> (count new-inbox) max-inbox)
+                  (subvec new-inbox (- (count new-inbox) max-inbox))
+                  new-inbox)
+        new-st (-> state
+                   (assoc-in [:inboxes recipient] trimmed)
+                   (assoc-in [:mailboxes recipient] trimmed)
+                   (assoc-in [:inbox-seqs recipient] next-seq)
+                   (update-in [:diagnostics :delivered] (fnil inc 0)))]
+    {:state new-st
+     :recipient recipient
+     :relay-seq next-seq}))

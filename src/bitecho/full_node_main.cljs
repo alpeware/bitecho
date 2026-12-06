@@ -2629,19 +2629,12 @@
                  (let [rpc-res (:rpc-res rpc-out)]
                    (if (:enqueue-poll? rpc-out)
                      (let [now-ms (.now js/Date)
-                           sender (:sender rpc-out)]
+                           norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
                        (swap! relay-atom
                               (fn [st]
-                                (let [cur-seq (inc (long (get-in st [:inbox-seqs sender] 0)))
-                                      item {:seq cur-seq
-                                            :envelope-id (str "rpc-res:" (:req-id rpc-res) ":" cur-seq)
-                                            :envelope (:rpc-res-bytes rpc-out)
-                                            :bytes (.-length (:rpc-res-bytes rpc-out))
-                                            :received-ms now-ms}]
-                                  (-> st
-                                      (assoc-in [:inbox-seqs sender] cur-seq)
-                                      (update-in [:inboxes sender] (fnil conj []) item)))))
-                       (wake-relay-waiters! waiters-atom sender false)
+                                (:state (relay/enqueue-rpc-res-item
+                                         st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
+                       (wake-relay-waiters! waiters-atom norm-sender false)
                        (send-json! res 200 {:ok true :queued true :async true :req_id (:req-id rpc-res)}))
                      (send-json! res (:status rpc-out)
                                  (cond-> {:ok (boolean (:ok? rpc-res))

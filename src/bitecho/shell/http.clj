@@ -1487,19 +1487,12 @@
                (let [rpc-res (:rpc-res rpc-out)
                      now-ms (System/currentTimeMillis)]
                  (if (:enqueue-poll? rpc-out)
-                   (let [sender (:sender rpc-out)]
+                   (let [norm-sender (relay/normalize-pubkey-hex (:sender rpc-out))]
                      (swap! relay-atom
                             (fn [st]
-                              (let [cur-seq (inc (long (get-in st [:inbox-seqs sender] 0)))
-                                    item {:seq cur-seq
-                                          :envelope-id (str "rpc-res:" (:req-id rpc-res) ":" cur-seq)
-                                          :envelope (:rpc-res-bytes rpc-out)
-                                          :bytes (alength ^bytes (:rpc-res-bytes rpc-out))
-                                          :received-ms now-ms}]
-                                (-> st
-                                    (assoc-in [:inbox-seqs sender] cur-seq)
-                                    (update-in [:inboxes sender] (fnil conj []) item)))))
-                     (when-let [waiters (get @relay-waiters-atom sender)]
+                              (:state (relay/enqueue-rpc-res-item
+                                       st norm-sender (:rpc-res-bytes rpc-out) (:req-id rpc-res) now-ms))))
+                     (when-let [waiters (get @relay-waiters-atom norm-sender)]
                        (doseq [p waiters] (deliver p true)))
                      (send-response exchange
                                     {:response/status 200
