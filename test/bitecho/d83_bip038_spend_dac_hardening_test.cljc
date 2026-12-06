@@ -503,3 +503,33 @@
       (is (= 9800 (get-in sm-after-v [:vaults "v-fres" :balance])))
       (is (= 199 (get-in sm-after-v [:ledger (:pubkey-hex recip) :balance])))
       (is (true? (get-in sm-after-v [:vault-spend-dacs "vd-fres" :revoked?]))))))
+
+(deftest bip038-gate3-vault-resolves-network-uri-from-config-network-keyword-test
+  (testing "Gate 3 live bugfix: vault.cljc resolves :network-uri from [:config :network :devnet] when :network-uri is absent on persisted validator state (ns1..ns3)"
+    (let [owner (gen-kp)
+          holder (gen-kp)
+          recip (gen-kp)
+          owner-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex owner)}
+                                                    {:subnet-id "devnet.bitecho.org"})
+                       (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}))
+          holder-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex holder)}
+                                                     {:subnet-id "devnet.bitecho.org"})
+                        (assoc :account {:balance 0 :spendable 0 :seq 0 :deps [] :finalized-epoch 100}))
+          ;; Persisted ns1..ns3 state: :network-uri nil, :config {:network :devnet}
+          v-st0 {:epoch 100
+                 :config {:network :devnet}
+                 :ledger {(:pubkey-hex owner) {:balance 50000 :seq 0 :deps []}}
+                 :vaults {}
+                 :vault-spend-dacs {}}
+          c-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-ns1" "amount" 10000} (:privkey-bytes owner)))))
+          r-c (vault/create-vault v-st0 c-env)
+          i-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-ns1" "vault_id" "v-ns1" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
+          r-i (when (:ok? r-c) (vault/issue-vault-spend-dac (:state r-c) i-env))
+          s-env (:event (first (:net-envelopes (light-core/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-ns1" "vault_id" "v-ns1" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
+          r-s (when (:ok? r-i) (vault/spend-via-vault-dac (:state r-i) s-env))
+          v-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-ns1" "vault_id" "v-ns1"} (:privkey-bytes owner)))))
+          r-v (when (:ok? r-s) (vault/revoke-vault-spend-dac (:state r-s) v-env))]
+      (is (true? (:ok? r-c)) (pr-str (dissoc r-c :state)))
+      (is (true? (:ok? r-i)) (pr-str (dissoc r-i :state)))
+      (is (true? (:ok? r-s)) (pr-str (dissoc r-s :state)))
+      (is (true? (:ok? r-v)) (pr-str (dissoc r-v :state))))))
