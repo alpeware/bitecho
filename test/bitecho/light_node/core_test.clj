@@ -2574,8 +2574,8 @@
           (let [unwrapped (mesh/unwrap-authenticated-agent-event (first (:net-envelopes res-pre-rel)))]
             (is (= secret (:preimage unwrapped)))))
 
-        ;; 5. refund-intent emits refund envelope
-        (let [res-ref (light-core/handle-command s1 {"cmd" "refund-intent" "escrow_id" eid} agent-priv)]
+        ;; 5. refund-intent emits refund envelope (after expires_epoch 20)
+        (let [res-ref (light-core/handle-command (assoc s1 :epoch 21) {"cmd" "refund-intent" "escrow_id" eid} agent-priv)]
           (is (= true (get-in res-ref [:response "ok"])))
           (is (= "refund-submitted" (get-in res-ref [:response "status"])))
           (let [unwrapped (mesh/unwrap-authenticated-agent-event (first (:net-envelopes res-ref)))]
@@ -4015,8 +4015,8 @@
             (is (= "intent-test-1" (get rel-resp "escrow_id")))
             (is (= "intent-test-1" (get rel-resp "intent_id"))))
 
-          ;; refund-intent with intent_id
-          (let [ref-res (light-core/handle-command (:state lock-res)
+          ;; refund-intent with intent_id (after timeout_epoch 25)
+          (let [ref-res (light-core/handle-command (assoc (:state lock-res) :epoch 26)
                                                    {"cmd" "refund-intent"
                                                     "intent_id" "intent-test-1"}
                                                    priv-a)

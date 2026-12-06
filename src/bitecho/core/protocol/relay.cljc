@@ -283,9 +283,11 @@
         net-amt (if (some? (or (:net-amount esc) (get esc "net-amount") (:net_amount esc) (get esc "net_amount")))
                   (str (or (:net-amount esc) (get esc "net-amount") (:net_amount esc) (get esc "net_amount")))
                   "")
-        refund-re (if (some? (or (:refund-reason esc) (get esc "refund-reason") (:refund_reason esc) (get esc "refund_reason")))
-                    (str (or (:refund-reason esc) (get esc "refund-reason") (:refund_reason esc) (get esc "refund_reason")))
-                    "")]
+        raw-ref (or (:refund-reason esc) (get esc "refund-reason") (:refund_reason esc) (get esc "refund_reason"))
+        refund-re (cond
+                    (nil? raw-ref) ""
+                    (keyword? raw-ref) (name raw-ref)
+                    :else (str raw-ref))]
     (str eid ":" payer ":" receiver ":" amt ":" dh ":" cr-ep ":" exp-ep ":" st-name ":" settled-ep ":" net-amt ":" refund-re)))
 
 (defn canonical-chain-state-snapshot-str

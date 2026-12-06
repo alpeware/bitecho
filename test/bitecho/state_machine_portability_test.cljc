@@ -251,9 +251,9 @@
           _ (is (= true (get-in rel-res [:response "ok"])))
           _ (is (= "release-submitted" (get-in rel-res [:response "status"])))
 
-          ;; 4e. refund-intent
-          ref-res (light-core/handle-command st-locked {"cmd" "refund-intent"
-                                                        "escrow_id" eid} priv)
+          ;; 4e. refund-intent (after expires_epoch 25)
+          ref-res (light-core/handle-command (assoc st-locked :epoch 26) {"cmd" "refund-intent"
+                                                                          "escrow_id" eid} priv)
           _ (is (= true (get-in ref-res [:response "ok"])))
           _ (is (= "refund-submitted" (get-in ref-res [:response "status"])))
 

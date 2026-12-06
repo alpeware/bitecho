@@ -1674,9 +1674,11 @@
         net-amt (if (some? (or (:net-amount esc) (get esc "net-amount") (:net_amount esc) (get esc "net_amount")))
                   (str (or (:net-amount esc) (get esc "net-amount") (:net_amount esc) (get esc "net_amount")))
                   "")
-        refund-re (if (some? (or (:refund-reason esc) (get esc "refund-reason") (:refund_reason esc) (get esc "refund_reason")))
-                    (str (or (:refund-reason esc) (get esc "refund-reason") (:refund_reason esc) (get esc "refund_reason")))
-                    "")]
+        raw-ref (or (:refund-reason esc) (get esc "refund-reason") (:refund_reason esc) (get esc "refund_reason"))
+        refund-re (cond
+                    (nil? raw-ref) ""
+                    (keyword? raw-ref) (name raw-ref)
+                    :else (str raw-ref))]
     (str eid ":" payer ":" receiver ":" amt ":" dh ":" cr-ep ":" exp-ep ":" st-name ":" settled-ep ":" net-amt ":" refund-re)))
 
 (defn canonical-chain-state-snapshot-str
@@ -5254,19 +5256,42 @@
                       (:escrow_id cmd-map) (:escrow-id cmd-map))]
     (if (or (nil? escrow-id) (and (string? escrow-id) (str/blank? escrow-id)))
       {:state state :response {"ok" false "error" "missing-escrow-id"} :net-envelopes [] :stdout-events []}
-      (let [refund-payload {:type :refund-intent
-                            :escrow-id escrow-id
-                            :epoch (effective-chain-epoch state)
-                            :receipt-id (str "refund:" escrow-id)}
-            envelope (wrap-agent-event refund-payload (:pubkey state) privkey-bytes)
-            local-escrow (get-in state [:escrows escrow-id])
-            new-state (if local-escrow
-                        (assoc-in state [:escrows escrow-id :status] :refund-submitted)
-                        state)]
-        {:state new-state
-         :response {"ok" true "escrow_id" escrow-id "intent_id" escrow-id "status" "refund-submitted"}
-         :net-envelopes [envelope]
-         :stdout-events []}))))
+      (let [local-escrow (get-in state [:escrows escrow-id])
+            current-epoch (long (effective-chain-epoch state))
+            expires-epoch (when-let [e (or (:expires-epoch local-escrow)
+                                           (get local-escrow "expires-epoch")
+                                           (:expires_epoch local-escrow)
+                                           (get local-escrow "expires_epoch"))]
+                            (long e))
+            self-pk (:pubkey state)
+            receiver (or (:receiver local-escrow) (get local-escrow "receiver")
+                         (:recipient local-escrow) (get local-escrow "recipient"))
+            receiver-voluntary? (and (some? self-pk) (= self-pk receiver))]
+        (if (and local-escrow
+                 (some? expires-epoch)
+                 (not receiver-voluntary?)
+                 (<= current-epoch expires-epoch))
+          {:state state
+           :response {"ok" false
+                      "error" "escrow-not-expired"
+                      "escrow_id" escrow-id
+                      "intent_id" escrow-id
+                      "current_epoch" current-epoch
+                      "expires_epoch" expires-epoch}
+           :net-envelopes []
+           :stdout-events []}
+          (let [refund-payload {:type :refund-intent
+                                :escrow-id escrow-id
+                                :epoch current-epoch
+                                :receipt-id (str "refund:" escrow-id)}
+                envelope (wrap-agent-event refund-payload (:pubkey state) privkey-bytes)
+                new-state (if local-escrow
+                            (assoc-in state [:escrows escrow-id :status] :refund-submitted)
+                            state)]
+            {:state new-state
+             :response {"ok" true "escrow_id" escrow-id "intent_id" escrow-id "status" "refund-submitted"}
+             :net-envelopes [envelope]
+             :stdout-events []}))))))
 
 (defn- exec-escrows
   ([state]

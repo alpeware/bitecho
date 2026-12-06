@@ -88,9 +88,12 @@
                   (and (= relay-kw-str relay-json-str)
                        (= relay-kw-str light-kw-str)
                        (= relay-kw-str light-json-str)
-                       (not (str/includes? relay-kw-str (str "::" (name reason-kw))))
-                       (str/ends-with? (relay/canonical-escrow-entry-str kw-escrow) (str ":" (name reason-kw)))
-                       (true? (light-core/verify-chain-state-snapshot signed-json-snap))))))]
+                       (= (name reason-kw)
+                          (last (str/split (relay/canonical-escrow-entry-str kw-escrow) #":" -1)))
+                       (not (str/includes? relay-kw-str (str ":::" (name reason-kw))))
+                       (true? (:ok? (light-core/verify-chain-state-snapshot
+                                     signed-json-snap
+                                     {:trusted-validators [(:pubkey-hex val-id)]})))))))]
       (is (:pass? res) (pr-str res)))))
 
 (deftest refund-intent-expiry-guard-prop-test

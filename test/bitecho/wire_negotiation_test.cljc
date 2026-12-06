@@ -619,7 +619,7 @@
                                                    (:private alice-kp))
                  escrow-id (get-in r-lock [:response "escrow_id"])
                  r-release (light-node/handle-command (:state r-lock) {"cmd" "release-intent" "escrow_id" escrow-id "preimage" preimage} (:private bob-kp))
-                 r-refund (light-node/handle-command (:state r-lock) {"cmd" "refund-intent" "escrow_id" escrow-id} (:private alice-kp))
+                 r-refund (light-node/handle-command (assoc (:state r-lock) :epoch 51) {"cmd" "refund-intent" "escrow_id" escrow-id} (:private alice-kp))
           ;; 5. submit-vouchers
                  ack-v (rendezvous/create-delivery-ack (:private bob-kp) bob-pub :node1 10 "offer-hash-1" 1 price)
                  st-with-v (assoc st-alice :vouchers [(into {} ack-v)])
