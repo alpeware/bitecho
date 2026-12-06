@@ -70,6 +70,7 @@
             [bitecho.d78-bip039-wave-b-13-verbs-test]
             [bitecho.d79-bip039-wave-c-rpc-transport-test]
             [bitecho.d80-bip039-wave-d-rpc-hardening-test]
+            [bitecho.d81-escrow-canonical-and-refund-guard-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]
