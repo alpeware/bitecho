@@ -542,15 +542,18 @@
                "transfer" "vault-status" "verify-subnet-anchor" "wait"]))
    {"spend-dac-issue"
     {:cmd "spend-dac-issue"
-     :flags [{:key "dac_id"       :flags ["--dac-id"] :type :string}
-             {:key "holder"       :flags ["--holder" "--holder-pubkey"] :type :string}
-             {:key "cap"          :flags ["--cap" "--max-amount"] :type :long}
-             {:key "ttl_epochs"   :flags ["--ttl-epochs"] :type :long}
-             {:key "expiry_epoch" :flags ["--expiry-epoch" "--expires-epoch"] :type :long}
-             {:key "allowed_ops"  :flags ["--allowed-ops"] :type :csv}]}
+     :flags [{:key "dac_id"            :flags ["--dac-id"] :type :string}
+             {:key "vault_id"          :flags ["--vault-id"] :type :string}
+             {:key "holder"            :flags ["--holder" "--holder-pubkey"] :type :string}
+             {:key "cap"               :flags ["--cap" "--max-amount"] :type :long}
+             {:key "max_per_epoch_bps" :flags ["--max-per-epoch-bps"] :type :long}
+             {:key "ttl_epochs"        :flags ["--ttl-epochs"] :type :long}
+             {:key "expiry_epoch"      :flags ["--expiry-epoch" "--expires-epoch"] :type :long}
+             {:key "allowed_ops"       :flags ["--allowed-ops"] :type :csv}]}
     "spend-dac-spend"
     {:cmd "spend-dac-spend"
      :flags [{:key "dac_id"             :flags ["--dac-id"] :type :string}
+             {:key "vault_id"           :flags ["--vault-id"] :type :string}
              {:key "op"                 :flags ["--op"] :type :string}
              {:key "recipient"          :flags ["--recipient" "--receiver" "--to"] :type :string}
              {:key "amount"             :flags ["--amount"] :type :long}
@@ -559,7 +562,8 @@
              {:key "holder_privkey_hex" :flags ["--holder-privkey-hex"] :type :string}]}
     "spend-dac-revoke"
     {:cmd "spend-dac-revoke"
-     :flags [{:key "dac_id" :flags ["--dac-id"] :type :string}]}
+     :flags [{:key "dac_id"   :flags ["--dac-id"] :type :string}
+             {:key "vault_id" :flags ["--vault-id"] :type :string}]}
     "spend-dac-list"
     {:cmd "spend-dac-list"
      :flags []}
@@ -1817,6 +1821,24 @@
                   (has-flag? clean-tokens "--child-epoch"))
               "anchor-subnet"
 
+              (and (has-flag? clean-tokens "--spend-dac")
+                   (has-flag? clean-tokens "--revoke"))
+              "spend-dac-revoke"
+
+              (has-flag? clean-tokens "--spend-dac")
+              "spend-dac-issue"
+
+              (or (has-flag? clean-tokens "--revocation")
+                  (has-flag? clean-tokens "--revocation-file")
+                  (and (has-flag? clean-tokens "--dac")
+                       (has-flag? clean-tokens "--revoke")))
+              "dac-revoke"
+
+              (or (has-flag? clean-tokens "--dac-file")
+                  (has-flag? clean-tokens "--dac")
+                  (has-flag? clean-tokens "--attach"))
+              "dac-attach"
+
               (or (has-flag? clean-tokens "--tombstone")
                   (has-flag? clean-tokens "--revoke"))
               "artifact-revoke"
@@ -1891,6 +1913,10 @@
               (has-flag? clean-tokens "--escrows")
               "escrows"
 
+              (or (has-flag? clean-tokens "--dacs")
+                  (has-flag? clean-tokens "--spend-dacs"))
+              "spend-dac-list"
+
               (has-flag? clean-tokens "--petnames")
               "petname-list"
 
@@ -1927,6 +1953,10 @@
 
               (has-flag? clean-tokens "--vouchers")
               "submit-vouchers"
+
+              (or (has-flag? clean-tokens "--spend-dac")
+                  (has-flag? clean-tokens "--dac-id"))
+              "spend-dac-spend"
 
               (or (has-flag? clean-tokens "--escrow-id")
                   (has-flag? clean-tokens "--intent-id")

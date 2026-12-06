@@ -4364,20 +4364,36 @@
 
 (defn- enrich-artifact-cmd-map
   [verb cmd-map]
-  (let [eff-verb (effective-artifact-domain-verb verb cmd-map)]
-    (if (and (= eff-verb "artifact-put")
-             (nil? (get cmd-map "hex"))
-             (nil? (get cmd-map "data_hex"))
-             (nil? (get cmd-map "text"))
-             (nil? (get cmd-map "data"))
-             (string? (get cmd-map "file"))
-             (not (str/blank? (get cmd-map "file"))))
-      (let [f (get cmd-map "file")]
+  (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
+        m1 (if (and (= eff-verb "artifact-put")
+                    (nil? (get cmd-map "hex"))
+                    (nil? (get cmd-map "data_hex"))
+                    (nil? (get cmd-map "text"))
+                    (nil? (get cmd-map "data"))
+                    (string? (get cmd-map "file"))
+                    (not (str/blank? (get cmd-map "file"))))
+             (let [f (get cmd-map "file")]
+               (if (.existsSync node-fs f)
+                 (let [h (.toString (.readFileSync node-fs f) "hex")]
+                   (assoc cmd-map "hex" h "data_hex" h))
+                 cmd-map))
+             cmd-map)
+        m2 (if (and (nil? (get m1 "dac"))
+                    (string? (get m1 "dac_file"))
+                    (not (str/blank? (get m1 "dac_file"))))
+             (let [f (get m1 "dac_file")]
+               (if (.existsSync node-fs f)
+                 (assoc m1 "dac" (.readFileSync node-fs f "utf8"))
+                 (assoc m1 "dac" "")))
+             m1)]
+    (if (and (nil? (get m2 "revocation"))
+             (string? (get m2 "revocation_file"))
+             (not (str/blank? (get m2 "revocation_file"))))
+      (let [f (get m2 "revocation_file")]
         (if (.existsSync node-fs f)
-          (let [h (.toString (.readFileSync node-fs f) "hex")]
-            (assoc cmd-map "hex" h "data_hex" h))
-          cmd-map))
-      cmd-map)))
+          (assoc m2 "revocation" (.readFileSync node-fs f "utf8"))
+          (assoc m2 "revocation" "")))
+      m2)))
 
 (defn- maybe-write-artifact-out-file!
   "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically

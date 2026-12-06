@@ -302,11 +302,12 @@
         (assoc :allowed-ops (or (:allowed-ops voucher) (get voucher "allowed_ops")))))))
 
 (defn valid-rpc-voucher?
-  "BIP-039 Wave D (L3): Real cryptographic Spend-DAC validator for Tier 2 `:voucher`
-   proofs attached to `:rpc-req`. Verifies Ed25519 issuer signature via
-   `spend-dac/verify-spend-dac-signature`, non-revocation, positive remaining cap,
-   epoch expiry (when `:current-epoch` provided), and trusted issuer anchor (when
-   `:trusted-dac-anchors` provided). Shape-only / forged vouchers always fail closed."
+  "BIP-039 Wave D (L3) + BIP-038 Gate 4 (N4): Real cryptographic Spend-DAC validator
+   for Tier 2 `:voucher` proofs attached to `:rpc-req`. Verifies Ed25519 issuer signature
+   via `spend-dac/verify-spend-dac-signature`, non-revocation, positive remaining cap,
+   epoch expiry, and trusted issuer anchor.
+   Fails closed (N4) when `:current-epoch` is missing/non-integer or `:trusted-dac-anchors`
+   is empty/omitted. Shape-only / forged vouchers always fail closed."
   ([voucher]
    (valid-rpc-voucher? voucher {}))
   ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs]}]
@@ -320,13 +321,64 @@
                           (set (map #(str/lower-case (str %)) trusted-dac-anchors)))
             revoked-set (or revoked-dacs #{})]
         (and (= :spend-dac (:type dac))
+             (integer? current-epoch)
+             (seq trusted-set)
              (pos? cap)
              (< spent cap)
              (not (:revoked? dac))
              (not (contains? revoked-set (:dac-id dac)))
-             (or (nil? current-epoch) (<= (long current-epoch) expiry))
-             (or (nil? trusted-set) (and issuer-lc (contains? trusted-set issuer-lc)))
+             (<= (long current-epoch) expiry)
+             issuer-lc
+             (contains? trusted-set issuer-lc)
              (spend-dac/verify-spend-dac-signature dac)))))))
+
+(defn init-voucher-ledger-state
+  "BIP-038 Gate 4 (L3): Initializes pure server-side Spend-DAC spend & nullifier ledger."
+  []
+  {:spent {}
+   :seen-nullifiers #{}
+   :diagnostics {:charged 0
+                 :replayed 0
+                 :cap-exceeded 0
+                 :invalid-voucher 0}})
+
+(defn reduce-rpc-voucher-charge
+  "BIP-038 Gate 4 (L3): Pure Sans-IO server-side Spend-DAC spend & nullifier reducer.
+   Returns `[new-ledger-state result]`:
+   - Rejects invalid/untrusted/expired vouchers (`:voucher-required` + `:diagnose`).
+   - Rejects replayed `[dac-id nullifier]` pairs (`:voucher-replay` + `:diagnose`).
+   - Rejects spends exceeding `(:cap dac)` (`:voucher-cap-exceeded` + `:diagnose`).
+   - Otherwise records `[dac-id nullifier]` and increments `[:spent dac-id]`."
+  [ledger-state req {:keys [charge-amount] :as opts}]
+  (let [st (or ledger-state (init-voucher-ledger-state))
+        voucher (:voucher req)
+        dac (normalize-spend-dac-voucher voucher)
+        amt (long (or charge-amount 1))]
+    (if-not (and dac (valid-rpc-voucher? voucher opts))
+      [(update-in st [:diagnostics :invalid-voucher] (fnil inc 0))
+       (fail-diagnose :voucher-required {:op (:op req)})]
+      (let [dac-id (str (:dac-id dac))
+            cap (long (or (:cap dac) 0))
+            nonce (str (or (:nonce voucher) (get voucher "nonce") (:req-id req) ""))
+            nullifier [dac-id nonce]
+            prior-spent (long (max (long (or (:spent dac) 0))
+                                   (long (get-in st [:spent dac-id] 0))))
+            next-spent (+ prior-spent amt)]
+        (cond
+          (contains? (:seen-nullifiers st) nullifier)
+          [(update-in st [:diagnostics :replayed] (fnil inc 0))
+           (fail-diagnose :voucher-replay {:dac-id dac-id :nonce nonce})]
+
+          (> next-spent cap)
+          [(update-in st [:diagnostics :cap-exceeded] (fnil inc 0))
+           (fail-diagnose :voucher-cap-exceeded {:dac-id dac-id :spent prior-spent :charge amt :cap cap})]
+
+          :else
+          [(-> st
+               (assoc-in [:spent dac-id] next-spent)
+               (update :seen-nullifiers (fnil conj #{}) nullifier)
+               (update-in [:diagnostics :charged] (fnil inc 0)))
+           {:ok? true :dac-id dac-id :spent next-spent :remaining (- cap next-spent)}])))))
 
 (defn enforce-rpc-voucher-policy
   "Enforces identical Tier 2 cryptographic Spend-DAC `:voucher` verification across

@@ -2563,6 +2563,22 @@
                     (assoc cmd-map "hex" h "data_hex" h))
                   cmd-map))
               cmd-map)
+         m1 (if (and (nil? (get m1 "dac"))
+                     (string? (get m1 "dac_file"))
+                     (not (str/blank? (get m1 "dac_file"))))
+              (let [f (io/file (get m1 "dac_file"))]
+                (if (.exists f)
+                  (assoc m1 "dac" (slurp f))
+                  (assoc m1 "dac" "")))
+              m1)
+         m1 (if (and (nil? (get m1 "revocation"))
+                     (string? (get m1 "revocation_file"))
+                     (not (str/blank? (get m1 "revocation_file"))))
+              (let [f (io/file (get m1 "revocation_file"))]
+                (if (.exists f)
+                  (assoc m1 "revocation" (slurp f))
+                  (assoc m1 "revocation" "")))
+              m1)
          art-relay (or (get m1 "relay_url") (get m1 "relay-url") (:relay-url m1) default-relay-url)]
      (if (and (contains? #{"artifact-put" "artifact-revoke"} eff-verb)
               (nil? (get m1 "seq"))

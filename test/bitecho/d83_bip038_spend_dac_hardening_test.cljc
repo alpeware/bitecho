@@ -32,11 +32,11 @@
 
 (deftest bip038-gate1-canonical-cli-routing-test
   (testing "#9: canonical put/list/spend routes desugar Spend-DAC & anchor-DAC flags cleanly"
-    (let [r-issue (cli/build-cmd-map ["put" "--spend-dac" "--dac-id" "sd-1" "--holder" "bob" "--cap" "500" "--vault-id" "v-1"])
-          r-revoke (cli/build-cmd-map ["put" "--spend-dac" "--revoke" "--dac-id" "sd-1" "--vault-id" "v-1"])
-          r-attach (cli/build-cmd-map ["put" "--dac" "--attach" "--dac-file" "/tmp/my-dac.json"])
-          r-list (cli/build-cmd-map ["list" "--dacs"])
-          r-spend (cli/build-cmd-map ["spend" "--spend-dac" "--dac-id" "sd-1" "--to" "bob" "--amount" "100" "--vault-id" "v-1"])]
+    (let [r-issue (cli/build-cmd-map "put" ["--spend-dac" "--dac-id" "sd-1" "--holder" "bob" "--cap" "500" "--vault-id" "v-1"])
+          r-revoke (cli/build-cmd-map "put" ["--spend-dac" "--revoke" "--dac-id" "sd-1" "--vault-id" "v-1"])
+          r-attach (cli/build-cmd-map "put" ["--dac" "--attach" "--dac-file" "/tmp/my-dac.json"])
+          r-list (cli/build-cmd-map "list" ["--dacs"])
+          r-spend (cli/build-cmd-map "spend" ["--spend-dac" "--dac-id" "sd-1" "--to" "bob" "--amount" "100" "--vault-id" "v-1"])]
       (is (= "spend-dac-issue" (get r-issue "cmd")))
       (is (= "put" (get r-issue "canonical_cmd")))
       (is (= "v-1" (get r-issue "vault_id")))
@@ -117,17 +117,18 @@
           holder (gen-kp)
           recv (gen-kp)
           vid "vault-faucet-1"
-          ;; Build a real active custody vault in vault.cljc state
-          v-st0 {:network-uri ""
-                 :network-genesis-cid ""
+          st-root (light-core/init-light-state {:pubkey (:pubkey-hex root)} {:epoch 10})
+          st-holder (light-core/init-light-state {:pubkey (:pubkey-hex holder)} {:epoch 12})
+          ;; Build a real active custody vault in vault.cljc state matching st-root's network-uri
+          v-st0 {:network-uri (str (or (:network-uri st-root) ""))
+                 :network-genesis-cid (str (or (:network-genesis-cid st-root) ""))
                  :vaults {vid {:vault-id vid
+                               :payer (:pubkey-hex root)
                                :owner-pubkey (:pubkey-hex root)
                                :balance 100000
                                :status :active}}
                  :vault-spend-dacs {}
                  :ledger {}}
-          st-root (light-core/init-light-state {:pubkey (:pubkey-hex root)} {:epoch 10})
-          st-holder (light-core/init-light-state {:pubkey (:pubkey-hex holder)} {:epoch 12})
           ;; 1. Issue vault-spend-dac
           r-iss (light-core/handle-command st-root
                                            {"cmd" "spend-dac-issue"

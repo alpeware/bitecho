@@ -481,7 +481,10 @@
     :reconfigure-membership
     :query-chain-state
     :artifact-blob-chunk-req
-    :rpc-req})
+    :rpc-req
+    :vault-spend-dac-issue
+    :vault-spend-dac-spend
+    :vault-spend-dac-revoke})
 
 (defn canonicalize-for-signing
   "Recursively converts a data structure into a content-deterministic

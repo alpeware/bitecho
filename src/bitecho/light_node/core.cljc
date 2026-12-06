@@ -5560,11 +5560,16 @@
      :stdout-events []}))
 
 (defn- exec-spend-dac-issue
-  "D4: Pure `/ctl` handler issuing a signed BIP-031 Spend-DAC allowance
-   (defaults to Simon's 1,000,000 ECH cap and 720-epoch / 30-day expiry)."
+  "D4 + BIP-038 Gate 2: Pure `/ctl` handler issuing a Spend-DAC.
+   - When `vault_id` is supplied: signs and emits a consensus `:vault-spend-dac-issue`
+     envelope (`:mode \"consensus-vault\"`).
+   - Otherwise: issues a local off-chain/RPC `bitecho-spend-dac-v1` voucher
+     (`:mode \"local-only\"`, `:net-envelopes []`)."
   [state cmd-map privkey-bytes]
   (let [dac-id (or (get cmd-map "dac_id") (get cmd-map "dac-id")
                    (:dac_id cmd-map) (:dac-id cmd-map))
+        vault-id (or (get cmd-map "vault_id") (get cmd-map "vault-id")
+                     (:vault_id cmd-map) (:vault-id cmd-map))
         raw-holder (or (get cmd-map "holder") (get cmd-map "holder_pubkey")
                        (:holder cmd-map) (:holder-pubkey cmd-map))
         resolved (when raw-holder (resolve-counterparty state raw-holder))
@@ -5577,6 +5582,10 @@
                                            (:max_amount cmd-map) (:max-amount cmd-map))
                                        nil)
                       default-faucet-spend-dac-cap-ech))
+        max-bps (long (or (parse-long-safe (or (get cmd-map "max_per_epoch_bps") (get cmd-map "max-per-epoch-bps")
+                                               (:max_per_epoch_bps cmd-map) (:max-per-epoch-bps cmd-map))
+                                           nil)
+                          500))
         ttl (long (or (parse-long-safe (or (get cmd-map "ttl_epochs") (get cmd-map "ttl-epochs")
                                            (:ttl_epochs cmd-map) (:ttl-epochs cmd-map))
                                        nil)
@@ -5596,6 +5605,44 @@
       (or (nil? holder-pk) (str/blank? (str holder-pk)))
       {:state state :response {"ok" false "error" "missing-holder"} :net-envelopes [] :stdout-events []}
 
+      (and (string? vault-id) (not (str/blank? vault-id)))
+      (let [net-uri (str (or (:network-uri state) ""))
+            gen-cid (str (or (:network-genesis-cid state) ""))
+            tuple (vault/dac-issue-signing-tuple
+                   {:network-uri net-uri
+                    :network-genesis-cid gen-cid
+                    :dac-id (str dac-id)
+                    :vault-id (str vault-id)
+                    :holder-pubkey (str holder-pk)
+                    :max-per-epoch-bps max-bps
+                    :issued-epoch cur-ep
+                    :expires-epoch exp-ep})
+            sig-hex (basalt/bytes->hex (crypto/sign-canonical privkey-bytes tuple))
+            payload {:type :vault-spend-dac-issue
+                     :dac-id (str dac-id)
+                     :vault-id (str vault-id)
+                     :holder-pubkey (str holder-pk)
+                     :max-per-epoch-bps max-bps
+                     :issued-epoch cur-ep
+                     :expires-epoch exp-ep
+                     :signer-pubkey (:pubkey state)
+                     :signature sig-hex
+                     :receipt-id (str "vdac-issue:" vault-id ":" dac-id)}
+            envelope (wrap-agent-event payload (:pubkey state) privkey-bytes)]
+        {:state state
+         :response {"ok" true
+                    "mode" "consensus-vault"
+                    "dac_id" (str dac-id)
+                    "vault_id" (str vault-id)
+                    "issuer" (:pubkey state)
+                    "holder" (str holder-pk)
+                    "max_per_epoch_bps" max-bps
+                    "issued_epoch" cur-ep
+                    "expires_epoch" exp-ep
+                    "revoked" false}
+         :net-envelopes [envelope]
+         :stdout-events []})
+
       (not (pos? cap))
       {:state state :response {"ok" false "error" "invalid-cap"} :net-envelopes [] :stdout-events []}
 
@@ -5612,6 +5659,7 @@
             next-st (assoc-in state [:spend-dacs (str dac-id)] rec)]
         {:state next-st
          :response (cond-> {"ok" true
+                            "mode" "local-only"
                             "dac_id" (str dac-id)
                             "issuer" (:issuer rec)
                             "holder" (:holder rec)
@@ -5625,7 +5673,10 @@
          :stdout-events []}))))
 
 (defn- exec-spend-dac-list
-  "D4: Pure `/ctl` handler listing all Spend-DACs in light-node state."
+  "D4 + BIP-038 Gate 1: Pure `/ctl` handler listing all 3 DAC schemas cleanly separated:
+   - `spend_dacs`: off-chain/RPC `bitecho-spend-dac-v1` vouchers
+   - `vault_spend_dacs`: synced on-chain `:vault-spend-dac-*` allowances
+   - `anchor_dac`: attached `bitecho-dac-v1` anchor delegation DAC (if any)"
   [state _cmd-map]
   (let [dacs (or (:spend-dacs state) {})
         items (vec (for [[did rec] (sort-by key dacs)]
@@ -5641,99 +5692,183 @@
                                 "expiry_epoch" (long (or (:expiry-epoch rec) 0))
                                 "revoked" (boolean (:revoked? rec))}
                          (seq (:allowed-ops rec))
-                         (assoc "allowed_ops" (vec (sort (map name (:allowed-ops rec)))))))))]
+                         (assoc "allowed_ops" (vec (sort (map name (:allowed-ops rec)))))))))
+        vdacs (vec (for [[did d] (sort-by key (or (get-in state [:vault-state :vault-spend-dacs]) {}))]
+                     {"dac_id" (str did)
+                      "vault_id" (:vault-id d)
+                      "holder" (:holder-pubkey d)
+                      "max_per_epoch_bps" (long (or (:max-per-epoch-bps d) 0))
+                      "issued_epoch" (long (or (:issued-epoch d) 0))
+                      "expires_epoch" (long (or (:expires-epoch d) 0))
+                      "revoked" (boolean (:revoked? d))}))]
     {:state state
      :response {"ok" true
                 "count" (count items)
-                "spend_dacs" items}
+                "spend_dacs" items
+                "vault_spend_dacs" vdacs
+                "anchor_dac" (:dac state)}
      :net-envelopes []
      :stdout-events []}))
 
 (defn- exec-spend-dac-spend
-  "D4: Pure `/ctl` handler validating and applying a BIP-031 Spend-DAC debit
-   via real `bitecho.economy.spend-dac/validate-and-apply-spend-dac-debit`."
+  "D4 + BIP-038 Gate 2: Pure `/ctl` handler for Spend-DAC spends.
+   - When `vault_id` is supplied: signs and emits a consensus `:vault-spend-dac-spend`
+     envelope (`:mode \"consensus-vault\"`).
+   - Otherwise: validates and applies local off-chain `bitecho-spend-dac-v1` debit
+     (`:mode \"local-only\"`, `:net-envelopes []`)."
   [state cmd-map privkey-bytes]
   (let [dac-id (or (get cmd-map "dac_id") (get cmd-map "dac-id")
                    (:dac_id cmd-map) (:dac-id cmd-map))
-        rec (when dac-id (get-in state [:spend-dacs (str dac-id)]))]
-    (if-not rec
-      {:state (update-in state [:diagnostics :spend-dac-spend-rejected] (fnil inc 0))
-       :response {"ok" false "error" "unknown-spend-dac"}
-       :net-envelopes []
-       :stdout-events []}
-      (let [cur-ep (effective-chain-epoch state)
-            raw-op (or (get cmd-map "op") (:op cmd-map) :transfer)
-            op-kw (if (keyword? raw-op)
-                    raw-op
-                    (keyword (str/replace (str/trim (str raw-op)) #"^:+" "")))
-            raw-recip (or (get cmd-map "recipient") (get cmd-map "receiver") (get cmd-map "to")
-                          (:recipient cmd-map) (:receiver cmd-map) (:to cmd-map) (:pubkey state))
-            resolved (when raw-recip (resolve-counterparty state raw-recip))
-            recip-pk (if (and (map? resolved) (:pubkey resolved))
-                       (:pubkey resolved)
-                       (str raw-recip))
-            amount (long (or (parse-long-safe (or (get cmd-map "amount") (:amount cmd-map)) nil) 0))
-            burn-fee (long (or (parse-long-safe (or (get cmd-map "burn_fee") (get cmd-map "burn-fee")
-                                                    (get cmd-map "burn") (:burn-fee cmd-map) (:burn cmd-map))
-                                                nil)
-                               0))
-            nonce (str (or (get cmd-map "nonce") (:nonce cmd-map) (str "sdac-" cur-ep "-" amount)))
-            holder-priv-hex (or (get cmd-map "holder_privkey_hex") (get cmd-map "holder-privkey-hex")
-                                (:holder_privkey_hex cmd-map) (:holder-privkey-hex cmd-map))
-            holder-priv (if (and (string? holder-priv-hex) (not (str/blank? holder-priv-hex)))
-                          (basalt/hex->bytes holder-priv-hex)
-                          privkey-bytes)
-            intent (spend-dac/sign-spend-dac-intent
-                    holder-priv
-                    {:dac-id (str dac-id)
-                     :holder (:holder rec)
-                     :op op-kw
-                     :recipient recip-pk
-                     :amount amount
-                     :burn-fee burn-fee
-                     :epoch cur-ep
-                     :nonce nonce})
-            issuer-pk (:issuer rec)
-            issuer-bal (long (or (get-in state [:account :spendable])
-                                 (get-in state [:account :balance])
-                                 (:cap rec)
-                                 0))
-            ledger-ctx {:epoch cur-ep
-                        :ledger {issuer-pk {:balance issuer-bal}}
-                        :spend-dacs (:spend-dacs state)
-                        :used-spend-dac-nonces (or (:used-spend-dac-nonces state) #{})}
-            res (spend-dac/validate-and-apply-spend-dac-debit ledger-ctx intent)]
-        (if (:ok? res)
-          (let [st-after (:state res)
-                upd-rec (get-in st-after [:spend-dacs (str dac-id)])
-                next-st (-> state
-                            (assoc :spend-dacs (:spend-dacs st-after)
-                                   :used-spend-dac-nonces (:used-spend-dac-nonces st-after)))]
-            {:state next-st
-             :response {"ok" true
-                        "dac_id" (str dac-id)
-                        "op" (name op-kw)
-                        "amount" amount
-                        "burn_fee" burn-fee
-                        "spent" (long (or (:spent upd-rec) 0))
-                        "remaining" (max 0 (- (long (or (:cap upd-rec) 0))
-                                              (long (or (:spent upd-rec) 0))))}
-             :net-envelopes []
-             :stdout-events []})
+        vault-id (or (get cmd-map "vault_id") (get cmd-map "vault-id")
+                     (:vault_id cmd-map) (:vault-id cmd-map))
+        cur-ep (effective-chain-epoch state)
+        raw-recip (or (get cmd-map "recipient") (get cmd-map "receiver") (get cmd-map "to")
+                      (:recipient cmd-map) (:receiver cmd-map) (:to cmd-map) (:pubkey state))
+        resolved (when raw-recip (resolve-counterparty state raw-recip))
+        recip-pk (if (and (map? resolved) (:pubkey resolved))
+                   (:pubkey resolved)
+                   (str raw-recip))
+        amount (long (or (parse-long-safe (or (get cmd-map "amount") (:amount cmd-map)) nil) 0))
+        holder-priv-hex (or (get cmd-map "holder_privkey_hex") (get cmd-map "holder-privkey-hex")
+                            (:holder_privkey_hex cmd-map) (:holder-privkey-hex cmd-map))
+        holder-priv (if (and (string? holder-priv-hex) (not (str/blank? holder-priv-hex)))
+                      (basalt/hex->bytes holder-priv-hex)
+                      privkey-bytes)]
+    (if (and (string? vault-id) (not (str/blank? vault-id)))
+      (cond
+        (or (nil? dac-id) (str/blank? (str dac-id)))
+        {:state state :response {"ok" false "error" "missing-dac-id"} :net-envelopes [] :stdout-events []}
+
+        (not (pos? amount))
+        {:state state :response {"ok" false "error" "invalid-amount"} :net-envelopes [] :stdout-events []}
+
+        :else
+        (let [net-uri (str (or (:network-uri state) ""))
+              gen-cid (str (or (:network-genesis-cid state) ""))
+              tuple (vault/dac-spend-signing-tuple
+                     {:network-uri net-uri
+                      :network-genesis-cid gen-cid
+                      :dac-id (str dac-id)
+                      :vault-id (str vault-id)
+                      :receiver recip-pk
+                      :amount amount
+                      :epoch cur-ep})
+              sig-hex (basalt/bytes->hex (crypto/sign-canonical holder-priv tuple))
+              payload {:type :vault-spend-dac-spend
+                       :dac-id (str dac-id)
+                       :vault-id (str vault-id)
+                       :receiver recip-pk
+                       :amount amount
+                       :epoch cur-ep
+                       :signature sig-hex
+                       :receipt-id (str "vdac-spend:" vault-id ":" dac-id ":" cur-ep ":" amount)}
+              envelope (wrap-agent-event payload (:pubkey state) privkey-bytes)]
+          {:state state
+           :response {"ok" true
+                      "mode" "consensus-vault"
+                      "dac_id" (str dac-id)
+                      "vault_id" (str vault-id)
+                      "receiver" recip-pk
+                      "amount" amount
+                      "epoch" cur-ep}
+           :net-envelopes [envelope]
+           :stdout-events []}))
+      (let [rec (when dac-id (get-in state [:spend-dacs (str dac-id)]))]
+        (if-not rec
           {:state (update-in state [:diagnostics :spend-dac-spend-rejected] (fnil inc 0))
-           :response {"ok" false
-                      "error" (name (or (:error res) :spend-dac-rejected))}
+           :response {"ok" false "error" "unknown-spend-dac"}
            :net-envelopes []
-           :stdout-events []})))))
+           :stdout-events []}
+          (let [raw-op (or (get cmd-map "op") (:op cmd-map) :transfer)
+                op-kw (if (keyword? raw-op)
+                        raw-op
+                        (keyword (str/replace (str/trim (str raw-op)) #"^:+" "")))
+                burn-fee (long (or (parse-long-safe (or (get cmd-map "burn_fee") (get cmd-map "burn-fee")
+                                                        (get cmd-map "burn") (:burn-fee cmd-map) (:burn cmd-map))
+                                                    nil)
+                                   0))
+                nonce (str (or (get cmd-map "nonce") (:nonce cmd-map) (str "sdac-" cur-ep "-" amount)))
+                intent (spend-dac/sign-spend-dac-intent
+                        holder-priv
+                        {:dac-id (str dac-id)
+                         :holder (:holder rec)
+                         :op op-kw
+                         :recipient recip-pk
+                         :amount amount
+                         :burn-fee burn-fee
+                         :epoch cur-ep
+                         :nonce nonce})
+                issuer-pk (:issuer rec)
+                issuer-bal (long (or (get-in state [:account :spendable])
+                                     (get-in state [:account :balance])
+                                     (:cap rec)
+                                     0))
+                ledger-ctx {:epoch cur-ep
+                            :ledger {issuer-pk {:balance issuer-bal}}
+                            :spend-dacs (:spend-dacs state)
+                            :used-spend-dac-nonces (or (:used-spend-dac-nonces state) #{})}
+                res (spend-dac/validate-and-apply-spend-dac-debit ledger-ctx intent)]
+            (if (:ok? res)
+              (let [st-after (:state res)
+                    upd-rec (get-in st-after [:spend-dacs (str dac-id)])
+                    next-st (-> state
+                                (assoc :spend-dacs (:spend-dacs st-after)
+                                       :used-spend-dac-nonces (:used-spend-dac-nonces st-after)))]
+                {:state next-st
+                 :response {"ok" true
+                            "mode" "local-only"
+                            "dac_id" (str dac-id)
+                            "op" (name op-kw)
+                            "amount" amount
+                            "burn_fee" burn-fee
+                            "spent" (long (or (:spent upd-rec) 0))
+                            "remaining" (max 0 (- (long (or (:cap upd-rec) 0))
+                                                  (long (or (:spent upd-rec) 0))))}
+                 :net-envelopes []
+                 :stdout-events []})
+              {:state (update-in state [:diagnostics :spend-dac-spend-rejected] (fnil inc 0))
+               :response {"ok" false
+                          "error" (name (or (:error res) :spend-dac-rejected))}
+               :net-envelopes []
+               :stdout-events []})))))))
 
 (defn- exec-spend-dac-revoke
-  "D4: Pure `/ctl` handler revoking an issued BIP-031 Spend-DAC fail-closed."
+  "D4 + BIP-038 Gate 2: Pure `/ctl` handler revoking a Spend-DAC fail-closed.
+   - When `vault_id` is supplied: signs and emits a consensus `:vault-spend-dac-revoke`
+     envelope (`:mode \"consensus-vault\"`).
+   - Otherwise: revokes local off-chain `bitecho-spend-dac-v1` (`:mode \"local-only\"`)."
   [state cmd-map privkey-bytes]
   (let [dac-id (or (get cmd-map "dac_id") (get cmd-map "dac-id")
                    (:dac_id cmd-map) (:dac-id cmd-map))
+        vault-id (or (get cmd-map "vault_id") (get cmd-map "vault-id")
+                     (:vault_id cmd-map) (:vault-id cmd-map))
         cur-ep (effective-chain-epoch state)]
-    (if (or (nil? dac-id) (str/blank? (str dac-id)))
+    (cond
+      (or (nil? dac-id) (str/blank? (str dac-id)))
       {:state state :response {"ok" false "error" "missing-dac-id"} :net-envelopes [] :stdout-events []}
+
+      (and (string? vault-id) (not (str/blank? vault-id)))
+      (let [net-uri (str (or (:network-uri state) ""))
+            gen-cid (str (or (:network-genesis-cid state) ""))
+            tuple (vault/dac-revoke-signing-tuple
+                   {:network-uri net-uri
+                    :network-genesis-cid gen-cid
+                    :dac-id (str dac-id)
+                    :vault-id (str vault-id)})
+            sig-hex (basalt/bytes->hex (crypto/sign-canonical privkey-bytes tuple))
+            payload {:type :vault-spend-dac-revoke
+                     :dac-id (str dac-id)
+                     :vault-id (str vault-id)
+                     :signer-pubkey (:pubkey state)
+                     :signature sig-hex
+                     :receipt-id (str "vdac-revoke:" vault-id ":" dac-id)}
+            envelope (wrap-agent-event payload (:pubkey state) privkey-bytes)]
+        {:state state
+         :response {"ok" true "mode" "consensus-vault" "dac_id" (str dac-id) "vault_id" (str vault-id) "revoked" true}
+         :net-envelopes [envelope]
+         :stdout-events []})
+
+      :else
       (let [res (spend-dac/revoke-spend-dac {:spend-dacs (or (:spend-dacs state) {})
                                              :epoch cur-ep}
                                             (:pubkey state)
@@ -5742,7 +5877,7 @@
                                             cur-ep)]
         (if (:ok? res)
           {:state (assoc state :spend-dacs (get-in res [:state :spend-dacs]))
-           :response {"ok" true "dac_id" (str dac-id) "revoked" true}
+           :response {"ok" true "mode" "local-only" "dac_id" (str dac-id) "revoked" true}
            :net-envelopes []
            :stdout-events []}
           {:state state
@@ -5750,26 +5885,67 @@
            :net-envelopes []
            :stdout-events []})))))
 
-(defn- exec-dac-attach [state cmd-map]
-  (let [raw-dac (or (get cmd-map "dac") (:dac cmd-map) cmd-map)
-        cur-ep (when (:epoch-initialized? state) (:epoch state))
-        res (verify-dac raw-dac {:expected-agent-pubkey (:pubkey state)
-                                 :current-epoch cur-ep
-                                 :revoked-dac-ids (:revoked-dacs state)})]
-    (if-not (:ok? res)
+(defn- parse-dac-payload-map
+  "BIP-038 Gate 1 (#20): Parses an inline JSON or EDN string DAC payload into a map,
+   returning `nil` fail-closed on malformed input."
+  [raw]
+  (cond
+    (map? raw) raw
+    (string? raw)
+    (let [s (str/trim raw)]
+      (when-not (str/blank? s)
+        (or (try
+              (let [parsed #?(:clj (json/read-str s)
+                              :cljs (js->clj (js/JSON.parse s)))]
+                (when (map? parsed) parsed))
+              (catch #?(:clj Exception :cljs :default) _ nil))
+            (try
+              (let [parsed (edn/read-string s)]
+                (when (map? parsed) parsed))
+              (catch #?(:clj Exception :cljs :default) _ nil)))))
+    :else nil))
+
+(defn- exec-dac-attach
+  "BIP-038 Gate 1 (#20): Attaches an anchor delegation DAC (`bitecho-dac-v1`).
+   Parses inline JSON/EDN strings fail-closed and explicitly rejects `spend-dac`
+   schema maps so anchor DACs and Spend-DACs are never conflated."
+  [state cmd-map]
+  (let [raw-input (or (get cmd-map "dac") (:dac cmd-map) cmd-map)
+        parsed-dac (parse-dac-payload-map raw-input)
+        raw-type (when (map? parsed-dac)
+                   (or (:type parsed-dac) (get parsed-dac "type")))]
+    (cond
+      (nil? parsed-dac)
       {:state state
-       :response {"ok" false "error" (:error res)}
+       :response {"ok" false "error" "malformed-dac"}
        :net-envelopes []
        :stdout-events []}
-      (let [dac (:dac res)]
-        {:state (assoc state :dac dac)
-         :response {"ok" true
-                    "dac_id" (:dac-id res)
-                    "anchor_pubkey" (:anchor-pubkey res)
-                    "agent_pubkey" (:agent-pubkey res)
-                    "expires_epoch" (long (or (:expires-epoch dac) (get dac "expires_epoch") 0))}
-         :net-envelopes []
-         :stdout-events []}))))
+
+      (contains? #{:spend-dac "spend-dac" :vault-spend-dac "vault-spend-dac"} raw-type)
+      {:state state
+       :response {"ok" false "error" "wrong-dac-schema-use-spend-dac"}
+       :net-envelopes []
+       :stdout-events []}
+
+      :else
+      (let [cur-ep (when (:epoch-initialized? state) (:epoch state))
+            res (verify-dac parsed-dac {:expected-agent-pubkey (:pubkey state)
+                                        :current-epoch cur-ep
+                                        :revoked-dac-ids (:revoked-dacs state)})]
+        (if-not (:ok? res)
+          {:state state
+           :response {"ok" false "error" (:error res)}
+           :net-envelopes []
+           :stdout-events []}
+          (let [dac (:dac res)]
+            {:state (assoc state :dac dac)
+             :response {"ok" true
+                        "dac_id" (:dac-id res)
+                        "anchor_pubkey" (:anchor-pubkey res)
+                        "agent_pubkey" (:agent-pubkey res)
+                        "expires_epoch" (long (or (:expires-epoch dac) (get dac "expires_epoch") 0))}
+             :net-envelopes []
+             :stdout-events []}))))))
 
 (defn- exec-dac-revoke [state cmd-map]
   (let [raw-rev (or (get cmd-map "revocation") (:revocation cmd-map) cmd-map)]

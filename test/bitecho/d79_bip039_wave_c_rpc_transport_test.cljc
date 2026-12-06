@@ -264,15 +264,16 @@
                                    "spent" (:spent real-dac)
                                    "revoked" false
                                    "signature" (:signature real-dac)}}
-          chk-json-res (rpc/dispatch-rpc-request :http (rpc/json-map->rpc-req chk-json-raw) ctx)
+          ctx-with-dac (assoc ctx :current-epoch 50 :trusted-dac-anchors #{(:pubkey issuer-id)})
+          chk-json-res (rpc/dispatch-rpc-request :http (rpc/json-map->rpc-req chk-json-raw) ctx-with-dac)
           ;; Tier 2 paid read (:blob-get-chunk) without voucher fails identically across :wire and :http
           chunk-no-v (rpc/make-rpc-req "chk-1" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024})
-          chk-wire-fail (rpc/dispatch-rpc-request :wire chunk-no-v ctx)
-          chk-http-fail (rpc/dispatch-rpc-request :http chunk-no-v ctx)
+          chk-wire-fail (rpc/dispatch-rpc-request :wire chunk-no-v ctx-with-dac)
+          chk-http-fail (rpc/dispatch-rpc-request :http chunk-no-v ctx-with-dac)
           ;; With valid Ed25519 Spend-DAC succeeds identically across :wire and :http
           chunk-ok-v (rpc/make-rpc-req "chk-2" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024} real-dac)
-          chk-wire-ok (rpc/dispatch-rpc-request :wire chunk-ok-v ctx)
-          chk-http-ok (rpc/dispatch-rpc-request :http chunk-ok-v ctx)]
+          chk-wire-ok (rpc/dispatch-rpc-request :wire chunk-ok-v ctx-with-dac)
+          chk-http-ok (rpc/dispatch-rpc-request :http chunk-ok-v ctx-with-dac)]
       (is (= wire-res http-res))
       (is (true? (:ok? wire-res)))
       (is (= "302a...nexus" (get-in wire-res [:data :pubkey])))
