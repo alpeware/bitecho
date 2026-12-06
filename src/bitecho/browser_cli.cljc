@@ -164,7 +164,10 @@
       :else
       (let [norm-params (normalize-params-map params)
             base-cmd (assoc norm-params "cmd" norm-verb)
-            desugared (cli/desugar-cli-cmd-map base-cmd)]
+            legacy? (and (contains? cli/legacy-verb-desugar-table norm-verb)
+                         (not (contains? cli/canonical-cli-verbs-set norm-verb)))
+            desugared (cond-> (cli/desugar-cli-cmd-map base-cmd)
+                        legacy? (assoc "legacy_verb" norm-verb))]
         {:ok? true
          :verb norm-verb
          :js-method (verb->js-method-name norm-verb)
@@ -298,8 +301,13 @@
                                        "closed_nodes" (:closed-peers mesh-diag)
                                        "degraded" (:degraded? mesh-diag))
                                 raw-resp)
-                ;; Rule 4: never persist projected liveness back into :light-state
-                next-light (if status-cmd? base-target (:state res))
+                ;; Rule 4: never persist projected liveness back into :light-state,
+                ;; but preserve counted :legacy-verb-used diagnostics (BIP-039 Wave B M4).
+                legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
+                next-light (if status-cmd?
+                             (cond-> base-target
+                               (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
+                             (:state res))
                 updated-state (if has-light?
                                 (-> state
                                     (assoc :light-state next-light)
@@ -312,7 +320,7 @@
              :net-envelopes (vec (or (:net-envelopes res) []))
              :p2p-dial (:p2p-dial res)
              :stdout-events (vec (or (:stdout-events res) []))
-             :effects []}))))))
+             :effects (vec (or (:effects res) []))}))))))
 
 ;; =============================================================================
 ;; 4. Petname / Rolodex Metadata (D40.4, BIP-016 Aligned, Pure Sans-IO)

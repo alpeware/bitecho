@@ -52,6 +52,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.app-release :as app-release]
             [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.transport.rpc :as transport-rpc]
             [cljs.reader :as edn]
             [clojure.string :as str]
             [datachannel.api :as api]
@@ -3103,11 +3104,67 @@
                                  "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms"})
         (.end res))
 
+      (and (= method "POST") (= clean-path "/rpc/v1"))
+      (read-req-body-bounded!
+       req 262144
+       (fn [body-buf exceeded?]
+         (if exceeded?
+           (send-json! res 413 {:ok false :error "payload-too-large"})
+           (let [raw (try (js->clj (js/JSON.parse (.toString body-buf "utf8")) :keywordize-keys true)
+                          (catch :default _ nil))
+                 req-map (when (map? raw)
+                           (cond-> {:type :rpc-req
+                                    :req-id (str (or (:req-id raw) (:req_id raw) ""))
+                                    :op (when-let [o (:op raw)] (keyword (name o)))
+                                    :payload (or (:payload raw) {})}
+                             (some? (:voucher raw)) (assoc :voucher (:voucher raw))))
+                 inst (when-let [sa (:subnet-atom rt)] @sa)
+                 rpc-ctx {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
+                          :handlers {:chain-state (fn [_]
+                                                    {:ok? true
+                                                     :data {:epoch (current-finalized-epoch rt)
+                                                            :node-id (name (or (:node-id rt) :ns3))}})
+                                     :directory-lookup (fn [{:keys [name domain nickname]}]
+                                                         (let [net-uri (or domain (:domain (:config rt)) "bitecho.org")
+                                                               target (or nickname name)
+                                                               ptr-path (str "dir/" net-uri "/" target)
+                                                               sid (or (get-in inst [:policy :subnet/id]) net-uri)
+                                                               ptr (get-in inst [:data :pointers [sid ptr-path]])]
+                                                           (if ptr
+                                                             {:ok? true :data {:path ptr-path :pointer ptr}}
+                                                             {:ok? false :error :not-found})))
+                                     :pointer-get (fn [{:keys [subnet-id path]}]
+                                                    (let [sid (or subnet-id (get-in inst [:policy :subnet/id]) "global")
+                                                          ptr (get-in inst [:data :pointers [sid path]])]
+                                                      (if ptr
+                                                        {:ok? true :data {:subnet-id sid :path path :pointer ptr}}
+                                                        {:ok? false :error :not-found})))
+                                     :pointer-list (fn [{:keys [subnet-id prefix]}]
+                                                     (let [sid (or subnet-id (get-in inst [:policy :subnet/id]) "global")
+                                                           ptrs (get-in inst [:data :pointers] {})
+                                                           matched (into []
+                                                                         (keep (fn [[[s p] ptr]]
+                                                                                 (when (and (= s sid)
+                                                                                            (or (nil? prefix)
+                                                                                                (str/starts-with? (str p) (str prefix))))
+                                                                                   {:path p :seq (:pointer/seq ptr) :target (:pointer/target ptr)})))
+                                                                         ptrs)]
+                                                       {:ok? true :data {:subnet-id sid :pointers matched}}))}}
+                 rpc-res (transport-rpc/dispatch-rpc-request :http req-map rpc-ctx)
+                 status-code (cond
+                               (:ok? rpc-res) 200
+                               (= :voucher-required (:error rpc-res)) 402
+                               (= :not-found (:error rpc-res)) 404
+                               :else 400)]
+             (send-json! res status-code rpc-res)))))
+
       (str/starts-with? raw-path "/relay/v1/")
       (handle-relay-endpoint! req res rt relay-atom waiters-atom clean-path query-str method)
 
       (str/starts-with? raw-path "/artifact/v1/")
-      (handle-artifact-endpoint! req res rt clean-path query-str method)
+      (if-not (transport-rpc/tier-1-legacy-http-allowed? clean-path {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))})
+        (send-json! res 402 {:ok false :error "voucher-required" :hint "Use POST /rpc/v1 or UDP wire RPC with :voucher"})
+        (handle-artifact-endpoint! req res rt clean-path query-str method))
 
       (str/starts-with? raw-path "/directory/v1/")
       (handle-directory-endpoint! req res rt clean-path method)

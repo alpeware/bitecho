@@ -6050,7 +6050,8 @@
                 (contains? state :events-out) (assoc "events_out" (:events-out state))
                 (:mdns-hostname state) (assoc "mdns_hostname" (:mdns-hostname state))
                 (:lan-ip state) (assoc "lan_ip" (:lan-ip state))
-                (seq (:default-p2p-candidates state)) (assoc "default_p2p_candidates" (:default-p2p-candidates state)))]
+                (seq (:default-p2p-candidates state)) (assoc "default_p2p_candidates" (:default-p2p-candidates state))
+                (:runtime-root eff-rctx) (assoc "runtime_root" (:runtime-root eff-rctx)))]
      (merge resp
             {:state state
              :stalled? stalled?

@@ -2101,9 +2101,12 @@
                                                                :connection-error conn-err}))
                               base-target)
             res (light-node/handle-command liveness-target (:cmd-map parse-res) privkey-bytes)
-            ;; Rule 4: never write projected liveness back into persisted :light-state
+            ;; Rule 4: never write projected liveness back into persisted :light-state,
+            ;; but preserve counted :legacy-verb-used diagnostics (BIP-039 Wave B M4).
+            legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
             next-light (if (= "status" (:verb parse-res))
-                         base-target
+                         (cond-> base-target
+                           (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
                          (:state res))
             updated-state (if has-light-state?
                             (assoc state :light-state next-light)

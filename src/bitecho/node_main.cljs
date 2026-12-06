@@ -32,6 +32,7 @@
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.rpc :as transport-rpc]
             [cljs.reader :as edn]
             [clojure.string :as str]
             [datachannel.api :as api]
@@ -3527,6 +3528,75 @@
 ;; =============================================================================
 ;; 6. JSONL Output, `wait-event`, `serve`, & `one-shot` Execution Modes
 ;; =============================================================================
+
+(defn send-rpc!
+  "BIP-039 Wave C (Pillar 1): Pluggable transport-agnostic RPC client adapter.
+   Uses `bitecho.transport.rpc/select-transport-route` + `reduce-rpc-client` on the
+   single-authority `runtime-atom` `:rpc` slice (zero new atoms):
+   - `:wire` (default when UDP/DataChannel open): transmits via `(:wire-send! opts)` with 0 HTTP sockets.
+   - `:http` (fallback when wire closed or `:relay-only?`): POSTs JSON to `<http-url>/rpc/v1`.
+   - `:none`: fails closed immediately with `:no-transport-available`."
+  [runtime-atom req opts cb]
+  (let [v (transport-rpc/validate-rpc-req req)]
+    (if-not (:ok? v)
+      (cb (assoc (transport-rpc/make-rpc-res (or (:req-id req) "") false {} (:error v))
+                 :diagnose (:diagnose v)))
+      (let [route-info (transport-rpc/select-transport-route
+                        {:wire-open? (boolean (:wire-open? opts))
+                         :http-url (:http-url opts)
+                         :relay-only? (boolean (:relay-only? opts))})]
+        (case (:route route-info)
+          :none
+          (cb (assoc (transport-rpc/make-rpc-res (:req-id req) false {} (:error route-info))
+                     :diagnose (:diagnose route-info)))
+
+          :wire
+          (let [now-ms (.now js/Date)
+                _ (when runtime-atom
+                    (swap! runtime-atom
+                           (fn [rt]
+                             (let [[rpc' _] (transport-rpc/reduce-rpc-client
+                                             (:rpc rt)
+                                             {:type :send-req
+                                              :req-id (:req-id req)
+                                              :op (:op req)
+                                              :route :wire
+                                              :now-ms now-ms
+                                              :timeout-ms (or (:timeout-ms opts) 15000)})]
+                               (assoc rt :rpc rpc')))))
+                wire-fn (:wire-send! opts)]
+            (if (fn? wire-fn)
+              (wire-fn req cb)
+              (cb (transport-rpc/make-rpc-res (:req-id req) false {} :wire-adapter-not-configured))))
+
+          :http
+          (let [now-ms (.now js/Date)
+                _ (when runtime-atom
+                    (swap! runtime-atom
+                           (fn [rt]
+                             (let [[rpc' _] (transport-rpc/reduce-rpc-client
+                                             (:rpc rt)
+                                             {:type :send-req
+                                              :req-id (:req-id req)
+                                              :op (:op req)
+                                              :route :http
+                                              :now-ms now-ms
+                                              :timeout-ms (or (:timeout-ms opts) 15000)})]
+                               (assoc rt :rpc rpc')))))
+                endpoint (:endpoint route-info)
+                body-str (.stringify js/JSON (clj->js {:type "rpc-req"
+                                                       :req_id (:req-id req)
+                                                       :op (name (:op req))
+                                                       :payload (:payload req)
+                                                       :voucher (:voucher req)}))]
+            (http-post-json!
+             endpoint body-str (or (:timeout-ms opts) 15000)
+             (fn [resp-body]
+               (if (string? resp-body)
+                 (let [parsed (try (js->clj (js/JSON.parse resp-body) :keywordize-keys true)
+                                   (catch :default _ nil))]
+                   (cb (or parsed (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-json))))
+                 (cb (transport-rpc/make-rpc-res (:req-id req) false {} :http-rpc-failed)))))))))))
 
 (def waitable-event-types
   "Set of incoming asynchronous event types eligible to wake `wait-event`."

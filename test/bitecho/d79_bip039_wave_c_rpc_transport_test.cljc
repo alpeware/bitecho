@@ -130,7 +130,7 @@
                    [(gen/tuple (gen/return :send)
                                (gen/elements (vec expected-13-rpc-ops))
                                (gen/choose 100 5000))
-                    (gen/tuple (gen/return :recv-current) (gen/boolean))
+                    (gen/tuple (gen/return :recv-current) gen/boolean)
                     (gen/return [:recv-stale])
                     (gen/return [:recv-unknown])
                     (gen/tuple (gen/return :tick) (gen/choose 50 6000))
@@ -239,10 +239,15 @@
     (let [id (make-id "d79-m4-browser")
           light-st (light-core/init-light-state id {:subnet-id "bitecho.org/dev"})
           b0 {:light-state light-st :mesh-conns {}}
-          r1 (browser/exec-browser-cli b0 "status" {} (:privkey-bytes id))
-          r2 (browser/exec-browser-cli (:state r1) "status" {} (:privkey-bytes id))
-          r3 (browser/exec-browser-cli (:state r2) "get" {} (:privkey-bytes id))]
+          r1 (browser/exec-browser-cli b0 "status" (:privkey-bytes id))
+          r2 (browser/exec-browser-cli (:state r1) "status" (:privkey-bytes id))
+          r3 (browser/exec-browser-cli (:state r2) "get" (:privkey-bytes id))
+          d1 (browser-cli/dispatch-browser-cli b0 "status" {} (:privkey-bytes id))
+          d2 (browser-cli/dispatch-browser-cli (:state d1) "status" {} (:privkey-bytes id))
+          d3 (browser-cli/dispatch-browser-cli (:state d2) "get" {} (:privkey-bytes id))]
       (is (= 1 (get-in r1 [:state :light-state :diagnostics :legacy-verb-used])))
       (is (= 2 (get-in r2 [:state :light-state :diagnostics :legacy-verb-used])))
       (is (= 2 (get-in r3 [:state :light-state :diagnostics :legacy-verb-used])))
-      (is (some? (browser-cli/normalize-cli-invocation "status" {}))))))
+      (is (= 1 (get-in d1 [:state :light-state :diagnostics :legacy-verb-used])))
+      (is (= 2 (get-in d2 [:state :light-state :diagnostics :legacy-verb-used])))
+      (is (= 2 (get-in d3 [:state :light-state :diagnostics :legacy-verb-used]))))))
