@@ -78,10 +78,10 @@
    "storage-list"
    "storage-put"
    "submit-vouchers"
-   "vault-create"
    "subscribe-subnets"
    "sync-account"
    "transfer"
+   "vault-create"
    "vault-status"
    "verify-subnet-anchor"
    "wait"])
