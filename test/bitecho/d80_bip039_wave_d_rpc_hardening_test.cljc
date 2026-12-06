@@ -167,8 +167,9 @@
          (try
            (.createContext server "/rpc/v1"
                            (reify HttpHandler
-                             (handle [_ ^HttpExchange ex]
-                               (let [body-str (String. (.readAllBytes (.getRequestBody ex)) StandardCharsets/UTF_8)
+                             (handle [_ ex]
+                               (let [^HttpExchange ex ex
+                                     body-str (String. (.readAllBytes (.getRequestBody ex)) StandardCharsets/UTF_8)
                                      raw (json/read-str body-str)
                                      req-map (rpc/json-map->rpc-req raw)
                                      rpc-res (rpc/dispatch-rpc-request :http req-map rpc-ctx)
@@ -183,8 +184,9 @@
                                    (.write os out-bytes))))))
            (.createContext server "/relay/v1/poll"
                            (reify HttpHandler
-                             (handle [_ ^HttpExchange ex]
-                               (let [chk (rpc/legacy-http-route-allowed? "/relay/v1/poll" {:legacy-http-sunset-enforced? true})
+                             (handle [_ ex]
+                               (let [^HttpExchange ex ex
+                                     chk (rpc/legacy-http-route-allowed? "/relay/v1/poll" {:legacy-http-sunset-enforced? true})
                                      code (if (:allowed? chk) 200 (:status chk))
                                      out-bytes (.getBytes (json/write-str {"ok" false "error" (name (:error chk))}) StandardCharsets/UTF_8)]
                                  (.sendResponseHeaders ex code (alength out-bytes))

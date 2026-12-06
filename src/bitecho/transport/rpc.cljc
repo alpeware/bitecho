@@ -9,7 +9,8 @@
    - Rule 5 (Zero Silent Failures): Every invalid frame, MTU violation, missing voucher,
      stale-generation response, unknown req-id, timeout, or transport reset emits a
      counted `:diagnose` effect."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.economy.spend-dac :as spend-dac]
+            [clojure.string :as str]))
 
 ;; =============================================================================
 ;; 1. Canonical RPC Operations, MTU Bound & Tier-2 Payment Policy
@@ -159,8 +160,15 @@
 ;; =============================================================================
 
 (defn- kw->wire-key
-  "Preserves keyword namespaces (e.g. `:pointer/seq` -> `\"pointer_seq\"`) and
-   normalizes kebab-case to snake_case for cross-runtime JSON fidelity."
+  "Preserves keyword namespaces as flat snake_case wire keys
+   (e.g. `:pointer/seq` -> `\"pointer_seq\"`, `:pointer/target` -> `\"pointer_target\"`)
+   and normalizes kebab-case to snake_case for cross-runtime JSON fidelity.
+
+   BIP-039 Wave D (L2) Wire Contract Note:
+   JSON objects do not carry Clojure keyword namespaces. Outbound `rpc-res->json-map`
+   flattens `:ns/name` to `\"ns_name\"`, and inbound `keywordize-json-keys` restores
+   `\"ns_name\"` to flat kebab-case `:ns-name` (e.g. `:pointer-seq`, NOT `:pointer/seq`).
+   Callers consuming JSON-roundtripped RPC `:data` should read flat kebab-case keys."
   [k]
   (let [raw (cond
               (keyword? k) (if-let [ns-s (namespace k)]
@@ -258,29 +266,73 @@
       (validate-rpc-res res))))
 
 ;; =============================================================================
-;; 3. Tier 2 `:voucher` Payment Parity & Day-1 Tier 1 Legacy HTTP Allowlist
+;; 3. Tier 2 `:voucher` Cryptographic Spend-DAC Parity & Legacy HTTP Sunset (L3/L4)
 ;; =============================================================================
 
-(defn valid-rpc-voucher?
-  "Pure validator for Tier 2 `:voucher` / Spend-DAC payment proofs attached to `:rpc-req`."
+(defn- normalize-spend-dac-voucher
+  "Normalizes a `:spend-dac` voucher map from either Fressian (keyword keys) or
+   JSON-decoded (`keywordize-json-keys`) form into the canonical record expected by
+   `bitecho.economy.spend-dac/verify-spend-dac-signature`."
   [voucher]
-  (boolean
-   (and (map? voucher)
-        (let [amt (or (:amount voucher) (get voucher "amount"))
-              sig (or (:sig voucher) (get voucher "sig") (:signature voucher) (get voucher "signature"))]
-          (and (integer? amt)
-               (pos? (long amt))
-               (string? sig)
-               (not (str/blank? sig)))))))
+  (when (map? voucher)
+    (let [raw-type (or (:type voucher) (get voucher "type"))
+          type-kw (cond
+                    (keyword? raw-type) raw-type
+                    (string? raw-type) (keyword raw-type)
+                    :else nil)
+          rev-raw (cond
+                    (contains? voucher :revoked?) (:revoked? voucher)
+                    (contains? voucher :revoked) (:revoked voucher)
+                    (contains? voucher "revoked") (get voucher "revoked")
+                    :else false)]
+      (cond-> {:dac-id (or (:dac-id voucher) (get voucher "dac_id"))
+               :type type-kw
+               :issuer (or (:issuer voucher) (get voucher "issuer"))
+               :holder (or (:holder voucher) (get voucher "holder"))
+               :cap (or (:cap voucher) (get voucher "cap"))
+               :issued-epoch (or (:issued-epoch voucher) (get voucher "issued_epoch") 0)
+               :expiry-epoch (or (:expiry-epoch voucher) (get voucher "expiry_epoch") 0)
+               :spent (or (:spent voucher) (get voucher "spent") 0)
+               :revoked? (boolean rev-raw)
+               :signature (or (:signature voucher) (get voucher "signature"))}
+        (some? (or (:allowed-ops voucher) (get voucher "allowed_ops")))
+        (assoc :allowed-ops (or (:allowed-ops voucher) (get voucher "allowed_ops")))))))
+
+(defn valid-rpc-voucher?
+  "BIP-039 Wave D (L3): Real cryptographic Spend-DAC validator for Tier 2 `:voucher`
+   proofs attached to `:rpc-req`. Verifies Ed25519 issuer signature via
+   `spend-dac/verify-spend-dac-signature`, non-revocation, positive remaining cap,
+   epoch expiry (when `:current-epoch` provided), and trusted issuer anchor (when
+   `:trusted-dac-anchors` provided). Shape-only / forged vouchers always fail closed."
+  ([voucher]
+   (valid-rpc-voucher? voucher {}))
+  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs]}]
+   (boolean
+    (when-let [dac (normalize-spend-dac-voucher voucher)]
+      (let [cap (long (or (:cap dac) 0))
+            spent (long (or (:spent dac) 0))
+            expiry (long (or (:expiry-epoch dac) 0))
+            issuer-lc (when (string? (:issuer dac)) (str/lower-case (:issuer dac)))
+            trusted-set (when (seq trusted-dac-anchors)
+                          (set (map #(str/lower-case (str %)) trusted-dac-anchors)))
+            revoked-set (or revoked-dacs #{})]
+        (and (= :spend-dac (:type dac))
+             (pos? cap)
+             (< spent cap)
+             (not (:revoked? dac))
+             (not (contains? revoked-set (:dac-id dac)))
+             (or (nil? current-epoch) (<= (long current-epoch) expiry))
+             (or (nil? trusted-set) (and issuer-lc (contains? trusted-set issuer-lc)))
+             (spend-dac/verify-spend-dac-signature dac)))))))
 
 (defn enforce-rpc-voucher-policy
-  "Enforces identical Tier 2 `:voucher` payment verification across `:wire` (UDP/DataChannel)
-   and `:http` (`POST /rpc/v1`). Output is transport-invariant by construction."
-  [_transport req {:keys [paid-reads-enabled?]}]
+  "Enforces identical Tier 2 cryptographic Spend-DAC `:voucher` verification across
+   `:wire` (UDP/DataChannel) and `:http` (`POST /rpc/v1`). Output is transport-invariant."
+  [_transport req {:keys [paid-reads-enabled?] :as opts}]
   (let [op (:op req)]
     (if (and (true? paid-reads-enabled?)
              (contains? paid-read-rpc-ops op))
-      (if (valid-rpc-voucher? (:voucher req))
+      (if (valid-rpc-voucher? (:voucher req) opts)
         {:ok? true :charged? true :op op}
         (fail-diagnose :voucher-required {:op op}))
       {:ok? true :charged? false :op op})))
@@ -294,6 +346,53 @@
     (if (true? paid-reads-enabled?)
       (boolean (some #(str/starts-with? p %) tier-1-core-protocol-legacy-prefixes))
       true)))
+
+(def legacy-http-protocol-prefixes
+  "Transitional legacy HTTP protocol prefixes subject to the BIP-039 1-release sunset."
+  ["/relay/v1/"
+   "/artifact/v1/"
+   "/directory/v1/"])
+
+(defn legacy-http-route-allowed?
+  "BIP-039 Wave D (L4): Enforces legacy HTTP sunset for `/relay/v1/*`, `/artifact/v1/*`,
+   and `/directory/v1/*` once `:legacy-http-sunset-enforced?` is true or
+   `current-epoch >= legacy-http-sunset-epoch`, returning HTTP `410 Gone` + counted
+   `:diagnose`. Tier 1 core-asset routes (landing page `/`, `/docs/*`, `/plans/*`,
+   `/git/*`, `/dist/*`, `/config/*`, `/healthz`, `/statusz`, `/status`, `/rpc/v1`,
+   `/.well-known/*`) are explicitly exempt."
+  [path {:keys [legacy-http-sunset-enforced? legacy-http-sunset-epoch current-epoch] :as opts}]
+  (let [p (str (or path ""))
+        is-legacy-proto? (boolean (some #(str/starts-with? p %) legacy-http-protocol-prefixes))
+        sunset-active? (or (true? legacy-http-sunset-enforced?)
+                           (and (integer? legacy-http-sunset-epoch)
+                                (integer? current-epoch)
+                                (>= (long current-epoch) (long legacy-http-sunset-epoch))))]
+    (cond
+      (not is-legacy-proto?)
+      {:allowed? true :exempt? true}
+
+      sunset-active?
+      {:allowed? false
+       :status 410
+       :error :legacy-http-sunset
+       :hint "Legacy HTTP protocol routes are sunset; use POST /rpc/v1 or UDP wire RPC."
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :legacy-http-sunset
+                  :path p}}
+
+      (not (tier-1-legacy-http-allowed? p opts))
+      {:allowed? false
+       :status 402
+       :error :voucher-required
+       :hint "Use POST /rpc/v1 or UDP wire RPC with a signed Spend-DAC :voucher."
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :voucher-required
+                  :path p}}
+
+      :else
+      {:allowed? true :exempt? false})))
 
 ;; =============================================================================
 ;; 4. Pluggable Transport Route Selector (Zero HTTP Sockets When Wire Open)

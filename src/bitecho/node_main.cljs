@@ -3139,31 +3139,52 @@
 (def ^:private mesh-chunk-handlers-atom (cursor process-runtime-atom [:mesh-chunk-handlers]))
 
 (defn- try-dispatch-mesh-chunk-res!
-  "Intercepts inbound `:artifact-blob-chunk-res` frames strictly by `:req-id` (BIP-022 Stage D.1).
-   Returns true if handled, false otherwise. Emits counted Rule 5 `:mesh-chunk-dispatch-error`
-   diagnostic if a chunk handler throws (zero silent catches)."
+  "Intercepts inbound `:artifact-blob-chunk-res` (BIP-022 Stage D.1) and `:rpc-res`
+   (BIP-039 Wave D M1) frames strictly by `:req-id`.
+   Returns true if handled, false otherwise. Emits counted Rule 5 diagnostics on error."
   ([payload]
    (try-dispatch-mesh-chunk-res! payload nil nil))
   ([payload state-atom event-out]
-   (when (seq @mesh-chunk-handlers-atom)
-     (let [decoded (try (light-core/thaw-payload payload) (catch :default _ nil))]
-       (when (and (map? decoded) (= :artifact-blob-chunk-res (:type decoded)))
-         (let [req-id (:req-id decoded)
-               cid (str (:cid decoded))
-               handler (when req-id (get @mesh-chunk-handlers-atom req-id))]
-           (when (fn? handler)
-             (try
-               (handler decoded)
-               (catch :default e
-                 (let [msg (or (ex-message e) (str e))]
-                   (when state-atom
-                     (swap! state-atom update-in [:diagnostics :mesh-chunk-dispatch-error] (fnil inc 0)))
-                   (when event-out
-                     (event-out {"event" "auto-update-diagnose"
-                                 "reason" "mesh-chunk-dispatch-error"
-                                 "cid" cid
-                                 "detail" msg})))))
-             true)))))))
+   (let [has-chunk? (boolean (seq @mesh-chunk-handlers-atom))
+         has-rpc? (boolean (seq (get @process-runtime-atom :rpc-wire-callbacks)))]
+     (when (or has-chunk? has-rpc?)
+       (let [decoded (try (light-core/thaw-payload payload) (catch :default _ nil))]
+         (cond
+           (and has-rpc? (map? decoded) (= :rpc-res (:type decoded)))
+           (let [req-id (str (:req-id decoded))
+                 handler (get-in @process-runtime-atom [:rpc-wire-callbacks req-id])]
+             (when (fn? handler)
+               (swap! process-runtime-atom update :rpc-wire-callbacks dissoc req-id)
+               (try
+                 (handler decoded)
+                 (catch :default e
+                   (let [msg (or (ex-message e) (str e))]
+                     (when state-atom
+                       (swap! state-atom update-in [:diagnostics :wire-rpc-dispatch-error] (fnil inc 0)))
+                     (when event-out
+                       (event-out {"event" "diagnose"
+                                   "reason" "wire-rpc-dispatch-error"
+                                   "req_id" req-id
+                                   "detail" msg})))))
+               true))
+
+           (and has-chunk? (map? decoded) (= :artifact-blob-chunk-res (:type decoded)))
+           (let [req-id (:req-id decoded)
+                 cid (str (:cid decoded))
+                 handler (when req-id (get @mesh-chunk-handlers-atom req-id))]
+             (when (fn? handler)
+               (try
+                 (handler decoded)
+                 (catch :default e
+                   (let [msg (or (ex-message e) (str e))]
+                     (when state-atom
+                       (swap! state-atom update-in [:diagnostics :mesh-chunk-dispatch-error] (fnil inc 0)))
+                     (when event-out
+                       (event-out {"event" "auto-update-diagnose"
+                                   "reason" "mesh-chunk-dispatch-error"
+                                   "cid" cid
+                                   "detail" msg})))))
+               true))))))))
 
 (defn- sync-conn-diagnostics!
   "Synchronizes derived runtime liveness, conn-diagnostics, and live :runtime-ctx into `state-atom`."
@@ -3651,11 +3672,13 @@
           rpc-req (transport-rpc/make-rpc-req
                    (str "dir-" (.now js/Date))
                    :directory-lookup
-                   {:domain net-uri :nickname nickname :name (str net-uri "/" nickname)})]
+                   {:domain net-uri :nickname nickname :name (str net-uri "/" nickname)})
+          wire-open? (let [wo (:wire-open? opts)]
+                       (if (fn? wo) (boolean (wo)) (boolean wo)))]
       (send-rpc!
        (:runtime-atom opts)
        rpc-req
-       {:wire-open? (boolean (:wire-open? opts))
+       {:wire-open? wire-open?
         :wire-send! (:wire-send! opts)
         :http-url (str "https://" dom)
         :relay-only? (boolean (:relay-only? opts))
@@ -5385,8 +5408,40 @@
                        p2p-peers-atom (cursor runtime-atom [:p2p :peers])
                        ingress-peers-atom (cursor runtime-atom [:p2p :ingress])
                        state-root-atom (cursor runtime-atom [:state-root])
+                       wire-open-fn (fn []
+                                      (let [c @conn-atom]
+                                        (boolean (and (:ok? c)
+                                                      (:node c)
+                                                      (not (:relay-only? opts))))))
+                       wire-send-fn (fn [req done!]
+                                      (let [c @conn-atom
+                                            node-handle (:node c)
+                                            rid (str (:req-id req))]
+                                        (if-not (and (:ok? c) node-handle)
+                                          (done! (transport-rpc/make-rpc-res rid false {} :wire-not-open))
+                                          (let [settled (make-io-cell false)
+                                                t (js/setTimeout
+                                                   (fn []
+                                                     (when (cas! settled false true)
+                                                       (swap! process-runtime-atom update :rpc-wire-callbacks dissoc rid)
+                                                       (done! (transport-rpc/make-rpc-res rid false {} :wire-rpc-timeout))))
+                                                   4000)]
+                                            (swap! process-runtime-atom assoc-in [:rpc-wire-callbacks rid]
+                                                   (fn [res-map]
+                                                     (when (cas! settled false true)
+                                                       (js/clearTimeout t)
+                                                       (done! res-map))))
+                                            (try
+                                              (api/send! node-handle (fressian/encode-wire req) (or (:channel-id c) 0))
+                                              (catch :default _
+                                                (when (cas! settled false true)
+                                                  (js/clearTimeout t)
+                                                  (swap! process-runtime-atom update :rpc-wire-callbacks dissoc rid)
+                                                  (done! (transport-rpc/make-rpc-res rid false {} :wire-send-failed)))))))))
                        conn-opts (assoc opts
                                         :runtime-atom runtime-atom
+                                        :wire-open? wire-open-fn
+                                        :wire-send! wire-send-fn
                                         :state-atom state-atom :state-root-atom state-root-atom :conn-atom conn-atom
                                         :sync-atom sync-atom :event-out event-out :reconnect-fn reconnect-fn
                                         :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom

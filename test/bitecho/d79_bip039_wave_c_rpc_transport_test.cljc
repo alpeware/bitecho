@@ -16,6 +16,7 @@
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.browser-cli :as browser-cli]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
             [bitecho.shell.browser :as browser]
@@ -241,18 +242,35 @@
           dir-raw {"type" "rpc-req" "req_id" "dir-json-1" "op" "directory-lookup"
                    "payload" {"domain" "bitecho.org" "nickname" "nexus" "name" "bitecho.org/nexus"}}
           dir-json-res (rpc/dispatch-rpc-request :http (rpc/json-map->rpc-req dir-raw) ctx)
-          ;; Pure string-keyed JSON :blob-get-chunk + voucher roundtrip (Lumen H1)
+          ;; Pure string-keyed JSON :blob-get-chunk + real Ed25519 Spend-DAC voucher roundtrip (Lumen H1 / Wave D L3)
+          issuer-id (make-id "d79-dac-issuer")
+          holder-id (make-id "d79-dac-holder")
+          real-dac (spend-dac/issue-spend-dac
+                    (:pubkey issuer-id) (:privkey-bytes issuer-id)
+                    {:dac-id "dac-d79-1"
+                     :holder (:pubkey holder-id)
+                     :cap 1000
+                     :issued-epoch 1
+                     :expiry-epoch 500})
           chk-json-raw {"type" "rpc-req" "req_id" "chk-json-1" "op" "blob-get-chunk"
                         "payload" {"cid" sample-cid "offset" 0 "length" 1024}
-                        "voucher" {"type" "spend-dac" "amount" 100 "sig" "sig-hex"}}
+                        "voucher" {"dac_id" (:dac-id real-dac)
+                                   "type" "spend-dac"
+                                   "issuer" (:issuer real-dac)
+                                   "holder" (:holder real-dac)
+                                   "cap" (:cap real-dac)
+                                   "issued_epoch" (:issued-epoch real-dac)
+                                   "expiry_epoch" (:expiry-epoch real-dac)
+                                   "spent" (:spent real-dac)
+                                   "revoked" false
+                                   "signature" (:signature real-dac)}}
           chk-json-res (rpc/dispatch-rpc-request :http (rpc/json-map->rpc-req chk-json-raw) ctx)
           ;; Tier 2 paid read (:blob-get-chunk) without voucher fails identically across :wire and :http
           chunk-no-v (rpc/make-rpc-req "chk-1" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024})
           chk-wire-fail (rpc/dispatch-rpc-request :wire chunk-no-v ctx)
           chk-http-fail (rpc/dispatch-rpc-request :http chunk-no-v ctx)
-          ;; With valid voucher succeeds identically across :wire and :http
-          chunk-ok-v (rpc/make-rpc-req "chk-2" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024}
-                                       {:type :spend-dac :amount 100 :sig "sig-hex"})
+          ;; With valid Ed25519 Spend-DAC succeeds identically across :wire and :http
+          chunk-ok-v (rpc/make-rpc-req "chk-2" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024} real-dac)
           chk-wire-ok (rpc/dispatch-rpc-request :wire chunk-ok-v ctx)
           chk-http-ok (rpc/dispatch-rpc-request :http chunk-ok-v ctx)]
       (is (= wire-res http-res))

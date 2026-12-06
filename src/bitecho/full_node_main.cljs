@@ -3043,16 +3043,25 @@
                       :bytes_hex (fressian/bytes->hex slice)}}))))
 
       :blob-put
-      (fn [{:keys [bytes-hex bytes_hex text]}]
+      (fn [{:keys [bytes-hex bytes_hex text media-type media_type sender]}]
         (let [raw-bytes (cond
                           (string? (or bytes-hex bytes_hex)) (fressian/hex->bytes (or bytes-hex bytes_hex))
                           (string? text) (buf->u8 (.from js/Buffer text "utf8"))
                           :else nil)]
           (if-not raw-bytes
             {:ok? false :error :missing-blob-bytes}
-            (let [cid (crypto/sha256-hex raw-bytes)]
-              {:ok? true
-               :data {:cid cid :size_bytes (alength raw-bytes)}}))))
+            (let [blob (data/make-blob raw-bytes (or media-type media_type "application/octet-stream"))
+                  sub-res (submit-subnet-event! rt {:type :put-blob
+                                                    :blob blob
+                                                    :sender (or sender (:pubkey rt) "rpc-blob-put")
+                                                    :now-ms now-ms})]
+              (if (:applied? sub-res)
+                {:ok? true
+                 :data {:cid (:blob/cid blob)
+                        :size_bytes (alength raw-bytes)
+                        :persisted true}}
+                {:ok? false
+                 :error (or (:error sub-res) :blob-put-rejected)})))))
 
       :pointer-get
       (fn [{:keys [subnet-id subnet_id path]}]
@@ -3076,11 +3085,17 @@
           {:ok? true :data {:subnet_id sid :pointers matched}}))
 
       :pointer-put
-      (fn [{:keys [subnet-id subnet_id path pointer]}]
+      (fn [{:keys [subnet-id subnet_id path pointer sender]}]
         (let [sid (or subnet-id subnet_id sid-default)]
-          (if (and (string? path) (map? pointer))
-            {:ok? true :data {:subnet_id sid :path path :accepted true}}
-            {:ok? false :error :invalid-pointer-put})))
+          (if-not (and (string? path) (map? pointer))
+            {:ok? false :error :invalid-pointer-put}
+            (let [sub-res (submit-subnet-event! rt {:type :publish-pointer
+                                                    :pointer pointer
+                                                    :sender (or sender (:pointer/authority pointer) (:pubkey rt) "rpc-pointer-put")
+                                                    :now-ms now-ms})]
+              (if (:applied? sub-res)
+                {:ok? true :data {:subnet_id sid :path path :persisted true}}
+                {:ok? false :error (or (:error sub-res) :pointer-put-rejected)})))))
 
       :directory-lookup
       (fn [{:keys [name domain nickname]}]
@@ -3105,10 +3120,54 @@
             {:ok? false :error :not-found})))
 
       :directory-register
-      (fn [{:keys [pop]}]
+      (fn [{:keys [pop domain]}]
         (if-not (and (map? pop) (light-core/verify-directory-pop pop))
           {:ok? false :error :invalid-directory-pop}
-          {:ok? true :data {:verified true :nickname (or (:nickname pop) (get pop "nickname"))}}))
+          (let [net-uri (or domain (:domain pop) (get pop "domain") (:domain (:config rt)) "bitecho.org")
+                dir-path (or (:nickname pop) (get pop "nickname"))
+                ptr-path (str "dir/" net-uri "/" dir-path)
+                prev-seq (long (or (get-in inst [:data :pointers [sid-default ptr-path] :pointer/seq]) 0))
+                resolved-auth (core-infra/resolve-directory-authority rt)
+                kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid-default)))
+                auth-priv (or (:auth-priv resolved-auth) (:private kp))
+                auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
+                cs (light-core/countersign-directory-pop auth-priv auth-pub pop (current-finalized-epoch rt))]
+            (if-not (:ok? cs)
+              {:ok? false :error :invalid-directory-pop}
+              (let [desc-wire (:descriptor cs)
+                    blob (data/make-blob (fressian/encode-wire desc-wire) "application/fressian")
+                    pop-tuple ["bitecho-pointer-pop-v1"
+                               (str/lower-case auth-pub)
+                               (str sid-default)
+                               ptr-path
+                               (:blob/cid blob)
+                               (str/lower-case auth-pub)
+                               ""]
+                    pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
+                    pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
+                    ptr (data/sign-pointer auth-priv
+                                           {:pointer/subnet sid-default
+                                            :pointer/path ptr-path
+                                            :pointer/authority auth-pub
+                                            :pointer/seq (inc prev-seq)
+                                            :pointer/leader-term 1
+                                            :pointer/target (:blob/cid blob)
+                                            :pointer/proof {:proof/type :pop
+                                                            :agent-pubkey auth-pub
+                                                            :pop-sig pop-sig}
+                                            :pointer/timestamp now-ms})
+                    blob-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
+                    ptr-res (when (:applied? blob-res)
+                              (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))]
+                (if (and (:applied? blob-res) (:applied? ptr-res))
+                  {:ok? true
+                   :data {:persisted true
+                          :uri (str net-uri "/" dir-path)
+                          :path ptr-path
+                          :cid (:blob/cid blob)
+                          :nickname dir-path}}
+                  {:ok? false
+                   :error (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)}))))))
 
       :relay-send
       (fn [{:keys [envelope]}]
@@ -3308,15 +3367,37 @@
              (send-json! res status-code (transport-rpc/rpc-res->json-map rpc-res))))))
 
       (str/starts-with? raw-path "/relay/v1/")
-      (handle-relay-endpoint! req res rt relay-atom waiters-atom clean-path query-str method)
+      (let [chk (transport-rpc/legacy-http-route-allowed?
+                 clean-path
+                 {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
+                  :legacy-http-sunset-enforced? (boolean (:legacy-http-sunset-enforced? rt))
+                  :legacy-http-sunset-epoch (:legacy-http-sunset-epoch rt)
+                  :current-epoch (current-finalized-epoch rt)})]
+        (if-not (:allowed? chk)
+          (send-json! res (:status chk) {:ok false :error (name (:error chk)) :hint (:hint chk)})
+          (handle-relay-endpoint! req res rt relay-atom waiters-atom clean-path query-str method)))
 
       (str/starts-with? raw-path "/artifact/v1/")
-      (if-not (transport-rpc/tier-1-legacy-http-allowed? clean-path {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))})
-        (send-json! res 402 {:ok false :error "voucher-required" :hint "Use POST /rpc/v1 or UDP wire RPC with :voucher"})
-        (handle-artifact-endpoint! req res rt clean-path query-str method))
+      (let [chk (transport-rpc/legacy-http-route-allowed?
+                 clean-path
+                 {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
+                  :legacy-http-sunset-enforced? (boolean (:legacy-http-sunset-enforced? rt))
+                  :legacy-http-sunset-epoch (:legacy-http-sunset-epoch rt)
+                  :current-epoch (current-finalized-epoch rt)})]
+        (if-not (:allowed? chk)
+          (send-json! res (:status chk) {:ok false :error (name (:error chk)) :hint (:hint chk)})
+          (handle-artifact-endpoint! req res rt clean-path query-str method)))
 
       (str/starts-with? raw-path "/directory/v1/")
-      (handle-directory-endpoint! req res rt clean-path method)
+      (let [chk (transport-rpc/legacy-http-route-allowed?
+                 clean-path
+                 {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
+                  :legacy-http-sunset-enforced? (boolean (:legacy-http-sunset-enforced? rt))
+                  :legacy-http-sunset-epoch (:legacy-http-sunset-epoch rt)
+                  :current-epoch (current-finalized-epoch rt)})]
+        (if-not (:allowed? chk)
+          (send-json! res (:status chk) {:ok false :error (name (:error chk)) :hint (:hint chk)})
+          (handle-directory-endpoint! req res rt clean-path method)))
 
       (and faucet-atom (str/starts-with? raw-path "/faucet/v1/"))
       (handle-faucet-endpoint! req res rt faucet-atom clean-path query-str method)

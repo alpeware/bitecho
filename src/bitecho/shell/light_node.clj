@@ -1852,12 +1852,27 @@
              :diagnostics_buffered (long diag-count)}
       (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn)))))
 
+(defn record-jvm-runtime-root-telemetry!
+  "BIP-039 Wave D (L1): Records live JVM connection phase, generation, and in-flight
+   RPC count into `jvm-light-telemetry-atom` so `build-light-runtime-ctx` projects live
+   `:runtime-root` state instead of idle defaults."
+  [{:keys [conn-phase conn-generation pending-rpc-count]}]
+  (swap! jvm-light-telemetry-atom
+         (fn [tm]
+           (cond-> (or tm {})
+             (some? conn-phase) (assoc :conn-phase conn-phase)
+             (some? conn-generation) (assoc :conn-generation (long conn-generation))
+             (some? pending-rpc-count) (assoc :pending-rpc-count (long pending-rpc-count))))))
+
 (defn- sync-conn-diagnostics!
   "Updates state-atom with connection liveness, conn-diagnostics summary, and live :runtime-ctx."
   [state-atom conn-atom]
   (when (and state-atom conn-atom)
     (let [c @conn-atom
           diag (conn-diagnostics-summary c)]
+      (record-jvm-runtime-root-telemetry!
+       {:conn-phase (or (:phase c) (if (:ok? c) :open :closed))
+        :conn-generation (long (or (:generation c) 1))})
       (swap! state-atom (fn [st]
                           (-> st
                               (assoc :connected? (boolean (:ok? c))
