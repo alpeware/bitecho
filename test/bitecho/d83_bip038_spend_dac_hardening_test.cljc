@@ -533,3 +533,20 @@
       (is (true? (:ok? r-i)) (pr-str (dissoc r-i :state)))
       (is (true? (:ok? r-s)) (pr-str (dissoc r-s :state)))
       (is (true? (:ok? r-v)) (pr-str (dissoc r-v :state))))))
+
+(deftest bip038-gate3-sm-passes-state-network-uri-on-legacy-snapshot-test
+  (testing "Gate 3 live bugfix (Axiom L4): sm/handle-event aligns vault.cljc with state-network-uri ('devnet.bitecho.org') even when persisted snapshot has :subnet-id 'global' and no :network-uri/:config"
+    (let [owner (gen-kp)
+          owner-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex owner)}
+                                                    {:subnet-id "devnet.bitecho.org"})
+                       (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}))
+          c-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-legacy-snap" "amount" 10000} (:privkey-bytes owner)))))
+          ;; Exact persisted node1/ns1 snapshot shape: :subnet-id "global", :network-uri nil, :config nil
+          legacy-sm {:epoch 100
+                     :subnet-id "global"
+                     :ledger {(:pubkey-hex owner) {:balance 50000 :seq 0 :deps []}}
+                     :vaults {}
+                     :vault-spend-dacs {}}
+          res (sm/handle-event legacy-sm c-env)]
+      (is (= 10000 (get-in (:state res) [:vaults "v-legacy-snap" :balance])) (pr-str (:commands res)))
+      (is (= 40000 (get-in (:state res) [:ledger (:pubkey-hex owner) :balance]))))))
