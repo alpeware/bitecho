@@ -155,6 +155,87 @@
     {:ok? true :res res}))
 
 ;; =============================================================================
+;; 2b. Canonical JSON Wire Serialization / Deserialization (H2.3)
+;; =============================================================================
+
+(defn- kw->wire-key
+  "Preserves keyword namespaces (e.g. `:pointer/seq` -> `\"pointer_seq\"`) and
+   normalizes kebab-case to snake_case for cross-runtime JSON fidelity."
+  [k]
+  (let [raw (cond
+              (keyword? k) (if-let [ns-s (namespace k)]
+                             (str ns-s "_" (name k))
+                             (name k))
+              :else (str k))]
+    (-> raw
+        (str/replace #"-" "_")
+        (str/replace #"\?$" ""))))
+
+(defn- normalize-json-value
+  [v]
+  (cond
+    (keyword? v) (if-let [ns-s (namespace v)]
+                   (str ns-s "/" (name v))
+                   (name v))
+    (symbol? v) (str v)
+    (map? v) (into {} (map (fn [[k val]] [(kw->wire-key k) (normalize-json-value val)]) v))
+    (set? v) (mapv normalize-json-value v)
+    (sequential? v) (mapv normalize-json-value v)
+    :else v))
+
+(defn rpc-res->json-map
+  "Converts an internal `:rpc-res` frame to canonical snake_case JSON wire shape
+   (`{\"type\" \"rpc-res\", \"req_id\" ..., \"ok\" bool, \"data\" ..., \"error\" ...}`),
+   preserving namespaced keys like `:pointer/seq` -> `\"pointer_seq\"`."
+  [res]
+  (cond-> {"type" "rpc-res"
+           "req_id" (str (or (:req-id res) ""))
+           "ok" (boolean (:ok? res))
+           "data" (normalize-json-value (or (:data res) {}))
+           "error" (when-let [e (:error res)]
+                     (if (keyword? e) (name e) (str e)))}
+    (:diagnose res) (assoc "diagnose" (normalize-json-value (:diagnose res)))))
+
+(defn json-map->rpc-req
+  "Normalizes a JSON-decoded map (string or keyword keys) into a canonical `:rpc-req` frame."
+  [raw]
+  (when (map? raw)
+    (let [get-any (fn [& ks] (some #(get raw %) ks))
+          raw-op (get-any :op "op")
+          op-kw (cond
+                  (keyword? raw-op) raw-op
+                  (and (string? raw-op) (not (str/blank? raw-op))) (keyword raw-op)
+                  :else nil)
+          req-id (get-any :req-id :req_id "req_id" "req-id")
+          payload (or (get-any :payload "payload") {})
+          voucher (get-any :voucher "voucher")]
+      (cond-> {:type :rpc-req
+               :req-id (if (some? req-id) (str req-id) "")
+               :op op-kw
+               :payload payload}
+        (some? voucher) (assoc :voucher voucher)))))
+
+(defn json-map->rpc-res
+  "Normalizes a JSON-decoded map (string or keyword keys) into a canonical `:rpc-res` frame
+   and validates it via `validate-rpc-res`."
+  [raw]
+  (if-not (map? raw)
+    (fail-diagnose :invalid-rpc-response {:detail "not-a-map"})
+    (let [get-any (fn [& ks]
+                    (some (fn [k] (when (contains? raw k) (get raw k))) ks))
+          req-id (get-any :req-id :req_id "req_id" "req-id")
+          ok-val (get-any :ok? :ok "ok" "ok?")
+          data (or (get-any :data "data") {})
+          err-raw (get-any :error "error")
+          err-kw (cond
+                   (nil? err-raw) nil
+                   (keyword? err-raw) err-raw
+                   (and (string? err-raw) (not (str/blank? err-raw))) (keyword err-raw)
+                   :else :rpc-error)
+          res (make-rpc-res (or req-id "") (boolean ok-val) data err-kw)]
+      (validate-rpc-res res))))
+
+;; =============================================================================
 ;; 3. Tier 2 `:voucher` Payment Parity & Day-1 Tier 1 Legacy HTTP Allowlist
 ;; =============================================================================
 
@@ -236,51 +317,66 @@
                  :timed-out 0
                  :reset-failed 0
                  :stale-ignored 0
+                 :duplicate-req-id 0
                  :dropped 0
                  :wire-routed 0
                  :http-routed 0}})
 
 (defn reduce-rpc-client
   "Pure `(reduce-rpc-client state event) -> [new-state effects]` reducer for in-flight RPC
-   request correlation. Enforces generation monotonicity, timeout eviction, transport-reset
-   fail-loud cleanup, and zero silent drops (Rules 4 & 5)."
+   request correlation. Enforces generation monotonicity, duplicate req-id rejection,
+   timeout eviction, transport-reset fail-loud cleanup, and zero silent drops (Rules 4 & 5)."
   [state event]
   (let [st (or state (init-rpc-client-state))
         cur-gen (long (or (:generation st) 1))]
     (case (:type event)
       :send-req
       (let [{:keys [req-id op route now-ms timeout-ms]} event
-            rid (str req-id)
-            now (long (or now-ms 0))
-            tout (long (or timeout-ms 15000))
-            route-key (if (= route :http) :http-routed :wire-routed)
-            st' (-> st
-                    (assoc-in [:pending rid] {:req-id rid
-                                              :op op
-                                              :route (or route :wire)
-                                              :gen cur-gen
-                                              :sent-ms now
-                                              :deadline-ms (+ now tout)})
-                    (update-in [:diagnostics :sent] (fnil inc 0))
-                    (update-in [:diagnostics route-key] (fnil inc 0)))]
-        [st' [{:effect :transmit-rpc
-               :route (or route :wire)
-               :gen cur-gen
-               :req-id rid
-               :op op}]])
+            rid (str req-id)]
+        (if (contains? (:pending st) rid)
+          [(update-in st [:diagnostics :duplicate-req-id] (fnil inc 0))
+           [{:effect :diagnose
+             :type :diagnose
+             :reason :duplicate-rpc-req-id
+             :req-id rid
+             :op op}]]
+          (let [now (long (or now-ms 0))
+                tout (long (or timeout-ms 15000))
+                route-key (if (= route :http) :http-routed :wire-routed)
+                st' (-> st
+                        (assoc-in [:pending rid] {:req-id rid
+                                                  :op op
+                                                  :route (or route :wire)
+                                                  :gen cur-gen
+                                                  :sent-ms now
+                                                  :deadline-ms (+ now tout)})
+                        (update-in [:diagnostics :sent] (fnil inc 0))
+                        (update-in [:diagnostics route-key] (fnil inc 0)))]
+            [st' [{:effect :transmit-rpc
+                   :route (or route :wire)
+                   :gen cur-gen
+                   :req-id rid
+                   :op op}]])))
 
       :recv-res
-      (let [ev-gen (long (or (:gen event) cur-gen))
+      (let [raw-gen (:gen event)
             res (:res event)
             rid (str (:req-id res))]
         (cond
-          (< ev-gen cur-gen)
+          (nil? raw-gen)
+          [(update-in st [:diagnostics :dropped] (fnil inc 0))
+           [{:effect :diagnose
+             :type :diagnose
+             :reason :missing-rpc-gen
+             :req-id rid}]]
+
+          (< (long raw-gen) cur-gen)
           [(update-in st [:diagnostics :stale-ignored] (fnil inc 0))
            [{:effect :diagnose
              :type :diagnose
              :reason :stale-rpc-response
              :req-id rid
-             :event-gen ev-gen
+             :event-gen (long raw-gen)
              :current-gen cur-gen}]]
 
           (not (contains? (:pending st) rid))
@@ -289,7 +385,7 @@
              :type :diagnose
              :reason :unknown-rpc-req-id
              :req-id rid
-             :gen ev-gen}]]
+             :gen (long raw-gen)}]]
 
           :else
           (let [entry (get-in st [:pending rid])

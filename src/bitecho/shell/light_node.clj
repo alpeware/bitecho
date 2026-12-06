@@ -412,7 +412,10 @@
                         (integer? host-free) (assoc :host-free-disk-bytes (long host-free)))
              :latency {:state-save-ms (:state-save-ms tm)
                        :ctl-ms (:ctl-ms tm)
-                       :event-loop-lag-ms (:event-loop-lag-ms tm)}}
+                       :event-loop-lag-ms (:event-loop-lag-ms tm)}
+             :runtime-root {:runtime :jvm
+                            :phase :open
+                            :pending_rpc_count 0}}
       os-fd (assoc :os (cond-> os-fd
                          (map? (get-in tm [:os-threshold-state :active]))
                          (assoc :thresholds (get-in tm [:os-threshold-state :active])))))))

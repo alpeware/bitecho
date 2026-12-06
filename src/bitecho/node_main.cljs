@@ -3489,45 +3489,41 @@
       :fetch-inband-quorum! fetch-inband-chain-state-quorum!}
      cb)))
 
-(defn fetch-directory-descriptor!
-  "Fetches and parses a directory descriptor for `nickname` under `domain`."
-  [domain nickname opts cb]
-  (if-let [custom-fetcher (:directory-fetcher opts)]
-    (try
-      (let [res (custom-fetcher domain nickname)]
-        (cb (cond
-              (map? res) res
-              (string? res) (light-core/parse-directory-descriptor-text res)
-              :else nil)))
-      (catch :default _ (cb nil)))
-    (let [dom (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/trim domain))
-          net-uri (or (:network-uri opts) "bitecho.org")
-          url-v1 (str "https://" dom "/directory/v1/" net-uri "/" nickname)
-          url1 (str "https://" dom "/directory/" nickname ".json")
-          url2 (str "https://" dom "/" nickname)
-          local-path (.join node-path "devnet" "directory" (str nickname ".json"))]
-      (http-get-string!
-       url-v1 4000
-       (fn [body-v1]
-         (if-let [dv1 (when body-v1 (light-core/parse-directory-descriptor-text body-v1))]
-           (cb dv1)
-           (http-get-string!
-            url1 4000
-            (fn [body1]
-              (if-let [d1 (when body1 (light-core/parse-directory-descriptor-text body1))]
-                (cb d1)
-                (http-get-string!
-                 url2 4000
-                 (fn [body2]
-                   (if-let [d2 (when body2 (light-core/parse-directory-descriptor-text body2))]
-                     (cb d2)
-                     (if (.existsSync node-fs local-path)
-                       (cb (light-core/parse-directory-descriptor-text (.readFileSync node-fs local-path "utf8")))
-                       (cb nil))))))))))))))
+(defn- settle-rpc-on-runtime!
+  "Settles an in-flight RPC response on `runtime-atom` via `transport-rpc/reduce-rpc-client`
+   so `[:rpc :pending]` never leaks (BIP-039 Wave C M1 / Rules 4 & 5)."
+  [runtime-atom sent-gen rpc-res]
+  (when runtime-atom
+    (swap! runtime-atom
+           (fn [rt]
+             (let [[rpc' _effs] (transport-rpc/reduce-rpc-client
+                                 (:rpc rt)
+                                 {:type :recv-res
+                                  :gen sent-gen
+                                  :res rpc-res})]
+               (assoc rt :rpc rpc'))))))
 
-;; =============================================================================
-;; 6. JSONL Output, `wait-event`, `serve`, & `one-shot` Execution Modes
-;; =============================================================================
+(defn tick-rpc-timeouts!
+  "Periodic maintenance hook evicting timed-out in-flight RPCs from `runtime-atom`."
+  [runtime-atom now-ms]
+  (when runtime-atom
+    (swap! runtime-atom
+           (fn [rt]
+             (let [[rpc' _effs] (transport-rpc/reduce-rpc-client
+                                 (:rpc rt)
+                                 {:type :tick-timeout :now-ms now-ms})]
+               (assoc rt :rpc rpc'))))))
+
+(defn reset-rpc-transport!
+  "Fails all prior-generation in-flight RPCs loudly on link reset (Rules 4 & 5)."
+  [runtime-atom reason]
+  (when runtime-atom
+    (swap! runtime-atom
+           (fn [rt]
+             (let [[rpc' _effs] (transport-rpc/reduce-rpc-client
+                                 (:rpc rt)
+                                 {:type :transport-reset :reason (or reason :link-closed)})]
+               (assoc rt :rpc rpc'))))))
 
 (defn send-rpc!
   "BIP-039 Wave C (Pillar 1): Pluggable transport-agnostic RPC client adapter.
@@ -3535,7 +3531,8 @@
    single-authority `runtime-atom` `:rpc` slice (zero new atoms):
    - `:wire` (default when UDP/DataChannel open): transmits via `(:wire-send! opts)` with 0 HTTP sockets.
    - `:http` (fallback when wire closed or `:relay-only?`): POSTs JSON to `<http-url>/rpc/v1`.
-   - `:none`: fails closed immediately with `:no-transport-available`."
+   - `:none`: fails closed immediately with `:no-transport-available`.
+   Always settles `[:rpc :pending]` via `:recv-res` and validates responses via `json-map->rpc-res`."
   [runtime-atom req opts cb]
   (let [v (transport-rpc/validate-rpc-req req)]
     (if-not (:ok? v)
@@ -3552,6 +3549,7 @@
 
           :wire
           (let [now-ms (.now js/Date)
+                sent-gen (long (or (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1))
                 _ (when runtime-atom
                     (swap! runtime-atom
                            (fn [rt]
@@ -3564,13 +3562,20 @@
                                               :now-ms now-ms
                                               :timeout-ms (or (:timeout-ms opts) 15000)})]
                                (assoc rt :rpc rpc')))))
-                wire-fn (:wire-send! opts)]
+                wire-fn (:wire-send! opts)
+                done! (fn [res-map]
+                        (let [final-res (if (:ok? (transport-rpc/validate-rpc-res res-map))
+                                          res-map
+                                          (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-wire-rpc-res))]
+                          (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
+                          (cb final-res)))]
             (if (fn? wire-fn)
-              (wire-fn req cb)
-              (cb (transport-rpc/make-rpc-res (:req-id req) false {} :wire-adapter-not-configured))))
+              (wire-fn req done!)
+              (done! (transport-rpc/make-rpc-res (:req-id req) false {} :wire-adapter-not-configured))))
 
           :http
           (let [now-ms (.now js/Date)
+                sent-gen (long (or (when runtime-atom (get-in @runtime-atom [:rpc :generation])) 1))
                 _ (when runtime-atom
                     (swap! runtime-atom
                            (fn [rt]
@@ -3592,11 +3597,79 @@
             (http-post-json!
              endpoint body-str (or (:timeout-ms opts) 15000)
              (fn [resp-body]
-               (if (string? resp-body)
-                 (let [parsed (try (js->clj (js/JSON.parse resp-body) :keywordize-keys true)
-                                   (catch :default _ nil))]
-                   (cb (or parsed (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-json))))
-                 (cb (transport-rpc/make-rpc-res (:req-id req) false {} :http-rpc-failed)))))))))))
+               (let [final-res (if (string? resp-body)
+                                 (let [parsed (try (js->clj (js/JSON.parse resp-body))
+                                                   (catch :default _ nil))
+                                       norm (transport-rpc/json-map->rpc-res parsed)]
+                                   (if (:ok? norm)
+                                     (:res norm)
+                                     (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-json)))
+                                 (transport-rpc/make-rpc-res (:req-id req) false {} :http-rpc-failed))]
+                 (settle-rpc-on-runtime! runtime-atom sent-gen final-res)
+                 (cb final-res))))))))))
+
+(defn fetch-directory-descriptor!
+  "Fetches and parses a directory descriptor for `nickname` under `domain`.
+   BIP-039 Wave C (H1.1 / welcome-01 Friction #4): tries pluggable `send-rpc!`
+   (`:directory-lookup` over `:wire` DataChannel with 0 HTTP sockets or `POST /rpc/v1`)
+   first, falling back to transitional legacy `GET /directory/v1/...` during rolling upgrade."
+  [domain nickname opts cb]
+  (if-let [custom-fetcher (:directory-fetcher opts)]
+    (try
+      (let [res (custom-fetcher domain nickname)]
+        (cb (cond
+              (map? res) res
+              (string? res) (light-core/parse-directory-descriptor-text res)
+              :else nil)))
+      (catch :default _ (cb nil)))
+    (let [dom (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/trim domain))
+          net-uri (or (:network-uri opts) "bitecho.org")
+          url-v1 (str "https://" dom "/directory/v1/" net-uri "/" nickname)
+          url1 (str "https://" dom "/directory/" nickname ".json")
+          url2 (str "https://" dom "/" nickname)
+          local-path (.join node-path "devnet" "directory" (str nickname ".json"))
+          legacy-fallback!
+          (fn []
+            (http-get-string!
+             url-v1 4000
+             (fn [body-v1]
+               (if-let [dv1 (when body-v1 (light-core/parse-directory-descriptor-text body-v1))]
+                 (cb dv1)
+                 (http-get-string!
+                  url1 4000
+                  (fn [body1]
+                    (if-let [d1 (when body1 (light-core/parse-directory-descriptor-text body1))]
+                      (cb d1)
+                      (http-get-string!
+                       url2 4000
+                       (fn [body2]
+                         (if-let [d2 (when body2 (light-core/parse-directory-descriptor-text body2))]
+                           (cb d2)
+                           (if (.existsSync node-fs local-path)
+                             (cb (light-core/parse-directory-descriptor-text (.readFileSync node-fs local-path "utf8")))
+                             (cb nil))))))))))))
+          rpc-req (transport-rpc/make-rpc-req
+                   (str "dir-" (.now js/Date))
+                   :directory-lookup
+                   {:domain net-uri :nickname nickname :name (str net-uri "/" nickname)})]
+      (send-rpc!
+       (:runtime-atom opts)
+       rpc-req
+       {:wire-open? (boolean (:wire-open? opts))
+        :wire-send! (:wire-send! opts)
+        :http-url (str "https://" dom)
+        :relay-only? (boolean (:relay-only? opts))
+        :timeout-ms 4000}
+       (fn [rpc-res]
+         (let [desc (or (get-in rpc-res [:data :descriptor])
+                        (get-in rpc-res [:data "descriptor"]))]
+           (if (and (:ok? rpc-res) (map? desc) (seq desc))
+             (cb desc)
+             (legacy-fallback!))))))))
+
+;; =============================================================================
+;; 6. JSONL Output, `wait-event`, `serve`, & `one-shot` Execution Modes
+;; =============================================================================
 
 (def waitable-event-types
   "Set of incoming asynchronous event types eligible to wake `wait-event`."
@@ -5276,6 +5349,7 @@
                                                    :runtime-ctx {:runtime :nodejs :lock-state lock-state :sync-state init-sync})
                                       :conn (init-conn-state)
                                       :sync init-sync
+                                      :rpc (transport-rpc/init-rpc-client-state)
                                       :p2p {:peers {} :ingress {} :mdns (mdns/init-mdns-table)}
                                       :control {:queue [] :processing? false :shutting-down? false
                                                 :maint-timer nil :stop-updater nil :conn-opts nil
@@ -5338,6 +5412,7 @@
                        stop-updater-atom (cursor runtime-atom [:control :stop-updater])
                        stop-all! (fn []
                                    (when-let [su @stop-updater-atom] (try (su) (catch :default _ nil)))
+                                   (reset-rpc-transport! runtime-atom :shutdown)
                                    (when @maint-timer (try (js/clearInterval @maint-timer) (catch :default _ nil)))
                                    (ln-shared/cleanup-serve-resources!
                                     {:release-lock! #(release-serve-lock! state-dir my-lock-pid my-lock-token)
@@ -5393,12 +5468,14 @@
                                              (handle-serve-line! next-line ctx (fn [_] (drain-queue!)))))))
                        _ (reset! maint-timer
                                  (js/setInterval
-                                  #(ln-shared/run-serve-maintenance-tick!
-                                    state-atom conn-atom p2p-peers-atom ingress-peers-atom identity state-file opts
-                                    {:save-state-async! save-light-state-async!
-                                     :send-routed-envelopes! send-routed-envelopes!
-                                     :emit! event-out
-                                     :dispatch-cmd! (fn [cmd] (enqueue-line! (write-json-str cmd)))})
+                                  #(do
+                                     (tick-rpc-timeouts! runtime-atom (.now js/Date))
+                                     (ln-shared/run-serve-maintenance-tick!
+                                      state-atom conn-atom p2p-peers-atom ingress-peers-atom identity state-file opts
+                                      {:save-state-async! save-light-state-async!
+                                       :send-routed-envelopes! send-routed-envelopes!
+                                       :emit! event-out
+                                       :dispatch-cmd! (fn [cmd] (enqueue-line! (write-json-str cmd)))}))
                                   5000))]
                    (reconnect-fn
                     (fn [conn-res]

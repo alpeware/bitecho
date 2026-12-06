@@ -213,19 +213,63 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest bip039-wave-c-server-dispatch-and-directory-lookup-test
-  (testing "Unified dispatch-rpc-request returns identical frames across :wire and :http, including remote :directory-lookup (welcome-01 Friction #4)"
-    (let [ctx {:handlers {:directory-lookup (fn [payload]
+  (testing "Unified dispatch-rpc-request returns identical frames across :wire and :http, including remote :directory-lookup (welcome-01 Friction #4) & JSON wire fidelity (Lumen H2/M2)"
+    (let [ctx {:paid-reads-enabled? true
+               :handlers {:directory-lookup (fn [payload]
                                               (if (= "bitecho.org/nexus" (:name payload))
-                                                {:ok? true :data {:name "bitecho.org/nexus" :pubkey "302a...nexus"}}
+                                                {:ok? true
+                                                 :data {:path "dir/bitecho.org/nexus"
+                                                        :pubkey "302a...nexus"
+                                                        :descriptor {:pubkey "302a...nexus" :nickname "nexus"}}}
                                                 {:ok? false :error :not-found}))
+                          :pointer-get (fn [{:keys [path]}]
+                                         {:ok? true
+                                          :data {:path path
+                                                 :pointer {:pointer/seq 7 :pointer/target sample-cid}}})
                           :blob-get-chunk (fn [{:keys [offset length]}]
-                                            {:ok? true :data {:offset offset :length length :bytes-hex "deadbeef"}})}}
+                                            {:ok? true :data {:offset offset :length length :bytes_hex "deadbeef"}})}}
           req (rpc/make-rpc-req "dir-1" :directory-lookup {:name "bitecho.org/nexus"})
           wire-res (rpc/dispatch-rpc-request :wire req ctx)
-          http-res (rpc/dispatch-rpc-request :http req ctx)]
+          http-res (rpc/dispatch-rpc-request :http req ctx)
+          ;; JSON wire roundtrip fidelity: preserves :pointer/seq -> "pointer_seq", "ok", "req_id"
+          ptr-raw {"type" "rpc-req" "req_id" "ptr-1" "op" "pointer-get" "payload" {:path "plans/test.md"}}
+          ptr-req (rpc/json-map->rpc-req ptr-raw)
+          ptr-res (rpc/dispatch-rpc-request :http ptr-req ctx)
+          ptr-json (rpc/rpc-res->json-map ptr-res)
+          ptr-back (rpc/json-map->rpc-res ptr-json)
+          ;; Tier 2 paid read (:blob-get-chunk) without voucher fails identically across :wire and :http
+          chunk-no-v (rpc/make-rpc-req "chk-1" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024})
+          chk-wire-fail (rpc/dispatch-rpc-request :wire chunk-no-v ctx)
+          chk-http-fail (rpc/dispatch-rpc-request :http chunk-no-v ctx)
+          ;; With valid voucher succeeds identically across :wire and :http
+          chunk-ok-v (rpc/make-rpc-req "chk-2" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024}
+                                       {:type :spend-dac :amount 100 :sig "sig-hex"})
+          chk-wire-ok (rpc/dispatch-rpc-request :wire chunk-ok-v ctx)
+          chk-http-ok (rpc/dispatch-rpc-request :http chunk-ok-v ctx)]
       (is (= wire-res http-res))
       (is (true? (:ok? wire-res)))
-      (is (= "302a...nexus" (get-in wire-res [:data :pubkey]))))))
+      (is (= "302a...nexus" (get-in wire-res [:data :pubkey])))
+      (is (= "ptr-1" (get ptr-json "req_id")))
+      (is (true? (get ptr-json "ok")))
+      (is (= 7 (get-in ptr-json ["data" "pointer" "pointer_seq"])))
+      (is (= sample-cid (get-in ptr-json ["data" "pointer" "pointer_target"])))
+      (is (true? (:ok? ptr-back)))
+      (is (= chk-wire-fail chk-http-fail))
+      (is (= :voucher-required (:error chk-wire-fail)))
+      (is (= chk-wire-ok chk-http-ok))
+      (is (true? (:ok? chk-wire-ok)))))
+
+  (testing "Axiom L1 & L2: duplicate req-id rejected with :duplicate-rpc-req-id; missing :gen rejected with :missing-rpc-gen"
+    (let [st0 (rpc/init-rpc-client-state)
+          [st1 _] (rpc/reduce-rpc-client st0 {:type :send-req :req-id "dup-1" :op :chain-state :route :wire :now-ms 100 :timeout-ms 5000})
+          [st2 dup-effs] (rpc/reduce-rpc-client st1 {:type :send-req :req-id "dup-1" :op :chain-state :route :wire :now-ms 110 :timeout-ms 5000})
+          [st3 nogen-effs] (rpc/reduce-rpc-client st2 {:type :recv-res :res (rpc/make-rpc-res "dup-1" true {} nil)})]
+      (is (= 1 (get-in st2 [:diagnostics :sent])))
+      (is (= 1 (get-in st2 [:diagnostics :duplicate-req-id])))
+      (is (some #(= :duplicate-rpc-req-id (:reason %)) dup-effs))
+      (is (= 1 (get-in st3 [:diagnostics :dropped])))
+      (is (some #(= :missing-rpc-gen (:reason %)) nogen-effs))
+      (is (contains? (:pending st3) "dup-1")))))
 
 (deftest bip039-wave-c-followup-l3-and-m4-test
   (testing "Wave A L3: exec-status surfaces :runtime-root summary when supplied in runtime-ctx"

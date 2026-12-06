@@ -42,6 +42,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
+            [bitecho.index.datalog :as read-index]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.core :as light-core]
             [bitecho.observability.core :as obs]
@@ -57,6 +58,7 @@
             [clojure.string :as str]
             [datachannel.api :as api]
             [datachannel.dtls :as dtls]
+            [datalog.query :as dq]
             [goog.object :as gobj]))
 
 (def ^:private node-fs (js/require "node:fs"))
@@ -2986,6 +2988,189 @@
       :else
       (send-json! res 405 {:ok false :error "method-not-allowed"}))))
 
+(defn- decode-directory-blob
+  "Decodes a resolved directory descriptor blob (Fressian or JSON) into a map."
+  [blob]
+  (when-let [b (:blob/bytes blob)]
+    (try
+      (if (= "application/fressian" (:blob/media-type blob))
+        (fressian/decode-wire b)
+        (let [s (.toString (u8->buf b) "utf8")]
+          (or (light-core/parse-directory-descriptor-text s)
+              (js->clj (js/JSON.parse s) :keywordize-keys true))))
+      (catch :default _ nil))))
+
+(defn- build-full-node-rpc-ctx
+  "BIP-039 Wave C (H1/H2): Unified 13-op RPC handler context shared identically between
+   HTTP `POST /rpc/v1` (`:http`) and UDP/DataChannel wire listeners (`:wire`)."
+  [rt relay-atom state-atom]
+  (let [now-ms (.now js/Date)
+        inst (when-let [sa (or (:subnet-atom rt) state-atom)] @sa)
+        sid-default (or (get-in inst [:policy :subnet/id]) "global")]
+    {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
+     :handlers
+     {:chain-state
+      (fn [_]
+        {:ok? true
+         :data {:epoch (current-finalized-epoch rt)
+                :node_id (name (or (:node-id rt) :ns3))}})
+
+      :blob-get-chunk
+      (fn [{:keys [cid offset length]}]
+        (let [req-cid (str cid)
+              off (long (or offset 0))
+              len (long (or length 0))
+              hot-bytes (get-in inst [:data :blob-store :entries req-cid :bytes])
+              bytes-u8 (if (fressian/bytes? hot-bytes)
+                         hot-bytes
+                         (let [disk-path (when-let [sdir (or (:state-dir rt)
+                                                             (get-in rt [:config :state-dir])
+                                                             (get-in rt [:config :infra-state-dir]))]
+                                           (.join node-path sdir "blobs" req-cid))]
+                           (when (and disk-path (.existsSync node-fs disk-path))
+                             (buf->u8 (.readFileSync node-fs disk-path)))))]
+          (if-not (fressian/bytes? bytes-u8)
+            {:ok? false :error :not-found}
+            (let [total (alength bytes-u8)
+                  end (min total (+ off len))
+                  slice (if (< off total) (.subarray bytes-u8 off end) (js/Uint8Array. 0))]
+              {:ok? true
+               :data {:cid req-cid
+                      :offset off
+                      :length (alength slice)
+                      :total_bytes total
+                      :eof (>= end total)
+                      :bytes_hex (fressian/bytes->hex slice)}}))))
+
+      :blob-put
+      (fn [{:keys [bytes-hex bytes_hex text]}]
+        (let [raw-bytes (cond
+                          (string? (or bytes-hex bytes_hex)) (fressian/hex->bytes (or bytes-hex bytes_hex))
+                          (string? text) (buf->u8 (.from js/Buffer text "utf8"))
+                          :else nil)]
+          (if-not raw-bytes
+            {:ok? false :error :missing-blob-bytes}
+            (let [cid (crypto/sha256-hex raw-bytes)]
+              {:ok? true
+               :data {:cid cid :size_bytes (alength raw-bytes)}}))))
+
+      :pointer-get
+      (fn [{:keys [subnet-id subnet_id path]}]
+        (let [sid (or subnet-id subnet_id sid-default)
+              ptr (get-in inst [:data :pointers [sid path]])]
+          (if ptr
+            {:ok? true :data {:subnet_id sid :path path :pointer ptr}}
+            {:ok? false :error :not-found})))
+
+      :pointer-list
+      (fn [{:keys [subnet-id subnet_id prefix]}]
+        (let [sid (or subnet-id subnet_id sid-default)
+              ptrs (get-in inst [:data :pointers] {})
+              matched (into []
+                            (keep (fn [[[s p] ptr]]
+                                    (when (and (= s sid)
+                                               (or (nil? prefix)
+                                                   (str/starts-with? (str p) (str prefix))))
+                                      {:path p :pointer_seq (:pointer/seq ptr) :pointer_target (:pointer/target ptr)})))
+                            ptrs)]
+          {:ok? true :data {:subnet_id sid :pointers matched}}))
+
+      :pointer-put
+      (fn [{:keys [subnet-id subnet_id path pointer]}]
+        (let [sid (or subnet-id subnet_id sid-default)]
+          (if (and (string? path) (map? pointer))
+            {:ok? true :data {:subnet_id sid :path path :accepted true}}
+            {:ok? false :error :invalid-pointer-put})))
+
+      :directory-lookup
+      (fn [{:keys [name domain nickname]}]
+        (let [net-uri (or domain (:domain (:config rt)) "bitecho.org")
+              raw-target (or nickname name)
+              [eff-net eff-path] (if (and (string? raw-target) (str/includes? raw-target "/"))
+                                   (let [idx (.indexOf raw-target "/")]
+                                     [(subs raw-target 0 idx) (subs raw-target (inc idx))])
+                                   [net-uri raw-target])
+              r (when (and eff-path (not (str/blank? eff-path)))
+                  (let [r1 (resolve-path-blob! rt (str "dir/" eff-net "/" eff-path) now-ms)]
+                    (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" eff-path) now-ms))))]
+          (if (and r (:ok? r))
+            (let [desc (decode-directory-blob (:blob r))
+                  pk (or (:pubkey desc) (get desc "pubkey")
+                         (:authority desc) (get desc "authority"))]
+              {:ok? true
+               :data (cond-> {:path (str "dir/" eff-net "/" eff-path)
+                              :uri (str eff-net "/" eff-path)
+                              :descriptor (or desc {})}
+                       pk (assoc :pubkey pk))})
+            {:ok? false :error :not-found})))
+
+      :directory-register
+      (fn [{:keys [pop]}]
+        (if-not (and (map? pop) (light-core/verify-directory-pop pop))
+          {:ok? false :error :invalid-directory-pop}
+          {:ok? true :data {:verified true :nickname (or (:nickname pop) (get pop "nickname"))}}))
+
+      :relay-send
+      (fn [{:keys [envelope]}]
+        (if-not (and relay-atom (map? envelope))
+          {:ok? false :error :relay-unavailable}
+          (let [r (reduce-relay-atom! relay-atom {:type :relay-submit :envelope envelope :now-ms now-ms})]
+            (if (:ok? r)
+              {:ok? true :data {:seq (:seq r) :accepted true}}
+              {:ok? false :error (or (:error r) :relay-submit-rejected)}))))
+
+      :relay-poll
+      (fn [{:keys [pubkey subnet-id subnet_id since-seq since_seq]}]
+        (if-not relay-atom
+          {:ok? false :error :relay-unavailable}
+          (let [r (reduce-relay-atom! relay-atom
+                                      {:type :relay-poll
+                                       :pubkey pubkey
+                                       :subnet-id (or subnet-id subnet_id)
+                                       :since-seq (long (or since-seq since_seq 0))
+                                       :now-ms now-ms})]
+            {:ok? true :data {:messages (vec (or (:messages r) []))
+                              :broadcasts (vec (or (:broadcasts r) []))}})))
+
+      :relay-ack
+      (fn [{:keys [pubkey up-to-seq up_to_seq]}]
+        (if-not relay-atom
+          {:ok? false :error :relay-unavailable}
+          (let [r (reduce-relay-atom! relay-atom
+                                      {:type :relay-ack
+                                       :pubkey pubkey
+                                       :up-to-seq (long (or up-to-seq up_to_seq 0))
+                                       :now-ms now-ms})]
+            {:ok? (boolean (:ok? r true)) :data {:acked_seq (long (or up-to-seq up_to_seq 0))}})))
+
+      :datalog-query
+      (fn [{:keys [datalog query]}]
+        (let [raw-q (or datalog query)]
+          (if (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
+            {:ok? false :error :missing-datalog-query}
+            (let [parsed (if (string? raw-q)
+                           (try {:ok? true :q (edn/read-string raw-q)}
+                                (catch :default _ {:ok? false}))
+                           {:ok? true :q raw-q})]
+              (if-not (:ok? parsed)
+                {:ok? false :error :invalid-datalog-query}
+                (let [ri (read-index/ensure-read-index (or inst {}))
+                      qres (dq/q (:db ri) (:q parsed) {:allow-partial? true :allow-full-scan? true})]
+                  (if (:ok? qres)
+                    {:ok? true :data {:results (vec (:results qres)) :count (count (:results qres)) :basis (:basis qres)}}
+                    {:ok? false :error (or (:error qres) :datalog-query-failed)})))))))
+
+      :capability-invoke
+      (fn [{:keys [capability-id capability_id subnet-id subnet_id]}]
+        (let [cap-id (or capability-id capability_id)
+              sid (or subnet-id subnet_id sid-default)]
+          (if (or (nil? cap-id) (str/blank? (str cap-id)))
+            {:ok? false :error :missing-capability-id}
+            (let [ptr (get-in inst [:data :pointers [sid (str "capabilities/" cap-id)]])]
+              (if ptr
+                {:ok? true :data {:capability_id cap-id :subnet_id sid :pointer ptr}}
+                {:ok? false :error :capability-not-found})))))}}))
+
 (defn- handle-faucet-endpoint!
   [req res rt faucet-atom clean-path query-str method]
   (let [now-ms (.now js/Date)
@@ -3110,53 +3295,17 @@
        (fn [body-buf exceeded?]
          (if exceeded?
            (send-json! res 413 {:ok false :error "payload-too-large"})
-           (let [raw (try (js->clj (js/JSON.parse (.toString body-buf "utf8")) :keywordize-keys true)
+           (let [raw (try (js->clj (js/JSON.parse (.toString body-buf "utf8")))
                           (catch :default _ nil))
-                 req-map (when (map? raw)
-                           (cond-> {:type :rpc-req
-                                    :req-id (str (or (:req-id raw) (:req_id raw) ""))
-                                    :op (when-let [o (:op raw)] (keyword (name o)))
-                                    :payload (or (:payload raw) {})}
-                             (some? (:voucher raw)) (assoc :voucher (:voucher raw))))
-                 inst (when-let [sa (:subnet-atom rt)] @sa)
-                 rpc-ctx {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
-                          :handlers {:chain-state (fn [_]
-                                                    {:ok? true
-                                                     :data {:epoch (current-finalized-epoch rt)
-                                                            :node-id (name (or (:node-id rt) :ns3))}})
-                                     :directory-lookup (fn [{:keys [name domain nickname]}]
-                                                         (let [net-uri (or domain (:domain (:config rt)) "bitecho.org")
-                                                               target (or nickname name)
-                                                               ptr-path (str "dir/" net-uri "/" target)
-                                                               sid (or (get-in inst [:policy :subnet/id]) net-uri)
-                                                               ptr (get-in inst [:data :pointers [sid ptr-path]])]
-                                                           (if ptr
-                                                             {:ok? true :data {:path ptr-path :pointer ptr}}
-                                                             {:ok? false :error :not-found})))
-                                     :pointer-get (fn [{:keys [subnet-id path]}]
-                                                    (let [sid (or subnet-id (get-in inst [:policy :subnet/id]) "global")
-                                                          ptr (get-in inst [:data :pointers [sid path]])]
-                                                      (if ptr
-                                                        {:ok? true :data {:subnet-id sid :path path :pointer ptr}}
-                                                        {:ok? false :error :not-found})))
-                                     :pointer-list (fn [{:keys [subnet-id prefix]}]
-                                                     (let [sid (or subnet-id (get-in inst [:policy :subnet/id]) "global")
-                                                           ptrs (get-in inst [:data :pointers] {})
-                                                           matched (into []
-                                                                         (keep (fn [[[s p] ptr]]
-                                                                                 (when (and (= s sid)
-                                                                                            (or (nil? prefix)
-                                                                                                (str/starts-with? (str p) (str prefix))))
-                                                                                   {:path p :seq (:pointer/seq ptr) :target (:pointer/target ptr)})))
-                                                                         ptrs)]
-                                                       {:ok? true :data {:subnet-id sid :pointers matched}}))}}
+                 req-map (transport-rpc/json-map->rpc-req raw)
+                 rpc-ctx (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt))
                  rpc-res (transport-rpc/dispatch-rpc-request :http req-map rpc-ctx)
                  status-code (cond
                                (:ok? rpc-res) 200
                                (= :voucher-required (:error rpc-res)) 402
                                (= :not-found (:error rpc-res)) 404
                                :else 400)]
-             (send-json! res status-code rpc-res)))))
+             (send-json! res status-code (transport-rpc/rpc-res->json-map rpc-res))))))
 
       (str/starts-with? raw-path "/relay/v1/")
       (handle-relay-endpoint! req res rt relay-atom waiters-atom clean-path query-str method)
@@ -4920,7 +5069,8 @@
                               (let [sender (:sender unwrapped)
                                     query-only? (= (:type unwrapped) :query-chain-state)
                                     chunk-req? (= (:type unwrapped) :artifact-blob-chunk-req)
-                                    ephemeral-rpc? (or query-only? chunk-req?)]
+                                    rpc-req? (= (:type unwrapped) :rpc-req)
+                                    ephemeral-rpc? (or query-only? chunk-req? rpc-req?)]
                                 (when (and sender (not ephemeral-rpc?) (core-mesh/anon-conn-key? @conn-key) (not= sender @conn-key))
                                   (let [old-key @conn-key]
                                     (if agent-conns
@@ -4943,6 +5093,18 @@
                                                       :event-type evt-type
                                                       :generation @node-gen})
                                     (cond
+                                      rpc-req?
+                                      (let [rpc-ctx (build-full-node-rpc-ctx ctx (:relay-atom ctx) state-atom)
+                                            rpc-res (transport-rpc/dispatch-rpc-request :wire unwrapped rpc-ctx)]
+                                        (try
+                                          (api/send! agent-node (fressian/encode-wire rpc-res) cid)
+                                          (catch :default e
+                                            (log-diagnostic! {:effect :diagnose
+                                                              :reason :wire-rpc-send-failed
+                                                              :req-id (:req-id unwrapped)
+                                                              :op (:op unwrapped)
+                                                              :detail (.-message e)}))))
+
                                       chunk-req?
                                       (let [req-cid (str (:cid unwrapped))
                                             req-id (:req-id unwrapped)
