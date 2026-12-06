@@ -4,6 +4,7 @@
 
    Strictly adheres to AGENTS.md Rule 2 (Pure Functions / Sans-IO) and Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.crypto :as crypto]
             [bitecho.economy.escrow :as escrow]
@@ -122,6 +123,19 @@
     :chartered-vaults       (set (or (:chartered-vaults opts) #{}))
     :vault-spend-dacs       (or (:vault-spend-dacs opts) {})
     :diagnostics            (or (:diagnostics opts) {})}))
+
+(defn- resolve-vault-network-uri
+  "Resolves canonical `:network-uri` for vault signing tuples, falling back to
+   `config/resolve-network-uri` on `:config` / `state` (e.g., persisted validators
+   configured with `:network :devnet` rather than explicit `:network-uri`)."
+  [state]
+  (or (:network-uri state)
+      (get-in state [:config :network-uri])
+      (config/resolve-network-uri (:config state))
+      (config/resolve-network-uri state)
+      (when (contains? (set (vals config/network-uris)) (str (:subnet-id state)))
+        (str (:subnet-id state)))
+      ""))
 
 (defn vault-create-signing-tuple
   "Returns the domain-separated Canonical Fressian tuple for `:vault-create` authorization (BIP-026 §1.1 P1.4, B1):
@@ -244,7 +258,7 @@
         root-funding? (or (= :root-unallocated funding-source)
                           (and (nil? payer) (or (seq root-signatures) (seq signatures) (seq owner-signatures))))
         tuple (vault-create-signing-tuple
-               {:network-uri (or (:network-uri state) (get-in state [:config :network-uri]) "")
+               {:network-uri (resolve-vault-network-uri state)
                 :network-genesis-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
                 :vault-id vault-id
                 :entity-uri entity-uri
@@ -387,7 +401,7 @@
   (if (empty? raw-atts)
     {:ok? true :attestations {}}
     (let [twin-set (or (:advisory-twin-pubkeys state) #{})
-          net-uri (or (:network-uri state) (get-in state [:config :network-uri]) "")
+          net-uri (resolve-vault-network-uri state)
           gen-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
           max-lag (long (or (:max-attestation-lag state)
                             (get-in state [:config :max-attestation-lag])
@@ -501,7 +515,7 @@
           (diag-fail state (:error att-res) (assoc (or (:detail att-res) {}) :vault-id vault-id))
           (let [outputs (:outputs solution)
                 next-ph (or (:next-puzzle-hash solution) (:puzzle-hash v))
-                net-uri (or (:network-uri state) (get-in state [:config :network-uri]) "")
+                net-uri (resolve-vault-network-uri state)
                 gen-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
                 digest (treasury-spend-digest
                         {:network-uri net-uri
@@ -613,7 +627,7 @@
         norm-holder (circle/normalize-spki-pubkey holder-pubkey)
         twin-set (or (:advisory-twin-pubkeys state) #{})
         tuple (dac-issue-signing-tuple
-               {:network-uri (or (:network-uri state) (get-in state [:config :network-uri]) "")
+               {:network-uri (resolve-vault-network-uri state)
                 :network-genesis-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
                 :dac-id dac-id
                 :vault-id vault-id
@@ -656,7 +670,7 @@
          (nil? v) (diag-fail state :vault-not-found {:vault-id (:vault-id dac)})
          :else
          (let [tuple (dac-revoke-signing-tuple
-                      {:network-uri (or (:network-uri state) (get-in state [:config :network-uri]) "")
+                      {:network-uri (resolve-vault-network-uri state)
                        :network-genesis-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
                        :dac-id dac-id
                        :vault-id (:vault-id dac)})]
@@ -683,7 +697,7 @@
         holder-pk (:holder-pubkey dac)
         tuple (when dac
                 (dac-spend-signing-tuple
-                 {:network-uri (or (:network-uri state) (get-in state [:config :network-uri]) "")
+                 {:network-uri (resolve-vault-network-uri state)
                   :network-genesis-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
                   :dac-id dac-id
                   :vault-id (:vault-id dac)
