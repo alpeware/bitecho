@@ -78,6 +78,7 @@
    "storage-list"
    "storage-put"
    "submit-vouchers"
+   "vault-create"
    "subscribe-subnets"
    "sync-account"
    "transfer"
@@ -183,6 +184,7 @@
    "submit-vouchers"      {:canonical "spend"    :domain-cmd "submit-vouchers"}
    "subscribe-subnets"    {:canonical "connect"  :domain-cmd "subscribe-subnets"}
    "sync-account"         {:canonical "get"      :domain-cmd "sync-account"}
+   "vault-create"         {:canonical "lock"     :domain-cmd "vault-create"}
    "transfer"             {:canonical "transfer" :domain-cmd "transfer"}
    "unsubscribe-subnets"  {:canonical "connect"  :domain-cmd "unsubscribe-subnets"}
    "vault-status"         {:canonical "get"      :domain-cmd "vault-status"}
@@ -269,7 +271,7 @@
    "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
    "--dac" "--dac-file" "--attach" "--revocation" "--revocation-file" "--dac-id"
-   "--spend-dac" "--dacs" "--spend-dacs" "--vault-id" "--max-per-epoch-bps"
+   "--spend-dac" "--dacs" "--spend-dacs" "--vault" "--vault-id" "--max-per-epoch-bps"
    "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
    "--pointer-file" "--blob-file" "--anchor-file" "--mode"])
 
@@ -541,7 +543,15 @@
                "retransmit-outbox" "send" "settle-intent" "status" "storage-get"
                "storage-list" "submit-vouchers" "subscribe-subnets" "sync-account"
                "transfer" "vault-status" "verify-subnet-anchor" "wait"]))
-   {"spend-dac-issue"
+   {"vault-create"
+    {:cmd "vault-create"
+     :flags [{:key "vault"          :flags ["--vault"] :type :bool}
+             {:key "vault_id"       :flags ["--vault-id"] :type :string}
+             {:key "amount"         :flags ["--amount" "--balance"] :type :long}
+             {:key "entity_uri"     :flags ["--entity-uri"] :type :string}
+             {:key "custody_bucket" :flags ["--custody-bucket"] :type :string}
+             {:key "puzzle_hash"    :flags ["--puzzle-hash"] :type :string}]}
+    "spend-dac-issue"
     {:cmd "spend-dac-issue"
      :flags [{:key "dac_id"            :flags ["--dac-id"] :type :string}
              {:key "vault_id"          :flags ["--vault-id"] :type :string}
@@ -1932,8 +1942,15 @@
         (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "list"))
 
       "lock"
-      (let [domain-verb (if (has-flag? clean-tokens "--bounty-id")
+      (let [domain-verb (cond
+                          (or (has-flag? clean-tokens "--vault")
+                              (has-flag? clean-tokens "--vault-id"))
+                          "vault-create"
+
+                          (has-flag? clean-tokens "--bounty-id")
                           "bounty-create"
+
+                          :else
                           "lock-intent")]
         (assoc (build-cmd-map-inner domain-verb clean-tokens) "canonical_cmd" "lock"))
 
@@ -2193,7 +2210,10 @@
                            (get m "petnames") "petname-list"
                            (get m "slots") "storage-list"
                            :else "artifact-list")
-              "lock"     (if (get m "bounty_id") "bounty-create" "lock-intent")
+              "lock"     (cond
+                           (or (get m "vault") (get m "vault_id")) "vault-create"
+                           (get m "bounty_id") "bounty-create"
+                           :else "lock-intent")
               "spend"    (cond
                            (get m "bounty_id") "bounty-settle"
                            (get m "refund") "refund-intent"

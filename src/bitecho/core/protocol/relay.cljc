@@ -290,9 +290,23 @@
                     :else (str raw-ref))]
     (str eid ":" payer ":" receiver ":" amt ":" dh ":" cr-ep ":" exp-ep ":" st-name ":" settled-ep ":" net-amt ":" refund-re)))
 
+(defn canonical-vault-spend-dac-entry-str
+  "Canonical deterministic string representation of a single `:vault-spend-dac` entry for snapshot signing."
+  [d]
+  (let [dac-id (str (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id") ""))
+        vault-id (str (or (:vault-id d) (get d "vault-id") (:vault_id d) (get d "vault_id") ""))
+        holder (str (or (:holder-pubkey d) (get d "holder-pubkey") (:holder_pubkey d) (get d "holder_pubkey")
+                        (:holder d) (get d "holder") ""))
+        bps (long (or (:max-per-epoch-bps d) (get d "max-per-epoch-bps") (:max_per_epoch_bps d) (get d "max_per_epoch_bps") 0))
+        issued-ep (long (or (:issued-epoch d) (get d "issued-epoch") (:issued_epoch d) (get d "issued_epoch") 0))
+        exp-ep (long (or (:expires-epoch d) (get d "expires-epoch") (:expires_epoch d) (get d "expires_epoch") 0))
+        revoked? (boolean (or (:revoked? d) (get d "revoked?") (:revoked d) (get d "revoked")
+                              (= :revoked (:status d)) (= "revoked" (get d "status"))))]
+    (str dac-id "," vault-id "," holder "," bps "," issued-ep "," exp-ep "," (if revoked? "revoked" "active"))))
+
 (defn canonical-chain-state-snapshot-str
   "Computes deterministic canonical representation of a chain state snapshot:
-   bitecho-chain-state-snapshot-v1|<validator-pubkey>|<pubkey>|<finalized-epoch>|<balance>|<spendable>|<seq>|<comma-joined-deps>|<canonical-escrows-str>|<nonce>"
+   bitecho-chain-state-snapshot-v1|<validator-pubkey>|<pubkey>|<finalized-epoch>|<balance>|<spendable>|<seq>|<comma-joined-deps>|<canonical-escrows-str>|<nonce>[|vdacs:<canonical-vdacs-str>]"
   [snapshot]
   (let [val-pub (or (:validator-pubkey snapshot) (get snapshot "validator-pubkey") (get snapshot "validator_pubkey") (:validator snapshot) (get snapshot "validator") "")
         pk (or (:pubkey snapshot) (get snapshot "pubkey") "")
@@ -306,6 +320,11 @@
         escrows-vec (if (map? raw-escrows) (vals raw-escrows) (vec raw-escrows))
         sorted-escrows (sort-by (fn [e] (str (or (:escrow-id e) (get e "escrow-id") (:escrow_id e) (get e "escrow_id") ""))) escrows-vec)
         escrows-str (str/join ";" (map canonical-escrow-entry-str sorted-escrows))
+        raw-vdacs (or (:vault-spend-dacs snapshot) (get snapshot "vault-spend-dacs") (get snapshot "vault_spend_dacs") [])
+        vdacs-vec (if (map? raw-vdacs) (vals raw-vdacs) (vec raw-vdacs))
+        sorted-vdacs (sort-by (fn [d] (str (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id") ""))) vdacs-vec)
+        vdacs-str (when (seq sorted-vdacs)
+                    (str/join ";" (map canonical-vault-spend-dac-entry-str sorted-vdacs)))
         nonce (or (:nonce snapshot) (get snapshot "nonce") "")]
     (str "bitecho-chain-state-snapshot-v1|"
          val-pub "|"
@@ -316,7 +335,9 @@
          seq-num "|"
          deps-str "|"
          escrows-str "|"
-         nonce)))
+         nonce
+         (when (seq vdacs-str)
+           (str "|vdacs:" vdacs-str)))))
 
 (defn verify-chain-state-snapshot-signature
   "Verifies that a chain state snapshot map has a valid Ed25519 signature from its validator-pubkey."

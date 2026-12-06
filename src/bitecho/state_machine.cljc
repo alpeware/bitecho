@@ -2634,11 +2634,17 @@
                                            (update s :failed-receipts-count (fnil inc 0))))
 
                                        :vault-create
-                                       (let [res (vault/create-vault s (assoc r :created-epoch closing-ep))]
-                                         (if (:ok? res)
-                                           (:state res)
-                                           (-> (:state res)
-                                               (update :failed-receipts-count (fnil inc 0)))))
+                                       (let [signed-ep (long (or (:created-epoch r) closing-ep))
+                                             skew-ok? (<= (abs (- closing-ep signed-ep)) 5)]
+                                         (if-not skew-ok?
+                                           (-> s
+                                               (update :failed-receipts-count (fnil inc 0))
+                                               (update-in [:diagnostics :vault-create-epoch-skew-rejected] (fnil inc 0)))
+                                           (let [res (vault/create-vault s (assoc r :created-epoch signed-ep))]
+                                             (if (:ok? res)
+                                               (:state res)
+                                               (-> (:state res)
+                                                   (update :failed-receipts-count (fnil inc 0)))))))
 
                                        :vault-spend
                                        (let [res (vault/spend-vault s (assoc r :epoch closing-ep))]
@@ -5013,6 +5019,22 @@
         :lock-intent (handle-lock-intent state event)
         :release-intent (handle-release-intent state event)
         :refund-intent (handle-refund-intent state event)
+        :vault-create (let [cur-ep (long (or (:epoch state) 0))
+                            signed-ep (long (or (:created-epoch event) cur-ep))]
+                        (if (> (abs (- cur-ep signed-ep)) 5)
+                          {:state (update-in state [:diagnostics :vault-create-epoch-skew-rejected] (fnil inc 0))
+                           :commands []}
+                          (let [rcpt (assoc event :created-epoch signed-ep)
+                                chk (vault/create-vault state rcpt)]
+                            (if-not (:ok? chk)
+                              {:state (:state chk) :commands []}
+                              (if (consensus-mode? state)
+                                (let [rid (or (:receipt-id rcpt) (str "vault-create:" (:vault-id rcpt) ":" signed-ep))
+                                      staged (stage-receipt state (assoc rcpt :receipt-id rid :type :vault-create))]
+                                  (if (:ok? staged)
+                                    {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                    {:state state :commands []}))
+                                {:state (:state chk) :commands []})))))
         :vault-spend-dac-issue (let [cur-ep (long (or (:epoch state) 0))
                                      signed-ep (long (or (:issued-epoch event) cur-ep))]
                                  (if (> (abs (- cur-ep signed-ep)) 5)

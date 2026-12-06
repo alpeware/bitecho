@@ -1681,9 +1681,23 @@
                     :else (str raw-ref))]
     (str eid ":" payer ":" receiver ":" amt ":" dh ":" cr-ep ":" exp-ep ":" st-name ":" settled-ep ":" net-amt ":" refund-re)))
 
+(defn canonical-vault-spend-dac-entry-str
+  "Canonical deterministic string representation of a single `:vault-spend-dac` entry for snapshot signing."
+  [d]
+  (let [dac-id (str (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id") ""))
+        vault-id (str (or (:vault-id d) (get d "vault-id") (:vault_id d) (get d "vault_id") ""))
+        holder (str (or (:holder-pubkey d) (get d "holder-pubkey") (:holder_pubkey d) (get d "holder_pubkey")
+                        (:holder d) (get d "holder") ""))
+        bps (long (or (:max-per-epoch-bps d) (get d "max-per-epoch-bps") (:max_per_epoch_bps d) (get d "max_per_epoch_bps") 0))
+        issued-ep (long (or (:issued-epoch d) (get d "issued-epoch") (:issued_epoch d) (get d "issued_epoch") 0))
+        exp-ep (long (or (:expires-epoch d) (get d "expires-epoch") (:expires_epoch d) (get d "expires_epoch") 0))
+        revoked? (boolean (or (:revoked? d) (get d "revoked?") (:revoked d) (get d "revoked")
+                              (= :revoked (:status d)) (= "revoked" (get d "status"))))]
+    (str dac-id "," vault-id "," holder "," bps "," issued-ep "," exp-ep "," (if revoked? "revoked" "active"))))
+
 (defn canonical-chain-state-snapshot-str
   "Computes deterministic canonical representation of a chain state snapshot:
-   bitecho-chain-state-snapshot-v1|<validator-pubkey>|<pubkey>|<finalized-epoch>|<balance>|<spendable>|<seq>|<comma-joined-deps>|<canonical-escrows-str>|<nonce>"
+   bitecho-chain-state-snapshot-v1|<validator-pubkey>|<pubkey>|<finalized-epoch>|<balance>|<spendable>|<seq>|<comma-joined-deps>|<canonical-escrows-str>|<nonce>[|vdacs:<canonical-vdacs-str>]"
   [snapshot]
   (let [val-pub (or (:validator-pubkey snapshot) (get snapshot "validator-pubkey") (get snapshot "validator_pubkey") "")
         pk (or (:pubkey snapshot) (get snapshot "pubkey") "")
@@ -1697,6 +1711,11 @@
         escrows-vec (if (map? raw-escrows) (vals raw-escrows) (vec raw-escrows))
         sorted-escrows (sort-by (fn [e] (str (or (:escrow-id e) (get e "escrow-id") (:escrow_id e) (get e "escrow_id") ""))) escrows-vec)
         escrows-str (str/join ";" (map canonical-escrow-entry-str sorted-escrows))
+        raw-vdacs (or (:vault-spend-dacs snapshot) (get snapshot "vault-spend-dacs") (get snapshot "vault_spend_dacs") [])
+        vdacs-vec (if (map? raw-vdacs) (vals raw-vdacs) (vec raw-vdacs))
+        sorted-vdacs (sort-by (fn [d] (str (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id") ""))) vdacs-vec)
+        vdacs-str (when (seq sorted-vdacs)
+                    (str/join ";" (map canonical-vault-spend-dac-entry-str sorted-vdacs)))
         nonce (or (:nonce snapshot) (get snapshot "nonce") "")]
     (str "bitecho-chain-state-snapshot-v1|"
          val-pub "|"
@@ -1707,7 +1726,9 @@
          seq-num "|"
          deps-str "|"
          escrows-str "|"
-         nonce)))
+         nonce
+         (when (seq vdacs-str)
+           (str "|vdacs:" vdacs-str)))))
 
 (defn sign-chain-state-snapshot
   "Signs a chain state snapshot map using validator private key bytes.
@@ -1841,7 +1862,21 @@
                                              ref-r (assoc :refund-reason ref-r)
                                              p-hash (assoc :puzzle-hash p-hash)
                                              p-src (assoc :puzzle-source p-src))))
-                                       escrows-vec)]
+                                       escrows-vec)
+              raw-vdacs (or (:vault-spend-dacs snapshot) (get snapshot "vault-spend-dacs") (get snapshot "vault_spend_dacs") [])
+              vdacs-vec (if (map? raw-vdacs) (vals raw-vdacs) (vec raw-vdacs))
+              normalized-vdacs (mapv (fn [d]
+                                       (let [revoked? (boolean (or (:revoked? d) (get d "revoked?") (:revoked d) (get d "revoked")
+                                                                   (= :revoked (:status d)) (= "revoked" (get d "status"))))]
+                                         {:dac-id (str (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id") ""))
+                                          :vault-id (str (or (:vault-id d) (get d "vault-id") (:vault_id d) (get d "vault_id") ""))
+                                          :holder-pubkey (str (or (:holder-pubkey d) (get d "holder-pubkey") (:holder_pubkey d) (get d "holder_pubkey")
+                                                                  (:holder d) (get d "holder") ""))
+                                          :max-per-epoch-bps (long (or (:max-per-epoch-bps d) (get d "max-per-epoch-bps") (:max_per_epoch_bps d) (get d "max_per_epoch_bps") 0))
+                                          :issued-epoch (long (or (:issued-epoch d) (get d "issued-epoch") (:issued_epoch d) (get d "issued_epoch") 0))
+                                          :expires-epoch (long (or (:expires-epoch d) (get d "expires-epoch") (:expires_epoch d) (get d "expires_epoch") 0))
+                                          :revoked? revoked?}))
+                                     vdacs-vec)]
           {:ok? true
            :snapshot (cond-> {:bitecho/type :chain-state-snapshot
                               :type :chain-state-snapshot
@@ -1858,6 +1893,8 @@
                               :escrows normalized-escrows
                               :nonce (or (:nonce snapshot) (get snapshot "nonce") "")
                               :signature sig}
+                       (seq normalized-vdacs)
+                       (assoc :vault-spend-dacs normalized-vdacs)
                        (some? (or (:network-generation snapshot)
                                   (get snapshot "network-generation")
                                   (get snapshot "network_generation")))
@@ -1928,7 +1965,8 @@
                                     [(:balance s)
                                      (:seq s)
                                      (:deps s)
-                                     (str/join ";" (map canonical-escrow-entry-str (sort-by :escrow-id (:escrows s))))])
+                                     (str/join ";" (map canonical-escrow-entry-str (sort-by :escrow-id (:escrows s))))
+                                     (str/join ";" (map canonical-vault-spend-dac-entry-str (sort-by :dac-id (:vault-spend-dacs s))))])
                         by-state (group-by state-sig valid-snaps)
                         [_ agreeing-snaps] (apply max-key (fn [[_ snaps]] (count snaps)) by-state)]
                     (if (>= (count agreeing-snaps) quorum-size)
@@ -2126,7 +2164,21 @@
           (and (map? snap-vsh) (seq snap-vsh))
           (update :validator-set-history (fnil merge {}) snap-vsh)
           (map? snap-vsm)
-          (assoc :validator-set-mirror snap-vsm))))))
+          (assoc :validator-set-mirror snap-vsm)
+          (or (contains? snapshot :vault-spend-dacs)
+              (contains? snapshot "vault-spend-dacs")
+              (contains? snapshot "vault_spend_dacs"))
+          (assoc-in [:vault-state :vault-spend-dacs]
+                    (let [raw-vd (or (:vault-spend-dacs snapshot)
+                                     (get snapshot "vault-spend-dacs")
+                                     (get snapshot "vault_spend_dacs")
+                                     [])
+                          vd-vec (if (map? raw-vd) (vals raw-vd) (vec raw-vd))]
+                      (into {} (keep (fn [d]
+                                       (let [did (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id"))]
+                                         (when (and (string? did) (not (str/blank? did)))
+                                           [did d])))
+                                     vd-vec)))))))))
 
 (defn build-chain-state-query-envelope
   "Builds and wraps an authenticated :query-chain-state agent envelope.
@@ -5571,6 +5623,82 @@
    :network-genesis-cid (str (or (:network-genesis-cid state)
                                  (get-in state [:bootstrap :network-genesis-cid])
                                  ""))})
+
+(defn- exec-vault-create
+  "BIP-038 Gate 3: Pure `/ctl` handler creating a persistent consensus vault (`:vault-create`).
+   Signs `vault/vault-create-signing-tuple` via `crypto/sign-canonical` and emits a consensus
+   `:vault-create` envelope to validators."
+  [state cmd-map privkey-bytes]
+  (let [vault-id (or (get cmd-map "vault_id") (get cmd-map "vault-id")
+                     (:vault_id cmd-map) (:vault-id cmd-map))
+        amount (long (or (parse-long-safe (or (get cmd-map "amount") (:amount cmd-map)
+                                              (get cmd-map "balance") (:balance cmd-map))
+                                          nil)
+                         0))
+        cur-ep (effective-chain-epoch state)
+        entity-uri (str (or (get cmd-map "entity_uri") (get cmd-map "entity-uri")
+                            (:entity_uri cmd-map) (:entity-uri cmd-map)
+                            (str "bitecho://vault/" vault-id)))
+        raw-bucket (or (get cmd-map "custody_bucket") (get cmd-map "custody-bucket")
+                       (:custody_bucket cmd-map) (:custody-bucket cmd-map)
+                       :ecosystem)
+        custody-bucket (if (keyword? raw-bucket) raw-bucket (keyword (str raw-bucket)))
+        payer-pk (or (:pubkey state) (get-in state [:identity :pubkey]))
+        puzzle-hash (or (get cmd-map "puzzle_hash") (get cmd-map "puzzle-hash")
+                        (:puzzle_hash cmd-map) (:puzzle-hash cmd-map)
+                        (crypto/sha256-hex (fressian/utf8->bytes (str "vault:" vault-id ":" payer-pk))))]
+    (cond
+      (or (not (string? vault-id)) (str/blank? vault-id))
+      {:state state
+       :response {"ok" false "error" "missing-vault-id"}
+       :net-envelopes []
+       :stdout-events []}
+
+      (< amount vault/default-min-vault-balance-ech)
+      {:state state
+       :response {"ok" false "error" "vault-below-min-balance" "min_balance" vault/default-min-vault-balance-ech}
+       :net-envelopes []
+       :stdout-events []}
+
+      (nil? privkey-bytes)
+      {:state state
+       :response {"ok" false "error" "missing-privkey"}
+       :net-envelopes []
+       :stdout-events []}
+
+      :else
+      (let [{:keys [network-uri network-genesis-cid]} (effective-network-domain state)
+            tuple (vault/vault-create-signing-tuple
+                   {:network-uri network-uri
+                    :network-genesis-cid network-genesis-cid
+                    :vault-id (str vault-id)
+                    :entity-uri entity-uri
+                    :custody-bucket custody-bucket
+                    :puzzle-hash puzzle-hash
+                    :payer payer-pk
+                    :balance amount
+                    :created-epoch cur-ep})
+            raw-sig (crypto/sign-canonical privkey-bytes tuple)
+            sig (if (string? raw-sig) raw-sig (basalt/bytes->hex raw-sig))
+            payload {:type :vault-create
+                     :vault-id (str vault-id)
+                     :entity-uri entity-uri
+                     :custody-bucket custody-bucket
+                     :puzzle-hash puzzle-hash
+                     :payer payer-pk
+                     :balance amount
+                     :created-epoch cur-ep
+                     :signature sig}
+            env (wrap-agent-event payload payer-pk privkey-bytes)]
+        {:state state
+         :response {"ok" true
+                    "mode" "consensus-vault"
+                    "status" "submitted"
+                    "vault_id" (str vault-id)
+                    "balance" amount
+                    "created_epoch" cur-ep}
+         :net-envelopes [env]
+         :stdout-events []}))))
 
 (defn- exec-spend-dac-issue
   "D4 + BIP-038 Gate 2: Pure `/ctl` handler issuing a Spend-DAC.
@@ -9687,6 +9815,7 @@
                   "petname-resolve" (exec-petname-resolve state effective-map)
                   "dac-attach" (exec-dac-attach state effective-map)
                   "dac-revoke" (exec-dac-revoke state effective-map)
+                  "vault-create" (exec-vault-create state effective-map privkey-bytes)
                   "vault-status" (exec-vault-status state effective-map)
                   "spend-dac-issue" (exec-spend-dac-issue state effective-map privkey-bytes)
                   "spend-dac-list" (exec-spend-dac-list state effective-map)

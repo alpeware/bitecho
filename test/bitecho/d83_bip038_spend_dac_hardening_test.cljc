@@ -336,6 +336,7 @@
                                                 :network-uri "devnet.bitecho.org"
                                                 :network-genesis-cid "gen-gate3"})
                   (assoc :epoch 100
+                         :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}
                          :network-uri "devnet.bitecho.org"
                          :network-genesis-cid "gen-gate3"))
           hres (light-core/handle-command st0 {"cmd" "vault-create"
@@ -343,11 +344,11 @@
                                                "amount" 10000}
                                           (:privkey-bytes owner))
           st1 (:state hres)
-          effs (:effects hres)
+          envs (:net-envelopes hres)
           res (:response hres)
-          create-env (some #(when (= :vault-create (get-in % [:envelope :payload :type]))
-                              (get-in % [:envelope :payload]))
-                           effs)]
+          create-env (some #(when (= :vault-create (get-in % [:event :type]))
+                              (:event %))
+                           envs)]
       (is (true? (get res "ok")) (pr-str res))
       (is (= "consensus-vault" (get res "mode")))
       (is (= "submitted" (get res "status")))
@@ -379,14 +380,11 @@
           val-id-2 {:pubkey-hex (:pubkey-hex val2) :privkey-bytes (:privkey-bytes val2)}
           vdac {:dac-id "vdac-sync-1"
                 :vault-id "v-sync-1"
-                :holder (:pubkey-hex holder)
-                :authority (:pubkey-hex owner)
-                :cap 5000
-                :spent 250
+                :holder-pubkey (:pubkey-hex holder)
                 :max-per-epoch-bps 500
                 :issued-epoch 10
                 :expires-epoch 200
-                :status :active}
+                :revoked? false}
           val-st {:node-pubkey (:pubkey-hex val1)
                   :last-executed-finalized-epoch 42
                   :ledger {(:pubkey-hex holder) {:balance 1000 :seq 1 :deps []}}
@@ -404,26 +402,27 @@
                 :quorum-size 2}
           v1 (light-core/verify-chain-state-snapshot snap1 opts)
           ;; Tampering with :vault-spend-dacs after signing MUST fail signature verification
-          tampered (assoc-in snap1 [:vault-spend-dacs 0 :cap] 999999)
+          tampered (assoc-in snap1 [:vault-spend-dacs 0 :max-per-epoch-bps] 9999)
           v-tampered (light-core/verify-chain-state-snapshot tampered opts)
           q-res (light-core/verify-chain-state-quorum [snap1 snap2] opts)
           holder-st0 (light-core/init-light-state {:pubkey (:pubkey-hex holder)} {})
           holder-st1 (light-core/apply-verified-chain-state-snapshot holder-st0 (:snapshot q-res))
-          list-res (:response (light-core/handle-command holder-st1 {"cmd" "dac-list"} (:privkey-bytes holder)))]
+          list-res (:response (light-core/handle-command holder-st1 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
       (is (true? (:ok? v1)) (pr-str v1))
       (is (= 1 (count (get-in v1 [:snapshot :vault-spend-dacs]))))
       (is (false? (:ok? v-tampered)))
       (is (true? (:ok? q-res)) (pr-str q-res))
       (is (= 1 (count (get list-res "vault_spend_dacs"))))
       (is (= "vdac-sync-1" (get-in list-res ["vault_spend_dacs" 0 "dac_id"])))
-      (is (= "active" (get-in list-res ["vault_spend_dacs" 0 "status"])))
+      (is (false? (get-in list-res ["vault_spend_dacs" 0 "revoked"])))
       ;; Revocation on validator propagates to holder on next snapshot
-      (let [rev-st (assoc-in val-st [:vault-spend-dacs "vdac-sync-1" :status] :revoked)
-            rev-st (assoc rev-st :last-executed-finalized-epoch 43)
+      (let [rev-st (-> val-st
+                       (assoc-in [:vault-spend-dacs "vdac-sync-1" :revoked?] true)
+                       (assoc :last-executed-finalized-epoch 43))
             snap1-r (core-mesh/build-validator-chain-state-snapshot rev-st val-id-1 (:pubkey-hex holder) "n2")
             snap2-r (core-mesh/build-validator-chain-state-snapshot (assoc rev-st :node-pubkey (:pubkey-hex val2)) val-id-2 (:pubkey-hex holder) "n2")
             q-rev (light-core/verify-chain-state-quorum [snap1-r snap2-r] (assoc opts :expected-nonce "n2"))
             holder-st2 (light-core/apply-verified-chain-state-snapshot holder-st1 (:snapshot q-rev))
-            list-rev (:response (light-core/handle-command holder-st2 {"cmd" "dac-list"} (:privkey-bytes holder)))]
+            list-rev (:response (light-core/handle-command holder-st2 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
         (is (true? (:ok? q-rev)))
-        (is (= "revoked" (get-in list-rev ["vault_spend_dacs" 0 "status"])))))))
+        (is (true? (get-in list-rev ["vault_spend_dacs" 0 "revoked"])))))))

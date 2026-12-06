@@ -482,6 +482,7 @@
     :query-chain-state
     :artifact-blob-chunk-req
     :rpc-req
+    :vault-create
     :vault-spend-dac-issue
     :vault-spend-dac-spend
     :vault-spend-dac-revoke})
@@ -1737,6 +1738,16 @@
                                                  (or (= (:payer esc) pubkey)
                                                      (= (:receiver esc) pubkey)))
                                                (vals (or (:escrows st) {})))))
+        vaults-map (or (:vaults st) {})
+        matching-vdacs (vec (sort-by :dac-id
+                                     (filter (fn [dac]
+                                               (let [v (get vaults-map (:vault-id dac))
+                                                     holder (or (:holder-pubkey dac) (:holder dac))]
+                                                 (or (= holder pubkey)
+                                                     (= (:authority dac) pubkey)
+                                                     (= (:issuer dac) pubkey)
+                                                     (= (:payer v) pubkey))))
+                                             (vals (or (:vault-spend-dacs st) {})))))
         val-pub (or (:node-pubkey st)
                     (:pubkey-hex validator-identity)
                     (when-let [pk (get-in st [:keypair :public])]
@@ -1758,6 +1769,8 @@
                            :deps deps
                            :escrows matching-escrows
                            :nonce (or nonce "")}
+                    (seq matching-vdacs)
+                    (assoc :vault-spend-dacs matching-vdacs)
                     (seq (:validator-set-history st))
                     (assoc :validator-set-history (:validator-set-history st))
                     (map? (:validator-set-mirror st))
@@ -1955,6 +1968,7 @@
     :artifact-blob-chunk-req
     :submit-transcript
     :receive-transcript-sig
+    :vault-create
     :vault-spend-dac-issue
     :vault-spend-dac-spend
     :vault-spend-dac-revoke})
