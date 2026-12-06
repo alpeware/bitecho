@@ -12,12 +12,15 @@
             #?(:clj [clojure.data.json :as json])
             [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
+            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.state-machine :as sm]
+            [bitecho.streamlet.core :as streamlet]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -426,3 +429,76 @@
             list-rev (:response (light-core/handle-command holder-st2 {"cmd" "spend-dac-list"} (:privkey-bytes holder)))]
         (is (true? (:ok? q-rev)))
         (is (true? (get-in list-rev ["vault_spend_dacs" 0 "revoked"])))))))
+
+(deftest bip038-gate3-consensus-vault-receipts-strip-unserializable-shell-keys-test
+  (testing "Gate 3 live bugfix: staged :vault-create and :vault-spend-dac-* receipts strip :rng/:sender-pubkey-bytes so Fressian & streamlet/hash-block succeed"
+    (let [owner (gen-kp)
+          holder (gen-kp)
+          recip (gen-kp)
+          v1 (crypto/generate-keypair)
+          v1p (basalt/bytes->hex (:public v1))
+          v2 (crypto/generate-keypair)
+          v2p (basalt/bytes->hex (:public v2))
+          fake-rng #?(:clj (java.util.Random. 42) :cljs #js {:nextInt (fn [] 1)})
+          owner-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex owner)}
+                                                    {:subnet-id "devnet.bitecho.org"})
+                       (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps [] :finalized-epoch 100}))
+          holder-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex holder)}
+                                                     {:subnet-id "devnet.bitecho.org"})
+                        (assoc :account {:balance 0 :spendable 0 :seq 0 :deps [] :finalized-epoch 100}))
+          sm0 (-> (sm/init-state [v1p v2p] v1p
+                                 (assoc config/devnet-config
+                                        :keypair v1
+                                        :network :devnet
+                                        :network-uri "devnet.bitecho.org"
+                                        :genesis-ledger {(:pubkey-hex owner) {:balance 50000 :seq 0 :deps []}}
+                                        :peers-map {v1p (:public v1) v2p (:public v2)}))
+                  (assoc :epoch 101))
+          ;; 1. :vault-create with injected :rng and :sender-pubkey-bytes
+          c-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "vault-create" "vault_id" "v-fres" "amount" 10000} (:privkey-bytes owner)))))
+          r-c (sm/handle-event sm0 (assoc c-env :rng fake-rng :sender-pubkey-bytes (byte-array 32)))
+          sm-c (:state r-c)
+          c-rcpt (first (:pending-receipts sm-c))
+          _ (is (some? c-rcpt))
+          _ (is (not (contains? c-rcpt :rng)))
+          _ (is (not (contains? c-rcpt :sender-pubkey-bytes)))
+          _ (is (bytes? (fressian/encode-wire c-rcpt)))
+          blk-c {:epoch 101 :parent-hash "genesis" :payload (:pending-receipts sm-c)}
+          bh-c (streamlet/hash-block blk-c)
+          sm-after-c (-> sm-c (assoc-in [:blocks bh-c] blk-c) (assoc :latest-finalized-block-hash bh-c :finalized-blocks #{bh-c}) sm/execute-finalized-blocks)
+          ;; 2. :vault-spend-dac-issue with injected :rng
+          i-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "spend-dac-issue" "dac_id" "vd-fres" "vault_id" "v-fres" "holder" (:pubkey-hex holder) "max_per_epoch_bps" 500 "ttl_epochs" 50} (:privkey-bytes owner)))))
+          r-i (sm/handle-event sm-after-c (assoc i-env :rng fake-rng :sender-pubkey-bytes (byte-array 32)))
+          sm-i (:state r-i)
+          i-rcpt (first (:pending-receipts sm-i))
+          _ (is (some? i-rcpt))
+          _ (is (not (contains? i-rcpt :rng)))
+          _ (is (bytes? (fressian/encode-wire i-rcpt)))
+          blk-i {:epoch 102 :parent-hash bh-c :payload (:pending-receipts sm-i)}
+          bh-i (streamlet/hash-block blk-i)
+          sm-after-i (-> sm-i (assoc :epoch 102) (assoc-in [:blocks bh-i] blk-i) (assoc :latest-finalized-block-hash bh-i :finalized-blocks #{bh-c bh-i}) sm/execute-finalized-blocks)
+          ;; 3. :vault-spend-dac-spend with injected :rng
+          s-env (:event (first (:net-envelopes (light-core/handle-command holder-st {"cmd" "spend-dac-spend" "dac_id" "vd-fres" "vault_id" "v-fres" "to" (:pubkey-hex recip) "amount" 200} (:privkey-bytes holder)))))
+          r-s (sm/handle-event sm-after-i (assoc s-env :rng fake-rng :sender-pubkey-bytes (byte-array 32)))
+          sm-s (:state r-s)
+          s-rcpt (first (:pending-receipts sm-s))
+          _ (is (some? s-rcpt))
+          _ (is (not (contains? s-rcpt :rng)))
+          _ (is (bytes? (fressian/encode-wire s-rcpt)))
+          blk-s {:epoch 103 :parent-hash bh-i :payload (:pending-receipts sm-s)}
+          bh-s (streamlet/hash-block blk-s)
+          sm-after-s (-> sm-s (assoc :epoch 103) (assoc-in [:blocks bh-s] blk-s) (assoc :latest-finalized-block-hash bh-s :finalized-blocks #{bh-c bh-i bh-s}) sm/execute-finalized-blocks)
+          ;; 4. :vault-spend-dac-revoke with injected :rng
+          v-env (:event (first (:net-envelopes (light-core/handle-command owner-st {"cmd" "spend-dac-revoke" "dac_id" "vd-fres" "vault_id" "v-fres"} (:privkey-bytes owner)))))
+          r-v (sm/handle-event sm-after-s (assoc v-env :rng fake-rng :sender-pubkey-bytes (byte-array 32)))
+          sm-v (:state r-v)
+          v-rcpt (first (:pending-receipts sm-v))
+          _ (is (some? v-rcpt))
+          _ (is (not (contains? v-rcpt :rng)))
+          _ (is (bytes? (fressian/encode-wire v-rcpt)))
+          blk-v {:epoch 104 :parent-hash bh-s :payload (:pending-receipts sm-v)}
+          bh-v (streamlet/hash-block blk-v)
+          sm-after-v (-> sm-v (assoc :epoch 104) (assoc-in [:blocks bh-v] blk-v) (assoc :latest-finalized-block-hash bh-v :finalized-blocks #{bh-c bh-i bh-s bh-v}) sm/execute-finalized-blocks)]
+      (is (= 9800 (get-in sm-after-v [:vaults "v-fres" :balance])))
+      (is (= 200 (get-in sm-after-v [:ledger (:pubkey-hex recip) :balance])))
+      (is (true? (get-in sm-after-v [:vault-spend-dacs "vd-fres" :revoked?]))))))
