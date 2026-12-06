@@ -19,6 +19,7 @@
             [bitecho.light-node.core :as light-core]
             [bitecho.state-machine :as sm]
             [bitecho.transport.rpc :as rpc]
+            [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
@@ -316,3 +317,113 @@
                        (= :voucher-cap-exceeded (:error r-over))
                        (= :diagnose (get-in r-over [:diagnose :effect]))))))]
       (is (:pass? res) (pr-str res)))))
+
+;; =============================================================================
+;; Gate 3: `:vault-create` CLI/validator wiring & `:vault-spend-dacs` snapshot sync
+;; =============================================================================
+
+(deftest bip038-gate3-vault-create-cli-and-validator-wiring-test
+  (testing "Gate 3: :vault-create is wired through CLI, light-node, core-mesh allowlists, and sm/handle-event"
+    (is (contains? core-mesh/allowed-agent-events :vault-create))
+    (is (contains? core-mesh/allowed-network-events :vault-create))
+    (let [cli-res (cli/build-cmd-map "lock" ["--vault" "--vault-id" "v-gate3" "--amount" "10000"])]
+      (is (= "vault-create" (get cli-res "cmd")))
+      (is (= "v-gate3" (get cli-res "vault_id")))
+      (is (= 10000 (get cli-res "amount"))))
+    (let [owner (gen-kp)
+          st0 (-> (light-core/init-light-state {:pubkey (:pubkey-hex owner)}
+                                               {:epoch 100
+                                                :network-uri "devnet.bitecho.org"
+                                                :network-genesis-cid "gen-gate3"})
+                  (assoc :epoch 100
+                         :network-uri "devnet.bitecho.org"
+                         :network-genesis-cid "gen-gate3"))
+          hres (light-core/handle-command st0 {"cmd" "vault-create"
+                                               "vault_id" "v-gate3"
+                                               "amount" 10000}
+                                          (:privkey-bytes owner))
+          st1 (:state hres)
+          effs (:effects hres)
+          res (:response hres)
+          create-env (some #(when (= :vault-create (get-in % [:envelope :payload :type]))
+                              (get-in % [:envelope :payload]))
+                           effs)]
+      (is (true? (get res "ok")) (pr-str res))
+      (is (= "consensus-vault" (get res "mode")))
+      (is (= "submitted" (get res "status")))
+      (is (some? create-env))
+      (is (= "v-gate3" (:vault-id create-env)))
+      (is (map? st1))
+      ;; Feed into sm/handle-event (non-consensus mode) -> vault created & payer debited
+      (let [sm0 {:epoch 100
+                 :network-uri "devnet.bitecho.org"
+                 :network-genesis-cid "gen-gate3"
+                 :ledger {(:pubkey-hex owner) {:balance 50000 :seq 0 :deps []}}
+                 :vaults {}
+                 :vault-spend-dacs {}}
+            sm1 (:state (sm/handle-event sm0 create-env))
+            ;; Bounded epoch skew check: created-epoch 100 rejected at validator epoch 120
+            sm-skew (:state (sm/handle-event (assoc sm0 :epoch 120) create-env))]
+        (is (= 10000 (get-in sm1 [:vaults "v-gate3" :balance])))
+        (is (= 40000 (get-in sm1 [:ledger (:pubkey-hex owner) :balance])))
+        (is (nil? (get-in sm-skew [:vaults "v-gate3"])))
+        (is (pos? (long (or (get-in sm-skew [:diagnostics :vault-create-epoch-skew-rejected]) 0))))))))
+
+(deftest bip038-gate3-snapshot-sync-vault-spend-dacs-test
+  (testing "Gate 3 (L1): signed chain-state-snapshot carries :vault-spend-dacs into holder list --dacs & fails closed on tampering"
+    (let [val1 (gen-kp)
+          val2 (gen-kp)
+          owner (gen-kp)
+          holder (gen-kp)
+          val-id-1 {:pubkey-hex (:pubkey-hex val1) :privkey-bytes (:privkey-bytes val1)}
+          val-id-2 {:pubkey-hex (:pubkey-hex val2) :privkey-bytes (:privkey-bytes val2)}
+          vdac {:dac-id "vdac-sync-1"
+                :vault-id "v-sync-1"
+                :holder (:pubkey-hex holder)
+                :authority (:pubkey-hex owner)
+                :cap 5000
+                :spent 250
+                :max-per-epoch-bps 500
+                :issued-epoch 10
+                :expires-epoch 200
+                :status :active}
+          val-st {:node-pubkey (:pubkey-hex val1)
+                  :last-executed-finalized-epoch 42
+                  :ledger {(:pubkey-hex holder) {:balance 1000 :seq 1 :deps []}}
+                  :vaults {"v-sync-1" {:vault-id "v-sync-1" :payer (:pubkey-hex owner) :balance 10000 :status :active}}
+                  :vault-spend-dacs {"vdac-sync-1" vdac}}
+          ;; 0-DAC snapshot stays backwards-compatible (no |vdacs: suffix)
+          snap-empty (core-mesh/build-validator-chain-state-snapshot (assoc val-st :vault-spend-dacs {}) val-id-1 (:pubkey-hex holder) "n0")
+          _ (is (not (str/includes? (light-core/canonical-chain-state-snapshot-str snap-empty) "|vdacs:")))
+          ;; Signed snapshots from 2 validators carrying :vault-spend-dacs
+          snap1 (core-mesh/build-validator-chain-state-snapshot val-st val-id-1 (:pubkey-hex holder) "n1")
+          snap2 (core-mesh/build-validator-chain-state-snapshot (assoc val-st :node-pubkey (:pubkey-hex val2)) val-id-2 (:pubkey-hex holder) "n1")
+          opts {:trusted-validators #{(:pubkey-hex val1) (:pubkey-hex val2)}
+                :expected-pubkey (:pubkey-hex holder)
+                :expected-nonce "n1"
+                :quorum-size 2}
+          v1 (light-core/verify-chain-state-snapshot snap1 opts)
+          ;; Tampering with :vault-spend-dacs after signing MUST fail signature verification
+          tampered (assoc-in snap1 [:vault-spend-dacs 0 :cap] 999999)
+          v-tampered (light-core/verify-chain-state-snapshot tampered opts)
+          q-res (light-core/verify-chain-state-quorum [snap1 snap2] opts)
+          holder-st0 (light-core/init-light-state {:pubkey (:pubkey-hex holder)} {})
+          holder-st1 (light-core/apply-verified-chain-state-snapshot holder-st0 (:snapshot q-res))
+          list-res (:response (light-core/handle-command holder-st1 {"cmd" "dac-list"} (:privkey-bytes holder)))]
+      (is (true? (:ok? v1)) (pr-str v1))
+      (is (= 1 (count (get-in v1 [:snapshot :vault-spend-dacs]))))
+      (is (false? (:ok? v-tampered)))
+      (is (true? (:ok? q-res)) (pr-str q-res))
+      (is (= 1 (count (get list-res "vault_spend_dacs"))))
+      (is (= "vdac-sync-1" (get-in list-res ["vault_spend_dacs" 0 "dac_id"])))
+      (is (= "active" (get-in list-res ["vault_spend_dacs" 0 "status"])))
+      ;; Revocation on validator propagates to holder on next snapshot
+      (let [rev-st (assoc-in val-st [:vault-spend-dacs "vdac-sync-1" :status] :revoked)
+            rev-st (assoc rev-st :last-executed-finalized-epoch 43)
+            snap1-r (core-mesh/build-validator-chain-state-snapshot rev-st val-id-1 (:pubkey-hex holder) "n2")
+            snap2-r (core-mesh/build-validator-chain-state-snapshot (assoc rev-st :node-pubkey (:pubkey-hex val2)) val-id-2 (:pubkey-hex holder) "n2")
+            q-rev (light-core/verify-chain-state-quorum [snap1-r snap2-r] (assoc opts :expected-nonce "n2"))
+            holder-st2 (light-core/apply-verified-chain-state-snapshot holder-st1 (:snapshot q-rev))
+            list-rev (:response (light-core/handle-command holder-st2 {"cmd" "dac-list"} (:privkey-bytes holder)))]
+        (is (true? (:ok? q-rev)))
+        (is (= "revoked" (get-in list-rev ["vault_spend_dacs" 0 "status"])))))))
