@@ -480,7 +480,8 @@
     :refund-intent
     :reconfigure-membership
     :query-chain-state
-    :artifact-blob-chunk-req})
+    :artifact-blob-chunk-req
+    :rpc-req})
 
 (defn canonicalize-for-signing
   "Recursively converts a data structure into a content-deterministic
@@ -1518,7 +1519,7 @@
 (def ephemeral-agent-rpc-types
   "Event types that may be sent on ephemeral one-shot anonymous agent DataChannels without
    displacing a persistent authenticated session for the same pubkey."
-  #{:query-chain-state :artifact-blob-chunk-req})
+  #{:query-chain-state :artifact-blob-chunk-req :rpc-req})
 
 (defn live-agent-conns-count
   "Pure helper. Counts live agent connections in `conns-map`, excluding `:down` and `:failed`

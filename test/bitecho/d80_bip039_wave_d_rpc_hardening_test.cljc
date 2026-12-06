@@ -16,6 +16,7 @@
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             #?(:clj [clojure.data.json :as json])
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
@@ -121,10 +122,12 @@
       (is (:pass? exempt-prop) (pr-str exempt-prop)))))
 
 (deftest bip039-wave-d-m3-wire-fressian-roundtrip-test
-  (testing "M3 (Wire leg): Fressian encode -> decode -> dispatch-rpc-request :wire -> encode -> decode -> reduce-rpc-client :recv-res"
-    (let [req (rpc/make-rpc-req "wire-rt-1" :directory-lookup {:domain "bitecho.org" :nickname "nexus" :name "bitecho.org/nexus"})
-          wire-req-bytes (fressian/encode-wire req)
-          decoded-req (fressian/decode-wire wire-req-bytes)
+  (testing "M3 + H1 (Wire leg): wrap-agent-event -> Fressian encode -> unwrap-authenticated-agent-event -> dispatch-rpc-request :wire -> reduce-rpc-client :recv-res"
+    (let [agent (make-kp "d80-wire-agent")
+          req (rpc/make-rpc-req "wire-rt-1" :directory-lookup {:domain "bitecho.org" :nickname "nexus" :name "bitecho.org/nexus"})
+          wrapped (core-mesh/wrap-agent-event req (:pub agent) (:priv agent))
+          wire-req-bytes (fressian/encode-wire wrapped)
+          decoded-req (core-mesh/unwrap-authenticated-agent-event wire-req-bytes)
           [st1 _] (rpc/reduce-rpc-client (rpc/init-rpc-client-state)
                                          {:type :send-req :req-id "wire-rt-1" :op :directory-lookup :route :wire :now-ms 1000 :timeout-ms 5000})
           ctx {:handlers {:directory-lookup (fn [{:keys [name]}]
@@ -133,6 +136,10 @@
           wire-res-bytes (fressian/encode-wire res)
           decoded-res (fressian/decode-wire wire-res-bytes)
           [st2 effs] (rpc/reduce-rpc-client st1 {:type :recv-res :gen 1 :res decoded-res})]
+      (is (contains? core-mesh/allowed-agent-events :rpc-req))
+      (is (contains? core-mesh/ephemeral-agent-rpc-types :rpc-req))
+      (is (map? decoded-req) "unwrap-authenticated-agent-event must accept signed :rpc-req")
+      (is (= :rpc-req (:type decoded-req)))
       (is (true? (:ok? decoded-res)))
       (is (= "302a...nexus" (get-in decoded-res [:data :pubkey])))
       (is (empty? (:pending st2)))

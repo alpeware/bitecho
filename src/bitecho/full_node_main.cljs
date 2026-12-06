@@ -3001,13 +3001,25 @@
       (catch :default _ nil))))
 
 (defn- build-full-node-rpc-ctx
-  "BIP-039 Wave C (H1/H2): Unified 13-op RPC handler context shared identically between
-   HTTP `POST /rpc/v1` (`:http`) and UDP/DataChannel wire listeners (`:wire`)."
+  "BIP-039 Wave C/D (H1/H2/L3): Unified 13-op RPC handler context shared identically between
+   HTTP `POST /rpc/v1` (`:http`) and UDP/DataChannel wire listeners (`:wire`).
+   Populates `:current-epoch`, `:trusted-dac-anchors`, and `:revoked-dacs` so cryptographic
+   Spend-DAC verification cannot be bypassed live."
   [rt relay-atom state-atom]
   (let [now-ms (.now js/Date)
         inst (when-let [sa (or (:subnet-atom rt) state-atom)] @sa)
-        sid-default (or (get-in inst [:policy :subnet/id]) "global")]
+        sid-default (or (get-in inst [:policy :subnet/id]) "global")
+        cur-ep (current-finalized-epoch rt)
+        anchors (or (:trusted-dac-anchors (:config rt))
+                    (get-in inst [:policy :trusted-dac-anchors])
+                    (:trusted-dac-anchors inst))
+        revoked (or (get-in inst [:data :revoked-dacs])
+                    (:revoked-dacs inst)
+                    #{})]
     {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
+     :current-epoch cur-ep
+     :trusted-dac-anchors anchors
+     :revoked-dacs revoked
      :handlers
      {:chain-state
       (fn [_]
@@ -3089,9 +3101,10 @@
         (let [sid (or subnet-id subnet_id sid-default)]
           (if-not (and (string? path) (map? pointer))
             {:ok? false :error :invalid-pointer-put}
-            (let [sub-res (submit-subnet-event! rt {:type :publish-pointer
-                                                    :pointer pointer
-                                                    :sender (or sender (:pointer/authority pointer) (:pubkey rt) "rpc-pointer-put")
+            (let [norm-ptr (core-infra/normalize-artifact-pointer pointer)
+                  sub-res (submit-subnet-event! rt {:type :publish-pointer
+                                                    :pointer norm-ptr
+                                                    :sender (or sender (:pointer/authority norm-ptr) (:pubkey rt) "rpc-pointer-put")
                                                     :now-ms now-ms})]
               (if (:applied? sub-res)
                 {:ok? true :data {:subnet_id sid :path path :persisted true}}
@@ -3367,33 +3380,54 @@
              (send-json! res status-code (transport-rpc/rpc-res->json-map rpc-res))))))
 
       (str/starts-with? raw-path "/relay/v1/")
-      (let [chk (transport-rpc/legacy-http-route-allowed?
+      (let [env-enforced? (= "true" (some-> (.-env js/process) (gobj/get "BITECHO_LEGACY_HTTP_SUNSET_ENFORCED") str str/lower-case))
+            env-ep-raw (some-> (.-env js/process) (gobj/get "BITECHO_LEGACY_HTTP_SUNSET_EPOCH"))
+            env-ep (when (and (string? env-ep-raw) (re-matches #"\d+" env-ep-raw)) (js/parseInt env-ep-raw 10))
+            chk (transport-rpc/legacy-http-route-allowed?
                  clean-path
-                 {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
-                  :legacy-http-sunset-enforced? (boolean (:legacy-http-sunset-enforced? rt))
-                  :legacy-http-sunset-epoch (:legacy-http-sunset-epoch rt)
+                 {:paid-reads-enabled? (boolean (or (:paid-reads-enabled? rt) (get-in rt [:config :paid-reads-enabled?])))
+                  :legacy-http-sunset-enforced? (boolean (or (:legacy-http-sunset-enforced? rt)
+                                                             (get-in rt [:config :legacy-http-sunset-enforced?])
+                                                             env-enforced?))
+                  :legacy-http-sunset-epoch (or (:legacy-http-sunset-epoch rt)
+                                                (get-in rt [:config :legacy-http-sunset-epoch])
+                                                env-ep)
                   :current-epoch (current-finalized-epoch rt)})]
         (if-not (:allowed? chk)
           (send-json! res (:status chk) {:ok false :error (name (:error chk)) :hint (:hint chk)})
           (handle-relay-endpoint! req res rt relay-atom waiters-atom clean-path query-str method)))
 
       (str/starts-with? raw-path "/artifact/v1/")
-      (let [chk (transport-rpc/legacy-http-route-allowed?
+      (let [env-enforced? (= "true" (some-> (.-env js/process) (gobj/get "BITECHO_LEGACY_HTTP_SUNSET_ENFORCED") str str/lower-case))
+            env-ep-raw (some-> (.-env js/process) (gobj/get "BITECHO_LEGACY_HTTP_SUNSET_EPOCH"))
+            env-ep (when (and (string? env-ep-raw) (re-matches #"\d+" env-ep-raw)) (js/parseInt env-ep-raw 10))
+            chk (transport-rpc/legacy-http-route-allowed?
                  clean-path
-                 {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
-                  :legacy-http-sunset-enforced? (boolean (:legacy-http-sunset-enforced? rt))
-                  :legacy-http-sunset-epoch (:legacy-http-sunset-epoch rt)
+                 {:paid-reads-enabled? (boolean (or (:paid-reads-enabled? rt) (get-in rt [:config :paid-reads-enabled?])))
+                  :legacy-http-sunset-enforced? (boolean (or (:legacy-http-sunset-enforced? rt)
+                                                             (get-in rt [:config :legacy-http-sunset-enforced?])
+                                                             env-enforced?))
+                  :legacy-http-sunset-epoch (or (:legacy-http-sunset-epoch rt)
+                                                (get-in rt [:config :legacy-http-sunset-epoch])
+                                                env-ep)
                   :current-epoch (current-finalized-epoch rt)})]
         (if-not (:allowed? chk)
           (send-json! res (:status chk) {:ok false :error (name (:error chk)) :hint (:hint chk)})
           (handle-artifact-endpoint! req res rt clean-path query-str method)))
 
       (str/starts-with? raw-path "/directory/v1/")
-      (let [chk (transport-rpc/legacy-http-route-allowed?
+      (let [env-enforced? (= "true" (some-> (.-env js/process) (gobj/get "BITECHO_LEGACY_HTTP_SUNSET_ENFORCED") str str/lower-case))
+            env-ep-raw (some-> (.-env js/process) (gobj/get "BITECHO_LEGACY_HTTP_SUNSET_EPOCH"))
+            env-ep (when (and (string? env-ep-raw) (re-matches #"\d+" env-ep-raw)) (js/parseInt env-ep-raw 10))
+            chk (transport-rpc/legacy-http-route-allowed?
                  clean-path
-                 {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
-                  :legacy-http-sunset-enforced? (boolean (:legacy-http-sunset-enforced? rt))
-                  :legacy-http-sunset-epoch (:legacy-http-sunset-epoch rt)
+                 {:paid-reads-enabled? (boolean (or (:paid-reads-enabled? rt) (get-in rt [:config :paid-reads-enabled?])))
+                  :legacy-http-sunset-enforced? (boolean (or (:legacy-http-sunset-enforced? rt)
+                                                             (get-in rt [:config :legacy-http-sunset-enforced?])
+                                                             env-enforced?))
+                  :legacy-http-sunset-epoch (or (:legacy-http-sunset-epoch rt)
+                                                (get-in rt [:config :legacy-http-sunset-epoch])
+                                                env-ep)
                   :current-epoch (current-finalized-epoch rt)})]
         (if-not (:allowed? chk)
           (send-json! res (:status chk) {:ok false :error (name (:error chk)) :hint (:hint chk)})

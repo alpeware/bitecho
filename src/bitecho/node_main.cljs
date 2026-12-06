@@ -3674,7 +3674,25 @@
                    :directory-lookup
                    {:domain net-uri :nickname nickname :name (str net-uri "/" nickname)})
           wire-open? (let [wo (:wire-open? opts)]
-                       (if (fn? wo) (boolean (wo)) (boolean wo)))]
+                       (if (fn? wo) (boolean (wo)) (boolean wo)))
+          http-rpc-fallback!
+          (fn []
+            (send-rpc!
+             (:runtime-atom opts)
+             (transport-rpc/make-rpc-req
+              (str "dir-http-" (.now js/Date))
+              :directory-lookup
+              {:domain net-uri :nickname nickname :name (str net-uri "/" nickname)})
+             {:wire-open? false
+              :http-url (str "https://" dom)
+              :relay-only? true
+              :timeout-ms 4000}
+             (fn [http-res]
+               (let [desc (or (get-in http-res [:data :descriptor])
+                              (get-in http-res [:data "descriptor"]))]
+                 (if (and (:ok? http-res) (map? desc) (seq desc))
+                   (cb desc)
+                   (legacy-fallback!))))))]
       (send-rpc!
        (:runtime-atom opts)
        rpc-req
@@ -3686,8 +3704,15 @@
        (fn [rpc-res]
          (let [desc (or (get-in rpc-res [:data :descriptor])
                         (get-in rpc-res [:data "descriptor"]))]
-           (if (and (:ok? rpc-res) (map? desc) (seq desc))
+           (cond
+             (and (:ok? rpc-res) (map? desc) (seq desc))
              (cb desc)
+
+             ;; M1: if :wire failed/timed out, fail over to POST /rpc/v1 before legacy HTTP
+             wire-open?
+             (http-rpc-fallback!)
+
+             :else
              (legacy-fallback!))))))))
 
 ;; =============================================================================
@@ -5411,13 +5436,14 @@
                        wire-open-fn (fn []
                                       (let [c @conn-atom]
                                         (boolean (and (:ok? c)
-                                                      (:node c)
+                                                      (fn? (:send-fn c))
                                                       (not (:relay-only? opts))))))
                        wire-send-fn (fn [req done!]
                                       (let [c @conn-atom
-                                            node-handle (:node c)
-                                            rid (str (:req-id req))]
-                                        (if-not (and (:ok? c) node-handle)
+                                            send-fn (:send-fn c)
+                                            rid (str (:req-id req))
+                                            pk-hex (or (:pubkey-hex identity) (:pubkey identity))]
+                                        (if-not (and (:ok? c) (fn? send-fn))
                                           (done! (transport-rpc/make-rpc-res rid false {} :wire-not-open))
                                           (let [settled (make-io-cell false)
                                                 t (js/setTimeout
@@ -5432,7 +5458,8 @@
                                                        (js/clearTimeout t)
                                                        (done! res-map))))
                                             (try
-                                              (api/send! node-handle (fressian/encode-wire req) (or (:channel-id c) 0))
+                                              (let [wrapped (core-mesh/wrap-agent-event req pk-hex (:privkey-bytes identity))]
+                                                (send-fn (fressian/encode-wire wrapped)))
                                               (catch :default _
                                                 (when (cas! settled false true)
                                                   (js/clearTimeout t)
