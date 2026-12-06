@@ -1558,8 +1558,15 @@
         (let [cid (or (:cid p) (get p "cid"))
               offset (long (or (:offset p) 0))
               length (long (or (:length p) transport-rpc/max-blob-chunk-bytes))
-              blob (when (and subnet-st cid) (get-in subnet-st [:blobs cid]))
-              raw-bytes (:blob/bytes blob)]
+              res (when (and subnet-runtime cid) (infra/resolve-cid-blob! subnet-runtime cid))
+              blob (or (when (:ok? res) (:blob res))
+                       (when (and subnet-st cid)
+                         (or (get-in subnet-st [:data :blobs :entries cid])
+                             (get-in subnet-st [:blobs cid]))))
+              raw-bytes (or (:blob/bytes blob)
+                            (when-let [^File f (and (:ok? res) (:disk-file res))]
+                              (when (.exists f)
+                                (java.nio.file.Files/readAllBytes (.toPath f)))))]
           (if-not raw-bytes
             {:ok? false :error :not-found}
             (let [total (alength ^bytes raw-bytes)
@@ -1585,7 +1592,11 @@
       :pointer-get
       (fn [p]
         (let [path (or (:path p) (get p "path"))
-              ptr (when (and subnet-st path) (get-in subnet-st [:pointers path]))]
+              sid (str (or (:subnet-id p) (:subnet_id p) (:subnet-id subnet-st) ""))
+              ptr (when (and subnet-st path)
+                    (or (get-in subnet-st [:data :pointers [sid path]])
+                        (get-in subnet-st [:pointers [sid path]])
+                        (get-in subnet-st [:pointers path])))]
           (if ptr
             {:ok? true :data {:pointer ptr}}
             {:ok? false :error :not-found})))
@@ -1593,24 +1604,49 @@
       :pointer-list
       (fn [p]
         (let [prefix (str (or (:prefix p) ""))
-              ptrs (or (:pointers subnet-st) {})
+              req-sid (or (:subnet-id p) (:subnet_id p))
+              ptrs (or (get-in subnet-st [:data :pointers])
+                       (:pointers subnet-st)
+                       {})
               matched (->> ptrs
-                           (filter (fn [[k _]] (str/starts-with? (str k) prefix)))
-                           (mapv (fn [[k v]] (assoc v :path (str k)))))]
+                           (keep (fn [[k v]]
+                                   (let [[ksid kpath] (if (vector? k)
+                                                        [(str (first k)) (str (second k))]
+                                                        [(str (or (:pointer/subnet v) (:subnet-id subnet-st) "")) (str k)])]
+                                     (when (and (or (nil? req-sid) (= (str req-sid) ksid))
+                                                (str/starts-with? kpath prefix))
+                                       (assoc v :path kpath :subnet ksid)))))
+                           vec)]
           {:ok? true :data {:pointers matched :count (count matched)}}))
 
       :directory-lookup
       (fn [p]
-        (let [nick (or (:nickname p)
-                       (when-let [nm (:name p)]
-                         (last (str/split (str nm) #"/"))))
-              dir-path (when nick (str "directory/" nick ".json"))
-              ptr (when (and subnet-st dir-path) (get-in subnet-st [:pointers dir-path]))
-              cid (when ptr (:pointer/target ptr))
-              blob (when cid (get-in subnet-st [:blobs cid]))
-              desc (when-let [bs (:blob/bytes blob)]
-                     (try (light-core/parse-directory-descriptor-text (String. ^bytes bs StandardCharsets/UTF_8))
-                          (catch Exception _ nil)))]
+        (let [raw-name (or (:name p) (get p "name"))
+              domain (or (:domain p)
+                         (when (and (string? raw-name) (str/includes? raw-name "/"))
+                           (first (str/split raw-name #"/" 2)))
+                         "bitecho.org")
+              nick (or (:nickname p)
+                       (when (string? raw-name)
+                         (if (str/includes? raw-name "/")
+                           (second (str/split raw-name #"/" 2))
+                           raw-name)))
+              candidates (when (and (string? nick) (not (str/blank? nick)))
+                           [(str "dir/" domain "/" nick)
+                            (str "dir/" nick)
+                            (str "directory/" nick ".json")])
+              desc (when subnet-runtime
+                     (some (fn [cand]
+                             (let [r (infra/resolve-path-blob! subnet-runtime cand)]
+                               (when-let [^bytes bs (and (:ok? r) (:blob/bytes (:blob r)))]
+                                 (or (try
+                                       (let [d (fressian/decode-wire bs)]
+                                         (when (map? d) d))
+                                       (catch Exception _ nil))
+                                     (try
+                                       (light-core/parse-directory-descriptor-text (String. bs StandardCharsets/UTF_8))
+                                       (catch Exception _ nil))))))
+                           candidates))]
           (if desc
             {:ok? true :data {:descriptor desc}}
             {:ok? false :error :not-found})))

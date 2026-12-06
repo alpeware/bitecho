@@ -16,6 +16,7 @@
      402/200 parity, 192 KiB chunk roundtrip, and `POST /rpc/v1` retired."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [bitecho.core.data :as core-data])
             #?(:clj [bitecho.economy.spend-dac :as spend-dac])
             #?(:clj [bitecho.shell.http :as jvm-http])
             #?(:clj [clojure.data.json :as json])
@@ -304,13 +305,52 @@
 
 #?(:clj
    (deftest wave-e-production-jvm-handle-relay-send-test
-     (testing "Axiom H1 + L4: production bitecho.shell.http/handle-relay-send auto-builds JVM rpc-ctx with empty config"
+     (testing "Axiom H1 + L4 + Lumen M1: production bitecho.shell.http/handle-relay-send auto-builds JVM rpc-ctx against a real subnet-runtime"
        (let [agent (gen-kp)
+             sid "bitecho.org/infra"
+             sample-bytes (.getBytes "hello-wave-e-jvm-blob" StandardCharsets/UTF_8)
+             sample-cid (basalt/bytes->hex (crypto/sha256 sample-bytes))
+             dir-desc-json (json/write-str {"uri" "bitecho.org/nexus"
+                                            "pubkey" (:pubkey-hex agent)
+                                            "nickname" "nexus"})
+             dir-bytes (.getBytes dir-desc-json StandardCharsets/UTF_8)
+             dir-cid (basalt/bytes->hex (crypto/sha256 dir-bytes))
+             store0 (core-data/init-blob-store {:max-bytes 1048576})
+             store1 (:store (core-data/put-blob store0
+                                                {:blob/cid sample-cid :blob/bytes sample-bytes :blob/media-type "text/plain"}
+                                                {:subnet sid :now-ms 1000}))
+             store2 (:store (core-data/put-blob store1
+                                                {:blob/cid dir-cid :blob/bytes dir-bytes :blob/media-type "application/json"}
+                                                {:subnet sid :now-ms 1000}))
+             subnet-rt {:subnet-id sid
+                        :subnet-atom (atom {:subnet-id sid
+                                            :epoch 777
+                                            :data {:blobs store2
+                                                   :pointers {[sid "web/hello.txt"] {:pointer/subnet sid
+                                                                                     :pointer/path "web/hello.txt"
+                                                                                     :pointer/target sample-cid
+                                                                                     :pointer/seq 1}
+                                                              [sid "dir/bitecho.org/nexus"] {:pointer/subnet sid
+                                                                                             :pointer/path "dir/bitecho.org/nexus"
+                                                                                             :pointer/target dir-cid
+                                                                                             :pointer/seq 1}}}})}
              relay-atom (atom (relay/init-relay-state))
              waiters-atom (atom {})
              server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
              port (.getPort (.getAddress server))
-             http-client (HttpClient/newHttpClient)]
+             http-client (HttpClient/newHttpClient)
+             call-rpc! (fn [rpc-req]
+                         (let [wire-bytes (fressian/encode-wire (core-mesh/wrap-agent-event rpc-req (:pubkey-hex agent) (:privkey-bytes agent)))
+                               http-req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/relay/v1/send")))
+                                            (.header "Content-Type" "application/octet-stream")
+                                            (.POST (HttpRequest$BodyPublishers/ofByteArray wire-bytes))
+                                            (.build))
+                               resp (.send http-client http-req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
+                               body (json/read-str (.body resp))]
+                           {:status (.statusCode resp)
+                            :body body
+                            :res (when-let [hx (get body "rpc_res_hex")]
+                                   (fressian/decode-wire (basalt/hex->bytes hx)))}))]
          (try
            (.createContext server "/relay/v1/send"
                            (reify HttpHandler
@@ -320,23 +360,36 @@
                                           :request/path "/relay/v1/send"
                                           :request/headers {:header/content-type [(or (.getFirst (.getRequestHeaders ex) "Content-Type")
                                                                                       "application/octet-stream")]}}]
-                                 (#'jvm-http/handle-relay-send ex req relay-atom waiters-atom {:current-epoch 777} nil)))))
+                                 (#'jvm-http/handle-relay-send ex req relay-atom waiters-atom {:current-epoch 777} subnet-rt)))))
            (.start server)
-           (let [rpc-req (rpc/make-rpc-req "jvm-prod-1" :chain-state {})
-                 wire-bytes (fressian/encode-wire (core-mesh/wrap-agent-event rpc-req (:pubkey-hex agent) (:privkey-bytes agent)))
-                 http-req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/relay/v1/send")))
-                              (.header "Content-Type" "application/octet-stream")
-                              (.POST (HttpRequest$BodyPublishers/ofByteArray wire-bytes))
-                              (.build))
-                 resp (.send http-client http-req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
-                 body (json/read-str (.body resp))
-                 decoded (fressian/decode-wire (basalt/hex->bytes (get body "rpc_res_hex")))]
-             (is (= 200 (.statusCode resp)))
-             (is (true? (get body "ok")))
-             (is (true? (:ok? decoded)))
-             (is (= "jvm-prod-1" (:req-id decoded)))
-             (is (= 777 (get-in decoded [:data :epoch])))
-             (is (= "jvm" (get-in decoded [:data :runtime]))))
+
+           ;; 1. :chain-state
+           (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-1" :chain-state {}))]
+             (is (= 200 status))
+             (is (true? (:ok? res)))
+             (is (= 777 (get-in res [:data :epoch])))
+             (is (= "jvm" (get-in res [:data :runtime]))))
+
+           ;; 2. :blob-get-chunk via infra/resolve-cid-blob!
+           (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-2" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024}))]
+             (is (= 200 status))
+             (is (true? (:ok? res)))
+             (is (= "hello-wave-e-jvm-blob" (String. ^bytes (get-in res [:data :bytes]) StandardCharsets/UTF_8))))
+
+           ;; 3. :pointer-get & :pointer-list via [:data :pointers [sid path]]
+           (let [{s-get :status r-get :res} (call-rpc! (rpc/make-rpc-req "jvm-prod-3" :pointer-get {:subnet-id sid :path "web/hello.txt"}))
+                 {s-list :status r-list :res} (call-rpc! (rpc/make-rpc-req "jvm-prod-4" :pointer-list {:subnet-id sid :prefix "web/"}))]
+             (is (= 200 s-get))
+             (is (= sample-cid (get-in r-get [:data :pointer :pointer/target])))
+             (is (= 200 s-list))
+             (is (= 1 (get-in r-list [:data :count]))))
+
+           ;; 4. :directory-lookup via dir/<domain>/<nick> + infra/resolve-path-blob!
+           (let [{:keys [status res]} (call-rpc! (rpc/make-rpc-req "jvm-prod-5" :directory-lookup {:name "bitecho.org/nexus"}))]
+             (is (= 200 status))
+             (is (true? (:ok? res)))
+             (is (= (:pubkey-hex agent) (or (get-in res [:data :descriptor :pubkey])
+                                            (get-in res [:data :descriptor "pubkey"])))))
            (finally
              (.stop server 0)))))))
 
