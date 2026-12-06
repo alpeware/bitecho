@@ -5262,10 +5262,10 @@
                                            (get local-escrow "expires-epoch")
                                            (:expires_epoch local-escrow)
                                            (get local-escrow "expires_epoch"))]
-                            (long e))
-            self-pk (:pubkey state)
-            receiver (or (:receiver local-escrow) (get local-escrow "receiver")
-                         (:recipient local-escrow) (get local-escrow "recipient"))
+                            (parse-long-safe e nil))
+            self-pk (normalize-pubkey-hex (:pubkey state))
+            receiver (normalize-pubkey-hex (or (:receiver local-escrow) (get local-escrow "receiver")
+                                               (:recipient local-escrow) (get local-escrow "recipient")))
             receiver-voluntary? (and (some? self-pk) (= self-pk receiver))]
         (if (and local-escrow
                  (some? expires-epoch)
