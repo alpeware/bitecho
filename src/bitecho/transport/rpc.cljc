@@ -9,7 +9,10 @@
    - Rule 5 (Zero Silent Failures): Every invalid frame, MTU violation, missing voucher,
      stale-generation response, unknown req-id, timeout, or transport reset emits a
      counted `:diagnose` effect."
-  (:require [bitecho.economy.spend-dac :as spend-dac]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -347,22 +350,34 @@
       (boolean (some #(str/starts-with? p %) tier-1-core-protocol-legacy-prefixes))
       true)))
 
+(def permanent-relay-tunnel-paths
+  "BIP-039 Wave E (Gate 2): HTTP relay wire-tunnel endpoints permanently exempt
+   from legacy HTTP sunset. Protocol RPCs run as signed Fressian `:rpc-req`/`:rpc-res`
+   envelopes over these endpoints when UDP/DataChannel `:wire` is unavailable."
+  #{"/relay/v1/send"
+    "/relay/v1/poll"
+    "/relay/v1/ack"})
+
 (def legacy-http-protocol-prefixes
-  "Transitional legacy HTTP protocol prefixes subject to the BIP-039 1-release sunset."
+  "Transitional legacy HTTP protocol prefixes subject to the BIP-039 1-release sunset.
+   Note: `/relay/v1/{send,poll,ack}` are permanently exempt via `permanent-relay-tunnel-paths`."
   ["/relay/v1/"
    "/artifact/v1/"
    "/directory/v1/"])
 
 (defn legacy-http-route-allowed?
-  "BIP-039 Wave D (L4): Enforces legacy HTTP sunset for `/relay/v1/*`, `/artifact/v1/*`,
-   and `/directory/v1/*` once `:legacy-http-sunset-enforced?` is true or
-   `current-epoch >= legacy-http-sunset-epoch`, returning HTTP `410 Gone` + counted
-   `:diagnose`. Tier 1 core-asset routes (landing page `/`, `/docs/*`, `/plans/*`,
-   `/git/*`, `/dist/*`, `/config/*`, `/healthz`, `/statusz`, `/status`, `/rpc/v1`,
-   `/.well-known/*`) are explicitly exempt."
+  "BIP-039 Wave D (L4) + Wave E (Gate 2): Enforces legacy HTTP sunset for
+   `/artifact/v1/*`, `/directory/v1/*`, and `/relay/v1/chain-state` once
+   `:legacy-http-sunset-enforced?` is true or `current-epoch >= legacy-http-sunset-epoch`,
+   returning HTTP `410 Gone` + counted `:diagnose`.
+   Permanently exempts HTTP relay wire-tunnel paths (`/relay/v1/send`, `/relay/v1/poll`,
+   `/relay/v1/ack`) as well as Tier 1 core-asset routes (`/`, `/docs/*`, `/plans/*`,
+   `/git/*`, `/dist/*`, `/config/*`, `/healthz`, `/statusz`, `/status`, `/.well-known/*`)."
   [path {:keys [legacy-http-sunset-enforced? legacy-http-sunset-epoch current-epoch] :as opts}]
   (let [p (str (or path ""))
-        is-legacy-proto? (boolean (some #(str/starts-with? p %) legacy-http-protocol-prefixes))
+        is-relay-tunnel? (contains? permanent-relay-tunnel-paths p)
+        is-legacy-proto? (and (not is-relay-tunnel?)
+                              (boolean (some #(str/starts-with? p %) legacy-http-protocol-prefixes)))
         sunset-active? (or (true? legacy-http-sunset-enforced?)
                            (and (integer? legacy-http-sunset-epoch)
                                 (integer? current-epoch)
@@ -375,7 +390,7 @@
       {:allowed? false
        :status 410
        :error :legacy-http-sunset
-       :hint "Legacy HTTP protocol routes are sunset; use POST /rpc/v1 or UDP wire RPC."
+       :hint "Legacy HTTP protocol routes are sunset; use POST /relay/v1/send (:rpc-req) or UDP wire RPC."
        :diagnose {:effect :diagnose
                   :type :diagnose
                   :reason :legacy-http-sunset
@@ -385,7 +400,7 @@
       {:allowed? false
        :status 402
        :error :voucher-required
-       :hint "Use POST /rpc/v1 or UDP wire RPC with a signed Spend-DAC :voucher."
+       :hint "Use POST /relay/v1/send (:rpc-req) or UDP wire RPC with a signed Spend-DAC :voucher."
        :diagnose {:effect :diagnose
                   :type :diagnose
                   :reason :voucher-required
@@ -402,7 +417,8 @@
   "Pure pluggable transport selector:
    - Prefers `:wire` (UDP/DataChannel) with `:http-sockets-opened 0` whenever `:wire-open?`
      is true and `:relay-only?` is false.
-   - Falls back to `:http` (`POST /rpc/v1`) when wire is unavailable or `:relay-only?` is true.
+   - Falls back to `:http` (`POST /relay/v1/send` carrying signed Fressian `:rpc-req`)
+     when wire is unavailable or `:relay-only?` is true.
    - Fails closed with `:no-transport-available` + `:diagnose` when neither is available."
   [{:keys [wire-open? http-url relay-only?]}]
   (cond
@@ -412,7 +428,7 @@
 
     (and (string? http-url) (not (str/blank? http-url)))
     {:route :http
-     :endpoint (str (str/replace http-url #"/+$" "") "/rpc/v1")
+     :endpoint (str (str/replace http-url #"/+$" "") "/relay/v1/send")
      :http-sockets-opened 1
      :legacy-sunset-releases legacy-http-sunset-releases}
 
@@ -576,7 +592,7 @@
 
 (defn dispatch-rpc-request
   "Pure unified server-side RPC dispatcher invoked identically by UDP/DataChannel wire
-   listeners (`:wire`) and HTTP `POST /rpc/v1` (`:http`).
+   listeners (`:wire`) and HTTP `POST /relay/v1/send` (`:http`).
    Runs `validate-rpc-req`, `enforce-rpc-voucher-policy`, and dispatches to `(:handlers ctx)`."
   [transport req ctx]
   (let [v (validate-rpc-req req)]
@@ -599,3 +615,67 @@
                 (if (:ok? hres)
                   (make-rpc-res (:req-id req) true (:data hres) nil)
                   (make-rpc-res (:req-id req) false (or (:data hres) {}) (or (:error hres) :rpc-handler-failed)))))))))))
+
+(defn- normalize-rpc-ctx-handlers
+  "Ensures `ctx` has a `:handlers` map, supporting shorthand `:chain-state-fn`,
+   `:directory-lookup-fn`, `:blob-get-chunk-fn`, etc. when `:handlers` is omitted."
+  [ctx]
+  (if (map? (:handlers ctx))
+    ctx
+    (let [shorthand (reduce (fn [acc op]
+                              (if-let [f (get ctx (keyword (str (name op) "-fn")))]
+                                (assoc acc op f)
+                                acc))
+                            {}
+                            supported-rpc-ops)]
+      (assoc ctx :handlers shorthand))))
+
+(defn- decode-relay-rpc-envelope
+  "Decodes a raw Fressian byte array, hex string, or pre-decoded map into an outer
+   signed agent envelope map, returning `nil` on decode failure."
+  [raw-env]
+  (try
+    (cond
+      (map? raw-env) raw-env
+      (string? raw-env) (fressian/decode-wire (basalt/hex->bytes (str/trim raw-env)))
+      :else (fressian/decode-wire raw-env))
+    (catch #?(:clj Exception :cljs :default) _ nil)))
+
+(defn try-dispatch-relay-rpc-envelope
+  "BIP-039 Wave E (Gate 3): Pure Sans-IO interceptor for signed Fressian `:rpc-req`
+   envelopes submitted to `POST /relay/v1/send`.
+   - Returns `{:handled? false}` if `raw-env` is not a valid authenticated `:rpc-req`
+     (allowing normal relay messages or 403 invalid-signature rejection to proceed).
+   - When handled, dispatches through `dispatch-rpc-request :http` with:
+     * `:replicate? false` (never fan-out point-to-point RPCs across relays)
+     * Strict `inline` XOR `async /poll` delivery:
+       - Default (`async?` false): `:inline? true`, `:enqueue-poll? false`, `:rpc-res-hex <hex>`
+       - Async (`async?` true): `:inline? false`, `:enqueue-poll? true`, `:rpc-res-hex nil`"
+  ([raw-env rpc-ctx]
+   (try-dispatch-relay-rpc-envelope raw-env rpc-ctx {}))
+  ([raw-env rpc-ctx {:keys [async?]}]
+   (let [outer (decode-relay-rpc-envelope raw-env)
+         inner (when (map? outer)
+                 (core-mesh/unwrap-authenticated-agent-event outer))]
+     (if-not (and (map? inner) (= :rpc-req (:type inner)))
+       {:handled? false}
+       (let [sender (or (:sender inner) (:sender outer))
+             norm-ctx (normalize-rpc-ctx-handlers (or rpc-ctx {}))
+             rpc-res (dispatch-rpc-request :http inner norm-ctx)
+             res-bytes (fressian/encode-wire rpc-res)
+             async-mode? (boolean (or async? (:async? inner)))
+             status (cond
+                      (:ok? rpc-res) 200
+                      (= :voucher-required (:error rpc-res)) 402
+                      (= :not-found (:error rpc-res)) 404
+                      :else 400)]
+         {:handled? true
+          :replicate? false
+          :inline? (not async-mode?)
+          :enqueue-poll? async-mode?
+          :sender sender
+          :status status
+          :rpc-res rpc-res
+          :rpc-res-bytes res-bytes
+          :rpc-res-hex (when-not async-mode?
+                         (basalt/bytes->hex res-bytes))})))))

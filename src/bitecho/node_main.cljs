@@ -3610,20 +3610,37 @@
                                               :timeout-ms (or (:timeout-ms opts) 15000)})]
                                (assoc rt :rpc rpc')))))
                 endpoint (:endpoint route-info)
-                body-str (.stringify js/JSON (clj->js {:type "rpc-req"
-                                                       :req_id (:req-id req)
-                                                       :op (name (:op req))
-                                                       :payload (:payload req)
-                                                       :voucher (:voucher req)}))]
+                pub-hex (or (:pubkey opts)
+                            (when runtime-atom (get-in @runtime-atom [:core :pubkey])))
+                priv-bytes (:privkey-bytes opts)
+                [signer-pub signer-priv] (if (and (string? pub-hex) priv-bytes)
+                                           [pub-hex priv-bytes]
+                                           (let [kp (crypto/generate-keypair)]
+                                             [(basalt/bytes->hex (:public kp)) (:private kp)]))
+                signed-env (core-mesh/wrap-agent-event req signer-pub signer-priv)
+                env-hex (basalt/bytes->hex (fressian/encode-wire signed-env))
+                body-str (.stringify js/JSON (clj->js {:envelope_hex env-hex}))]
             (http-post-json!
              endpoint body-str (or (:timeout-ms opts) 15000)
              (fn [resp-body]
                (let [final-res (if (string? resp-body)
                                  (let [parsed (try (js->clj (js/JSON.parse resp-body))
                                                    (catch :default _ nil))
-                                       norm (transport-rpc/json-map->rpc-res parsed)]
-                                   (if (:ok? norm)
-                                     (:res norm)
+                                       res-hex (when (map? parsed) (get parsed "rpc_res_hex"))
+                                       decoded (when (string? res-hex)
+                                                 (try (fressian/decode-wire (basalt/hex->bytes res-hex))
+                                                      (catch :default _ nil)))]
+                                   (cond
+                                     (and (map? decoded) (:ok? (transport-rpc/validate-rpc-res decoded)))
+                                     decoded
+
+                                     (map? parsed)
+                                     (let [norm (transport-rpc/json-map->rpc-res parsed)]
+                                       (if (:ok? norm)
+                                         (:res norm)
+                                         (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-res)))
+
+                                     :else
                                      (transport-rpc/make-rpc-res (:req-id req) false {} :invalid-http-rpc-json)))
                                  (transport-rpc/make-rpc-res (:req-id req) false {} :http-rpc-failed))]
                  (settle-rpc-on-runtime! runtime-atom sent-gen final-res)

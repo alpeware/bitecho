@@ -27,6 +27,7 @@
             [bitecho.shell.mesh :as mesh]
             [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as chunk-const]
+            [bitecho.transport.rpc :as transport-rpc]
             [clojure.core.async :as async]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
@@ -1453,7 +1454,7 @@
   ([^HttpExchange exchange req relay-atom relay-waiters-atom config]
    (handle-relay-send exchange req relay-atom relay-waiters-atom config nil))
   ([^HttpExchange exchange req relay-atom relay-waiters-atom config subnet-runtime]
-   (let [max-payload (long (or (get @relay-atom :max-payload-bytes) 65536))
+   (let [max-payload (long (or (get @relay-atom :max-payload-bytes) 262144))
          [body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
                                        (read-body-bounded is max-payload))]
      (if body-exceeded?
@@ -1471,59 +1472,87 @@
                              :response/body (json/write-str {"ok" false "error" "unauthorized-replication"})}))
            (let [replicated? (:replicated? rep-auth)
                  ct (first (get (:request/headers req) :header/content-type ""))
-                 env (try
-                       (cond
-                         (and (string? ct) (str/includes? (str/lower-case ct) "application/json"))
-                         (let [m (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))]
-                           (or (get m "envelope_hex") (get m "envelope") m))
-
-                         (and (pos? (alength ^bytes body-bytes)) (= 0x7B (aget ^bytes body-bytes 0)))
-                         (let [m (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))]
-                           (or (get m "envelope_hex") (get m "envelope") m))
-
-                         :else
-                         body-bytes)
-                       (catch Exception _ body-bytes))
-                 now-ms (System/currentTimeMillis)
-                 res-box (atom nil)
-                 _ (swap! relay-atom
-                          (fn [st]
-                            (let [r (relay/reduce-relay st {:type :relay-submit :envelope env :now-ms now-ms})]
-                              (reset! res-box r)
-                              (:state r))))
-                 r @res-box]
-             (if (:ok? r)
-               (do
-                 (maybe-ingest-artifact-envelope! subnet-runtime env now-ms)
-                 (when-not replicated?
-                   (when-let [forwarder (:on-relay-forward config)]
-                     (doseq [eff (:effects r)]
-                       (when (= :forward-to-validators (:effect eff))
-                         (try (forwarder eff) (catch Exception _ nil))))))
-                 (when (relay/should-replicate-to-peers? r {:replicated? replicated?})
-                   (replicate-relay-request! config "/relay/v1/send" body-bytes))
-                 (let [recip (or (get-in r [:response "recipient"])
-                                 (when-let [eff (first (filter #(= :forward-to-validators (:effect %)) (:effects r)))]
-                                   (:recipient eff)))
-                       broadcast? (boolean (get-in r [:response "broadcast"]))]
-                   (when (or recip broadcast?)
-                     (let [to-wake (concat
-                                    (when recip (get @relay-waiters-atom recip #{}))
-                                    (get @relay-waiters-atom :broadcast #{}))]
-                       (doseq [p to-wake]
-                         (deliver p :notified)))))
-                 (send-response exchange
-                                {:response/status 200
-                                 :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                 :response/body (json/write-str (:response r))}))
-               (let [status (case (:error r)
-                              :payload-too-large 413
-                              :invalid-signature 403
-                              400)]
-                 (send-response exchange
-                                {:response/status status
-                                 :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                 :response/body (json/write-str (:response r))}))))))))))
+                 parsed-json (try
+                               (when (or (and (string? ct) (str/includes? (str/lower-case ct) "application/json"))
+                                         (and (pos? (alength ^bytes body-bytes)) (= 0x7B (aget ^bytes body-bytes 0))))
+                                 (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8)))
+                               (catch Exception _ nil))
+                 env (if (map? parsed-json)
+                       (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
+                       body-bytes)
+                 async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
+                 rpc-out (when-let [rpc-ctx (:rpc-ctx config)]
+                           (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx {:async? async-rpc?}))]
+             (if (:handled? rpc-out)
+               (let [rpc-res (:rpc-res rpc-out)
+                     now-ms (System/currentTimeMillis)]
+                 (if (:enqueue-poll? rpc-out)
+                   (let [sender (:sender rpc-out)]
+                     (swap! relay-atom
+                            (fn [st]
+                              (let [cur-seq (inc (long (get-in st [:inbox-seqs sender] 0)))
+                                    item {:seq cur-seq
+                                          :envelope-id (str "rpc-res:" (:req-id rpc-res) ":" cur-seq)
+                                          :envelope (:rpc-res-bytes rpc-out)
+                                          :bytes (alength ^bytes (:rpc-res-bytes rpc-out))
+                                          :received-ms now-ms}]
+                                (-> st
+                                    (assoc-in [:inbox-seqs sender] cur-seq)
+                                    (update-in [:inboxes sender] (fnil conj []) item)))))
+                     (when-let [waiters (get @relay-waiters-atom sender)]
+                       (doseq [p waiters] (deliver p true)))
+                     (send-response exchange
+                                    {:response/status 200
+                                     :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                     :response/body (json/write-str {"ok" true "queued" true "async" true "req_id" (:req-id rpc-res)})}))
+                   (send-response exchange
+                                  {:response/status (int (:status rpc-out))
+                                   :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                   :response/body (json/write-str
+                                                   (cond-> {"ok" (boolean (:ok? rpc-res))
+                                                            "req_id" (:req-id rpc-res)
+                                                            "rpc_res_hex" (:rpc-res-hex rpc-out)}
+                                                     (:error rpc-res) (assoc "error" (name (:error rpc-res)))))})))
+               (let [now-ms (System/currentTimeMillis)
+                     res-box (atom nil)
+                     _ (swap! relay-atom
+                              (fn [st]
+                                (let [r (relay/reduce-relay st {:type :relay-submit :envelope env :now-ms now-ms})]
+                                  (reset! res-box r)
+                                  (:state r))))
+                     r @res-box]
+                 (if (:ok? r)
+                   (do
+                     (maybe-ingest-artifact-envelope! subnet-runtime env now-ms)
+                     (when-not replicated?
+                       (when-let [forwarder (:on-relay-forward config)]
+                         (doseq [eff (:effects r)]
+                           (when (= :forward-to-validators (:effect eff))
+                             (try (forwarder eff) (catch Exception _ nil))))))
+                     (when (relay/should-replicate-to-peers? r {:replicated? replicated?})
+                       (replicate-relay-request! config "/relay/v1/send" body-bytes))
+                     (let [recip (or (get-in r [:response "recipient"])
+                                     (when-let [eff (first (filter #(= :forward-to-validators (:effect %)) (:effects r)))]
+                                       (:recipient eff)))
+                           broadcast? (boolean (get-in r [:response "broadcast"]))]
+                       (when (or recip broadcast?)
+                         (let [to-wake (concat
+                                        (when recip (get @relay-waiters-atom recip #{}))
+                                        (get @relay-waiters-atom :broadcast #{}))]
+                           (doseq [p to-wake]
+                             (deliver p :notified)))))
+                     (send-response exchange
+                                    {:response/status 200
+                                     :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                     :response/body (json/write-str (:response r))}))
+                   (let [status (case (:error r)
+                                  :payload-too-large 413
+                                  :invalid-signature 403
+                                  400)]
+                     (send-response exchange
+                                    {:response/status status
+                                     :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                     :response/body (json/write-str (:response r))}))))))))))))
 
 (defn- handle-relay-poll
   [^HttpExchange exchange req relay-atom relay-waiters-atom config]

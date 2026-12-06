@@ -121,7 +121,7 @@
    {:relay-id (str (or (:relay-id opts) "relay-default"))
     :max-inbox-size (long (or (:max-inbox-size opts) 256))
     :max-broadcast-size (long (or (:max-broadcast-size opts) 256))
-    :max-payload-bytes (long (or (:max-payload-bytes opts) 65536))
+    :max-payload-bytes (long (or (:max-payload-bytes opts) 262144))
     :max-total-queued-bytes (long (or (:max-total-queued-bytes opts) (:max-queued-bytes opts) 16777216))
     :max-recipients (long (or (:max-recipients opts) 1024))
     :ttl-ms (long (or (:ttl-ms opts) 86400000))

@@ -119,7 +119,7 @@
       (is (= :wire (:route r-wire)))
       (is (= 0 (:http-sockets-opened r-wire)))
       (is (= :http (:route r-http)))
-      (is (= "https://ns1.bitecho.org/rpc/v1" (:endpoint r-http)))
+      (is (= "https://ns1.bitecho.org/relay/v1/send" (:endpoint r-http)))
       (is (= :http (:route r-ro)))
       (is (= :none (:route r-none)))
       (is (= :no-transport-available (:error r-none)))

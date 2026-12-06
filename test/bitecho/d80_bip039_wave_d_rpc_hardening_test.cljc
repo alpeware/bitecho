@@ -94,12 +94,13 @@
 
 (deftest bip039-wave-d-l4-legacy-http-sunset-enforcement-test
   (testing "L4: Legacy protocol routes return 410 Gone after sunset while Tier 1 core-asset routes remain exempt"
-    (let [legacy-paths ["/relay/v1/send" "/relay/v1/poll" "/relay/v1/ack"
+    (let [legacy-paths ["/relay/v1/chain-state"
                         "/artifact/v1/pointer/sub/p" "/artifact/v1/list"
                         "/artifact/v1/blob/deadbeef" "/directory/v1/bitecho.org/nexus"]
           tier1-exempt ["/" "/docs/index.html" "/plans/bip-039.md" "/git/bitecho"
                         "/dist/bitecho-light-node.cjs" "/config/devnet/active.edn"
-                        "/healthz" "/statusz" "/status" "/rpc/v1"
+                        "/healthz" "/statusz" "/status"
+                        "/relay/v1/send" "/relay/v1/poll" "/relay/v1/ack"
                         "/.well-known/acme-challenge/tok"]
           sunset-prop (tc/quick-check
                        40
@@ -189,11 +190,11 @@
                                  (.sendResponseHeaders ex code (alength out-bytes))
                                  (with-open [os (.getResponseBody ex)]
                                    (.write os out-bytes))))))
-           (.createContext server "/relay/v1/poll"
+           (.createContext server "/relay/v1/chain-state"
                            (reify HttpHandler
                              (handle [_ ex]
                                (let [^HttpExchange ex ex
-                                     chk (rpc/legacy-http-route-allowed? "/relay/v1/poll" {:legacy-http-sunset-enforced? true})
+                                     chk (rpc/legacy-http-route-allowed? "/relay/v1/chain-state" {:legacy-http-sunset-enforced? true})
                                      code (if (:allowed? chk) 200 (:status chk))
                                      out-bytes (.getBytes (json/write-str {"ok" false "error" (name (:error chk))}) StandardCharsets/UTF_8)]
                                  (.sendResponseHeaders ex code (alength out-bytes))
@@ -230,7 +231,7 @@
                  r-mtu (post-rpc {"type" "rpc-req" "req_id" "h4" "op" "blob-get-chunk"
                                   "payload" {"cid" sample-cid "offset" 0 "length" 200000}})
                  r-410 (.send client
-                              (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/relay/v1/poll")))
+                              (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/relay/v1/chain-state")))
                                   (.GET)
                                   (.build))
                               (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]

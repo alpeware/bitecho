@@ -16,12 +16,12 @@
      402/200 parity, 192 KiB chunk roundtrip, and `POST /rpc/v1` retired."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [bitecho.economy.spend-dac :as spend-dac])
             #?(:clj [clojure.data.json :as json])
             [bitecho.basalt.core :as basalt]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.transport.rpc :as rpc]
             [clojure.test.check :as tc]
@@ -181,8 +181,9 @@
          (try
            (.createContext server "/relay/v1/send"
                            (reify HttpHandler
-                             (handle [_ ^HttpExchange ex]
-                               (let [body-bytes (.readAllBytes (.getRequestBody ex))
+                             (handle [_ ex]
+                               (let [^HttpExchange ex ex
+                                     body-bytes (.readAllBytes (.getRequestBody ex))
                                      max-cap (:max-payload-bytes (relay/init-relay-state))]
                                  (if (> (alength body-bytes) max-cap)
                                    (let [out (.getBytes (json/write-str {"ok" false "error" "payload-too-large"}) StandardCharsets/UTF_8)]
@@ -203,7 +204,8 @@
                                                      {"ok" true})
                                            out (.getBytes (json/write-str payload) StandardCharsets/UTF_8)]
                                        (.sendResponseHeaders ex (int (or (:status r) 200)) (alength out))
-                                       (with-open [os (.getResponseBody ex)] (.write os out)))))))))
+                                       (with-open [os (.getResponseBody ex)] (.write os out))))))
+                               (.close ex))))
            (.start server)
 
            ;; 1. One-shot :directory-lookup settles in 1 RTT via inline rpc_res_hex, 0 poll enqueue, 0 replication
@@ -222,10 +224,11 @@
              (is (= 0 @poll-enqueued-count)))
 
            ;; 2. Paid-read :blob-get-chunk (192 KiB): 402 without voucher, 200 with valid Spend-DAC
-           (let [req-no-v (rpc/make-rpc-req "blk-1" :blob-get-chunk {:cid "abc" :offset 0 :length rpc/max-blob-chunk-bytes})
+           (let [sample-cid (apply str (repeat 64 "a"))
+                 req-no-v (rpc/make-rpc-req "blk-1" :blob-get-chunk {:cid sample-cid :offset 0 :length rpc/max-blob-chunk-bytes})
                  hex-no-v (basalt/bytes->hex (fressian/encode-wire (core-mesh/wrap-agent-event req-no-v (:pubkey-hex agent) (:privkey-bytes agent))))
                  resp-402 (post-json! "/relay/v1/send" {"envelope_hex" hex-no-v})
-                 req-v (rpc/make-rpc-req "blk-2" :blob-get-chunk {:cid "abc" :offset 0 :length rpc/max-blob-chunk-bytes} valid-dac)
+                 req-v (rpc/make-rpc-req "blk-2" :blob-get-chunk {:cid sample-cid :offset 0 :length rpc/max-blob-chunk-bytes} valid-dac)
                  hex-v (basalt/bytes->hex (fressian/encode-wire (core-mesh/wrap-agent-event req-v (:pubkey-hex agent) (:privkey-bytes agent))))
                  resp-200 (post-json! "/relay/v1/send" {"envelope_hex" hex-v})
                  dec-200 (fressian/decode-wire (basalt/hex->bytes (get-in resp-200 [:body "rpc_res_hex"])))]
@@ -238,8 +241,9 @@
            (let [resp-404 (post-json! "/rpc/v1" {"op" "chain-state"})]
              (is (= 404 (:status resp-404))))
            (finally
-             (.stop server 0))))))
+             (.stop server 0)))))))
 
+#?(:clj
    (deftest wave-e-source-audit-rpc-v1-retired-and-atom-gate-test
      (testing "POST /rpc/v1 route handler is removed from full_node_main.cljs and node_main.cljs atom gate <= 3 holds"
        (let [fn-src (slurp "src/bitecho/full_node_main.cljs")

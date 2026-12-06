@@ -2592,6 +2592,8 @@
          wake-fn)]
     [admitted? w-effs]))
 
+(declare build-full-node-rpc-ctx)
+
 (defn- handle-relay-endpoint!
   [req res rt relay-atom waiters-atom clean-path query-str method]
   (cond
@@ -2601,7 +2603,7 @@
 
     (and (= method "POST") (= clean-path "/relay/v1/send"))
     (read-req-body-bounded!
-     req (long (or (:max-payload-bytes @relay-atom) 65536))
+     req (long (or (:max-payload-bytes @relay-atom) 262144))
      (fn [body-buf exceeded?]
        (if exceeded?
          (send-json! res 413 {:ok false :error "payload-too-large"})
@@ -2611,32 +2613,59 @@
                (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
                (send-json! res 403 {:ok false :error "unauthorized-replication"}))
              (let [ct (str (or (get-header req "content-type") ""))
-                   env (try
-                         (cond
-                           (or (str/includes? (str/lower-case ct) "application/json")
-                               (and body-buf (pos? (.-length body-buf)) (= 0x7B (aget body-buf 0))))
-                           (let [m (js->clj (js/JSON.parse (.toString body-buf "utf8")))]
-                             (or (get m "envelope_hex") (get m "envelope") m))
-                           :else (buf->u8 body-buf))
-                         (catch :default _ (buf->u8 body-buf)))
-                   now-ms (.now js/Date)
-                   r (reduce-relay-atom! relay-atom {:type :relay-submit :envelope env :now-ms now-ms})]
-               (if (:ok? r)
-                 (do
-                   (maybe-ingest-artifact-envelope! rt env now-ms)
-                   (when-not (:replicated? rep-auth)
-                     (doseq [eff (:effects r)]
-                       (when (= :forward-to-validators (:effect eff))
-                         (forward-relay-to-validator-mesh! rt eff))))
-                   (when (relay/should-replicate-to-peers? r {:replicated? (:replicated? rep-auth)})
-                     (replicate-relay-to-peers! rt "/relay/v1/send" body-buf))
-                   (wake-relay-waiters! waiters-atom
-                                        (or (get-in r [:response "recipient"])
-                                            (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
-                                        (boolean (get-in r [:response "broadcast"])))
-                   (send-json! res 200 (:response r)))
-                 (let [status (case (:error r) :payload-too-large 413 :invalid-signature 403 400)]
-                   (send-json! res status (:response r))))))))))
+                   parsed-json (try
+                                 (when (or (str/includes? (str/lower-case ct) "application/json")
+                                           (and body-buf (pos? (.-length body-buf)) (= 0x7B (aget body-buf 0))))
+                                   (js->clj (js/JSON.parse (.toString body-buf "utf8"))))
+                                 (catch :default _ nil))
+                   env (if (map? parsed-json)
+                         (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
+                         (buf->u8 body-buf))
+                   async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
+                   rpc-ctx (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt))
+                   rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx {:async? async-rpc?})]
+               (if (:handled? rpc-out)
+                 ;; BIP-039 Wave E: strict inline XOR async /poll; NEVER replicate-relay-to-peers!
+                 (let [rpc-res (:rpc-res rpc-out)]
+                   (if (:enqueue-poll? rpc-out)
+                     (let [now-ms (.now js/Date)
+                           sender (:sender rpc-out)]
+                       (swap! relay-atom
+                              (fn [st]
+                                (let [cur-seq (inc (long (get-in st [:inbox-seqs sender] 0)))
+                                      item {:seq cur-seq
+                                            :envelope-id (str "rpc-res:" (:req-id rpc-res) ":" cur-seq)
+                                            :envelope (:rpc-res-bytes rpc-out)
+                                            :bytes (.-length (:rpc-res-bytes rpc-out))
+                                            :received-ms now-ms}]
+                                  (-> st
+                                      (assoc-in [:inbox-seqs sender] cur-seq)
+                                      (update-in [:inboxes sender] (fnil conj []) item)))))
+                       (wake-relay-waiters! waiters-atom sender false)
+                       (send-json! res 200 {:ok true :queued true :async true :req_id (:req-id rpc-res)}))
+                     (send-json! res (:status rpc-out)
+                                 (cond-> {:ok (boolean (:ok? rpc-res))
+                                          :req_id (:req-id rpc-res)
+                                          :rpc_res_hex (:rpc-res-hex rpc-out)}
+                                   (:error rpc-res) (assoc :error (name (:error rpc-res)))))))
+                 (let [now-ms (.now js/Date)
+                       r (reduce-relay-atom! relay-atom {:type :relay-submit :envelope env :now-ms now-ms})]
+                   (if (:ok? r)
+                     (do
+                       (maybe-ingest-artifact-envelope! rt env now-ms)
+                       (when-not (:replicated? rep-auth)
+                         (doseq [eff (:effects r)]
+                           (when (= :forward-to-validators (:effect eff))
+                             (forward-relay-to-validator-mesh! rt eff))))
+                       (when (relay/should-replicate-to-peers? r {:replicated? (:replicated? rep-auth)})
+                         (replicate-relay-to-peers! rt "/relay/v1/send" body-buf))
+                       (wake-relay-waiters! waiters-atom
+                                            (or (get-in r [:response "recipient"])
+                                                (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
+                                            (boolean (get-in r [:response "broadcast"])))
+                       (send-json! res 200 (:response r)))
+                     (let [status (case (:error r) :payload-too-large 413 :invalid-signature 403 400)]
+                       (send-json! res status (:response r))))))))))))
 
     (and (contains? #{"GET" "POST"} method) (= clean-path "/relay/v1/poll"))
     (do
@@ -3360,24 +3389,6 @@
                                  "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"
                                  "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms"})
         (.end res))
-
-      (and (= method "POST") (= clean-path "/rpc/v1"))
-      (read-req-body-bounded!
-       req 262144
-       (fn [body-buf exceeded?]
-         (if exceeded?
-           (send-json! res 413 {:ok false :error "payload-too-large"})
-           (let [raw (try (js->clj (js/JSON.parse (.toString body-buf "utf8")))
-                          (catch :default _ nil))
-                 req-map (transport-rpc/json-map->rpc-req raw)
-                 rpc-ctx (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt))
-                 rpc-res (transport-rpc/dispatch-rpc-request :http req-map rpc-ctx)
-                 status-code (cond
-                               (:ok? rpc-res) 200
-                               (= :voucher-required (:error rpc-res)) 402
-                               (= :not-found (:error rpc-res)) 404
-                               :else 400)]
-             (send-json! res status-code (transport-rpc/rpc-res->json-map rpc-res))))))
 
       (str/starts-with? raw-path "/relay/v1/")
       (let [env-enforced? (= "true" (some-> (.-env js/process) (gobj/get "BITECHO_LEGACY_HTTP_SUNSET_ENFORCED") str str/lower-case))
