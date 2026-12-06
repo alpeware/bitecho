@@ -1,0 +1,232 @@
+(ns bitecho.d83-bip038-spend-dac-hardening-test
+  "BIP-038 — Strict TDD (Rules 1, 2, 5, 6):
+   - Gate 1: #20 (`dac-attach` inline JSON/EDN + `--dac-file` + 3-DAC-schema separation)
+     & #9 (canonical `put`/`list`/`spend` routes + flags for Spend-DACs).
+   - Gate 2: Local-only (`\"mode\" \"local-only\"`) vs wired consensus `:vault-spend-dac-{issue,spend,revoke}`
+     envelope emission verified end-to-end against `bitecho.circles.vault` / `bitecho.state-machine`.
+   - Gate 4: Paid-read voucher hardening (`N4` fail-closed missing `:current-epoch` /
+     empty `:trusted-dac-anchors` + `L3` pure server-side spend/nullifier replay & cap accounting)."
+  (:require #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [clojure.data.json :as json])
+            [bitecho.basalt.core :as basalt]
+            [bitecho.circles.vault :as vault]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
+            [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.core :as light-core]
+            [bitecho.transport.rpc :as rpc]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(defn- gen-kp []
+  (let [kp (crypto/generate-keypair)]
+    {:pubkey-hex (basalt/bytes->hex (:public kp))
+     :privkey-bytes (:private kp)}))
+
+;; =============================================================================
+;; Gate 1: #20 (dac-attach JSON parsing & 3-DAC-schema separation) & #9 (CLI)
+;; =============================================================================
+
+(deftest bip038-gate1-canonical-cli-routing-test
+  (testing "#9: canonical put/list/spend routes desugar Spend-DAC & anchor-DAC flags cleanly"
+    (let [r-issue (cli/build-cmd-map ["put" "--spend-dac" "--dac-id" "sd-1" "--holder" "bob" "--cap" "500" "--vault-id" "v-1"])
+          r-revoke (cli/build-cmd-map ["put" "--spend-dac" "--revoke" "--dac-id" "sd-1" "--vault-id" "v-1"])
+          r-attach (cli/build-cmd-map ["put" "--dac" "--attach" "--dac-file" "/tmp/my-dac.json"])
+          r-list (cli/build-cmd-map ["list" "--dacs"])
+          r-spend (cli/build-cmd-map ["spend" "--spend-dac" "--dac-id" "sd-1" "--to" "bob" "--amount" "100" "--vault-id" "v-1"])]
+      (is (= "spend-dac-issue" (get r-issue "cmd")))
+      (is (= "put" (get r-issue "canonical_cmd")))
+      (is (= "v-1" (get r-issue "vault_id")))
+      (is (= 500 (get r-issue "cap")))
+
+      (is (= "spend-dac-revoke" (get r-revoke "cmd")))
+      (is (= "v-1" (get r-revoke "vault_id")))
+
+      (is (= "dac-attach" (get r-attach "cmd")))
+      (is (= "/tmp/my-dac.json" (get r-attach "dac_file")))
+
+      (is (= "spend-dac-list" (get r-list "cmd")))
+      (is (= "list" (get r-list "canonical_cmd")))
+
+      (is (= "spend-dac-spend" (get r-spend "cmd")))
+      (is (= "spend" (get r-spend "canonical_cmd")))
+      (is (= "v-1" (get r-spend "vault_id")))
+      (is (= 100 (get r-spend "amount"))))))
+
+#?(:clj
+   (deftest bip038-gate1-dac-attach-json-and-schema-separation-test
+     (testing "#20: dac-attach parses inline JSON anchor DACs and rejects spend-dac schema with explicit error"
+       (let [anchor (gen-kp)
+             agent (gen-kp)
+             anchor-dac (light-core/create-dac (:privkey-bytes anchor)
+                                               {:anchor-pubkey (:pubkey-hex anchor)
+                                                :agent-pubkey (:pubkey-hex agent)
+                                                :issued-epoch 5
+                                                :expires-epoch 100
+                                                :max-spend-per-epoch 1000
+                                                :scopes ["transfer"]})
+             json-dac (json/write-str
+                       {"dac_id" (:dac-id anchor-dac)
+                        "anchor_pubkey" (:anchor-pubkey anchor-dac)
+                        "agent_pubkey" (:agent-pubkey anchor-dac)
+                        "issued_epoch" (:issued-epoch anchor-dac)
+                        "expires_epoch" (:expires-epoch anchor-dac)
+                        "max_spend_per_epoch" (:max-spend-per-epoch anchor-dac)
+                        "scopes" (:scopes anchor-dac)
+                        "signature" (:signature anchor-dac)})
+             st0 (light-core/init-light-state {:pubkey (:pubkey-hex agent)} {:epoch 10})
+             res-ok (light-core/handle-command st0 {"cmd" "dac-attach" "dac" json-dac} (:privkey-bytes agent))
+             ;; 3-DAC-schema separation: passing a bitecho-spend-dac-v1 to dac-attach MUST fail closed
+             sdac (spend-dac/issue-spend-dac (:pubkey-hex anchor) (:privkey-bytes anchor)
+                                             {:dac-id "sd-wrong-schema" :holder (:pubkey-hex agent) :cap 500 :issued-epoch 5 :expiry-epoch 100})
+             res-wrong (light-core/handle-command st0 {"cmd" "dac-attach" "dac" sdac} (:privkey-bytes agent))
+             res-bad (light-core/handle-command st0 {"cmd" "dac-attach" "dac" "{not-valid-json"} (:privkey-bytes agent))]
+         (is (true? (get-in res-ok [:response "ok"])) (pr-str (:response res-ok)))
+         (is (= (:dac-id anchor-dac) (get-in res-ok [:response "dac_id"])))
+         (is (false? (get-in res-wrong [:response "ok"])))
+         (is (= "wrong-dac-schema-use-spend-dac" (get-in res-wrong [:response "error"])))
+         (is (false? (get-in res-bad [:response "ok"])))))))
+
+;; =============================================================================
+;; Gate 2: Local-Only vs Wired Consensus :vault-spend-dac-* Reconciliation
+;; =============================================================================
+
+(deftest bip038-gate2-local-vs-vault-consensus-reconciliation-test
+  (testing "without --vault-id, exec-spend-dac-* explicitly reports mode=local-only and emits 0 envelopes"
+    (let [issuer (gen-kp)
+          holder (gen-kp)
+          st0 (light-core/init-light-state {:pubkey (:pubkey-hex issuer)} {:epoch 10})
+          r-iss (light-core/handle-command st0
+                                           {"cmd" "spend-dac-issue" "dac_id" "sd-loc-1" "holder" (:pubkey-hex holder) "cap" 500}
+                                           (:privkey-bytes issuer))
+          r-rev (light-core/handle-command (:state r-iss)
+                                           {"cmd" "spend-dac-revoke" "dac_id" "sd-loc-1"}
+                                           (:privkey-bytes issuer))]
+      (is (true? (get-in r-iss [:response "ok"])))
+      (is (= "local-only" (get-in r-iss [:response "mode"])))
+      (is (empty? (:net-envelopes r-iss)))
+      (is (true? (get-in r-rev [:response "ok"])))
+      (is (= "local-only" (get-in r-rev [:response "mode"])))
+      (is (empty? (:net-envelopes r-rev)))))
+
+  (testing "with --vault-id, exec-spend-dac-{issue,spend,revoke} emit signed consensus envelopes accepted by vault.cljc"
+    (let [root (gen-kp)
+          holder (gen-kp)
+          recv (gen-kp)
+          vid "vault-faucet-1"
+          ;; Build a real active custody vault in vault.cljc state
+          v-st0 {:network-uri ""
+                 :network-genesis-cid ""
+                 :vaults {vid {:vault-id vid
+                               :owner-pubkey (:pubkey-hex root)
+                               :balance 100000
+                               :status :active}}
+                 :vault-spend-dacs {}
+                 :ledger {}}
+          st-root (light-core/init-light-state {:pubkey (:pubkey-hex root)} {:epoch 10})
+          st-holder (light-core/init-light-state {:pubkey (:pubkey-hex holder)} {:epoch 12})
+          ;; 1. Issue vault-spend-dac
+          r-iss (light-core/handle-command st-root
+                                           {"cmd" "spend-dac-issue"
+                                            "dac_id" "vdac-1"
+                                            "vault_id" vid
+                                            "holder" (:pubkey-hex holder)
+                                            "max_per_epoch_bps" 500
+                                            "expiry_epoch" 50}
+                                           (:privkey-bytes root))
+          iss-env (first (:net-envelopes r-iss))
+          iss-inner (core-mesh/unwrap-authenticated-agent-event iss-env)
+          v-after-iss (vault/issue-vault-spend-dac v-st0 iss-inner)
+          ;; 2. Holder spends via vault-spend-dac
+          r-spd (light-core/handle-command st-holder
+                                           {"cmd" "spend-dac-spend"
+                                            "dac_id" "vdac-1"
+                                            "vault_id" vid
+                                            "to" (:pubkey-hex recv)
+                                            "amount" 1000}
+                                           (:privkey-bytes holder))
+          spd-env (first (:net-envelopes r-spd))
+          spd-inner (core-mesh/unwrap-authenticated-agent-event spd-env)
+          v-after-spd (vault/spend-via-vault-dac (:state v-after-iss) spd-inner)
+          ;; 3. Root revokes vault-spend-dac
+          r-rev (light-core/handle-command st-root
+                                           {"cmd" "spend-dac-revoke"
+                                            "dac_id" "vdac-1"
+                                            "vault_id" vid}
+                                           (:privkey-bytes root))
+          rev-env (first (:net-envelopes r-rev))
+          rev-inner (core-mesh/unwrap-authenticated-agent-event rev-env)
+          v-after-rev (vault/revoke-vault-spend-dac (:state v-after-spd) rev-inner)
+          ;; 4. Post-revocation spend fails closed in vault.cljc
+          v-post-rev-spend (vault/spend-via-vault-dac (:state v-after-rev) (assoc spd-inner :epoch 13))]
+      (is (= "consensus-vault" (get-in r-iss [:response "mode"])))
+      (is (= :vault-spend-dac-issue (:type iss-inner)))
+      (is (true? (:ok? v-after-iss)) (pr-str v-after-iss))
+
+      (is (= "consensus-vault" (get-in r-spd [:response "mode"])))
+      (is (= :vault-spend-dac-spend (:type spd-inner)))
+      (is (true? (:ok? v-after-spd)) (pr-str v-after-spd))
+
+      (is (= "consensus-vault" (get-in r-rev [:response "mode"])))
+      (is (= :vault-spend-dac-revoke (:type rev-inner)))
+      (is (true? (:ok? v-after-rev)) (pr-str v-after-rev))
+
+      (is (false? (:ok? v-post-rev-spend))))))
+
+;; =============================================================================
+;; Gate 4: Paid-Read Voucher Hardening (N4 Fail-Closed Defaults + L3 Nullifier)
+;; =============================================================================
+
+(deftest bip038-gate4-n4-fail-closed-voucher-defaults-prop-test
+  (testing "N4: valid-rpc-voucher? fails closed when :current-epoch or :trusted-dac-anchors are omitted"
+    (let [issuer (gen-kp)
+          holder (gen-kp)
+          dac (spend-dac/issue-spend-dac (:pubkey-hex issuer) (:privkey-bytes issuer)
+                                         {:dac-id "dac-n4-1" :holder (:pubkey-hex holder) :cap 1000 :issued-epoch 1 :expiry-epoch 100})]
+      ;; Omitting opts / current-epoch / trusted-dac-anchors MUST fail closed
+      (is (false? (rpc/valid-rpc-voucher? dac)))
+      (is (false? (rpc/valid-rpc-voucher? dac {:current-epoch 50})))
+      (is (false? (rpc/valid-rpc-voucher? dac {:current-epoch 50 :trusted-dac-anchors #{}})))
+      (is (false? (rpc/valid-rpc-voucher? dac {:trusted-dac-anchors #{(:pubkey-hex issuer)}})))
+      ;; Providing both valid epoch and trusted anchor succeeds
+      (is (true? (rpc/valid-rpc-voucher? dac {:current-epoch 50 :trusted-dac-anchors #{(:pubkey-hex issuer)}}))))))
+
+(deftest bip038-gate4-l3-server-side-voucher-nullifier-and-cap-prop-test
+  (testing "L3: pure reduce-rpc-voucher-charge rejects replayed nullifiers and over-cap spends with counted :diagnose"
+    (let [issuer (gen-kp)
+          holder (gen-kp)
+          res (tc/quick-check
+               30
+               (prop/for-all
+                [cap (gen/choose 100 500)
+                 charge1 (gen/choose 10 80)]
+                (let [dac (spend-dac/issue-spend-dac (:pubkey-hex issuer) (:privkey-bytes issuer)
+                                                     {:dac-id (str "dac-l3-" cap "-" charge1)
+                                                      :holder (:pubkey-hex holder)
+                                                      :cap cap
+                                                      :issued-epoch 1
+                                                      :expiry-epoch 100})
+                      opts {:current-epoch 50
+                            :trusted-dac-anchors #{(:pubkey-hex issuer)}
+                            :revoked-dacs #{}
+                            :charge-amount charge1}
+                      req1 (rpc/make-rpc-req "req-1" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
+                      l0 (rpc/init-voucher-ledger-state)
+                      [l1 r1] (rpc/reduce-rpc-voucher-charge l0 req1 opts)
+                      ;; Replaying the exact same req-id / nullifier MUST fail closed
+                      [l2 r-replay] (rpc/reduce-rpc-voucher-charge l1 req1 opts)
+                      ;; Spending more than remaining cap MUST fail closed
+                      req-over (rpc/make-rpc-req "req-over" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} dac)
+                      [_ r-over] (rpc/reduce-rpc-voucher-charge l2 req-over (assoc opts :charge-amount (inc (- cap charge1))))]
+                  (and (true? (:ok? r1))
+                       (= charge1 (get-in l1 [:spent (:dac-id dac)]))
+                       (false? (:ok? r-replay))
+                       (= :voucher-replay (:error r-replay))
+                       (= :diagnose (get-in r-replay [:diagnose :effect]))
+                       (false? (:ok? r-over))
+                       (= :voucher-cap-exceeded (:error r-over))
+                       (= :diagnose (get-in r-over [:diagnose :effect]))))))]
+      (is (:pass? res) (pr-str res)))))

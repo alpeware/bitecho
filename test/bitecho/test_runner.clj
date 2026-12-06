@@ -72,6 +72,7 @@
             [bitecho.d80-bip039-wave-d-rpc-hardening-test]
             [bitecho.d81-escrow-canonical-and-refund-guard-test]
             [bitecho.d82-bip039-wave-e-rpc-over-relay-test]
+            [bitecho.d83-bip038-spend-dac-hardening-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]
