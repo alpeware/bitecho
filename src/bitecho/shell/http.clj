@@ -1652,13 +1652,8 @@
             {:ok? false :error :not-found})))
 
       :directory-register
-      (fn [p]
-        (if-not subnet-runtime
-          {:ok? false :error :subnet-runtime-unavailable}
-          (let [pop-map (:pop p)]
-            (if-not (and (map? pop-map) (light-core/verify-directory-pop pop-map))
-              {:ok? false :error :invalid-directory-pop}
-              {:ok? true :data {:registered true :path (:path p)}}))))
+      (fn [_]
+        {:ok? false :error :directory-register-not-configured})
 
       :datalog-query
       (fn [_]

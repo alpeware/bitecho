@@ -330,7 +330,7 @@
 
 (defn enforce-rpc-voucher-policy
   "Enforces identical Tier 2 cryptographic Spend-DAC `:voucher` verification across
-   `:wire` (UDP/DataChannel) and `:http` (`POST /rpc/v1`). Output is transport-invariant."
+   `:wire` (UDP/DataChannel) and `:http` (`POST /relay/v1/send`). Output is transport-invariant."
   [_transport req {:keys [paid-reads-enabled?] :as opts}]
   (let [op (:op req)]
     (if (and (true? paid-reads-enabled?)
