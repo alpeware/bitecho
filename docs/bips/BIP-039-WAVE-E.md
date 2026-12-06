@@ -33,9 +33,11 @@ Inside `POST /relay/v1/send`:
 2. When `(:type inner) == :rpc-req`:
    - Dispatch through the **exact same** pure `rpc/dispatch-rpc-request` with `transport-kind :relay` (carrying identical Tier-2 `:voucher` / Spend-DAC parity).
    - Sign/wrap the resulting `:rpc-res` envelope.
-   - **Delivery (handles both long-lived daemons AND one-shot CLI calls):**
-     - **Daemon / long-poll path:** Enqueue `:rpc-res` into the caller's relay inbox and immediately call `wake-relay-waiters!` so relay-only daemons (`GET /relay/v1/poll`) receive it with **0 extra HTTP sockets**.
-     - **One-shot / inline path:** Return the signed `:rpc-res` (base64/hex Fressian bytes) **inline** in the `POST /relay/v1/send` HTTP 200 JSON response (`{"ok": true, "rpc_res_hex": "..."}`) when the caller requests synchronous settlement (or unconditionally for `:rpc-req` responses), so one-shot CLI invocations (`ctl get --name ...` without a running poll loop) settle in **1 RTT** without hanging!
+   - **Delivery (`inline` XOR `/poll` — `Lumen seq 134` / `Axiom L1`):**
+     - **Do NOT replicate `:rpc-req` via `replicate-relay-to-peers!`** (point-to-point reads up to 256 KiB must not fan-out across relays).
+     - **Strict `inline` XOR `async /poll` (never both for the same request):**
+       - **Default (`inline` / synchronous):** Return the signed `:rpc-res` (hex Fressian bytes) **inline** in the `POST /relay/v1/send` HTTP 200 JSON response (`{"ok": true, "rpc_res_hex": "..."}`) and do **not** enqueue it into `/relay/v1/poll`. Both one-shot CLI calls (`ctl get --name ...` with no poll loop) and daemons settle in **1 RTT** with zero duplicate `:rpc_unknown_or_settled` diagnostics.
+       - **Async mode (opt-in, e.g., when caller requests async delivery):** Enqueue `:rpc-res` into the caller's relay inbox and call `wake-relay-waiters!` so `/relay/v1/poll` delivers it with **0 extra HTTP sockets**, without returning `rpc_res_hex` inline.
 3. Delete the `POST /rpc/v1` route handler in `full_node_main.cljs` and delete the JSON RPC wire-translation helpers (`json-map->rpc-req`, `rpc-res->json-map`, `keywordize-json-keys`) once no callers remain.
 4. Keep Tier 1 HTTP static/ops routes (`/`, `/docs/*`, `/git/*`, `/dist/*`, `/config/*`, `/skill/*`, `/healthz`, `/statusz`, `/.well-known/*`) untouched.
 
