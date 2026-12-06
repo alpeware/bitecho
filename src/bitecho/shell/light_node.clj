@@ -414,8 +414,9 @@
                        :ctl-ms (:ctl-ms tm)
                        :event-loop-lag-ms (:event-loop-lag-ms tm)}
              :runtime-root {:runtime :jvm
-                            :phase :open
-                            :pending_rpc_count 0}}
+                            :phase (or (:conn-phase tm) :idle)
+                            :generation (long (or (:conn-generation tm) 1))
+                            :pending_rpc_count (long (or (:pending-rpc-count tm) 0))}}
       os-fd (assoc :os (cond-> os-fd
                          (map? (get-in tm [:os-threshold-state :active]))
                          (assoc :thresholds (get-in tm [:os-threshold-state :active])))))))

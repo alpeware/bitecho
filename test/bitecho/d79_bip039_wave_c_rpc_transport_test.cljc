@@ -231,12 +231,21 @@
           req (rpc/make-rpc-req "dir-1" :directory-lookup {:name "bitecho.org/nexus"})
           wire-res (rpc/dispatch-rpc-request :wire req ctx)
           http-res (rpc/dispatch-rpc-request :http req ctx)
-          ;; JSON wire roundtrip fidelity: preserves :pointer/seq -> "pointer_seq", "ok", "req_id"
-          ptr-raw {"type" "rpc-req" "req_id" "ptr-1" "op" "pointer-get" "payload" {:path "plans/test.md"}}
+          ;; Pure string-keyed JSON wire roundtrip fidelity (exact JS JSON.parse shape, no keyword literals inside raw maps)
+          ptr-raw {"type" "rpc-req" "req_id" "ptr-1" "op" "pointer-get" "payload" {"path" "plans/test.md"}}
           ptr-req (rpc/json-map->rpc-req ptr-raw)
           ptr-res (rpc/dispatch-rpc-request :http ptr-req ctx)
           ptr-json (rpc/rpc-res->json-map ptr-res)
           ptr-back (rpc/json-map->rpc-res ptr-json)
+          ;; Pure string-keyed JSON :directory-lookup roundtrip (Lumen H1)
+          dir-raw {"type" "rpc-req" "req_id" "dir-json-1" "op" "directory-lookup"
+                   "payload" {"domain" "bitecho.org" "nickname" "nexus" "name" "bitecho.org/nexus"}}
+          dir-json-res (rpc/dispatch-rpc-request :http (rpc/json-map->rpc-req dir-raw) ctx)
+          ;; Pure string-keyed JSON :blob-get-chunk + voucher roundtrip (Lumen H1)
+          chk-json-raw {"type" "rpc-req" "req_id" "chk-json-1" "op" "blob-get-chunk"
+                        "payload" {"cid" sample-cid "offset" 0 "length" 1024}
+                        "voucher" {"type" "spend-dac" "amount" 100 "sig" "sig-hex"}}
+          chk-json-res (rpc/dispatch-rpc-request :http (rpc/json-map->rpc-req chk-json-raw) ctx)
           ;; Tier 2 paid read (:blob-get-chunk) without voucher fails identically across :wire and :http
           chunk-no-v (rpc/make-rpc-req "chk-1" :blob-get-chunk {:cid sample-cid :offset 0 :length 1024})
           chk-wire-fail (rpc/dispatch-rpc-request :wire chunk-no-v ctx)
@@ -249,11 +258,16 @@
       (is (= wire-res http-res))
       (is (true? (:ok? wire-res)))
       (is (= "302a...nexus" (get-in wire-res [:data :pubkey])))
+      (is (true? (:ok? dir-json-res)) (pr-str dir-json-res))
+      (is (= "302a...nexus" (get-in dir-json-res [:data :pubkey])))
+      (is (true? (:ok? chk-json-res)) (pr-str chk-json-res))
+      (is (= 1024 (get-in chk-json-res [:data :length])))
       (is (= "ptr-1" (get ptr-json "req_id")))
       (is (true? (get ptr-json "ok")))
       (is (= 7 (get-in ptr-json ["data" "pointer" "pointer_seq"])))
       (is (= sample-cid (get-in ptr-json ["data" "pointer" "pointer_target"])))
       (is (true? (:ok? ptr-back)))
+      (is (= 7 (get-in ptr-back [:res :data :pointer :pointer-seq])))
       (is (= chk-wire-fail chk-http-fail))
       (is (= :voucher-required (:error chk-wire-fail)))
       (is (= chk-wire-ok chk-http-ok))

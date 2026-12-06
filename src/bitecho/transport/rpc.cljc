@@ -196,19 +196,40 @@
                      (if (keyword? e) (name e) (str e)))}
     (:diagnose res) (assoc "diagnose" (normalize-json-value (:diagnose res)))))
 
+(defn- json-key->kw
+  "Normalizes a JSON string or keyword key (snake_case or kebab-case) to a kebab-case keyword."
+  [k]
+  (cond
+    (keyword? k) k
+    (string? k) (keyword (str/replace k #"_" "-"))
+    :else (keyword (str k))))
+
+(defn- keywordize-json-keys
+  "Recursively keywordizes string-keyed JSON maps into kebab-case keyword maps so
+   `validate-rpc-req`, `enforce-rpc-voucher-policy`, and all 13 RPC handlers see
+   identical keyword keys across `:wire` (Fressian) and `:http` (`JSON.parse`)."
+  [v]
+  (cond
+    (map? v) (into {} (map (fn [[k val]] [(json-key->kw k) (keywordize-json-keys val)]) v))
+    (sequential? v) (mapv keywordize-json-keys v)
+    :else v))
+
 (defn json-map->rpc-req
-  "Normalizes a JSON-decoded map (string or keyword keys) into a canonical `:rpc-req` frame."
+  "Normalizes a JSON-decoded map (string or keyword keys) into a canonical `:rpc-req` frame,
+   recursively keywordizing `:payload` and `:voucher` maps (BIP-039 Wave C H1)."
   [raw]
   (when (map? raw)
     (let [get-any (fn [& ks] (some #(get raw %) ks))
           raw-op (get-any :op "op")
           op-kw (cond
                   (keyword? raw-op) raw-op
-                  (and (string? raw-op) (not (str/blank? raw-op))) (keyword raw-op)
+                  (and (string? raw-op) (not (str/blank? raw-op))) (keyword (str/replace raw-op #"_" "-"))
                   :else nil)
           req-id (get-any :req-id :req_id "req_id" "req-id")
-          payload (or (get-any :payload "payload") {})
-          voucher (get-any :voucher "voucher")]
+          raw-payload (or (get-any :payload "payload") {})
+          payload (if (map? raw-payload) (keywordize-json-keys raw-payload) raw-payload)
+          raw-voucher (get-any :voucher "voucher")
+          voucher (if (map? raw-voucher) (keywordize-json-keys raw-voucher) raw-voucher)]
       (cond-> {:type :rpc-req
                :req-id (if (some? req-id) (str req-id) "")
                :op op-kw
@@ -216,8 +237,8 @@
         (some? voucher) (assoc :voucher voucher)))))
 
 (defn json-map->rpc-res
-  "Normalizes a JSON-decoded map (string or keyword keys) into a canonical `:rpc-res` frame
-   and validates it via `validate-rpc-res`."
+  "Normalizes a JSON-decoded map (string or keyword keys) into a canonical `:rpc-res` frame,
+   recursively keywordizing `:data`, and validates it via `validate-rpc-res`."
   [raw]
   (if-not (map? raw)
     (fail-diagnose :invalid-rpc-response {:detail "not-a-map"})
@@ -225,7 +246,8 @@
                     (some (fn [k] (when (contains? raw k) (get raw k))) ks))
           req-id (get-any :req-id :req_id "req_id" "req-id")
           ok-val (get-any :ok? :ok "ok" "ok?")
-          data (or (get-any :data "data") {})
+          raw-data (or (get-any :data "data") {})
+          data (if (map? raw-data) (keywordize-json-keys raw-data) raw-data)
           err-raw (get-any :error "error")
           err-kw (cond
                    (nil? err-raw) nil

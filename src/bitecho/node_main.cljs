@@ -5386,6 +5386,7 @@
                        ingress-peers-atom (cursor runtime-atom [:p2p :ingress])
                        state-root-atom (cursor runtime-atom [:state-root])
                        conn-opts (assoc opts
+                                        :runtime-atom runtime-atom
                                         :state-atom state-atom :state-root-atom state-root-atom :conn-atom conn-atom
                                         :sync-atom sync-atom :event-out event-out :reconnect-fn reconnect-fn
                                         :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom
