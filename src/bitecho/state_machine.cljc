@@ -221,6 +221,16 @@
         (str (:subnet-id state)))
       "devnet.bitecho.org"))
 
+(defn- with-state-network-uri
+  "Ensures `:network-uri` is populated from `state-network-uri` before delegating
+   to `vault/*`, aligning persisted legacy snapshots (`:subnet-id \"global\"`,
+   no `:network-uri`/`:config`) with light-node signing tuples (Axiom L4)."
+  [state]
+  (if (and (string? (:network-uri state))
+           (not (string/blank? (:network-uri state))))
+    state
+    (assoc state :network-uri (state-network-uri state))))
+
 (defn- transfer-validation-opts
   [state]
   (let [net-uri (state-network-uri state)]
@@ -2640,14 +2650,14 @@
                                            (-> s
                                                (update :failed-receipts-count (fnil inc 0))
                                                (update-in [:diagnostics :vault-create-epoch-skew-rejected] (fnil inc 0)))
-                                           (let [res (vault/create-vault s (assoc r :created-epoch signed-ep))]
+                                           (let [res (vault/create-vault (with-state-network-uri s) (assoc r :created-epoch signed-ep))]
                                              (if (:ok? res)
                                                (:state res)
                                                (-> (:state res)
                                                    (update :failed-receipts-count (fnil inc 0)))))))
 
                                        :vault-spend
-                                       (let [res (vault/spend-vault s (assoc r :epoch closing-ep))]
+                                       (let [res (vault/spend-vault (with-state-network-uri s) (assoc r :epoch closing-ep))]
                                          (if (:ok? res)
                                            (:state res)
                                            (-> (:state res)
@@ -2660,7 +2670,7 @@
                                            (-> s
                                                (update :failed-receipts-count (fnil inc 0))
                                                (update-in [:diagnostics :vault-dac-epoch-skew-rejected] (fnil inc 0)))
-                                           (let [res (vault/issue-vault-spend-dac s (assoc r :issued-epoch signed-ep))]
+                                           (let [res (vault/issue-vault-spend-dac (with-state-network-uri s) (assoc r :issued-epoch signed-ep))]
                                              (if (:ok? res)
                                                (:state res)
                                                (-> (:state res)
@@ -2679,14 +2689,14 @@
                                                                           :vault-dac-expired-at-closing
                                                                           :vault-dac-epoch-skew-rejected)]
                                                           (fnil inc 0)))
-                                           (let [res (vault/spend-via-vault-dac s (assoc r :epoch signed-ep))]
+                                           (let [res (vault/spend-via-vault-dac (with-state-network-uri s) (assoc r :epoch signed-ep))]
                                              (if (:ok? res)
                                                (:state res)
                                                (-> (:state res)
                                                    (update :failed-receipts-count (fnil inc 0)))))))
 
                                        :vault-spend-dac-revoke
-                                       (let [res (vault/revoke-vault-spend-dac s r)]
+                                       (let [res (vault/revoke-vault-spend-dac (with-state-network-uri s) r)]
                                          (if (:ok? res)
                                            (:state res)
                                            (-> (:state res)
@@ -4164,19 +4174,19 @@
                   (receipt-sig-valid-or-exempt? state receipt m-pub)))
 
            :vault-create
-           (boolean (:ok? (vault/create-vault state receipt)))
+           (boolean (:ok? (vault/create-vault (with-state-network-uri state) receipt)))
 
            :vault-spend
-           (boolean (:ok? (vault/spend-vault state (assoc receipt :epoch (or (:epoch receipt) cur-ep)))))
+           (boolean (:ok? (vault/spend-vault (with-state-network-uri state) (assoc receipt :epoch (or (:epoch receipt) cur-ep)))))
 
            :vault-spend-dac-issue
-           (boolean (:ok? (vault/issue-vault-spend-dac state (assoc receipt :issued-epoch (or (:issued-epoch receipt) cur-ep)))))
+           (boolean (:ok? (vault/issue-vault-spend-dac (with-state-network-uri state) (assoc receipt :issued-epoch (or (:issued-epoch receipt) cur-ep)))))
 
            :vault-spend-dac-spend
-           (boolean (:ok? (vault/spend-via-vault-dac state (assoc receipt :epoch (or (:epoch receipt) cur-ep)))))
+           (boolean (:ok? (vault/spend-via-vault-dac (with-state-network-uri state) (assoc receipt :epoch (or (:epoch receipt) cur-ep)))))
 
            :vault-spend-dac-revoke
-           (boolean (:ok? (vault/revoke-vault-spend-dac state receipt)))
+           (boolean (:ok? (vault/revoke-vault-spend-dac (with-state-network-uri state) receipt)))
 
            :register-entity-descriptor
            (let [desc (:descriptor receipt)
@@ -5028,7 +5038,7 @@
                                                              :puzzle-hash :balance :created-epoch :payer :signature
                                                              :funding-source :root-signatures :signatures :owner-signatures])
                                          (assoc :created-epoch signed-ep))
-                                chk (vault/create-vault state rcpt)]
+                                chk (vault/create-vault (with-state-network-uri state) rcpt)]
                             (if-not (:ok? chk)
                               {:state (:state chk) :commands (vec (or (:effects chk) []))}
                               (if (consensus-mode? state)
@@ -5048,7 +5058,7 @@
                                                                       :signer-pubkey :issuer-pubkey :revoker-pubkey
                                                                       :signature :signatures :owner-signatures :root-signatures])
                                                   (assoc :issued-epoch signed-ep))
-                                         chk (vault/issue-vault-spend-dac state rcpt)]
+                                         chk (vault/issue-vault-spend-dac (with-state-network-uri state) rcpt)]
                                      (if-not (:ok? chk)
                                        {:state (:state chk) :commands (vec (or (:effects chk) []))}
                                        (if (consensus-mode? state)
@@ -5071,7 +5081,7 @@
                                    (let [rcpt (-> (select-keys event [:type :receipt-id :dac-id :vault-id :receiver
                                                                       :amount :epoch :signature :holder-signature])
                                                   (assoc :epoch signed-ep))
-                                         chk (vault/spend-via-vault-dac state rcpt)]
+                                         chk (vault/spend-via-vault-dac (with-state-network-uri state) rcpt)]
                                      (if-not (:ok? chk)
                                        {:state (:state chk) :commands (vec (or (:effects chk) []))}
                                        (if (consensus-mode? state)
@@ -5084,7 +5094,7 @@
         :vault-spend-dac-revoke (let [rcpt (select-keys event [:type :receipt-id :dac-id :vault-id
                                                                :signer-pubkey :issuer-pubkey :revoker-pubkey
                                                                :signature :signatures :owner-signatures :root-signatures])
-                                      chk (vault/revoke-vault-spend-dac state rcpt)]
+                                      chk (vault/revoke-vault-spend-dac (with-state-network-uri state) rcpt)]
                                   (if-not (:ok? chk)
                                     {:state (:state chk) :commands (vec (or (:effects chk) []))}
                                     (if (consensus-mode? state)
