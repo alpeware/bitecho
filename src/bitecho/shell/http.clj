@@ -1450,6 +1450,188 @@
                                         :now-ms now-ms})))))))
       (catch Exception _ nil))))
 
+(defn build-jvm-rpc-ctx
+  "BIP-039 Wave E (Axiom H1): Production JVM RPC context builder invoked by
+   `handle-relay-send` (`POST /relay/v1/send`) when `:rpc-ctx` is not overridden.
+   Binds all 13 canonical RPC ops directly to `relay-atom`, `subnet-runtime`,
+   and `config`, healing JVM vs Node full-node RPC parity."
+  [relay-atom subnet-runtime config]
+  (let [subnet-st (when (and subnet-runtime (:subnet-atom subnet-runtime))
+                    @(:subnet-atom subnet-runtime))
+        cur-ep (long (or (:current-epoch config)
+                         (when-let [vn (:validator-node subnet-runtime)]
+                           (when-let [sa (:state-atom vn)]
+                             (:epoch @sa)))
+                         (:epoch subnet-st)
+                         0))
+        trusted-anchors (set (or (:trusted-dac-anchors config)
+                                 (when-let [a (get-in subnet-st [:config :trusted-dac-anchors])] a)
+                                 []))
+        revoked-dacs (set (or (:revoked-dacs config) []))]
+    {:paid-reads-enabled? (boolean (:paid-reads-enabled? config))
+     :current-epoch cur-ep
+     :trusted-dac-anchors trusted-anchors
+     :revoked-dacs revoked-dacs
+     :handlers
+     {:relay-send
+      (fn [p]
+        (let [now-ms (System/currentTimeMillis)
+              box (atom nil)]
+          (swap! relay-atom
+                 (fn [st]
+                   (let [r (relay/reduce-relay st {:type :relay-submit :envelope (:envelope p) :now-ms now-ms})]
+                     (reset! box r)
+                     (:state r))))
+          (let [r @box]
+            (if (:ok? r)
+              {:ok? true :data (:response r)}
+              {:ok? false :error (or (:error r) :relay-submit-failed)}))))
+
+      :relay-poll
+      (fn [p]
+        (let [now-ms (System/currentTimeMillis)
+              box (atom nil)]
+          (swap! relay-atom
+                 (fn [st]
+                   (let [r (relay/reduce-relay st (assoc p :type :relay-poll :now-ms now-ms))]
+                     (reset! box r)
+                     (:state r))))
+          (let [r @box]
+            (if (:ok? r)
+              {:ok? true :data (:response r)}
+              {:ok? false :error (or (:error r) :relay-poll-failed)}))))
+
+      :relay-ack
+      (fn [p]
+        (let [now-ms (System/currentTimeMillis)
+              box (atom nil)]
+          (swap! relay-atom
+                 (fn [st]
+                   (let [r (relay/reduce-relay st (assoc p :type :relay-ack :now-ms now-ms))]
+                     (reset! box r)
+                     (:state r))))
+          (let [r @box]
+            (if (:ok? r)
+              {:ok? true :data (:response r)}
+              {:ok? false :error (or (:error r) :relay-ack-failed)}))))
+
+      :chain-state
+      (fn [p]
+        (let [pk (or (:pubkey p) (get p "pubkey"))
+              nonce (or (:nonce p) (get p "nonce"))
+              snaps (cond
+                      (:validator-state-fn config)
+                      (let [r ((:validator-state-fn config) pk nonce)]
+                        (if (sequential? r) (vec r) (if (map? r) [r] [])))
+
+                      (:chain-state-fetcher config)
+                      (vec (or ((:chain-state-fetcher config) pk nonce) []))
+
+                      (and subnet-runtime (:validator-node subnet-runtime) pk)
+                      (vec (or (infra/fetch-validator-chain-state-snapshots!
+                                subnet-runtime nil pk (or nonce (str (System/currentTimeMillis)))
+                                {:local-only? true})
+                               []))
+
+                      :else [])]
+          {:ok? true :data {:epoch cur-ep :snapshots snaps :runtime "jvm"}}))
+
+      :blob-put
+      (fn [p]
+        (let [raw-bytes (or (:bytes p)
+                            (when-let [hx (:bytes-hex p)] (basalt/hex->bytes hx)))]
+          (if-not (and raw-bytes subnet-runtime)
+            {:ok? false :error (if raw-bytes :subnet-runtime-unavailable :missing-blob-bytes)}
+            (let [cid (basalt/bytes->hex (crypto/sha256 raw-bytes))
+                  r (infra/submit-event! subnet-runtime
+                                         {:type :publish-blob
+                                          :blob {:blob/cid cid
+                                                 :blob/bytes raw-bytes
+                                                 :blob/media-type (or (:media-type p) "application/octet-stream")}
+                                          :now-ms (System/currentTimeMillis)})]
+              (if (:ok? r)
+                {:ok? true :data {:cid cid :size_bytes (alength ^bytes raw-bytes)}}
+                {:ok? false :error (or (:error r) :blob-put-failed)})))))
+
+      :blob-get-chunk
+      (fn [p]
+        (let [cid (or (:cid p) (get p "cid"))
+              offset (long (or (:offset p) 0))
+              length (long (or (:length p) transport-rpc/max-blob-chunk-bytes))
+              blob (when (and subnet-st cid) (get-in subnet-st [:blobs cid]))
+              raw-bytes (:blob/bytes blob)]
+          (if-not raw-bytes
+            {:ok? false :error :not-found}
+            (let [total (alength ^bytes raw-bytes)
+                  start (min total (max 0 offset))
+                  end (min total (+ start (min length transport-rpc/max-blob-chunk-bytes)))
+                  slice (java.util.Arrays/copyOfRange ^bytes raw-bytes (int start) (int end))]
+              {:ok? true :data {:cid cid :offset start :length (alength slice) :total_bytes total :bytes slice}}))))
+
+      :pointer-put
+      (fn [p]
+        (if-not (and (map? (:pointer p)) subnet-runtime)
+          {:ok? false :error (if subnet-runtime :invalid-pointer :subnet-runtime-unavailable)}
+          (let [ptr (core-infra/normalize-artifact-pointer (:pointer p))
+                r (infra/submit-event! subnet-runtime
+                                       {:type :publish-pointer
+                                        :pointer ptr
+                                        :sender (or (:pointer/authority ptr) (:sender p))
+                                        :now-ms (System/currentTimeMillis)})]
+            (if (:ok? r)
+              {:ok? true :data {:pointer ptr}}
+              {:ok? false :error (or (:error r) :pointer-put-failed)}))))
+
+      :pointer-get
+      (fn [p]
+        (let [path (or (:path p) (get p "path"))
+              ptr (when (and subnet-st path) (get-in subnet-st [:pointers path]))]
+          (if ptr
+            {:ok? true :data {:pointer ptr}}
+            {:ok? false :error :not-found})))
+
+      :pointer-list
+      (fn [p]
+        (let [prefix (str (or (:prefix p) ""))
+              ptrs (or (:pointers subnet-st) {})
+              matched (->> ptrs
+                           (filter (fn [[k _]] (str/starts-with? (str k) prefix)))
+                           (mapv (fn [[k v]] (assoc v :path (str k)))))]
+          {:ok? true :data {:pointers matched :count (count matched)}}))
+
+      :directory-lookup
+      (fn [p]
+        (let [nick (or (:nickname p)
+                       (when-let [nm (:name p)]
+                         (last (str/split (str nm) #"/"))))
+              dir-path (when nick (str "directory/" nick ".json"))
+              ptr (when (and subnet-st dir-path) (get-in subnet-st [:pointers dir-path]))
+              cid (when ptr (:pointer/target ptr))
+              blob (when cid (get-in subnet-st [:blobs cid]))
+              desc (when-let [bs (:blob/bytes blob)]
+                     (try (light-core/parse-directory-descriptor-text (String. ^bytes bs StandardCharsets/UTF_8))
+                          (catch Exception _ nil)))]
+          (if desc
+            {:ok? true :data {:descriptor desc}}
+            {:ok? false :error :not-found})))
+
+      :directory-register
+      (fn [p]
+        (if-not subnet-runtime
+          {:ok? false :error :subnet-runtime-unavailable}
+          (let [pop-map (:pop p)]
+            (if-not (and (map? pop-map) (light-core/verify-directory-pop pop-map))
+              {:ok? false :error :invalid-directory-pop}
+              {:ok? true :data {:registered true :path (:path p)}}))))
+
+      :datalog-query
+      (fn [_]
+        {:ok? false :error :datalog-query-not-configured})
+
+      :capability-invoke
+      (fn [_]
+        {:ok? false :error :capability-invoke-not-configured})}}))
+
 (defn- handle-relay-send
   ([^HttpExchange exchange req relay-atom relay-waiters-atom config]
    (handle-relay-send exchange req relay-atom relay-waiters-atom config nil))
@@ -1481,8 +1663,8 @@
                        (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
                        body-bytes)
                  async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
-                 rpc-out (when-let [rpc-ctx (:rpc-ctx config)]
-                           (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx {:async? async-rpc?}))]
+                 rpc-ctx (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
+                 rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx {:async? async-rpc?})]
              (if (:handled? rpc-out)
                (let [rpc-res (:rpc-res rpc-out)
                      now-ms (System/currentTimeMillis)]

@@ -17,6 +17,7 @@
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [bitecho.economy.spend-dac :as spend-dac])
+            #?(:clj [bitecho.shell.http :as jvm-http])
             #?(:clj [clojure.data.json :as json])
             [bitecho.basalt.core :as basalt]
             [bitecho.core.mesh :as core-mesh]
@@ -298,6 +299,44 @@
            ;; 5. POST /rpc/v1 is retired (404)
            (let [resp-404 (post-json! "/rpc/v1" {"op" "chain-state"})]
              (is (= 404 (:status resp-404))))
+           (finally
+             (.stop server 0)))))))
+
+#?(:clj
+   (deftest wave-e-production-jvm-handle-relay-send-test
+     (testing "Axiom H1 + L4: production bitecho.shell.http/handle-relay-send auto-builds JVM rpc-ctx with empty config"
+       (let [agent (gen-kp)
+             relay-atom (atom (relay/init-relay-state))
+             waiters-atom (atom {})
+             server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+             port (.getPort (.getAddress server))
+             http-client (HttpClient/newHttpClient)]
+         (try
+           (.createContext server "/relay/v1/send"
+                           (reify HttpHandler
+                             (handle [_ ex]
+                               (let [^HttpExchange ex ex
+                                     req {:request/method :POST
+                                          :request/path "/relay/v1/send"
+                                          :request/headers {:header/content-type [(or (.getFirst (.getRequestHeaders ex) "Content-Type")
+                                                                                      "application/octet-stream")]}}]
+                                 (#'jvm-http/handle-relay-send ex req relay-atom waiters-atom {:current-epoch 777} nil)))))
+           (.start server)
+           (let [rpc-req (rpc/make-rpc-req "jvm-prod-1" :chain-state {})
+                 wire-bytes (fressian/encode-wire (core-mesh/wrap-agent-event rpc-req (:pubkey-hex agent) (:privkey-bytes agent)))
+                 http-req (-> (HttpRequest/newBuilder (URI/create (str "http://127.0.0.1:" port "/relay/v1/send")))
+                              (.header "Content-Type" "application/octet-stream")
+                              (.POST (HttpRequest$BodyPublishers/ofByteArray wire-bytes))
+                              (.build))
+                 resp (.send http-client http-req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
+                 body (json/read-str (.body resp))
+                 decoded (fressian/decode-wire (basalt/hex->bytes (get body "rpc_res_hex")))]
+             (is (= 200 (.statusCode resp)))
+             (is (true? (get body "ok")))
+             (is (true? (:ok? decoded)))
+             (is (= "jvm-prod-1" (:req-id decoded)))
+             (is (= 777 (get-in decoded [:data :epoch])))
+             (is (= "jvm" (get-in decoded [:data :runtime]))))
            (finally
              (.stop server 0)))))))
 

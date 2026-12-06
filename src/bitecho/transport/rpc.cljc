@@ -343,7 +343,7 @@
 (defn tier-1-legacy-http-allowed?
   "Day-1 Tier 1 core-protocol allowlist check for transitional legacy HTTP routes.
    When `:paid-reads-enabled?` is true, `/artifact/v1/blob/*` (Tier 2 paid blobs) is
-   rejected fail-closed so legacy HTTP can never bypass `POST /rpc/v1` `:voucher` checks."
+   rejected fail-closed so legacy HTTP can never bypass `:voucher` checks."
   [path {:keys [paid-reads-enabled?]}]
   (let [p (str (or path ""))]
     (if (true? paid-reads-enabled?)

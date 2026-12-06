@@ -3555,7 +3555,7 @@
    Uses `bitecho.transport.rpc/select-transport-route` + `reduce-rpc-client` on the
    single-authority `runtime-atom` `:rpc` slice (zero new atoms):
    - `:wire` (default when UDP/DataChannel open): transmits via `(:wire-send! opts)` with 0 HTTP sockets.
-   - `:http` (fallback when wire closed or `:relay-only?`): POSTs JSON to `<http-url>/rpc/v1`.
+   - `:http` (fallback when wire closed or `:relay-only?`): POSTs signed Fressian `:rpc-req` to `<http-url>/relay/v1/send`.
    - `:none`: fails closed immediately with `:no-transport-available`.
    Always settles `[:rpc :pending]` via `:recv-res` and validates responses via `json-map->rpc-res`."
   [runtime-atom req opts cb]
@@ -3653,7 +3653,7 @@
 (defn fetch-directory-descriptor!
   "Fetches and parses a directory descriptor for `nickname` under `domain`.
    BIP-039 Wave C (H1.1 / welcome-01 Friction #4): tries pluggable `send-rpc!`
-   (`:directory-lookup` over `:wire` DataChannel with 0 HTTP sockets or `POST /rpc/v1`)
+   (`:directory-lookup` over `:wire` DataChannel with 0 HTTP sockets or `POST /relay/v1/send`)
    first, falling back to transitional legacy `GET /directory/v1/...` during rolling upgrade."
   [domain nickname opts cb]
   (if-let [custom-fetcher (:directory-fetcher opts)]
@@ -3696,6 +3696,8 @@
                    {:domain net-uri :nickname nickname :name (str net-uri "/" nickname)})
           wire-open? (let [wo (:wire-open? opts)]
                        (if (fn? wo) (boolean (wo)) (boolean wo)))
+          rpc-pubkey (or (:pubkey opts) (get-in opts [:identity :pubkey-hex]) (get-in opts [:identity :pubkey]))
+          rpc-privkey (or (:privkey-bytes opts) (get-in opts [:identity :privkey-bytes]))
           http-rpc-fallback!
           (fn []
             (send-rpc!
@@ -3707,6 +3709,8 @@
              {:wire-open? false
               :http-url (str "https://" dom)
               :relay-only? true
+              :pubkey rpc-pubkey
+              :privkey-bytes rpc-privkey
               :timeout-ms 4000}
              (fn [http-res]
                (let [desc (or (get-in http-res [:data :descriptor])
@@ -3721,6 +3725,8 @@
         :wire-send! (:wire-send! opts)
         :http-url (str "https://" dom)
         :relay-only? (boolean (:relay-only? opts))
+        :pubkey rpc-pubkey
+        :privkey-bytes rpc-privkey
         :timeout-ms 4000}
        (fn [rpc-res]
          (let [desc (or (get-in rpc-res [:data :descriptor])
@@ -3729,7 +3735,7 @@
              (and (:ok? rpc-res) (map? desc) (seq desc))
              (cb desc)
 
-             ;; M1: if :wire failed/timed out, fail over to POST /rpc/v1 before legacy HTTP
+             ;; M1: if :wire failed/timed out, fail over to POST /relay/v1/send before legacy HTTP
              wire-open?
              (http-rpc-fallback!)
 

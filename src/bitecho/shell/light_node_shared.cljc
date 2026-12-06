@@ -526,7 +526,11 @@
                           dom (or (get cmd-map "domain") (:domain cmd-map) "bitecho.org")]
                       (if (and (string? nick) (not (str/blank? nick)))
                         ((:fetch-directory-descriptor! io)
-                         dom nick conn-opts
+                         dom nick
+                         (assoc (or conn-opts {})
+                                :identity identity
+                                :pubkey (or (:pubkey-hex identity) (:pubkey identity))
+                                :privkey-bytes (:privkey-bytes identity))
                          (fn [desc]
                            (after-dir! (cond-> cmd-map desc (assoc "descriptor" desc)))))
                         (after-dir! cmd-map)))
@@ -887,7 +891,11 @@
                               dom (or (get raw-cmd-map "domain") (:domain raw-cmd-map) "bitecho.org")]
                           (if (and (string? nick) (not (str/blank? nick)))
                             ((:fetch-directory-descriptor! io)
-                             dom nick opts
+                             dom nick
+                             (assoc (or opts {})
+                                    :identity identity
+                                    :pubkey (or (:pubkey-hex identity) (:pubkey identity))
+                                    :privkey-bytes (:privkey-bytes identity))
                              (fn [desc]
                                (run-cmd-with-map! (cond-> raw-cmd-map desc (assoc "descriptor" desc)))))
                             (run-cmd-with-map! raw-cmd-map)))

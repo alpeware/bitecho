@@ -3024,7 +3024,7 @@
 
 (defn- build-full-node-rpc-ctx
   "BIP-039 Wave C/D (H1/H2/L3): Unified 13-op RPC handler context shared identically between
-   HTTP `POST /rpc/v1` (`:http`) and UDP/DataChannel wire listeners (`:wire`).
+   HTTP `POST /relay/v1/send` (`:http`) and UDP/DataChannel wire listeners (`:wire`).
    Populates `:current-epoch`, `:trusted-dac-anchors`, and `:revoked-dacs` so cryptographic
    Spend-DAC verification cannot be bypassed live."
   [rt relay-atom state-atom]
