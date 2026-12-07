@@ -185,6 +185,6 @@ Receipts and balances read **different ledgers** — do not present them as the 
 
 ## 11. Known Absences (Don't Debug These)
 
-- **No export/import commands:** `export`, `export-state`, and `import-state` do not exist — they return `unknown-command`. There is currently no supported state export/import path.
+- **No bare `export` verb:** `export` does not exist — it returns `unknown-command`. Use `export-state` and `import-state --state-hex <hex> --sha256 <sha256>` (documented in §6 above) for offline state portability.
 - **Capability resolution requires subnet subscription:** a capability published on a subnet your node is not subscribed to (and synced with) will not resolve. E.g. resolving a capability advertised on `bitecho.org/welcome-01` requires being subscribed to `welcome-01` first (see `connect --subnet` in §2).
 - **`list` shows the head pointer only:** no verb exposes the full BIP-035 delta-chain history behind a pointer; `list` returns the current head, not the chain.

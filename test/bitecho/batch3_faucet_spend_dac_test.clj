@@ -13,6 +13,7 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
+            [bitecho.fressian :as fressian]
             [bitecho.shell.http :as http-shell]
             [clojure.data.json :as json]
             [clojure.string :as str]
@@ -20,7 +21,8 @@
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop])
-  (:import [java.net HttpURLConnection URL]))
+  (:import [com.sun.net.httpserver HttpHandler HttpServer]
+           [java.net HttpURLConnection InetSocketAddress URL]))
 
 (defn- kp->pk-hex
   [kp]
@@ -64,38 +66,38 @@
   prop-faucet-spend-dac-disabled-by-default-fail-closed 30
   (prop/for-all [seed-int gen/small-integer
                  cap-ech (gen/choose 100 50000)]
-    (let [faucet-kp (crypto/generate-keypair (str "b3-dis-faucet-" seed-int))
-          holder-kp (crypto/generate-keypair (str "b3-dis-holder-" seed-int))
-          faucet-pk (kp->pk-hex faucet-kp)
-          holder-pk (kp->pk-hex holder-kp)
-          now-ms 1796608000000
+                (let [faucet-kp (crypto/generate-keypair (str "b3-dis-faucet-" seed-int))
+                      holder-kp (crypto/generate-keypair (str "b3-dis-holder-" seed-int))
+                      faucet-pk (kp->pk-hex faucet-kp)
+                      holder-pk (kp->pk-hex holder-kp)
+                      now-ms 1796608000000
           ;; Default init-faucet-state MUST leave :spend-dac-endpoint-enabled? false
-          st0 (faucet/init-faucet-state
-               {:network-uri "devnet.bitecho.org"
-                :network-genesis-cid "abcd"
-                :faucet-vault-id "v-faucet-1"
-                :treasury-pubkey faucet-pk
-                :treasury-privkey (:private faucet-kp)})
-          ch-res (faucet/issue-faucet-challenge st0 {:network-uri "devnet.bitecho.org"} now-ms)
-          nonce (get-in ch-res [:challenge :nonce])
-          pop-sig (faucet/sign-holder-spend-dac-pop (:private holder-kp) "devnet.bitecho.org" nonce holder-pk)
-          res (faucet/reduce-faucet-spend-dac-issue
-               (:state ch-res)
-               {:nonce nonce
-                :network-uri "devnet.bitecho.org"
-                :holder-pubkey holder-pk
-                :holder-pop-sig pop-sig
-                :invite-code "any-invite"
-                :cap cap-ech
-                :epoch 10}
-               (+ now-ms 1000))]
-      (and (false? (:spend-dac-endpoint-enabled? st0))
-           (false? (:ok? res))
-           (= :faucet-spend-dac-disabled (:error res))
-           (= 1 (get-in res [:state :diagnostics :faucet-spend-dac-disabled]))
-           (some #(and (= :diagnose (:effect %))
-                       (= :faucet-spend-dac-disabled (:reason %)))
-                 (:effects res))))))
+                      st0 (faucet/init-faucet-state
+                           {:network-uri "devnet.bitecho.org"
+                            :network-genesis-cid "abcd"
+                            :faucet-vault-id "v-faucet-1"
+                            :treasury-pubkey faucet-pk
+                            :treasury-privkey (:private faucet-kp)})
+                      ch-res (faucet/issue-faucet-challenge st0 {:network-uri "devnet.bitecho.org"} now-ms)
+                      nonce (get-in ch-res [:challenge :nonce])
+                      pop-sig (faucet/sign-holder-spend-dac-pop (:private holder-kp) "devnet.bitecho.org" nonce holder-pk)
+                      res (faucet/reduce-faucet-spend-dac-issue
+                           (:state ch-res)
+                           {:nonce nonce
+                            :network-uri "devnet.bitecho.org"
+                            :holder-pubkey holder-pk
+                            :holder-pop-sig pop-sig
+                            :invite-code "any-invite"
+                            :cap cap-ech
+                            :epoch 10}
+                           (+ now-ms 1000))]
+                  (and (false? (:spend-dac-endpoint-enabled? st0))
+                       (false? (:ok? res))
+                       (= :faucet-spend-dac-disabled (:error res))
+                       (= 1 (get-in res [:state :diagnostics :faucet-spend-dac-disabled]))
+                       (some #(and (= :diagnose (:effect %))
+                                   (= :faucet-spend-dac-disabled (:reason %)))
+                             (:effects res))))))
 
 (defspec ^{:doc "Lock 3 + BIP-038 §3.5: Invite-authorized holder-bound Spend-DAC issuance verifies holder PoP, hashes invite codes (never storing plaintext), enforces single-use / revocation / expiry / policy bounds, never leaks the faucet signing key, and produces a `:vault-spend-dac-issue` payload accepted directly by `bitecho.circles.vault/issue-vault-spend-dac`."}
   prop-faucet-spend-dac-invite-holder-bound-lifecycle 25
@@ -103,215 +105,230 @@
                  cap-ech (gen/choose 1000 50000)
                  bps (gen/choose 100 500)
                  ttl (gen/choose 10 100)]
-    (let [faucet-kp (crypto/generate-keypair (str "b3-inv-faucet-" seed-int))
-          holder-kp (crypto/generate-keypair (str "b3-inv-holder-" seed-int))
-          other-kp (crypto/generate-keypair (str "b3-inv-other-" seed-int))
-          faucet-pk (kp->pk-hex faucet-kp)
-          holder-pk (kp->pk-hex holder-kp)
-          other-pk (kp->pk-hex other-kp)
-          net-uri "devnet.bitecho.org"
-          gen-cid "deadbeef"
-          vault-id "v-faucet-main"
-          invite-code (str "INVITE-SECRET-" seed-int)
-          revoked-code (str "INVITE-REVOKED-" seed-int)
-          expired-code (str "INVITE-EXPIRED-" seed-int)
-          now-ms 1796608000000
-          cur-ep 100
-          st0 (faucet/init-faucet-state
-               {:network-uri net-uri
-                :network-genesis-cid gen-cid
-                :spend-dac-endpoint-enabled? true
-                :faucet-vault-id vault-id
-                :treasury-pubkey faucet-pk
-                :treasury-privkey (:private faucet-kp)
-                :spend-dac-max-cap-ech 100000
-                :spend-dac-max-per-epoch-bps 500
-                :spend-dac-max-ttl-epochs 720
-                :epoch-spend-dac-cap-ech 1000000})
-          reg1 (faucet/register-faucet-invite st0 {:invite-code invite-code :expires-epoch 500})
-          reg2 (faucet/register-faucet-invite (:state reg1) {:invite-code revoked-code :expires-epoch 500})
-          rev2 (faucet/revoke-faucet-invite (:state reg2) revoked-code)
-          reg3 (faucet/register-faucet-invite (:state rev2) {:invite-code expired-code :expires-epoch 50})
-          st-ready (:state reg3)
+                (let [faucet-kp (crypto/generate-keypair (str "b3-inv-faucet-" seed-int))
+                      holder-kp (crypto/generate-keypair (str "b3-inv-holder-" seed-int))
+                      other-kp (crypto/generate-keypair (str "b3-inv-other-" seed-int))
+                      faucet-pk (kp->pk-hex faucet-kp)
+                      holder-pk (kp->pk-hex holder-kp)
+                      other-pk (kp->pk-hex other-kp)
+                      net-uri "devnet.bitecho.org"
+                      gen-cid "deadbeef"
+                      vault-id "v-faucet-main"
+                      invite-code (str "INVITE-SECRET-" seed-int)
+                      revoked-code (str "INVITE-REVOKED-" seed-int)
+                      expired-code (str "INVITE-EXPIRED-" seed-int)
+                      now-ms 1796608000000
+                      cur-ep 100
+                      st0 (faucet/init-faucet-state
+                           {:network-uri net-uri
+                            :network-genesis-cid gen-cid
+                            :spend-dac-endpoint-enabled? true
+                            :faucet-vault-id vault-id
+                            :treasury-pubkey faucet-pk
+                            :treasury-privkey (:private faucet-kp)
+                            :spend-dac-max-cap-ech 100000
+                            :spend-dac-max-per-epoch-bps 500
+                            :spend-dac-max-ttl-epochs 720
+                            :epoch-spend-dac-cap-ech 1000000})
+                      reg1 (faucet/register-faucet-invite st0 {:invite-code invite-code :expires-epoch 500})
+                      reg2 (faucet/register-faucet-invite (:state reg1) {:invite-code revoked-code :expires-epoch 500})
+                      rev2 (faucet/revoke-faucet-invite (:state reg2) revoked-code)
+                      reg3 (faucet/register-faucet-invite (:state rev2) {:invite-code expired-code :expires-epoch 50})
+                      st-ready (:state reg3)
           ;; Plaintext invite code MUST NOT appear anywhere in serialized faucet state
-          state-str (pr-str (dissoc st-ready :treasury-privkey))
-          no-plaintext-invite? (not (str/includes? state-str invite-code))
+                      state-str (pr-str (dissoc st-ready :treasury-privkey))
+                      no-plaintext-invite? (not (str/includes? state-str invite-code))
 
           ;; 1. Valid holder PoP + valid invite -> issues holder-bound Spend-DAC
-          ch1 (faucet/issue-faucet-challenge st-ready {:network-uri net-uri} now-ms)
-          nonce1 (get-in ch1 [:challenge :nonce])
-          pop1 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce1 holder-pk)
-          res1 (faucet/reduce-faucet-spend-dac-issue
-                (:state ch1)
-                {:nonce nonce1
-                 :network-uri net-uri
-                 :holder-pubkey holder-pk
-                 :holder-pop-sig pop1
-                 :invite-code invite-code
-                 :cap cap-ech
-                 :max-per-epoch-bps bps
-                 :ttl-epochs ttl
-                 :epoch cur-ep}
-                (+ now-ms 500))
+                      ch1 (faucet/issue-faucet-challenge st-ready {:network-uri net-uri} now-ms)
+                      nonce1 (get-in ch1 [:challenge :nonce])
+                      pop1 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce1 holder-pk)
+                      res1 (faucet/reduce-faucet-spend-dac-issue
+                            (:state ch1)
+                            {:nonce nonce1
+                             :network-uri net-uri
+                             :holder-pubkey holder-pk
+                             :holder-pop-sig pop1
+                             :invite-code invite-code
+                             :cap cap-ech
+                             :max-per-epoch-bps bps
+                             :ttl-epochs ttl
+                             :epoch cur-ep}
+                            (+ now-ms 500))
           ;; Consensus vault acceptance test (zero consensus changes required!)
-          vault-state {:network-uri net-uri
-                       :network-genesis-cid gen-cid
-                       :vaults {vault-id {:vault-id vault-id
-                                          :owner-pubkey faucet-pk
-                                          :balance 1000000
-                                          :created-epoch 0
-                                          :frozen? false}}}
-          v-res (when (:ok? res1)
-                  (vault/issue-vault-spend-dac vault-state (:vault-spend-dac-issue-payload res1)))
+                      vault-state {:network-uri net-uri
+                                   :network-genesis-cid gen-cid
+                                   :vaults {vault-id {:vault-id vault-id
+                                                      :payer faucet-pk
+                                                      :status :active
+                                                      :balance 1000000
+                                                      :created-epoch 0}}}
+                      v-res (when (:ok? res1)
+                              (vault/issue-vault-spend-dac vault-state (:vault-spend-dac-issue-payload res1)))
           ;; Signing key MUST NEVER appear in response or effects
-          resp-public (dissoc res1 :state)
-          no-privkey-leak? (not (contains? resp-public :treasury-privkey))
+                      resp-public (dissoc res1 :state)
+                      no-privkey-leak? (not (contains? resp-public :treasury-privkey))
 
           ;; 2. Replay same invite with a fresh challenge -> :invite-already-claimed
-          ch2 (faucet/issue-faucet-challenge (:state res1) {:network-uri net-uri} (+ now-ms 1000))
-          nonce2 (get-in ch2 [:challenge :nonce])
-          pop2 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce2 holder-pk)
-          res-replay (faucet/reduce-faucet-spend-dac-issue
-                      (:state ch2)
-                      {:nonce nonce2 :network-uri net-uri :holder-pubkey holder-pk
-                       :holder-pop-sig pop2 :invite-code invite-code :epoch cur-ep}
-                      (+ now-ms 1200))
+                      ch2 (faucet/issue-faucet-challenge (:state res1) {:network-uri net-uri} (+ now-ms 1000))
+                      nonce2 (get-in ch2 [:challenge :nonce])
+                      pop2 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce2 holder-pk)
+                      res-replay (faucet/reduce-faucet-spend-dac-issue
+                                  (:state ch2)
+                                  {:nonce nonce2 :network-uri net-uri :holder-pubkey holder-pk
+                                   :holder-pop-sig pop2 :invite-code invite-code :epoch cur-ep}
+                                  (+ now-ms 1200))
 
           ;; 3. Pre-claim revoked invite -> :invite-revoked
-          ch3 (faucet/issue-faucet-challenge (:state res-replay) {:network-uri net-uri} (+ now-ms 2000))
-          nonce3 (get-in ch3 [:challenge :nonce])
-          pop3 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce3 holder-pk)
-          res-revoked (faucet/reduce-faucet-spend-dac-issue
-                       (:state ch3)
-                       {:nonce nonce3 :network-uri net-uri :holder-pubkey holder-pk
-                        :holder-pop-sig pop3 :invite-code revoked-code :epoch cur-ep}
-                       (+ now-ms 2200))
+                      ch3 (faucet/issue-faucet-challenge (:state res-replay) {:network-uri net-uri} (+ now-ms 2000))
+                      nonce3 (get-in ch3 [:challenge :nonce])
+                      pop3 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce3 holder-pk)
+                      res-revoked (faucet/reduce-faucet-spend-dac-issue
+                                   (:state ch3)
+                                   {:nonce nonce3 :network-uri net-uri :holder-pubkey holder-pk
+                                    :holder-pop-sig pop3 :invite-code revoked-code :epoch cur-ep}
+                                   (+ now-ms 2200))
 
           ;; 4. Expired invite -> :invite-expired
-          ch4 (faucet/issue-faucet-challenge (:state res-revoked) {:network-uri net-uri} (+ now-ms 3000))
-          nonce4 (get-in ch4 [:challenge :nonce])
-          pop4 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce4 holder-pk)
-          res-expired (faucet/reduce-faucet-spend-dac-issue
-                       (:state ch4)
-                       {:nonce nonce4 :network-uri net-uri :holder-pubkey holder-pk
-                        :holder-pop-sig pop4 :invite-code expired-code :epoch cur-ep}
-                       (+ now-ms 3200))
+                      ch4 (faucet/issue-faucet-challenge (:state res-revoked) {:network-uri net-uri} (+ now-ms 3000))
+                      nonce4 (get-in ch4 [:challenge :nonce])
+                      pop4 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce4 holder-pk)
+                      res-expired (faucet/reduce-faucet-spend-dac-issue
+                                   (:state ch4)
+                                   {:nonce nonce4 :network-uri net-uri :holder-pubkey holder-pk
+                                    :holder-pop-sig pop4 :invite-code expired-code :epoch cur-ep}
+                                   (+ now-ms 3200))
 
           ;; 5. Wrong holder PoP signature (signed by other-kp for holder-pk) -> :invalid-holder-pop
-          ch5 (faucet/issue-faucet-challenge (:state res-expired) {:network-uri net-uri} (+ now-ms 4000))
-          nonce5 (get-in ch5 [:challenge :nonce])
-          bad-pop (faucet/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce5 holder-pk)
-          res-bad-pop (faucet/reduce-faucet-spend-dac-issue
-                       (:state ch5)
-                       {:nonce nonce5 :network-uri net-uri :holder-pubkey holder-pk
-                        :holder-pop-sig bad-pop :invite-code invite-code :epoch cur-ep}
-                       (+ now-ms 4200))
+                      ch5 (faucet/issue-faucet-challenge (:state res-expired) {:network-uri net-uri} (+ now-ms 4000))
+                      nonce5 (get-in ch5 [:challenge :nonce])
+                      bad-pop (faucet/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce5 holder-pk)
+                      res-bad-pop (faucet/reduce-faucet-spend-dac-issue
+                                   (:state ch5)
+                                   {:nonce nonce5 :network-uri net-uri :holder-pubkey holder-pk
+                                    :holder-pop-sig bad-pop :invite-code invite-code :epoch cur-ep}
+                                   (+ now-ms 4200))
 
           ;; 6. Over-policy cap (> 100,000) -> :invalid-spend-dac-cap
-          reg4 (faucet/register-faucet-invite (:state res-bad-pop) {:invite-code (str "INV-CAP-" seed-int) :expires-epoch 500})
-          ch6 (faucet/issue-faucet-challenge (:state reg4) {:network-uri net-uri} (+ now-ms 5000))
-          nonce6 (get-in ch6 [:challenge :nonce])
-          pop6 (faucet/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce6 other-pk)
-          res-over-cap (faucet/reduce-faucet-spend-dac-issue
-                        (:state ch6)
-                        {:nonce nonce6 :network-uri net-uri :holder-pubkey other-pk
-                         :holder-pop-sig pop6 :invite-code (str "INV-CAP-" seed-int)
-                         :cap 100001 :epoch cur-ep}
-                        (+ now-ms 5200))]
-      (and (:ok? reg1)
-           (:ok? rev2)
-           no-plaintext-invite?
-           no-privkey-leak?
-           (:ok? res1)
-           (= holder-pk (:holder res1))
-           (= vault-id (:vault-id res1))
-           (= cap-ech (:cap res1))
-           (= bps (:max-per-epoch-bps res1))
-           (= (+ cur-ep ttl) (:expires-epoch res1))
-           (= :invite (:auth-mode res1))
+                      reg4 (faucet/register-faucet-invite (:state res-bad-pop) {:invite-code (str "INV-CAP-" seed-int) :expires-epoch 500})
+                      ch6 (faucet/issue-faucet-challenge (:state reg4) {:network-uri net-uri} (+ now-ms 5000))
+                      nonce6 (get-in ch6 [:challenge :nonce])
+                      pop6 (faucet/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce6 other-pk)
+                      res-over-cap (faucet/reduce-faucet-spend-dac-issue
+                                    (:state ch6)
+                                    {:nonce nonce6 :network-uri net-uri :holder-pubkey other-pk
+                                     :holder-pop-sig pop6 :invite-code (str "INV-CAP-" seed-int)
+                                     :cap 100001 :epoch cur-ep}
+                                    (+ now-ms 5200))]
+                  (and (:ok? reg1)
+                       (:ok? rev2)
+                       no-plaintext-invite?
+                       no-privkey-leak?
+                       (:ok? res1)
+                       (= holder-pk (:holder res1))
+                       (= vault-id (:vault-id res1))
+                       (= cap-ech (:cap res1))
+                       (= bps (:max-per-epoch-bps res1))
+                       (= (+ cur-ep ttl) (:expires-epoch res1))
+                       (= :invite (:auth-mode res1))
            ;; Consensus vault accepts the faucet-signed :vault-spend-dac-issue payload!
-           (:ok? v-res)
-           (= holder-pk (get-in v-res [:state :vault-spend-dacs (:dac-id res1) :holder-pubkey]))
+                       (:ok? v-res)
+                       (= holder-pk (get-in v-res [:state :vault-spend-dacs (:dac-id res1) :holder-pubkey]))
            ;; Off-chain Spend-DAC voucher verifies cleanly too
-           (true? (spend-dac/verify-spend-dac-signature (:signed-spend-dac res1)))
-           (= holder-pk (get-in res1 [:signed-spend-dac :holder]))
+                       (true? (spend-dac/verify-spend-dac-signature (:signed-spend-dac res1)))
+                       (= holder-pk (get-in res1 [:signed-spend-dac :holder]))
            ;; All fail-closed negative cases
-           (false? (:ok? res-replay)) (= :invite-already-claimed (:error res-replay))
-           (false? (:ok? res-revoked)) (= :invite-revoked (:error res-revoked))
-           (false? (:ok? res-expired)) (= :invite-expired (:error res-expired))
-           (false? (:ok? res-bad-pop)) (= :invalid-holder-pop (:error res-bad-pop))
-           (false? (:ok? res-over-cap)) (= :invalid-spend-dac-cap (:error res-over-cap))))))
+                       (false? (:ok? res-replay)) (= :invite-already-claimed (:error res-replay))
+                       (false? (:ok? res-revoked)) (= :invite-revoked (:error res-revoked))
+                       (false? (:ok? res-expired)) (= :invite-expired (:error res-expired))
+                       (false? (:ok? res-bad-pop)) (= :invalid-holder-pop (:error res-bad-pop))
+                       (false? (:ok? res-over-cap)) (= :invalid-spend-dac-cap (:error res-over-cap))))))
 
 (defspec ^{:doc "Lock 3: Hardware-attestation authorized Spend-DAC issuance verifies WebAuthn attestation, issues holder-bound Spend-DAC + unlinkable nullifier, and deduplicates hardware nullifier fail-closed."}
   prop-faucet-spend-dac-hardware-attestation-and-nullifier-dedup 10
   (prop/for-all [seed-int gen/small-integer]
-    (let [faucet-kp (crypto/generate-keypair (str "b3-hw-faucet-" seed-int))
-          hw-kp (crypto/generate-keypair (str "b3-hw-key-" seed-int))
-          holder-kp (crypto/generate-keypair (str "b3-hw-holder-" seed-int))
-          faucet-pk (kp->pk-hex faucet-kp)
-          hw-pk (kp->pk-hex hw-kp)
-          holder-pk (kp->pk-hex holder-kp)
-          net-uri "devnet.bitecho.org"
-          now-ms 1796608000000
-          ch0 (faucet/issue-faucet-challenge
-               (faucet/init-faucet-state {:network-uri net-uri})
-               {:network-uri net-uri}
-               now-ms)
-          nonce1 (get-in ch0 [:challenge :nonce])
-          att-bundle (faucet/build-valid-webauthn-attestation
-                      {:network-uri net-uri
-                       :nonce nonce1
-                       :claimant-pubkey holder-pk
-                       :claimant-privkey (:private holder-kp)
-                       :hw-pubkey hw-pk
-                       :hw-privkey (:private hw-kp)
-                       :credential-id (str "cred-" seed-int)})
-          st0 (faucet/init-faucet-state
-               {:network-uri net-uri
-                :network-genesis-cid "abcd"
-                :spend-dac-endpoint-enabled? true
-                :faucet-vault-id "v-hw-faucet"
-                :treasury-pubkey faucet-pk
-                :treasury-privkey (:private faucet-kp)
-                :trusted-root-fingerprints #{(:trusted-root-fingerprint att-bundle)}})
-          ch1 (faucet/issue-faucet-challenge st0 {:network-uri net-uri :nonce nonce1} now-ms)
-          pop1 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce1 holder-pk)
-          res1 (faucet/reduce-faucet-spend-dac-issue
-                (:state ch1)
-                {:nonce nonce1
-                 :network-uri net-uri
-                 :holder-pubkey holder-pk
-                 :holder-pop-sig pop1
-                 :attestation (:attestation att-bundle)
-                 :epoch 20}
-                (+ now-ms 500))
+                (let [faucet-kp (crypto/generate-keypair (str "b3-hw-faucet-" seed-int))
+                      hw-kp (crypto/generate-keypair (str "b3-hw-key-" seed-int))
+                      holder-kp (crypto/generate-keypair (str "b3-hw-holder-" seed-int))
+                      faucet-pk (kp->pk-hex faucet-kp)
+                      hw-pk (kp->pk-hex hw-kp)
+                      holder-pk (kp->pk-hex holder-kp)
+                      net-uri "devnet.bitecho.org"
+                      now-ms 1796608000000
+                      ch0 (faucet/issue-faucet-challenge
+                           (faucet/init-faucet-state {:network-uri net-uri})
+                           {:network-uri net-uri}
+                           now-ms)
+                      nonce1 (get-in ch0 [:challenge :nonce])
+                      att-bundle (faucet/build-test-hardware-attestation
+                                  {:network-uri net-uri
+                                   :nonce nonce1
+                                   :claimant-pubkey holder-pk
+                                   :claimant-privkey (:private holder-kp)
+                                   :hw-pubkey hw-pk
+                                   :hw-privkey (:private hw-kp)
+                                   :cred-id (fressian/utf8->bytes (str "cred-" seed-int))})
+                      st0 (faucet/init-faucet-state
+                           {:network-uri net-uri
+                            :network-genesis-cid "abcd"
+                            :spend-dac-endpoint-enabled? true
+                            :faucet-vault-id "v-hw-faucet"
+                            :treasury-pubkey faucet-pk
+                            :treasury-privkey (:private faucet-kp)
+                            :trusted-root-fingerprints #{(:trusted-root-fingerprint att-bundle)}})
+                      ch1 (faucet/issue-faucet-challenge st0 {:network-uri net-uri :nonce nonce1} now-ms)
+                      pop1 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce1 holder-pk)
+                      res1 (faucet/reduce-faucet-spend-dac-issue
+                            (:state ch1)
+                            {:nonce nonce1
+                             :network-uri net-uri
+                             :holder-pubkey holder-pk
+                             :holder-pop-sig pop1
+                             :attestation (:attestation att-bundle)
+                             :epoch 20}
+                            (+ now-ms 500))
           ;; Second attempt with same hardware key (fresh nonce & fresh credential-id) MUST fail closed
-          ch2 (faucet/issue-faucet-challenge (:state res1) {:network-uri net-uri} (+ now-ms 1000))
-          nonce2 (get-in ch2 [:challenge :nonce])
-          att-bundle2 (faucet/build-valid-webauthn-attestation
-                       {:network-uri net-uri
-                        :nonce nonce2
-                        :claimant-pubkey holder-pk
-                        :claimant-privkey (:private holder-kp)
-                        :hw-pubkey hw-pk
-                        :hw-privkey (:private hw-kp)
-                        :credential-id (str "cred-2-" seed-int)})
-          pop2 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce2 holder-pk)
-          res2 (faucet/reduce-faucet-spend-dac-issue
-                (update (:state ch2) :trusted-root-fingerprints conj (:trusted-root-fingerprint att-bundle2))
-                {:nonce nonce2
-                 :network-uri net-uri
-                 :holder-pubkey holder-pk
-                 :holder-pop-sig pop2
-                 :attestation (:attestation att-bundle2)
-                 :epoch 20}
-                (+ now-ms 1500))]
-      (and (:ok? res1)
-           (= :hardware-attestation (:auth-mode res1))
-           (some? (:nullifier-blob res1))
-           (some? (:hardware-nullifier res1))
-           (false? (:ok? res2))
-           (= :faucet-hardware-already-claimed (:error res2))))))
+                      ch2 (faucet/issue-faucet-challenge (:state res1) {:network-uri net-uri} (+ now-ms 1000))
+                      nonce2 (get-in ch2 [:challenge :nonce])
+                      att-bundle2 (faucet/build-test-hardware-attestation
+                                   {:network-uri net-uri
+                                    :nonce nonce2
+                                    :claimant-pubkey holder-pk
+                                    :claimant-privkey (:private holder-kp)
+                                    :hw-pubkey hw-pk
+                                    :hw-privkey (:private hw-kp)
+                                    :cred-id (fressian/utf8->bytes (str "cred-2-" seed-int))})
+                      pop2 (faucet/sign-holder-spend-dac-pop (:private holder-kp) net-uri nonce2 holder-pk)
+                      res2 (faucet/reduce-faucet-spend-dac-issue
+                            (update (:state ch2) :trusted-root-fingerprints conj (:trusted-root-fingerprint att-bundle2))
+                            {:nonce nonce2
+                             :network-uri net-uri
+                             :holder-pubkey holder-pk
+                             :holder-pop-sig pop2
+                             :attestation (:attestation att-bundle2)
+                             :epoch 20}
+                            (+ now-ms 1500))]
+                  (and (:ok? res1)
+                       (= :hardware-attestation (:auth-mode res1))
+                       (some? (:nullifier-blob res1))
+                       (some? (:hardware-nullifier res1))
+                       (false? (:ok? res2))
+                       (= :faucet-hardware-already-claimed (:error res2))))))
+
+(defn- start-test-faucet-http-server
+  [faucet-atom config]
+  (let [srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+        port (.getPort (.getAddress srv))]
+    (.createContext srv "/faucet/v1/"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (let [uri (.getRequestURI ex)
+                              req {:request/method (keyword (.getRequestMethod ex))
+                                   :request/uri {:path (.getPath uri) :query (.getRawQuery uri)}
+                                   :request/remote-ip "127.0.0.1"}]
+                          (http-shell/handle-faucet-endpoint ex req faucet-atom config nil nil)))))
+    (.start srv)
+    {:port port :stop! #(.stop srv 0)}))
 
 (deftest test-faucet-spend-dac-http-shell-disabled-by-default-and-opt-in
   (testing "HTTP POST /faucet/v1/spend-dac is disabled by default (403) and works when opted in (200)"
@@ -320,7 +337,9 @@
           faucet-pk (kp->pk-hex faucet-kp)
           holder-pk (kp->pk-hex holder-kp)
           ;; 1. Default server (faucet spend-dac endpoint disabled by default)
-          srv-disabled (http-shell/start-http-server {:port 0 :network-uri "devnet.bitecho.org"})]
+          srv-disabled (start-test-faucet-http-server
+                        (atom (faucet/init-faucet-state {:network-uri "devnet.bitecho.org"}))
+                        {:network-uri "devnet.bitecho.org"})]
       (try
         (let [base-url (str "http://127.0.0.1:" (:port srv-disabled))
               ch-resp (http-get-json (str base-url "/faucet/v1/challenge"))
@@ -348,9 +367,7 @@
                     :treasury-privkey (:private faucet-kp)})
             f-st1 (:state (faucet/register-faucet-invite f-st0 {:invite-code "LIVE-INVITE-1" :expires-epoch 1000}))
             f-atom (atom f-st1)
-            srv-enabled (http-shell/start-http-server {:port 0
-                                                       :network-uri "devnet.bitecho.org"
-                                                       :faucet-atom f-atom})]
+            srv-enabled (start-test-faucet-http-server f-atom {:network-uri "devnet.bitecho.org"})]
         (try
           (let [base-url (str "http://127.0.0.1:" (:port srv-enabled))
                 ch-resp (http-get-json (str base-url "/faucet/v1/challenge"))

@@ -15,6 +15,7 @@
    - Deterministic injected PRNG (`:rng`) and explicit clock (`now-ms` / `epoch`) for Monte Carlo CRN."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cbor :as cbor]
+            [bitecho.circles.vault :as vault]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
@@ -607,7 +608,18 @@
     :receipts                  (or (:receipts opts) {})
     :blobs                     (or (:blobs opts) {})
     :pointers                  (or (:pointers opts) {})
-    :diagnostics               (or (:diagnostics opts) {})}))
+    :diagnostics               (or (:diagnostics opts) {})
+    ;; BIP-038 §3.5 (Lock 3): Holder-bound Spend-DAC HTTP faucet endpoint (DISABLED by default)
+    :spend-dac-endpoint-enabled? (boolean (:spend-dac-endpoint-enabled? opts))
+    :faucet-vault-id             (:faucet-vault-id opts)
+    :spend-dac-max-cap-ech       (long (or (:spend-dac-max-cap-ech opts) 1000000))
+    :spend-dac-max-per-epoch-bps (long (or (:spend-dac-max-per-epoch-bps opts) 500))
+    :spend-dac-max-ttl-epochs    (long (or (:spend-dac-max-ttl-epochs opts) 720))
+    :epoch-spend-dac-cap-ech     (long (or (:epoch-spend-dac-cap-ech opts) 100000000))
+    :epoch-spend-dac-issued      (or (:epoch-spend-dac-issued opts) {})
+    :invites                     (or (:invites opts) {})
+    :issued-spend-dacs           (or (:issued-spend-dacs opts) {})
+    :spend-dac-seq               (long (or (:spend-dac-seq opts) 0))}))
 
 (defn issue-faucet-challenge
   "Issues a bounded single-use WebAuthn challenge (TTL clamped `<= 300s`, table bounded by
@@ -1210,3 +1222,344 @@
          :voucher-receipt receipt
          :state st'
          :effects []}))))
+
+;; =============================================================================
+;; 4. BIP-038 §3.5 (Lock 3): Holder-Bound Spend-DAC Faucet Endpoint (Sans-IO)
+;; =============================================================================
+
+(defn hash-faucet-invite
+  "Computes the canonical domain-separated SHA-256 hex digest of an off-chain faucet
+   invite code. Plaintext invite codes are NEVER stored in faucet state."
+  [invite-code]
+  (when (and (string? invite-code) (not (str/blank? invite-code)))
+    (str/lower-case
+     (basalt/bytes->hex
+      (crypto/sha256
+       (fressian/encode-canonical ["bitecho-faucet-invite-v1" (str/trim invite-code)]))))))
+
+(defn register-faucet-invite
+  "Registers an off-chain single-use faucet invite strictly by its SHA-256 hash.
+   Plaintext `:invite-code` is hashed and discarded immediately (never persisted)."
+  [state {:keys [invite-code invite-hash expires-epoch max-cap-ech max-per-epoch-bps]}]
+  (let [h (or (when (and (string? invite-hash) (= 64 (count (str/trim invite-hash))))
+                (str/lower-case (str/trim invite-hash)))
+              (hash-faucet-invite invite-code))]
+    (cond
+      (nil? h)
+      {:ok? false
+       :error :invalid-invite-code
+       :state (update-in state [:diagnostics :invalid-invite-code] (fnil inc 0))
+       :effects [{:effect :diagnose :reason :invalid-invite-code :detail "missing-or-blank-invite"}]}
+
+      (and (some? expires-epoch) (not (integer? expires-epoch)))
+      {:ok? false
+       :error :invalid-invite-expiry
+       :state (update-in state [:diagnostics :invalid-invite-expiry] (fnil inc 0))
+       :effects [{:effect :diagnose :reason :invalid-invite-expiry :detail "non-integer-expires-epoch"}]}
+
+      :else
+      (let [rec (cond-> {:invite-hash h
+                         :revoked? false
+                         :claimed? false}
+                  (some? expires-epoch) (assoc :expires-epoch (long expires-epoch))
+                  (some? max-cap-ech) (assoc :max-cap-ech (long max-cap-ech))
+                  (some? max-per-epoch-bps) (assoc :max-per-epoch-bps (long max-per-epoch-bps)))]
+        {:ok? true
+         :invite-hash h
+         :state (assoc-in state [:invites h] rec)
+         :effects []}))))
+
+(defn revoke-faucet-invite
+  "Off-chain pre-claim invite revocation (BIP-038 §1 / §3.5). Accepts either the
+   plaintext invite code (hashed immediately) or its 64-hex `:invite-hash`."
+  [state invite-code-or-hash]
+  (let [trimmed (when (string? invite-code-or-hash) (str/trim invite-code-or-hash))
+        candidate-hash (when trimmed
+                         (if (and (= 64 (count trimmed))
+                                  (contains? (:invites state) (str/lower-case trimmed)))
+                           (str/lower-case trimmed)
+                           (hash-faucet-invite trimmed)))]
+    (if (and candidate-hash (contains? (:invites state) candidate-hash))
+      {:ok? true
+       :invite-hash candidate-hash
+       :state (assoc-in state [:invites candidate-hash :revoked?] true)
+       :effects []}
+      {:ok? false
+       :error :unknown-invite
+       :state (update-in state [:diagnostics :unknown-invite] (fnil inc 0))
+       :effects [{:effect :diagnose :reason :unknown-invite :detail "invite-not-found"}]})))
+
+(defn holder-spend-dac-pop-tuple
+  "Canonical Fressian signing tuple proving caller control of `holder-pubkey` for a
+   single-use faucet challenge `nonce` (BIP-038 §3.5)."
+  [network-uri nonce holder-pubkey]
+  ["bitecho-faucet-spend-dac-pop-v1"
+   (str network-uri)
+   (str nonce)
+   (or (circle/normalize-spki-pubkey holder-pubkey) (str holder-pubkey))])
+
+(defn sign-holder-spend-dac-pop
+  "Signs the canonical holder proof-of-possession tuple with `holder-privkey`."
+  [holder-privkey network-uri nonce holder-pubkey]
+  (str/lower-case
+   (basalt/bytes->hex
+    (crypto/sign-canonical
+     holder-privkey
+     (holder-spend-dac-pop-tuple network-uri nonce holder-pubkey)))))
+
+(defn reduce-faucet-spend-dac-issue
+  "Pure Sans-IO fail-closed reducer for `POST /faucet/v1/spend-dac` (BIP-038 §3.5, Lock 3).
+   - Disabled by default unless `:spend-dac-endpoint-enabled?` is true.
+   - Signing key (`:treasury-privkey`) stays strictly inside faucet state (never leaked).
+   - Issues ONLY holder-bound Spend-DACs (`:vault-spend-dac-issue` consensus payload +
+     signed off-chain `bitecho-spend-dac-v1` voucher) — zero consensus bearer-claim changes.
+   - Requires valid single-use challenge, Ed25519 holder PoP, and either a valid off-chain
+     invite code or valid hardware WebAuthn attestation."
+  ([state req]
+   (reduce-faucet-spend-dac-issue state req (now-timestamp-ms)))
+  ([state req now-ms]
+   (let [fail! (fn [st err reason]
+                 {:ok? false
+                  :error err
+                  :reason reason
+                  :state (update-in st [:diagnostics err] (fnil inc 0))
+                  :effects [{:effect :diagnose :reason err :detail reason}]})
+         nonce (:nonce req)
+         challenge (get-in state [:challenges nonce])
+         net-uri (or (:network-uri req) (:network-uri state) "devnet.bitecho.org")
+         gen-cid (or (:network-genesis-cid state) "")
+         vault-id (:faucet-vault-id state)
+         treasury-pk (circle/normalize-spki-pubkey (:treasury-pubkey state))
+         treasury-sk (:treasury-privkey state)
+         holder-pk (circle/normalize-spki-pubkey (:holder-pubkey req))
+         pop-sig (:holder-pop-sig req)
+         cur-ep (long (or (:epoch req) 0))
+         invite-code (:invite-code req)
+         attestation (:attestation req)
+         supplied-cred-hash (when (and (string? (:credential-id-hash req))
+                                       (not (str/blank? (:credential-id-hash req))))
+                              (str/lower-case (str/trim (:credential-id-hash req))))]
+     (cond
+       (not (true? (:spend-dac-endpoint-enabled? state)))
+       (fail! state :faucet-spend-dac-disabled "faucet-spend-dac-endpoint-disabled-by-default")
+
+       (or (not (string? vault-id)) (str/blank? vault-id) (nil? treasury-pk) (nil? treasury-sk))
+       (fail! state :faucet-not-configured "missing-faucet-vault-or-signing-key")
+
+       (or (nil? challenge)
+           (and (:network-uri challenge)
+                (not= net-uri (:network-uri challenge))))
+       (fail! state :faucet-claim-rejected "invalid-challenge")
+
+       (> (long now-ms) (long (:expires-at challenge)))
+       (fail! (update state :challenges dissoc nonce) :faucet-challenge-expired "challenge-expired")
+
+       (not (valid-claimant-pubkey? holder-pk))
+       (fail! (update state :challenges dissoc nonce) :invalid-holder-pubkey "invalid-holder-pubkey")
+
+       (or (not (string? pop-sig))
+           (str/blank? pop-sig)
+           (not (crypto/verify-with-fallback
+                 holder-pk
+                 (holder-spend-dac-pop-tuple net-uri nonce holder-pk)
+                 pop-sig)))
+       (fail! (update state :challenges dissoc nonce) :invalid-holder-pop "invalid-holder-pop-signature")
+
+       :else
+       (let [st-consumed (update state :challenges dissoc nonce)
+             auth-res
+             (cond
+               (and (string? invite-code) (not (str/blank? invite-code)))
+               (let [ih (hash-faucet-invite invite-code)
+                     inv (get-in st-consumed [:invites ih])]
+                 (cond
+                   (nil? inv)
+                   {:ok? false :error :invalid-invite-code :reason "unknown-invite-code"}
+
+                   (:revoked? inv)
+                   {:ok? false :error :invite-revoked :reason "invite-revoked"}
+
+                   (:claimed? inv)
+                   {:ok? false :error :invite-already-claimed :reason "invite-already-claimed"}
+
+                   (and (some? (:expires-epoch inv)) (> cur-ep (long (:expires-epoch inv))))
+                   {:ok? false :error :invite-expired :reason "invite-expired"}
+
+                   :else
+                   {:ok? true
+                    :auth-mode :invite
+                    :invite-hash ih
+                    :invite inv}))
+
+               (map? attestation)
+               (let [att (verify-hardware-attestation
+                          (:attestation-roots st-consumed)
+                          (:trusted-root-fingerprints st-consumed)
+                          {:attestation attestation
+                           :network-uri net-uri
+                           :nonce nonce
+                           :claimant-pubkey holder-pk
+                           :cred-hash supplied-cred-hash})]
+                 (cond
+                   (not (:ok? att))
+                   {:ok? false :error (:error att) :reason (:reason att)}
+
+                   (or (contains? (:claimed-credentials st-consumed) (:credential-id-hash att))
+                       (contains? (:receipts st-consumed) (:credential-id-hash att)))
+                   {:ok? false :error :faucet-credential-already-claimed :reason "credential-already-claimed"}
+
+                   (contains? (:claimed-hw-nullifiers st-consumed) (:hardware-nullifier att))
+                   {:ok? false :error :faucet-hardware-already-claimed :reason "hardware-nullifier-already-claimed"}
+
+                   :else
+                   {:ok? true
+                    :auth-mode :hardware-attestation
+                    :credential-id-hash (:credential-id-hash att)
+                    :hardware-nullifier (:hardware-nullifier att)}))
+
+               :else
+               {:ok? false :error :missing-faucet-authorization :reason "invite-or-hardware-attestation-required"})]
+         (if-not (:ok? auth-res)
+           (fail! st-consumed (:error auth-res) (:reason auth-res))
+           (let [policy-max-cap (long (or (:spend-dac-max-cap-ech st-consumed) 1000000))
+                 eff-max-cap (if-let [ic (get-in auth-res [:invite :max-cap-ech])]
+                               (min policy-max-cap (long ic))
+                               policy-max-cap)
+                 policy-max-bps (long (or (:spend-dac-max-per-epoch-bps st-consumed) 500))
+                 eff-max-bps (if-let [ib (get-in auth-res [:invite :max-per-epoch-bps])]
+                               (min policy-max-bps (long ib))
+                               policy-max-bps)
+                 max-ttl (long (or (:spend-dac-max-ttl-epochs st-consumed) 720))
+                 req-cap (:cap req)
+                 req-bps (:max-per-epoch-bps req)
+                 req-ttl (:ttl-epochs req)
+                 cap (if (some? req-cap) (long req-cap) eff-max-cap)
+                 bps (if (some? req-bps) (long req-bps) eff-max-bps)
+                 ttl (if (some? req-ttl) (long req-ttl) max-ttl)
+                 epoch-cap (long (or (:epoch-spend-dac-cap-ech st-consumed) 100000000))
+                 epoch-used (long (get-in st-consumed [:epoch-spend-dac-issued cur-ep] 0))]
+             (cond
+               (or (<= cap 0) (> cap eff-max-cap))
+               (fail! st-consumed :invalid-spend-dac-cap "cap-out-of-policy-bounds")
+
+               (or (<= bps 0) (> bps eff-max-bps) (> bps 10000))
+               (fail! st-consumed :invalid-max-per-epoch-bps "max-per-epoch-bps-out-of-policy-bounds")
+
+               (or (<= ttl 0) (> ttl max-ttl))
+               (fail! st-consumed :invalid-ttl-epochs "ttl-epochs-out-of-policy-bounds")
+
+               (> (+ epoch-used cap) epoch-cap)
+               (fail! st-consumed :faucet-epoch-cap-exceeded "epoch-spend-dac-cap-exceeded")
+
+               :else
+               (let [next-seq (inc (long (or (:spend-dac-seq st-consumed) 0)))
+                     exp-ep (+ cur-ep ttl)
+                     dac-id (str "vdac-faucet-"
+                                 (subs (str/lower-case
+                                        (basalt/bytes->hex
+                                         (crypto/sha256
+                                          (fressian/encode-canonical
+                                           ["bitecho-faucet-vdac-id-v1" net-uri vault-id holder-pk next-seq]))))
+                                       0 16))
+                     tuple (vault/dac-issue-signing-tuple
+                            {:network-uri net-uri
+                             :network-genesis-cid gen-cid
+                             :dac-id dac-id
+                             :vault-id vault-id
+                             :holder-pubkey holder-pk
+                             :max-per-epoch-bps bps
+                             :issued-epoch cur-ep
+                             :expires-epoch exp-ep})
+                     sig-hex (str/lower-case (basalt/bytes->hex (crypto/sign-canonical treasury-sk tuple)))
+                     vault-payload {:type :vault-spend-dac-issue
+                                    :dac-id dac-id
+                                    :vault-id vault-id
+                                    :holder-pubkey holder-pk
+                                    :max-per-epoch-bps bps
+                                    :issued-epoch cur-ep
+                                    :expires-epoch exp-ep
+                                    :signer-pubkey treasury-pk
+                                    :signature sig-hex
+                                    :receipt-id (str "vdac-issue:" vault-id ":" dac-id)}
+                     eff-allowed-ops (or (:allowed-ops st-consumed) spend-dac/default-faucet-allowed-ops)
+                     signed-dac (spend-dac/issue-spend-dac
+                                 treasury-pk
+                                 treasury-sk
+                                 {:dac-id dac-id
+                                  :holder holder-pk
+                                  :cap cap
+                                  :issued-epoch cur-ep
+                                  :expires-epoch exp-ep
+                                  :allowed-ops eff-allowed-ops})
+                     hw-nullifier (:hardware-nullifier auth-res)
+                     cred-hash (:credential-id-hash auth-res)
+                     nullifier-path (when hw-nullifier (str "faucet/" net-uri "/nullifiers/" hw-nullifier))
+                     nullifier-record (when hw-nullifier
+                                        {:bitecho/type :faucet/hardware-nullifier
+                                         :hardware-nullifier hw-nullifier
+                                         :claimed-at (long now-ms)
+                                         :epoch cur-ep
+                                         :network-uri net-uri
+                                         :nullifier-path nullifier-path})
+                     nullifier-blob (when nullifier-record
+                                      (data/make-blob (fressian/utf8->bytes (pr-str nullifier-record)) "application/edn"))
+                     nullifier-cid (when nullifier-blob (:blob/cid nullifier-blob))
+                     nullifier-ptr (when nullifier-cid
+                                     (data/sign-pointer
+                                      treasury-sk
+                                      {:pointer/authority treasury-pk
+                                       :pointer/subnet net-uri
+                                       :pointer/path nullifier-path
+                                       :pointer/seq 1
+                                       :pointer/leader-term 1
+                                       :pointer/target nullifier-cid
+                                       :pointer/proof {:proof/type :self}}))
+                     issued-meta {:dac-id dac-id
+                                  :vault-id vault-id
+                                  :issuer treasury-pk
+                                  :holder holder-pk
+                                  :cap cap
+                                  :max-per-epoch-bps bps
+                                  :issued-epoch cur-ep
+                                  :expires-epoch exp-ep
+                                  :auth-mode (:auth-mode auth-res)
+                                  :issued-at (long now-ms)}
+                     st' (cond-> (-> st-consumed
+                                     (assoc :spend-dac-seq next-seq)
+                                     (update-in [:epoch-spend-dac-issued cur-ep] (fnil + 0) cap)
+                                     (assoc-in [:issued-spend-dacs dac-id] issued-meta))
+                           (= :invite (:auth-mode auth-res))
+                           (assoc-in [:invites (:invite-hash auth-res) :claimed?] true)
+
+                           cred-hash
+                           (update :claimed-credentials (fnil conj #{}) cred-hash)
+
+                           hw-nullifier
+                           (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
+
+                           nullifier-blob
+                           (assoc-in [:blobs nullifier-cid] nullifier-blob)
+
+                           nullifier-ptr
+                           (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr))]
+                 (cond-> {:ok? true
+                          :dac-id dac-id
+                          :vault-id vault-id
+                          :issuer treasury-pk
+                          :holder holder-pk
+                          :cap cap
+                          :max-per-epoch-bps bps
+                          :issued-epoch cur-ep
+                          :expires-epoch exp-ep
+                          :auth-mode (:auth-mode auth-res)
+                          :vault-spend-dac-issue-payload vault-payload
+                          :signed-spend-dac signed-dac
+                          :effects [{:effect :submit-vault-spend-dac-issue
+                                     :payload vault-payload}]
+                          :state st'}
+                   hw-nullifier (assoc :hardware-nullifier hw-nullifier
+                                       :nullifier-path nullifier-path
+                                       :nullifier-cid nullifier-cid
+                                       :nullifier-record nullifier-record
+                                       :nullifier-blob nullifier-blob)
+                   nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)))))))))))

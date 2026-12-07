@@ -3371,6 +3371,79 @@
                                          (:signed-transfer claim-res)
                                          (assoc :signed_transfer (:signed-transfer claim-res)))))))))))
 
+      (= clean-path "/faucet/v1/spend-dac")
+      (if (not= method "POST")
+        (send-json! res 405 {:ok false :error "method-not-allowed"})
+        (read-req-body-bounded!
+         req 65536
+         (fn [body-buf exceeded?]
+           (if exceeded?
+             (send-json! res 413 {:ok false :error "payload-too-large"})
+             (let [body-json (when (and body-buf (pos? (.-length body-buf)))
+                               (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
+                   raw-att (get body-json "attestation")
+                   attestation (when (map? raw-att)
+                                 {:attestation-object-hex (or (get raw-att "attestation_object_hex")
+                                                              (get raw-att "attestation-object-hex")
+                                                              (get raw-att "attestationObject"))
+                                  :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
+                                                            (get raw-att "client-data-hash-hex")
+                                                            (get raw-att "clientDataHash"))
+                                  :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
+                                  :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
+                                  :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
+                                  :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))})
+                   sd-req (cond-> {:nonce (get body-json "nonce")
+                                   :network-uri (or (get body-json "network_uri") (:network-uri config) "devnet.bitecho.org")
+                                   :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
+                                   :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
+                                   :epoch (current-finalized-epoch rt)}
+                            (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
+                            (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
+                            (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
+                            (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
+                            (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
+                            attestation (assoc :attestation attestation))
+                   res-box (atom nil)
+                   _ (swap! faucet-atom
+                            (fn [st]
+                              (let [r (faucet/reduce-faucet-spend-dac-issue st sd-req now-ms)]
+                                (reset! res-box r)
+                                (:state r))))
+                   sd-res @res-box]
+               (if-not (:ok? sd-res)
+                 (send-json! res (if (= :faucet-spend-dac-disabled (:error sd-res)) 403 400)
+                             {:ok false
+                              :error (name (or (:error sd-res) :faucet-spend-dac-rejected))
+                              :reason (:reason sd-res)})
+                 (do
+                   (when (and (:nullifier-blob sd-res) (:nullifier-pointer sd-res))
+                     (submit-subnet-event! rt {:type :put-blob
+                                               :blob (:nullifier-blob sd-res)
+                                               :sender (:default-sender rt)
+                                               :now-ms now-ms})
+                     (submit-subnet-event! rt {:type :publish-pointer
+                                               :pointer (:nullifier-pointer sd-res)
+                                               :sender (:default-sender rt)
+                                               :now-ms now-ms}))
+                   (send-json! res 200
+                               (cond-> {:ok true
+                                        :dac_id (:dac-id sd-res)
+                                        :vault_id (:vault-id sd-res)
+                                        :issuer (:issuer sd-res)
+                                        :holder (:holder sd-res)
+                                        :cap (:cap sd-res)
+                                        :max_per_epoch_bps (:max-per-epoch-bps sd-res)
+                                        :issued_epoch (:issued-epoch sd-res)
+                                        :expires_epoch (:expires-epoch sd-res)
+                                        :auth_mode (name (or (:auth-mode sd-res) :invite))
+                                        :vault_spend_dac_issue_payload (:vault-spend-dac-issue-payload sd-res)
+                                        :signed_spend_dac (:signed-spend-dac sd-res)}
+                                 (:nullifier-path sd-res)
+                                 (assoc :nullifier_path (:nullifier-path sd-res)
+                                        :nullifier_cid (:nullifier-cid sd-res)
+                                        :hardware_nullifier (:hardware-nullifier sd-res)))))))))))
+
       :else
       (send-json! res 404 {:ok false :error "not-found" :path clean-path}))))
 

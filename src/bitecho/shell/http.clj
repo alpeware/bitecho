@@ -2357,6 +2357,103 @@
                                                       (:signed-transfer claim-res)
                                                       (assoc "signed_transfer" (:signed-transfer claim-res))))})))))))
 
+        (= clean-path "/faucet/v1/spend-dac")
+        (if-not (= method :POST)
+          (send-response exchange
+                         {:response/status 405
+                          :response/headers {"Allow" "POST" "Content-Type" "application/json; charset=utf-8"}
+                          :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+          (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
+                                              (read-body-bounded is 65536))]
+            (if body-exceeded?
+              (send-response exchange
+                             {:response/status 413
+                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                              :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
+              (let [body-json (try
+                                (when (and body-bytes (pos? (alength ^bytes body-bytes)))
+                                  (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8)))
+                                (catch Exception _ nil))
+                    raw-att (get body-json "attestation")
+                    attestation (when (map? raw-att)
+                                  {:attestation-object-hex (or (get raw-att "attestation_object_hex")
+                                                               (get raw-att "attestation-object-hex")
+                                                               (get raw-att "attestationObject"))
+                                   :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
+                                                             (get raw-att "client-data-hash-hex")
+                                                             (get raw-att "clientDataHash"))
+                                   :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
+                                   :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
+                                   :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
+                                   :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))})
+                    cur-epoch (long (or (when (and target-rt (:subnet-atom target-rt))
+                                          (get-in @(:subnet-atom target-rt) [:chain :finalized-epoch]))
+                                        (get body-json "epoch")
+                                        0))
+                    sd-req (cond-> {:nonce (get body-json "nonce")
+                                    :network-uri (or (get body-json "network_uri") (:network-uri config) "devnet.bitecho.org")
+                                    :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
+                                    :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
+                                    :epoch cur-epoch}
+                             (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
+                             (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
+                             (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
+                             (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
+                             (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
+                             attestation (assoc :attestation attestation))
+                    res-box (atom nil)
+                    _ (swap! faucet-atom
+                             (fn [st]
+                               (let [res (faucet/reduce-faucet-spend-dac-issue st sd-req now-ms)]
+                                 (reset! res-box res)
+                                 (:state res))))
+                    sd-res @res-box]
+                (if-not (:ok? sd-res)
+                  (send-response exchange
+                                 {:response/status (if (= :faucet-spend-dac-disabled (:error sd-res)) 403 400)
+                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                  :response/body (json/write-str {"ok" false
+                                                                  "error" (name (or (:error sd-res) :faucet-spend-dac-rejected))
+                                                                  "reason" (:reason sd-res)})})
+                  (do
+                    (when (and target-rt (:subnet-atom target-rt) (:nullifier-blob sd-res))
+                      (try
+                        (swap! (:subnet-atom target-rt)
+                               (fn [inst]
+                                 (let [nb (:nullifier-blob sd-res)
+                                       nptr (:nullifier-pointer sd-res)
+                                       bs (or (get-in inst [:data :blobs])
+                                              (:blob-store inst)
+                                              (data/init-blob-store))
+                                       bs' (-> (:store (data/put-blob bs nb now-ms))
+                                               (data/pin-blob (:blob/cid nb)))]
+                                   (cond-> (-> inst
+                                               (assoc-in [:data :blobs] bs')
+                                               (assoc :blob-store bs'))
+                                     nptr (-> (assoc-in [:data :pointers [(:pointer/subnet nptr) (:pointer/path nptr)]] nptr)
+                                              (assoc-in [:pointers [(:pointer/path nptr)]] nptr))))))
+                        (catch Exception _ nil)))
+                    (send-response exchange
+                                   {:response/status 200
+                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                    :response/body (json/write-str
+                                                    (cond-> {"ok" true
+                                                             "dac_id" (:dac-id sd-res)
+                                                             "vault_id" (:vault-id sd-res)
+                                                             "issuer" (:issuer sd-res)
+                                                             "holder" (:holder sd-res)
+                                                             "cap" (:cap sd-res)
+                                                             "max_per_epoch_bps" (:max-per-epoch-bps sd-res)
+                                                             "issued_epoch" (:issued-epoch sd-res)
+                                                             "expires_epoch" (:expires-epoch sd-res)
+                                                             "auth_mode" (name (or (:auth-mode sd-res) :invite))
+                                                             "vault_spend_dac_issue_payload" (:vault-spend-dac-issue-payload sd-res)
+                                                             "signed_spend_dac" (:signed-spend-dac sd-res)}
+                                                      (:nullifier-path sd-res)
+                                                      (assoc "nullifier_path" (:nullifier-path sd-res)
+                                                             "nullifier_cid" (:nullifier-cid sd-res)
+                                                             "hardware_nullifier" (:hardware-nullifier sd-res))))})))))))
+
         :else
         (send-response exchange
                        {:response/status 404
