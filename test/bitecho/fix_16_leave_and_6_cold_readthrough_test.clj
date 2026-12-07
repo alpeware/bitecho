@@ -9,6 +9,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as ln]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -125,3 +126,61 @@
       (is (= cid (get-in get-cid-res [:response "cid"])))
       (is (false? (:ok? h-bad)))
       (is (= :remote-blob-cid-mismatch (:error h-bad))))))
+
+(deftest hydrate-light-state-after-decode-coerces-subscribed-subnets-test
+  (testing "#16: hydrate-light-state-after-decode coerces legacy vector :subscribed-subnets to a set"
+    (let [n (make-node "decode-sub-vec")
+          st-vec (assoc (:state n) :subscribed-subnets ["bitecho.org/dev" "global" "bitecho.org/dev"])
+          hydrated (ln/hydrate-light-state-after-decode st-vec)]
+      (is (set? (:subscribed-subnets hydrated)))
+      (is (= #{"bitecho.org/dev" "global"} (:subscribed-subnets hydrated))))))
+
+(deftest serve-line-cold-artifact-readthrough-and-async-relay-honesty-test
+  (let [n (make-node "serve-line-test" {:subnet-id "devnet.bitecho.org"
+                                        :subscribed-subnets #{"devnet.bitecho.org" "bitecho.org/welcome-01"}})
+        ident {:pubkey (:pubkey n) :privkey-bytes (:privkey n)}
+        base-io {:emit! (fn [_] nil)
+                 :parse-json (fn [_] nil)
+                 :resolve-relay-url (fn [_ _] "https://ns1.bitecho.org")
+                 :enrich-artifact-cmd-map (fn [_ m _] m)
+                 :maybe-write-artifact-out-file! (fn [_ _ _ _] {:applied? false})
+                 :connection-live? (fn [_ _] true)
+                 :sync-conn-diagnostics! (fn [_ _] nil)
+                 :save-state-async! (fn [_ _] nil)
+                 :apply-conn-event! (fn [_ _ _] nil)
+                 :mirror-to-relay! (fn [_ _ _ _ cb] (cb false))}]
+    (testing "#6: handle-serve-line! triggers :hydrate-pointer-readthrough! for cold artifact-list and artifact-get"
+      (let [calls (atom [])
+            state-atom (atom (:state n))
+            conn-atom (atom {:phase :connected :generation 1})
+            io (assoc base-io
+                      :hydrate-pointer-readthrough!
+                      (fn [sa verb cmd-m _rurls on-done]
+                        (let [plan (ln/plan-pointer-readthrough @sa verb cmd-m)]
+                          (swap! calls conj [(:kind plan) (:subnet plan) (:path plan) (:cid plan)]))
+                        (on-done @sa)))
+            ctx {:state-atom state-atom :conn-atom conn-atom :identity ident :bootstrap {} :conn-opts {}}
+            fake-cid (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes "cold-blob"))))]
+        (ln-shared/handle-serve-line! {"cmd" "artifact-list" "subnet_id" "bitecho.org/dev" "prefix" "bip/"} ctx io)
+        (ln-shared/handle-serve-line! {"cmd" "artifact-get" "subnet_id" "bitecho.org/dev" "path" "bip/BIP-033.md"} ctx io)
+        (ln-shared/handle-serve-line! {"cmd" "artifact-get" "cid" fake-cid} ctx io)
+        (is (= [[:artifact-list "bitecho.org/dev" nil nil]
+                [:artifact-path "bitecho.org/dev" "bip/BIP-033.md" nil]
+                [:artifact-cid "devnet.bitecho.org" nil fake-cid]]
+               @calls))))
+
+    (testing "#6: handle-serve-line! does NOT return optimistic ok:true when async :http-relay send fails with not-found"
+      (let [state-atom (atom (:state n))
+            conn-atom (atom {:phase :connected :generation 1 :transport :http-relay :send-fn (fn [_] true)})
+            emitted (atom [])
+            io (assoc base-io
+                      :emit! #(swap! emitted conj %)
+                      :send-all-envelopes-async! (fn [_conn _envs cb] (cb false))
+                      :connect-validators! (fn [_id _bs _opts cb] (cb {:ok? false :error "not-found"})))
+            ctx {:state-atom state-atom :conn-atom conn-atom :identity ident :bootstrap {} :conn-opts {}}
+            resp (ln-shared/handle-serve-line!
+                  {"cmd" "send" "subnet_id" "bitecho.org/welcome-01" "burn" 0 "text" "hello welcome"}
+                  ctx io)]
+        (is (false? (get resp "ok")) (pr-str resp))
+        (is (not (true? (get resp "mesh_submitted"))) (pr-str resp))
+        (is (= resp (last @emitted)))))))
