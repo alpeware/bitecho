@@ -7777,6 +7777,18 @@
       :else
       nil)))
 
+(defn- artifact-put-pointer-proof
+  "Constructs the `:pointer/proof` map for `artifact-put` (both 2-phase `prepare-artifact-put`
+   and local `exec-artifact-put`). When publishing an `anchor/*` path and a verified `:dac`
+   is attached to `state`, embeds `:dac` in `:pointer/proof` (Lock 1 / #15 Gap 2)."
+  [state path]
+  (let [norm-path (str/replace (str/trim path) #"^/+" "")
+        anchor-dac (when (and (str/starts-with? norm-path "anchor/")
+                              (map? (:dac state)))
+                     (:dac state))]
+    (cond-> {:proof/type :self}
+      anchor-dac (assoc :dac anchor-dac))))
+
 (defn prepare-artifact-put
   "BIP-026 S4.2 (B10): Phase 1 of 2-phase fail-closed `artifact-put`.
    Validates path, payload, sequence monotonicity, and burn sufficiency WITHOUT mutating
@@ -7850,7 +7862,7 @@
                                           :pointer/seq seq-num
                                           :pointer/leader-term 1
                                           :pointer/target cid
-                                          :pointer/proof {:proof/type :self}
+                                          :pointer/proof (artifact-put-pointer-proof state path)
                                           :pointer/timestamp ts}
                                    (seq replicas) (assoc :pointer/replicas replicas))
                     ptr (cond-> (assoc (data/sign-pointer eff-priv unsigned-ptr) :pointer/timestamp ts)
@@ -8016,19 +8028,13 @@
                                 "diagnose" diag}
                      :net-envelopes []
                      :stdout-events []})
-                  (let [norm-path (str/replace (str/trim path) #"^/+" "")
-                        anchor-dac (when (and (str/starts-with? norm-path "anchor/")
-                                              (map? (:dac st-after-burn)))
-                                     (:dac st-after-burn))
-                        proof (cond-> {:proof/type :self}
-                                anchor-dac (assoc :dac anchor-dac))
-                        unsigned-ptr (cond-> {:pointer/subnet subnet
+                  (let [unsigned-ptr (cond-> {:pointer/subnet subnet
                                               :pointer/path path
                                               :pointer/authority eff-pub
                                               :pointer/seq seq-num
                                               :pointer/leader-term 1
                                               :pointer/target cid
-                                              :pointer/proof proof
+                                              :pointer/proof (artifact-put-pointer-proof st-after-burn path)
                                               :pointer/timestamp ts}
                                        (seq replicas) (assoc :pointer/replicas replicas))
                         ptr (cond-> (assoc (data/sign-pointer eff-priv unsigned-ptr) :pointer/timestamp ts)

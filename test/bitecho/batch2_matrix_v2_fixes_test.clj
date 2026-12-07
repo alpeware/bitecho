@@ -384,9 +384,38 @@
                                         "path" "plans/non-anchor.txt"
                                         "text" "hello"}
                                        (:privkey holder))
-          other-ptr (get-in (:state put-other) [:pointers ["bitecho.org/dev" "plans/non-anchor.txt"]])]
+          other-ptr (get-in (:state put-other) [:pointers ["bitecho.org/dev" "plans/non-anchor.txt"]])
+          ;; Axiom H1: 2-phase networked path (`prepare-artifact-put` -> `commit-artifact-put-outcome`)
+          prep-anchor (ln/prepare-artifact-put (:state att-res)
+                                               {"cmd" "artifact-put"
+                                                "subnet_id" "bitecho.org/infra"
+                                                "path" "anchor/bitecho.org/lab-01/probe-2phase"
+                                                "text" "{:anchor 2}"}
+                                               (:privkey holder)
+                                               "bitecho.org/infra")
+          prep-anchor-ptr (get-in prep-anchor [:publish-intent :pointer])
+          commit-anchor (ln/commit-artifact-put-outcome (:state prep-anchor)
+                                                        (:publish-intent prep-anchor)
+                                                        {:ok? true :confirmed-replicas ["https://ns1.bitecho.org"]})
+          committed-ptr (get-in (:state commit-anchor) [:artifact-pointers ["bitecho.org/infra" "anchor/bitecho.org/lab-01/probe-2phase"]])
+          prep-other (ln/prepare-artifact-put (:state att-res)
+                                              {"cmd" "artifact-put"
+                                               "subnet_id" "bitecho.org/dev"
+                                               "path" "plans/non-anchor-2phase.txt"
+                                               "text" "hello"}
+                                              (:privkey holder)
+                                              "bitecho.org/dev")
+          prep-other-ptr (get-in prep-other [:publish-intent :pointer])]
       (is (true? (get-in att-res [:response "ok"])))
       (is (true? (get-in put-anchor [:response "ok"])))
       (is (some? (get-in anchor-ptr [:pointer/proof :dac])))
       (is (= dac-id (get-in anchor-ptr [:pointer/proof :dac :dac-id])))
-      (is (nil? (get-in other-ptr [:pointer/proof :dac]))))))
+      (is (nil? (get-in other-ptr [:pointer/proof :dac])))
+      ;; 2-phase networked assertions (Axiom H1)
+      (is (true? (:ok? prep-anchor)))
+      (is (some? (get-in prep-anchor-ptr [:pointer/proof :dac])))
+      (is (= dac-id (get-in prep-anchor-ptr [:pointer/proof :dac :dac-id])))
+      (is (true? (get-in commit-anchor [:response "ok"])))
+      (is (= dac-id (get-in committed-ptr [:pointer/proof :dac :dac-id])))
+      (is (true? (:ok? prep-other)))
+      (is (nil? (get-in prep-other-ptr [:pointer/proof :dac]))))))
