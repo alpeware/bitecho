@@ -419,3 +419,52 @@
       (is (= dac-id (get-in committed-ptr [:pointer/proof :dac :dac-id])))
       (is (true? (:ok? prep-other)))
       (is (nil? (get-in prep-other-ptr [:pointer/proof :dac]))))))
+
+;; ---------------------------------------------------------------------------
+;; #15 M1 (Axiom seq 1475 / Lumen seq 184): Canonical `dac_id` Parity & Error Separation
+;; ---------------------------------------------------------------------------
+
+(defspec ^{:doc "#15 M1: `data/verify-anchor-dac` and `ln/verify-dac` enforce identical canonical `sha256(\"bitecho-dac-v1|...\")` `dac_id`, and `ln/verify-dac` separates `invalid-dac-id` from `invalid-dac-signature`."}
+  prop-dac-id-canonical-parity-and-error-separation 30
+  (prop/for-all [seed-int gen/small-integer]
+                (let [anchor-kp (crypto/generate-keypair (str "m1-anchor-" seed-int))
+                      agent-kp (crypto/generate-keypair (str "m1-agent-" seed-int))
+                      anchor-pk (str/lower-case (fressian/bytes->hex (:public anchor-kp)))
+                      agent-pk (str/lower-case (fressian/bytes->hex (:public agent-kp)))
+                      valid-dac (ln/create-dac (:private anchor-kp)
+                                               {:anchor-pubkey anchor-pk
+                                                :agent-pubkey agent-pk
+                                                :issued-epoch 1
+                                                :expires-epoch 500
+                                                :max-spend-per-epoch 0
+                                                :scopes ["anchor"]})
+                      expected-id (data/canonical-dac-id valid-dac)
+                      bad-id-dac (assoc valid-dac :dac-id "custom-non-canonical-dac-id")
+                      bad-sig-dac (assoc valid-dac :signature (apply str (repeat 128 "0")))
+                      ln-valid (ln/verify-dac valid-dac {:trusted-anchors #{anchor-pk}
+                                                         :expected-agent-pubkey agent-pk
+                                                         :current-epoch 10
+                                                         :required-scope "anchor"})
+                      ln-bad-id (ln/verify-dac bad-id-dac {:trusted-anchors #{anchor-pk}
+                                                           :expected-agent-pubkey agent-pk
+                                                           :current-epoch 10
+                                                           :required-scope "anchor"})
+                      ln-bad-sig (ln/verify-dac bad-sig-dac {:trusted-anchors #{anchor-pk}
+                                                             :expected-agent-pubkey agent-pk
+                                                             :current-epoch 10
+                                                             :required-scope "anchor"})
+                      data-valid (data/verify-anchor-dac valid-dac agent-pk #{anchor-pk} 10 #{})
+                      data-bad-id (data/verify-anchor-dac bad-id-dac agent-pk #{anchor-pk} 10 #{})
+                      data-bad-sig (data/verify-anchor-dac bad-sig-dac agent-pk #{anchor-pk} 10 #{})]
+                  (and (= expected-id (:dac-id valid-dac))
+                       (true? (:ok? ln-valid))
+                       (true? data-valid)
+                       ;; Non-canonical dac_id MUST fail closed in BOTH verifiers, with distinct "invalid-dac-id" error
+                       (false? (:ok? ln-bad-id))
+                       (= "invalid-dac-id" (:error ln-bad-id))
+                       (= expected-id (:expected_dac_id ln-bad-id))
+                       (not data-bad-id)
+                       ;; Tampered signature with canonical dac_id MUST fail with "invalid-dac-signature"
+                       (false? (:ok? ln-bad-sig))
+                       (= "invalid-dac-signature" (:error ln-bad-sig))
+                       (not data-bad-sig)))))
