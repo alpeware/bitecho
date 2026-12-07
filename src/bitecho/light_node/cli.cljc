@@ -230,6 +230,8 @@
   {"backup-put"       {:canonical "put" :domain-cmd "backup-put"}
    "backup-restore"   {:canonical "get" :domain-cmd "backup-restore"}
    "backup-status"    {:canonical "get" :domain-cmd "backup-status"}
+   "export-state"     {:canonical "get" :domain-cmd "export-state"}
+   "import-state"     {:canonical "put" :domain-cmd "import-state"}
    "identity-migrate" {:canonical "ctl" :domain-cmd "identity-migrate"}})
 
 (def all-recognized-cli-verbs-set
@@ -273,7 +275,8 @@
    "--dac" "--dac-file" "--attach" "--revocation" "--revocation-file" "--dac-id"
    "--spend-dac" "--dacs" "--spend-dacs" "--vault" "--vault-id" "--max-per-epoch-bps"
    "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
-   "--pointer-file" "--blob-file" "--anchor-file" "--mode"])
+   "--pointer-file" "--blob-file" "--anchor-file" "--mode"
+   "--state-hex" "--sha256"])
 
 ;; =============================================================================
 ;; 2. Pure CLI Tokenizer & JSONL Command Splitter (Rule 2)

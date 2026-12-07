@@ -7085,7 +7085,9 @@
         state (ensure-light-node-subnet-mux state sub-id privkey-bytes explicit-parent)]
     (cond
       (contains? (:subnets state) sub-id)
-      (let [res (dispatch-multiplexed-command state sub-id (assoc effective-map :type :anchor-subnet) privkey-bytes)
+      (let [anc-cmd (cond-> (assoc effective-map :type :anchor-subnet)
+                      (:dac state) (assoc :dac (:dac state)))
+            res (dispatch-multiplexed-command state sub-id anc-cmd privkey-bytes)
             anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))
             next-mux (store-anchor-in-parent-subnet (:mux res) (:effects res) (get-in res [:response "anchor"]))]
         {:state next-mux
@@ -7095,7 +7097,9 @@
          :stdout-events (or (:stdout-events res) [])})
 
       (:bitecho.subnet/unified? state)
-      (let [res (core-subnet/reduce-subnet state (assoc effective-map :type :anchor-subnet))
+      (let [anc-cmd (cond-> (assoc effective-map :type :anchor-subnet)
+                      (:dac state) (assoc :dac (:dac state)))
+            res (core-subnet/reduce-subnet state anc-cmd)
             anchor-envs (anchor-effects->net-envelopes state privkey-bytes (:effects res))]
         {:state (:state res)
          :response (if (:applied? res)
@@ -8564,6 +8568,8 @@
      :net-envelopes []
      :stdout-events []}))
 
+(declare hydrate-bip-from-artifacts)
+
 (defn plan-pointer-readthrough
   "D2 (Pure Sans-IO): Plans HTTP pointer-layer read-through on local cache miss for
    `verify-subnet-anchor` and `capability-resolve`.
@@ -8600,6 +8606,21 @@
            :subnet (str parent-sid)
            :path anchor-path
            :local-cid cid}))
+
+      "bip-status"
+      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id gov/dev-subnet-id))
+            bip-id (str (or (get m "bip_id") (get m "bip-id") (:bip-id m) ""))
+            gov-st (or (:governance state) (gov/init-governance-state))
+            existing (when-not (str/blank? bip-id)
+                       (or (gov/get-bip gov-st subnet bip-id)
+                           (:bip (hydrate-bip-from-artifacts state gov-st subnet bip-id))))]
+        (if (or (str/blank? bip-id) (some? existing))
+          {:needed? false}
+          {:needed? true
+           :kind :bip
+           :subnet subnet
+           :path (str "bip/" bip-id ".md")
+           :local-cid nil}))
 
       "capability-resolve"
       (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
@@ -9678,8 +9699,13 @@
        :net-envelopes []
        :stdout-events []}
 
-      (and expected-sha
-           (not= expected-sha (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))))
+      (nil? expected-sha)
+      {:state (update-in state [:diagnostics :state-import-rejected] (fnil inc 0))
+       :response {"ok" false "error" "missing-state-checksum"}
+       :net-envelopes []
+       :stdout-events []}
+
+      (not= expected-sha (str/lower-case (basalt/bytes->hex (crypto/sha256 bs))))
       {:state (update-in state [:diagnostics :state-import-rejected] (fnil inc 0))
        :response {"ok" false "error" "invalid-state-checksum"}
        :net-envelopes []

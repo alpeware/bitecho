@@ -662,7 +662,7 @@
       :else
       {:matched? false})))
 
-(defn- verify-anchor-dac
+(defn verify-anchor-dac
   "Pure Sans-IO Lock 1 (#15) verifier for a parent-issued `bitecho-dac-v1` DAC
    authorizing `expected-agent-hex` to publish `anchor/*` pointers.
    Requires:

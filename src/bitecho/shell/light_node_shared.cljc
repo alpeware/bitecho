@@ -515,7 +515,7 @@
                                 hydrated-from-cache?
                                 ((:hydrate-state-for-read! io) state-file state-atom eff-domain-verb effective-map-with-now art-relay-urls run-handle!)
 
-                                (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list"} eff-domain-verb)
+                                (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status"} eff-domain-verb)
                                 ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb effective-map-with-now art-relay-urls run-handle!)
 
                                 :else
@@ -866,7 +866,7 @@
                                                     hyd-read?
                                                     ((:hydrate-state-for-read! io) state-file state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
 
-                                                    (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list"} eff-domain-verb)
+                                                    (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status"} eff-domain-verb)
                                                     ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
 
                                                     :else

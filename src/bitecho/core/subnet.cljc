@@ -444,6 +444,33 @@
 
     nil))
 
+(defn- check-anchor-dac-admission
+  "Lock 1 (#15): Admits a `:put-blob` or `:publish-pointer` event on an `:allowlist`
+   subnet when `:subnet/path-acl` defines an `:anchor-authority-or-dac` rule and the
+   sender presents a valid parent-issued DAC with `\"anchor\"` scope."
+  [policy state event sender anchors]
+  (let [etype (:type event)
+        dac (or (:dac event) (get-in event [:pointer :pointer/proof :dac]))
+        has-anchor-rule? (some #(= :anchor-authority-or-dac (get-in % [:principal :type]))
+                               (:subnet/path-acl policy))]
+    (when (and has-anchor-rule?
+               sender
+               dac
+               (contains? #{:put-blob :publish-pointer} etype))
+      (let [path-ok? (if (= :publish-pointer etype)
+                       (let [path (str (get-in event [:pointer :pointer/path]))]
+                         (boolean
+                          (some (fn [rule]
+                                  (and (= :anchor-authority-or-dac (get-in rule [:principal :type]))
+                                       (:matched? (data/match-path-pattern (:pattern rule) path))))
+                                (:subnet/path-acl policy))))
+                       true)
+            cur-ep (or (:epoch event) (:current-epoch event))
+            revoked (:revoked-dac-ids state)]
+        (when (and path-ok?
+                   (data/verify-anchor-dac dac sender anchors cur-ep revoked))
+          {:admitted? true :member sender})))))
+
 (defn check-gate-admission
   "Purely evaluates whether `event` satisfies `(:subnet/gate policy)`."
   [policy state event]
@@ -482,6 +509,7 @@
                             (contains? acl-signers sender)))
           {:admitted? true :member sender}
           (or (check-self-path-owner-admission policy state event sender)
+              (check-anchor-dac-admission policy state event sender anchors)
               {:admitted? false :error :not-in-allowlist}))
 
         :dac
@@ -542,29 +570,38 @@
 
 (defn pointer-verify-ctx
   "Builds a `bitecho.core.data/verify-pointer` context map from subnet `instance` state,
-   populating ACL, trust anchors, admitted members, governance, leader info, and Blobs."
-  [instance admitted-member now-ms]
-  (let [policy (:policy instance)
-        le (:leader-election instance)
-        anchors (set (map normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
-        event-admitted (cond-> (set (:admitted-members instance anchors))
-                         admitted-member (conj admitted-member))]
-    (cond-> {:subnet (:subnet/id policy)
-             :path-acl (or (:subnet/path-acl policy) [])
-             :trust-anchors anchors
-             :admitted-members event-admitted
-             :governance (get-in policy [:subnet/gate :gate/governance])
-             :leader-pubkeys anchors
-             :current-leader (when le (:leader-id le))
-             :min-leader-term (when le (:term le))
-             :blobs (get-in instance [:data :blobs])
-             :now-ms now-ms}
-      (get-in policy [:subnet/gate :gate/acme-thumbprint])
-      (assoc :acme-thumbprint (get-in policy [:subnet/gate :gate/acme-thumbprint]))
-      (get-in policy [:subnet/gate :gate/allowed-dac-capabilities])
-      (assoc :allowed-dac-capabilities (get-in policy [:subnet/gate :gate/allowed-dac-capabilities]))
-      (seq (:subnet/hosted-subnets policy))
-      (assoc :hosted-subnets (into #{} (map str) (:subnet/hosted-subnets policy))))))
+   populating ACL, trust anchors, admitted members, governance, leader info, Blobs,
+   and optional inline/event DAC + epoch context (Lock 1 #15)."
+  ([instance admitted-member now-ms]
+   (pointer-verify-ctx instance admitted-member now-ms nil))
+  ([instance admitted-member now-ms event]
+   (let [policy (:policy instance)
+         le (:leader-election instance)
+         anchors (set (map normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{})))
+         event-admitted (cond-> (set (:admitted-members instance anchors))
+                          admitted-member (conj admitted-member))
+         dac (or (:dac event) (get-in event [:pointer :pointer/proof :dac]))
+         cur-ep (or (:epoch event) (:current-epoch event))
+         revoked (:revoked-dac-ids instance)]
+     (cond-> {:subnet (:subnet/id policy)
+              :path-acl (or (:subnet/path-acl policy) [])
+              :trust-anchors anchors
+              :admitted-members event-admitted
+              :governance (get-in policy [:subnet/gate :gate/governance])
+              :leader-pubkeys anchors
+              :current-leader (when le (:leader-id le))
+              :min-leader-term (when le (:term le))
+              :blobs (get-in instance [:data :blobs])
+              :now-ms now-ms}
+       (get-in policy [:subnet/gate :gate/acme-thumbprint])
+       (assoc :acme-thumbprint (get-in policy [:subnet/gate :gate/acme-thumbprint]))
+       (get-in policy [:subnet/gate :gate/allowed-dac-capabilities])
+       (assoc :allowed-dac-capabilities (get-in policy [:subnet/gate :gate/allowed-dac-capabilities]))
+       (seq (:subnet/hosted-subnets policy))
+       (assoc :hosted-subnets (into #{} (map str) (:subnet/hosted-subnets policy)))
+       dac (assoc :dac dac)
+       (some? cur-ep) (assoc :current-epoch cur-ep)
+       (set? revoked) (assoc :revoked-dac-ids revoked)))))
 
 ;; =============================================================================
 ;; 3. Child State-Root Anchoring (Milestone 12 / UNIFICATION.md §§4-6)
@@ -577,7 +614,7 @@
    k-of-n quorum (`:quorum-signers` vector of `{:pubkey :privkey}`).
    Returns `{:blob state-root-blob :pointer parent-pointer :state-root state-root-map :merkle-root root}`."
   [child-instance {:keys [authority-privkey authority-pubkey quorum-signers
-                          parent-subnet child-epoch parent-epoch anchor-seq prev-anchor-cid now-ms]}]
+                          parent-subnet child-epoch parent-epoch anchor-seq prev-anchor-cid now-ms dac]}]
   (let [child-instance (or (:instance child-instance) child-instance)
         child-sid (str (or (:subnet-id child-instance) (get-in child-instance [:policy :subnet/id])))
         p-sid (str (or parent-subnet (get-in child-instance [:policy :subnet/parent-id]) "global"))
@@ -622,11 +659,12 @@
                                         (when (map? authority-privkey)
                                           (basalt/bytes->hex (:public authority-privkey)))))
             priv (if (map? authority-privkey) (:private authority-privkey) authority-privkey)
-            proof {:proof/type :anchor
-                   :child-subnet child-sid
-                   :merkle-root root
-                   :child-epoch c-epoch
-                   :prev-anchor-cid prev-cid}
+            proof (cond-> {:proof/type :anchor
+                           :child-subnet child-sid
+                           :merkle-root root
+                           :child-epoch c-epoch
+                           :prev-anchor-cid prev-cid}
+                    dac (assoc :dac dac))
             raw-ptr {:pointer/authority auth-pub
                      :pointer/subnet p-sid
                      :pointer/path anchor-path
@@ -828,7 +866,7 @@
                          :applied? false
                          :error :missing-target-blob
                          :effects (conj (vec (:effects pre-blob-read)) diag)})
-                      (let [ctx (pointer-verify-ctx inst1 admitted-member now-ms)
+                      (let [ctx (pointer-verify-ctx inst1 admitted-member now-ms event)
                             anchor-v (when is-anchor-path?
                                        (let [prev-ptr (get-in inst1 [:data :pointers [sid path]])
                                              prev-target (:pointer/target prev-ptr)

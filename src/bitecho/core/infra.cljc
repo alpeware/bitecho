@@ -583,7 +583,9 @@
         (or (some? (:child-epoch proof)) (contains? proof "child-epoch") (contains? proof "child_epoch") (some? (:proof/child-epoch proof)) (contains? proof "proof/child-epoch"))
         (assoc :child-epoch (parse-long-safe (or (:child-epoch proof) (get proof "child-epoch") (get proof "child_epoch") (:proof/child-epoch proof) (get proof "proof/child-epoch")) 0))
         (or (contains? proof :prev-anchor-cid) (contains? proof "prev-anchor-cid") (contains? proof "prev_anchor_cid") (contains? proof :proof/prev-anchor-cid) (contains? proof "proof/prev-anchor-cid"))
-        (assoc :prev-anchor-cid (or (:prev-anchor-cid proof) (get proof "prev-anchor-cid") (get proof "prev_anchor_cid") (:proof/prev-anchor-cid proof) (get proof "proof/prev-anchor-cid")))))
+        (assoc :prev-anchor-cid (or (:prev-anchor-cid proof) (get proof "prev-anchor-cid") (get proof "prev_anchor_cid") (:proof/prev-anchor-cid proof) (get proof "proof/prev-anchor-cid")))
+        (or (:dac proof) (get proof "dac"))
+        (assoc :dac (or (:dac proof) (get proof "dac")))))
     {:proof/type :self}))
 
 (defn normalize-artifact-pointer

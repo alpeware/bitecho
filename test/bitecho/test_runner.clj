@@ -2,6 +2,7 @@
   "Test runner for Bitecho"
   (:require [bitecho.anchor-webauthn-test]
             [bitecho.basalt.core-test]
+            [bitecho.batch2-matrix-v2-fixes-test]
             [bitecho.bip016-shaped-sim-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.contagion.core-test]
