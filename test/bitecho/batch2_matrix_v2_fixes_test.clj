@@ -308,3 +308,98 @@
                        (= "missing-state-checksum" (get-in no-sha-imp [:response "error"]))
                        (false? (get-in bad-imp [:response "ok"]))
                        (= "invalid-state-checksum" (get-in bad-imp [:response "error"]))))))
+
+;; ---------------------------------------------------------------------------
+;; #15 Live E2E Gaps (Lumen seq 180):
+;; - Gap 2: `exec-artifact-put` embeds attached `:dac` in `:pointer/proof` for `anchor/*` paths
+;; - Gap 3: `default-infra-policy` + `check-anchor-dac-admission` admit DACs signed by `dist-signers`
+;; ---------------------------------------------------------------------------
+
+(deftest live-n1-dist-signer-anchor-dac-and-artifact-put-proof-test
+  (testing "Gap 3: dist-signer (outside :trust-anchors) can issue anchor DAC admitted by default-infra-policy"
+    (let [relay-kp (crypto/generate-keypair "n1-relay-anchor")
+          deploy-kp (crypto/generate-keypair "n1-deploy-dist-signer")
+          holder-kp (crypto/generate-keypair "n1-holder-lumen1")
+          stranger-kp (crypto/generate-keypair "n1-stranger")
+          relay-pk (str/lower-case (fressian/bytes->hex (:public relay-kp)))
+          deploy-pk (str/lower-case (fressian/bytes->hex (:public deploy-kp)))
+          holder-pk (str/lower-case (fressian/bytes->hex (:public holder-kp)))
+          stranger-pk (str/lower-case (fressian/bytes->hex (:public stranger-kp)))
+          pol (infra/default-infra-policy
+               {:subnet-id "bitecho.org/infra"
+                :trust-anchors [relay-pk]
+                :dist-signers [deploy-pk]})
+          inst0 (subnet/init-subnet-instance pol {:epoch 10})
+          canonical-str (str "bitecho-dac-v1|" deploy-pk "|" holder-pk "|5|100|0|anchor")
+          dac-id (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
+          sig-hex (str/lower-case (fressian/bytes->hex (crypto/sign (:private deploy-kp) (fressian/utf8->bytes canonical-str))))
+          dac {:dac-id dac-id
+               :anchor-pubkey deploy-pk
+               :agent-pubkey holder-pk
+               :issued-epoch 5
+               :expires-epoch 100
+               :max-spend-per-epoch 0
+               :scopes ["anchor"]
+               :signature sig-hex}
+          blob (data/make-blob (fressian/utf8->bytes "{:anchor :ok}") "application/edn")
+          ptr (data/sign-pointer (:private holder-kp)
+                                 {:pointer/subnet "bitecho.org/infra"
+                                  :pointer/path "anchor/bitecho.org/lab-01/lumen1-n1-probe"
+                                  :pointer/authority holder-pk
+                                  :pointer/seq 1
+                                  :pointer/leader-term 1
+                                  :pointer/target (:blob/cid blob)
+                                  :pointer/proof {:proof/type :self :dac dac}})
+          r-blob (subnet/reduce-subnet inst0 {:type :put-blob :blob blob :sender holder-pk :dac dac :epoch 10 :now-ms 1000})
+          r-ptr (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer ptr :sender holder-pk :epoch 10 :now-ms 1001})
+          ;; Stranger presenting holder's DAC MUST still be rejected!
+          bad-ptr (data/sign-pointer (:private stranger-kp)
+                                     {:pointer/subnet "bitecho.org/infra"
+                                      :pointer/path "anchor/bitecho.org/lab-01/stranger-probe"
+                                      :pointer/authority stranger-pk
+                                      :pointer/seq 1
+                                      :pointer/leader-term 1
+                                      :pointer/target (:blob/cid blob)
+                                      :pointer/proof {:proof/type :self :dac dac}})
+          r-bad (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer bad-ptr :sender stranger-pk :epoch 10 :now-ms 1002})]
+      (is (true? (:ok? r-blob)))
+      (is (true? (:ok? r-ptr)))
+      (is (false? (:ok? r-bad)))))
+
+  (testing "Gap 2: light-node `artifact-put` attaches `:dac` to `:pointer/proof` for `anchor/*` paths"
+    (let [deploy-kp (crypto/generate-keypair "n1-put-deploy")
+          deploy-pk (str/lower-case (fressian/bytes->hex (:public deploy-kp)))
+          holder (make-node "n1-put-holder" {:epoch 10})
+          holder-st (assoc-in (:state holder) [:account :trusted-dac-anchors] #{deploy-pk})
+          holder-pk (:pubkey holder)
+          canonical-str (str "bitecho-dac-v1|" deploy-pk "|" holder-pk "|5|100|0|anchor")
+          dac-id (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
+          sig-hex (str/lower-case (fressian/bytes->hex (crypto/sign (:private deploy-kp) (fressian/utf8->bytes canonical-str))))
+          dac-map {"dac_id" dac-id
+                   "anchor_pubkey" deploy-pk
+                   "agent_pubkey" holder-pk
+                   "issued_epoch" 5
+                   "expires_epoch" 100
+                   "max_spend_per_epoch" 0
+                   "scopes" ["anchor"]
+                   "signature" sig-hex}
+          att-res (ln/handle-command holder-st {"cmd" "dac-attach" "dac" dac-map} (:privkey holder))
+          put-anchor (ln/handle-command (:state att-res)
+                                        {"cmd" "artifact-put"
+                                         "subnet_id" "bitecho.org/infra"
+                                         "path" "anchor/bitecho.org/lab-01/probe"
+                                         "text" "{:anchor 1}"}
+                                        (:privkey holder))
+          anchor-ptr (get-in (:state put-anchor) [:pointers ["bitecho.org/infra" "anchor/bitecho.org/lab-01/probe"]])
+          put-other (ln/handle-command (:state put-anchor)
+                                       {"cmd" "artifact-put"
+                                        "subnet_id" "bitecho.org/dev"
+                                        "path" "plans/non-anchor.txt"
+                                        "text" "hello"}
+                                       (:privkey holder))
+          other-ptr (get-in (:state put-other) [:pointers ["bitecho.org/dev" "plans/non-anchor.txt"]])]
+      (is (true? (get-in att-res [:response "ok"])))
+      (is (true? (get-in put-anchor [:response "ok"])))
+      (is (some? (get-in anchor-ptr [:pointer/proof :dac])))
+      (is (= dac-id (get-in anchor-ptr [:pointer/proof :dac :dac-id])))
+      (is (nil? (get-in other-ptr [:pointer/proof :dac]))))))
