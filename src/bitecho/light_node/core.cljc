@@ -8016,13 +8016,19 @@
                                 "diagnose" diag}
                      :net-envelopes []
                      :stdout-events []})
-                  (let [unsigned-ptr (cond-> {:pointer/subnet subnet
+                  (let [norm-path (str/replace (str/trim path) #"^/+" "")
+                        anchor-dac (when (and (str/starts-with? norm-path "anchor/")
+                                              (map? (:dac st-after-burn)))
+                                     (:dac st-after-burn))
+                        proof (cond-> {:proof/type :self}
+                                anchor-dac (assoc :dac anchor-dac))
+                        unsigned-ptr (cond-> {:pointer/subnet subnet
                                               :pointer/path path
                                               :pointer/authority eff-pub
                                               :pointer/seq seq-num
                                               :pointer/leader-term 1
                                               :pointer/target cid
-                                              :pointer/proof {:proof/type :self}
+                                              :pointer/proof proof
                                               :pointer/timestamp ts}
                                        (seq replicas) (assoc :pointer/replicas replicas))
                         ptr (cond-> (assoc (data/sign-pointer eff-priv unsigned-ptr) :pointer/timestamp ts)

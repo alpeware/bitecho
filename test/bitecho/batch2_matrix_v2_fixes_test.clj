@@ -328,8 +328,8 @@
           pol (infra/default-infra-policy
                {:subnet-id "bitecho.org/infra"
                 :trust-anchors [relay-pk]
-                :dist-signers [deploy-pk]})
-          inst0 (subnet/init-subnet-instance pol {:epoch 10})
+                :cold-pubkey deploy-pk})
+          inst0 (:instance (subnet/init-subnet-instance pol {:node-id relay-pk :all-nodes #{relay-pk}}))
           canonical-str (str "bitecho-dac-v1|" deploy-pk "|" holder-pk "|5|100|0|anchor")
           dac-id (str/lower-case (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
           sig-hex (str/lower-case (fressian/bytes->hex (crypto/sign (:private deploy-kp) (fressian/utf8->bytes canonical-str))))
@@ -341,30 +341,17 @@
                :max-spend-per-epoch 0
                :scopes ["anchor"]
                :signature sig-hex}
-          blob (data/make-blob (fressian/utf8->bytes "{:anchor :ok}") "application/edn")
-          ptr (data/sign-pointer (:private holder-kp)
-                                 {:pointer/subnet "bitecho.org/infra"
-                                  :pointer/path "anchor/bitecho.org/lab-01/lumen1-n1-probe"
-                                  :pointer/authority holder-pk
-                                  :pointer/seq 1
-                                  :pointer/leader-term 1
-                                  :pointer/target (:blob/cid blob)
-                                  :pointer/proof {:proof/type :self :dac dac}})
+          {:keys [blob pointer]} (make-anchor-pointer-and-blob holder-kp "bitecho.org/infra" "bitecho.org/lab-01" dac)
           r-blob (subnet/reduce-subnet inst0 {:type :put-blob :blob blob :sender holder-pk :dac dac :epoch 10 :now-ms 1000})
-          r-ptr (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer ptr :sender holder-pk :epoch 10 :now-ms 1001})
+          inst1 (:state r-blob)
+          r-ptr (subnet/reduce-subnet inst1 {:type :publish-pointer :pointer pointer :sender holder-pk :epoch 10 :now-ms 1001})
           ;; Stranger presenting holder's DAC MUST still be rejected!
-          bad-ptr (data/sign-pointer (:private stranger-kp)
-                                     {:pointer/subnet "bitecho.org/infra"
-                                      :pointer/path "anchor/bitecho.org/lab-01/stranger-probe"
-                                      :pointer/authority stranger-pk
-                                      :pointer/seq 1
-                                      :pointer/leader-term 1
-                                      :pointer/target (:blob/cid blob)
-                                      :pointer/proof {:proof/type :self :dac dac}})
-          r-bad (subnet/reduce-subnet (:state r-blob) {:type :publish-pointer :pointer bad-ptr :sender stranger-pk :epoch 10 :now-ms 1002})]
-      (is (true? (:ok? r-blob)))
-      (is (true? (:ok? r-ptr)))
-      (is (false? (:ok? r-bad)))))
+          bad-ptr (:pointer (make-anchor-pointer-and-blob stranger-kp "bitecho.org/infra" "bitecho.org/lab-01" dac))
+          r-bad (subnet/reduce-subnet inst1 {:type :publish-pointer :pointer bad-ptr :sender stranger-pk :epoch 10 :now-ms 1002})]
+      (is (true? (:applied? r-blob)))
+      (is (true? (:applied? r-ptr)))
+      (is (false? (boolean (:applied? r-bad))))
+      (is (some #(= :diagnose (:effect %)) (:effects r-bad)))))
 
   (testing "Gap 2: light-node `artifact-put` attaches `:dac` to `:pointer/proof` for `anchor/*` paths"
     (let [deploy-kp (crypto/generate-keypair "n1-put-deploy")

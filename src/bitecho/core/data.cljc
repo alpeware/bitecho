@@ -780,7 +780,9 @@
                   {:ok? false :error :unauthorized-pointer-authority}))
 
               :anchor-authority-or-dac
-              (let [anchors (set (map normalize-hex (or (:signers principal) (:trust-anchors ctx) #{})))
+              (let [anchors (set (map normalize-hex
+                                      (into (set (or (:trust-anchors ctx) #{}))
+                                            (or (:signers principal) #{}))))
                     anchors-spki (set (keep normalize-spki-hex anchors))
                     norm-auth-spki (normalize-spki-hex auth)
                     direct-authority? (or (contains? anchors auth)

@@ -451,24 +451,27 @@
   [policy state event sender anchors]
   (let [etype (:type event)
         dac (or (:dac event) (get-in event [:pointer :pointer/proof :dac]))
-        has-anchor-rule? (some #(= :anchor-authority-or-dac (get-in % [:principal :type]))
-                               (:subnet/path-acl policy))]
+        anchor-rules (filter #(= :anchor-authority-or-dac (get-in % [:principal :type]))
+                             (:subnet/path-acl policy))
+        has-anchor-rule? (boolean (seq anchor-rules))]
     (when (and has-anchor-rule?
                sender
                dac
                (contains? #{:put-blob :publish-pointer} etype))
-      (let [path-ok? (if (= :publish-pointer etype)
-                       (let [path (str (get-in event [:pointer :pointer/path]))]
-                         (boolean
-                          (some (fn [rule]
-                                  (and (= :anchor-authority-or-dac (get-in rule [:principal :type]))
-                                       (:matched? (data/match-path-pattern (:pattern rule) path))))
-                                (:subnet/path-acl policy))))
-                       true)
+      (let [matching-rules (if (= :publish-pointer etype)
+                             (let [path (str (get-in event [:pointer :pointer/path]))]
+                               (filter #(:matched? (data/match-path-pattern (:pattern %) path))
+                                       anchor-rules))
+                             anchor-rules)
+            path-ok? (boolean (seq matching-rules))
+            rule-signers (into #{}
+                               (mapcat (fn [rule] (map normalize-hex (get-in rule [:principal :signers] #{})))
+                                       matching-rules))
+            eff-anchors (into (set anchors) rule-signers)
             cur-ep (or (:epoch event) (:current-epoch event))
             revoked (:revoked-dac-ids state)]
         (when (and path-ok?
-                   (data/verify-anchor-dac dac sender anchors cur-ep revoked))
+                   (data/verify-anchor-dac dac sender eff-anchors cur-ep revoked))
           {:admitted? true :member sender})))))
 
 (defn check-gate-admission

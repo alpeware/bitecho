@@ -281,7 +281,7 @@
                                         {:pattern "storage/<pubkey>/*" :principal {:type :self-path-owner}}
                                         {:pattern "capability/<pubkey>/*" :principal {:type :self-path-owner}}
                                         {:pattern "subnet/*/capability/<pubkey>/*" :principal {:type :self-path-owner}}
-                                        {:pattern "anchor/*" :principal {:type :anchor-authority-or-dac}}
+                                        {:pattern "anchor/*" :principal {:type :anchor-authority-or-dac :signers (into (set anchors) dist-signers)}}
                                         dns-rule]
                       :subnet/economy {:economy/mode :none
                                        :economy/burn-floor 0
