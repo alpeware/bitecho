@@ -2395,17 +2395,11 @@
                (let [parsed (when (and (string? body) (not (str/blank? body)))
                               (or (try (js->clj (js/JSON.parse body)) (catch :default _ nil))
                                   (try (edn/read-string body) (catch :default _ nil))))
-                     entries (vec (take 128 (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
-                                                (when (sequential? parsed) parsed)
-                                                [])))]
-                 (doseq [e entries]
-                   (let [raw-ptr (or (get e "pointer") (:pointer e) e)
-                         norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-                         p-path (when norm-ptr (:pointer/path norm-ptr))]
-                     (when p-path
-                       (let [hyd (light-core/hydrate-fetched-artifact-pointer @state-atom sub p-path raw-ptr)]
-                         (when (:ok? hyd)
-                           (reset! state-atom (:state hyd)))))))
+                     raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
+                                     (when (sequential? parsed) parsed)
+                                     [])
+                     hyd-list (light-core/hydrate-fetched-artifact-list @state-atom sub raw-entries)]
+                 (reset! state-atom (:state hyd-list))
                  (cb @state-atom)))))
 
           (= :artifact-cid kind)
@@ -3429,11 +3423,17 @@
                          (submit-relay-envelope!
                           relay-url env o
                           (fn [r]
-                            (let [ok? (true? (or (get r "ok") (:ok r)))]
+                            (let [ok? (true? (or (get r "ok") (:ok r)))
+                                  err (when-not ok? (or (get r "error") (:error r) "relay-send-failed"))]
                               (when-not ok?
-                                (record-conn-diagnostic! state-atom :validator-relay-send-failed {:error (or (get r "error") (:error r) "relay-send-failed")}))
+                                (record-conn-diagnostic! state-atom :validator-relay-send-failed {:error err}))
                               (swap! queue-atom pop)
-                              (when send-cb (send-cb ok?))
+                              (when send-cb
+                                (send-cb (if ok?
+                                           {:ok? true}
+                                           {:ok? false
+                                            :error err
+                                            :permanent? (light-core/permanent-relay-send-error? err)})))
                               (drain!)))))))]
         (fn [env & [send-cb]]
           (swap! queue-atom conj [env send-cb])
@@ -4292,6 +4292,30 @@
               :save-state-async! save-light-state-async!
               :dial-p2p-peer! dial-p2p-peer!
               :send-routed-envelopes! send-routed-envelopes!
+              :send-routed-envelopes-async! (fn [envs conn p2p-peers-atom ingress-peers-atom state-atom privkey-bytes cb]
+                                              (if (and (= :http-relay (:transport conn))
+                                                       (:send-fn conn)
+                                                       (empty? (when p2p-peers-atom @p2p-peers-atom))
+                                                       (empty? (when ingress-peers-atom @ingress-peers-atom)))
+                                                (let [sfn (:send-fn conn)]
+                                                  (letfn [(step [rem ok-count first-err]
+                                                            (if (empty? rem)
+                                                              (let [mesh-ok? (or (pos? ok-count) (empty? envs))]
+                                                                (cb {:ok? mesh-ok?
+                                                                     :mesh-submitted? (pos? ok-count)
+                                                                     :p2p-direct? false
+                                                                     :mesh-peers-targeted ok-count
+                                                                     :p2p-peers-targeted 0
+                                                                     :error (when-not mesh-ok? (or first-err "relay-send-failed"))}))
+                                                              (sfn (first rem)
+                                                                   (fn [res]
+                                                                     (let [ok? (if (map? res) (true? (:ok? res)) (true? res))
+                                                                           err (when-not ok? (if (map? res) (:error res) "relay-send-failed"))]
+                                                                       (step (rest rem)
+                                                                             (if ok? (inc ok-count) ok-count)
+                                                                             (or first-err err)))))))]
+                                                    (step (vec envs) 0 nil)))
+                                                (cb (send-routed-envelopes! envs (:send-fn conn) p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))))
               :connection-live? connection-live?})
             tcp-listen-opts {:port tcp-port :cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
             udp-listen-opts {:port udp-port :cert-data (:cert-data identity) :ice-creds (:ice-creds identity) :peer-ice-pwds peer-ice-pwds}
@@ -4636,6 +4660,30 @@
       :maybe-wait-open! maybe-wait-open!
       :connection-live? connection-live?
       :send-routed-envelopes! send-routed-envelopes!
+      :send-routed-envelopes-async! (fn [envs conn p2p-peers-atom ingress-peers-atom state-atom privkey-bytes cb]
+                                      (if (and (= :http-relay (:transport conn))
+                                               (:send-fn conn)
+                                               (empty? (when p2p-peers-atom @p2p-peers-atom))
+                                               (empty? (when ingress-peers-atom @ingress-peers-atom)))
+                                        (let [sfn (:send-fn conn)]
+                                          (letfn [(step [rem ok-count first-err]
+                                                    (if (empty? rem)
+                                                      (let [mesh-ok? (or (pos? ok-count) (empty? envs))]
+                                                        (cb {:ok? mesh-ok?
+                                                             :mesh-submitted? (pos? ok-count)
+                                                             :p2p-direct? false
+                                                             :mesh-peers-targeted ok-count
+                                                             :p2p-peers-targeted 0
+                                                             :error (when-not mesh-ok? (or first-err "relay-send-failed"))}))
+                                                      (sfn (first rem)
+                                                           (fn [res]
+                                                             (let [ok? (if (map? res) (true? (:ok? res)) (true? res))
+                                                                   err (when-not ok? (if (map? res) (:error res) "relay-send-failed"))]
+                                                               (step (rest rem)
+                                                                     (if ok? (inc ok-count) ok-count)
+                                                                     (or first-err err)))))))]
+                                            (step (vec envs) 0 nil)))
+                                        (cb (send-routed-envelopes! envs (:send-fn conn) p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))))
       :send-all-envelopes! send-all-envelopes!
       :send-all-envelopes-async! (fn [conn envs cb]
                                    (let [sfn (:send-fn conn)]
@@ -4644,13 +4692,21 @@
                                        (cb (boolean (send-all-envelopes! sfn envs)))
 
                                        (= :http-relay (:transport conn))
-                                       (letfn [(step [rem all-ok?]
+                                       (letfn [(step [rem all-ok? first-err]
                                                  (if (empty? rem)
-                                                   (cb all-ok?)
+                                                   (cb (if all-ok?
+                                                         true
+                                                         (or first-err false)))
                                                    (sfn (first rem)
-                                                        (fn [ok?]
-                                                          (step (rest rem) (and all-ok? (true? ok?)))))))]
-                                         (step (vec envs) true))
+                                                        (fn [res]
+                                                          (let [ok? (if (map? res) (true? (:ok? res)) (true? res))
+                                                                perm? (and (map? res) (true? (:permanent? res)))]
+                                                            (if (and (not ok?) perm?)
+                                                              (cb res)
+                                                              (step (rest rem)
+                                                                    (and all-ok? ok?)
+                                                                    (or first-err (when (and (not ok?) (map? res)) res)))))))))]
+                                         (step (vec envs) true nil))
 
                                        :else
                                        (cb (boolean (send-all-envelopes! sfn envs))))))
@@ -5661,6 +5717,30 @@
                                       state-atom conn-atom p2p-peers-atom ingress-peers-atom identity state-file opts
                                       {:save-state-async! save-light-state-async!
                                        :send-routed-envelopes! send-routed-envelopes!
+                                       :send-routed-envelopes-async! (fn [envs conn p2p-peers-atom ingress-peers-atom state-atom privkey-bytes cb]
+                                                                       (if (and (= :http-relay (:transport conn))
+                                                                                (:send-fn conn)
+                                                                                (empty? (when p2p-peers-atom @p2p-peers-atom))
+                                                                                (empty? (when ingress-peers-atom @ingress-peers-atom)))
+                                                                         (let [sfn (:send-fn conn)]
+                                                                           (letfn [(step [rem ok-count first-err]
+                                                                                     (if (empty? rem)
+                                                                                       (let [mesh-ok? (or (pos? ok-count) (empty? envs))]
+                                                                                         (cb {:ok? mesh-ok?
+                                                                                              :mesh-submitted? (pos? ok-count)
+                                                                                              :p2p-direct? false
+                                                                                              :mesh-peers-targeted ok-count
+                                                                                              :p2p-peers-targeted 0
+                                                                                              :error (when-not mesh-ok? (or first-err "relay-send-failed"))}))
+                                                                                       (sfn (first rem)
+                                                                                            (fn [res]
+                                                                                              (let [ok? (if (map? res) (true? (:ok? res)) (true? res))
+                                                                                                    err (when-not ok? (if (map? res) (:error res) "relay-send-failed"))]
+                                                                                                (step (rest rem)
+                                                                                                      (if ok? (inc ok-count) ok-count)
+                                                                                                      (or first-err err)))))))]
+                                                                             (step (vec envs) 0 nil)))
+                                                                         (cb (send-routed-envelopes! envs (:send-fn conn) p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))))
                                        :emit! event-out
                                        :dispatch-cmd! (fn [cmd] (enqueue-line! (write-json-str cmd)))}))
                                   5000))]
@@ -5691,6 +5771,30 @@
                                                  :event-out event-out
                                                  :dial-p2p-peer! dial-p2p-peer!
                                                  :send-routed-envelopes! send-routed-envelopes!
+                                                 :send-routed-envelopes-async! (fn [envs conn p2p-peers-atom ingress-peers-atom state-atom privkey-bytes cb]
+                                                                                 (if (and (= :http-relay (:transport conn))
+                                                                                          (:send-fn conn)
+                                                                                          (empty? (when p2p-peers-atom @p2p-peers-atom))
+                                                                                          (empty? (when ingress-peers-atom @ingress-peers-atom)))
+                                                                                   (let [sfn (:send-fn conn)]
+                                                                                     (letfn [(step [rem ok-count first-err]
+                                                                                               (if (empty? rem)
+                                                                                                 (let [mesh-ok? (or (pos? ok-count) (empty? envs))]
+                                                                                                   (cb {:ok? mesh-ok?
+                                                                                                        :mesh-submitted? (pos? ok-count)
+                                                                                                        :p2p-direct? false
+                                                                                                        :mesh-peers-targeted ok-count
+                                                                                                        :p2p-peers-targeted 0
+                                                                                                        :error (when-not mesh-ok? (or first-err "relay-send-failed"))}))
+                                                                                                 (sfn (first rem)
+                                                                                                      (fn [res]
+                                                                                                        (let [ok? (if (map? res) (true? (:ok? res)) (true? res))
+                                                                                                              err (when-not ok? (if (map? res) (:error res) "relay-send-failed"))]
+                                                                                                          (step (rest rem)
+                                                                                                                (if ok? (inc ok-count) ok-count)
+                                                                                                                (or first-err err)))))))]
+                                                                                       (step (vec envs) 0 nil)))
+                                                                                   (cb (send-routed-envelopes! envs (:send-fn conn) p2p-peers-atom ingress-peers-atom state-atom privkey-bytes))))
                                                  :submit-relay! (fn [rurl env] (submit-relay-envelope! rurl env (fn [_] nil) {:timeout-ms 5000}))})]
                                            (reset! since-mseq new-mseq)
                                            (reset! since-bseq new-bseq)

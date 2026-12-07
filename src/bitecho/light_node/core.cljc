@@ -8858,6 +8858,84 @@
          :cid (:pointer/target ptr)
          :pointer ptr}))))
 
+(def max-artifact-list-readthrough-entries
+  "Maximum number of pointer entries hydrated per cold-start `/artifact/v1/list` read-through.
+   When a relay returns more than this limit, `:artifact-list-readthrough-truncated` is counted
+   in `:diagnostics` and a `:diagnose` effect is emitted (Axiom L3 / Lumen L1)."
+  128)
+
+(defn hydrate-fetched-artifact-list
+  "Pure Sans-IO (#6 cold-start `artifact-list` batch hydration, Axiom L2/L3 + Lumen L1):
+   verifies up to `max-artifact-list-readthrough-entries` pointers fail-closed via
+   `hydrate-fetched-artifact-pointer`, ALWAYS threading state forward so verification
+   failures increment `[:diagnostics :remote-pointer-verify-failed]` (zero silent drops),
+   and counts `[:diagnostics :artifact-list-readthrough-truncated]` when truncated."
+  [state subnet raw-entries]
+  (let [entries (if (sequential? raw-entries) (vec raw-entries) [])
+        total (count entries)
+        truncated? (> total max-artifact-list-readthrough-entries)
+        capped (if truncated? (subvec entries 0 max-artifact-list-readthrough-entries) entries)
+        st0 (if truncated?
+              (update-in state [:diagnostics :artifact-list-readthrough-truncated] (fnil inc 0))
+              state)
+        eff0 (if truncated?
+               [{:effect :diagnose
+                 :reason :artifact-list-readthrough-truncated
+                 :subnet subnet
+                 :total total
+                 :limit max-artifact-list-readthrough-entries}]
+               [])]
+    (reduce
+     (fn [acc e]
+       (let [raw-ptr (if (map? e) (or (get e "pointer") (:pointer e) e) e)
+             norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+             p-path (when norm-ptr (:pointer/path norm-ptr))]
+         (if-not (and (string? p-path) (not (str/blank? p-path)))
+           (-> acc
+               (update :state update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+               (update :failed-count inc)
+               (update :effects conj {:effect :diagnose
+                                      :reason :remote-pointer-missing-path
+                                      :kind :artifact-list
+                                      :subnet subnet}))
+           (let [hyd (hydrate-fetched-artifact-pointer (:state acc) subnet p-path raw-ptr)]
+             (if (:ok? hyd)
+               (-> acc
+                   (assoc :state (:state hyd))
+                   (update :hydrated-count inc))
+               (-> acc
+                   (assoc :state (:state hyd))
+                   (update :failed-count inc)
+                   (update :effects conj (or (:diagnose hyd)
+                                             {:effect :diagnose
+                                              :reason (or (:error hyd) :remote-pointer-verify-failed)
+                                              :kind :artifact-list
+                                              :subnet subnet}))))))))
+     {:state st0
+      :hydrated-count 0
+      :failed-count 0
+      :truncated? truncated?
+      :total-entries total
+      :effects eff0}
+     capped)))
+
+(def ^:private permanent-relay-send-errors
+  #{"not-found" "forbidden" "unauthorized" "bad-request"
+    "invalid-envelope" "invalid-signature" "payload-too-large"
+    "rate-limited" "policy-denied" "insufficient-burn"
+    "invalid-dac" "invalid-dac-id" "invalid-dac-signature" "dac-required"})
+
+(defn permanent-relay-send-error?
+  "Pure predicate (Lumen L2): returns true when an HTTP relay `/relay/v1/send` error
+   represents a permanent 4xx / validation / policy rejection that must fail closed
+   immediately without wasting a validator reconnect retry."
+  [err]
+  (let [s (cond
+            (keyword? err) (name err)
+            (string? err) (str/lower-case (str/trim err))
+            :else nil)]
+    (boolean (and s (contains? permanent-relay-send-errors s)))))
+
 (defn hydrate-fetched-artifact-blob
   "Pure Sans-IO (#6 cold-start `artifact-get --cid`): verifies `sha256(blob-bytes) == cid`
    fail-closed and hydrates `[:artifact-blobs cid]`."

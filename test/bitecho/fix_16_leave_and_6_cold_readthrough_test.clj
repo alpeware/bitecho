@@ -172,15 +172,19 @@
     (testing "#6: handle-serve-line! does NOT return optimistic ok:true when async :http-relay send fails with not-found"
       (let [state-atom (atom (:state n))
             conn-atom (atom {:phase :connected :generation 1 :transport :http-relay :send-fn (fn [_] true)})
+            send-calls (atom 0)
             emitted (atom [])
             io (assoc base-io
                       :emit! #(swap! emitted conj %)
-                      :send-all-envelopes-async! (fn [_conn _envs cb] (cb false))
+                      :send-all-envelopes-async! (fn [_conn _envs cb]
+                                                   (swap! send-calls inc)
+                                                   (cb false))
                       :connect-validators! (fn [_id _bs _opts cb] (cb {:ok? false :error "not-found"})))
             ctx {:state-atom state-atom :conn-atom conn-atom :identity ident :bootstrap {} :conn-opts {}}
             resp (ln-shared/handle-serve-line!
-                  {"cmd" "send" "subnet_id" "bitecho.org/welcome-01" "burn" 0 "text" "hello welcome"}
+                  {"cmd" "register-home-set"}
                   ctx io)]
+        (is (= 1 @send-calls))
         (is (false? (get resp "ok")) (pr-str resp))
         (is (not (true? (get resp "mesh_submitted"))) (pr-str resp))
         (is (= resp (last @emitted)))))))
@@ -236,6 +240,7 @@
           state-atom (atom (:state n))
           conn-atom (atom {:phase :connected :generation 1 :transport :http-relay :send-fn (fn [_] true)})
           reconnect-calls (atom 0)
+          send-calls (atom 0)
           emitted (atom [])
           io {:emit! #(swap! emitted conj %)
               :parse-json (fn [_] nil)
@@ -248,17 +253,19 @@
               :apply-conn-event! (fn [_ _ _] nil)
               :mirror-to-relay! (fn [_ _ _ _ cb] (cb false))
               :send-all-envelopes-async! (fn [_conn _envs cb]
+                                           (swap! send-calls inc)
                                            (cb {:ok? false :permanent? true :error "not-found"}))
               :connect-validators! (fn [_id _bs _opts cb]
                                      (swap! reconnect-calls inc)
                                      (cb {:ok? false :error "should-not-reconnect"}))}
           ctx {:state-atom state-atom :conn-atom conn-atom :identity ident :bootstrap {} :conn-opts {}}
           resp (ln-shared/handle-serve-line!
-                {"cmd" "send" "subnet_id" "bitecho.org/welcome-01" "burn" 0 "text" "hello"}
+                {"cmd" "register-home-set"}
                 ctx io)]
       (is (true? (ln/permanent-relay-send-error? "not-found")))
       (is (true? (ln/permanent-relay-send-error? "forbidden")))
       (is (false? (ln/permanent-relay-send-error? "network-or-timeout")))
+      (is (= 1 @send-calls))
       (is (zero? @reconnect-calls) "permanent 4xx must NOT waste a validator reconnect retry")
       (is (false? (get resp "ok")) (pr-str resp))
       (is (not (true? (get resp "mesh_submitted"))) (pr-str resp))
