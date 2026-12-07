@@ -773,44 +773,93 @@
             sub (:subnet plan)
             path (:path plan)]
         (or (some (fn [u]
-                    (let [base (str/replace (str/trim (str u)) #"/+$" "")
-                          ptr-url (str base "/artifact/v1/pointer?subnet="
-                                       (java.net.URLEncoder/encode (str sub) "UTF-8")
-                                       "&path="
-                                       (java.net.URLEncoder/encode (str path) "UTF-8"))]
+                    (let [base (or (relay/normalize-relay-base-url u)
+                                   (str/replace (str/trim (str u)) #"/+$" ""))]
                       (try
-                        (let [req (-> (HttpRequest/newBuilder (URI/create ptr-url))
-                                      (.timeout (Duration/ofMillis 10000))
-                                      (.GET)
-                                      (.build))
-                              resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString))]
-                          (when (= 200 (.statusCode resp))
-                            (let [body (.body resp)
-                                  parsed (or (try (edn/read-string body) (catch Exception _ nil))
-                                             (try (json/read-str body) (catch Exception _ nil)))
-                                  raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
-                                  norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-                                  cid (when norm-ptr (:pointer/target norm-ptr))]
-                              (if-not (and cid (string? cid) (not (str/blank? cid)))
-                                (do
-                                  (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
-                                  nil)
-                                (let [b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob/" cid)))
-                                                (.timeout (Duration/ofMillis 15000))
-                                                (.GET)
-                                                (.build))
-                                      b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofByteArray))]
-                                  (when (= 200 (.statusCode b-resp))
-                                    (let [^bytes bs (.body b-resp)
-                                          hyd (light-core/hydrate-fetched-pointer-and-blob
-                                               @state-atom kind sub path raw-ptr bs)]
-                                      (if (:ok? hyd)
-                                        (do
-                                          (reset! state-atom (:state hyd))
-                                          @state-atom)
-                                        (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
-                                          (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
-                                          nil)))))))))
+                        (cond
+                          (= :artifact-list kind)
+                          (let [prefix (str (or (:prefix plan) ""))
+                                list-url (str base "/artifact/v1/list?subnet="
+                                              (java.net.URLEncoder/encode (str sub) "UTF-8")
+                                              "&prefix="
+                                              (java.net.URLEncoder/encode prefix "UTF-8"))
+                                req (-> (HttpRequest/newBuilder (URI/create list-url))
+                                        (.timeout (Duration/ofMillis 10000))
+                                        (.GET)
+                                        (.build))
+                                resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString))]
+                            (when (= 200 (.statusCode resp))
+                              (let [body (.body resp)
+                                    parsed (or (try (json/read-str body) (catch Exception _ nil))
+                                               (try (edn/read-string body) (catch Exception _ nil)))
+                                    entries (vec (take 128 (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
+                                                               (when (sequential? parsed) parsed)
+                                                               [])))]
+                                (doseq [e entries]
+                                  (let [raw-ptr (or (get e "pointer") (:pointer e) e)
+                                        norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                        p-path (when norm-ptr (:pointer/path norm-ptr))]
+                                    (when p-path
+                                      (let [hyd (light-core/hydrate-fetched-artifact-pointer @state-atom sub p-path raw-ptr)]
+                                        (when (:ok? hyd)
+                                          (reset! state-atom (:state hyd)))))))
+                                @state-atom)))
+
+                          (= :artifact-cid kind)
+                          (let [cid (:cid plan)
+                                b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob/" cid)))
+                                          (.timeout (Duration/ofMillis 15000))
+                                          (.GET)
+                                          (.build))
+                                b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofByteArray))]
+                            (when (= 200 (.statusCode b-resp))
+                              (let [^bytes bs (.body b-resp)
+                                    hyd (light-core/hydrate-fetched-artifact-blob @state-atom cid bs)]
+                                (if (:ok? hyd)
+                                  (do
+                                    (reset! state-atom (:state hyd))
+                                    @state-atom)
+                                  (do
+                                    (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                                    nil)))))
+
+                          :else
+                          (let [ptr-url (str base "/artifact/v1/pointer?subnet="
+                                             (java.net.URLEncoder/encode (str sub) "UTF-8")
+                                             "&path="
+                                             (java.net.URLEncoder/encode (str path) "UTF-8"))
+                                req (-> (HttpRequest/newBuilder (URI/create ptr-url))
+                                        (.timeout (Duration/ofMillis 10000))
+                                        (.GET)
+                                        (.build))
+                                resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString))]
+                            (when (= 200 (.statusCode resp))
+                              (let [body (.body resp)
+                                    parsed (or (try (edn/read-string body) (catch Exception _ nil))
+                                               (try (json/read-str body) (catch Exception _ nil)))
+                                    raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                                    norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                    cid (when norm-ptr (:pointer/target norm-ptr))]
+                                (if-not (and cid (string? cid) (not (str/blank? cid)))
+                                  (do
+                                    (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+                                    nil)
+                                  (let [b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob/" cid)))
+                                                  (.timeout (Duration/ofMillis 15000))
+                                                  (.GET)
+                                                  (.build))
+                                        b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofByteArray))]
+                                    (when (= 200 (.statusCode b-resp))
+                                      (let [^bytes bs (.body b-resp)
+                                            hyd (light-core/hydrate-fetched-pointer-and-blob
+                                                 @state-atom kind sub path raw-ptr bs)]
+                                        (if (:ok? hyd)
+                                          (do
+                                            (reset! state-atom (:state hyd))
+                                            @state-atom)
+                                          (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                                            (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
+                                            nil))))))))))
                         (catch Exception _ nil))))
                   urls)
             @state-atom)))))

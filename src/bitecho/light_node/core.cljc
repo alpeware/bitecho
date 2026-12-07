@@ -256,11 +256,14 @@
                      (set? (:broadcast-seen state)) (:broadcast-seen state)
                      (sequential? (:broadcast-seen-order state)) (set (:broadcast-seen-order state))
                      :else nil)
+          sub-set (when (contains? state :subscribed-subnets)
+                    (into #{} (remove str/blank? (map str (or (:subscribed-subnets state) #{})))))
           hydrated (cond-> state
                      (sequential? (:inbox state)) (assoc :inbox direct-inbox)
                      (seq merged-ptrs) (assoc :pointers merged-ptrs
                                               :artifact-pointers merged-ptrs)
-                     (some? seen-set) (assoc :broadcast-seen seen-set))]
+                     (some? seen-set) (assoc :broadcast-seen seen-set)
+                     (some? sub-set) (assoc :subscribed-subnets sub-set))]
       (assoc hydrated :read-index (read-index/hydrate-read-index hydrated)))))
 
 (defn- sync-read-index-pointer
@@ -8636,6 +8639,48 @@
            :path (str "bip/" bip-id ".md")
            :local-cid nil}))
 
+      "artifact-list"
+      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+            prefix (str (or (get m "prefix") (:prefix m) ""))
+            local-ptrs (filter (fn [[[s p] _]]
+                                 (and (= s subnet)
+                                      (or (str/blank? prefix) (str/starts-with? (str p) prefix))))
+                               (or (:artifact-pointers state) {}))]
+        (if (seq local-ptrs)
+          {:needed? false}
+          {:needed? true
+           :kind :artifact-list
+           :subnet subnet
+           :prefix prefix}))
+
+      "artifact-get"
+      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+            raw-cid (or (get m "cid") (:cid m))
+            cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
+                  (str/lower-case (str/trim raw-cid)))
+            raw-path (or (get m "path") (:path m))
+            path (when (and (string? raw-path) (not (str/blank? raw-path)))
+                   (str/replace (str/trim raw-path) #"^/+" ""))]
+        (cond
+          (and cid (nil? (get-in state [:artifact-blobs cid])))
+          {:needed? true
+           :kind :artifact-cid
+           :subnet subnet
+           :cid cid}
+
+          (and path
+               (let [ptr (get-in state [:artifact-pointers [subnet path]])
+                     target (when (map? ptr) (:pointer/target ptr))]
+                 (not (and ptr target (get-in state [:artifact-blobs target])))))
+          {:needed? true
+           :kind :artifact-path
+           :subnet subnet
+           :path path
+           :local-cid (get-in state [:artifact-pointers [subnet path] :pointer/target])}
+
+          :else
+          {:needed? false}))
+
       "capability-resolve"
       (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
             cap-id (or (get m "capability_id") (get m "capability-id") (:capability-id m))
@@ -8776,11 +8821,65 @@
                                          :blob/bytes blob-bytes
                                          :blob/media-type "text/markdown"}))
 
+                          :artifact-path
+                          (-> state
+                              (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                              (assoc-in [:artifact-blobs cid]
+                                        {:blob/cid cid
+                                         :blob/bytes blob-bytes
+                                         :blob/media-type "application/octet-stream"}))
+
                           state)]
             {:ok? true
              :state next-st
              :cid cid
              :pointer ptr}))))))
+
+(defn hydrate-fetched-artifact-pointer
+  "Pure Sans-IO (#6 cold-start `artifact-list`): verifies a fetched pointer's Ed25519
+   signature fail-closed and hydrates `[:artifact-pointers [p-sub p-path]]` without
+   requiring a blob download."
+  [state subnet path raw-ptr]
+  (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path)]
+    (if-not (:ok? v)
+      {:ok? false
+       :state (update-in state [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+       :error (or (:error v) :remote-pointer-verify-failed)
+       :diagnose {:effect :diagnose
+                  :reason (or (:error v) :remote-pointer-verify-failed)
+                  :kind :artifact-list}}
+      (let [ptr (:pointer v)
+            p-sub (str (:pointer/subnet ptr))
+            p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")]
+        {:ok? true
+         :state (-> state
+                    (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                    (assoc-in [:pointers [p-sub p-path]] ptr))
+         :cid (:pointer/target ptr)
+         :pointer ptr}))))
+
+(defn hydrate-fetched-artifact-blob
+  "Pure Sans-IO (#6 cold-start `artifact-get --cid`): verifies `sha256(blob-bytes) == cid`
+   fail-closed and hydrates `[:artifact-blobs cid]`."
+  [state expected-cid blob-bytes]
+  (let [cid (when (string? expected-cid) (str/lower-case (str/trim expected-cid)))
+        actual-cid (when (fressian/bytes? blob-bytes)
+                     (str/lower-case (data/compute-cid blob-bytes)))]
+    (if-not (and cid actual-cid (= cid actual-cid))
+      {:ok? false
+       :state (update-in state [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+       :error :remote-blob-cid-mismatch
+       :diagnose {:effect :diagnose
+                  :reason :remote-blob-cid-mismatch
+                  :kind :artifact-cid
+                  :expected-cid cid
+                  :actual-cid actual-cid}}
+      {:ok? true
+       :state (assoc-in state [:artifact-blobs cid]
+                        {:blob/cid cid
+                         :blob/bytes blob-bytes
+                         :blob/media-type "application/octet-stream"})
+       :cid cid})))
 
 (defn extract-publishable-pointer-artifact
   "D2 (Pure Sans-IO): After `anchor-subnet` or `capability-publish` succeeds in `handle-command`,
@@ -9534,7 +9633,8 @@
                 (string? raw-subs) (str/split raw-subs #",")
                 :else [])
         subs (into #{} (remove str/blank? (map (comp str/trim str) items)))
-        new-subs (into (or (:subscribed-subnets state) #{}) subs)]
+        cur-subs (set (or (:subscribed-subnets state) #{}))
+        new-subs (into cur-subs subs)]
     {:state (-> state
                 (assoc :subscribed-subnets new-subs)
                 (sync-read-index-subnets state))
@@ -9554,7 +9654,7 @@
                 (string? raw-subs) (str/split raw-subs #",")
                 :else [])
         remove-set (into #{} (remove str/blank? (map (comp str/trim str) items)))
-        cur-subs (or (:subscribed-subnets state) #{})
+        cur-subs (set (or (:subscribed-subnets state) #{}))
         new-subs (reduce disj cur-subs remove-set)]
     {:state (-> state
                 (assoc :subscribed-subnets new-subs)
@@ -9747,7 +9847,7 @@
                              (update :petname-tombstones merge (or (:petname-tombstones decoded) {}))
                              (update :artifact-pointers merge (or (:artifact-pointers decoded) {}))
                              (update :artifact-min-seqs merge (or (:artifact-min-seqs decoded) {}))
-                             (update :subscribed-subnets into (or (:subscribed-subnets decoded) #{}))
+                             (update :subscribed-subnets #(into (set (or % #{})) (or (:subscribed-subnets decoded) #{})))
                              (cond-> (:governance decoded) (assoc :governance (:governance decoded))
                                      (:dac decoded) (assoc :dac (:dac decoded))
                                      (:spend-dacs decoded) (update :spend-dacs merge (:spend-dacs decoded))))]

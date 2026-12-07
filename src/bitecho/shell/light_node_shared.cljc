@@ -359,96 +359,106 @@
                                                                        (when (and ingress-peers-atom (seq @ingress-peers-atom))
                                                                          (some true? (mapv #((:send-all-envelopes! io) (if (map? %) (:send-fn %) %) live-envs)
                                                                                            (vals @ingress-peers-atom)))))
-                                                        sent-val? (when currently-live?
-                                                                    ((:send-all-envelopes! io) (:send-fn @conn-atom) live-envs))]
-                                                    ((:mirror-to-relay! io)
-                                                     relay-url conn-atom state-atom live-envs
-                                                     (fn [sent-relay?]
-                                                       (if (or sent-val? sent-ingress? sent-relay?)
-                                                         (let [mesh-ok? (boolean (or sent-val? sent-relay?))
-                                                               committed-resp (commit-intent!
-                                                                               res
-                                                                               {:mesh-submitted? mesh-ok?
-                                                                                :p2p-direct? sent-ingress?
-                                                                                :mesh-peers-targeted (if mesh-ok? 1 0)
-                                                                                :p2p-peers-targeted (if sent-ingress? 1 0)})]
-                                                           (swap! state-atom assoc :connected? true :connection-error nil)
-                                                           ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                           (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                             ((:save-state-async! io) state-file @state-atom))
-                                                           (finish-resp! committed-resp))
-                                                         (do
-                                                           (swap! state-atom assoc :connected? false :connection-error "send-failed")
-                                                           (when conn-atom
-                                                             ((:apply-conn-event! io) conn-atom {:type :dial-started} conn-opts))
-                                                           (let [target-gen (if conn-atom (:generation @conn-atom 0) 1)
-                                                                 cursor (if conn-atom (:validator-cursor @conn-atom 0) 0)
-                                                                 home-set (if state-atom (:home-set @state-atom) [])
-                                                                 opts-with-gen (assoc (or conn-opts {})
-                                                                                      :generation target-gen
-                                                                                      :validator-cursor cursor
-                                                                                      :home-set home-set)]
-                                                             ((:connect-validators! io)
-                                                              identity bootstrap opts-with-gen
-                                                              (fn [reconn]
-                                                                (if (:ok? reconn)
-                                                                  (do
-                                                                    (when conn-atom
-                                                                      ((:apply-conn-event! io) conn-atom (assoc reconn :type :dial-ok :generation target-gen) conn-opts))
-                                                                    (let [replay-envs2 (light-core/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity))
-                                                                          all-envs (into (vec replay-envs2) (:net-envelopes res))]
-                                                                      (if ((:send-all-envelopes! io) (:send-fn reconn) all-envs)
-                                                                        (let [committed-resp (commit-intent!
-                                                                                              res
-                                                                                              {:mesh-submitted? true
-                                                                                               :p2p-direct? false
-                                                                                               :mesh-peers-targeted 1
-                                                                                               :p2p-peers-targeted 0})]
-                                                                          (swap! state-atom assoc :connected? true :connection-error nil)
-                                                                          ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                          (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                                            ((:save-state-async! io) state-file @state-atom))
-                                                                          (finish-resp! committed-resp))
-                                                                        (let [err "send-failed"]
+                                                        send-async! (or (:send-all-envelopes-async! io)
+                                                                        (fn [conn envs cb]
+                                                                          (cb (boolean ((:send-all-envelopes! io) (:send-fn conn) envs)))))
+                                                        on-val-result!
+                                                        (fn [sent-val?]
+                                                          ((:mirror-to-relay! io)
+                                                           relay-url conn-atom state-atom live-envs
+                                                           (fn [sent-relay?]
+                                                             (if (or sent-val? sent-ingress? sent-relay?)
+                                                               (let [mesh-ok? (boolean (or sent-val? sent-relay?))
+                                                                     committed-resp (commit-intent!
+                                                                                     res
+                                                                                     {:mesh-submitted? mesh-ok?
+                                                                                      :p2p-direct? sent-ingress?
+                                                                                      :mesh-peers-targeted (if mesh-ok? 1 0)
+                                                                                      :p2p-peers-targeted (if sent-ingress? 1 0)})]
+                                                                 (swap! state-atom assoc :connected? true :connection-error nil)
+                                                                 ((:sync-conn-diagnostics! io) state-atom conn-atom)
+                                                                 (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
+                                                                   ((:save-state-async! io) state-file @state-atom))
+                                                                 (finish-resp! committed-resp))
+                                                               (do
+                                                                 (swap! state-atom assoc :connected? false :connection-error "send-failed")
+                                                                 (when conn-atom
+                                                                   ((:apply-conn-event! io) conn-atom {:type :dial-started} conn-opts))
+                                                                 (let [target-gen (if conn-atom (:generation @conn-atom 0) 1)
+                                                                       cursor (if conn-atom (:validator-cursor @conn-atom 0) 0)
+                                                                       home-set (if state-atom (:home-set @state-atom) [])
+                                                                       opts-with-gen (assoc (or conn-opts {})
+                                                                                            :generation target-gen
+                                                                                            :validator-cursor cursor
+                                                                                            :home-set home-set)]
+                                                                   ((:connect-validators! io)
+                                                                    identity bootstrap opts-with-gen
+                                                                    (fn [reconn]
+                                                                      (if (:ok? reconn)
+                                                                        (do
+                                                                          (when conn-atom
+                                                                            ((:apply-conn-event! io) conn-atom (assoc reconn :type :dial-ok :generation target-gen) conn-opts))
+                                                                          (let [replay-envs2 (light-core/build-unacked-replay-envelopes @state-atom (:privkey-bytes identity))
+                                                                                all-envs (into (vec replay-envs2) (:net-envelopes res))]
+                                                                            (send-async!
+                                                                             reconn
+                                                                             all-envs
+                                                                             (fn [sent2?]
+                                                                               (if sent2?
+                                                                                 (let [committed-resp (commit-intent!
+                                                                                                       res
+                                                                                                       {:mesh-submitted? true
+                                                                                                        :p2p-direct? false
+                                                                                                        :mesh-peers-targeted 1
+                                                                                                        :p2p-peers-targeted 0})]
+                                                                                   (swap! state-atom assoc :connected? true :connection-error nil)
+                                                                                   ((:sync-conn-diagnostics! io) state-atom conn-atom)
+                                                                                   (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
+                                                                                     ((:save-state-async! io) state-file @state-atom))
+                                                                                   (finish-resp! committed-resp))
+                                                                                 (let [err "send-failed"]
+                                                                                   (swap! state-atom
+                                                                                          (fn [st]
+                                                                                            (:state (deploy/route-control-plane-envelope
+                                                                                                     (assoc st :connected? false :connection-error err)
+                                                                                                     (first all-envs)
+                                                                                                     (light-rt/build-control-plane-failure-channels relay-url)))))
+                                                                                   (when conn-atom
+                                                                                     ((:apply-conn-event! io) conn-atom {:type :send-failed :error err :generation target-gen} conn-opts))
+                                                                                   (if (= verb "send")
+                                                                                     (do
+                                                                                       (when-let [intent (:fanout-intent res)]
+                                                                                         (swap! state-atom #(:state (light-core/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)}))))
+                                                                                       ((:sync-conn-diagnostics! io) state-atom conn-atom)
+                                                                                       (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
+                                                                                         ((:save-state-async! io) state-file @state-atom))
+                                                                                       (finish-immediate! (light-rt/build-send-failure-response verb res err :send-failed)))
+                                                                                     (do
+                                                                                       (swap! state-atom #(light-rt/merge-p2p-sessions-on-rollback prev-state % err))
+                                                                                       ((:sync-conn-diagnostics! io) state-atom conn-atom)
+                                                                                       (finish-immediate! (light-rt/build-send-failure-response verb res err :send-failed))))))))))
+                                                                        (let [err (or (:error reconn) "listener-disabled")]
+                                                                          (when conn-atom
+                                                                            ((:apply-conn-event! io) conn-atom {:type :dial-failed :error err :node (:node reconn) :generation target-gen} conn-opts))
                                                                           (swap! state-atom
                                                                                  (fn [st]
                                                                                    (:state (deploy/route-control-plane-envelope
                                                                                             (assoc st :connected? false :connection-error err)
-                                                                                            (first all-envs)
+                                                                                            (first live-envs)
                                                                                             (light-rt/build-control-plane-failure-channels relay-url)))))
-                                                                          (when conn-atom
-                                                                            ((:apply-conn-event! io) conn-atom {:type :send-failed :error err :generation target-gen} conn-opts))
                                                                           (if (= verb "send")
                                                                             (do
-                                                                              (when-let [intent (:fanout-intent res)]
-                                                                                (swap! state-atom #(:state (light-core/commit-delivery-outcome % intent {:mesh-submitted? false :p2p-direct? false :error err :now-ms (now-ms)}))))
                                                                               ((:sync-conn-diagnostics! io) state-atom conn-atom)
                                                                               (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
                                                                                 ((:save-state-async! io) state-file @state-atom))
-                                                                              (finish-immediate! (light-rt/build-send-failure-response verb res err :send-failed)))
+                                                                              (finish-immediate! (light-rt/build-send-failure-response verb res err :dial-failed)))
                                                                             (do
                                                                               (swap! state-atom #(light-rt/merge-p2p-sessions-on-rollback prev-state % err))
                                                                               ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                              (finish-immediate! (light-rt/build-send-failure-response verb res err :send-failed))))))))
-                                                                  (let [err (or (:error reconn) "listener-disabled")]
-                                                                    (when conn-atom
-                                                                      ((:apply-conn-event! io) conn-atom {:type :dial-failed :error err :node (:node reconn) :generation target-gen} conn-opts))
-                                                                    (swap! state-atom
-                                                                           (fn [st]
-                                                                             (:state (deploy/route-control-plane-envelope
-                                                                                      (assoc st :connected? false :connection-error err)
-                                                                                      (first live-envs)
-                                                                                      (light-rt/build-control-plane-failure-channels relay-url)))))
-                                                                    (if (= verb "send")
-                                                                      (do
-                                                                        ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                        (when (and state-file (or deferred-forward? (not= prev-state @state-atom)))
-                                                                          ((:save-state-async! io) state-file @state-atom))
-                                                                        (finish-immediate! (light-rt/build-send-failure-response verb res err :dial-failed)))
-                                                                      (do
-                                                                        (swap! state-atom #(light-rt/merge-p2p-sessions-on-rollback prev-state % err))
-                                                                        ((:sync-conn-diagnostics! io) state-atom conn-atom)
-                                                                        (finish-immediate! (light-rt/build-send-failure-response verb res err :dial-failed)))))))))))))))))))]
+                                                                              (finish-immediate! (light-rt/build-send-failure-response verb res err :dial-failed))))))))))))))]
+                                                    (if currently-live?
+                                                      (send-async! @conn-atom live-envs on-val-result!)
+                                                      (on-val-result! false))))))))]
                                     (if-let [exec-planned! (:execute-planned-effects! io)]
                                       (exec-planned! state-atom eff-domain-verb effective-map res1 art-relay after-planned!)
                                       (after-planned! res1)))))]
@@ -513,9 +523,16 @@
                                 (run-handle! (assoc @state-atom :runtime-ctx (merge (:runtime-ctx @state-atom) ((:build-runtime-ctx io)))))
 
                                 hydrated-from-cache?
-                                ((:hydrate-state-for-read! io) state-file state-atom eff-domain-verb effective-map-with-now art-relay-urls run-handle!)
+                                ((:hydrate-state-for-read! io)
+                                 state-file state-atom eff-domain-verb effective-map-with-now art-relay-urls
+                                 (fn [st-hyd]
+                                   (reset! state-atom st-hyd)
+                                   (if (and (= eff-domain-verb "artifact-get")
+                                            (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb effective-map-with-now)))
+                                     ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb effective-map-with-now art-relay-urls run-handle!)
+                                     (run-handle! st-hyd))))
 
-                                (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status"} eff-domain-verb)
+                                (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status" "artifact-list" "artifact-get"} eff-domain-verb)
                                 ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb effective-map-with-now art-relay-urls run-handle!)
 
                                 :else
@@ -864,9 +881,16 @@
                                                                         cmd-res))))]
                                                   (cond
                                                     hyd-read?
-                                                    ((:hydrate-state-for-read! io) state-file state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
+                                                    ((:hydrate-state-for-read! io)
+                                                     state-file state-atom eff-domain-verb cmd-map art-relay-urls
+                                                     (fn [st-hyd]
+                                                       (reset! state-atom st-hyd)
+                                                       (if (and (= eff-domain-verb "artifact-get")
+                                                                (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb cmd-map)))
+                                                         ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
+                                                         (run-handle! st-hyd))))
 
-                                                    (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status"} eff-domain-verb)
+                                                    (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status" "artifact-list" "artifact-get"} eff-domain-verb)
                                                     ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
 
                                                     :else

@@ -2348,7 +2348,8 @@
       (cb @state-atom)
       (let [kind (:kind plan)
             sub (:subnet plan)]
-        (if (= :capability-list kind)
+        (cond
+          (= :capability-list kind)
           (let [prefix (str (or (:prefix plan) ""))
                 list-url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str sub))
                               "&prefix=" (js/encodeURIComponent prefix))]
@@ -2383,6 +2384,49 @@
                                     (step (rest rem))))
                                  (step (rest rem))))))]
                    (step entries))))))
+
+          (= :artifact-list kind)
+          (let [prefix (str (or (:prefix plan) ""))
+                list-url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str sub))
+                              "&prefix=" (js/encodeURIComponent prefix))]
+            (http-get-string!
+             list-url 10000
+             (fn [body]
+               (let [parsed (when (and (string? body) (not (str/blank? body)))
+                              (or (try (js->clj (js/JSON.parse body)) (catch :default _ nil))
+                                  (try (edn/read-string body) (catch :default _ nil))))
+                     entries (vec (take 128 (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
+                                                (when (sequential? parsed) parsed)
+                                                [])))]
+                 (doseq [e entries]
+                   (let [raw-ptr (or (get e "pointer") (:pointer e) e)
+                         norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                         p-path (when norm-ptr (:pointer/path norm-ptr))]
+                     (when p-path
+                       (let [hyd (light-core/hydrate-fetched-artifact-pointer @state-atom sub p-path raw-ptr)]
+                         (when (:ok? hyd)
+                           (reset! state-atom (:state hyd)))))))
+                 (cb @state-atom)))))
+
+          (= :artifact-cid kind)
+          (let [cid (:cid plan)]
+            (http-get-bytes!
+             (str base "/artifact/v1/blob/" cid)
+             nil 15000
+             (fn [res]
+               (if-not (:ok? res)
+                 (cb @state-atom)
+                 (let [u8 (crypto/compact-u8 (:bytes res))
+                       hyd (light-core/hydrate-fetched-artifact-blob @state-atom cid u8)]
+                   (if (:ok? hyd)
+                     (do
+                       (reset! state-atom (:state hyd))
+                       (cb @state-atom))
+                     (do
+                       (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                       (cb @state-atom))))))))
+
+          :else
           (let [path (:path plan)
                 ptr-url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
                              "&path=" (js/encodeURIComponent (str path)))]
@@ -4593,6 +4637,23 @@
       :connection-live? connection-live?
       :send-routed-envelopes! send-routed-envelopes!
       :send-all-envelopes! send-all-envelopes!
+      :send-all-envelopes-async! (fn [conn envs cb]
+                                   (let [sfn (:send-fn conn)]
+                                     (cond
+                                       (or (nil? sfn) (empty? envs))
+                                       (cb (boolean (send-all-envelopes! sfn envs)))
+
+                                       (= :http-relay (:transport conn))
+                                       (letfn [(step [rem all-ok?]
+                                                 (if (empty? rem)
+                                                   (cb all-ok?)
+                                                   (sfn (first rem)
+                                                        (fn [ok?]
+                                                          (step (rest rem) (and all-ok? (true? ok?)))))))]
+                                         (step (vec envs) true))
+
+                                       :else
+                                       (cb (boolean (send-all-envelopes! sfn envs))))))
       :reconnect-cps! (fn [rfn on-done] (rfn on-done))
       :connect-validators! connect-validators!
       :apply-conn-event! apply-conn-event!
