@@ -11,13 +11,13 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
-            #?(:cljs [bitecho.light-node.core :as light-core])
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -591,22 +591,13 @@
        effective-dac (assoc :dac effective-dac)))))
 
 (defn- verify-mesh-agent-dac
-  "Pure helper. Verifies DAC on incoming agent envelope if present."
+  "Pure helper. Verifies DAC on incoming agent envelope if present via canonical `data/verify-dac` (BIP-040 Wave A1)."
   [dac agent-pub-hex epoch opts]
-  #?(:clj
-     (if-let [v-fn (try (requiring-resolve 'bitecho.light-node.core/verify-dac) (catch Exception _ nil))]
-       (let [res (v-fn dac {:expected-agent-pubkey agent-pub-hex
-                            :current-epoch epoch
-                            :required-scope (:required-scope opts)
-                            :revoked-dac-ids (:revoked-dacs opts)})]
-         (boolean (:ok? res)))
-       false)
-     :cljs
-     (let [res (light-core/verify-dac dac {:expected-agent-pubkey agent-pub-hex
-                                           :current-epoch epoch
-                                           :required-scope (:required-scope opts)
-                                           :revoked-dac-ids (:revoked-dacs opts)})]
-       (boolean (:ok? res)))))
+  (boolean
+   (:ok? (data/verify-dac dac {:expected-agent-pubkey agent-pub-hex
+                               :current-epoch epoch
+                               :required-scope (:required-scope opts)
+                               :revoked-dac-ids (:revoked-dacs opts)}))))
 
 (defonce ^:private mesh-crypto-boundary (crypto/make-crypto-boundary))
 

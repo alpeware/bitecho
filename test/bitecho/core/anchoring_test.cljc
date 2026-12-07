@@ -54,7 +54,7 @@
                                        :gate/admission :allowlist
                                        :gate/trust-anchors #{pub}}
                          :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                         :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist}}]
+                         :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{pub}}}]
                          :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
                  ptrs (mapv (fn [p]
                               (let [b (data/make-blob (fressian/utf8->bytes (str "val-for-" p)) "text/plain")
@@ -117,7 +117,7 @@
                                        :gate/admission :allowlist
                                        :gate/trust-anchors #{pub}}
                          :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                         :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist}}]
+                         :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{pub}}}]
                          :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
                  ptrs (mapv (fn [p]
                               (let [b (data/make-blob (fressian/utf8->bytes (str "val-for-" p)) "text/plain")
@@ -171,7 +171,7 @@
                                               :gate/admission :allowlist
                                               :gate/trust-anchors #{pub-parent pub-child1 pub-child2}}
                                 :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                                :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist}}]
+                                :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist :signers #{pub-parent pub-child1 pub-child2}}}]
                                 :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
                  child-policy {:subnet/id child-sid
                                :subnet/parent-id parent-sid
@@ -179,7 +179,7 @@
                                              :gate/admission :allowlist
                                              :gate/trust-anchors #{pub-child1 pub-child2}}
                                :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                               :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist}}]
+                               :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{pub-child1 pub-child2}}}]
                                :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
                  q-signers (when use-quorum?
                              [{:pubkey pub-child1 :privkey (:private kp-child1)}
@@ -253,7 +253,7 @@
                                        :gate/admission :allowlist
                                        :gate/trust-anchors #{pub-parent pub-child}}
                          :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                         :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist}}]
+                         :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist :signers #{pub-parent pub-child}}}]
                          :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
           child-policy {:subnet/id child-sid
                         :subnet/parent-id parent-sid
@@ -261,7 +261,7 @@
                                       :gate/admission :allowlist
                                       :gate/trust-anchors #{pub-child}}
                         :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                        :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist}}]
+                        :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{pub-child}}}]
                         :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}
                         :subnet/anchoring {:trigger :on-change
                                            :authority-privkey (:private kp-child)
@@ -335,13 +335,13 @@
           parent-policy {:subnet/id parent-sid
                          :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{pub-parent}}
                          :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                         :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist}}]
+                         :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist :signers #{pub-parent}}}]
                          :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
           child-policy {:subnet/id child-sid
                         :subnet/parent-id parent-sid
                         :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{pub-child}}
                         :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                        :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist}}]
+                        :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{pub-child}}}]
                         :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
           parent-inst (:instance (subnet/init-subnet-instance parent-policy))
           child-inst (:instance (subnet/init-subnet-instance child-policy))
@@ -377,13 +377,13 @@
           parent-policy {:subnet/id parent-sid
                          :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{pub-parent}}
                          :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                         :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist}}]
+                         :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist :signers #{pub-parent}}}]
                          :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
           child-policy {:subnet/id child-sid
                         :subnet/parent-id parent-sid
                         :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{pub-parent}}
                         :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                        :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist}}]
+                        :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{pub-parent}}}]
                         :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
           parent-inst (:instance (subnet/init-subnet-instance parent-policy))
           child-inst (:instance (subnet/init-subnet-instance child-policy))
@@ -419,7 +419,7 @@
                    :pointer/proof proof}
           ptr (data/sign-pointer (:private kp) raw-ptr)
           ctx {:subnet "parent-sub"
-               :path-acl [{:pattern "anchor/*" :principal {:type :allowlist}}]
+               :path-acl [{:pattern "anchor/*" :principal {:type :allowlist :signers #{pub}}}]
                :trust-anchors #{pub}
                :blobs {:entries {}}}
           res (data/verify-pointer ptr ctx)]
@@ -437,13 +437,13 @@
           parent-policy {:subnet/id parent-sid
                          :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{pub-parent}}
                          :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                         :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist}}]
+                         :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist :signers #{pub-parent}}}]
                          :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
           child-policy {:subnet/id child-sid
                         :subnet/parent-id parent-sid
                         :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{pub-child}}
                         :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                        :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist}}]
+                        :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{pub-child}}}]
                         :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}
                         :subnet/anchoring {:trigger :on-change
                                            :authority-privkey (:private kp-parent)

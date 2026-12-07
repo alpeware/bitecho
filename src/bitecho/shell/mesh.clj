@@ -5,6 +5,7 @@
    embedded HTTP /healthz & /statusz diagnostics, and node lifecycle management."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
+            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
@@ -356,15 +357,13 @@
        effective-dac (assoc :dac effective-dac)))))
 
 (defn- verify-mesh-agent-dac
-  "Pure helper. Verifies DAC on incoming agent envelope if present."
+  "Pure helper. Verifies DAC on incoming agent envelope if present via canonical `data/verify-dac` (BIP-040 Wave A1)."
   [dac agent-pub-hex epoch opts]
-  (if-let [v-fn (try (requiring-resolve 'bitecho.light-node.core/verify-dac) (catch Exception _ nil))]
-    (let [res (v-fn dac {:expected-agent-pubkey agent-pub-hex
-                         :current-epoch epoch
-                         :required-scope (:required-scope opts)
-                         :revoked-dac-ids (:revoked-dacs opts)})]
-      (:ok? res))
-    false))
+  (boolean
+   (:ok? (data/verify-dac dac {:expected-agent-pubkey agent-pub-hex
+                               :current-epoch epoch
+                               :required-scope (:required-scope opts)
+                               :revoked-dac-ids (:revoked-dacs opts)}))))
 
 (defonce ^:private mesh-crypto-boundary (crypto/make-crypto-boundary))
 

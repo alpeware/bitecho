@@ -112,6 +112,7 @@
                                     :gate/trust-anchors #{ns1-pub ns2-pub ns3-pub}
                                     :gate/governance {:governance/type :cold-key-or-quorum
                                                       :cold-pubkey cold-pub
+                                                      :signers #{ns1-pub ns2-pub ns3-pub}
                                                       :threshold 2}}
                       :subnet/path-acl [{:pattern "subnet/policy"
                                          :principal {:type :governance}}
@@ -120,7 +121,7 @@
                                         {:pattern "tls/*"
                                          :principal {:type :leader}}
                                         {:pattern "mail/*"
-                                         :principal {:type :allowlist}}]
+                                         :principal {:type :allowlist :signers #{ns1-pub ns2-pub ns3-pub}}}]
                       :subnet/economy {:economy/mode :none
                                        :economy/burn-floor 0
                                        :economy/settlement-take-bps 0}
@@ -294,6 +295,7 @@
                                      :gate/admission :allowlist
                                      :gate/trust-anchors #{ns1-pub ns2-pub ns3-pub}
                                      :gate/governance {:governance/type :quorum
+                                                       :signers #{ns1-pub ns2-pub ns3-pub}
                                                        :threshold 2}}
                        :subnet/path-acl [{:pattern "subnet/policy" :principal {:type :governance}}]
                        :subnet/economy {:economy/mode :none :burn-floor 0 :settlement-take-bps 0}

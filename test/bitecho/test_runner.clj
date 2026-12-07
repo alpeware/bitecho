@@ -5,6 +5,7 @@
             [bitecho.batch2-matrix-v2-fixes-test]
             [bitecho.batch3-faucet-spend-dac-test]
             [bitecho.bip016-shaped-sim-test]
+            [bitecho.bip040-wave-a-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]

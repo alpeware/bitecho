@@ -1470,7 +1470,8 @@
              (or (nil? expires-epoch) (integer? expires-epoch))
              (or (nil? max-spend-per-epoch) (integer? max-spend-per-epoch))
              (>= (long (or issued-epoch 0)) 0)
-             (>= (long (or expires-epoch 0)) (long (or issued-epoch 0)))
+             (or (zero? (long (or expires-epoch 0)))
+                 (>= (long (or expires-epoch 0)) (long (or issued-epoch 0))))
              (>= (long (or max-spend-per-epoch 0)) 0)
              (or (nil? scopes)
                  (and (coll? scopes)
@@ -1551,97 +1552,10 @@
 
 (defn verify-dac
   "Verifies a Delegated Agent Certificate (DAC) against expected agent key, epoch, revocations, and scope.
-   Strictly fails closed returning {:ok? false :valid? false :error <reason>} on any validation failure."
-  [dac {:keys [expected-agent-pubkey current-epoch revoked-dac-ids required-scope]}]
-  (try
-    (let [d (normalize-wire-map dac)]
-      (cond
-        (or (not (map? d))
-            (not (string? (:anchor-pubkey d))) (str/blank? (:anchor-pubkey d))
-            (not (string? (:agent-pubkey d))) (str/blank? (:agent-pubkey d))
-            (not (string? (:dac-id d))) (str/blank? (:dac-id d))
-            (not (string? (:signature d))) (str/blank? (:signature d))
-            (not (integer? (:issued-epoch d)))
-            (not (integer? (:expires-epoch d)))
-            (not (integer? (:max-spend-per-epoch d)))
-            (< (long (:max-spend-per-epoch d)) 0)
-            (and (some? current-epoch) (not (integer? current-epoch)))
-            (and (some? expected-agent-pubkey) (not (string? expected-agent-pubkey)))
-            (not (coll? (:scopes d)))
-            (empty? (:scopes d))
-            (not (every? (fn [x] (and (or (string? x) (keyword? x) (symbol? x))
-                                      (not (str/blank? (name x)))))
-                         (:scopes d))))
-        {:ok? false :valid? false :error "malformed-dac"}
-
-        (or (not (valid-pubkey-hex? (:anchor-pubkey d)))
-            (not (valid-pubkey-hex? (:agent-pubkey d)))
-            (= (normalize-pubkey-hex (:anchor-pubkey d)) (normalize-pubkey-hex (:agent-pubkey d))))
-        {:ok? false :valid? false :error "invalid-dac-keys"}
-
-        (and expected-agent-pubkey
-             (or (not (valid-pubkey-hex? expected-agent-pubkey))
-                 (not= (normalize-pubkey-hex expected-agent-pubkey)
-                       (normalize-pubkey-hex (:agent-pubkey d)))))
-        {:ok? false :valid? false :error "dac-agent-mismatch"}
-
-        (or (< (long (:expires-epoch d)) (long (:issued-epoch d)))
-            (and (integer? current-epoch) (< (long (:expires-epoch d)) (long current-epoch))))
-        {:ok? false :valid? false :error "dac-expired"}
-
-        (and (integer? current-epoch) (> (long (:issued-epoch d)) (+ (long current-epoch) 2)))
-        {:ok? false :valid? false :error "dac-future-epoch"}
-
-        (contains? (set (or revoked-dac-ids [])) (:dac-id d))
-        {:ok? false :valid? false :error "dac-revoked"}
-
-        :else
-        (let [norm-anchor (normalize-pubkey-hex (:anchor-pubkey d))
-              norm-agent (normalize-pubkey-hex (:agent-pubkey d))
-              iss-ep (long (:issued-epoch d))
-              exp-ep (long (:expires-epoch d))
-              max-spend (long (:max-spend-per-epoch d))
-              sorted-scopes (vec (sort (distinct (map (fn [s] (str/lower-case (name s))) (:scopes d)))))]
-          (if (and required-scope
-                   (let [req-set (if (coll? required-scope)
-                                   (set (map (fn [s] (str/lower-case (name s))) required-scope))
-                                   #{(str/lower-case (name required-scope))})]
-                     (not (some req-set sorted-scopes))))
-            {:ok? false :valid? false :error "dac-scope-not-permitted"}
-            (let [canonical-str (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
-                  expected-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
-                  supplied-id (str/lower-case (str/trim (str (:dac-id d))))
-                  anchor-pub-bytes (try (basalt/hex->bytes norm-anchor) (catch #?(:clj Exception :cljs :default) _ nil))
-                  sig-bytes (try (basalt/hex->bytes (:signature d)) (catch #?(:clj Exception :cljs :default) _ nil))]
-              (cond
-                (not= supplied-id expected-id)
-                {:ok? false :valid? false :error "invalid-dac-id" :expected_dac_id expected-id}
-
-                (not (and anchor-pub-bytes sig-bytes
-                          (crypto/verify anchor-pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes)))
-                {:ok? false :valid? false :error "invalid-dac-signature"}
-
-                :else
-                (let [canonical-dac {:bitecho/type :dac
-                                     :dac-id expected-id
-                                     :anchor-pubkey norm-anchor
-                                     :agent-pubkey norm-agent
-                                     :issued-epoch iss-ep
-                                     :expires-epoch exp-ep
-                                     :max-spend-per-epoch max-spend
-                                     :scopes sorted-scopes
-                                     :signature (:signature d)}]
-                  {:ok? true
-                   :valid? true
-                   :dac canonical-dac
-                   :dac-id expected-id
-                   :anchor-pubkey norm-anchor
-                   :agent-pubkey norm-agent
-                   :issued-epoch iss-ep
-                   :expires-epoch exp-ep
-                   :max-spend-per-epoch max-spend
-                   :scopes sorted-scopes})))))))
-    (catch #?(:clj Exception :cljs :default) _ {:ok? false :valid? false :error "malformed-dac"})))
+   Delegates directly to the single canonical `bitecho.core.data/verify-dac` (BIP-040 Wave A1),
+   preserving the `{:ok? <bool> :valid? <bool> :error <str-or-nil> ...}` return map for all callers."
+  [dac opts]
+  (data/verify-dac (if (map? dac) (normalize-wire-map dac) dac) opts))
 
 ;; -----------------------------------------------------------------------------
 ;; Milestone 5 (Pillar B): In-Band Authenticated Chain State Snapshot Protocol
@@ -7035,7 +6949,7 @@
                          :subnet/parent-id parent-sid
                          :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{(:pubkey state)}}
                          :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
-                         :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist}}]
+                         :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{(:pubkey state)}}}]
                          :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}
                          :subnet/anchoring {:trigger :epoch
                                             :authority-privkey privkey-bytes

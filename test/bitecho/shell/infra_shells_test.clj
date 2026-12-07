@@ -397,7 +397,7 @@
                        :subnet/gate {:gate/mode :permissioned
                                      :gate/admission :mtls-cert
                                      :gate/trust-anchors #{client-spki-hex ns1-pub}}
-                       :subnet/path-acl [{:pattern "web/*" :principal {:type :allowlist}}]
+                       :subnet/path-acl [{:pattern "web/*" :principal {:type :allowlist :signers #{client-spki-hex ns1-pub}}}]
                        :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
                        :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
           pub-rt (infra/start-subnet-runtime! {:state-dir (io/file tmp-dir "pub")

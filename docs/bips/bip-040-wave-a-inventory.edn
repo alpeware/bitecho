@@ -1,0 +1,97 @@
+{:bip-id "BIP-040"
+ :wave :wave-a
+ :verified-head "a8b1478"
+ :date "2026-12-07"
+ :dac-verifiers
+ [{:id :core-data-verify-dac
+   :file "src/bitecho/core/data.cljc"
+   :symbol 'bitecho.core.data/verify-dac
+   :role :canonical-single-authority}
+  {:id :core-data-verify-anchor-dac
+   :file "src/bitecho/core/data.cljc"
+   :symbol 'bitecho.core.data/verify-anchor-dac
+   :delegates-to 'bitecho.core.data/verify-dac}
+  {:id :light-node-verify-dac
+   :file "src/bitecho/light_node/core.cljc"
+   :symbol 'bitecho.light-node.core/verify-dac
+   :delegates-to 'bitecho.core.data/verify-dac}
+  {:id :core-subnet-verify-dac-credential
+   :file "src/bitecho/core/subnet.cljc"
+   :symbol 'bitecho.core.subnet/verify-dac-credential
+   :delegates-to 'bitecho.core.data/verify-dac}
+  {:id :core-subnet-verify-dac-pointer
+   :file "src/bitecho/core/subnet.cljc"
+   :symbol 'bitecho.core.subnet/verify-dac-pointer
+   :delegates-to 'bitecho.core.subnet/verify-dac-credential}
+  {:id :mesh-verify-agent-dac
+   :files ["src/bitecho/core/mesh.cljc" "src/bitecho/shell/mesh.clj"]
+   :symbol 'verify-mesh-agent-dac
+   :delegates-to 'bitecho.core.data/verify-dac}]
+ :dac-minters
+ [{:id :light-node-create-dac
+   :file "src/bitecho/light_node/core.cljc"
+   :symbol 'bitecho.light-node.core/create-dac
+   :canonical-id-enforced? true}
+  {:id :core-subnet-sign-dac-pointer
+   :file "src/bitecho/core/subnet.cljc"
+   :symbol 'bitecho.core.subnet/sign-dac-pointer
+   :canonical-id-enforced? true}]
+ :policy-definitions
+ [{:file "src/bitecho/core/infra.cljc" :symbol 'bitecho.core.infra/default-infra-policy}
+  {:file "src/bitecho/shell/infra.clj" :symbol 'bitecho.shell.infra/default-infra-policy}]
+ :acl-blast-radius
+ {:fail-closed-sites
+  [{:file "src/bitecho/core/data.cljc" :principal-type :leader :error :missing-leader-pubkeys}
+   {:file "src/bitecho/core/data.cljc" :principal-type :allowlist :error :missing-allowlist-signers :pubkeys-bound? true}
+   {:file "src/bitecho/core/data.cljc" :principal-type :quorum :error :missing-quorum-signers}
+   {:file "src/bitecho/core/data.cljc" :principal-type :governance :error :missing-governance-signers}
+   {:file "src/bitecho/core/data.cljc" :proof-type :quorum :fallback-removed? true}]
+  :distinct-union-site
+  {:file "src/bitecho/core/data.cljc" :principal-type :anchor-authority-or-dac :preserved? true}
+  :remediated-src-rules
+  [{:file "src/bitecho/core/infra.cljc" :patterns ["dns/*" "web/*" "bootstrap" "dir/*" "bounty/*" "head/*" "mail/*" "subnet/policy"]}
+   {:file "src/bitecho/shell/infra.clj" :patterns ["dns/*" "web/*" "bootstrap" "dir/*" "bounty/*" "head/*" "mail/*" "subnet/policy"]}
+   {:file "src/bitecho/light_node/core.cljc" :patterns ["anchor/*" "head/*"]}]}
+ :signer-sets
+ [{:id :trust-anchors
+   :source "startup config :trust-anchors"
+   :owning-circle "bitecho.org/infra"
+   :authorizes ["web/*" "bootstrap" "dir/*" "bounty/*" "head/*" "mail/*" "dns/*" "subnet/policy"]
+   :merge-candidate? false
+   :target-pointer "policy/signers/trust-anchors"}
+  {:id :dist-signers
+   :source "cold-set + k-nexus"
+   :owning-circle "bitecho.org/infra"
+   :authorizes ["dist/*" "anchor/*"]
+   :merge-candidate? false
+   :target-pointer "policy/signers/dist"}
+  {:id :releases-signers
+   :source "trust-anchors + dist-signers"
+   :owning-circle "bitecho.org/infra"
+   :authorizes ["releases/*" "web/app/*"]
+   :merge-candidate? true
+   :merge-note "Union of trust-anchors + dist-signers; evaluate merging into dist-signers in Wave C."}
+  {:id :pkg-signers
+   :source "dist-signers + k-axiom"
+   :owning-circle "bitecho.org/infra"
+   :authorizes ["pkg/*"]
+   :merge-candidate? true
+   :merge-note "Evaluate merging with dist-signers or doc-blog-signers once circle pointers land."}
+  {:id :doc-blog-signers
+   :source "trust-anchors + pkg-signers + k-lumen + k-vector"
+   :owning-circle "bitecho.org/dev"
+   :authorizes ["patches/*" "docs/*" "plans/*" "policy/*" "reviews/*" "web/SKILL.md" "web/ONBOARDING.md" "web/index.md" "web/llms.txt" "llms.txt" "web/references/*" "web/agents/*" "web/blog/*" "blog/*" "web/bip/*" "bip/*" "config/*" "sla/*" "incidents/*" "deploy/*" "research/*"]
+   :merge-candidate? false
+   :target-pointer "policy/signers/dev-publish"}
+  {:id :telemetry-signers
+   :source "doc-blog-signers + k-node1 + k-node2 + k-node3"
+   :owning-circle "bitecho.org/ops"
+   :authorizes ["telemetry/*"]
+   :merge-candidate? false
+   :target-pointer "policy/signers/telemetry"}
+  {:id :acl-signers
+   :source "per-rule explicit :signers / :pubkeys"
+   :owning-circle "per-subnet"
+   :authorizes ["custom subnet path-acl rules"]
+   :merge-candidate? false
+   :target-pointer "policy/signers/subnet-acl"}]}

@@ -291,33 +291,14 @@
 ;; =============================================================================
 
 (defn- verify-dac-credential
-  "Verifies a DAC map against `:gate/trust-anchors` and expected `sender-pubkey`."
+  "Verifies a DAC map against `:gate/trust-anchors` and expected `sender-pubkey`.
+   Delegates directly to the single canonical `bitecho.core.data/verify-dac` (BIP-040 Wave A1)."
   [dac sender-pubkey trust-anchors current-epoch]
-  (if-not (and (map? dac)
-               (string? (:anchor-pubkey dac))
-               (string? (:agent-pubkey dac))
-               (string? (:signature dac)))
-    false
-    (let [norm-anchor (normalize-hex (:anchor-pubkey dac))
-          norm-agent (normalize-hex (:agent-pubkey dac))
-          norm-sender (normalize-hex sender-pubkey)
-          anchors (set (map normalize-hex trust-anchors))
-          iss-ep (long (or (:issued-epoch dac) 0))
-          exp-ep (long (or (:expires-epoch dac) 0))
-          max-spend (long (or (:max-spend-per-epoch dac) 0))
-          sorted-scopes (vec (sort (distinct (map #(str/lower-case (name %)) (or (:scopes dac) [])))))
-          canonical-str (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
-          pub-bytes (try (basalt/hex->bytes norm-anchor) (catch #?(:clj Exception :cljs :default) _ nil))
-          sig-bytes (try (basalt/hex->bytes (:signature dac)) (catch #?(:clj Exception :cljs :default) _ nil))]
-      (boolean
-       (and (= norm-agent norm-sender)
-            (contains? anchors norm-anchor)
-            (integer? current-epoch)
-            (<= iss-ep (long current-epoch))
-            (>= exp-ep (long current-epoch))
-            pub-bytes
-            sig-bytes
-            (crypto/verify pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes))))))
+  (boolean
+   (and (integer? current-epoch)
+        (:ok? (data/verify-dac dac {:expected-agent-pubkey sender-pubkey
+                                    :trust-anchors trust-anchors
+                                    :current-epoch current-epoch})))))
 
 (defn- path-acl-signers
   [policy]

@@ -321,7 +321,8 @@
         doc-blog-signers (into anchors (into pkg-signers [k-lumen k-vector]))
         thresh (long (or threshold (max 1 (min 2 (count anchors)))))
         gov (cond-> {:governance/type (if cold-pk :cold-key-or-quorum :quorum)
-                     :threshold thresh}
+                     :threshold thresh
+                     :signers anchors}
               cold-pk (assoc :cold-pubkey cold-pk))
         gate (cond-> {:gate/mode :permissioned
                       :gate/admission :allowlist
@@ -331,7 +332,7 @@
                (assoc :gate/acme-thumbprint (str/trim acme-thumbprint)))
         dns-rule (if dom-pk
                    {:pattern "dns/*" :principal {:type :pubkey :pubkey dom-pk}}
-                   {:pattern "dns/*" :principal {:type :allowlist}})
+                   {:pattern "dns/*" :principal {:type :allowlist :signers anchors}})
         base (cond-> {:subnet/id sid
                       :subnet/parent-id "global"
                       :subnet/hosted-subnets hosted
@@ -360,14 +361,14 @@
                                         {:pattern "sla/*"            :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "deploy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/app/*"        :principal {:type :allowlist :signers releases-signers}}
-                                        {:pattern "web/*"            :principal {:type :allowlist}}
-                                        {:pattern "bootstrap"        :principal {:type :allowlist}}
-                                        {:pattern "dir/*"            :principal {:type :allowlist}}
+                                        {:pattern "web/*"            :principal {:type :allowlist :signers anchors}}
+                                        {:pattern "bootstrap"        :principal {:type :allowlist :signers anchors}}
+                                        {:pattern "dir/*"            :principal {:type :allowlist :signers anchors}}
                                         {:pattern "acme/challenge/*" :principal {:type :leader}}
                                         {:pattern "tls/*"            :principal {:type :leader}}
-                                        {:pattern "bounty/*"         :principal {:type :allowlist}}
-                                        {:pattern "head/*"           :principal {:type :allowlist}}
-                                        {:pattern "mail/*"           :principal {:type :allowlist}}
+                                        {:pattern "bounty/*"         :principal {:type :allowlist :signers anchors}}
+                                        {:pattern "head/*"           :principal {:type :allowlist :signers anchors}}
+                                        {:pattern "mail/*"           :principal {:type :allowlist :signers anchors}}
                                         {:pattern "storage/<pubkey>/*" :principal {:type :self-path-owner}}
                                         {:pattern "capability/<pubkey>/*" :principal {:type :self-path-owner}}
                                         {:pattern "subnet/*/capability/<pubkey>/*" :principal {:type :self-path-owner}}

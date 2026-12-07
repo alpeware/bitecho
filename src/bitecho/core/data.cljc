@@ -684,59 +684,159 @@
   (when-let [s (canonical-dac-string dac)]
     (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes s))))))
 
+(defn- valid-dac-pubkey-hex?
+  [s]
+  (let [h (normalize-hex s)]
+    (boolean (and h
+                  (re-matches #"[0-9a-f]+" h)
+                  (or (= 64 (count h)) (= 88 (count h)))))))
+
+(defn verify-dac
+  "BIP-040 Wave A1: Single canonical pure `.cljc` verifier for Delegated Agent Certificates (DACs).
+   Enforces:
+   - Well-formed fields & non-empty scopes,
+   - Valid pubkeys & `anchor != agent` (`\"invalid-dac-keys\"`),
+   - Optional `:expected-agent-pubkey` match (`\"dac-agent-mismatch\"`, SPKI-normalized),
+   - Optional `:trust-anchors` membership (`\"dac-anchor-untrusted\"`, SPKI-normalized),
+   - Expiry: when `expires-epoch > 0`, requires `expires-epoch >= issued-epoch` and
+     `(<= current-epoch expires-epoch)`; preserves live `expires-epoch == 0` (never-expires)
+     compatibility unless `:disallow-never-expires?` is true,
+   - Future clock-skew bound: `issued-epoch <= current-epoch + 2` (`\"dac-future-epoch\"`),
+   - Revocations (`\"dac-revoked\"`),
+   - Optional `:required-scope` (`\"dac-scope-not-permitted\"`),
+   - Canonical `dac_id == sha256(\"bitecho-dac-v1|...\")` (`\"invalid-dac-id\"` + `:expected_dac_id`),
+   - Ed25519 signature over canonical string (`\"invalid-dac-signature\"`).
+   Always returns a canonical `{:ok? <bool> :valid? <bool> :error <str-or-nil> ...}` map."
+  [dac {:keys [expected-agent-pubkey trust-anchors current-epoch revoked-dac-ids required-scope disallow-never-expires?]}]
+  (try
+    (if-not (map? dac)
+      {:ok? false :valid? false :error "malformed-dac"}
+      (let [raw-anchor (or (:anchor-pubkey dac) (get dac "anchor_pubkey") (get dac "anchor-pubkey"))
+            raw-agent (or (:agent-pubkey dac) (get dac "agent_pubkey") (get dac "agent-pubkey"))
+            raw-id (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id"))
+            raw-sig (or (:signature dac) (get dac "signature"))
+            raw-iss (or (:issued-epoch dac) (get dac "issued_epoch") (get dac "issued-epoch"))
+            raw-exp (or (:expires-epoch dac) (get dac "expires_epoch") (get dac "expires-epoch"))
+            raw-max (if (contains? dac :max-spend-per-epoch)
+                      (:max-spend-per-epoch dac)
+                      (or (get dac "max_spend_per_epoch") (get dac "max-spend-per-epoch") 0))
+            raw-scopes (or (:scopes dac) (get dac "scopes"))]
+        (cond
+          (or (not (string? raw-anchor)) (str/blank? raw-anchor)
+              (not (string? raw-agent)) (str/blank? raw-agent)
+              (not (string? raw-id)) (str/blank? raw-id)
+              (not (string? raw-sig)) (str/blank? raw-sig)
+              (not (integer? raw-iss))
+              (not (integer? raw-exp))
+              (not (integer? raw-max))
+              (< (long raw-max) 0)
+              (and (some? current-epoch) (not (integer? current-epoch)))
+              (and (some? expected-agent-pubkey) (not (string? expected-agent-pubkey)))
+              (not (coll? raw-scopes))
+              (empty? raw-scopes)
+              (not (every? (fn [x] (and (or (string? x) (keyword? x) (symbol? x))
+                                        (not (str/blank? (name x)))))
+                           raw-scopes)))
+          {:ok? false :valid? false :error "malformed-dac"}
+
+          (or (not (valid-dac-pubkey-hex? raw-anchor))
+              (not (valid-dac-pubkey-hex? raw-agent))
+              (= (normalize-spki-hex raw-anchor) (normalize-spki-hex raw-agent)))
+          {:ok? false :valid? false :error "invalid-dac-keys"}
+
+          (and expected-agent-pubkey
+               (or (not (valid-dac-pubkey-hex? expected-agent-pubkey))
+                   (not= (normalize-spki-hex expected-agent-pubkey)
+                         (normalize-spki-hex raw-agent))))
+          {:ok? false :valid? false :error "dac-agent-mismatch"}
+
+          (and (some? trust-anchors)
+               (let [norm-anchors (set (keep normalize-hex trust-anchors))
+                     norm-anchors-spki (set (keep normalize-spki-hex norm-anchors))
+                     anchor-hex (normalize-hex raw-anchor)
+                     anchor-spki (normalize-spki-hex raw-anchor)]
+                 (not (or (contains? norm-anchors anchor-hex)
+                          (and anchor-spki (contains? norm-anchors-spki anchor-spki))))))
+          {:ok? false :valid? false :error "dac-anchor-untrusted"}
+
+          (let [iss-ep (long raw-iss)
+                exp-ep (long raw-exp)]
+            (or (and disallow-never-expires? (zero? exp-ep))
+                (and (pos? exp-ep) (< exp-ep iss-ep))
+                (neg? exp-ep)
+                (and (integer? current-epoch)
+                     (pos? exp-ep)
+                     (< exp-ep (long current-epoch)))))
+          {:ok? false :valid? false :error "dac-expired"}
+
+          (and (integer? current-epoch) (> (long raw-iss) (+ (long current-epoch) 2)))
+          {:ok? false :valid? false :error "dac-future-epoch"}
+
+          (contains? (set (keep normalize-hex (or revoked-dac-ids []))) (normalize-hex raw-id))
+          {:ok? false :valid? false :error "dac-revoked"}
+
+          :else
+          (let [norm-anchor (normalize-hex raw-anchor)
+                norm-agent (normalize-hex raw-agent)
+                iss-ep (long raw-iss)
+                exp-ep (long raw-exp)
+                max-spend (long raw-max)
+                sorted-scopes (vec (sort (distinct (map #(str/lower-case (name %)) raw-scopes))))]
+            (if (and required-scope
+                     (let [req-set (if (coll? required-scope)
+                                     (set (map #(str/lower-case (name %)) required-scope))
+                                     #{(str/lower-case (name required-scope))})]
+                       (not (some req-set sorted-scopes))))
+              {:ok? false :valid? false :error "dac-scope-not-permitted"}
+              (let [canonical-str (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
+                    expected-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
+                    supplied-id (normalize-hex raw-id)
+                    anchor-pub-bytes (try (basalt/hex->bytes norm-anchor) (catch #?(:clj Exception :cljs :default) _ nil))
+                    sig-bytes (try (basalt/hex->bytes (normalize-hex raw-sig)) (catch #?(:clj Exception :cljs :default) _ nil))]
+                (cond
+                  (not= supplied-id expected-id)
+                  {:ok? false :valid? false :error "invalid-dac-id" :expected_dac_id expected-id}
+
+                  (not (and anchor-pub-bytes
+                            sig-bytes
+                            (try (crypto/verify anchor-pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes)
+                                 (catch #?(:clj Exception :cljs :default) _ false))))
+                  {:ok? false :valid? false :error "invalid-dac-signature"}
+
+                  :else
+                  (let [canonical-dac {:bitecho/type :dac
+                                       :dac-id expected-id
+                                       :anchor-pubkey norm-anchor
+                                       :agent-pubkey norm-agent
+                                       :issued-epoch iss-ep
+                                       :expires-epoch exp-ep
+                                       :max-spend-per-epoch max-spend
+                                       :scopes sorted-scopes
+                                       :signature (normalize-hex raw-sig)}]
+                    {:ok? true
+                     :valid? true
+                     :dac canonical-dac
+                     :dac-id expected-id
+                     :anchor-pubkey norm-anchor
+                     :agent-pubkey norm-agent
+                     :issued-epoch iss-ep
+                     :expires-epoch exp-ep
+                     :max-spend-per-epoch max-spend
+                     :scopes sorted-scopes}))))))))
+    (catch #?(:clj Exception :cljs :default) _
+      {:ok? false :valid? false :error "malformed-dac"})))
+
 (defn verify-anchor-dac
   "Pure Sans-IO Lock 1 (#15) verifier for a parent-issued `bitecho-dac-v1` DAC
    authorizing `expected-agent-hex` to publish `anchor/*` pointers.
-   Requires:
-   - `:anchor-pubkey` is in `trust-anchor-set` (or SPKI-normalized match),
-   - `:agent-pubkey` matches `expected-agent-hex`,
-   - `\"anchor\"` is present in `:scopes`,
-   - `:dac-id` matches canonical `sha256(\"bitecho-dac-v1|...\")` (`#15 M1` parity with `light_node/verify-dac`),
-   - not expired when `current-epoch` is provided and `expires-epoch > 0`,
-   - not in `revoked-dac-ids`,
-   - valid Ed25519 signature over canonical `bitecho-dac-v1|...` string."
+   Delegates directly to the canonical `verify-dac` (BIP-040 Wave A1)."
   [dac expected-agent-hex trust-anchor-set current-epoch revoked-dac-ids]
-  (when (map? dac)
-    (let [anchor-pk (normalize-hex (or (:anchor-pubkey dac) (get dac "anchor_pubkey") (get dac "anchor-pubkey")))
-          agent-pk (normalize-hex (or (:agent-pubkey dac) (get dac "agent_pubkey") (get dac "agent-pubkey")))
-          iss-ep (long (or (:issued-epoch dac) (get dac "issued_epoch") 0))
-          exp-ep (long (or (:expires-epoch dac) (get dac "expires_epoch") 0))
-          raw-scopes (or (:scopes dac) (get dac "scopes"))
-          sorted-scopes (when (sequential? raw-scopes)
-                          (vec (sort (distinct (map #(str/lower-case (name %)) raw-scopes)))))
-          sig-hex (normalize-hex (or (:signature dac) (get dac "signature")))
-          dac-id (normalize-hex (or (:dac-id dac) (get dac "dac_id")))
-          canonical-str (canonical-dac-string dac)
-          expected-id (when canonical-str
-                        (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))))
-          norm-anchors (set (keep normalize-hex trust-anchor-set))
-          norm-anchors-spki (set (keep normalize-spki-hex norm-anchors))
-          anchor-spki (normalize-spki-hex anchor-pk)
-          agent-spki (normalize-spki-hex agent-pk)
-          exp-agent-spki (normalize-spki-hex expected-agent-hex)]
-      (when (and anchor-pk
-                 agent-pk
-                 sig-hex
-                 canonical-str
-                 expected-id
-                 (= dac-id expected-id)
-                 (seq sorted-scopes)
-                 (some #(= "anchor" %) sorted-scopes)
-                 (or (contains? norm-anchors anchor-pk)
-                     (and anchor-spki (contains? norm-anchors-spki anchor-spki)))
-                 (or (= agent-pk (normalize-hex expected-agent-hex))
-                     (and agent-spki exp-agent-spki (= agent-spki exp-agent-spki)))
-                 (not (and (set? revoked-dac-ids) dac-id (contains? revoked-dac-ids dac-id)))
-                 (or (nil? current-epoch)
-                     (and (>= (long current-epoch) iss-ep)
-                          (or (zero? exp-ep)
-                              (<= (long current-epoch) exp-ep)))))
-        (let [pub-bytes (try (basalt/hex->bytes anchor-pk) (catch #?(:clj Exception :cljs :default) _ nil))
-              sig-bytes (try (basalt/hex->bytes sig-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
-          (boolean (and pub-bytes
-                        sig-bytes
-                        (try (crypto/verify pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes)
-                             (catch #?(:clj Exception :cljs :default) _ false)))))))))
+  (boolean
+   (:ok? (verify-dac dac {:expected-agent-pubkey expected-agent-hex
+                          :trust-anchors trust-anchor-set
+                          :current-epoch current-epoch
+                          :revoked-dac-ids revoked-dac-ids
+                          :required-scope "anchor"}))))
 
 (defn- authorize-path-acl
   "Checks whether `:pointer/authority` (and proof) is authorized for `:pointer/path` under `ctx`."
@@ -775,10 +875,16 @@
                   {:ok? false :error :unauthorized-pointer-authority}))
 
               :leader
-              (let [leaders (set (map normalize-hex (or (:leader-pubkeys ctx) (:trust-anchors ctx) #{})))
+              (let [raw-leaders (:leader-pubkeys ctx)
+                    leaders (set (map normalize-hex (or raw-leaders #{})))
                     curr-leader (normalize-hex (:current-leader ctx))
                     term (:pointer/leader-term pointer)]
                 (cond
+                  (empty? leaders)
+                  {:ok? false
+                   :error :missing-leader-pubkeys
+                   :diagnose {:effect :diagnose :reason :missing-leader-pubkeys :path path}}
+
                   (not (integer? term))
                   {:ok? false :error :missing-leader-term}
 
@@ -795,15 +901,24 @@
                   {:ok? true :principal-type :leader}))
 
               :allowlist
-              (let [allowed (set (map normalize-hex (or (:signers principal) (:trust-anchors ctx) (:admitted-members ctx) #{})))
+              (let [explicit-signers (or (:signers principal) (:pubkeys principal))
+                    allowed (set (map normalize-hex (or explicit-signers #{})))
                     allowed-spki (set (keep normalize-spki-hex allowed))
                     norm-auth-spki (normalize-spki-hex auth)]
-                (if (or (contains? allowed auth)
-                        (and norm-auth-spki (contains? allowed-spki norm-auth-spki)))
+                (cond
+                  (empty? allowed)
+                  {:ok? false
+                   :error :missing-allowlist-signers
+                   :diagnose {:effect :diagnose :reason :missing-allowlist-signers :path path}}
+
+                  (or (contains? allowed auth)
+                      (and norm-auth-spki (contains? allowed-spki norm-auth-spki)))
                   {:ok? true
                    :principal-type :allowlist
                    :signers allowed-spki
                    :threshold (max 1 (long (or (:threshold principal) 1)))}
+
+                  :else
                   {:ok? false :error :unauthorized-pointer-authority}))
 
               :anchor-authority-or-dac
@@ -823,11 +938,19 @@
                   {:ok? false :error :unauthorized-pointer-authority}))
 
               :quorum
-              (let [signers (set (map normalize-hex (or (:signers principal) (:trust-anchors ctx) #{})))
+              (let [signers (set (map normalize-hex (or (:signers principal) #{})))
                     threshold (long (or (:threshold principal) 2))]
-                (if (and (= :quorum (:proof/type proof))
-                         (contains? signers auth))
+                (cond
+                  (empty? signers)
+                  {:ok? false
+                   :error :missing-quorum-signers
+                   :diagnose {:effect :diagnose :reason :missing-quorum-signers :path path}}
+
+                  (and (= :quorum (:proof/type proof))
+                       (contains? signers auth))
                   {:ok? true :principal-type :quorum :signers signers :threshold threshold}
+
+                  :else
                   {:ok? false :error :quorum-proof-required}))
 
               :directory-entity
@@ -861,7 +984,7 @@
               (let [gov (or (:governance principal) (:governance ctx) {})
                     gtype (:governance/type gov)
                     cold-pk (normalize-hex (:cold-pubkey gov))
-                    anchors (set (map normalize-hex (or (:signers gov) (:trust-anchors ctx) #{})))
+                    anchors (set (map normalize-hex (or (:signers gov) (:signers principal) #{})))
                     threshold (long (or (:threshold gov) 2))]
                 (case gtype
                   :cold-key
@@ -870,8 +993,16 @@
                     {:ok? false :error :unauthorized-governance-authority})
 
                   :quorum
-                  (if (and (= :quorum (:proof/type proof)) (contains? anchors auth))
+                  (cond
+                    (empty? anchors)
+                    {:ok? false
+                     :error :missing-governance-signers
+                     :diagnose {:effect :diagnose :reason :missing-governance-signers :path path}}
+
+                    (and (= :quorum (:proof/type proof)) (contains? anchors auth))
                     {:ok? true :principal-type :quorum :signers anchors :threshold threshold}
+
+                    :else
                     {:ok? false :error :unauthorized-governance-authority})
 
                   :cold-key-or-quorum
@@ -994,7 +1125,7 @@
 
         :quorum
         (let [sigs (:signatures proof)
-              allowed (set (map normalize-hex (or (:signers acl-res) (:trust-anchors ctx) #{})))
+              allowed (set (map normalize-hex (or (:signers acl-res) #{})))
               threshold (long (or (:threshold acl-res) 2))
               tuple ["bitecho-pointer-quorum-v1"
                      (str (:pointer/subnet pointer))
