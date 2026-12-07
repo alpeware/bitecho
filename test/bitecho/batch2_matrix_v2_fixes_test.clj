@@ -189,14 +189,36 @@
                                         (:privkey n))
           plan (ln/plan-pointer-readthrough (:state n) "bip-status" {"cmd" "bip-status"
                                                                      "subnet_id" "bitecho.org/dev"
-                                                                     "bip_id" "BIP-039"})]
+                                                                     "bip_id" "BIP-039"})
+          ;; Lumen M1: full read-through hydration (`hydrate-fetched-pointer-and-blob` :bip -> `bip-status`)
+          bs (fressian/utf8->bytes bip-md)
+          blob (data/make-blob bs "text/markdown")
+          ptr (data/sign-pointer
+               (:privkey n)
+               {:pointer/subnet "bitecho.org/dev"
+                :pointer/path "bip/BIP-039.md"
+                :pointer/seq 1
+                :pointer/target (:blob/cid blob)
+                :pointer/authority (:pubkey n)
+                :pointer/timestamp 1796600000000
+                :pointer/proof {:proof/type :self}})
+          hyd-res (ln/hydrate-fetched-pointer-and-blob (:state n) :bip "bitecho.org/dev" "bip/BIP-039.md" ptr bs)
+          hyd-status (ln/handle-command (:state hyd-res)
+                                        {"cmd" "bip-status"
+                                         "subnet_id" "bitecho.org/dev"
+                                         "bip_id" "BIP-039"}
+                                        (:privkey n))]
       (is (true? (get-in put-res [:response "ok"])))
       (is (true? (get-in status-res [:response "ok"])) (pr-str (:response status-res)))
       (is (= "BIP-039" (get-in status-res [:response "bip_id"])))
       (is (= (get-in put-res [:response "cid"]) (get-in status-res [:response "cid"])))
       (is (true? (:needed? plan)))
       (is (= :bip (:kind plan)))
-      (is (= "bip/BIP-039.md" (:path plan))))))
+      (is (= "bip/BIP-039.md" (:path plan)))
+      (is (true? (:ok? hyd-res)) (pr-str hyd-res))
+      (is (some? (get-in (:state hyd-res) [:artifact-pointers ["bitecho.org/dev" "bip/BIP-039.md"]])))
+      (is (true? (get-in hyd-status [:response "ok"])) (pr-str (:response hyd-status)))
+      (is (= (:blob/cid blob) (get-in hyd-status [:response "cid"]))))))
 
 ;; =============================================================================
 ;; #21: Portability export-state / import-state via real `cli/parse-cli-command`

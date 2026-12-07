@@ -2385,6 +2385,7 @@
                  (let [sub-res (submit-subnet-event! rt {:type :publish-pointer
                                                          :pointer ptr
                                                          :sender (or (:pointer/authority ptr) (:default-sender rt))
+                                                         :epoch (current-finalized-epoch rt)
                                                          :now-ms now-ms
                                                          :from-peer? replicated?})
                        accepted? (boolean (:applied? sub-res))

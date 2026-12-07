@@ -8754,6 +8754,14 @@
                                          :blob/bytes blob-bytes
                                          :blob/media-type "application/x-bitecho-capability"}))
 
+                          :bip
+                          (-> state
+                              (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                              (assoc-in [:artifact-blobs cid]
+                                        {:blob/cid cid
+                                         :blob/bytes blob-bytes
+                                         :blob/media-type "text/markdown"}))
+
                           state)]
             {:ok? true
              :state next-st
