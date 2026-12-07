@@ -31,6 +31,7 @@ Complete registry of committed Bitecho Improvement Proposals (**BIP-000** throug
 | **BIP-035** | D72 / `v0.23.26` | `:consented` | [`bip-035-delta-storage-pointers.edn`](bip-035-delta-storage-pointers.edn) ([Spec](BIP-035.md) `d5ae6e31145ddf3a83f0736aa3585309977022c0655c57805abf1038c4c385c4`) | `ba79a8e2e194258a531c854039b3acce5b6b3736dc9df977218c884f33298960` |
 | **BIP-037** | D73 / `v0.23.27` | `:consented` | [`bip-037-unification-iv.edn`](bip-037-unification-iv.edn) ([Spec](BIP-037.md) `254e7b8d33077978ceb93a15e074aea5bf6fbdc9c7501e5fae2f136ed48acf61`) | `ac09269aa1f07a91cb6c6bac0f5ada22fb91394db8db0e34802ac8328ff0adcd` |
 | **BIP-039** | D77 / `v0.23.29` | `:consented` | [`bip-039-shell-simplification.edn`](bip-039-shell-simplification.edn) ([Spec](BIP-039.md) `de1712cc6d2a1039fc1ffcc71e655d473fc6d86bfd3cc789cd3c567e6c479f0e`) | `57f62e85e5e43f79a8c6b1f6dfff7139e9542594a5f992466c0b1ce5f8025473` |
+| **BIP-040** | D84 / `v0.23.30` | `:draft` | [`bip-040-authority-cleanup.edn`](bip-040-authority-cleanup.edn) ([Spec](BIP-040.md) `a74f71c80ae9890746ba145a1f0087327ee9ff969847dda25dfad3e9974a9f4a`, [Wave A Inventory](bip-040-wave-a-inventory.edn) `708a94e84188544087a48753c8521d2ee8f12789c07a7fed6be515efc99c53af`) | `c3fdb326f12ac51ffd5f5e255fa526945db37346d35be33e6dbe32f035ba8596` |
 
 ## Active Staged Rollouts
 

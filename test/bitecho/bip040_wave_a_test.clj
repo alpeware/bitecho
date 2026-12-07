@@ -62,8 +62,10 @@
                                    :max-spend-per-epoch 0
                                    :scopes ["anchor"]
                                    :signature sig})
-                                (ln/create-dac (:priv anchor) (:pub anchor) (:pub agent)
-                                               {:issued-epoch iss
+                                (ln/create-dac (:priv anchor)
+                                               {:anchor-pubkey (:pub anchor)
+                                                :agent-pubkey (:pub agent)
+                                                :issued-epoch iss
                                                 :expires-epoch exp
                                                 :max-spend-per-epoch 0
                                                 :scopes ["anchor"]}))
@@ -80,7 +82,7 @@
                             :required-scope "anchor"}
                       r-data (data/verify-dac dac opts)
                       r-ln (ln/verify-dac dac opts)
-                      r-anchor (boolean (data/verify-anchor-dac dac expected-agent #{(:pub anchor)} cur-ep revoked))
+                      r-anchor (data/verify-anchor-dac dac expected-agent #{(:pub anchor)} cur-ep revoked)
                       expected-ok? (contains? #{:valid :never-expires :future-skew-ok} mode)]
                   (and (= expected-ok? (boolean (:ok? r-data)))
                        (= expected-ok? (boolean (:ok? r-ln)))
@@ -96,8 +98,13 @@
   (testing "BIP-040 Wave A1: create-dac and sign-dac-pointer both emit canonical sha256 dac_id and pass unified data/verify-dac"
     (let [anchor (make-kp "minter-anchor")
           agent (make-kp "minter-agent")
-          d1 (ln/create-dac (:priv anchor) (:pub anchor) (:pub agent)
-                            {:issued-epoch 10 :expires-epoch 100 :max-spend-per-epoch 500 :scopes ["anchor"]})
+          d1 (ln/create-dac (:priv anchor)
+                            {:anchor-pubkey (:pub anchor)
+                             :agent-pubkey (:pub agent)
+                             :issued-epoch 10
+                             :expires-epoch 100
+                             :max-spend-per-epoch 500
+                             :scopes ["anchor"]})
           {:keys [blob pointer dac]} (subnet/sign-dac-pointer (:priv anchor) (:pub anchor) (:pub agent)
                                                               ["anchor"]
                                                               {:subnet "bitecho.org/infra"
