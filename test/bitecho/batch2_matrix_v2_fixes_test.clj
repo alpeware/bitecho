@@ -136,6 +136,48 @@
                          (true? (:applied? pub-res)))
                     (false? (boolean (and (:applied? put-res) (:applied? pub-res))))))))
 
+(deftest multiplexed-anchor-effects-carries-dac-and-epoch-test
+  (testing "Axiom H1/M1: handle-multiplexed-anchor-effects carries inline :dac and :epoch from :anchor-to-parent into parent infra-policy subnet"
+    (let [parent-sub "bitecho.org/lab-01"
+          child-sub "bitecho.org/lab-01/mux-child"
+          auth-kp (crypto/generate-keypair "mux-auth")
+          auth-pub (str/lower-case (fressian/bytes->hex (:public auth-kp)))
+          holder (make-node "mux-holder" {:subnet-id child-sub :epoch 10})
+          valid-dac (ln/create-dac (:private auth-kp)
+                                   {:anchor-pubkey auth-pub
+                                    :agent-pubkey (:pubkey holder)
+                                    :issued-epoch 1
+                                    :expires-epoch 500
+                                    :max-spend-per-epoch 1000
+                                    :scopes ["anchor"]})
+          expired-dac (ln/create-dac (:private auth-kp)
+                                     {:anchor-pubkey auth-pub
+                                      :agent-pubkey (:pubkey holder)
+                                      :issued-epoch 1
+                                      :expires-epoch 5
+                                      :max-spend-per-epoch 1000
+                                      :scopes ["anchor"]})
+          parent-policy (infra/default-infra-policy {:subnet-id parent-sub :trust-anchors #{auth-pub}})
+          parent-inst (:instance (subnet/init-subnet-instance parent-policy {:node-id auth-pub :all-nodes #{auth-pub}}))
+          st-with-parent (assoc-in (:state holder) [:subnets parent-sub] parent-inst)
+          ;; Valid DAC holder runs anchor-subnet -> handle-multiplexed-anchor-effects stores anchor pointer in parent subnet
+          st-valid (assoc st-with-parent :dac valid-dac)
+          res-valid (ln/handle-command st-valid {"cmd" "anchor-subnet"
+                                                 "subnet_id" child-sub
+                                                 "parent_subnet" parent-sub}
+                                       (:privkey holder))
+          parent-ptr-valid (get-in (:state res-valid) [:subnets parent-sub :data :pointers [parent-sub (str "anchor/" child-sub)]])
+          ;; Expired DAC holder runs anchor-subnet at epoch 10 -> parent subnet rejects (pointer NOT stored)
+          st-expired (assoc st-with-parent :dac expired-dac)
+          res-expired (ln/handle-command st-expired {"cmd" "anchor-subnet"
+                                                     "subnet_id" child-sub
+                                                     "parent_subnet" parent-sub}
+                                         (:privkey holder))
+          parent-ptr-expired (get-in (:state res-expired) [:subnets parent-sub :data :pointers [parent-sub (str "anchor/" child-sub)]])]
+      (is (true? (get-in res-valid [:response "ok"])))
+      (is (some? parent-ptr-valid) "Valid anchor-DAC holder MUST be admitted by parent subnet via handle-multiplexed-anchor-effects")
+      (is (nil? parent-ptr-expired) "Expired anchor-DAC holder MUST be rejected by parent subnet at epoch 10"))))
+
 ;; =============================================================================
 ;; #8: Honest 2-Phase Artifact-Put Burn Accounting
 ;; =============================================================================

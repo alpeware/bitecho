@@ -700,8 +700,9 @@
                      (and agent-spki exp-agent-spki (= agent-spki exp-agent-spki)))
                  (not (and (set? revoked-dac-ids) dac-id (contains? revoked-dac-ids dac-id)))
                  (or (nil? current-epoch)
-                     (zero? exp-ep)
-                     (<= (long current-epoch) exp-ep)))
+                     (and (>= (long current-epoch) iss-ep)
+                          (or (zero? exp-ep)
+                              (<= (long current-epoch) exp-ep)))))
         (let [canonical-str (str "bitecho-dac-v1|" anchor-pk "|" agent-pk "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
               pub-bytes (try (basalt/hex->bytes anchor-pk) (catch #?(:clj Exception :cljs :default) _ nil))
               sig-bytes (try (basalt/hex->bytes sig-hex) (catch #?(:clj Exception :cljs :default) _ nil))]

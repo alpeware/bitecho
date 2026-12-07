@@ -7069,7 +7069,9 @@
              parent-sid (or (:parent-subnet item) (:pointer/subnet ptr))
              ptr-path (:pointer/path ptr)
              cid (:blob/cid blob)]
-         (if (and parent-sid ptr-path cid (contains? (:subnets st) parent-sid))
+         (if (and parent-sid ptr-path cid
+                  (contains? (:subnets st) parent-sid)
+                  (not (:bitecho.subnet/unified? (get-in st [:subnets parent-sid]))))
            (-> st
                (assoc-in [:subnets parent-sid :data :pointers [parent-sid ptr-path]] ptr)
                (assoc-in [:subnets parent-sid :data :blobs :entries cid] blob))
@@ -12694,16 +12696,22 @@
                   {:mux mux :effs (conj effs eff)}
                   (let [auth (or (get-in eff [:pointer :pointer/authority])
                                  (get-in eff [:pointer :authority]))
+                        dac (or (:dac eff) (get-in eff [:pointer :pointer/proof :dac]))
+                        cur-ep (or (:epoch mux) (get-in eff [:state-root :parent-epoch]))
                         b-res (core-subnet/reduce-subnet parent-inst
-                                                         {:type :put-blob
-                                                          :blob (:blob eff)
-                                                          :sender auth
-                                                          :now-ms now-ms})
+                                                         (cond-> {:type :put-blob
+                                                                  :blob (:blob eff)
+                                                                  :sender auth
+                                                                  :now-ms now-ms}
+                                                           dac (assoc :dac dac)
+                                                           (some? cur-ep) (assoc :epoch cur-ep)))
                         p-res (core-subnet/reduce-subnet (:state b-res)
-                                                         {:type :publish-pointer
-                                                          :pointer (:pointer eff)
-                                                          :sender auth
-                                                          :now-ms now-ms})
+                                                         (cond-> {:type :publish-pointer
+                                                                  :pointer (:pointer eff)
+                                                                  :sender auth
+                                                                  :now-ms now-ms}
+                                                           dac (assoc :dac dac)
+                                                           (some? cur-ep) (assoc :epoch cur-ep)))
                         updated-mux (assoc-in mux [:subnets parent-id] (:state p-res))
                         parent-effs (into (vec (or (:effects b-res) []))
                                           (or (:effects p-res) []))
