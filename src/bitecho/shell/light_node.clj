@@ -3766,18 +3766,42 @@
       (let [identity (load-or-create-light-identity! state-dir)
             bootstrap (try (discovery/load-bootstrap-descriptor! (:bootstrap opts)) (catch Exception _ nil))
             loaded-state (load-light-state! state-file (cond-> {} (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))
-            state-atom (atom (or loaded-state (light-core/init-light-state identity (cond-> {:bootstrap bootstrap} (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))))))
+            hyd (light-rt/hydrate-startup-state loaded-state identity bootstrap opts)
+            base-state (apply-jvm-startup-diagnostics!
+                        (or (:state hyd)
+                            loaded-state
+                            (light-core/init-light-state identity (cond-> {:bootstrap bootstrap} (:subnet-id opts) (assoc :subnet-id (:subnet-id opts)))))
+                        identity [])
+            state-atom (atom base-state)
             effective-relay-url (light-rt/resolve-effective-relay-url opts bootstrap nil)
+            submit-envs! (fn [rurl envs cb]
+                           (loop [rem envs]
+                             (if (empty? rem)
+                               (cb {:ok? true})
+                               (let [res (try (submit-relay-envelope! rurl (first rem) {:timeout-ms 5000})
+                                              (catch Exception e {:ok false :error (or (ex-message e) "relay-send-failed")}))
+                                     ok? (and (map? res)
+                                              (or (true? (:ok res)) (true? (get res "ok"))))]
+                                 (if ok?
+                                   (recur (rest rem))
+                                   (cb {:ok? false
+                                        :error (or (:error res) (get res "error") "relay-send-failed")}))))))
             exec-cmd-fn (fn [cmd-map]
-                          (if-let [delegated (try-delegate-one-shot-to-daemon! state-dir cmd-map opts)]
-                            delegated
-                            (let [enriched (enrich-artifact-cmd-map (get cmd-map "cmd") cmd-map)
-                                  res (light-core/handle-command @state-atom enriched (:privkey-bytes identity))]
-                              (reset! state-atom (:state res))
-                              (when-not (get enriched "peek") (try (save-light-state-async! state-file (:state res)) (catch Exception _ nil)))
-                              (when (and effective-relay-url (seq (:net-envelopes res)))
-                                (doseq [env (:net-envelopes res)] (try (submit-relay-envelope! effective-relay-url env {:timeout-ms 5000}) (catch Exception _ nil))))
-                              (:response res))))]
+                          (let [p (promise)]
+                            (ln-shared/execute-mcp-command-async!
+                             state-dir state-atom identity bootstrap effective-relay-url
+                             cmd-map opts
+                             {:try-delegate-to-daemon! (fn [sd cm o cb] (cb (try-delegate-one-shot-to-daemon! sd cm o)))
+                              :state-file-path (fn [sd] (str (io/file sd "state.fressian")))
+                              :enrich-artifact-cmd-map enrich-artifact-cmd-map
+                              :save-state-async! save-light-state-async!
+                              :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+                              :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
+                              :sync-account! (fn [sa bs pk sk sopts cb] (cb (maybe-sync-account-state! sa bs pk sk sopts)))
+                              :hydrate-pointer-readthrough! (fn [sa verb m urls cb] (cb (hydrate-pointer-readthrough! sa verb m urls)))
+                              :submit-relay-envelopes-async! submit-envs!}
+                             #(deliver p %))
+                            @p))]
         (loop []
           (when-let [line (.readLine ^BufferedReader in-reader)]
             (when-let [rpc-resp (ln-shared/handle-mcp-jsonrpc-line! line #(try (json/read-str %) (catch Exception _ nil)) json/write-str exec-cmd-fn)]

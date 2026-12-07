@@ -1926,3 +1926,117 @@
                (swap! state-atom #(-> (dissoc % :pending-corrupt-auto-restore?)
                                       (update-in [:diagnostics reason] (fnil inc 0))))
                ((:emit-stderr-diagnose! io) {:reason reason :detail err-str})))))))))
+
+;; =============================================================================
+;; 14. Shared Standalone MCP Command Execution (`execute-mcp-command-async!`)
+;; =============================================================================
+
+(def ^:private mcp-presync-verbs
+  #{"transfer" "lock-intent" "release-intent" "refund-intent"
+    "bounty-create" "bounty-settle"
+    "spend-dac-spend" "spend-dac-issue" "spend-dac-revoke"
+    "vault-create" "vault-fund" "vault-status"})
+
+(def ^:private mcp-readthrough-verbs
+  #{"verify-subnet-anchor" "capability-resolve" "capability-list"
+    "bip-status" "artifact-list" "artifact-get"})
+
+(defn execute-mcp-command-async!
+  "Shared cross-platform MCP tool execution orchestrator for `--mcp` mode.
+   1. Tries daemon delegation via `:try-delegate-to-daemon!` first so attached daemons stay authoritative.
+   2. In standalone mode, syncs chain-state before balance/vault/escrow mutations (and explicit `sync`),
+      runs cold artifact pointer read-through when needed, and awaits real HTTP relay submission
+      fail-closed (rolling back optimistic local mutations on relay error)."
+  [state-dir state-atom identity bootstrap effective-relay-url raw-cmd-map opts io on-done]
+  (let [delegate-fn (or (:try-delegate-to-daemon! io) (:try-delegate! io))
+        finish! (fn [resp] (when on-done (on-done resp)))]
+    (if delegate-fn
+      (delegate-fn
+       state-dir raw-cmd-map opts
+       (fn [delegated]
+         (if delegated
+           (finish! delegated)
+           (let [verb (when (map? raw-cmd-map) (get raw-cmd-map "cmd"))
+                 state-file (or (:state-file opts)
+                                (when-let [sfp (:state-file-path io)] (sfp state-dir))
+                                (when state-dir (str state-dir "/state.fressian")))
+                 cls (light-rt/classify-command-execution verb raw-cmd-map opts effective-relay-url)
+                 explicit-sync? (:sync-wanted? cls)
+                 implicit-sync? (contains? mcp-presync-verbs verb)
+                 sync-needed? (and (:sync-account! io) (or explicit-sync? implicit-sync?))
+                 after-sync!
+                 (fn [sync-res]
+                   (if (and explicit-sync? sync-res (false? (:ok? sync-res)))
+                     (finish! {"ok" false "error" (str (or (:error sync-res) "chain-state-sync-failed"))})
+                     (let [enrich-fn (or (:enrich-artifact-cmd-map io) (fn [_ m] m))
+                           enriched (enrich-fn verb raw-cmd-map)
+                           eff-domain-verb (light-rt/effective-artifact-domain-verb verb enriched)
+                           art-relay (light-rt/extract-cmd-relay-url enriched effective-relay-url)
+                           art-relay-urls (vec (remove str/blank? [art-relay]))
+                           readthrough? (and (:hydrate-pointer-readthrough! io)
+                                             (contains? mcp-readthrough-verbs eff-domain-verb))
+                           run-handle!
+                           (fn [_hydrated-state]
+                             (let [prev-state @state-atom
+                                   res (light-core/handle-command prev-state enriched (:privkey-bytes identity))
+                                   _ (when (:state res) (reset! state-atom (:state res)))
+                                   _ (when (and state-file (seq (:cache-effects res)) (:execute-cache-effects! io))
+                                       ((:execute-cache-effects! io) state-file (:cache-effects res) state-atom))
+                                   out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
+                                                   (mw eff-domain-verb enriched (:response res) state-atom)
+                                                   {:applied? false})
+                                   res1 (if (:applied? out-write-res)
+                                          (assoc res :response (:response out-write-res) :state @state-atom)
+                                          res)
+                                   envs (vec (or (:net-envelopes res1) []))
+                                   save-if-needed! (fn [st]
+                                                     (when (and state-file
+                                                                (not (get enriched "peek"))
+                                                                (:save-state-async! io))
+                                                       (try ((:save-state-async! io) state-file st)
+                                                            (catch #?(:clj Throwable :cljs :default) _ nil))))]
+                               (if (empty? envs)
+                                 (do
+                                   (save-if-needed! @state-atom)
+                                   (finish! (:response res1)))
+                                 (if-let [submit-fn (:submit-relay-envelopes-async! io)]
+                                   (if (str/blank? (str effective-relay-url))
+                                     (do
+                                       (reset! state-atom prev-state)
+                                       (finish! {"ok" false "error" "missing-relay-url"}))
+                                     (submit-fn
+                                      effective-relay-url envs
+                                      (fn [sub-res]
+                                        (let [ok? (if (map? sub-res)
+                                                    (cond
+                                                      (contains? sub-res :ok?) (true? (:ok? sub-res))
+                                                      (contains? sub-res :ok) (true? (:ok sub-res))
+                                                      (contains? sub-res "ok") (true? (get sub-res "ok"))
+                                                      :else false)
+                                                    (true? sub-res))]
+                                          (if ok?
+                                            (do
+                                              (save-if-needed! @state-atom)
+                                              (finish! (:response res1)))
+                                            (do
+                                              (reset! state-atom prev-state)
+                                              (finish! {"ok" false
+                                                        "error" (str (or (when (map? sub-res)
+                                                                           (or (:error sub-res) (get sub-res "error")))
+                                                                         "relay-send-failed"))})))))))
+                                   (do
+                                     (save-if-needed! @state-atom)
+                                     (finish! (:response res1)))))))]
+                       (if readthrough?
+                         ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb enriched art-relay-urls run-handle!)
+                         (run-handle! @state-atom)))))]
+             (if sync-needed?
+               ((:sync-account! io)
+                state-atom bootstrap (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity)
+                (cond-> (or opts {})
+                  (and (not (:relay-url opts)) effective-relay-url) (assoc :relay-url effective-relay-url)
+                  true (assoc :identity identity))
+                after-sync!)
+               (after-sync! nil))))))
+      (finish! {"ok" false "error" "missing-delegate-fn"}))))
+

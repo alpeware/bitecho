@@ -145,7 +145,8 @@
                            {:ok? true})]
         (is (= 1 (:sync-calls out)))
         (is (true? (get-in out [:resp "ok"])))
-        (is (= 48500 (get-in out [:state :account :balance]))))
+        (is (= 48500 (get-in out [:state :account :spendable])))
+        (is (= 2 (get-in out [:state :account :seq]))))
 
       ;; 2. Relay rejection fails closed and rolls back state (never optimistic ok:true)
       (let [out-fail (run-sync! (atom (:state n))

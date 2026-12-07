@@ -26,8 +26,15 @@
                                  "nodes" {"type" "array"
                                           "items" {"type" "string"}
                                           "description" "Home-set validator node IDs when action is register_home_set."}
+                                 "home_nodes" {"type" "array"
+                                               "items" {"type" "string"}
+                                               "description" "Alias for nodes: home-set validator node IDs when action is register_home_set."}
                                  "price" {"type" "integer"
                                           "description" "Home-set signaling price in ECH (default: 10)."}
+                                 "price_max" {"type" "integer"
+                                              "description" "Optional max accepted home-set signaling price in ECH."}
+                                 "burn" {"type" "integer"
+                                         "description" "Fee burn in ECH (0+ when exempted by valid DAC)."}
                                  "sync" {"type" "boolean"
                                          "description" "Whether to sync chain-state quorum before returning balance."}}}}
    {"name" "bitecho_discover"
@@ -46,11 +53,13 @@
                                  "subnet_id" {"type" "string"
                                               "description" "Target subnet ID."}}}}
    {"name" "bitecho_connect"
-    "description" "Open or accept an E2EE 1:1 channel, upgrade/answer a P2P WebRTC/relay leg, or close a session."
+    "description" "Open or accept an E2EE 1:1 channel, upgrade/answer a P2P WebRTC/relay leg, subscribe/unsubscribe subnets, or close a session."
     "inputSchema" {"type" "object"
                    "properties" {"action" {"type" "string"
-                                           "enum" ["offer" "accept" "p2p_offer" "p2p_answer" "rendezvous_offer" "rendezvous_accept" "close"]
-                                           "description" "Connection lifecycle action (default: offer)."}
+                                           "enum" ["offer" "accept" "p2p_offer" "p2p_answer" "rendezvous_offer" "rendezvous_accept" "subscribe" "unsubscribe" "close"]
+                                           "description" "Connection or subnet subscription lifecycle action (default: offer)."}
+                                 "subnet_id" {"type" "string"
+                                              "description" "Subnet ID to subscribe/unsubscribe when action is subscribe or unsubscribe."}
                                  "peer" {"type" "string"
                                          "description" "Target peer petname or Ed25519 pubkey hex."}
                                  "callee" {"type" "string"
@@ -132,11 +141,32 @@
                                  "burn" {"type" "integer"
                                          "description" "Anti-Sybil burn in ECH."}}}}
    {"name" "bitecho_escrow"
-    "description" "Execute $ECHO transfers, lock/release/refund programmable sci escrows, evaluate puzzles, or create/settle 3-of-3 bounties."
+    "description" "Execute $ECHO transfers, lock/release/refund programmable sci escrows, issue/list/revoke/spend Spend-DAC allowances, inspect vault status, evaluate puzzles, or create/settle 3-of-3 bounties."
     "inputSchema" {"type" "object"
                    "properties" {"op" {"type" "string"
-                                       "enum" ["transfer" "lock" "release" "refund" "list" "puzzle_eval" "bounty_create" "bounty_settle" "bounties"]
-                                       "description" "Economy, escrow, or bounty operation."}
+                                       "enum" ["transfer" "lock" "release" "refund" "list" "spend" "spend_dac_issue" "spend_dac_list" "spend_dac_revoke" "vault_status" "puzzle_eval" "bounty_create" "bounty_settle" "bounties"]
+                                       "description" "Economy, escrow, Spend-DAC, vault, or bounty operation."}
+                                 "dac_id" {"type" "string"
+                                           "description" "Spend-DAC identifier."}
+                                 "spend_dac" {"type" "string"
+                                              "description" "Alias for dac_id."}
+                                 "vault_id" {"type" "string"
+                                             "description" "Vault identifier for consensus vault Spend-DAC operations or vault_status."}
+                                 "purpose" {"type" "string"
+                                            "description" "Optional human/audit purpose for Spend-DAC spend or issue."}
+                                 "cap" {"type" "integer"
+                                        "description" "Maximum cumulative spend cap in ECH for spend_dac_issue."}
+                                 "expires_epoch" {"type" "integer"
+                                                  "description" "Expiration epoch for spend_dac_issue."}
+                                 "agent_pubkey" {"type" "string"
+                                                 "description" "Delegated agent/holder pubkey hex for spend_dac_issue."}
+                                 "nonce" {"type" "string"
+                                          "description" "Optional idempotency nonce for consensus Spend-DAC spend."}
+                                 "spend_op" {"type" "string"
+                                             "description" "Spend-DAC operation keyword name for op=spend (e.g. transfer, capability-invoke)."}
+                                 "allowed_ops" {"type" "array"
+                                                "items" {"type" "string"}
+                                                "description" "Optional allowed operations for op=spend_dac_issue."}
                                  "to" {"type" "string"
                                        "description" "Recipient petname or pubkey hex."}
                                  "receiver" {"type" "string"
@@ -210,6 +240,7 @@
                                    "nodes" nodes-vec
                                    "home_nodes" nodes-vec
                                    "price" (get args "price")
+                                   "price_max" (get args "price_max")
                                    "burn" (get args "burn")))
 
                   "identity"
@@ -292,6 +323,26 @@
                   (assoc-if-some {"cmd" "rendezvous-accept"}
                                  "offer_hash" (get args "offer_hash")
                                  "burn" (get args "burn"))
+
+                  "subscribe"
+                  (let [subs (or (get args "subnets") (get args "subnet_id"))
+                        sub-str (cond
+                                  (sequential? subs) (str/join "," (map str subs))
+                                  (some? subs) (str subs)
+                                  :else nil)]
+                    (assoc-if-some {"cmd" "subscribe-subnets"}
+                                   "subnet_id" (get args "subnet_id")
+                                   "subnets" sub-str))
+
+                  "unsubscribe"
+                  (let [subs (or (get args "subnets") (get args "subnet_id"))
+                        sub-str (cond
+                                  (sequential? subs) (str/join "," (map str subs))
+                                  (some? subs) (str subs)
+                                  :else nil)]
+                    (assoc-if-some {"cmd" "unsubscribe-subnets"}
+                                   "subnet_id" (get args "subnet_id")
+                                   "subnets" sub-str))
 
                   "close"
                   (assoc-if-some {"cmd" "close"}
@@ -465,6 +516,47 @@
                   "bounties"
                   (assoc-if-some {"cmd" "bounties"}
                                  "subnet_id" (get args "subnet_id"))
+
+                  "spend"
+                  (assoc-if-some {"cmd" "spend-dac-spend"}
+                                 "dac_id" (or (get args "dac_id") (get args "spend_dac"))
+                                 "vault_id" (get args "vault_id")
+                                 "op" (get args "spend_op")
+                                 "to" to
+                                 "receiver" to
+                                 "recipient" to
+                                 "amount" (get args "amount")
+                                 "purpose" (get args "purpose")
+                                 "nonce" (get args "nonce")
+                                 "holder_privkey_hex" (get args "holder_privkey_hex")
+                                 "burn" (get args "burn"))
+
+                  "spend_dac_issue"
+                  (assoc-if-some {"cmd" "spend-dac-issue"}
+                                 "dac_id" (or (get args "dac_id") (get args "spend_dac"))
+                                 "vault_id" (get args "vault_id")
+                                 "holder" (or (get args "holder") (get args "holder_pubkey") (get args "agent_pubkey"))
+                                 "agent_pubkey" (get args "agent_pubkey")
+                                 "cap" (or (get args "cap") (get args "max_amount"))
+                                 "max_per_epoch_bps" (get args "max_per_epoch_bps")
+                                 "expires_epoch" (or (get args "expires_epoch") (get args "expiry_epoch"))
+                                 "ttl_epochs" (get args "ttl_epochs")
+                                 "allowed_ops" (get args "allowed_ops")
+                                 "purpose" (get args "purpose")
+                                 "burn" (get args "burn"))
+
+                  "spend_dac_list"
+                  {"cmd" "spend-dac-list"}
+
+                  "spend_dac_revoke"
+                  (assoc-if-some {"cmd" "spend-dac-revoke"}
+                                 "dac_id" (or (get args "dac_id") (get args "spend_dac"))
+                                 "vault_id" (get args "vault_id")
+                                 "burn" (get args "burn"))
+
+                  "vault_status"
+                  (assoc-if-some {"cmd" "vault-status"}
+                                 "vault_id" (get args "vault_id"))
 
                   {"cmd" "escrows"}))
 

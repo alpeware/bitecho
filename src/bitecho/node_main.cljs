@@ -5967,60 +5967,126 @@
         _ (apply-telemetry-cli-opts! opts)
         load-opts (cond-> {}
                     (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts)))
-        loaded-state (load-light-state! state-file load-opts)
-        base-state (apply-startup-identity-and-load-diagnostics!
-                    (or loaded-state
-                        (light-core/init-light-state identity (cond-> {}
-                                                                (:subnet-id opts) (assoc :subnet-id (:subnet-id opts)))))
-                    identity)
-        runtime-atom (make-runtime-atom {:core base-state})
-        state-atom (cursor runtime-atom [:core])
-        effective-relay-url (or (:relay-url opts) "https://ns1.bitecho.org")
-        exec-local! (fn [cmd-map]
-                      (let [verb (get cmd-map "cmd")
-                            enriched (enrich-artifact-cmd-map verb cmd-map)
-                            res (light-core/handle-command @state-atom enriched (:privkey-bytes identity))]
-                        (reset! state-atom (:state res))
-                        (when-not (get enriched "peek")
-                          (try (save-light-state-async! state-file (:state res)) (catch :default _ nil)))
-                        (when (and effective-relay-url (seq (:net-envelopes res)))
-                          (doseq [env (:net-envelopes res)]
-                            (submit-relay-envelope! effective-relay-url env {:timeout-ms 5000} (fn [_] nil))))
-                        (:response res)))
+        ctx-cell (make-io-cell nil)
+        pending-lines (make-io-cell [])
+        processing? (make-io-cell false)
+        closed? (make-io-cell false)
+        maybe-exit! (fn []
+                      (when (and @closed? (not @processing?) (empty? @pending-lines))
+                        (js/setTimeout #(when (and (not @processing?) (empty? @pending-lines))
+                                          (.exit js/process 0))
+                                       20)))
+        process-next!
+        (fn step! []
+          (when (and @ctx-cell (not @processing?))
+            (if-let [next-line (first @pending-lines)]
+              (do
+                (swap! pending-lines #(subvec (vec %) 1))
+                (reset! processing? true)
+                (let [done-line! (fn []
+                                   (reset! processing? false)
+                                   (step!)
+                                   (maybe-exit!))
+                      trimmed (str/trim (str next-line))]
+                  (if (str/blank? trimmed)
+                    (done-line!)
+                    (let [req-map (parse-json-safe trimmed)]
+                      (if-not (map? req-map)
+                        (do
+                          (emit-json-line! {"jsonrpc" "2.0"
+                                            "id" nil
+                                            "error" {"code" -32700 "message" "Parse error"}})
+                          (done-line!))
+                        (let [method (str (or (get req-map "method") (:method req-map) ""))]
+                          (if (= method "tools/call")
+                            (let [id (or (get req-map "id") (:id req-map))
+                                  params (or (get req-map "params") (:params req-map) {})
+                                  tname (or (get params "name") (:name params))
+                                  targs (or (get params "arguments") (:arguments params) {})
+                                  trans (mcp/tool-call->cmd-map tname targs)]
+                              (if-not (:ok? trans)
+                                (do
+                                  (emit-json-line! {"jsonrpc" "2.0"
+                                                    "id" id
+                                                    "error" {"code" -32602 "message" (:error trans)}})
+                                  (done-line!))
+                                (let [{:keys [state-atom bootstrap effective-relay-url io]} @ctx-cell]
+                                  (ln-shared/execute-mcp-command-async!
+                                   state-dir state-atom identity bootstrap effective-relay-url
+                                   (:cmd-map trans) opts io
+                                   (fn [cmd-resp]
+                                     (try
+                                       (emit-json-line! {"jsonrpc" "2.0"
+                                                         "id" id
+                                                         "result" (mcp/format-mcp-tool-result cmd-resp write-json-str)})
+                                       (finally
+                                         (done-line!))))))))
+                            (do
+                              (when-let [rpc-resp (mcp/handle-jsonrpc-request req-map (fn [cm] {"ok" false "error" (str "unsupported-sync-cmd:" (get cm "cmd"))}) write-json-str)]
+                                (emit-json-line! rpc-resp))
+                              (done-line!)))))))))
+              (maybe-exit!))))
         rl (.createInterface node-readline #js {:input (.-stdin js/process)
                                                 :terminal false})]
     (.on rl "line"
          (fn [line]
-           (let [trimmed (str/trim (str line))]
-             (when-not (str/blank? trimmed)
-               (let [req-map (parse-json-safe trimmed)]
-                 (if-not (map? req-map)
-                   (emit-json-line! {"jsonrpc" "2.0"
-                                     "id" nil
-                                     "error" {"code" -32700 "message" "Parse error"}})
-                   (let [method (str (or (get req-map "method") (:method req-map) ""))]
-                     (if (= method "tools/call")
-                       (let [id (or (get req-map "id") (:id req-map))
-                             params (or (get req-map "params") (:params req-map) {})
-                             tname (or (get params "name") (:name params))
-                             targs (or (get params "arguments") (:arguments params) {})
-                             trans (mcp/tool-call->cmd-map tname targs)]
-                         (if-not (:ok? trans)
-                           (emit-json-line! {"jsonrpc" "2.0"
-                                             "id" id
-                                             "error" {"code" -32602 "message" (:error trans)}})
-                           (try-delegate-one-shot-to-daemon!
-                            state-dir (:cmd-map trans) opts
-                            (fn [delegated]
-                              (let [cmd-resp (or delegated (exec-local! (:cmd-map trans)))]
-                                (emit-json-line! {"jsonrpc" "2.0"
-                                                  "id" id
-                                                  "result" (mcp/format-mcp-tool-result cmd-resp write-json-str)}))))))
-                       (when-let [rpc-resp (mcp/handle-jsonrpc-request req-map exec-local! write-json-str)]
-                         (emit-json-line! rpc-resp))))))))))
+           (swap! pending-lines conj line)
+           (process-next!)))
     (.on rl "close"
          (fn []
-           (js/setTimeout #(.exit js/process 0) 50)))))
+           (reset! closed? true)
+           (maybe-exit!)))
+    (load-bootstrap-descriptor!
+     (:bootstrap opts) nil
+     (fn [b-res]
+       (let [bootstrap (when (:ok? b-res) (:descriptor b-res))
+             _ (when-not (:ok? b-res)
+                 (.write (.-stderr js/process)
+                         (str (write-json-str {"event" "diagnose" "reason" "mcp-bootstrap-load-failed" "error" (str (:error b-res))}) "\n")))
+             loaded-state (load-light-state! state-file load-opts)
+             hyd (light-rt/hydrate-startup-state loaded-state identity bootstrap opts)
+             base-state (apply-startup-identity-and-load-diagnostics!
+                         (or (:state hyd)
+                             loaded-state
+                             (light-core/init-light-state identity (cond-> {:bootstrap bootstrap}
+                                                                     (:subnet-id opts) (assoc :subnet-id (:subnet-id opts)))))
+                         identity)
+             runtime-atom (make-runtime-atom {:core base-state})
+             state-atom (cursor runtime-atom [:core])
+             effective-relay-url (light-rt/resolve-effective-relay-url opts bootstrap (resolve-relay-url nil))
+             submit-envs! (fn [rurl envs cb]
+                            (letfn [(step [rem]
+                                      (if (empty? rem)
+                                        (cb {:ok? true})
+                                        (submit-relay-envelope!
+                                         rurl (first rem) {:timeout-ms 5000}
+                                         (fn [res]
+                                           (let [ok? (and (map? res)
+                                                          (or (true? (:ok res))
+                                                              (true? (get res "ok"))))]
+                                             (if ok?
+                                               (step (rest rem))
+                                               (cb {:ok? false
+                                                    :error (or (when (map? res) (or (:error res) (get res "error")))
+                                                               "relay-send-failed")})))))))]
+                              (step (vec envs))))
+             io {:try-delegate-to-daemon! try-delegate-one-shot-to-daemon!
+                 :state-file-path (fn [sd] (.join node-path sd "state.fressian"))
+                 :enrich-artifact-cmd-map enrich-artifact-cmd-map
+                 :save-state-async! save-light-state-async!
+                 :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
+                 :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
+                 :sync-account! maybe-sync-account-state!
+                 :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
+                                                 (if-let [rurl (first urls)]
+                                                   (hydrate-pointer-readthrough-async! sa verb m rurl (fn [_] (on-done @sa)))
+                                                   (on-done @sa)))
+                 :submit-relay-envelopes-async! submit-envs!}]
+         (reset! ctx-cell {:state-atom state-atom
+                           :bootstrap bootstrap
+                           :effective-relay-url effective-relay-url
+                           :io io})
+         (process-next!))))))
 
 (defn run-light-node-cli!
   "Dispatches Node.js light-node CLI invocation based on parsed arguments."
