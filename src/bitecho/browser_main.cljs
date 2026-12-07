@@ -275,7 +275,7 @@
                            rec (light-core/reconcile-startup-subnet-id
                                 base-light explicit-sub nil {:reset-network-state? reset-net?})
                            final-light (:state rec)
-                           final-sub (or (:subnet-id final-light) (:subnet-id curr) "global")]
+                           final-sub (or (:subnet-id final-light) (:subnet-id curr) config/default-network-uri)]
                        (when (:reconciled? rec)
                          (reset! reconciled? true))
                        (-> curr
@@ -304,7 +304,7 @@
                     (light-core/init-anchor-state {:pubkey saved-pub} {})))
           (let [cur-node @node-atom
                 cur-lock-id (get-in cur-node [:instance-lock :lock-id])
-                target-sub (or (get-in cur-node [:light-state :subnet-id]) (:subnet-id cur-node) "global")
+                target-sub (or (get-in cur-node [:light-state :subnet-id]) (:subnet-id cur-node) config/default-network-uri)
                 target-pub (or (get-in cur-node [:light-state :pubkey]) saved-pub "anon")
                 target-lock-id (str "bitecho-node-" target-sub "-" target-pub)]
             (when (not= cur-lock-id target-lock-id)
@@ -639,8 +639,12 @@
          explicit-subnet-id (or (:explicit-subnet-id opts-map) (:explicitSubnetId opts-map))
          default-subnet-id (or (:default-subnet-id opts-map) (:defaultSubnetId opts-map)
                                (:subnet-id opts-map) (:subnetId opts-map)
-                               "global")
-         subnet-id (or explicit-subnet-id default-subnet-id "global")
+                               config/default-network-uri)
+         raw-subnet-id (or explicit-subnet-id default-subnet-id)
+         subnet-compat (config/resolve-legacy-global-subnet
+                        raw-subnet-id
+                        (or (config/resolve-network-uri opts-map) config/default-network-uri))
+         subnet-id (:subnet-id subnet-compat)
          reset-network-state? (boolean (or (:reset-network-state? opts-map) (:resetNetworkState opts-map)))
          relay-url (or (:relay-url opts-map) (:relayUrl opts-map)
                        (when (and (exists? js/window) (exists? js/URLSearchParams) (some? (.-location js/window)))
@@ -662,7 +666,7 @@
          subscribe-subnets (or (:subscribe-subnets opts-map) (:subscribeSubnets opts-map)
                                (:subscribed-subnets opts-map) (:subscribedSubnets opts-map))
          init-light (light-core/init-light-state {:pubkey-hex pubkey-hex}
-                                                 (cond-> {:subnet-id subnet-id
+                                                 (cond-> {:subnet-id raw-subnet-id
                                                           :bootstrap custom-bootstrap
                                                           :economy-enabled? true
                                                           :burn-floor 100
@@ -691,7 +695,7 @@
                           :instance-lock (lock-core/init-lock-state
                                           {:mode :web-lock
                                            :lock-id (str "bitecho-node-"
-                                                         (or (:subnet-id light-st) (:subnet-id opts-map) "global")
+                                                         (or (:subnet-id light-st) (:subnet-id opts-map) config/default-network-uri)
                                                          "-"
                                                          (or (:pubkey light-st) "anon"))
                                            :self-id (str "tab-" (.now js/Date))
@@ -1171,7 +1175,7 @@
                        :relay-fallback-active? relay-fallback-active?
                        :connection-error eff-last-err})
            sec-flags-echo (flags/build-security-flags-echo
-                           {:subnet-id (or (:subnet-id light-st) (:subnet-id node) "global")
+                           {:subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
                             :subnet-id-overridden? (boolean (:subnet-id-overridden? light-st false))
                             :trusted-dac-anchors (:trusted-dac-anchors light-st)
                             :trusted-dac-anchors-provenance (:trusted-dac-anchors-provenance light-st)
@@ -1181,7 +1185,7 @@
                             :keystore-security-tier (detect-browser-keystore-tier node)})
            st-for-render (assoc (or light-st {})
                                 :pubkey pubkey-hex
-                                :subnet-id (or (:subnet-id light-st) (:subnet-id node) "global")
+                                :subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
                                 :petnames (or (:petnames node) (:petnames light-st) default-petnames))
            runtime-ctx {:runtime :browser
                         :now-ms now-ms
@@ -2379,7 +2383,7 @@
   (when (and node-atom @node-atom)
     (let [node @node-atom
           light-st (:light-state node)
-          subnet-id (or (:subnet-id light-st) (:subnet-id node) "global")
+          subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
           pubkey (or (:pubkey light-st) "anon")
           lock-name (str "bitecho-node-" subnet-id "-" pubkey)
           tab-id (str "tab-" (.now js/Date) "-" (.toString (.floor js/Math (* (.random js/Math) 1000000)) 16))
@@ -2598,8 +2602,10 @@
            burn (or (:burn opts-map) (:burn-amount opts-map) 100)
            price (or (:price opts-map) burn)
            memo (or (:memo opts-map) "")
-           sub-id (or (:subnet-id node) "global")
-           net-uri (or (:network-uri node) (config/resolve-network-uri (:subnet-id node)))
+           sub-id (:subnet-id (config/resolve-legacy-global-subnet
+                               (or (:subnet-id node) (get-in node [:light-state :subnet-id]))
+                               (or (:network-uri node) (get-in node [:light-state :network-uri]) config/default-network-uri)))
+           net-uri (light-core/resolve-offer-network-uri (merge (:light-state node) node))
            suites (or (:crypto-suites opts-map) ["suite-v1-aes256gcm"])
            sid (light-core/compute-session-id caller-pub callee-pub caller-eph)
            offer-hash (light-core/compute-offer-hash (cond-> {:session-id sid
@@ -3891,7 +3897,7 @@
                                              (when-let [s (:subnet-id light-st)] [s])
                                              (map str (or raw-subs [])))))]
          (js/Promise.resolve #js {"ok" true
-                                  "subnetId" (or (:subnet-id node) (:subnet-id light-st) "global")
+                                  "subnetId" (or (:subnet-id node) (:subnet-id light-st) config/default-network-uri)
                                   "subnets" (clj->js eff-subs)}))))))
 
 (defn subscribe-subnets-v1

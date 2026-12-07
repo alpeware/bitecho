@@ -1,11 +1,10 @@
 {:schema :bip-040-wave-b-global-inventory
- :verified-head "e0bf2d8"
+ :verified-head "26e88b4"
  :sunset-date "2026-12-21"
- :total-literals 138
+ :total-literals 128
  :files {
          "src/bitecho/backup/core.cljc" {:class :compat-wire :count 2}
          "src/bitecho/browser_cli.cljc" {:class :reject-guard :count 1}
-         "src/bitecho/browser_main.cljs" {:class :compat-wire :count 10}
          "src/bitecho/cache/core.cljc" {:class :compat-wire :count 2}
          "src/bitecho/config.cljc" {:class :compat-shim :count 7}
          "src/bitecho/core/circle.cljc" {:class :reject-guard :count 3}

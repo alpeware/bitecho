@@ -847,11 +847,17 @@
          compat-applied? (boolean (:compat-applied? compat-res))
          compat-diag (:diagnose compat-res)
          persisted-sub (:subnet-id compat-res)
+         raw-explicit (when (and (some? explicit-subnet-id)
+                                 (not (str/blank? (str explicit-subnet-id))))
+                        (str/trim (str explicit-subnet-id)))
+         explicit-compat (when raw-explicit
+                           (config/resolve-legacy-global-subnet raw-explicit active-net))
+         explicit-compat-applied? (boolean (:compat-applied? explicit-compat))
+         explicit-compat-diag (:diagnose explicit-compat)
+         trimmed-explicit (when raw-explicit (:subnet-id explicit-compat))
+         any-compat? (or compat-applied? explicit-compat-applied?)
          base-state (cond-> (assoc state :subnet-id persisted-sub)
-                      compat-applied? (update-in [:diagnostics :legacy-global-subnet-compat] (fnil inc 0)))
-         trimmed-explicit (when (and (some? explicit-subnet-id)
-                                     (not (str/blank? (str explicit-subnet-id))))
-                            (str/trim (str explicit-subnet-id)))
+                      any-compat? (update-in [:diagnostics :legacy-global-subnet-compat] (fnil inc 0)))
          extra-subs (->> (cond
                            (coll? explicit-subscribe-subnets) explicit-subscribe-subnets
                            (string? explicit-subscribe-subnets) (str/split explicit-subscribe-subnets #",")
@@ -871,14 +877,14 @@
          merged-subs (into (into #{} (map str (or (:subscribed-subnets base-state) #{}))) extra-subs)]
      (if (or (nil? trimmed-explicit) (= trimmed-explicit persisted-sub))
        {:ok? true
-        :reconciled? compat-applied?
+        :reconciled? any-compat?
         :blocked? false
         :state (cond-> (assoc base-state
                               :subscribed-subnets (cond-> merged-subs
-                                                    compat-applied? (conj persisted-sub))
+                                                    any-compat? (conj persisted-sub))
                               :subnet-id-overridden? (boolean (:subnet-id-overridden? base-state false)))
                  invalid-sub-flag? (update-in [:diagnostics :subscribe-subnets-invalid] (fnil inc 0)))
-        :effects (vec (remove nil? [compat-diag sub-diag]))
+        :effects (vec (remove nil? [compat-diag explicit-compat-diag sub-diag]))
         :stdout-events (if sub-ev [sub-ev] [])}
        (let [old-net (or (canonical-network-uri-for-subnet (:network-uri state))
                          (canonical-network-uri-for-subnet persisted-sub)
@@ -912,7 +918,7 @@
                        :reason :subnet-id-reconciled
                        :from persisted-sub
                        :to trimmed-explicit}
-                 st0 (-> state
+                 st0 (-> base-state
                          (assoc :subnet-id trimmed-explicit
                                 :subnet-id-overridden? true
                                 :subscribed-subnets (conj merged-subs trimmed-explicit))
@@ -931,8 +937,8 @@
               :reconciled? true
               :blocked? false
               :state st1
-              :effects [diag]
-              :stdout-events [evt]})))))))
+              :effects (vec (remove nil? [compat-diag explicit-compat-diag sub-diag diag]))
+              :stdout-events (vec (remove nil? [sub-ev evt]))})))))))
 
 (defn effective-signaling-burn-floor
   "Computes the effective signaling burn floor for P2P signaling envelopes.

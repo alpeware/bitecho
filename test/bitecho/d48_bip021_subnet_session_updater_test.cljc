@@ -101,16 +101,21 @@
                       st' (:state res)
                       effs (:effects res)
                       expected-persisted (if (= persisted-sub "global") "devnet.bitecho.org" persisted-sub)
-                      blank-or-same? (or (nil? explicit-sub)
-                                         (str/blank? (str explicit-sub))
-                                         (= (str/trim (str explicit-sub)) expected-persisted))
+                      raw-explicit-trimmed (when (and (some? explicit-sub)
+                                                      (not (str/blank? (str explicit-sub))))
+                                             (str/trim (str explicit-sub)))
+                      explicit-global? (= raw-explicit-trimmed "global")
+                      expected-explicit (when raw-explicit-trimmed
+                                          (if explicit-global? "devnet.bitecho.org" raw-explicit-trimmed))
+                      blank-or-same? (or (nil? expected-explicit)
+                                         (= expected-explicit expected-persisted))
                       cross-net? (and (not blank-or-same?)
                                       (contains? #{"testnet.bitecho.org" "mainnet.bitecho.org"}
-                                                 (str/trim (str explicit-sub))))]
+                                                 expected-explicit))]
                   (cond
                     blank-or-same?
                     (and (:ok? res)
-                         (not (:reconciled? res))
+                         (= explicit-global? (boolean (:reconciled? res)))
                          (= expected-persisted (:subnet-id st'))
                          (zero? (long (get-in st' [:diagnostics :subnet-id-reconciled] 0)))
                          (zero? (long (get-in st' [:diagnostics :cross-network-subnet-switch-blocked] 0))))
@@ -118,7 +123,7 @@
                     (and cross-net? (not reset?))
                     (and (false? (:ok? res))
                          (true? (:blocked? res))
-                         (= persisted-sub (:subnet-id st'))
+                         (= expected-persisted (:subnet-id st'))
                          (= 1 (long (get-in st' [:diagnostics :cross-network-subnet-switch-blocked] 0)))
                          (some #(and (= :diagnose (:effect %))
                                      (= :cross-network-subnet-switch-blocked (:reason %)))
@@ -129,8 +134,8 @@
                     (and cross-net? reset?)
                     (and (:ok? res)
                          (:reconciled? res)
-                         (= (str/trim (str explicit-sub)) (:subnet-id st'))
-                         (= (str/trim (str explicit-sub)) (:network-uri st'))
+                         (= expected-explicit (:subnet-id st'))
+                         (= expected-explicit (:network-uri st'))
                          (empty? (:sessions st'))
                          (empty? (:chain-state-snapshots st'))
                          (nil? (:account st'))
@@ -140,8 +145,8 @@
                     :else
                     (and (:ok? res)
                          (:reconciled? res)
-                         (= (str/trim (str explicit-sub)) (:subnet-id st'))
-                         (contains? (:subscribed-subnets st') (str/trim (str explicit-sub)))
+                         (= expected-explicit (:subnet-id st'))
+                         (contains? (:subscribed-subnets st') expected-explicit)
                          (contains? (:subscribed-subnets st') "bitecho.org/existing")
                          (= 1 (long (get-in st' [:diagnostics :subnet-id-reconciled] 0)))
                          (some #(= "subnet-id-reconciled" (get % "event"))
