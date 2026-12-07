@@ -4,6 +4,8 @@ This runbook documents the standalone, provider-agnostic procedure for migrating
 
 The procedure was proven end-to-end in **BIP-012** on a `1 GiB` RAM / `30 GB` disk VM (`464 MiB` peak RAM with `zram`, `4,206 MiB` peak disk, `149s` active migration, `21s` atomic pivot reboot, `116s` deterministic rollback).
 
+> **Provisioning a brand-new box from scratch (including Gentoo kernel replacement `sys-kernel/gentoo-kernel-bin`, Node.js binpkg install, OpenRC full-node service, DNS delegation, and ACME TLS)?** See [`gentoo-new-box-provisioning.md`](./gentoo-new-box-provisioning.md).
+
 ---
 
 ## 1. Preconditions
