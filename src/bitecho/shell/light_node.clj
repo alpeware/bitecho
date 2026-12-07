@@ -792,17 +792,11 @@
                               (let [body (.body resp)
                                     parsed (or (try (json/read-str body) (catch Exception _ nil))
                                                (try (edn/read-string body) (catch Exception _ nil)))
-                                    entries (vec (take 128 (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
-                                                               (when (sequential? parsed) parsed)
-                                                               [])))]
-                                (doseq [e entries]
-                                  (let [raw-ptr (or (get e "pointer") (:pointer e) e)
-                                        norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-                                        p-path (when norm-ptr (:pointer/path norm-ptr))]
-                                    (when p-path
-                                      (let [hyd (light-core/hydrate-fetched-artifact-pointer @state-atom sub p-path raw-ptr)]
-                                        (when (:ok? hyd)
-                                          (reset! state-atom (:state hyd)))))))
+                                    raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
+                                                    (when (sequential? parsed) parsed)
+                                                    [])
+                                    hyd-list (light-core/hydrate-fetched-artifact-list @state-atom sub raw-entries)]
+                                (reset! state-atom (:state hyd-list))
                                 @state-atom)))
 
                           (= :artifact-cid kind)

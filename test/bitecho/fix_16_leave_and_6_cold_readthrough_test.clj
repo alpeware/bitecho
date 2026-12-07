@@ -172,15 +172,102 @@
     (testing "#6: handle-serve-line! does NOT return optimistic ok:true when async :http-relay send fails with not-found"
       (let [state-atom (atom (:state n))
             conn-atom (atom {:phase :connected :generation 1 :transport :http-relay :send-fn (fn [_] true)})
+            send-calls (atom 0)
             emitted (atom [])
             io (assoc base-io
                       :emit! #(swap! emitted conj %)
-                      :send-all-envelopes-async! (fn [_conn _envs cb] (cb false))
+                      :send-all-envelopes-async! (fn [_conn _envs cb]
+                                                   (swap! send-calls inc)
+                                                   (cb false))
                       :connect-validators! (fn [_id _bs _opts cb] (cb {:ok? false :error "not-found"})))
             ctx {:state-atom state-atom :conn-atom conn-atom :identity ident :bootstrap {} :conn-opts {}}
             resp (ln-shared/handle-serve-line!
-                  {"cmd" "send" "subnet_id" "bitecho.org/welcome-01" "burn" 0 "text" "hello welcome"}
+                  {"cmd" "register-home-set"}
                   ctx io)]
+        (is (= 1 @send-calls))
         (is (false? (get resp "ok")) (pr-str resp))
         (is (not (true? (get resp "mesh_submitted"))) (pr-str resp))
         (is (= resp (last @emitted)))))))
+
+;; =============================================================================
+;; Overnight LOW Polish: Axiom L2 (verify-fail diagnostics), Axiom L3 / Lumen L1
+;; (>128 truncation diagnostic), and Lumen L2 (permanent 4xx fail-fast)
+;; =============================================================================
+
+(defspec ^{:doc "Axiom L2 + L3 / Lumen L1: hydrate-fetched-artifact-list counts every failed pointer verification and counts truncation when > max entries."}
+  prop-hydrate-fetched-artifact-list-diagnostics 40
+  (prop/for-all [valid-n (gen/choose 0 4)
+                 bad-n (gen/choose 1 4)
+                 overflow? gen/boolean]
+                (let [pub-node (make-node "list-pub")
+                      cold-node (make-node "list-cold")
+                      mk-ptr (fn [i]
+                               (data/sign-pointer
+                                (:privkey pub-node)
+                                {:pointer/subnet "bitecho.org/dev"
+                                 :pointer/path (str "docs/p-" i ".md")
+                                 :pointer/seq 1
+                                 :pointer/target (data/compute-cid (fressian/utf8->bytes (str "body-" i)))
+                                 :pointer/authority (:pubkey pub-node)
+                                 :pointer/timestamp 1796600000000
+                                 :pointer/proof {:proof/type :self}}))
+                      valid-entries (mapv mk-ptr (range valid-n))
+                      bad-entries (mapv (fn [i]
+                                          (assoc (mk-ptr (+ 100 i))
+                                                 :pointer/sig "0000badsignature"))
+                                        (range bad-n))
+                      extra (if overflow?
+                              (vec (repeat (+ 10 ln/max-artifact-list-readthrough-entries)
+                                           (mk-ptr 999)))
+                              [])
+                      all-entries (vec (concat valid-entries bad-entries extra))
+                      res (ln/hydrate-fetched-artifact-list (:state cold-node) "bitecho.org/dev" all-entries)
+                      diags (get-in res [:state :diagnostics])
+                      expected-hydrated (if overflow?
+                                          (- ln/max-artifact-list-readthrough-entries bad-n)
+                                          valid-n)]
+                  (and (= expected-hydrated (:hydrated-count res))
+                       (= bad-n (:failed-count res))
+                       (= bad-n (get diags :remote-pointer-verify-failed 0))
+                       (= overflow? (boolean (:truncated? res)))
+                       (= (if overflow? 1 0) (get diags :artifact-list-readthrough-truncated 0))))))
+
+(deftest permanent-http-relay-4xx-fails-fast-without-reconnect-test
+  (testing "Lumen L2: permanent :http-relay 4xx (e.g. not-found / forbidden) fails closed immediately without triggering connect-validators! retry"
+    (let [n (make-node "lumen-l2-failfast" {:subnet-id "devnet.bitecho.org"
+                                            :subscribed-subnets #{"devnet.bitecho.org" "bitecho.org/welcome-01"}})
+          ident {:pubkey (:pubkey n) :privkey-bytes (:privkey n)}
+          state-atom (atom (:state n))
+          conn-atom (atom {:phase :connected :generation 1 :transport :http-relay :send-fn (fn [_] true)})
+          reconnect-calls (atom 0)
+          send-calls (atom 0)
+          emitted (atom [])
+          io {:emit! #(swap! emitted conj %)
+              :parse-json (fn [_] nil)
+              :resolve-relay-url (fn [_ _] "https://ns1.bitecho.org")
+              :enrich-artifact-cmd-map (fn [_ m _] m)
+              :maybe-write-artifact-out-file! (fn [_ _ _ _] {:applied? false})
+              :connection-live? (fn [_ _] true)
+              :sync-conn-diagnostics! (fn [_ _] nil)
+              :save-state-async! (fn [_ _] nil)
+              :apply-conn-event! (fn [_ _ _] nil)
+              :mirror-to-relay! (fn [_ _ _ _ cb] (cb false))
+              :send-all-envelopes-async! (fn [_conn _envs cb]
+                                           (swap! send-calls inc)
+                                           (cb {:ok? false :permanent? true :error "not-found"}))
+              :connect-validators! (fn [_id _bs _opts cb]
+                                     (swap! reconnect-calls inc)
+                                     (cb {:ok? false :error "should-not-reconnect"}))}
+          ctx {:state-atom state-atom :conn-atom conn-atom :identity ident :bootstrap {} :conn-opts {}}
+          resp (ln-shared/handle-serve-line!
+                {"cmd" "register-home-set"}
+                ctx io)]
+      (is (true? (ln/permanent-relay-send-error? "not-found")))
+      (is (true? (ln/permanent-relay-send-error? "forbidden")))
+      (is (false? (ln/permanent-relay-send-error? "network-or-timeout")))
+      (is (= 1 @send-calls))
+      (is (zero? @reconnect-calls) "permanent 4xx must NOT waste a validator reconnect retry")
+      (is (false? (get resp "ok")) (pr-str resp))
+      (is (not (true? (get resp "mesh_submitted"))) (pr-str resp))
+      (is (= "not-found" (get resp "error")) (pr-str resp))
+      (is (= resp (last @emitted))))))
