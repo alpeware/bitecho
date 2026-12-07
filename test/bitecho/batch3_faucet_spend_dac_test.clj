@@ -219,7 +219,22 @@
                                     {:nonce nonce6 :network-uri net-uri :holder-pubkey other-pk
                                      :holder-pop-sig pop6 :invite-code (str "INV-CAP-" seed-int)
                                      :cap 100001 :epoch cur-ep}
-                                    (+ now-ms 5200))]
+                                    (+ now-ms 5200))
+
+          ;; 7. Non-integer cap (Lumen L1) -> fail closed :invalid-spend-dac-cap (no ClassCastException)
+                      ch7 (faucet/issue-faucet-challenge (:state res-over-cap) {:network-uri net-uri} (+ now-ms 6000))
+                      nonce7 (get-in ch7 [:challenge :nonce])
+                      pop7 (faucet/sign-holder-spend-dac-pop (:private other-kp) net-uri nonce7 other-pk)
+                      res-non-int-cap (faucet/reduce-faucet-spend-dac-issue
+                                       (:state ch7)
+                                       {:nonce nonce7 :network-uri net-uri :holder-pubkey other-pk
+                                        :holder-pop-sig pop7 :invite-code (str "INV-CAP-" seed-int)
+                                        :cap "5000" :epoch cur-ep}
+                                       (+ now-ms 6200))
+
+          ;; 8. Re-registering an existing claimed or revoked invite (Axiom M2) -> fail closed :invite-already-registered
+                      rereg-claimed (faucet/register-faucet-invite (:state res1) {:invite-code invite-code :expires-epoch 999})
+                      rereg-revoked (faucet/register-faucet-invite (:state rev2) {:invite-code revoked-code :expires-epoch 999})]
                   (and (:ok? reg1)
                        (:ok? rev2)
                        no-plaintext-invite?
@@ -234,15 +249,21 @@
            ;; Consensus vault accepts the faucet-signed :vault-spend-dac-issue payload!
                        (:ok? v-res)
                        (= holder-pk (get-in v-res [:state :vault-spend-dacs (:dac-id res1) :holder-pubkey]))
-           ;; Off-chain Spend-DAC voucher verifies cleanly too
+           ;; Off-chain Spend-DAC voucher verifies cleanly AND matches vault expiry (Axiom M1)!
                        (true? (spend-dac/verify-spend-dac-signature (:signed-spend-dac res1)))
                        (= holder-pk (get-in res1 [:signed-spend-dac :holder]))
+                       (= (+ cur-ep ttl) (get-in res1 [:signed-spend-dac :expiry-epoch]))
            ;; All fail-closed negative cases
                        (false? (:ok? res-replay)) (= :invite-already-claimed (:error res-replay))
                        (false? (:ok? res-revoked)) (= :invite-revoked (:error res-revoked))
                        (false? (:ok? res-expired)) (= :invite-expired (:error res-expired))
                        (false? (:ok? res-bad-pop)) (= :invalid-holder-pop (:error res-bad-pop))
-                       (false? (:ok? res-over-cap)) (= :invalid-spend-dac-cap (:error res-over-cap))))))
+                       (false? (:ok? res-over-cap)) (= :invalid-spend-dac-cap (:error res-over-cap))
+                       (false? (:ok? res-non-int-cap)) (= :invalid-spend-dac-cap (:error res-non-int-cap))
+                       (false? (:ok? rereg-claimed)) (= :invite-already-registered (:error rereg-claimed))
+                       (true? (get-in rereg-claimed [:state :invites (:invite-hash reg1) :claimed?]))
+                       (false? (:ok? rereg-revoked)) (= :invite-already-registered (:error rereg-revoked))
+                       (true? (get-in rereg-revoked [:state :invites (:invite-hash reg2) :revoked?]))))))
 
 (defspec ^{:doc "Lock 3: Hardware-attestation authorized Spend-DAC issuance verifies WebAuthn attestation, issues holder-bound Spend-DAC + unlinkable nullifier, and deduplicates hardware nullifier fail-closed."}
   prop-faucet-spend-dac-hardware-attestation-and-nullifier-dedup 10

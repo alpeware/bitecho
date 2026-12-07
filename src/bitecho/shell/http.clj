@@ -2216,7 +2216,8 @@
 (defn handle-faucet-endpoint
   "Dispatches HTTP /faucet/v1/* endpoints:
    - POST/GET /faucet/v1/challenge
-   - POST /faucet/v1/claim"
+   - POST /faucet/v1/claim
+   - POST /faucet/v1/spend-dac (disabled by default, BIP-038 §3.5)"
   [^HttpExchange exchange req faucet-atom config target-rt limiter-atom]
   (let [path (get-in req [:request/uri :path])
         method (:request/method req)

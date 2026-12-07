@@ -1251,6 +1251,12 @@
        :state (update-in state [:diagnostics :invalid-invite-code] (fnil inc 0))
        :effects [{:effect :diagnose :reason :invalid-invite-code :detail "missing-or-blank-invite"}]}
 
+      (contains? (:invites state) h)
+      {:ok? false
+       :error :invite-already-registered
+       :state (update-in state [:diagnostics :invite-already-registered] (fnil inc 0))
+       :effects [{:effect :diagnose :reason :invite-already-registered :detail "duplicate-invite-hash-forbidden"}]}
+
       (and (some? expires-epoch) (not (integer? expires-epoch)))
       {:ok? false
        :error :invalid-invite-expiry
@@ -1433,19 +1439,22 @@
                  req-cap (:cap req)
                  req-bps (:max-per-epoch-bps req)
                  req-ttl (:ttl-epochs req)
-                 cap (if (some? req-cap) (long req-cap) eff-max-cap)
-                 bps (if (some? req-bps) (long req-bps) eff-max-bps)
-                 ttl (if (some? req-ttl) (long req-ttl) max-ttl)
+                 cap-valid-type? (or (nil? req-cap) (integer? req-cap))
+                 bps-valid-type? (or (nil? req-bps) (integer? req-bps))
+                 ttl-valid-type? (or (nil? req-ttl) (integer? req-ttl))
+                 cap (when cap-valid-type? (if (some? req-cap) (long req-cap) eff-max-cap))
+                 bps (when bps-valid-type? (if (some? req-bps) (long req-bps) eff-max-bps))
+                 ttl (when ttl-valid-type? (if (some? req-ttl) (long req-ttl) max-ttl))
                  epoch-cap (long (or (:epoch-spend-dac-cap-ech st-consumed) 100000000))
                  epoch-used (long (get-in st-consumed [:epoch-spend-dac-issued cur-ep] 0))]
              (cond
-               (or (<= cap 0) (> cap eff-max-cap))
+               (or (not cap-valid-type?) (<= cap 0) (> cap eff-max-cap))
                (fail! st-consumed :invalid-spend-dac-cap "cap-out-of-policy-bounds")
 
-               (or (<= bps 0) (> bps eff-max-bps) (> bps 10000))
+               (or (not bps-valid-type?) (<= bps 0) (> bps eff-max-bps) (> bps 10000))
                (fail! st-consumed :invalid-max-per-epoch-bps "max-per-epoch-bps-out-of-policy-bounds")
 
-               (or (<= ttl 0) (> ttl max-ttl))
+               (or (not ttl-valid-type?) (<= ttl 0) (> ttl max-ttl))
                (fail! st-consumed :invalid-ttl-epochs "ttl-epochs-out-of-policy-bounds")
 
                (> (+ epoch-used cap) epoch-cap)
@@ -1489,7 +1498,7 @@
                                   :holder holder-pk
                                   :cap cap
                                   :issued-epoch cur-ep
-                                  :expires-epoch exp-ep
+                                  :expiry-epoch exp-ep
                                   :allowed-ops eff-allowed-ops})
                      hw-nullifier (:hardware-nullifier auth-res)
                      cred-hash (:credential-id-hash auth-res)
