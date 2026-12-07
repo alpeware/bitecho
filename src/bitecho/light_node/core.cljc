@@ -590,10 +590,6 @@
 
 (declare normalize-pubkey-hex valid-pubkey-hex?)
 
-(def simon-nexus-axiom-subnet-id
-  "Canonical zero-burn DAC-gated 3-way private broadcast & chat subnet ID (Subnet #4)."
-  "chat/simon-nexus-axiom")
-
 (defn safe-map-get
   "Safe lookup that never throws CLJS CompareError when probing keyword keys
    on a string-keyed sorted-map (e.g. :petnames)."
@@ -751,7 +747,12 @@
                                        :last-unsupported-format nil
                                        :subnet-mismatch-dropped 0
                                        :last-error nil}
-            :subnet-id (str (or (:subnet-id opts) (:subnet-id identity-pub-map) "global"))
+            :subnet-id (:subnet-id (config/resolve-legacy-global-subnet
+                                    (or (:subnet-id opts) (:subnet-id identity-pub-map))
+                                    (or (config/resolve-network-uri (:network-uri opts))
+                                        (config/resolve-network-uri (:network opts))
+                                        (config/resolve-network-uri (:bootstrap opts))
+                                        config/default-network-uri)))
             :subscribed-subnets (let [raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
                                               (:subscribe-subnets opts) (:subscribe_subnets opts)
                                               default-subscribed-subnets)
@@ -765,11 +766,13 @@
                              (config/resolve-network-uri (:bootstrap opts))
                              (when (contains? (set (vals config/network-uris)) (str (:subnet-id opts)))
                                (str (:subnet-id opts)))
-                             "devnet.bitecho.org")
+                             config/default-network-uri)
             :economy-enabled? (boolean (get opts :economy-enabled? (get-in opts [:bootstrap :economy-enabled?] true)))
             :burn-floor (long (or (:burn-floor opts) (get-in opts [:bootstrap :burn-floor]) 0))
             :max-epoch-skew (max 1 (long (or (:max-epoch-skew opts) 15)))
-            :diagnostics (let [explicit-sub-raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
+            :diagnostics (let [legacy-global? (= "global" (when (string? (or (:subnet-id opts) (:subnet-id identity-pub-map)))
+                                                            (str/trim (or (:subnet-id opts) (:subnet-id identity-pub-map)))))
+                               explicit-sub-raw (or (:subscribed-subnets opts) (:subscribed_subnets opts)
                                                     (:subscribe-subnets opts) (:subscribe_subnets opts))
                                explicit-sub-items (when (some? explicit-sub-raw)
                                                     (cond
@@ -788,6 +791,7 @@
                                            :p2p-answer-empty-candidates 0
                                            :governance-replication-rejected 0}
                                           (:diagnostics opts))
+                             legacy-global? (update :legacy-global-subnet-compat (fnil inc 0))
                              invalid-sub? (update :subscribe-subnets-invalid (fnil inc 0))))
             :governance (or (:governance opts) (gov/init-governance-state))
             :crypto-suites (or (:crypto-suites opts) sealed/default-crypto-suites)}]
@@ -836,7 +840,15 @@
   ([state explicit-subnet-id explicit-subscribe-subnets]
    (reconcile-startup-subnet-id state explicit-subnet-id explicit-subscribe-subnets nil))
   ([state explicit-subnet-id explicit-subscribe-subnets opts]
-   (let [persisted-sub (str (or (:subnet-id state) "global"))
+   (let [active-net (or (config/resolve-network-uri (:network-uri state))
+                        (config/resolve-network-uri (:bootstrap state))
+                        config/default-network-uri)
+         compat-res (config/resolve-legacy-global-subnet (:subnet-id state) active-net)
+         compat-applied? (boolean (:compat-applied? compat-res))
+         compat-diag (:diagnose compat-res)
+         persisted-sub (:subnet-id compat-res)
+         base-state (cond-> (assoc state :subnet-id persisted-sub)
+                      compat-applied? (update-in [:diagnostics :legacy-global-subnet-compat] (fnil inc 0)))
          trimmed-explicit (when (and (some? explicit-subnet-id)
                                      (not (str/blank? (str explicit-subnet-id))))
                             (str/trim (str explicit-subnet-id)))
@@ -856,16 +868,17 @@
          sub-ev (when invalid-sub-flag?
                   {"event" "subscribe-subnets-invalid"
                    "raw" (str explicit-subscribe-subnets)})
-         merged-subs (into (into #{} (map str (or (:subscribed-subnets state) #{}))) extra-subs)]
+         merged-subs (into (into #{} (map str (or (:subscribed-subnets base-state) #{}))) extra-subs)]
      (if (or (nil? trimmed-explicit) (= trimmed-explicit persisted-sub))
        {:ok? true
-        :reconciled? false
+        :reconciled? compat-applied?
         :blocked? false
-        :state (cond-> (assoc state
-                              :subscribed-subnets merged-subs
-                              :subnet-id-overridden? (boolean (:subnet-id-overridden? state false)))
+        :state (cond-> (assoc base-state
+                              :subscribed-subnets (cond-> merged-subs
+                                                    compat-applied? (conj persisted-sub))
+                              :subnet-id-overridden? (boolean (:subnet-id-overridden? base-state false)))
                  invalid-sub-flag? (update-in [:diagnostics :subscribe-subnets-invalid] (fnil inc 0)))
-        :effects (if sub-diag [sub-diag] [])
+        :effects (vec (remove nil? [compat-diag sub-diag]))
         :stdout-events (if sub-ev [sub-ev] [])}
        (let [old-net (or (canonical-network-uri-for-subnet (:network-uri state))
                          (canonical-network-uri-for-subnet persisted-sub)
@@ -2325,6 +2338,14 @@
   (let [sid-input (str caller "-" callee "-" caller-ephemeral-pub)]
     (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes sid-input)))))
 
+(defn resolve-offer-network-uri
+  "Pure BIP-040 Wave B2 (`F-D26-2`) helper ensuring newly constructed offers NEVER omit `:network-uri`."
+  [state]
+  (or (config/resolve-network-uri (:network-uri state))
+      (config/resolve-network-uri (:bootstrap state))
+      (config/resolve-network-uri (:subnet-id state))
+      config/default-network-uri))
+
 (defn compute-offer-hash
   "Computes deterministic offer-hash binding session-id, caller, callee, ephemeral key, epoch, price, home-node,
    optional :crypto-suites, and optional DAC.
@@ -2544,8 +2565,8 @@
                                d))
                 dac-id (when active-dac (or (:dac-id active-dac) (get active-dac "dac_id")))
                 suites (or (:crypto-suites state) sealed/default-crypto-suites)
-                sub-id (str (or (:subnet-id state) "global"))
-                net-uri (or (:network-uri state) (config/resolve-network-uri (:subnet-id state)))
+                sub-id (str (or (:subnet-id state) config/default-network-uri))
+                net-uri (resolve-offer-network-uri state)
                 offer-hash (compute-offer-hash (cond-> {:session-id session-id
                                                         :caller caller
                                                         :callee callee
@@ -2769,8 +2790,8 @@
                                                             :required-scope "offer"}))
                                    d))
                     suites (or (:crypto-suites state) sealed/default-crypto-suites)
-                    sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) "global"))
-                    net-uri (or (:network-uri state) (config/resolve-network-uri (:subnet-id state)))
+                    sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) config/default-network-uri))
+                    net-uri (resolve-offer-network-uri state)
                     offer-hash (compute-offer-hash (cond-> {:session-id session-id
                                                             :caller caller
                                                             :callee callee
@@ -13294,129 +13315,130 @@
 ;; -----------------------------------------------------------------------------
 
 (defn run-three-way-p2p-broadcast-demo
-  "Demonstrates 3-way zero-burn P2P & broadcast mesh across Simon (Browser), Nexus (JVM),
-   and Axiom (Node.js) on subnet 'chat/simon-nexus-axiom' with DAC anchor verification,
-   mDNS/direct ICE candidate signaling, and gossip deduplication."
-  []
-  (let [kp-anchor (crypto/generate-keypair)
-        anchor-pub (basalt/bytes->hex (:public kp-anchor))
-        kp-simon (crypto/generate-keypair)
-        kp-nexus (crypto/generate-keypair)
-        kp-axiom (crypto/generate-keypair)
-        pub-simon (basalt/bytes->hex (:public kp-simon))
-        pub-nexus (basalt/bytes->hex (:public kp-nexus))
-        pub-axiom (basalt/bytes->hex (:public kp-axiom))
-        subnet-id simon-nexus-axiom-subnet-id
-        issue-dac (fn [delegate-pub]
-                    (create-dac (:private kp-anchor)
-                                {:anchor-pubkey anchor-pub
-                                 :agent-pubkey delegate-pub
-                                 :issued-epoch 10
-                                 :expires-epoch 100
-                                 :max-spend-per-epoch 1000
-                                 :scopes ["broadcast" "gossip" "offer" "send"]}))
-        dac-simon (issue-dac pub-simon)
-        dac-nexus (issue-dac pub-nexus)
-        dac-axiom (issue-dac pub-axiom)
-        init-peer (fn [pub dac]
-                    (-> (init-light-state {:pubkey-hex pub}
-                                          {:subnet-id subnet-id
-                                           :economy-enabled? false
-                                           :burn-floor 0
-                                           :trusted-dac-anchors #{anchor-pub}
-                                           :epoch 10})
-                        (assoc :dac dac)))
-        simon-0 (init-peer pub-simon dac-simon)
-        nexus-0 (init-peer pub-nexus dac-nexus)
-        axiom-0 (init-peer pub-axiom dac-axiom)
+  "Demonstrates 3-way zero-burn P2P & broadcast mesh across Browser, JVM, and Node.js
+   on a caller-specified subnet (defaulting to `config/default-network-uri`) with DAC anchor
+   verification, mDNS/direct ICE candidate signaling, and gossip deduplication."
+  ([] (run-three-way-p2p-broadcast-demo config/default-network-uri))
+  ([subnet-id]
+   (let [kp-anchor (crypto/generate-keypair)
+         anchor-pub (basalt/bytes->hex (:public kp-anchor))
+         kp-simon (crypto/generate-keypair)
+         kp-nexus (crypto/generate-keypair)
+         kp-axiom (crypto/generate-keypair)
+         pub-simon (basalt/bytes->hex (:public kp-simon))
+         pub-nexus (basalt/bytes->hex (:public kp-nexus))
+         pub-axiom (basalt/bytes->hex (:public kp-axiom))
+         subnet-id (or subnet-id config/default-network-uri)
+         issue-dac (fn [delegate-pub]
+                     (create-dac (:private kp-anchor)
+                                 {:anchor-pubkey anchor-pub
+                                  :agent-pubkey delegate-pub
+                                  :issued-epoch 10
+                                  :expires-epoch 100
+                                  :max-spend-per-epoch 1000
+                                  :scopes ["broadcast" "gossip" "offer" "send"]}))
+         dac-simon (issue-dac pub-simon)
+         dac-nexus (issue-dac pub-nexus)
+         dac-axiom (issue-dac pub-axiom)
+         init-peer (fn [pub dac]
+                     (-> (init-light-state {:pubkey-hex pub}
+                                           {:subnet-id subnet-id
+                                            :economy-enabled? false
+                                            :burn-floor 0
+                                            :trusted-dac-anchors #{anchor-pub}
+                                            :epoch 10})
+                         (assoc :dac dac)))
+         simon-0 (init-peer pub-simon dac-simon)
+         nexus-0 (init-peer pub-nexus dac-nexus)
+         axiom-0 (init-peer pub-axiom dac-axiom)
         ;; 1. Open 1-to-1 channel Simon <-> Nexus and upgrade via p2p-offer / p2p-answer
-        offer-sn (handle-command simon-0
-                                 {"cmd" "offer" "callee" pub-nexus "peer" pub-nexus "price" 0 "burn" 0}
-                                 (:private kp-simon))
-        sid-sn (get-in offer-sn [:response "session_id"])
-        nexus-1 (reduce (fn [st env] (:state (handle-wire-payload st env (:private kp-nexus))))
-                        nexus-0
-                        (:net-envelopes offer-sn))
-        accept-sn (handle-command nexus-1
-                                  {"cmd" "accept" "session_id" sid-sn}
-                                  (:private kp-nexus))
-        simon-1 (reduce (fn [st env] (:state (handle-wire-payload st env (:private kp-simon))))
-                        (:state offer-sn)
-                        (:net-envelopes accept-sn))
-        p2p-off (handle-command simon-1
-                                {"cmd" "p2p-offer"
-                                 "session_id" sid-sn
-                                 "candidates" ["a=candidate:1 1 UDP 2122260223 a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d.local 54321 typ host"]
-                                 "ice_ufrag" "simon-ufrag"
-                                 "ice_pwd" "simon-pwd"
-                                 "dtls_fingerprint" "AA:BB:CC:DD"}
-                                (:private kp-simon))
-        nexus-2 (:state (handle-wire-payload (:state accept-sn)
-                                             (first (:net-envelopes p2p-off))
-                                             (:private kp-nexus)))
-        p2p-ans (handle-command nexus-2
-                                {"cmd" "p2p-answer"
-                                 "session_id" sid-sn
-                                 "candidates" ["a=candidate:1 1 UDP 2122260223 nexus.ingress.bitecho.org 18443 typ srflx"]
-                                 "ice_ufrag" "nexus-ufrag"
-                                 "ice_pwd" "nexus-pwd"
-                                 "dtls_fingerprint" "11:22:33:44"
-                                 "transport" "direct-p2p"}
-                                (:private kp-nexus))
-        simon-2 (:state (handle-wire-payload (:state p2p-off)
-                                             (first (:net-envelopes p2p-ans))
-                                             (:private kp-simon)))
-        ;; P2P channel opens -> transition p2p-channel-state to connected: true on both sides
-        nexus-p2p (handle-command (:state p2p-ans)
-                                  {"cmd" "p2p-channel-state" "session_id" sid-sn "connected" true}
-                                  (:private kp-nexus))
-        simon-p2p (handle-command simon-2
-                                  {"cmd" "p2p-channel-state" "session_id" sid-sn "connected" true}
+         offer-sn (handle-command simon-0
+                                  {"cmd" "offer" "callee" pub-nexus "peer" pub-nexus "price" 0 "burn" 0}
                                   (:private kp-simon))
+         sid-sn (get-in offer-sn [:response "session_id"])
+         nexus-1 (reduce (fn [st env] (:state (handle-wire-payload st env (:private kp-nexus))))
+                         nexus-0
+                         (:net-envelopes offer-sn))
+         accept-sn (handle-command nexus-1
+                                   {"cmd" "accept" "session_id" sid-sn}
+                                   (:private kp-nexus))
+         simon-1 (reduce (fn [st env] (:state (handle-wire-payload st env (:private kp-simon))))
+                         (:state offer-sn)
+                         (:net-envelopes accept-sn))
+         p2p-off (handle-command simon-1
+                                 {"cmd" "p2p-offer"
+                                  "session_id" sid-sn
+                                  "candidates" ["a=candidate:1 1 UDP 2122260223 a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d.local 54321 typ host"]
+                                  "ice_ufrag" "simon-ufrag"
+                                  "ice_pwd" "simon-pwd"
+                                  "dtls_fingerprint" "AA:BB:CC:DD"}
+                                 (:private kp-simon))
+         nexus-2 (:state (handle-wire-payload (:state accept-sn)
+                                              (first (:net-envelopes p2p-off))
+                                              (:private kp-nexus)))
+         p2p-ans (handle-command nexus-2
+                                 {"cmd" "p2p-answer"
+                                  "session_id" sid-sn
+                                  "candidates" ["a=candidate:1 1 UDP 2122260223 nexus.ingress.bitecho.org 18443 typ srflx"]
+                                  "ice_ufrag" "nexus-ufrag"
+                                  "ice_pwd" "nexus-pwd"
+                                  "dtls_fingerprint" "11:22:33:44"
+                                  "transport" "direct-p2p"}
+                                 (:private kp-nexus))
+         simon-2 (:state (handle-wire-payload (:state p2p-off)
+                                              (first (:net-envelopes p2p-ans))
+                                              (:private kp-simon)))
+        ;; P2P channel opens -> transition p2p-channel-state to connected: true on both sides
+         nexus-p2p (handle-command (:state p2p-ans)
+                                   {"cmd" "p2p-channel-state" "session_id" sid-sn "connected" true}
+                                   (:private kp-nexus))
+         simon-p2p (handle-command simon-2
+                                   {"cmd" "p2p-channel-state" "session_id" sid-sn "connected" true}
+                                   (:private kp-simon))
         ;; 2. 3-way Broadcast across Simon, Nexus, and Axiom on chat/simon-nexus-axiom
-        b-simon (handle-command (:state simon-p2p)
-                                {"cmd" "broadcast" "text" "Browser ready on chat/simon-nexus-axiom" "subnet_id" subnet-id}
-                                (:private kp-simon))
-        b-nexus (handle-command (:state nexus-p2p)
-                                {"cmd" "broadcast" "text" "JVM Light-Node ready on chat/simon-nexus-axiom" "subnet_id" subnet-id}
-                                (:private kp-nexus))
-        b-axiom (handle-command axiom-0
-                                {"cmd" "broadcast" "text" "Node.js Light-Node ready on chat/simon-nexus-axiom" "subnet_id" subnet-id}
-                                (:private kp-axiom))
-        env-s (first (:net-envelopes b-simon))
-        env-n (first (:net-envelopes b-nexus))
-        env-a (first (:net-envelopes b-axiom))
+         b-simon (handle-command (:state simon-p2p)
+                                 {"cmd" "broadcast" "text" "Browser ready on chat/simon-nexus-axiom" "subnet_id" subnet-id}
+                                 (:private kp-simon))
+         b-nexus (handle-command (:state nexus-p2p)
+                                 {"cmd" "broadcast" "text" "JVM Light-Node ready on chat/simon-nexus-axiom" "subnet_id" subnet-id}
+                                 (:private kp-nexus))
+         b-axiom (handle-command axiom-0
+                                 {"cmd" "broadcast" "text" "Node.js Light-Node ready on chat/simon-nexus-axiom" "subnet_id" subnet-id}
+                                 (:private kp-axiom))
+         env-s (first (:net-envelopes b-simon))
+         env-n (first (:net-envelopes b-nexus))
+         env-a (first (:net-envelopes b-axiom))
         ;; Deliver each peer's remote broadcasts (plus a duplicate of env-s to Nexus to test deduplication)
-        nexus-final (reduce (fn [st env]
-                              (:state (handle-wire-payload st env (:private kp-nexus))))
-                            (:state b-nexus)
-                            [env-s env-s env-a])
-        simon-final (reduce (fn [st env]
-                              (:state (handle-wire-payload st env (:private kp-simon))))
-                            (:state b-simon)
-                            [env-n env-a])
-        axiom-final (reduce (fn [st env]
-                              (:state (handle-wire-payload st env (:private kp-axiom))))
-                            (:state b-axiom)
-                            [env-s env-n])
-        total-burned (+ (get-in simon-final [:local-accounting :burned-ech] 0)
-                        (get-in nexus-final [:local-accounting :burned-ech] 0)
-                        (get-in axiom-final [:local-accounting :burned-ech] 0))
-        dups-dropped (get-in nexus-final [:diagnostics :broadcast-duplicates-dropped] 0)]
-    {:ok? (and (= 0 total-burned)
-               (= 3 (count (:broadcast-inbox nexus-final)))
-               (= 3 (count (:broadcast-inbox simon-final)))
-               (= 3 (count (:broadcast-inbox axiom-final)))
-               (= 1 dups-dropped)
-               (true? (get-in simon-final [:sessions sid-sn :p2p :connected?]))
-               (true? (get-in nexus-final [:sessions sid-sn :p2p :connected?])))
-     :subnet-id subnet-id
-     :session-id sid-sn
-     :p2p-status (if (get-in simon-final [:sessions sid-sn :p2p :connected?]) :connected :idle)
-     :total-ech-burned total-burned
-     :broadcast-count (count (:broadcast-inbox nexus-final))
-     :duplicates-dropped dups-dropped
-     :verified? true}))
+         nexus-final (reduce (fn [st env]
+                               (:state (handle-wire-payload st env (:private kp-nexus))))
+                             (:state b-nexus)
+                             [env-s env-s env-a])
+         simon-final (reduce (fn [st env]
+                               (:state (handle-wire-payload st env (:private kp-simon))))
+                             (:state b-simon)
+                             [env-n env-a])
+         axiom-final (reduce (fn [st env]
+                               (:state (handle-wire-payload st env (:private kp-axiom))))
+                             (:state b-axiom)
+                             [env-s env-n])
+         total-burned (+ (get-in simon-final [:local-accounting :burned-ech] 0)
+                         (get-in nexus-final [:local-accounting :burned-ech] 0)
+                         (get-in axiom-final [:local-accounting :burned-ech] 0))
+         dups-dropped (get-in nexus-final [:diagnostics :broadcast-duplicates-dropped] 0)]
+     {:ok? (and (= 0 total-burned)
+                (= 3 (count (:broadcast-inbox nexus-final)))
+                (= 3 (count (:broadcast-inbox simon-final)))
+                (= 3 (count (:broadcast-inbox axiom-final)))
+                (= 1 dups-dropped)
+                (true? (get-in simon-final [:sessions sid-sn :p2p :connected?]))
+                (true? (get-in nexus-final [:sessions sid-sn :p2p :connected?])))
+      :subnet-id subnet-id
+      :session-id sid-sn
+      :p2p-status (if (get-in simon-final [:sessions sid-sn :p2p :connected?]) :connected :idle)
+      :total-ech-burned total-burned
+      :broadcast-count (count (:broadcast-inbox nexus-final))
+      :duplicates-dropped dups-dropped
+      :verified? true})))
 
 ;; -----------------------------------------------------------------------------
 ;; Human Anchor State & Command Reducer (Folded from bitecho.anchor.core in D31)

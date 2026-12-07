@@ -128,9 +128,10 @@
                                     :pin-version pin-ver
                                     :auto-update-pointer ptr-url))
                       resp (:response (light-core/exec-status st))
-                      sf (get resp "security_flags")]
+                      sf (get resp "security_flags")
+                      expected-sub (if (= sub "global") "devnet.bitecho.org" sub)]
                   (and (map? sf)
-                       (= sub (get sf "subnet_id"))
+                       (= expected-sub (get sf "subnet_id"))
                        (= overridden? (get sf "subnet_id_overridden"))
                        (= "none" (get sf "trusted_dac_anchors"))
                        (= "default" (get sf "trusted_dac_anchors_provenance"))

@@ -261,7 +261,7 @@
                                (update :light-state
                                        browser/normalize-restored-light-state
                                        #{"bitecho.org/dev" "bitecho.org/team" "bitecho.org/infra"
-                                         "chat/simon-nexus-axiom" "devnet.bitecho.org" "global"}))]
+                                         "devnet.bitecho.org"}))]
           (let [reconciled? (atom false)]
             (swap! node-atom
                    (fn [curr]
@@ -2926,7 +2926,7 @@
                     (not cmd-ok?) (assoc :error (get resp "error")))))))))
 
 (defn broadcast-message
-  "Broadcasts a zero-burn message across the 3-way mesh subnet (default node's subnet, 'chat/simon-nexus-axiom', or 'global')."
+  "Broadcasts a zero-burn message across a mesh subnet (default node's subnet or `devnet.bitecho.org`)."
   ([text] (broadcast-message @active-node-atom text nil))
   ([arg1 arg2]
    (if (or (satisfies? IAtom arg1)
@@ -2942,8 +2942,7 @@
              eff-subnet (or (when (and (string? subnet-id) (not (str/blank? subnet-id))) subnet-id)
                             (:subnet-id node)
                             (get-in node [:light-state :subnet-id])
-                            light-core/simon-nexus-axiom-subnet-id
-                            "global")]
+                            "devnet.bitecho.org")]
          (if-not privkey
            (clj->js {:ok false :error "hardware-unlock-required"})
            (let [cmd-res (light-core/handle-command (:light-state node)

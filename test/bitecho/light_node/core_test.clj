@@ -1807,6 +1807,7 @@
       ;; 5. Inbound wire offer with malformed :dac drops cleanly with zero exceptions
       (let [init-st (light-core/init-light-state (:identity agent-id) {:epoch 10})
             wire-offer {:bitecho/type :channel-offer
+                        :subnet-id "devnet.bitecho.org"
                         :session-id "sess-1"
                         :caller anchor-pub
                         :callee agent-pub
@@ -2010,6 +2011,7 @@
       (let [callee-st (light-core/init-light-state (:identity callee-id) {:epoch 10})
             sig-with-dac (basalt/bytes->hex (crypto/sign (:privkey-bytes caller-id) (.getBytes hash-with-dac "UTF-8")))
             wire-offer {:bitecho/type :channel-offer
+                        :subnet-id "devnet.bitecho.org"
                         :session-id session-id
                         :caller caller-pub
                         :callee callee-pub
@@ -2136,6 +2138,7 @@
             hdr-str (light-core/canonical-rendezvous-header-str caller-denied-pub callee-pub oh 10 300 "" "node1" nil)
             sig (basalt/bytes->hex (crypto/sign caller-denied-priv (.getBytes hdr-str "UTF-8")))
             denied-hdr {:bitecho/type :rendezvous-offer-header
+                        :subnet-id "devnet.bitecho.org"
                         :caller caller-denied-pub
                         :callee callee-pub
                         :offer-hash oh
@@ -2157,6 +2160,7 @@
             hdr-str (light-core/canonical-rendezvous-header-str caller-allowed-pub callee-pub oh 10 100 "" "node1" nil)
             sig (basalt/bytes->hex (crypto/sign (:privkey-bytes caller-allowed-id) (.getBytes hdr-str "UTF-8")))
             low-burn-hdr {:bitecho/type :rendezvous-offer-header
+                          :subnet-id "devnet.bitecho.org"
                           :caller caller-allowed-pub
                           :callee callee-pub
                           :offer-hash oh
@@ -2178,6 +2182,7 @@
             hdr-str (light-core/canonical-rendezvous-header-str caller-allowed-pub callee-pub oh 10 300 "chat" "node1" nil)
             sig (basalt/bytes->hex (crypto/sign (:privkey-bytes caller-allowed-id) (.getBytes hdr-str "UTF-8")))
             valid-hdr {:bitecho/type :rendezvous-offer-header
+                       :subnet-id "devnet.bitecho.org"
                        :caller caller-allowed-pub
                        :callee callee-pub
                        :offer-hash oh
@@ -3805,18 +3810,18 @@
         st1 (:state put-res)]
     (is (true? (get-in put-res [:response "ok"])))
     (is (= "cfg" (get-in put-res [:response "slot_id"])))
-    (is (= "global" (get-in put-res [:response "subnet_id"])))
+    (is (= "devnet.bitecho.org" (get-in put-res [:response "subnet_id"])))
     (is (pos? (get-in put-res [:response "size_bytes"])))
     (is (some? rep-env))
     (is (= :storage-replicate (:bitecho/type rep-env)))
 
     ;; storage-list
-    (let [list-res (light-core/handle-command st1 {"cmd" "storage-list" "subnet_id" "global"} priv-a)
+    (let [list-res (light-core/handle-command st1 {"cmd" "storage-list" "subnet_id" "devnet.bitecho.org"} priv-a)
           slots (get-in list-res [:response "slots"])]
       (is (true? (get-in list-res [:response "ok"])))
       (is (= 1 (get-in list-res [:response "count"])))
       (is (= "cfg" (get (first slots) "slot_id")))
-      (is (= "global" (get (first slots) "subnet_id")))
+      (is (= "devnet.bitecho.org" (get (first slots) "subnet_id")))
       (is (= (:pubkey-hex alice) (get (first slots) "authority"))))
 
     ;; Wire replication on Bob
@@ -3826,7 +3831,7 @@
           events (:stdout-events wire-res)]
       (is (= 1 (count events)))
       (is (= "storage-replicated" (get (first events) "event")))
-      (is (= "global" (get (first events) "subnet_id")))
+      (is (= "devnet.bitecho.org" (get (first events) "subnet_id")))
       (is (some? (get-in st-bob' [:storage-blobs (get-in put-res [:response "cid"])])))
 
       ;; Stale sequence rejected

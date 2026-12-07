@@ -14,7 +14,9 @@
  :spec-cid "a74f71c80ae9890746ba145a1f0087327ee9ff969847dda25dfad3e9974a9f4a"
  :findings-cid "3a949068666a32b355ab745161696e6cefd050ab7fe0d501511789dcd6e906fa"
  :twin-draft-cid "e947ee81106eeb1a4066a8bee923e4e0992097074631dc19d796df00ce40b111"
- :verified-head "927c9ae"
+ :verified-head "e0bf2d8"
+ :global-compat-shim-sunset "2026-12-21"
+ :offer-hash-unbound-tolerance-sunset "2026-12-21"
  :consensus-impact :none
  :consensus-impact-note "Zero wire-format breaking change across Waves A/B/C. One umbrella BIP with three separate Stage 1 + Stage 2 wave consent rounds: Wave A unifies verify-dac (preserving {:ok? :error} maps and expires-epoch=0 compat) and flips ACL fallbacks fail-closed; Wave B removes global default and hardcoded team subnet via read-only dated compat shim; Wave C migrates policy/params to circle pointers and root multisig (gated on live Nexus+Simon Item #4 provenance). Appendix A tracks Moltbook read/subscribe containment as an explicit Moltbook-trial gate."
  :open-findings ["signer-set-merge-inventory" "pointer-owning-circles" "global-shim-n-plus-1-sunset-date" "root-multisig-m-of-n-and-item4-provenance" "moltbook-read-subscribe-containment-gate"]}

@@ -107,9 +107,9 @@
                                 :explicit-root net-uri)
                       res (config/resolve-legacy-global-subnet raw-sub net-uri)
                       kp (make-kp (str "b1-shim-" net-uri "-" (name input-mode)))
-                      st (ln/init-state {:pubkey (:pub kp)
-                                         :subnet-id raw-sub
-                                         :network-uri net-uri})]
+                      st (ln/init-light-state {:pubkey-hex (:pub kp)}
+                                              {:subnet-id raw-sub
+                                               :network-uri net-uri})]
                   (case input-mode
                     :legacy-global
                     (and (= net-uri (:subnet-id res))
@@ -135,7 +135,7 @@
 (deftest test-b1-reconcile-startup-upgrades-legacy-global-readonly
   (testing "reconcile-startup-subnet-id resolves persisted {:subnet-id \"global\"} once with counted :diagnose and never re-persists \"global\""
     (let [kp (make-kp "b1-reconcile-global")
-          legacy-state (-> (ln/init-state {:pubkey (:pub kp) :network-uri "devnet.bitecho.org"})
+          legacy-state (-> (ln/init-light-state {:pubkey-hex (:pub kp)} {:network-uri "devnet.bitecho.org"})
                            (assoc :subnet-id "global"))
           {:keys [state effects]} (ln/reconcile-startup-subnet-id legacy-state nil nil)]
       (is (= "devnet.bitecho.org" (:subnet-id state)))
@@ -201,13 +201,13 @@
                       agent-key (if raw-agent? (spki->raw-32-hex (:pub agent)) (:pub agent))
                       expected-agent (if raw-expected? (spki->raw-32-hex (:pub agent)) (:pub agent))
                       ;; Mint DAC using canonical SPKI keys, then verify under mixed raw/SPKI inputs
-                      dac (ln/mint-dac {:anchor-pubkey (:pub anchor)
-                                        :anchor-privkey (:priv anchor)
-                                        :agent-pubkey (:pub agent)
-                                        :issued-epoch iss
-                                        :expires-epoch (+ iss 10)
-                                        :max-spend-per-epoch 1000
-                                        :scopes ["anchor" "offer"]})
+                      dac (ln/create-dac (:priv anchor)
+                                         {:anchor-pubkey (:pub anchor)
+                                          :agent-pubkey (:pub agent)
+                                          :issued-epoch iss
+                                          :expires-epoch (+ iss 10)
+                                          :max-spend-per-epoch 1000
+                                          :scopes ["anchor" "offer"]})
                       r-spki (data/verify-dac dac {:expected-agent-pubkey (:pub agent)
                                                    :trust-anchors #{(:pub anchor)}
                                                    :current-epoch (+ iss 2)
@@ -217,13 +217,13 @@
                                                     :current-epoch (+ iss 2)
                                                     :required-scope "anchor"})
                       ;; Also test DAC carrying raw-32 keys inside the DAC map itself (re-signed)
-                      dac-raw-fields (ln/mint-dac {:anchor-pubkey anchor-key
-                                                   :anchor-privkey (:priv anchor)
-                                                   :agent-pubkey agent-key
-                                                   :issued-epoch iss
-                                                   :expires-epoch (+ iss 10)
-                                                   :max-spend-per-epoch 1000
-                                                   :scopes ["anchor" "offer"]})
+                      dac-raw-fields (ln/create-dac (:priv anchor)
+                                                    {:anchor-pubkey anchor-key
+                                                     :agent-pubkey agent-key
+                                                     :issued-epoch iss
+                                                     :expires-epoch (+ iss 10)
+                                                     :max-spend-per-epoch 1000
+                                                     :scopes ["anchor" "offer"]})
                       r-raw-dac (data/verify-dac dac-raw-fields {:expected-agent-pubkey expected-agent
                                                                  :trust-anchors #{(:pub anchor)}
                                                                  :current-epoch (+ iss 2)

@@ -1600,7 +1600,7 @@
       "artifact-put-chunked"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
                     (extract-flag-value clean-tokens "--subnet" nil)
-                    "global")
+                    "devnet.bitecho.org")
             path (extract-flag-value clean-tokens "--path" nil)
             file (extract-flag-value clean-tokens "--file" nil)
             chunk-size (extract-long-flag clean-tokens "--chunk-size" nil)
@@ -1624,7 +1624,7 @@
       "artifact-get-chunked"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
                     (extract-flag-value clean-tokens "--subnet" nil)
-                    "global")
+                    "devnet.bitecho.org")
             cid (extract-flag-value clean-tokens "--cid" nil)
             path (extract-flag-value clean-tokens "--path" nil)
             out-file (or (extract-flag-value clean-tokens "--out" nil)
@@ -1724,7 +1724,7 @@
       "artifact-put"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
                     (extract-flag-value clean-tokens "--subnet" nil)
-                    "global")
+                    "devnet.bitecho.org")
             path (extract-flag-value clean-tokens "--path" nil)
             file (extract-flag-value clean-tokens "--file" nil)
             text (or (extract-flag-value clean-tokens "--text" nil)
@@ -1753,7 +1753,7 @@
       "artifact-get"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
                     (extract-flag-value clean-tokens "--subnet" nil)
-                    "global")
+                    "devnet.bitecho.org")
             path (extract-flag-value clean-tokens "--path" nil)
             cid (extract-flag-value clean-tokens "--cid" nil)
             auth (or (extract-flag-value clean-tokens "--authority" nil)
@@ -1789,7 +1789,7 @@
       "artifact-revoke"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
                     (extract-flag-value clean-tokens "--subnet" nil)
-                    "global")
+                    "devnet.bitecho.org")
             path (extract-flag-value clean-tokens "--path" nil)
             seq-num (extract-long-flag clean-tokens "--seq" nil)
             b (extract-long-flag clean-tokens "--burn" nil)

@@ -1,0 +1,31 @@
+{:schema :bip-040-wave-b-global-inventory
+ :verified-head "e0bf2d8"
+ :sunset-date "2026-12-21"
+ :total-literals 138
+ :files {
+         "src/bitecho/backup/core.cljc" {:class :compat-wire :count 2}
+         "src/bitecho/browser_cli.cljc" {:class :reject-guard :count 1}
+         "src/bitecho/browser_main.cljs" {:class :compat-wire :count 10}
+         "src/bitecho/cache/core.cljc" {:class :compat-wire :count 2}
+         "src/bitecho/config.cljc" {:class :compat-shim :count 7}
+         "src/bitecho/core/circle.cljc" {:class :reject-guard :count 3}
+         "src/bitecho/core/infra.cljc" {:class :compat-wire :count 1}
+         "src/bitecho/core/mesh.cljc" {:class :compat-wire :count 1}
+         "src/bitecho/core/protocol/relay.cljc" {:class :compat-wire :count 2}
+         "src/bitecho/core/storage.cljc" {:class :compat-wire :count 3}
+         "src/bitecho/core/subnet.cljc" {:class :compat-wire :count 8}
+         "src/bitecho/full_node_main.cljs" {:class :compat-wire :count 3}
+         "src/bitecho/index/datalog.cljc" {:class :compat-wire :count 5}
+         "src/bitecho/light_node/core.cljc" {:class :compat-wire :count 66}
+         "src/bitecho/node_main.cljs" {:class :compat-wire :count 1}
+         "src/bitecho/rendezvous/core.cljc" {:class :compat-wire :count 1}
+         "src/bitecho/shell/agent_sim.clj" {:class :compat-wire :count 3}
+         "src/bitecho/shell/browser.cljc" {:class :compat-wire :count 3}
+         "src/bitecho/shell/http.clj" {:class :compat-wire :count 2}
+         "src/bitecho/shell/infra.clj" {:class :compat-wire :count 1}
+         "src/bitecho/shell/light_node.clj" {:class :compat-wire :count 2}
+         "src/bitecho/shell/light_node_shared.cljc" {:class :compat-wire :count 4}
+         "src/bitecho/shell/mesh.clj" {:class :compat-wire :count 1}
+         "src/bitecho/state_machine.cljc" {:class :compat-wire :count 3}
+         "src/bitecho/status/core.cljc" {:class :compat-wire :count 3}
+        }}

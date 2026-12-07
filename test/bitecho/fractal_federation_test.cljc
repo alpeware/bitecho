@@ -354,7 +354,7 @@
                  pub-nexus (basalt/bytes->hex (:public kp-nexus))
                  pub-axiom (basalt/bytes->hex (:public kp-axiom))
                  pub-intruder (basalt/bytes->hex (:public kp-intruder))
-                 subnet-id light-core/simon-nexus-axiom-subnet-id
+                 subnet-id "chat/simon-nexus-axiom"
                  dac-simon (light-core/create-dac (:private kp-anchor)
                                                   {:anchor-pubkey pub-anchor
                                                    :agent-pubkey pub-simon
@@ -424,7 +424,7 @@
 
 (deftest test-three-way-p2p-broadcast-demo
   (testing "Milestone 16 3-way zero-burn P2P & broadcast demo (Browser <-> Nexus <-> Axiom)"
-    (let [res (light-core/run-three-way-p2p-broadcast-demo)]
+    (let [res (light-core/run-three-way-p2p-broadcast-demo "chat/simon-nexus-axiom")]
       (is (true? (:ok? res)))
       (is (true? (:verified? res)))
       (is (= "chat/simon-nexus-axiom" (:subnet-id res)))

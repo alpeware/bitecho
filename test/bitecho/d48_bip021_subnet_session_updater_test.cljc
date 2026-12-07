@@ -100,9 +100,10 @@
                                                              {:reset-network-state? reset?})
                       st' (:state res)
                       effs (:effects res)
+                      expected-persisted (if (= persisted-sub "global") "devnet.bitecho.org" persisted-sub)
                       blank-or-same? (or (nil? explicit-sub)
                                          (str/blank? (str explicit-sub))
-                                         (= (str/trim (str explicit-sub)) persisted-sub))
+                                         (= (str/trim (str explicit-sub)) expected-persisted))
                       cross-net? (and (not blank-or-same?)
                                       (contains? #{"testnet.bitecho.org" "mainnet.bitecho.org"}
                                                  (str/trim (str explicit-sub))))]
@@ -110,7 +111,7 @@
                     blank-or-same?
                     (and (:ok? res)
                          (not (:reconciled? res))
-                         (= persisted-sub (:subnet-id st'))
+                         (= expected-persisted (:subnet-id st'))
                          (zero? (long (get-in st' [:diagnostics :subnet-id-reconciled] 0)))
                          (zero? (long (get-in st' [:diagnostics :cross-network-subnet-switch-blocked] 0))))
 

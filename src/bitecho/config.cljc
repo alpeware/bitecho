@@ -78,6 +78,55 @@
    :testnet "testnet.bitecho.org"
    :mainnet "mainnet.bitecho.org"})
 
+(def default-network-uri
+  "Canonical default network URI replacing legacy \"global\" fallback (BIP-040 Wave B)."
+  (:devnet network-uris))
+
+(def global-compat-shim-sunset-date
+  "ISO-8601 sunset date (release N+1) for the strictly read-only \"global\" compat shim (BIP-040 Wave B1).
+   Must match `:global-compat-shim-sunset` in `docs/bips/bip-040-authority-cleanup.edn`."
+  "2026-12-21")
+
+(def offer-hash-unbound-tolerance-sunset-date
+  "ISO-8601 sunset date (release N+1) for legacy unbound offer-hash tolerance in `matching-offer-hash?` (BIP-040 Wave B2).
+   Must match `:offer-hash-unbound-tolerance-sunset` in `docs/bips/bip-040-authority-cleanup.edn`."
+  "2026-12-21")
+
+(declare resolve-network-uri)
+
+(defn resolve-legacy-global-subnet
+  "Pure, strictly read-only BIP-040 Wave B one-release compat shim.
+   - Resolves legacy persisted `{:subnet-id \"global\"}` ONCE at config/state load to
+     `active-network-uri` (default `devnet.bitecho.org`), emitting a counted `:diagnose`
+     effect `:legacy-global-subnet-compat` so operators verify zero hits before N+1 removal.
+   - Resolves nil/blank to `active-network-uri` with zero compat diagnostics.
+   - Preserves any explicit non-\"global\" subnet ID untouched."
+  ([subnet-id]
+   (resolve-legacy-global-subnet subnet-id default-network-uri))
+  ([subnet-id active-network-uri]
+   (let [net-uri (or (resolve-network-uri active-network-uri) default-network-uri)
+         raw (when (string? subnet-id) (str/trim subnet-id))]
+     (cond
+       (or (nil? raw) (str/blank? raw))
+       {:subnet-id net-uri
+        :compat-applied? false
+        :diagnose nil}
+
+       (= raw "global")
+       {:subnet-id net-uri
+        :compat-applied? true
+        :diagnose {:effect :diagnose
+                   :type :diagnose
+                   :reason :legacy-global-subnet-compat
+                   :legacy-value "global"
+                   :resolved-subnet-id net-uri
+                   :sunset-date global-compat-shim-sunset-date}}
+
+       :else
+       {:subnet-id raw
+        :compat-applied? false
+        :diagnose nil}))))
+
 (defn resolve-network-uri
   "Resolves a network keyword (:devnet, :testnet, :mainnet), URI string, or config map
    to its canonical network URI string (or nil if unspecified).

@@ -19,7 +19,7 @@
   [{:flag "--subnet-id"
     :config-key :subnet-id
     :type :string
-    :default "global"
+    :default "devnet.bitecho.org"
     :shells all-shells
     :security-relevant? true}
    {:flag "--subscribe-subnets"
@@ -291,7 +291,7 @@
         dep-set (parse-anchor-list trusted-deploy-authorities)
         prov (or trusted-dac-anchors-provenance
                  (if (seq dac-set) :config :default))]
-    {:subnet-id (str (or subnet-id "global"))
+    {:subnet-id (str (or subnet-id "devnet.bitecho.org"))
      :subnet-id-overridden? (boolean subnet-id-overridden?)
      :trusted-dac-anchors (if (seq dac-set) (vec (sort dac-set)) :none)
      :trusted-dac-anchors-provenance prov
