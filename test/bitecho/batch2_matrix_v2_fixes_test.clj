@@ -47,6 +47,7 @@
               :anchor-seq 1}
         blob (data/make-blob (fressian/encode-wire body))
         ptr (data/sign-pointer
+             (:private signer-kp)
              {:pointer/subnet parent-sub
               :pointer/path (str "anchor/" child-sub)
               :pointer/seq 1
@@ -56,8 +57,7 @@
               :pointer/proof {:proof/type :anchor
                               :child-subnet child-sub
                               :merkle-root m-root
-                              :child-epoch 1}}
-             (:private signer-kp))]
+                              :child-epoch 1}})]
     {:blob blob :pointer ptr}))
 
 ;; =============================================================================
@@ -69,70 +69,70 @@
   (prop/for-all [role (gen/elements [:parent-authority :valid-anchor-dac :wrong-scope-dac
                                      :wrong-issuer-dac :expired-dac :unauthorized-third-party])
                  suffix (gen/choose 1 999)]
-    (let [parent-sub "bitecho.org/lab-01"
-          child-sub (str parent-sub "/child-" suffix)
-          auth-kp (crypto/generate-keypair (str "auth-" suffix))
-          auth-pub (str/lower-case (fressian/bytes->hex (:public auth-kp)))
-          agent-kp (crypto/generate-keypair (str "agent-" suffix))
-          agent-pub (str/lower-case (fressian/bytes->hex (:public agent-kp)))
-          other-kp (crypto/generate-keypair (str "other-" suffix))
-          other-pub (str/lower-case (fressian/bytes->hex (:public other-kp)))
-          signer-kp (if (= role :parent-authority) auth-kp agent-kp)
-          {:keys [blob pointer]} (make-anchor-pointer-and-blob signer-kp parent-sub child-sub)
-          policy (infra/default-infra-policy {:subnet-id parent-sub :trust-anchors #{auth-pub}})
-          v0 (data/init-data-state)
-          put-res (data/put-blob (:blobs v0) blob)
-          v1 (assoc v0 :blobs (or (:state put-res) put-res))
-          dac (case role
-                :valid-anchor-dac
-                (ln/create-dac (:private auth-kp)
-                               {:anchor-pubkey auth-pub
-                                :agent-pubkey agent-pub
-                                :issued-epoch 1
-                                :expires-epoch 500
-                                :max-spend-per-epoch 1000
-                                :scopes ["anchor"]})
+                (let [parent-sub "bitecho.org/lab-01"
+                      child-sub (str parent-sub "/child-" suffix)
+                      auth-kp (crypto/generate-keypair (str "auth-" suffix))
+                      auth-pub (str/lower-case (fressian/bytes->hex (:public auth-kp)))
+                      agent-kp (crypto/generate-keypair (str "agent-" suffix))
+                      agent-pub (str/lower-case (fressian/bytes->hex (:public agent-kp)))
+                      other-kp (crypto/generate-keypair (str "other-" suffix))
+                      other-pub (str/lower-case (fressian/bytes->hex (:public other-kp)))
+                      signer-kp (if (= role :parent-authority) auth-kp agent-kp)
+                      {:keys [blob pointer]} (make-anchor-pointer-and-blob signer-kp parent-sub child-sub)
+                      policy (infra/default-infra-policy {:subnet-id parent-sub :trust-anchors #{auth-pub}})
+                      v0 (data/init-data-state)
+                      put-res (data/put-blob (:blobs v0) blob)
+                      v1 (assoc v0 :blobs (or (:state put-res) put-res))
+                      dac (case role
+                            :valid-anchor-dac
+                            (ln/create-dac (:private auth-kp)
+                                           {:anchor-pubkey auth-pub
+                                            :agent-pubkey agent-pub
+                                            :issued-epoch 1
+                                            :expires-epoch 500
+                                            :max-spend-per-epoch 1000
+                                            :scopes ["anchor"]})
 
-                :wrong-scope-dac
-                (ln/create-dac (:private auth-kp)
-                               {:anchor-pubkey auth-pub
-                                :agent-pubkey agent-pub
-                                :issued-epoch 1
-                                :expires-epoch 500
-                                :max-spend-per-epoch 1000
-                                :scopes ["broadcast"]})
+                            :wrong-scope-dac
+                            (ln/create-dac (:private auth-kp)
+                                           {:anchor-pubkey auth-pub
+                                            :agent-pubkey agent-pub
+                                            :issued-epoch 1
+                                            :expires-epoch 500
+                                            :max-spend-per-epoch 1000
+                                            :scopes ["broadcast"]})
 
-                :wrong-issuer-dac
-                (ln/create-dac (:private other-kp)
-                               {:anchor-pubkey other-pub
-                                :agent-pubkey agent-pub
-                                :issued-epoch 1
-                                :expires-epoch 500
-                                :max-spend-per-epoch 1000
-                                :scopes ["anchor"]})
+                            :wrong-issuer-dac
+                            (ln/create-dac (:private other-kp)
+                                           {:anchor-pubkey other-pub
+                                            :agent-pubkey agent-pub
+                                            :issued-epoch 1
+                                            :expires-epoch 500
+                                            :max-spend-per-epoch 1000
+                                            :scopes ["anchor"]})
 
-                :expired-dac
-                (ln/create-dac (:private auth-kp)
-                               {:anchor-pubkey auth-pub
-                                :agent-pubkey agent-pub
-                                :issued-epoch 1
-                                :expires-epoch 5
-                                :max-spend-per-epoch 1000
-                                :scopes ["anchor"]})
+                            :expired-dac
+                            (ln/create-dac (:private auth-kp)
+                                           {:anchor-pubkey auth-pub
+                                            :agent-pubkey agent-pub
+                                            :issued-epoch 1
+                                            :expires-epoch 5
+                                            :max-spend-per-epoch 1000
+                                            :scopes ["anchor"]})
 
-                nil)
-          val-ctx (cond-> {:subnet-id parent-sub
-                           :path-acl (:subnet/path-acl policy)
-                           :trust-anchors #{auth-pub}
-                           :current-epoch 10
-                           :blob blob}
-                    dac (assoc :dac dac))
-          res (data/apply-pointer v1 pointer val-ctx)
-          should-allow? (contains? #{:parent-authority :valid-anchor-dac} role)]
-      (if should-allow?
-        (true? (:ok? res))
-        (and (false? (:ok? res))
-             (= :unauthorized-pointer-authority (:error res)))))))
+                            nil)
+                      val-ctx (cond-> {:subnet-id parent-sub
+                                       :path-acl (:subnet/path-acl policy)
+                                       :trust-anchors #{auth-pub}
+                                       :current-epoch 10
+                                       :blob blob}
+                                dac (assoc :dac dac))
+                      res (data/apply-pointer v1 pointer val-ctx)
+                      should-allow? (contains? #{:parent-authority :valid-anchor-dac} role)]
+                  (if should-allow?
+                    (true? (:ok? res))
+                    (and (false? (:ok? res))
+                         (= :unauthorized-pointer-authority (:error res)))))))
 
 ;; =============================================================================
 ;; #8: Honest 2-Phase Artifact-Put Burn Accounting
@@ -142,26 +142,26 @@
   prop-artifact-put-burn-conservation 30
   (prop/for-all [bal (gen/choose 1000 100000)
                  idx (gen/choose 1 500)]
-    (let [n (make-node (str "burn-" idx) {:balance bal})
-          payload-hex (fressian/bytes->hex (fressian/utf8->bytes (str "payload-" idx)))
-          prep (ln/prepare-artifact-put (:state n)
-                                        {"cmd" "artifact-put"
-                                         "subnet_id" "bitecho.org/dev"
-                                         "path" (str "plans/p-" idx ".txt")
-                                         "hex" payload-hex
-                                         "seq" 1}
-                                        (:privkey n)
-                                        "bitecho.org/dev")
-          commit (when (:ok? prep)
-                   (ln/commit-artifact-put-outcome (:state n)
-                                                   (:publish-intent prep)
-                                                   {:ok? true :confirmed-replicas ["ns1"]}))
-          reported-burn (long (or (get-in commit [:response "burn"]) 0))
-          bal-after (get-in (:state commit) [:account :balance])]
-      (and (true? (:ok? prep))
-           (true? (:ok? commit))
-           (zero? reported-burn)
-           (= bal bal-after)))))
+                (let [n (make-node (str "burn-" idx) {:balance bal})
+                      payload-hex (fressian/bytes->hex (fressian/utf8->bytes (str "payload-" idx)))
+                      prep (ln/prepare-artifact-put (:state n)
+                                                    {"cmd" "artifact-put"
+                                                     "subnet_id" "bitecho.org/dev"
+                                                     "path" (str "plans/p-" idx ".txt")
+                                                     "hex" payload-hex
+                                                     "seq" 1}
+                                                    (:privkey n)
+                                                    "bitecho.org/dev")
+                      commit (when (:ok? prep)
+                               (ln/commit-artifact-put-outcome (:state n)
+                                                               (:publish-intent prep)
+                                                               {:ok? true :confirmed-replicas ["ns1"]}))
+                      reported-burn (long (or (get-in commit [:response "burn"]) 0))
+                      bal-after (get-in (:state commit) [:account :balance])]
+                  (and (true? (:ok? prep))
+                       (true? (:ok? commit))
+                       (zero? reported-burn)
+                       (= bal bal-after)))))
 
 ;; =============================================================================
 ;; #14: Governance BIP Hydration from Local Artifact Pointers
@@ -198,35 +198,35 @@
   prop-export-import-state-roundtrip-and-tamper-fail-closed 25
   (prop/for-all [ep (gen/choose 1 1000)
                  pn-idx (gen/choose 1 500)]
-    (let [n (make-node (str "port-" pn-idx) {:epoch ep})
-          peer (make-node (str "peer-" pn-idx))
-          petname (str "friend-" pn-idx)
-          r1 (ln/handle-command (:state n)
-                                {"cmd" "petname-set"
-                                 "petname" petname
-                                 "pubkey" (:pubkey peer)}
-                                (:privkey n))
-          exp-cmd (cli/build-cmd-map "export-state" [])
-          exp-res (ln/handle-command (:state r1) exp-cmd (:privkey n))
-          snap-hex (get-in exp-res [:response "state_hex"])
-          checksum (get-in exp-res [:response "sha256"])
+                (let [n (make-node (str "port-" pn-idx) {:epoch ep})
+                      peer (make-node (str "peer-" pn-idx))
+                      petname (str "friend-" pn-idx)
+                      r1 (ln/handle-command (:state n)
+                                            {"cmd" "petname-set"
+                                             "petname" petname
+                                             "pubkey" (:pubkey peer)}
+                                            (:privkey n))
+                      exp-cmd (cli/build-cmd-map "export-state" [])
+                      exp-res (ln/handle-command (:state r1) exp-cmd (:privkey n))
+                      snap-hex (get-in exp-res [:response "state_hex"])
+                      checksum (get-in exp-res [:response "sha256"])
           ;; Fresh node imports exported state
-          fresh (make-node (str "fresh-" pn-idx) {:epoch 0})
-          imp-cmd (cli/build-cmd-map "import-state" ["--state-hex" (str snap-hex) "--sha256" (str checksum)])
-          imp-res (ln/handle-command (:state fresh) imp-cmd (:privkey fresh))
+                      fresh (make-node (str "fresh-" pn-idx) {:epoch 0})
+                      imp-cmd (cli/build-cmd-map "import-state" ["--state-hex" (str snap-hex) "--sha256" (str checksum)])
+                      imp-res (ln/handle-command (:state fresh) imp-cmd (:privkey fresh))
           ;; Tampered checksum must fail closed
-          bad-imp (ln/handle-command (:state fresh)
-                                     {"cmd" "import-state"
-                                      "state_hex" snap-hex
-                                      "sha256" "0000000000000000000000000000000000000000000000000000000000000000"}
-                                     (:privkey fresh))]
-      (and (= "export-state" (get exp-cmd "cmd"))
-           (= "import-state" (get imp-cmd "cmd"))
-           (true? (get-in exp-res [:response "ok"]))
-           (string? snap-hex)
-           (= 64 (count checksum))
-           (true? (get-in imp-res [:response "ok"]))
-           (= (:pubkey peer) (get-in (:state imp-res) [:petnames petname]))
-           (= ep (long (get-in (:state imp-res) [:epoch] -1)))
-           (false? (get-in bad-imp [:response "ok"]))
-           (= "invalid-state-checksum" (get-in bad-imp [:response "error"]))))))
+                      bad-imp (ln/handle-command (:state fresh)
+                                                 {"cmd" "import-state"
+                                                  "state_hex" snap-hex
+                                                  "sha256" "0000000000000000000000000000000000000000000000000000000000000000"}
+                                                 (:privkey fresh))]
+                  (and (= "export-state" (get exp-cmd "cmd"))
+                       (= "import-state" (get imp-cmd "cmd"))
+                       (true? (get-in exp-res [:response "ok"]))
+                       (string? snap-hex)
+                       (= 64 (count checksum))
+                       (true? (get-in imp-res [:response "ok"]))
+                       (= (:pubkey peer) (get-in (:state imp-res) [:petnames petname]))
+                       (= ep (long (get-in (:state imp-res) [:epoch] -1)))
+                       (false? (get-in bad-imp [:response "ok"]))
+                       (= "invalid-state-checksum" (get-in bad-imp [:response "error"]))))))

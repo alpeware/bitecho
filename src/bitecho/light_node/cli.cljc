@@ -1211,6 +1211,17 @@
           ep (assoc "epoch" ep)
           hn (assoc "home_node" hn)))
 
+      "export-state"
+      {"cmd" "export-state"}
+
+      "import-state"
+      (let [hex (extract-flag-value clean-tokens "--state-hex" nil)
+            sha (extract-flag-value clean-tokens "--sha256" nil)
+            m {"cmd" "import-state"}]
+        (cond-> m
+          hex (assoc "state_hex" hex)
+          sha (assoc "sha256" sha)))
+
       "export-reveal"
       (let [oh (extract-flag-value clean-tokens "--offer-hash" nil)
             from (extract-flag-value clean-tokens "--from" nil)

@@ -662,6 +662,54 @@
       :else
       {:matched? false})))
 
+(defn- verify-anchor-dac
+  "Pure Sans-IO Lock 1 (#15) verifier for a parent-issued `bitecho-dac-v1` DAC
+   authorizing `expected-agent-hex` to publish `anchor/*` pointers.
+   Requires:
+   - `:anchor-pubkey` is in `trust-anchor-set` (or SPKI-normalized match),
+   - `:agent-pubkey` matches `expected-agent-hex`,
+   - `\"anchor\"` is present in `:scopes`,
+   - not expired when `current-epoch` is provided and `expires-epoch > 0`,
+   - not in `revoked-dac-ids`,
+   - valid Ed25519 signature over canonical `bitecho-dac-v1|...` string."
+  [dac expected-agent-hex trust-anchor-set current-epoch revoked-dac-ids]
+  (when (map? dac)
+    (let [anchor-pk (normalize-hex (or (:anchor-pubkey dac) (get dac "anchor_pubkey") (get dac "anchor-pubkey")))
+          agent-pk (normalize-hex (or (:agent-pubkey dac) (get dac "agent_pubkey") (get dac "agent-pubkey")))
+          iss-ep (long (or (:issued-epoch dac) (get dac "issued_epoch") 0))
+          exp-ep (long (or (:expires-epoch dac) (get dac "expires_epoch") 0))
+          max-spend (long (or (:max-spend-per-epoch dac) (get dac "max_spend_per_epoch") 0))
+          raw-scopes (or (:scopes dac) (get dac "scopes"))
+          sorted-scopes (when (sequential? raw-scopes)
+                          (vec (sort (distinct (map #(str/lower-case (name %)) raw-scopes)))))
+          sig-hex (normalize-hex (or (:signature dac) (get dac "signature")))
+          dac-id (or (:dac-id dac) (get dac "dac_id"))
+          norm-anchors (set (keep normalize-hex trust-anchor-set))
+          norm-anchors-spki (set (keep normalize-spki-hex norm-anchors))
+          anchor-spki (normalize-spki-hex anchor-pk)
+          agent-spki (normalize-spki-hex agent-pk)
+          exp-agent-spki (normalize-spki-hex expected-agent-hex)]
+      (when (and anchor-pk
+                 agent-pk
+                 sig-hex
+                 (seq sorted-scopes)
+                 (some #(= "anchor" %) sorted-scopes)
+                 (or (contains? norm-anchors anchor-pk)
+                     (and anchor-spki (contains? norm-anchors-spki anchor-spki)))
+                 (or (= agent-pk (normalize-hex expected-agent-hex))
+                     (and agent-spki exp-agent-spki (= agent-spki exp-agent-spki)))
+                 (not (and (set? revoked-dac-ids) dac-id (contains? revoked-dac-ids dac-id)))
+                 (or (nil? current-epoch)
+                     (zero? exp-ep)
+                     (<= (long current-epoch) exp-ep)))
+        (let [canonical-str (str "bitecho-dac-v1|" anchor-pk "|" agent-pk "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
+              pub-bytes (try (basalt/hex->bytes anchor-pk) (catch #?(:clj Exception :cljs :default) _ nil))
+              sig-bytes (try (basalt/hex->bytes sig-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
+          (boolean (and pub-bytes
+                        sig-bytes
+                        (try (crypto/verify pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes)
+                             (catch #?(:clj Exception :cljs :default) _ false)))))))))
+
 (defn- authorize-path-acl
   "Checks whether `:pointer/authority` (and proof) is authorized for `:pointer/path` under `ctx`."
   [pointer ctx]
@@ -728,6 +776,20 @@
                    :principal-type :allowlist
                    :signers allowed-spki
                    :threshold (max 1 (long (or (:threshold principal) 1)))}
+                  {:ok? false :error :unauthorized-pointer-authority}))
+
+              :anchor-authority-or-dac
+              (let [anchors (set (map normalize-hex (or (:signers principal) (:trust-anchors ctx) #{})))
+                    anchors-spki (set (keep normalize-spki-hex anchors))
+                    norm-auth-spki (normalize-spki-hex auth)
+                    direct-authority? (or (contains? anchors auth)
+                                          (and norm-auth-spki (contains? anchors-spki norm-auth-spki)))
+                    dac (or (:dac ctx) (:dac proof))
+                    dac-authorized? (and (not direct-authority?)
+                                         (verify-anchor-dac dac auth anchors (:current-epoch ctx) (:revoked-dac-ids ctx)))]
+                (if (or direct-authority? dac-authorized?)
+                  {:ok? true
+                   :principal-type :anchor-authority-or-dac}
                   {:ok? false :error :unauthorized-pointer-authority}))
 
               :quorum

@@ -7774,14 +7774,13 @@
 (defn prepare-artifact-put
   "BIP-026 S4.2 (B10): Phase 1 of 2-phase fail-closed `artifact-put`.
    Validates path, payload, sequence monotonicity, and burn sufficiency WITHOUT mutating
-   committed local pointer state or deducting burn until replica confirmation succeeds."
+   committed local pointer state or deducting burn until replica confirmation succeeds.
+   Batch 2 (#8): HTTP artifact uploads emit no consensus burn tx, so default burn is 0."
   [state effective-map privkey-bytes sub-id]
   (let [raw-burn (if (contains? effective-map "burn")
                    (get effective-map "burn")
                    (:burn effective-map))
-        default-burn (if (get state :economy-enabled? true)
-                       (max 100 (effective-signaling-burn-floor state))
-                       0)
+        default-burn 0
         burn-amt (max 0 (long (if (some? raw-burn)
                                 (or (parse-long-safe raw-burn default-burn) default-burn)
                                 default-burn)))
@@ -7880,7 +7879,7 @@
    (or `:ok? true` with confirmed endpoints). On 0 confirmed replicas / upload failure,
    returns `artifact-replica-quorum-unmet` with ZERO local pointer advance and ZERO burn."
   [state publish-intent net-receipt]
-  (let [{:keys [subnet path cid seq burn blob pointer]} publish-intent
+  (let [{:keys [subnet path cid seq blob pointer]} publish-intent
         confirmed (vec (or (:confirmed-replicas net-receipt)
                            (:endpoints net-receipt)
                            (when (:ok? net-receipt) ["relay"])
@@ -7902,33 +7901,27 @@
                     "diagnose" diag}
          :net-envelopes []
          :stdout-events []})
-      (let [burn-chk (check-and-deduct-burn state (long (or burn 0)))]
-        (if-not (:ok? burn-chk)
-          {:ok? false
-           :state state
-           :response {"ok" false "error" (:error burn-chk)}
-           :net-envelopes []
-           :stdout-events []}
-          (let [st-after-burn (:state burn-chk)
-                next-state (-> st-after-burn
-                               (assoc-in [:artifact-blobs cid] blob)
-                               (assoc-in [:artifact-pointers [subnet path]] pointer)
-                               (assoc-in [:artifact-min-seqs [subnet path]] seq))]
-            {:ok? true
-             :state next-state
-             :response {"ok" true
-                        "subnet_id" subnet
-                        "path" path
-                        "cid" cid
-                        "seq" seq
-                        "size_bytes" (fressian/count-bytes (:blob/bytes blob))
-                        "confirmed_replicas" confirmed
-                        "burn" (long (or burn 0))
-                        "blob" blob
-                        "pointer" pointer}
-             :cache-effects [{:effect :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
-             :net-envelopes []
-             :stdout-events []}))))))
+      ;; Batch 2 (#8): 2-phase HTTP artifact upload emits 0 on-chain debit envelopes,
+      ;; so never deduct phantom local burn (keeps local balance conserved with validator sync).
+      (let [next-state (-> state
+                           (assoc-in [:artifact-blobs cid] blob)
+                           (assoc-in [:artifact-pointers [subnet path]] pointer)
+                           (assoc-in [:artifact-min-seqs [subnet path]] seq))]
+        {:ok? true
+         :state next-state
+         :response {"ok" true
+                    "subnet_id" subnet
+                    "path" path
+                    "cid" cid
+                    "seq" seq
+                    "size_bytes" (fressian/count-bytes (:blob/bytes blob))
+                    "confirmed_replicas" confirmed
+                    "burn" 0
+                    "blob" blob
+                    "pointer" pointer}
+         :cache-effects [{:effect :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
+         :net-envelopes []
+         :stdout-events []}))))
 
 (defn- exec-artifact-put
   [state effective-map privkey-bytes sub-id]
@@ -9188,14 +9181,54 @@
          :net-envelopes (if rep-env [rep-env] [])
          :stdout-events []}))))
 
+(defn- hydrate-bip-from-artifacts
+  "Batch 2 (#14): Hydrates a local `[:governance :bips]` entry from replicated/local
+   `:artifact-pointers` matching `bip/<id>` or `web/bip/<id>` (with optional `.md`)."
+  [state gov-st subnet bip-id]
+  (when-not (str/blank? bip-id)
+    (let [art-ptrs (or (:artifact-pointers state) {})
+          id-low (str/lower-case bip-id)
+          candidate-subs (distinct [subnet gov/dev-subnet-id "bitecho.org/infra"])
+          candidate-paths (distinct [(str "bip/" bip-id)
+                                     (str "bip/" bip-id ".md")
+                                     (str "bip/" id-low)
+                                     (str "bip/" id-low ".md")
+                                     (str "web/bip/" bip-id)
+                                     (str "web/bip/" bip-id ".md")
+                                     (str "web/bip/" id-low)
+                                     (str "web/bip/" id-low ".md")])
+          found (some (fn [s]
+                        (some (fn [p]
+                                (when-let [ptr (get art-ptrs [s p])]
+                                  {:subnet s :path p :pointer ptr}))
+                              candidate-paths))
+                      candidate-subs)]
+      (when found
+        (let [ptr (:pointer found)
+              cid (:pointer/target ptr)
+              bip {:bip-id bip-id
+                   :cid cid
+                   :title bip-id
+                   :status :proposed
+                   :path (:path found)
+                   :hydrated-from-artifact? true}
+              gov-st' (-> gov-st
+                          (assoc-in [:bips [subnet bip-id]] bip)
+                          (assoc-in [:bips bip-id] bip))]
+          {:gov-st gov-st' :bip bip})))))
+
 (defn- exec-bip-status
   [state effective-map sub-id]
   (let [subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id gov/dev-subnet-id))
         bip-id (str (or (get effective-map "bip_id") (get effective-map "bip-id") (:bip-id effective-map) ""))
-        gov-st (or (:governance state) (gov/init-governance-state))
+        gov-st0 (or (:governance state) (gov/init-governance-state))
+        existing-bip (gov/get-bip gov-st0 subnet bip-id)
+        hydrated (when-not existing-bip
+                   (hydrate-bip-from-artifacts state gov-st0 subnet bip-id))
+        gov-st (or (:gov-st hydrated) gov-st0)
         eval-res (gov/evaluate-tri-circle-consent gov-st subnet bip-id)
         gov-st' (:state eval-res)
-        bip (gov/get-bip gov-st' subnet bip-id)
+        bip (or (gov/get-bip gov-st' subnet bip-id) (:bip hydrated))
         status-kw (or (:status bip) (:status eval-res) :unknown-bip)
         reg-vecs (gov/get-subnet-regression-vectors gov-st' subnet)]
     {:state (assoc state :governance gov-st')
@@ -9608,6 +9641,76 @@
      :net-envelopes []
      :stdout-events []}))
 
+(defn- exec-export-state
+  "Batch 2 (#21): Pure Sans-IO full light-node state export via `encode-light-state`
+   with SHA-256 integrity checksum."
+  [state]
+  (let [bs (encode-light-state state)
+        hex (str/lower-case (basalt/bytes->hex bs))
+        sha (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))]
+    {:state state
+     :response {"ok" true
+                "state_hex" hex
+                "sha256" sha
+                "size_bytes" (fressian/count-bytes bs)
+                "pubkey" (:pubkey state)
+                "epoch" (long (or (:epoch state) 0))}
+     :net-envelopes []
+     :stdout-events []}))
+
+(defn- exec-import-state
+  "Batch 2 (#21): Pure Sans-IO full light-node state import with fail-closed SHA-256
+   verification and `decode-light-state` restoration."
+  [state effective-map]
+  (let [raw-hex (or (get effective-map "state_hex")
+                    (get effective-map "state-hex")
+                    (:state-hex effective-map))
+        expected-sha (some-> (or (get effective-map "sha256")
+                                 (:sha256 effective-map))
+                             str str/trim str/lower-case not-empty)
+        bs (when (and (string? raw-hex) (not (str/blank? raw-hex)))
+             (try (basalt/hex->bytes (str/trim raw-hex))
+                  (catch #?(:clj Exception :cljs :default) _ nil)))]
+    (cond
+      (nil? bs)
+      {:state (update-in state [:diagnostics :state-import-rejected] (fnil inc 0))
+       :response {"ok" false "error" "malformed-state-export"}
+       :net-envelopes []
+       :stdout-events []}
+
+      (and expected-sha
+           (not= expected-sha (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))))
+      {:state (update-in state [:diagnostics :state-import-rejected] (fnil inc 0))
+       :response {"ok" false "error" "invalid-state-checksum"}
+       :net-envelopes []
+       :stdout-events []}
+
+      :else
+      (let [decoded (try (decode-light-state bs)
+                         (catch #?(:clj Exception :cljs :default) _ nil))]
+        (if-not (map? decoded)
+          {:state (update-in state [:diagnostics :state-import-rejected] (fnil inc 0))
+           :response {"ok" false "error" "malformed-state-export"}
+           :net-envelopes []
+           :stdout-events []}
+          (let [restored (-> state
+                             (assoc :epoch (long (or (:epoch decoded) (:epoch state) 0)))
+                             (update :petnames merge (or (:petnames decoded) {}))
+                             (update :petname-tombstones merge (or (:petname-tombstones decoded) {}))
+                             (update :artifact-pointers merge (or (:artifact-pointers decoded) {}))
+                             (update :artifact-min-seqs merge (or (:artifact-min-seqs decoded) {}))
+                             (update :subscribed-subnets into (or (:subscribed-subnets decoded) #{}))
+                             (cond-> (:governance decoded) (assoc :governance (:governance decoded))
+                                     (:dac decoded) (assoc :dac (:dac decoded))
+                                     (:spend-dacs decoded) (update :spend-dacs merge (:spend-dacs decoded))))]
+            {:state restored
+             :response {"ok" true
+                        "epoch" (:epoch restored)
+                        "petnames" (count (or (:petnames restored) {}))
+                        "sha256" (str/lower-case (basalt/bytes->hex (crypto/sha256 bs)))}
+             :net-envelopes []
+             :stdout-events []}))))))
+
 (defn- datalog-val->json
   "Pure converter transforming clj-datalog query results/basis into JSON-safe values
    across JVM and ClojureScript."
@@ -9872,6 +9975,8 @@
                   "rolodex-status" (exec-rolodex-status state)
                   "rolodex-restore" (exec-rolodex-restore state effective-map)
                   "backup-status" (exec-backup-status state)
+                  "export-state" (exec-export-state state)
+                  "import-state" (exec-import-state state effective-map)
                   {:state (update-in state [:diagnostics :protocol-mismatch] (fnil inc 0))
                    :response {"ok" false
                               "error" "unknown-command"
