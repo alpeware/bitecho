@@ -140,7 +140,24 @@
           {:keys [state effects]} (ln/reconcile-startup-subnet-id legacy-state nil nil)]
       (is (= "devnet.bitecho.org" (:subnet-id state)))
       (is (pos? (long (get-in state [:diagnostics :legacy-global-subnet-compat] 0))))
+      (is (some #(= :legacy-global-subnet-compat (:reason %)) effects)))
+    ;; Axiom L2 / Lumen L1: explicit --subnet-id "global" also normalizes via compat shim and never persists "global"
+    (let [kp (make-kp "b1-reconcile-explicit-global")
+          cur-state (ln/init-light-state {:pubkey-hex (:pub kp)} {:subnet-id "bitecho.org/dev"
+                                                                  :network-uri "devnet.bitecho.org"})
+          {:keys [state effects]} (ln/reconcile-startup-subnet-id cur-state "global" nil)]
+      (is (= "devnet.bitecho.org" (:subnet-id state)))
+      (is (not= "global" (:subnet-id state)))
+      (is (pos? (long (get-in state [:diagnostics :legacy-global-subnet-compat] 0))))
       (is (some #(= :legacy-global-subnet-compat (:reason %)) effects)))))
+
+(deftest test-m1-browser-main-zero-global-defaults-and-offer-network-uri
+  (testing "Axiom M1: browser_main.cljs has zero \"global\" defaults and binds create-offer via resolve-offer-network-uri"
+    (let [src (slurp "src/bitecho/browser_main.cljs")]
+      (is (not (str/includes? src "\"global\""))
+          "browser_main.cljs must contain zero \"global\" fallback literals")
+      (is (str/includes? src "light-core/resolve-offer-network-uri")
+          "browser_main.cljs create-offer must bind :network-uri via light-core/resolve-offer-network-uri"))))
 
 (deftest test-b1-compat-shim-sunset-date-manifest-gate
   (testing "BIP-040 Wave B1/B2: sunset dates are co-committed in bip-040-authority-cleanup.edn and fail loudly once expired"
