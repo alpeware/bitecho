@@ -1609,15 +1609,21 @@
                      (not (some req-set sorted-scopes))))
             {:ok? false :valid? false :error "dac-scope-not-permitted"}
             (let [canonical-str (str "bitecho-dac-v1|" norm-anchor "|" norm-agent "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
-                  expected-id (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))
+                  expected-id (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str))))
+                  supplied-id (str/lower-case (str/trim (str (:dac-id d))))
                   anchor-pub-bytes (try (basalt/hex->bytes norm-anchor) (catch #?(:clj Exception :cljs :default) _ nil))
                   sig-bytes (try (basalt/hex->bytes (:signature d)) (catch #?(:clj Exception :cljs :default) _ nil))]
-              (if-not (and (= (:dac-id d) expected-id)
-                           anchor-pub-bytes sig-bytes
-                           (crypto/verify anchor-pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes))
+              (cond
+                (not= supplied-id expected-id)
+                {:ok? false :valid? false :error "invalid-dac-id" :expected_dac_id expected-id}
+
+                (not (and anchor-pub-bytes sig-bytes
+                          (crypto/verify anchor-pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes)))
                 {:ok? false :valid? false :error "invalid-dac-signature"}
+
+                :else
                 (let [canonical-dac {:bitecho/type :dac
-                                     :dac-id (:dac-id d)
+                                     :dac-id expected-id
                                      :anchor-pubkey norm-anchor
                                      :agent-pubkey norm-agent
                                      :issued-epoch iss-ep
@@ -1628,7 +1634,7 @@
                   {:ok? true
                    :valid? true
                    :dac canonical-dac
-                   :dac-id (:dac-id d)
+                   :dac-id expected-id
                    :anchor-pubkey norm-anchor
                    :agent-pubkey norm-agent
                    :issued-epoch iss-ep

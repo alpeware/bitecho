@@ -662,6 +662,28 @@
       :else
       {:matched? false})))
 
+(defn canonical-dac-string
+  "Canonical signing string for a `bitecho-dac-v1` delegation/anchor DAC:
+   `bitecho-dac-v1|<anchor-pk>|<agent-pk>|<issued-epoch>|<expires-epoch>|<max-spend>|<sorted-scopes-csv>`."
+  [dac]
+  (when (map? dac)
+    (let [anchor-pk (normalize-hex (or (:anchor-pubkey dac) (get dac "anchor_pubkey") (get dac "anchor-pubkey")))
+          agent-pk (normalize-hex (or (:agent-pubkey dac) (get dac "agent_pubkey") (get dac "agent-pubkey")))
+          iss-ep (long (or (:issued-epoch dac) (get dac "issued_epoch") 0))
+          exp-ep (long (or (:expires-epoch dac) (get dac "expires_epoch") 0))
+          max-spend (long (or (:max-spend-per-epoch dac) (get dac "max_spend_per_epoch") 0))
+          raw-scopes (or (:scopes dac) (get dac "scopes"))
+          sorted-scopes (when (sequential? raw-scopes)
+                          (vec (sort (distinct (map #(str/lower-case (name %)) raw-scopes)))))]
+      (when (and anchor-pk agent-pk (seq sorted-scopes))
+        (str "bitecho-dac-v1|" anchor-pk "|" agent-pk "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))))))
+
+(defn canonical-dac-id
+  "Canonical `dac_id` for a `bitecho-dac-v1` DAC: lowercase hex SHA-256 of `(canonical-dac-string dac)`."
+  [dac]
+  (when-let [s (canonical-dac-string dac)]
+    (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes s))))))
+
 (defn verify-anchor-dac
   "Pure Sans-IO Lock 1 (#15) verifier for a parent-issued `bitecho-dac-v1` DAC
    authorizing `expected-agent-hex` to publish `anchor/*` pointers.
@@ -669,6 +691,7 @@
    - `:anchor-pubkey` is in `trust-anchor-set` (or SPKI-normalized match),
    - `:agent-pubkey` matches `expected-agent-hex`,
    - `\"anchor\"` is present in `:scopes`,
+   - `:dac-id` matches canonical `sha256(\"bitecho-dac-v1|...\")` (`#15 M1` parity with `light_node/verify-dac`),
    - not expired when `current-epoch` is provided and `expires-epoch > 0`,
    - not in `revoked-dac-ids`,
    - valid Ed25519 signature over canonical `bitecho-dac-v1|...` string."
@@ -678,12 +701,14 @@
           agent-pk (normalize-hex (or (:agent-pubkey dac) (get dac "agent_pubkey") (get dac "agent-pubkey")))
           iss-ep (long (or (:issued-epoch dac) (get dac "issued_epoch") 0))
           exp-ep (long (or (:expires-epoch dac) (get dac "expires_epoch") 0))
-          max-spend (long (or (:max-spend-per-epoch dac) (get dac "max_spend_per_epoch") 0))
           raw-scopes (or (:scopes dac) (get dac "scopes"))
           sorted-scopes (when (sequential? raw-scopes)
                           (vec (sort (distinct (map #(str/lower-case (name %)) raw-scopes)))))
           sig-hex (normalize-hex (or (:signature dac) (get dac "signature")))
-          dac-id (or (:dac-id dac) (get dac "dac_id"))
+          dac-id (normalize-hex (or (:dac-id dac) (get dac "dac_id")))
+          canonical-str (canonical-dac-string dac)
+          expected-id (when canonical-str
+                        (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes canonical-str)))))
           norm-anchors (set (keep normalize-hex trust-anchor-set))
           norm-anchors-spki (set (keep normalize-spki-hex norm-anchors))
           anchor-spki (normalize-spki-hex anchor-pk)
@@ -692,6 +717,9 @@
       (when (and anchor-pk
                  agent-pk
                  sig-hex
+                 canonical-str
+                 expected-id
+                 (= dac-id expected-id)
                  (seq sorted-scopes)
                  (some #(= "anchor" %) sorted-scopes)
                  (or (contains? norm-anchors anchor-pk)
@@ -703,8 +731,7 @@
                      (and (>= (long current-epoch) iss-ep)
                           (or (zero? exp-ep)
                               (<= (long current-epoch) exp-ep)))))
-        (let [canonical-str (str "bitecho-dac-v1|" anchor-pk "|" agent-pk "|" iss-ep "|" exp-ep "|" max-spend "|" (str/join "," sorted-scopes))
-              pub-bytes (try (basalt/hex->bytes anchor-pk) (catch #?(:clj Exception :cljs :default) _ nil))
+        (let [pub-bytes (try (basalt/hex->bytes anchor-pk) (catch #?(:clj Exception :cljs :default) _ nil))
               sig-bytes (try (basalt/hex->bytes sig-hex) (catch #?(:clj Exception :cljs :default) _ nil))]
           (boolean (and pub-bytes
                         sig-bytes
