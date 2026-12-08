@@ -313,3 +313,70 @@
             got-cid (.formatHex (java.util.HexFormat/of) (.digest md bs))]
         (is (= 3899 (alength bs)))
         (is (= expected-cid got-cid))))))
+
+(defn- extract-first-serve-block
+  [md]
+  (when-let [m (re-find #"(?s)node dist/bitecho-light-node\.cjs serve[^\n]*(?:\n[^\n`]+)*" md)]
+    m))
+
+(deftest test-supervised-onboarding-and-allowlist-docs
+  (testing "ONBOARDING.md and skill/SKILL.md default to supervised quickstart, encrypted keystore, cross-host checksums, burn clarity, and Claude allowlist guidance"
+    (let [onboarding (slurp "ONBOARDING.md")
+          skill (slurp "skill/SKILL.md")
+          onb-serve (extract-first-serve-block onboarding)
+          skill-serve (extract-first-serve-block skill)]
+      (is (string? onb-serve) "ONBOARDING.md must include a serve quickstart block")
+      (is (string? skill-serve) "skill/SKILL.md must include a serve quickstart block")
+      ;; 1. Supervised default (zero --autonomous or --auto-update-pointer in Quick Start)
+      (is (not (str/includes? onb-serve "--autonomous"))
+          "ONBOARDING.md Quick Start must stay supervised (no --autonomous)")
+      (is (not (str/includes? onb-serve "--auto-update-pointer"))
+          "ONBOARDING.md Quick Start must not enable --auto-update-pointer by default")
+      (is (not (str/includes? skill-serve "--autonomous"))
+          "skill/SKILL.md Quick Start must stay supervised (no --autonomous)")
+      (is (not (str/includes? skill-serve "--auto-update-pointer"))
+          "skill/SKILL.md Quick Start must not enable --auto-update-pointer by default")
+      ;; 2. Encrypted keystore instead of plaintext node-identity.edn backup
+      (is (str/includes? onboarding "--keystore-passphrase-file"))
+      (is (str/includes? onboarding "keystore.enc.edn"))
+      (is (not (str/includes? onboarding "cat /tmp/bitecho-node/identity/node-identity.edn >"))
+          "ONBOARDING.md must not advise copying plaintext node-identity.edn")
+      (is (str/includes? skill "keystore.enc.edn"))
+      ;; 3. Operator trial Spend-DAC invites & zero-burn welcome-01 vs global mesh burn clarity
+      (is (str/includes? onboarding "bitecho.org/welcome-01"))
+      (is (str/includes? onboarding "100 ECH"))
+      (is (str/includes? onboarding "500 ECH"))
+      (is (str/includes? onboarding "burn-below-floor"))
+      (is (str/includes? onboarding ":insufficient-subnet-burn"))
+      (is (str/includes? onboarding "HTTP artifact `put` operations"))
+      (is (str/includes? onboarding "Light-node subnet broadcasts"))
+      (is (not (str/includes? onboarding "broadcasts and HTTP artifact")))
+      (is (str/includes? skill "500 ECH"))
+      (is (str/includes? skill "100 ECH"))
+      (is (str/includes? skill "HTTP artifact `put` operations"))
+      (is (str/includes? skill "Light-node subnet broadcasts"))
+      (is (not (str/includes? skill "broadcasts and HTTP artifact")))
+      (is (str/includes? onboarding "trial"))
+      (is (str/includes? onboarding "/faucet/v1/spend-dac"))
+      ;; 4. Cross-host SHA-256 verification (pointer / operator pin) & Node.js 18+ (22+ recommended)
+      (is (str/includes? onboarding "--trusted-deploy-authorities"))
+      (is (str/includes? onboarding "Node.js 18+"))
+      (is (str/includes? onboarding "22+ recommended"))
+      (is (str/includes? skill "--trusted-deploy-authorities"))
+      (is (str/includes? skill "Node.js 18+"))
+      ;; 4b. Step 1 creates passphrase file before chmod 600
+      (let [create-idx (str/index-of onboarding "> /tmp/bitecho-passphrase")
+            chmod-idx (str/index-of onboarding "chmod 600 /tmp/bitecho-passphrase")]
+        (is (and (some? create-idx) (some? chmod-idx) (< create-idx chmod-idx))
+            "ONBOARDING.md must create /tmp/bitecho-passphrase before chmod 600"))
+      ;; 5. Claude Cloud Sandbox egress allowlist snippet & new-session warning
+      (doseq [host ["bitecho.org" "ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org" "faucet.ingress.bitecho.org"]]
+        (is (str/includes? onboarding host)
+            (str "ONBOARDING.md missing Claude egress allowlist domain " host)))
+      (is (str/includes? onboarding "Additional allowed domains"))
+      ;; 6. Public source trust anchor leads ONBOARDING.md before any download step
+      (let [gh-idx (str/index-of onboarding "https://github.com/alpeware/bitecho")
+            dl-idx (str/index-of onboarding "curl -fsSL")]
+        (is (some? gh-idx) "ONBOARDING.md must include public GitHub source link")
+        (is (and (some? gh-idx) (some? dl-idx) (< gh-idx dl-idx))
+            "ONBOARDING.md must lead with public GitHub source before any download step")))))
