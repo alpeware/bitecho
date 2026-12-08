@@ -1979,6 +1979,21 @@
                                      (on-res {:ok? false :error (or (.getMessage e) :statusz-http-error)}))))))}
      clojure.core/identity)))
 
+(defn handle-jvm-statusz!
+  "Production CLI handler for `ctl statusz` / one-shot `statusz` on JVM."
+  [cmd-map state-atom identity relay-url opts]
+  (let [st @state-atom
+        prep (light-core/prepare-statusz-query st cmd-map (assoc opts :relay-url (or (:relay-url opts) relay-url)))
+        target-node (light-core/resolve-statusz-target-node st prep opts)
+        q-opts (cond-> (merge opts prep {:identity identity})
+                 (map? target-node) (assoc :node target-node))
+        outcome (query-statusz! state-atom q-opts)]
+    {:state @state-atom
+     :response (light-core/format-statusz-response outcome)
+     :effects []
+     :net-envelopes []
+     :stdout-events []}))
+
 (defn init-conn-state
   "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)."
   []
@@ -2955,6 +2970,8 @@
                               (on-done (handle-jvm-stage-c-verb! v m sa id rurl copts)))
       :handle-faucet-claim! (fn [m sa id on-done]
                               (on-done (handle-jvm-faucet-claim! m sa id)))
+      :handle-statusz! (fn [m sa id rurl copts on-done]
+                         (on-done (handle-jvm-statusz! m sa id rurl copts)))
       :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                  (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
@@ -3849,6 +3866,8 @@
                               (binding [*out* *err*] (on-done (handle-jvm-stage-c-verb! v m sa id rurl o))))
       :handle-faucet-claim! (fn [m sa id on-done]
                               (binding [*out* *err*] (on-done (handle-jvm-faucet-claim! m sa id))))
+      :handle-statusz! (fn [m sa id rurl o on-done]
+                         (binding [*out* *err*] (on-done (handle-jvm-statusz! m sa id rurl o))))
       :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                  (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]

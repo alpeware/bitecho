@@ -238,10 +238,14 @@
   "BIP-038 onboarding DX faucet-claim verb desugaring table."
   {"faucet-claim" {:canonical "ctl" :domain-cmd "faucet-claim"}})
 
+(def statusz-verb-desugar-table
+  "Wire-first `ctl statusz` diagnostic RPC verb desugaring table."
+  {"statusz" {:canonical "get" :domain-cmd "statusz"}})
+
 (def all-recognized-cli-verbs-set
   "Union of all 68 legacy verbs, 12 canonical verbs, shell/runner aliases, BIP-016 Rolodex/Memento verbs,
    BIP-017a chunked-artifact verbs, BIP-017b web-release verbs, BIP-022 Stage C backup/identity verbs,
-   and BIP-038 onboarding faucet-claim verbs."
+   BIP-038 onboarding faucet-claim verbs, and wire-first statusz diagnostic verbs."
   (-> supported-cli-verbs-set
       (into canonical-cli-verbs-set)
       (into (keys legacy-verb-desugar-table))
@@ -250,7 +254,8 @@
       (into (keys chunked-artifact-verb-desugar-table))
       (into (keys web-release-verb-desugar-table))
       (into (keys backup-identity-verb-desugar-table))
-      (into (keys faucet-verb-desugar-table))))
+      (into (keys faucet-verb-desugar-table))
+      (into (keys statusz-verb-desugar-table))))
 
 (def known-command-flags
   "Inventory of all supported CLI flags across Bitecho shells (Rule 6)."
@@ -1243,6 +1248,18 @@
           inv (assoc "invite_code" inv)
           sub (assoc "subnet_id" sub)))
 
+      "statusz"
+      (let [rurl (extract-flag-value clean-tokens "--relay-url" nil)
+            peer (extract-flag-value clean-tokens "--peer" nil)
+            tms (extract-long-flag clean-tokens "--timeout-ms" nil)
+            ro? (boolean (some #{"--relay-only"} clean-tokens))
+            m {"cmd" "statusz"}]
+        (cond-> m
+          rurl (assoc "relay_url" rurl)
+          peer (assoc "peer" peer)
+          tms (assoc "timeout_ms" tms)
+          ro? (assoc "relay_only" true)))
+
       "export-reveal"
       (let [oh (extract-flag-value clean-tokens "--offer-hash" nil)
             from (extract-flag-value clean-tokens "--from" nil)
@@ -2173,7 +2190,8 @@
         chunked-entry (get chunked-artifact-verb-desugar-table raw-verb)
         web-release-entry (get web-release-verb-desugar-table raw-verb)
         backup-id-entry (get backup-identity-verb-desugar-table raw-verb)
-        faucet-entry (get faucet-verb-desugar-table raw-verb)]
+        faucet-entry (get faucet-verb-desugar-table raw-verb)
+        statusz-entry (get statusz-verb-desugar-table raw-verb)]
     (cond
       (some? (get m "canonical_cmd"))
       m
@@ -2197,6 +2215,11 @@
       (assoc m
              "cmd" (:domain-cmd faucet-entry)
              "canonical_cmd" (:canonical faucet-entry))
+
+      statusz-entry
+      (assoc m
+             "cmd" (:domain-cmd statusz-entry)
+             "canonical_cmd" (:canonical statusz-entry))
 
       memento-entry
       (assoc m

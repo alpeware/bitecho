@@ -3665,31 +3665,97 @@
       :fetch-inband-quorum! fetch-inband-chain-state-quorum!}
      cb)))
 
+(defn query-validator-statusz!
+  "Dials a single validator/relay node over Port 5010/DTLS on Node.js, sends a signed
+   `:rpc-req` `:statusz` frame, and invokes `(cb res)` with the matching `:rpc-res`
+   (or nil on timeout/error)."
+  [identity node req opts cb]
+  (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts (generate-random-ice-creds)))
+        settled? (make-io-cell false)
+        timer-atom (make-io-cell nil)
+        req-id (:req-id req)
+        settle! (fn [val]
+                  (when (cas! settled? false true)
+                    (when-let [t @timer-atom] (js/clearTimeout t) (reset! timer-atom nil))
+                    (try (api/close! client-node) (catch :default _ nil))
+                    (cb val)))
+        transport (or (:transport opts) :datachannel)
+        remote-sdp (light-rt/build-validator-remote-sdp node opts normalize-fingerprint #(resolve-proxy-url nil))
+        callbacks {:on-open (fn []
+                              (try
+                                (let [signed-env (core-mesh/wrap-agent-event req (:pubkey-hex identity) (:privkey-bytes identity))
+                                      wire-bytes (fressian/encode-wire signed-env)]
+                                  (api/send! client-node wire-bytes))
+                                (catch :default _ (settle! nil))))
+                   :on-message (fn [data]
+                                 (try
+                                   (let [decoded (when (instance? js/Uint8Array data) (fressian/decode-wire data))
+                                         inner (or (:payload decoded) decoded)]
+                                     (when (and (map? inner)
+                                                (= :rpc-res (:type inner))
+                                                (= req-id (:req-id inner))
+                                                (:ok? (transport-rpc/validate-rpc-res inner)))
+                                       (settle! inner)))
+                                   (catch :default _ nil)))}]
+    (reset! timer-atom (js/setTimeout #(settle! nil) (long (or (:timeout-ms opts) 4000))))
+    (try
+      (if (or (= transport :tcp) (= transport :connect))
+        (api/start-tcp! client-node remote-sdp callbacks)
+        (api/start! client-node remote-sdp callbacks))
+      (api/set-max-message-size! client-node)
+      (catch :default _ (settle! nil)))))
+
 (defn query-statusz!
-  "Wire-first `:statusz` RPC query on Node.js: prefers `:wire-send!` (`:rpc-req :statusz`)
-   when open, falling back to HTTP `GET <url>/statusz` with counted `:statusz-http-fallback`
-   (honoring explicit `--relay-only`). Delegates to `ln-shared/query-statusz-wire-first!`."
+  "Wire-first `:statusz` RPC query on Node.js: prefers `:wire-send!` or `query-validator-statusz!`
+   (`:rpc-req :statusz` over Port 5010/DTLS), falling back to HTTP `GET <url>/statusz` with counted
+   `:statusz-http-fallback` (honoring explicit `--relay-only`). Delegates to `ln-shared/query-statusz-wire-first!`."
   [state-atom opts cb]
-  (ln-shared/query-statusz-wire-first!
-   state-atom
-   (assoc opts :wire-available? (boolean (and (not (:relay-only? opts))
-                                              (fn? (:wire-send! opts)))))
-   {:query-wire-statusz! (fn [req on-res]
-                           (if-let [wfn (:wire-send! opts)]
-                             (wfn req on-res)
-                             (on-res {:ok? false :error :wire-adapter-not-configured})))
-    :fetch-http-statusz! (fn [base-url on-res]
-                           (let [clean (relay/normalize-relay-base-url base-url)
-                                 url (when clean (str clean "/statusz"))]
-                             (if-not url
-                               (on-res {:ok? false :error :invalid-http-statusz-url})
-                               (http-get-json!
-                                url (or (:timeout-ms opts) 5000)
-                                (fn [resp]
-                                  (if (map? resp)
-                                    (on-res {:ok? true :data resp})
-                                    (on-res {:ok? false :error :statusz-http-failed})))))))}
-   cb))
+  (let [wire-fn (or (:wire-send! opts)
+                    (when (and (:identity opts) (:node opts))
+                      (fn [req on-res]
+                        (query-validator-statusz!
+                         (:identity opts) (:node opts) req opts
+                         (fn [res]
+                           (if (and (map? res) (:ok? res))
+                             (on-res {:ok? true :data (:data res)})
+                             (on-res {:ok? false :error (or (:error res) :statusz-wire-timeout)})))))))]
+    (ln-shared/query-statusz-wire-first!
+     state-atom
+     (assoc opts :wire-available? (boolean (and (not (:relay-only? opts))
+                                                (fn? wire-fn))))
+     {:query-wire-statusz! (fn [req on-res]
+                             (if (fn? wire-fn)
+                               (wire-fn req on-res)
+                               (on-res {:ok? false :error :wire-adapter-not-configured})))
+      :fetch-http-statusz! (fn [base-url on-res]
+                             (let [clean (relay/normalize-relay-base-url base-url)
+                                   url (when clean (str clean "/statusz"))]
+                               (if-not url
+                                 (on-res {:ok? false :error :invalid-http-statusz-url})
+                                 (http-get-json!
+                                  url (or (:timeout-ms opts) 5000)
+                                  (fn [resp]
+                                    (if (map? resp)
+                                      (on-res {:ok? true :data resp})
+                                      (on-res {:ok? false :error :statusz-http-failed})))))))}
+     cb)))
+
+(defn handle-node-statusz!
+  "Production CLI handler for `ctl statusz` / one-shot `statusz` on Node.js."
+  [cmd-map state-atom identity relay-url opts on-done]
+  (let [st @state-atom
+        prep (light-core/prepare-statusz-query st cmd-map (assoc opts :relay-url (or (:relay-url opts) relay-url)))
+        target-node (light-core/resolve-statusz-target-node st prep opts)
+        q-opts (cond-> (merge opts prep {:identity identity})
+                 (map? target-node) (assoc :node target-node))]
+    (query-statusz!
+     state-atom q-opts
+     (fn [outcome]
+       (on-done {:state @state-atom
+                 :response (light-core/format-statusz-response outcome)
+                 :effects []
+                 :net-envelopes []
+                 :stdout-events []})))))
 
 (defn- settle-rpc-on-runtime!
   "Settles an in-flight RPC response on `runtime-atom` via `transport-rpc/reduce-rpc-client`
@@ -4765,6 +4831,7 @@
                                state-file rurl copts
                                (fn [res] (on-done (dissoc res :ok?)))))
       :handle-faucet-claim! handle-node-faucet-claim!
+      :handle-statusz! handle-node-statusz!
       :hydrate-state-for-read! (fn [sf sa verb m _urls on-done]
                                  (on-done (maybe-hydrate-state-for-read! sf @sa verb m {:state-atom sa})))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
@@ -6095,6 +6162,7 @@
     :handle-stage-c-verb! (fn [v m sa id sf rurl o on-done]
                             (handle-node-stage-c-verb! (str v) m sa id (when sf (.dirname node-path (str sf))) sf rurl o on-done))
     :handle-faucet-claim! handle-node-faucet-claim!
+    :handle-statusz! handle-node-statusz!
     :hydrate-state-for-read! (fn [sf sa verb m _urls on-done]
                                (on-done (maybe-hydrate-state-for-read! sf @sa verb m {:state-atom sa})))
     :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]

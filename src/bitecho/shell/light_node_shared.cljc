@@ -494,6 +494,9 @@
                             (and (:faucet-claim-verb? cls2) (:handle-faucet-claim! io))
                             ((:handle-faucet-claim! io) effective-map-with-now state-atom identity after-cmd!)
 
+                            (and (:statusz-verb? cls2) (:handle-statusz! io))
+                            ((:handle-statusz! io) effective-map-with-now state-atom identity relay-url conn-opts after-cmd!)
+
                             (:storage-put-net? cls2)
                             (let [st0 @state-atom
                                   art-relay (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
@@ -857,6 +860,9 @@
 
                                                 (and (:faucet-claim-verb? cls) (:handle-faucet-claim! io))
                                                 ((:handle-faucet-claim! io) cmd-map state-atom identity after-cmd!)
+
+                                                (and (:statusz-verb? cls) (:handle-statusz! io))
+                                                ((:handle-statusz! io) cmd-map state-atom identity effective-relay-url opts after-cmd!)
 
                                                 (:storage-put-net? cls)
                                                 (let [st0 @state-atom

@@ -9190,6 +9190,134 @@
          :net-envelopes []
          :stdout-events []}))))
 
+(defn prepare-statusz-query
+  "Pure Sans-IO pre-flight normalizer for `ctl statusz` CLI queries."
+  [state cmd-map opts]
+  (let [raw-url (or (get cmd-map "relay_url")
+                    (get cmd-map "relay-url")
+                    (:relay-url cmd-map)
+                    (:relay-url opts)
+                    (get-in state [:bootstrap :relay-url])
+                    (get-in state [:bootstrap :relay :url])
+                    "https://ns1.bitecho.org")
+        http-url (when (and (string? raw-url) (not (str/blank? raw-url)))
+                   (str/trim raw-url))
+        raw-peer (or (get cmd-map "peer")
+                     (get cmd-map "node_id")
+                     (:peer cmd-map)
+                     (:node-id cmd-map)
+                     (:node-id opts))
+        node-id (when (and (some? raw-peer) (not (str/blank? (str raw-peer))))
+                  (str/trim (str raw-peer)))
+        relay-only? (boolean (or (get cmd-map "relay_only")
+                                 (get cmd-map "relay-only")
+                                 (:relay-only? cmd-map)
+                                 (:relay-only? opts)))
+        raw-tms (or (get cmd-map "timeout_ms")
+                    (get cmd-map "timeout-ms")
+                    (:timeout-ms cmd-map)
+                    (:timeout-ms opts)
+                    5000)
+        timeout-ms (long (max 500 (if (number? raw-tms) raw-tms 5000)))]
+    (cond-> {:http-url http-url
+             :relay-only? relay-only?
+             :timeout-ms timeout-ms
+             :transport (:transport opts)}
+      node-id (assoc :node-id node-id))))
+
+(defn- infer-statusz-peer-id-from-url
+  "Purely extracts a known peer label (e.g. `\"ns2\"` from `\"https://ns2.bitecho.org/relay/v1\"`),
+   returning `nil` if the URL host does not identify a specific peer."
+  [url]
+  (when (and (string? url) (not (str/blank? url)))
+    (let [raw (str/lower-case (str/trim url))
+          no-scheme (str/replace raw #"^https?://" "")
+          host (first (str/split no-scheme #"[/:?#]"))
+          label (first (str/split (or host "") #"\."))]
+      (when (contains? #{"ns1" "ns2" "ns3" "node1" "node2" "node3"} label)
+        label))))
+
+(defn- normalize-bootstrap-node-maps
+  "Normalizes bootstrap `:nodes` whether stored as a map (`{:node1 {...} :ns1 {...}}`,
+   the canonical `parse-bootstrap-descriptor-pure` shape) or a sequential collection of maps,
+   always returning a vector of node maps with lowercase `:node-id` strings (never `MapEntry`s)."
+  [raw-nodes]
+  (cond
+    (map? raw-nodes)
+    (vec (keep (fn [[k v]]
+                 (when (map? v)
+                   (let [nid (or (:node-id v) (if (keyword? k) (name k) (str k)))]
+                     (assoc v :node-id (str/lower-case (str nid))))))
+               raw-nodes))
+
+    (sequential? raw-nodes)
+    (vec (keep (fn [v]
+                 (when (map? v)
+                   (let [nid (:node-id v)]
+                     (cond-> v
+                       (some? nid) (assoc :node-id (str/lower-case (if (keyword? nid) (name nid) (str nid))))))))
+               raw-nodes))
+
+    :else []))
+
+(defn resolve-statusz-target-node
+  "Pure Sans-IO target node resolver for `ctl statusz` (`H1` + `M1`):
+   - Normalizes both map-shaped (`{:ns1 {...} :node1 {...}}`) and vector-shaped `:nodes`.
+   - Matches explicit `--peer` first (never silently substituting a different peer if explicit
+     `--peer` is not present in bootstrap).
+   - Otherwise matches the peer label inferred from `--relay-url` (e.g. `https://ns2.bitecho.org` -> `ns2`).
+   - Otherwise prefers infra peers (`ns1..ns3`) sorted deterministically ahead of standalone validators.
+   - Always returns a node map or `nil`."
+  [state prep opts]
+  (let [raw-nodes (or (get-in state [:bootstrap :nodes])
+                      (get-in opts [:bootstrap :nodes]))
+        nodes (normalize-bootstrap-node-maps raw-nodes)
+        find-by-id (fn [id-str]
+                     (when (and (string? id-str) (not (str/blank? id-str)))
+                       (let [want (str/lower-case (str/trim id-str))]
+                         (first (filter #(= want (:node-id %)) nodes)))))
+        explicit-peer (:node-id prep)
+        url-peer (infer-statusz-peer-id-from-url (:http-url prep))
+        infra-ids #{"ns1" "ns2" "ns3"}
+        infra-nodes (sort-by :node-id (filter #(contains? infra-ids (:node-id %)) nodes))]
+    (cond
+      (some? explicit-peer)
+      (find-by-id explicit-peer)
+
+      (some? url-peer)
+      (find-by-id url-peer)
+
+      (seq infra-nodes)
+      (first infra-nodes)
+
+      (seq nodes)
+      (first (sort-by :node-id nodes))
+
+      :else nil)))
+
+(defn format-statusz-response
+  "Pure Sans-IO canonical CLI response formatter for `ctl statusz` outcomes."
+  [outcome]
+  (let [ok? (true? (:ok? outcome))
+        transport (when-let [t (:transport outcome)]
+                    (if (keyword? t) (name t) (str t)))
+        fallback? (boolean (:fallback? outcome))]
+    (if ok?
+      (cond-> {"ok" true
+               "cmd" "statusz"
+               "fallback" fallback?
+               "statusz" (or (:statusz outcome) (:data outcome) {})}
+        transport (assoc "transport" transport))
+      (cond-> {"ok" false
+               "cmd" "statusz"
+               "fallback" fallback?
+               "error" (let [e (:error outcome)]
+                         (cond
+                           (keyword? e) (name e)
+                           (string? e) e
+                           :else "statusz-query-failed"))}
+        transport (assoc "transport" transport)))))
+
 (defn plan-command-effects
   "Pure declarative shell-effect planner (`BIP-037` Wave 2 #1 & #2).
    Computes the canonical `:effects` vector for any command result so JVM, CLJS, and Hive
@@ -10296,6 +10424,13 @@
                   "export-state" (exec-export-state state)
                   "import-state" (exec-import-state state effective-map)
                   "faucet-claim" (dissoc (prepare-faucet-claim state effective-map) :ok?)
+                  "statusz" {:state state
+                             :response {"ok" true
+                                        "cmd" "statusz"
+                                        "prepared" true
+                                        "http_url" (:http-url (prepare-statusz-query state effective-map {}))}
+                             :net-envelopes []
+                             :stdout-events []}
                   {:state (update-in state [:diagnostics :protocol-mismatch] (fnil inc 0))
                    :response {"ok" false
                               "error" "unknown-command"
