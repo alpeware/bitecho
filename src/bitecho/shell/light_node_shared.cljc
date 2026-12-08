@@ -5,6 +5,7 @@
    `bitecho.shell.light-node` (JVM) while keeping platform-specific IO isolated
    behind explicit `io` adapter maps and introducing zero new atoms."
   (:require [bitecho.cache.core :as cache]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
@@ -1719,6 +1720,14 @@
        (catch #?(:clj Throwable :cljs :default) _ nil)))
    :on-error (fn [_] (settle! nil))
    :on-close (fn [_] (settle! nil))})
+
+(defn make-statusz-query-callbacks
+  "RED stub for DataChannel callbacks used by `query-validator-statusz!` across Node.js & JVM."
+  [_client-node _identity _req _settle! _io]
+  {:on-open (fn [_] nil)
+   :on-message (fn [_] nil)
+   :on-error (fn [_] nil)
+   :on-close (fn [_] nil)})
 
 (defn dial-single-node-outcome
   "Normalizes the dial settlement value (`true`, `:bad-fingerprint`, `:timeout`, `:connect-failed`)

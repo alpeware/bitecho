@@ -7,11 +7,15 @@
    - Live JVM `light-node/handle-jvm-statusz!` wire-first -> HTTP `/statusz` fallback with
      counted `:statusz-http-fallback` and explicit `--relay-only` support."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node :as light-node]
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.transport.rpc :as rpc]
             [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -178,4 +182,47 @@
       (is (str/includes? jvm-src "resolve-statusz-target-node"))
       (is (str/includes? jvm-src ":handle-statusz!"))
       (is (str/includes? shared-src ":statusz-verb?"))
-      (is (str/includes? shared-src ":handle-statusz!")))))
+      (is (str/includes? shared-src ":handle-statusz!"))
+      (is (str/includes? node-src "ln-shared/make-statusz-query-callbacks"))
+      (is (str/includes? jvm-src "ln-shared/make-statusz-query-callbacks")))))
+
+(deftest test-make-statusz-query-callbacks-dtls-arity-and-roundtrip
+  (testing "make-statusz-query-callbacks uses 1-arity [evt], 3-arg api/send!, signs :agent-event accepted by unwrap-authenticated-agent-event, decodes :rpc-res from (:payload evt), and settles nil on error/close"
+    (let [kp (crypto/generate-keypair "statusz-cb-test")
+          pk (kp->pk-hex kp)
+          ident {:pubkey-hex pk :privkey-bytes (:private kp)}
+          req (rpc/make-rpc-req "stz-cb-1" :statusz {})
+          sent (atom nil)
+          settled (atom :unset)
+          cbs (ln-shared/make-statusz-query-callbacks
+               :mock-client ident req #(reset! settled %)
+               {:api-send! (fn [node bytes cid] (reset! sent {:node node :bytes bytes :cid cid}))
+                :bytes-pred bytes?})]
+      ;; 1. :on-open takes 1-arity [evt], extracts :channel-id, calls 3-arg api-send! with valid signed :agent-event
+      ((:on-open cbs) {:channel-id 7})
+      (is (= :mock-client (:node @sent)))
+      (is (= 7 (:cid @sent)))
+      (is (bytes? (:bytes @sent)))
+      (let [unwrapped (when (bytes? (:bytes @sent))
+                        (core-mesh/unwrap-authenticated-agent-event (fressian/decode-wire (:bytes @sent))))]
+        (is (map? unwrapped))
+        (is (= :rpc-req (:type unwrapped)))
+        (is (= :statusz (:op unwrapped)))
+        (is (= "stz-cb-1" (:req-id unwrapped))))
+
+      ;; 2. :on-message takes 1-arity [evt] with (:payload evt) Fressian bytes and settles matching :rpc-res
+      (let [rpc-res (rpc/make-rpc-res "stz-cb-1" true {"ok" true "epoch" 223000})]
+        ((:on-message cbs) {:channel-id 7 :payload (fressian/encode-wire rpc-res)})
+        (is (map? @settled))
+        (is (true? (:ok? @settled)))
+        (is (= 223000 (get-in @settled [:data "epoch"]))))
+
+      ;; 3. :on-error and :on-close settle nil
+      (let [err-settled (atom :unset)
+            close-settled (atom :unset)
+            cbs-err (ln-shared/make-statusz-query-callbacks :c ident req #(reset! err-settled %) {:api-send! (fn [_ _ _] nil) :bytes-pred bytes?})
+            cbs-cls (ln-shared/make-statusz-query-callbacks :c ident req #(reset! close-settled %) {:api-send! (fn [_ _ _] nil) :bytes-pred bytes?})]
+        ((:on-error cbs-err) {:error "dtls-reset"})
+        ((:on-close cbs-cls) {:channel-id 7})
+        (is (nil? @err-settled))
+        (is (nil? @close-settled))))))
