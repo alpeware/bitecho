@@ -600,7 +600,7 @@
         tuple ["bitecho-pointer-quorum-v1" (str subnet) (str path) (long seq-num) (or norm-target "tombstone")]
         sigs (into {}
                    (map (fn [{:keys [pubkey privkey]}]
-                          (let [pk (normalize-hex pubkey)
+                          (let [pk (normalize-spki-hex pubkey)
                                 s (basalt/bytes->hex (crypto/sign-canonical privkey tuple))]
                             [pk (str/lower-case s)])))
                    signer-maps)]
@@ -938,8 +938,12 @@
                   {:ok? false :error :unauthorized-pointer-authority}))
 
               :quorum
-              (let [signers (set (map normalize-hex (or (:signers principal) #{})))
-                    threshold (long (or (:threshold principal) 2))]
+              (let [circle-entry (when-let [spath (:signers-path principal)]
+                                   (get (:circle-signers ctx) spath))
+                    raw-signers (or (:signers circle-entry) (:signers principal) #{})
+                    signers (set (keep normalize-spki-hex raw-signers))
+                    norm-auth (normalize-spki-hex auth)
+                    threshold (long (or (:threshold circle-entry) (:threshold principal) 2))]
                 (cond
                   (empty? signers)
                   {:ok? false
@@ -947,11 +951,13 @@
                    :diagnose {:effect :diagnose :reason :missing-quorum-signers :path path}}
 
                   (and (= :quorum (:proof/type proof))
-                       (contains? signers auth))
+                       (contains? signers norm-auth))
                   {:ok? true :principal-type :quorum :signers signers :threshold threshold}
 
                   :else
-                  {:ok? false :error :quorum-proof-required}))
+                  {:ok? false
+                   :error :quorum-proof-required
+                   :diagnose {:effect :diagnose :reason :quorum-proof-required :path path}}))
 
               :directory-entity
               (let [expected-auth (when (:authority principal) (normalize-spki-hex (:authority principal)))
@@ -1125,7 +1131,7 @@
 
         :quorum
         (let [sigs (:signatures proof)
-              allowed (set (map normalize-hex (or (:signers acl-res) #{})))
+              allowed (set (keep normalize-spki-hex (or (:signers acl-res) #{})))
               threshold (long (or (:threshold acl-res) 2))
               tuple ["bitecho-pointer-quorum-v1"
                      (str (:pointer/subnet pointer))
@@ -1133,8 +1139,9 @@
                      (long (:pointer/seq pointer 0))
                      (or target "tombstone")]
               valid-signers (keep (fn [[pk sig]]
-                                    (let [npk (normalize-hex pk)]
-                                      (when (and (contains? allowed npk)
+                                    (let [npk (normalize-spki-hex pk)]
+                                      (when (and npk
+                                                 (contains? allowed npk)
                                                  (string? sig)
                                                  (crypto/verify-with-fallback npk tuple sig))
                                         npk)))

@@ -456,6 +456,33 @@
                    (data/verify-anchor-dac dac sender eff-anchors cur-ep revoked))
           {:admitted? true :member sender})))))
 
+(defn resolve-circle-signers-map
+  "BIP-041 §2.1.2 (H1): Resolves pinned `:signers-path` circle pointers (e.g. `circles/inc/signers`)
+   from `instance`'s verified pointer+blob store into `{signers-path {:signers #{...} :threshold n}}`."
+  [instance]
+  (let [policy (:policy instance)
+        sid (or (:subnet-id instance) (:subnet/id policy))
+        acls (or (:subnet/path-acl policy) [])
+        pointers (get-in instance [:data :pointers] {})
+        entries (get-in instance [:data :blobs :entries] {})
+        paths (distinct (keep #(get-in % [:principal :signers-path]) acls))]
+    (reduce
+     (fn [acc spath]
+       (let [ptr (or (get pointers [sid spath])
+                     (get pointers [(str sid) spath]))
+             target (:pointer/target ptr)
+             entry (when target (get entries target))
+             bs (when entry (or (:blob/bytes entry) (:bytes entry)))
+             decoded (when (bytes? bs)
+                       (try (fressian/decode-wire bs)
+                            (catch #?(:clj Exception :cljs :default) _ nil)))]
+         (if (and (map? decoded) (seq (:signers decoded)))
+           (assoc acc spath {:signers (set (keep normalize-pubkey-hex (:signers decoded)))
+                             :threshold (long (or (:threshold decoded) 2))})
+           acc)))
+     {}
+     paths)))
+
 (defn check-gate-admission
   "Purely evaluates whether `event` satisfies `(:subnet/gate policy)`."
   [policy state event]
@@ -490,12 +517,20 @@
       :else
       (case admission
         :allowlist
-        (if (and sender (or (contains? anchors sender)
-                            (contains? acl-signers sender)))
-          {:admitted? true :member sender}
-          (or (check-self-path-owner-admission policy state event sender)
-              (check-anchor-dac-admission policy state event sender anchors)
-              {:admitted? false :error :not-in-allowlist}))
+        (let [circle-signers (into #{}
+                                   (mapcat (fn [[_ v]]
+                                             (concat (:signers v)
+                                                     (keep normalize-hex (:signers v)))))
+                                   (resolve-circle-signers-map state))
+              norm-sender (normalize-pubkey-hex sender)]
+          (if (and sender (or (contains? anchors sender)
+                              (contains? acl-signers sender)
+                              (contains? circle-signers sender)
+                              (and norm-sender (contains? circle-signers norm-sender))))
+            {:admitted? true :member sender}
+            (or (check-self-path-owner-admission policy state event sender)
+                (check-anchor-dac-admission policy state event sender anchors)
+                {:admitted? false :error :not-in-allowlist})))
 
         :dac
         (if (and sender (or (contains? anchors sender)
@@ -567,7 +602,8 @@
                           admitted-member (conj admitted-member))
          dac (or (:dac event) (get-in event [:pointer :pointer/proof :dac]))
          cur-ep (or (:epoch event) (:current-epoch event))
-         revoked (:revoked-dac-ids instance)]
+         revoked (:revoked-dac-ids instance)
+         circle-signers (resolve-circle-signers-map instance)]
      (cond-> {:subnet (:subnet/id policy)
               :path-acl (or (:subnet/path-acl policy) [])
               :trust-anchors anchors
@@ -578,6 +614,8 @@
               :min-leader-term (when le (:term le))
               :blobs (get-in instance [:data :blobs])
               :now-ms now-ms}
+       (seq circle-signers)
+       (assoc :circle-signers circle-signers)
        (get-in policy [:subnet/gate :gate/acme-thumbprint])
        (assoc :acme-thumbprint (get-in policy [:subnet/gate :gate/acme-thumbprint]))
        (get-in policy [:subnet/gate :gate/allowed-dac-capabilities])

@@ -7,6 +7,7 @@
    - Artifact pointer/blob normalization (`normalize-artifact-pointer`, `normalize-artifact-blob`)
    - RFC 5321 `Received:` header builder for SMTP mail delivery."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
@@ -238,54 +239,66 @@
                       :gate/governance gov}
                (and (string? acme-thumbprint) (not (str/blank? acme-thumbprint)))
                (assoc :gate/acme-thumbprint (str/trim acme-thumbprint)))
-        dns-rule (if dom-pk
-                   {:pattern "dns/*" :principal {:type :pubkey :pubkey dom-pk}}
-                   {:pattern "dns/*" :principal {:type :allowlist :signers anchors}})
+        dns-record-principal (if dom-pk
+                               {:type :pubkey :pubkey dom-pk}
+                               {:type :allowlist :signers anchors})
+        dns-ns-rules [{:pattern "dns/NS/devnet"
+                       :principal {:type :quorum :signers anchors :threshold thresh}}
+                      {:pattern "dns/NS/inc.ingress"
+                       :principal {:type :quorum :signers-path "circles/inc/signers" :threshold thresh}}
+                      {:pattern "dns/NS/*"
+                       :principal {:type :quorum :signers #{} :threshold 2}}
+                      {:pattern "dns/A/*" :principal dns-record-principal}
+                      {:pattern "dns/AAAA/*" :principal dns-record-principal}
+                      {:pattern "dns/TXT/*" :principal dns-record-principal}
+                      {:pattern "dns/CNAME/*" :principal dns-record-principal}
+                      {:pattern "dns/MX/*" :principal dns-record-principal}]
         base (cond-> {:subnet/id sid
                       :subnet/parent-id "global"
                       :subnet/hosted-subnets hosted
                       :subnet/gate gate
-                      :subnet/path-acl [{:pattern "subnet/policy"    :principal {:type :governance}}
-                                        {:pattern "params/*"         :principal {:type :governance}}
-                                        {:pattern "dist/*"           :principal {:type :allowlist :signers dist-signers}}
-                                        {:pattern "releases/*"       :principal {:type :allowlist :signers releases-signers}}
-                                        {:pattern "pkg/*"            :principal {:type :allowlist :signers pkg-signers}}
-                                        {:pattern "patches/*"        :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "docs/*"           :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "plans/*"          :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "policy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "reviews/*"        :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/SKILL.md"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/ONBOARDING.md" :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/index.md"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/llms.txt"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "llms.txt"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/references/*" :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/agents/*"     :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/blog/*"       :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "blog/*"           :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "web/bip/*"        :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "bip/*"            :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "config/*"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "sla/*"            :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "incidents/*"      :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "deploy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "research/*"       :principal {:type :allowlist :signers doc-blog-signers}}
-                                        {:pattern "telemetry/*"      :principal {:type :allowlist :signers telemetry-signers}}
-                                        {:pattern "web/app/*"        :principal {:type :allowlist :signers releases-signers}}
-                                        {:pattern "web/*"            :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "bootstrap"        :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "dir/*"            :principal {:type :allowlist :signers anchors :threshold 1}}
-                                        {:pattern "acme/challenge/*" :principal {:type :leader}}
-                                        {:pattern "tls/*"            :principal {:type :leader}}
-                                        {:pattern "bounty/*"         :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "head/*"           :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "mail/*"           :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "storage/<pubkey>/*" :principal {:type :self-path-owner}}
-                                        {:pattern "capability/<pubkey>/*" :principal {:type :self-path-owner}}
-                                        {:pattern "subnet/*/capability/<pubkey>/*" :principal {:type :self-path-owner}}
-                                        {:pattern "anchor/*" :principal {:type :anchor-authority-or-dac :signers (into (set anchors) dist-signers)}}
-                                        dns-rule]
+                      :subnet/path-acl (into [{:pattern "subnet/policy"    :principal {:type :governance}}
+                                              {:pattern "params/*"         :principal {:type :governance}}
+                                              {:pattern "circles/*"        :principal {:type :governance}}
+                                              {:pattern "dist/*"           :principal {:type :allowlist :signers dist-signers}}
+                                              {:pattern "releases/*"       :principal {:type :allowlist :signers releases-signers}}
+                                              {:pattern "pkg/*"            :principal {:type :allowlist :signers pkg-signers}}
+                                              {:pattern "patches/*"        :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "docs/*"           :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "plans/*"          :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "policy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "reviews/*"        :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "web/SKILL.md"     :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "web/ONBOARDING.md" :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "web/index.md"     :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "web/llms.txt"     :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "llms.txt"         :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "web/references/*" :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "web/agents/*"     :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "web/blog/*"       :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "blog/*"           :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "web/bip/*"        :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "bip/*"            :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "config/*"         :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "sla/*"            :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "incidents/*"      :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "deploy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "research/*"       :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "telemetry/*"      :principal {:type :allowlist :signers telemetry-signers}}
+                                              {:pattern "web/app/*"        :principal {:type :allowlist :signers releases-signers}}
+                                              {:pattern "web/*"            :principal {:type :allowlist :signers anchors}}
+                                              {:pattern "bootstrap"        :principal {:type :allowlist :signers anchors}}
+                                              {:pattern "dir/*"            :principal {:type :allowlist :signers anchors :threshold 1}}
+                                              {:pattern "acme/challenge/*" :principal {:type :leader}}
+                                              {:pattern "tls/*"            :principal {:type :leader}}
+                                              {:pattern "bounty/*"         :principal {:type :allowlist :signers anchors}}
+                                              {:pattern "head/*"           :principal {:type :allowlist :signers anchors}}
+                                              {:pattern "mail/*"           :principal {:type :allowlist :signers anchors}}
+                                              {:pattern "storage/<pubkey>/*" :principal {:type :self-path-owner}}
+                                              {:pattern "capability/<pubkey>/*" :principal {:type :self-path-owner}}
+                                              {:pattern "subnet/*/capability/<pubkey>/*" :principal {:type :self-path-owner}}
+                                              {:pattern "anchor/*" :principal {:type :anchor-authority-or-dac :signers (into (set anchors) dist-signers)}}]
+                                             dns-ns-rules)
                       :subnet/economy {:economy/mode :none
                                        :economy/burn-floor 0
                                        :economy/settlement-take-bps 0}
@@ -347,8 +360,10 @@
            {:ok? false :error (or (:error v) :invalid-pointer-signature)}))))))
 
 (defn merge-upgraded-policy
-  "Pure helper: merges newly added `:subnet/path-acl` patterns and upgraded
-   `:signers` sets from `default-pol` into a persisted `snap-pol` loaded from `subnet-pointers.fressian`."
+  "Pure helper (BIP-041 §2.1.4): revocation-safe merge of upgraded `:subnet/path-acl`
+   rules from `default-pol` into a persisted `snap-pol`. NEVER unions stale snapshot
+   signers into authoritative `def-signers` and NEVER downgrades principal `:type` or
+   `:threshold`."
   [default-pol snap-pol]
   (cond
     (nil? snap-pol) default-pol
@@ -364,12 +379,15 @@
                          (let [def-p (:principal def-rule)
                                snap-p (:principal snap-rule)
                                def-signers (:signers def-p)
-                               snap-signers (:signers snap-p)
-                               merged-p (cond-> (merge def-p snap-p)
-                                          (or (seq def-signers) (seq snap-signers))
-                                          (assoc :signers (into (set (or snap-signers #{}))
-                                                                (or def-signers #{}))))]
-                           (assoc snap-rule :principal merged-p))))
+                               def-thresh (:threshold def-p)
+                               snap-thresh (:threshold snap-p)
+                               ;; Never downgrade principal type or threshold; never union revoked snapshot signers
+                               merged-p (cond-> (merge snap-p def-p)
+                                          (some? def-signers)
+                                          (assoc :signers (set def-signers))
+                                          (and (integer? def-thresh) (integer? snap-thresh))
+                                          (assoc :threshold (max (long def-thresh) (long snap-thresh))))]
+                           (assoc def-rule :principal merged-p))))
           merged-def (mapv (fn [def-r]
                              (merge-rule def-r (get snap-by-pat (:pattern def-r))))
                            def-acl)
@@ -1403,7 +1421,15 @@
                                                                            (data/pin-blob % (:pointer/target ptr))
                                                                            %))))
                                         (cond-> (:instance init-res)
-                                          (:policy snap) (assoc :policy (merge-upgraded-policy default-pol (:policy snap))))
+                                          (:policy snap)
+                                          (assoc :policy
+                                                 (let [auth-by-pat (into {}
+                                                                         (keep (fn [r]
+                                                                                 (when (set? (get-in r [:principal :signers]))
+                                                                                   [(:pattern r) (get-in r [:principal :signers])])))
+                                                                         (:subnet/path-acl default-pol))
+                                                       purged (bip041/purge-stale-snapshot-signers (:policy snap) auth-by-pat)]
+                                                   (merge-upgraded-policy default-pol (:policy purged)))))
                                         (:pointers snap))
                                 (:instance init-res))
                     inst1 (cond-> (assoc base-inst

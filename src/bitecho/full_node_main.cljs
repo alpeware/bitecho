@@ -20,6 +20,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
+            [bitecho.core.bip041 :as bip041]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
@@ -4075,7 +4076,7 @@
     (.pipe backend-sock client-sock)))
 
 (defn- handle-passthrough-socket!
-  [^js client-sock {:keys [domain internal-https-port ingress-target connect-targets connect-routes peek-timeout-ms shell-atom]}]
+  [^js client-sock {:keys [domain sni-domain sni-routes internal-https-port ingress-target connect-targets connect-routes peek-timeout-ms shell-atom]}]
   (let [^js chunks #js []
         handled? (atom false)
         on-pre-error (fn [_] (reset! handled? true))
@@ -4132,9 +4133,15 @@
                                                  (when (< hdr-end n)
                                                    (.write bsock (.subarray buf hdr-end n)))
                                                  (splice-sockets! client-sock bsock shell-atom))))))))
-                              ;; 2. Ingress stream (DTLS/STUN/SNI *.ingress.<domain>) vs internal HTTPS server
-                              (let [ingress? (and (some? ingress-target) (dns-proto/ingress-stream? u8 n domain))
-                                    target (if ingress? ingress-target {:host "127.0.0.1" :port internal-https-port})
+                              ;; 2. Ingress stream (DTLS/STUN/SNI *.ingress.<sni-domain> + :sni-routes) vs internal HTTPS server
+                              (let [eff-sni-dom (or sni-domain domain)
+                                    default-https {:host "127.0.0.1" :port internal-https-port}
+                                    sni (dns-proto/extract-tls-sni u8 n)
+                                    ingress? (and (some? ingress-target) (dns-proto/ingress-stream? u8 n eff-sni-dom))
+                                    sni-target (bip041/dispatch-sni-route sni sni-routes eff-sni-dom ingress-target default-https)
+                                    target (if (and (not= sni-target default-https) (some? sni-target))
+                                             sni-target
+                                             (if ingress? ingress-target default-https))
                                     ^js bsock (.createConnection node-net #js {:host (:host target) :port (long (:port target)) :allowHalfOpen true})
                                     on-client-early-close (fn []
                                                             (when-not (.-destroyed bsock)
@@ -7258,15 +7265,18 @@
                                           node-net
                                           #js {:allowHalfOpen true}
                                           (fn [^js sock]
-                                            (handle-passthrough-socket!
-                                             sock
-                                             {:domain (or (:domain config) "bitecho.org")
-                                              :internal-https-port internal-port
-                                              :ingress-target (get-in config [:http :ingress-target])
-                                              :connect-targets (get-in config [:http :connect-targets])
-                                              :connect-routes (get-in config [:http :connect-routes])
-                                              :peek-timeout-ms (get-in config [:http :peek-timeout-ms] 2000)
-                                              :shell-atom http-shell-atom})))]
+                                            (let [zs (bip041/normalize-zone-sni-config config)]
+                                              (handle-passthrough-socket!
+                                               sock
+                                               {:domain (:zone zs)
+                                                :sni-domain (:sni-domain zs)
+                                                :sni-routes (:sni-routes zs)
+                                                :internal-https-port internal-port
+                                                :ingress-target (get-in config [:http :ingress-target])
+                                                :connect-targets (get-in config [:http :connect-targets])
+                                                :connect-routes (get-in config [:http :connect-routes])
+                                                :peek-timeout-ms (get-in config [:http :peek-timeout-ms] 2000)
+                                                :shell-atom http-shell-atom}))))]
                            (apply-server-hardening! front-srv :tcp-passthrough (get config :http))
                            (.listen front-srv https-port bind-ip
                                     (fn []

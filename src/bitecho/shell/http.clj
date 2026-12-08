@@ -12,6 +12,7 @@
      `206 Partial Content`, gzip compression, and zero-heap `FileChannel` streaming via `bitecho.shell.blob-fs` (Gap G6).
    - Hot-reloadable X.509 TLS manager integrated with `\"tls/current-cert\"` follower replication."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.acme :as acme-proto]
@@ -3277,19 +3278,18 @@
                     (.flush backend-out))
                   (splice-bidirectional! client-sock backend-sock vthread-executor nil))))
 
-            ;; 2. Ingress stream (RFC 4571 DTLS/STUN or SNI *.ingress.<domain>) vs internal HttpsServer
-            (let [ingress? (and (some? ingress-target) (dns-proto/ingress-stream? buf n domain))
+            ;; 2. Ingress stream (RFC 4571 DTLS/STUN or SNI *.ingress.<sni-domain> + :sni-routes) vs internal HttpsServer
+            (let [eff-sni-dom (or (:sni-domain ctx) domain)
+                  default-https {:host "127.0.0.1" :port internal-https-port}
+                  ingress? (and (some? ingress-target) (dns-proto/ingress-stream? buf n eff-sni-dom))
                   ufrag (when ingress? (dns-proto/extract-stun-target-ufrag buf n))
-                  sni (when ingress? (dns-proto/extract-tls-sni buf n))
-                  routed-target (or (when (and ufrag ufrag-routes)
-                                      (get ufrag-routes (str/lower-case ufrag)))
-                                    (when (and sni sni-routes)
-                                      (or (get sni-routes (str/lower-case sni))
-                                          (get sni-routes (str/lower-case (str sni ":443")))))
-                                    ingress-target)
-                  target (if ingress?
-                           routed-target
-                           {:host "127.0.0.1" :port internal-https-port})
+                  sni (dns-proto/extract-tls-sni buf n)
+                  sni-target (bip041/dispatch-sni-route sni sni-routes eff-sni-dom ingress-target default-https)
+                  target (or (when (and ufrag ufrag-routes)
+                               (get ufrag-routes (str/lower-case ufrag)))
+                             (when (and (some? sni-target) (not= sni-target default-https))
+                               sni-target)
+                             (if ingress? ingress-target default-https))
                   backend-sock (Socket. ^String (:host target) (int (:port target)))
                   local-backend-port (.getLocalPort backend-sock)
                   client-ip (some-> (.getInetAddress client-sock) (.getHostAddress))]
@@ -3324,7 +3324,6 @@
         bind-ip (get-in config [:http :bind-ip] "0.0.0.0")
         http-port (int (get-in config [:http :http-port] 80))
         https-port (int (get-in config [:http :https-port] 443))
-        domain (:domain config)
         vthread-executor (Executors/newVirtualThreadPerTaskExecutor)
         forwarded-ips-atom (atom {})
         relay-atom (or (:relay-atom config) (atom (relay/init-relay-state (get-in config [:http :relay]))))
@@ -3518,13 +3517,15 @@
             _ (.start https-server)
             internal-https-port (.getPort (.getAddress https-server))
             ingress-routes (build-ingress-routes effective-config val-bootstrap)
-            passthrough-ctx {:domain domain
+            zs (bip041/normalize-zone-sni-config effective-config)
+            passthrough-ctx {:domain (:zone zs)
+                             :sni-domain (:sni-domain zs)
                              :internal-https-port internal-https-port
                              :ingress-target (get-in config [:http :ingress-target])
                              :connect-targets (get-in config [:http :connect-targets])
                              :connect-routes (get-in config [:http :connect-routes])
                              :ufrag-routes (:ufrag-routes ingress-routes)
-                             :sni-routes (:sni-routes ingress-routes)
+                             :sni-routes (merge (:sni-routes ingress-routes) (:sni-routes zs))
                              :peek-timeout-ms (get-in config [:http :peek-timeout-ms] 2000)
                              :forwarded-ips-atom forwarded-ips-atom
                              :shell-atom shell-atom

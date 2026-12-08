@@ -773,75 +773,155 @@
       (mapv (fn [idx] (str/join "." (subvec parts idx)))
             (range (count parts))))))
 
+(defn- lookup-raw-subnet-pointer
+  "Returns the raw pointer map for `path` in unified subnet `state`, or nil if absent."
+  [state path]
+  (when (:bitecho.subnet/unified? state)
+    (let [sid (or (:subnet-id state) (get-in state [:policy :subnet/id]) "bitecho.org/infra")]
+      (get-in state [:data :pointers [sid path]]))))
+
 (defn- lookup-delegated-subzone
-  "Checks whether `subzone` is a delegated child zone in `[:dns :delegated-ingress]` or via a
-   dynamic `dns/NS/<subzone>` Subnet Pointer in `state`."
+  "BIP-041 §2.2: Pointer-first multi-NS delegated subzone lookup.
+   1. If `dns/NS/<subzone>` pointer exists and fails verification (`:pointer/verified? false`
+      or missing/invalid blob), fails closed with `:servfail? true` + `:unverifiable-dns-ns-pointer`.
+   2. If `dns/NS/<subzone>` pointer exists and verifies, serves ALL `:records` and their
+      corresponding signed `:glue` exclusively from the pointer (never synthesizing `ns1.<zone>`
+      or falling back to unsigned `dns/*` glue); missing in-bailiwick glue fails closed with
+      `:servfail? true` + `:missing-signed-dns-glue`.
+   3. Only when NO `dns/NS/<subzone>` pointer exists at all may resolution fall back to static
+      `[:dns :delegated-ingress]`, emitting `:legacy-config-dns-fallback`."
   [config state domain subzone default-ttl now-ms]
-  (let [cfg-map (get-in config [:dns :delegated-ingress])
-        cfg-entry (or (get cfg-map subzone)
-                      (when (map? cfg-map)
-                        (some (fn [[k v]]
-                                (when (= (str/lower-case (name k)) subzone) v))
-                              cfg-map)))
-        ptr-entry (when (and (nil? cfg-entry) (:bitecho.subnet/unified? state))
-                    (lookup-subnet-blob-value state (str "dns/NS/" subzone) now-ms))
-        del-val (or cfg-entry ptr-entry)]
-    (when del-val
-      (let [zone-fqdn (str subzone "." domain)
-            raw-ns (cond
-                     (and (map? del-val) (string? (:ns del-val))) (:ns del-val)
-                     (and (map? del-val) (string? (:rdata del-val))) (:rdata del-val)
-                     (and (map? del-val) (seq (:records del-val))) (first (:records del-val))
-                     (and (vector? del-val) (seq del-val)) (first del-val)
-                     (string? del-val) del-val
-                     :else (str "ns1." zone-fqdn))
-            ns-host (strip-trailing-dot (str/lower-case (str raw-ns)))
-            ns-rel (when (str/ends-with? ns-host (str "." domain))
-                     (subs ns-host 0 (- (count ns-host) (inc (count domain)))))
-            ip4 (or (when (map? del-val)
-                      (or (:ip4 del-val)
-                          (:glue-ip4 del-val)
-                          (get (:glue del-val) ns-host)))
-                    (when ns-rel
-                      (some-> (resolve-subnet-dns-records state ns-host ns-rel :A default-ttl now-ms)
-                              first
-                              :rdata)))
-            ttl (long (or (when (map? del-val) (:ttl del-val)) default-ttl 60))]
-        {:subzone subzone
+  (let [ns-path (str "dns/NS/" subzone)
+        zone-fqdn (str subzone "." domain)
+        raw-ptr (lookup-raw-subnet-pointer state ns-path)]
+    (if (some? raw-ptr)
+      (if (false? (:pointer/verified? raw-ptr))
+        {:servfail? true
+         :subzone subzone
          :zone-fqdn zone-fqdn
-         :ns-host ns-host
-         :ip4 ip4
-         :ttl ttl}))))
+         :diagnose {:effect :diagnose
+                    :type :diagnose
+                    :reason :unverifiable-dns-ns-pointer
+                    :subzone subzone
+                    :path ns-path}}
+        (let [ptr-val (lookup-subnet-blob-value state ns-path now-ms)
+              raw-recs (cond
+                         (and (map? ptr-val) (seq (:records ptr-val))) (vec (:records ptr-val))
+                         (and (map? ptr-val) (string? (:ns ptr-val))) [(:ns ptr-val)]
+                         (and (map? ptr-val) (string? (:rdata ptr-val))) [(:rdata ptr-val)]
+                         (and (vector? ptr-val) (seq ptr-val)) ptr-val
+                         (string? ptr-val) [ptr-val]
+                         :else nil)]
+          (if-not (seq raw-recs)
+            {:servfail? true
+             :subzone subzone
+             :zone-fqdn zone-fqdn
+             :diagnose {:effect :diagnose
+                        :type :diagnose
+                        :reason :unverifiable-dns-ns-pointer
+                        :subzone subzone
+                        :path ns-path}}
+            (let [ns-hosts (mapv #(strip-trailing-dot (str/lower-case (str %))) raw-recs)
+                  raw-glue (when (map? ptr-val) (:glue ptr-val))
+                  norm-glue (if (map? raw-glue)
+                              (into {} (map (fn [[k v]] [(strip-trailing-dot (str/lower-case (str k))) (str/trim (str v))]) raw-glue))
+                              {})
+                  missing-glue? (some (fn [nh]
+                                        (let [in-bailiwick? (or (= nh zone-fqdn)
+                                                                (str/ends-with? nh (str "." zone-fqdn))
+                                                                (str/ends-with? nh (str "." domain)))]
+                                          (and in-bailiwick?
+                                               (str/blank? (str (get norm-glue nh ""))))))
+                                      ns-hosts)
+                  ttl (long (or (when (map? ptr-val) (:ttl ptr-val)) default-ttl 60))]
+              (if missing-glue?
+                {:servfail? true
+                 :subzone subzone
+                 :zone-fqdn zone-fqdn
+                 :diagnose {:effect :diagnose
+                            :type :diagnose
+                            :reason :missing-signed-dns-glue
+                            :subzone subzone
+                            :path ns-path}}
+                {:subzone subzone
+                 :zone-fqdn zone-fqdn
+                 :ns-hosts ns-hosts
+                 :glue norm-glue
+                 :ttl ttl
+                 :source :pointer
+                 :diagnose nil})))))
+      (let [cfg-map (get-in config [:dns :delegated-ingress])
+            cfg-entry (or (get cfg-map subzone)
+                          (when (map? cfg-map)
+                            (some (fn [[k v]]
+                                    (when (= (str/lower-case (name k)) subzone) v))
+                                  cfg-map)))]
+        (when cfg-entry
+          (let [raw-recs (cond
+                           (and (map? cfg-entry) (seq (:records cfg-entry))) (vec (:records cfg-entry))
+                           (and (map? cfg-entry) (string? (:ns cfg-entry))) [(:ns cfg-entry)]
+                           (and (map? cfg-entry) (string? (:rdata cfg-entry))) [(:rdata cfg-entry)]
+                           (and (vector? cfg-entry) (seq cfg-entry)) cfg-entry
+                           (string? cfg-entry) [cfg-entry]
+                           :else [(str "ns1." zone-fqdn)])
+                ns-hosts (mapv #(strip-trailing-dot (str/lower-case (str %))) raw-recs)
+                glue-map (cond
+                           (and (map? cfg-entry) (map? (:glue cfg-entry)))
+                           (into {} (map (fn [[k v]] [(strip-trailing-dot (str/lower-case (str k))) (str/trim (str v))]) (:glue cfg-entry)))
+                           (and (map? cfg-entry) (or (:ip4 cfg-entry) (:glue-ip4 cfg-entry)))
+                           {(first ns-hosts) (str/trim (str (or (:ip4 cfg-entry) (:glue-ip4 cfg-entry))))}
+                           :else {})
+                ttl (long (or (when (map? cfg-entry) (:ttl cfg-entry)) default-ttl 60))]
+            {:subzone subzone
+             :zone-fqdn zone-fqdn
+             :ns-hosts ns-hosts
+             :glue glue-map
+             :ttl ttl
+             :source :legacy-config
+             :diagnose {:effect :diagnose
+                        :type :diagnose
+                        :reason :legacy-config-dns-fallback
+                        :subzone subzone}}))))))
 
 (defn- resolve-delegated-zone
-  "Resolves queries targeting a delegated child zone (e.g. `nexus.ingress.bitecho.org` or
-   `<bech32m>.ingress.bitecho.org`) per RFC 1035 §4.3.2:
-   - Direct `:A`/`:ANY` queries for the in-bailiwick glue nameserver (`ns1.<subzone>.<domain>`)
-     return the glue `:A` record in `:answers`.
-   - All other queries at or beneath `<subzone>.<domain>` (including `_acme-challenge.<subzone>.<domain>`)
-     return a non-authoritative referral (`:aa? false`, `:answers []`, `:authority [NS]`, `:additional [glue A]`)."
+  "Resolves queries targeting a delegated child zone per RFC 1035 §4.3.2 & BIP-041 §2.2:
+   - Unverifiable `dns/NS/<subzone>` pointer or missing signed glue -> `:servfail` + `:diagnose`.
+   - Direct `:A`/`:ANY` queries for any in-bailiwick glue nameserver return its glue `:A` record in `:answers`.
+   - All other queries return a non-authoritative multi-NS referral (`:aa? false`, `:authority` = ALL NS RRs,
+     `:additional` = ALL signed glue A RRs)."
   [base-response qname qname-clean relative qtype config state domain default-ttl now-ms]
   (when-let [delegation (some #(lookup-delegated-subzone config state domain % default-ttl now-ms)
                               (candidate-zone-suffixes relative))]
-    (let [{:keys [zone-fqdn ns-host ip4 ttl]} delegation
-          ns-rr {:name zone-fqdn :type :NS :class :IN :ttl ttl :rdata ns-host}
-          glue-rrs (if (and (string? ip4) (not (str/blank? ip4)))
-                     [{:name ns-host :type :A :class :IN :ttl ttl :rdata ip4}]
-                     [])]
-      (if (and (= qname-clean ns-host)
-               (contains? #{:A :ANY} qtype)
-               (seq glue-rrs))
-        (assoc base-response
-               :rcode :noerror
-               :answers [(assoc (first glue-rrs) :name qname)]
-               :authority [ns-rr]
-               :additional [])
-        (assoc base-response
-               :aa? false
-               :rcode :noerror
-               :answers []
-               :authority [ns-rr]
-               :additional glue-rrs)))))
+    (if (:servfail? delegation)
+      (assoc base-response
+             :aa? false
+             :rcode :servfail
+             :answers []
+             :authority []
+             :additional []
+             :diagnose (:diagnose delegation))
+      (let [{:keys [zone-fqdn ns-hosts glue ttl diagnose]} delegation
+            ns-rrs (mapv (fn [nh] {:name zone-fqdn :type :NS :class :IN :ttl ttl :rdata nh}) ns-hosts)
+            glue-rrs (vec (keep (fn [nh]
+                                  (let [ip (get glue nh)]
+                                    (when (and (string? ip) (not (str/blank? ip)))
+                                      {:name nh :type :A :class :IN :ttl ttl :rdata ip})))
+                                ns-hosts))
+            matched-glue (first (filter #(= qname-clean (:name %)) glue-rrs))
+            resp (if (and matched-glue (contains? #{:A :ANY} qtype))
+                   (assoc base-response
+                          :rcode :noerror
+                          :answers [(assoc matched-glue :name qname)]
+                          :authority ns-rrs
+                          :additional [])
+                   (assoc base-response
+                          :aa? false
+                          :rcode :noerror
+                          :answers []
+                          :authority ns-rrs
+                          :additional glue-rrs))]
+        (cond-> resp
+          diagnose (assoc :diagnose diagnose))))))
 
 (defn resolve-query
   "Pure authoritative DNS query resolver over `config` and `subnet-or-cluster-state`.
@@ -871,7 +951,7 @@
        (let [q (first questions)
              qname (or (:qname q) "")
              qname-clean (strip-trailing-dot (str/lower-case (or (:qname-lower q) qname)))
-             domain (strip-trailing-dot (str/lower-case (or (:domain config) "")))
+             domain (strip-trailing-dot (str/lower-case (or (get-in config [:dns :zone]) (:domain config) "")))
              extra-domains (set (map #(strip-trailing-dot (str/lower-case (str %)))
                                      (get-in config [:dns :extra-domains])))
              matched-domain (cond
@@ -975,12 +1055,23 @@
 
                      :NS
                      (if (= relative "@")
-                       (let [ns-ttl (get-in config [:dns :ns-ttl-seconds] 3600)]
+                       (let [ns-ttl (get-in config [:dns :ns-ttl-seconds] 3600)
+                             child-subzone (get-in config [:dns :child-zone-subzone])
+                             child-ptr-val (when (and child-subzone (:bitecho.subnet/unified? st))
+                                             (lookup-subnet-blob-value st (str "dns/NS/" child-subzone) now-ms))
+                             root-ns (get-in config [:dns :root-ns])
+                             ns-list (cond
+                                       (and (map? child-ptr-val) (seq (:records child-ptr-val)))
+                                       (mapv #(strip-trailing-dot (str/lower-case (str %))) (:records child-ptr-val))
+
+                                       (seq root-ns)
+                                       (mapv #(strip-trailing-dot (str/lower-case (str %))) root-ns)
+
+                                       :else
+                                       [(str "ns1." domain) (str "ns2." domain) (str "ns3." domain)])]
                          (assoc base-response
                                 :rcode :noerror
-                                :answers [{:name qname :type :NS :class :IN :ttl ns-ttl :rdata (str "ns1." domain)}
-                                          {:name qname :type :NS :class :IN :ttl ns-ttl :rdata (str "ns2." domain)}
-                                          {:name qname :type :NS :class :IN :ttl ns-ttl :rdata (str "ns3." domain)}]
+                                :answers (mapv (fn [nh] {:name qname :type :NS :class :IN :ttl ns-ttl :rdata nh}) ns-list)
                                 :authority []))
                        (assoc base-response :rcode :noerror :answers [] :authority [(make-soa-record config now-ms)]))
 
