@@ -25,8 +25,8 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(def ^:private expected-13-rpc-ops
-  #{:relay-send :relay-poll :relay-ack :chain-state
+(def ^:private expected-14-rpc-ops
+  #{:relay-send :relay-poll :relay-ack :chain-state :statusz
     :blob-put :blob-get-chunk :pointer-put :pointer-get :pointer-list
     :directory-register :directory-lookup :datalog-query :capability-invoke})
 
@@ -39,14 +39,14 @@
      :privkey-bytes (:private-key kp)}))
 
 (deftest bip039-wave-c-rpc-ops-and-mtu-invariants-test
-  (testing "Exact 13 supported RPC ops and 192 KiB chunk MTU constant"
-    (is (= expected-13-rpc-ops rpc/supported-rpc-ops))
+  (testing "Exact 14 supported RPC ops (incl. :statusz) and 192 KiB chunk MTU constant"
+    (is (= expected-14-rpc-ops rpc/supported-rpc-ops))
     (is (= 196608 rpc/max-blob-chunk-bytes)))
 
-  (testing "Generative: all 13 ops validate cleanly; unknown ops fail closed with :diagnose"
+  (testing "Generative: all 14 ops validate cleanly; unknown ops fail closed with :diagnose"
     (let [res (tc/quick-check
                50
-               (prop/for-all [op (gen/elements (vec expected-13-rpc-ops))
+               (prop/for-all [op (gen/elements (vec expected-14-rpc-ops))
                               req-id (gen/not-empty gen/string-alphanumeric)]
                              (let [payload (if (= op :blob-get-chunk)
                                              {:cid sample-cid :offset 0 :length 4096}
@@ -87,7 +87,7 @@
   (testing "Generative: Tier 2 :voucher enforcement is byte-for-byte identical across :wire and :http"
     (let [res (tc/quick-check
                80
-               (prop/for-all [op (gen/elements (vec expected-13-rpc-ops))
+               (prop/for-all [op (gen/elements (vec expected-14-rpc-ops))
                               paid-reads? gen/boolean
                               has-voucher? gen/boolean
                               voucher-valid? gen/boolean]
@@ -129,7 +129,7 @@
   (testing "Model-based test.check command sequence: generation-tagged pending correlation, stale callbacks, timeouts, resets (Rules 1, 4, 5)"
     (let [cmd-gen (gen/one-of
                    [(gen/tuple (gen/return :send)
-                               (gen/elements (vec expected-13-rpc-ops))
+                               (gen/elements (vec expected-14-rpc-ops))
                                (gen/choose 100 5000))
                     (gen/tuple (gen/return :recv-current) gen/boolean)
                     (gen/return [:recv-stale])

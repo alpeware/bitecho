@@ -527,6 +527,16 @@
                 :type :diagnose
                 :reason :no-transport-available}}))
 
+(defn make-http-fallback-diagnose
+  "RED stub for wire -> HTTP fallback diagnostic."
+  [_op _cause]
+  nil)
+
+(defn choose-rpc-transport-order
+  "RED stub for wire-first transport order planner."
+  [_opts]
+  {:order [:http] :diagnose nil})
+
 ;; =============================================================================
 ;; 5. Single-Authority Generation-Tagged RPC Client Correlation Reducer (Rule 4)
 ;; =============================================================================

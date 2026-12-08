@@ -12,6 +12,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.state.root :as state-root]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]))
 
 (defn- now-ms []
@@ -1449,6 +1450,11 @@
                    (on-done r)
                    (proceed-inband!))))))
           (proceed-inband!))))))
+
+(defn query-statusz-wire-first!
+  "RED stub for wire-first `:statusz` RPC query with HTTP fallback."
+  [_state-atom _opts _io on-done]
+  (on-done {:ok? false :error :unimplemented}))
 
 (defn connect-validators!
   "Shared cross-platform CPS-capable validator failover dialer."
