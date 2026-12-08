@@ -34,7 +34,6 @@
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.sync.core :as sync-core]
-            [bitecho.transport.rpc :as transport-rpc]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -1910,25 +1909,11 @@
   [identity node req opts]
   (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts (identity/generate-random-ice-creds)))
         res-promise (promise)
-        req-id (:req-id req)
         transport (or (:transport opts) :datachannel)
         remote-sdp (light-rt/build-validator-remote-sdp node opts identity/normalize-fingerprint #(resolve-proxy-url nil))
-        callbacks {:on-open (fn []
-                              (try
-                                (let [signed-env (core-mesh/wrap-agent-event req (:pubkey-hex identity) (:privkey-bytes identity))
-                                      wire-bytes (fressian/encode-wire signed-env)]
-                                  (api/send! client-node wire-bytes))
-                                (catch Exception _ nil)))
-                   :on-message (fn [data]
-                                 (try
-                                   (let [decoded (when (bytes? data) (fressian/decode-wire data))
-                                         inner (or (:payload decoded) decoded)]
-                                     (when (and (map? inner)
-                                                (= :rpc-res (:type inner))
-                                                (= req-id (:req-id inner))
-                                                (:ok? (transport-rpc/validate-rpc-res inner)))
-                                       (deliver res-promise inner)))
-                                   (catch Exception _ nil)))}]
+        callbacks (ln-shared/make-statusz-query-callbacks
+                   client-node identity req #(deliver res-promise %)
+                   {:api-send! api/send! :bytes-pred bytes?})]
     (try
       (if (or (= transport :tcp) (= transport :connect))
         (api/start-tcp! client-node remote-sdp callbacks)

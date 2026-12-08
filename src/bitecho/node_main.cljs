@@ -3673,7 +3673,6 @@
   (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts (generate-random-ice-creds)))
         settled? (make-io-cell false)
         timer-atom (make-io-cell nil)
-        req-id (:req-id req)
         settle! (fn [val]
                   (when (cas! settled? false true)
                     (when-let [t @timer-atom] (js/clearTimeout t) (reset! timer-atom nil))
@@ -3681,22 +3680,9 @@
                     (cb val)))
         transport (or (:transport opts) :datachannel)
         remote-sdp (light-rt/build-validator-remote-sdp node opts normalize-fingerprint #(resolve-proxy-url nil))
-        callbacks {:on-open (fn []
-                              (try
-                                (let [signed-env (core-mesh/wrap-agent-event req (:pubkey-hex identity) (:privkey-bytes identity))
-                                      wire-bytes (fressian/encode-wire signed-env)]
-                                  (api/send! client-node wire-bytes))
-                                (catch :default _ (settle! nil))))
-                   :on-message (fn [data]
-                                 (try
-                                   (let [decoded (when (instance? js/Uint8Array data) (fressian/decode-wire data))
-                                         inner (or (:payload decoded) decoded)]
-                                     (when (and (map? inner)
-                                                (= :rpc-res (:type inner))
-                                                (= req-id (:req-id inner))
-                                                (:ok? (transport-rpc/validate-rpc-res inner)))
-                                       (settle! inner)))
-                                   (catch :default _ nil)))}]
+        callbacks (ln-shared/make-statusz-query-callbacks
+                   client-node identity req settle!
+                   {:api-send! api/send! :bytes-pred #(instance? js/Uint8Array %)})]
     (reset! timer-atom (js/setTimeout #(settle! nil) (long (or (:timeout-ms opts) 4000))))
     (try
       (if (or (= transport :tcp) (= transport :connect))

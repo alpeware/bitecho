@@ -1722,12 +1722,36 @@
    :on-close (fn [_] (settle! nil))})
 
 (defn make-statusz-query-callbacks
-  "RED stub for DataChannel callbacks used by `query-validator-statusz!` across Node.js & JVM."
-  [_client-node _identity _req _settle! _io]
-  {:on-open (fn [_] nil)
-   :on-message (fn [_] nil)
-   :on-error (fn [_] nil)
-   :on-close (fn [_] nil)})
+  "Builds the DataChannel callbacks for `query-validator-statusz!` across Node.js & JVM
+   (matching `make-chain-state-query-callbacks`: 1-arity `[evt]` `:on-open` extracting `cid` +
+   3-arg `api-send!`, 1-arity `[evt]` `:on-message` decoding `(:payload evt)`, plus `:on-error`/`:on-close`)."
+  [client-node identity req settle! io]
+  (let [req-id (:req-id req)]
+    {:on-open
+     (fn [evt]
+       (let [cid (or (:channel-id evt) (:stream-id evt) (get-in evt [:channel :id]) 0)
+             signer-pk (or (:pubkey-hex identity) (:pubkey identity))
+             signed-env (core-mesh/wrap-agent-event req signer-pk (:privkey-bytes identity))
+             frozen (fressian/encode-wire signed-env)]
+         (try
+           ((:api-send! io) client-node frozen cid)
+           (catch #?(:clj Throwable :cljs :default) _ (settle! nil)))))
+     :on-message
+     (fn [evt]
+       (try
+         (let [payload (:payload evt)
+               decoded (if ((:bytes-pred io) payload)
+                         (fressian/decode-wire payload)
+                         (fressian/strip-untrusted-crypto-tags payload))
+               inner (or (:payload decoded) decoded)]
+           (when (and (map? inner)
+                      (= :rpc-res (:type inner))
+                      (= req-id (:req-id inner))
+                      (:ok? (rpc/validate-rpc-res inner)))
+             (settle! inner)))
+         (catch #?(:clj Throwable :cljs :default) _ nil)))
+     :on-error (fn [_] (settle! nil))
+     :on-close (fn [_] (settle! nil))}))
 
 (defn dial-single-node-outcome
   "Normalizes the dial settlement value (`true`, `:bad-fingerprint`, `:timeout`, `:connect-failed`)
