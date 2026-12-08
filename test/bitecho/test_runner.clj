@@ -22,6 +22,7 @@
             [bitecho.cors-header-inventory-test]
             [bitecho.crypto-test]
             [bitecho.crypto.sealed-test]
+            [bitecho.ctl-statusz-cli-test]
             [bitecho.d24-remediation-scenarios-test]
             [bitecho.d25-remediation-scenarios-test]
             [bitecho.d26-remediation-scenarios-test]

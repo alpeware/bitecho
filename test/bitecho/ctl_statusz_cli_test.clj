@@ -1,0 +1,181 @@
+(ns bitecho.ctl-statusz-cli-test
+  "Strict-TDD (Rules 1, 2, 5, 6) generative & E2E tests for the `ctl statusz` CLI verb
+   (follow-up to Patch 1 `20c783a`, wiring production CLI callers onto `query-statusz!`):
+   - `statusz` verb parsing, desugaring to canonical `get` (preserving 13 canonical verbs),
+     and `:statusz-verb?` execution classification
+   - Pure `light-core/prepare-statusz-query` & `light-core/format-statusz-response`
+   - Live JVM `light-node/handle-jvm-statusz!` wire-first -> HTTP `/statusz` fallback with
+     counted `:statusz-http-fallback` and explicit `--relay-only` support."
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.crypto :as crypto]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.core :as light-core]
+            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.shell.light-node :as light-node]
+            [clojure.data.json :as json]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop])
+  (:import [com.sun.net.httpserver HttpHandler HttpServer]
+           [java.net InetSocketAddress]
+           [java.nio.charset StandardCharsets]))
+
+(defn- kp->pk-hex [kp]
+  (str/lower-case (basalt/bytes->hex (:public kp))))
+
+(defn- start-test-statusz-server
+  [payload-map]
+  (let [srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+        port (.getPort (.getAddress srv))
+        body-bytes (.getBytes (json/write-str payload-map) StandardCharsets/UTF_8)]
+    (.createContext srv "/statusz"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (-> (.getResponseHeaders ex) (.set "Content-Type" "application/json; charset=utf-8"))
+                        (.sendResponseHeaders ex 200 (alength body-bytes))
+                        (with-open [os (.getResponseBody ex)]
+                          (.write os body-bytes)))))
+    (.start srv)
+    {:port port :stop! #(.stop srv 0)}))
+
+(defspec ^{:doc "Pure `statusz` CLI parsing, desugaring to `get`, classification, and `prepare-statusz-query` invariants."}
+  prop-statusz-cli-parse-and-prepare 30
+  (prop/for-all [relay-url (gen/elements ["https://ns1.bitecho.org" "https://ns2.bitecho.org/relay/v1" "https://ns3.bitecho.org"])
+                 relay-only? gen/boolean
+                 peer (gen/elements [nil "ns1" "ns2" "node1"])
+                 timeout-ms (gen/choose 1000 10000)]
+                (let [cmd-str (str "statusz --relay-url " relay-url
+                                   (when relay-only? " --relay-only")
+                                   (when peer (str " --peer " peer))
+                                   " --timeout-ms " timeout-ms)
+                      parsed (cli/parse-cli-command cmd-str)
+                      cmd-map (:cmd-map parsed)
+                      desugared (cli/desugar-cli-cmd-map cmd-map)
+                      cls (light-rt/classify-command-execution "statusz" cmd-map {} relay-url)
+                      prep (light-core/prepare-statusz-query {} cmd-map {:relay-url relay-url})]
+                  (and (true? (:ok? parsed))
+                       (= "statusz" (get cmd-map "cmd"))
+                       (= "get" (get desugared "canonical_cmd"))
+                       (= "statusz" (get desugared "cmd"))
+                       (contains? cli/all-recognized-cli-verbs-set "statusz")
+                       (= 13 (count cli/canonical-cli-verbs))
+                       (true? (:statusz-verb? cls))
+                       (= relay-url (:http-url prep))
+                       (= relay-only? (:relay-only? prep))
+                       (= (long timeout-ms) (:timeout-ms prep))
+                       (= peer (:node-id prep))))))
+
+(defspec ^{:doc "Pure `light-core/format-statusz-response` formats wire, HTTP fallback, explicit HTTP, and error outcomes cleanly."}
+  prop-format-statusz-response-invariants 40
+  (prop/for-all [ok? gen/boolean
+                 transport (gen/elements [:wire :http])
+                 fallback? gen/boolean
+                 epoch (gen/choose 1 500000)]
+                (let [outcome (if ok?
+                                {:ok? true :transport transport :fallback? fallback?
+                                 :statusz {"ok" true "epoch" epoch "role" "relay"}}
+                                {:ok? false :transport transport :fallback? fallback?
+                                 :error :statusz-http-failed})
+                      resp (light-core/format-statusz-response outcome)]
+                  (and (= ok? (get resp "ok"))
+                       (= "statusz" (get resp "cmd"))
+                       (= (name transport) (get resp "transport"))
+                       (= fallback? (get resp "fallback"))
+                       (if ok?
+                         (= epoch (get-in resp ["statusz" "epoch"]))
+                         (string? (get resp "error")))))))
+
+(deftest test-jvm-handle-statusz-wire-first-and-http-fallback-e2e
+  (testing "JVM handle-jvm-statusz! prefers wire :rpc-req :statusz, falls back to live HTTP /statusz with counted :statusz-http-fallback, and honors --relay-only"
+    (let [kp (crypto/generate-keypair "ctl-statusz-e2e")
+          pk (kp->pk-hex kp)
+          ident {:pubkey-hex pk :privkey-bytes (:private kp)}
+          srv (start-test-statusz-server {"ok" true "role" "relay" "epoch" 222900 "node_id" "ns1"})]
+      (try
+        (let [base-url (str "http://127.0.0.1:" (:port srv))
+              ;; 1. Wire succeeds -> 0 HTTP calls
+              st1 (atom (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
+              res1 (light-node/handle-jvm-statusz!
+                    {"cmd" "statusz" "relay_url" base-url}
+                    st1 ident base-url
+                    {:wire-send! (fn [req cb]
+                                   (is (= :rpc-req (:type req)))
+                                   (is (= :statusz (:op req)))
+                                   (cb {:ok? true :data {"ok" true "role" "relay" "epoch" 222901 "via" "wire"}}))})
+              ;; 2. Wire fails -> live HTTP /statusz fallback + counted :statusz-http-fallback
+              st2 (atom (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
+              res2 (light-node/handle-jvm-statusz!
+                    {"cmd" "statusz" "relay_url" base-url}
+                    st2 ident base-url
+                    {:wire-send! (fn [_req cb] (cb {:ok? false :error :wire-timeout}))})
+              ;; 3. Explicit --relay-only -> live HTTP /statusz directly, 0 fallback diagnostics
+              st3 (atom (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"}))
+              res3 (light-node/handle-jvm-statusz!
+                    {"cmd" "statusz" "relay_url" base-url "relay_only" true}
+                    st3 ident base-url
+                    {:wire-send! (fn [_req _cb] (throw (ex-info "should-not-call-wire" {})))})]
+          (is (true? (get-in res1 [:response "ok"])))
+          (is (= "wire" (get-in res1 [:response "transport"])))
+          (is (false? (get-in res1 [:response "fallback"])))
+          (is (= 222901 (get-in res1 [:response "statusz" "epoch"])))
+          (is (nil? (get-in @st1 [:diagnostics :statusz-http-fallback])))
+
+          (is (true? (get-in res2 [:response "ok"])))
+          (is (= "http" (get-in res2 [:response "transport"])))
+          (is (true? (get-in res2 [:response "fallback"])))
+          (is (= 222900 (get-in res2 [:response "statusz" "epoch"])))
+          (is (= 1 (get-in @st2 [:diagnostics :statusz-http-fallback])))
+
+          (is (true? (get-in res3 [:response "ok"])))
+          (is (= "http" (get-in res3 [:response "transport"])))
+          (is (false? (get-in res3 [:response "fallback"])))
+          (is (= 222900 (get-in res3 [:response "statusz" "epoch"])))
+          (is (nil? (get-in @st3 [:diagnostics :statusz-http-fallback]))))
+        (finally
+          ((:stop! srv)))))))
+
+(deftest test-resolve-statusz-target-node-map-bootstrap-and-relay-url
+  (testing "resolve-statusz-target-node handles map-shaped bootstrap :nodes (never MapEntry), honors --peer, infers --relay-url peer, and prefers ns1..ns3 over node1..node3"
+    (let [map-bootstrap {:nodes {:node1 {:node-id "node1" :ip "10.0.0.1" :port 5010}
+                                 :ns2   {:ip "10.0.0.2" :port 5010}
+                                 :ns3   {:node-id "ns3" :ip "10.0.0.3" :port 5010}
+                                 :ns1   {:node-id "ns1" :ip "10.0.0.4" :port 5010}}}
+          st {:bootstrap map-bootstrap}
+          ;; 1. Explicit --peer ns2 resolves to map (even when :node-id omitted inside value)
+          n-peer (light-core/resolve-statusz-target-node
+                  st (light-core/prepare-statusz-query st {"cmd" "statusz" "peer" "ns2" "relay_url" "https://ns1.bitecho.org"} {}) {})
+          ;; 2. No --peer, --relay-url https://ns3.bitecho.org/relay/v1 -> resolves to ns3
+          n-url (light-core/resolve-statusz-target-node
+                 st (light-core/prepare-statusz-query st {"cmd" "statusz" "relay_url" "https://ns3.bitecho.org/relay/v1"} {}) {})
+          ;; 3. No --peer, apex URL https://bitecho.org -> prefers infra ns1 ahead of node1
+          n-apex (light-core/resolve-statusz-target-node
+                  st (light-core/prepare-statusz-query st {"cmd" "statusz" "relay_url" "https://bitecho.org"} {}) {})
+          ;; 4. Explicit unknown --peer -> returns nil (never silently substitutes another peer)
+          n-unknown (light-core/resolve-statusz-target-node
+                     st (light-core/prepare-statusz-query st {"cmd" "statusz" "peer" "ns9" "relay_url" "https://ns1.bitecho.org"} {}) {})]
+      (is (map? n-peer))
+      (is (not (map-entry? n-peer)))
+      (is (= "ns2" (:node-id n-peer)))
+      (is (= "10.0.0.2" (:ip n-peer)))
+      (is (map? n-url))
+      (is (= "ns3" (:node-id n-url)))
+      (is (= "10.0.0.3" (:ip n-url)))
+      (is (map? n-apex))
+      (is (= "ns1" (:node-id n-apex)))
+      (is (nil? n-unknown)))))
+
+(deftest test-node-and-jvm-shells-wire-handle-statusz
+  (testing "node_main.cljs and shell/light_node.clj wire :handle-statusz!, query-validator-statusz!, and resolve-statusz-target-node"
+    (let [node-src (slurp "src/bitecho/node_main.cljs")
+          jvm-src (slurp "src/bitecho/shell/light_node.clj")
+          shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")]
+      (is (str/includes? node-src "query-validator-statusz!"))
+      (is (str/includes? node-src "resolve-statusz-target-node"))
+      (is (str/includes? node-src ":handle-statusz!"))
+      (is (str/includes? jvm-src "handle-jvm-statusz!"))
+      (is (str/includes? jvm-src "resolve-statusz-target-node"))
+      (is (str/includes? jvm-src ":handle-statusz!"))
+      (is (str/includes? shared-src ":statusz-verb?"))
+      (is (str/includes? shared-src ":handle-statusz!")))))
