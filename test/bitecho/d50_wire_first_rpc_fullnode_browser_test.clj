@@ -252,4 +252,106 @@
       (is (str/includes? browser-src ":rpc-res")
           "browser_main.cljs must handle incoming :rpc-res frames on WebRTC DataChannels")
       (is (str/includes? browser-src "\"queryStatusz\"")
-          "browser_main.cljs must export queryStatusz on BitechoLightNode"))))
+          "browser_main.cljs must export queryStatusz on BitechoLightNode")
+      (is (str/includes? browser-src "browser/record-statusz-fallback-diagnostic")
+          "browser_main.cljs query-statusz! must record fallback counter and last_statusz_fallback via pure helper")
+      (is (str/includes? browser-src "browser/format-statusz-result")
+          "browser_main.cljs query-statusz! must format wire/http results and fallback_cause via pure helper"))))
+
+;; =============================================================================
+;; 6. Generative `record-statusz-fallback-diagnostic` & `format-statusz-result`
+;; =============================================================================
+
+(def ^:private gen-fallback-cause
+  (gen/elements [:target-peer-not-open :wire-rpc-failed :rpc-timeout "wire-rpc-failed" "target-peer-not-open"]))
+
+(deftest record-statusz-fallback-diagnostic-generative-test
+  (testing "nil diagnose leaves diagnostics untouched (zero false fallback alarms)"
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [init-cnt (gen/choose 0 50)]
+                             (let [diags {:statusz-http-fallback init-cnt}
+                                   out (browser/record-statusz-fallback-diagnostic diags nil)]
+                               (= diags out))))]
+      (is (:pass? res) (pr-str res))))
+
+  (testing "any statusz fallback diagnose increments counter AND preserves last_statusz_fallback cause + target_peer_id"
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [init-cnt (gen/choose 0 50)
+                              cause gen-fallback-cause
+                              target (gen/one-of [(gen/return nil) gen-peer-id])]
+                             (let [diag (cond-> {:effect :diagnose
+                                                 :type :diagnose
+                                                 :reason :statusz-http-fallback
+                                                 :cause cause}
+                                          (some? target) (assoc :target-peer-id target))
+                                   out (browser/record-statusz-fallback-diagnostic
+                                        {:statusz-http-fallback init-cnt}
+                                        diag)
+                                   expected-cause (if (keyword? cause) (name cause) (str cause))]
+                               (and (= (inc init-cnt) (:statusz-http-fallback out))
+                                    (= expected-cause (get-in out [:last_statusz_fallback :cause]))
+                                    (= target (get-in out [:last_statusz_fallback :target_peer_id]))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest format-statusz-result-generative-test
+  (testing "wire and explicit relay-only http results omit fallback_cause and set fallback false"
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [transport (gen/elements ["wire" "http"])
+                              epoch (gen/choose 1 1000000)]
+                             (let [out (browser/format-statusz-result {:epoch epoch} transport nil)]
+                               (and (true? (:ok out))
+                                    (= transport (:transport out))
+                                    (false? (:fallback out))
+                                    (not (contains? out :fallback_cause))))))]
+      (is (:pass? res) (pr-str res))))
+
+  (testing "HTTP fallback results attach fallback true and canonical fallback_cause on BOTH no-open-peer and wire-failed paths"
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [open-peers gen-open-peers
+                              target gen-peer-id
+                              wire-failed? gen/boolean
+                              epoch (gen/choose 1 1000000)]
+                             (let [decision (browser/choose-statusz-transport
+                                             {:open-peers open-peers
+                                              :target-peer-id target
+                                              :relay-only? false
+                                              :wire-failed? wire-failed?})]
+                               (if (= :wire (:transport decision))
+                                 true
+                                 (let [diag (:diagnose decision)
+                                       ok-out (browser/format-statusz-result {:epoch epoch} "http" diag)
+                                       err-out (browser/format-statusz-result {:ok false :error "HTTP 503"} "http" diag)
+                                       expected-cause (if wire-failed? "wire-rpc-failed" "target-peer-not-open")]
+                                   (and (true? (:ok ok-out))
+                                        (= "http" (:transport ok-out))
+                                        (true? (:fallback ok-out))
+                                        (= expected-cause (:fallback_cause ok-out))
+                                        (= target (:target_peer_id ok-out))
+                                        (false? (:ok err-out))
+                                        (= "http" (:transport err-out))
+                                        (true? (:fallback err-out))
+                                        (= expected-cause (:fallback_cause err-out))
+                                        (= "HTTP 503" (:error err-out))))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest statusz-fallback-persistence-allowlist-test
+  (testing "M1: allowed-persistence-key? and sanitize-state-for-persistence preserve statusz fallback diagnostics for getState()"
+    (doseq [k [:statusz-http-fallback :chain-state-http-fallback
+               :last_statusz_fallback :target_peer_id :cause]]
+      (is (true? (browser/allowed-persistence-key? k))
+          (str "expected allowed-persistence-key? true for " k)))
+    (let [diags (browser/record-statusz-fallback-diagnostic
+                 {:statusz-http-fallback 2}
+                 {:effect :diagnose
+                  :type :diagnose
+                  :reason :statusz-http-fallback
+                  :cause :target-peer-not-open
+                  :target-peer-id "ns2"})
+          sanitized (browser/sanitize-state-for-persistence {:light-state {:diagnostics diags}})]
+      (is (= 3 (get-in sanitized [:light-state :diagnostics :statusz-http-fallback])))
+      (is (= {:cause "target-peer-not-open" :target_peer_id "ns2"}
+             (get-in sanitized [:light-state :diagnostics :last_statusz_fallback]))))))

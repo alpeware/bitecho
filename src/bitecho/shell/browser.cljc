@@ -993,7 +993,10 @@
     "keystore-security-tier" "backup-seq" "backup-last-cid" "backup-path"
     "petname-tombstones" "artifact-tombstones" "session-high-water"
     "quarantined?" "quarantine-reason"
-    "session-rollback-quarantined" "session-quarantined" "backup-publish-failed"})
+    "session-rollback-quarantined" "session-quarantined" "backup-publish-failed"
+    ;; Wire-first RPC fallback diagnostics (preserved in getState() & getStatus())
+    "statusz-http-fallback" "chain-state-http-fallback"
+    "last-statusz-fallback" "target-peer-id" "cause"})
 
 (def ^:private allowed-persistence-keys-compact
   (into #{} (map #(str/replace % #"[-?]" "") allowed-persistence-keys)))
@@ -2457,6 +2460,56 @@
                           :reason :statusz-http-fallback
                           :cause (or cause (if wire-failed? :wire-rpc-failed :target-peer-not-open))}
                    (some? target) (assoc :target-peer-id target))})))
+
+(defn- normalize-statusz-cause
+  [cause]
+  (cond
+    (keyword? cause) (name cause)
+    (some? cause) (str cause)
+    :else "unknown"))
+
+(defn record-statusz-fallback-diagnostic
+  "Pure Sans-IO reducer recording a `:statusz` HTTP fallback `:diagnose` event into
+   `[:light-state :diagnostics]`:
+   - When `diag` is nil (wire success or explicit `:relay-only?`), returns `diagnostics` unchanged.
+   - Otherwise increments `(:reason diag)` and preserves `:last_statusz_fallback`
+     (`{:cause <string> :target_peer_id <string|nil>}`) alongside the counter."
+  [diagnostics diag]
+  (let [diags (or diagnostics {})]
+    (if (map? diag)
+      (let [reason (or (:reason diag) :statusz-http-fallback)
+            cause-str (normalize-statusz-cause (:cause diag))
+            target (:target-peer-id diag)]
+        (-> diags
+            (update reason (fnil inc 0))
+            (assoc :last_statusz_fallback
+                   {:cause cause-str
+                    :target_peer_id (when (some? target) (str target))})))
+      diags)))
+
+(defn format-statusz-result
+  "Pure Sans-IO formatter for `query-statusz!` results across wire, explicit HTTP,
+   and HTTP-fallback outcomes:
+   - Preserves `:ok` if already present in `payload`, defaulting to `true`.
+   - Always sets `:transport` (`\"wire\"` or `\"http\"`) and `:fallback` (`true`/`false`).
+   - When `diag` is non-nil (HTTP fallback on either `:target-peer-not-open` or `:wire-rpc-failed`),
+     attaches `:fallback_cause` (canonical string) and `:target_peer_id` (when known)."
+  [payload transport diag]
+  (let [base (if (map? payload) payload {})
+        ok-val (if (contains? base :ok) (boolean (:ok base)) true)
+        tr-str (if (keyword? transport) (name transport) (str transport))]
+    (if (map? diag)
+      (cond-> (assoc base
+                     :ok ok-val
+                     :transport tr-str
+                     :fallback true
+                     :fallback_cause (normalize-statusz-cause (:cause diag)))
+        (some? (:target-peer-id diag))
+        (assoc :target_peer_id (str (:target-peer-id diag))))
+      (assoc base
+             :ok ok-val
+             :transport tr-str
+             :fallback false))))
 
 (defn build-chain-state-rpc-req
   "Constructs a canonical `:rpc-req` frame for `:chain-state`."

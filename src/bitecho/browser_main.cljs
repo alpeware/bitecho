@@ -3379,7 +3379,8 @@
             record-diag!
             (fn [diag]
               (when (and diag node-atom @node-atom)
-                (swap! node-atom update-in [:light-state :diagnostics (:reason diag)] (fnil inc 0))))
+                (swap! node-atom update-in [:light-state :diagnostics]
+                       browser/record-statusz-fallback-diagnostic diag)))
             do-http!
             (fn [diag]
               (record-diag! diag)
@@ -3390,9 +3391,12 @@
                              (js/Promise.reject (js/Error. (str "HTTP " (.-status res)))))))
                   (.then (fn [data]
                            (let [m (js->clj data :keywordize-keys true)]
-                             (resolve (clj->js (assoc m :ok true :transport "http"))))))
+                             (resolve (clj->js (browser/format-statusz-result m "http" diag))))))
                   (.catch (fn [err]
-                            (resolve (clj->js {:ok false :transport "http" :error (.-message err)}))))))
+                            (resolve (clj->js (browser/format-statusz-result
+                                               {:ok false :error (.-message err)}
+                                               "http"
+                                               diag)))))))
             open-peers (open-mesh-peer-ids node-atom)
             decision (browser/choose-statusz-transport
                       {:open-peers open-peers
@@ -3405,7 +3409,7 @@
             (-> (send-wire-rpc! node-atom (:peer-id decision) rpc-req (or (:timeout-ms opts-map) (:timeoutMs opts-map) 4000))
                 (.then (fn [wres]
                          (if (and (:ok wres) (map? (:data wres)))
-                           (resolve (clj->js (assoc (:data wres) :ok true :transport "wire")))
+                           (resolve (clj->js (browser/format-statusz-result (:data wres) "wire" nil)))
                            (let [fb (browser/choose-statusz-transport
                                      {:open-peers open-peers
                                       :target-peer-id target-peer
