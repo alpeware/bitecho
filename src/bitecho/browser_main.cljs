@@ -781,62 +781,77 @@
                                          :relay-url r-url
                                          :error (str err-msg)
                                          :timestamp-ms (.now js/Date)})))
+               poll-gate-atom (atom nil)
                poll-tick!
                (fn poll-tick! []
-                 (when (and @node-atom
-                            (not= :secondary (get-in @node-atom [:instance-lock :role]))
-                            (compare-and-set! polling? false true))
-                   (let [st (:light-state @node-atom)
-                         pk-hex (or (:pubkey st) pubkey-hex)
-                         privkey (:private-key (:keypair @node-atom))
-                         r-url (current-relay-url)]
-                     (if-not privkey
-                       (reset! polling? false)
-                       (-> (poll-relay-envelopes!
-                            r-url pk-hex privkey
-                            {:since-seq @since-mseq
-                             :since-broadcast-seq @since-bseq
-                             :subnets (vec (sort (light-core/effective-subscribed-subnets st)))
-                             :timeout-ms 2000})
-                           (.then (fn [poll-res]
-                                    (try
-                                      (if (false? (:ok poll-res))
-                                        (record-poll-failure! r-url (or (:error poll-res) "relay-poll-failed"))
-                                        (let [msgs (or (:messages poll-res) [])
-                                              bcasts (or (:broadcasts poll-res) [])
-                                              all-items (concat msgs bcasts)]
-                                          (when (seq msgs)
-                                            (let [last-m (last msgs)
-                                                  mseq (or (:relay_seq last-m) (:relay-seq last-m))]
-                                              (when mseq (reset! since-mseq (long mseq)))))
-                                          (when (seq bcasts)
-                                            (let [last-b (last bcasts)
-                                                  bseq (or (:broadcast_seq last-b) (:broadcast-seq last-b))]
-                                              (when bseq (reset! since-bseq (long bseq)))))
-                                          (swap! node-atom (fn [n]
-                                                             (-> n
-                                                                 (assoc-in [:light-state :relay-since-seq] @since-mseq)
-                                                                 (assoc-in [:light-state :relay-since-broadcast-seq] @since-bseq))))
-                                          (when (or (seq msgs) (seq bcasts))
-                                            (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
-                                            (when (exists? js/localStorage)
-                                              (try
-                                                (.setItem js/localStorage "relay-since-seq" (str @since-mseq))
-                                                (.setItem js/localStorage "relay-since-broadcast-seq" (str @since-bseq))
-                                                (catch :default _ nil))))
-                                          (doseq [item all-items]
-                                            (let [env-raw (or (:envelope_hex item) (:envelope item))
-                                                  wire-bytes (when env-raw
-                                                               (try (basalt/hex->bytes (str env-raw)) (catch :default _ nil)))]
-                                              (when wire-bytes
-                                                (handle-inbound-wire-envelope! node-atom wire-bytes))))
-                                          (when (or (seq msgs) (seq bcasts))
-                                            (ack-relay-envelopes! r-url pk-hex privkey @since-mseq {:ack-broadcast-seq @since-bseq}))))
-                                      (finally
-                                        (reset! polling? false)))))
-                           (.catch (fn [err]
-                                     (record-poll-failure! r-url (or (when err (.-message err)) err "poll-exception"))
-                                     (reset! polling? false))))))))]
+                 (when-let [cur-node @node-atom]
+                   (let [mesh-diag (browser/summarize-mesh-diagnostics (:mesh-conns cur-node))
+                         gate-res (browser/should-poll-http-relay?
+                                   @poll-gate-atom
+                                   {:conn-phase (get-in cur-node [:conn :phase])
+                                    :open-mesh-peers (count (:open-peers mesh-diag))
+                                    :instance-role (get-in cur-node [:instance-lock :role])})]
+                     (reset! poll-gate-atom (:next-state gate-res))
+                     (when-let [diag (:diagnose gate-res)]
+                       (swap! node-atom update-in [:light-state :diagnostics :webrtc-to-http-fallback] (fnil inc 0))
+                       (emit-browser-event! node-atom
+                                            (assoc diag
+                                                   :type "diagnose"
+                                                   :kind :webrtc-to-http-fallback
+                                                   :timestamp-ms (.now js/Date))))
+                     (when (and (:poll? gate-res)
+                                (compare-and-set! polling? false true))
+                       (let [st (:light-state cur-node)
+                             pk-hex (or (:pubkey st) pubkey-hex)
+                             privkey (:private-key (:keypair cur-node))
+                             r-url (current-relay-url)]
+                         (if-not privkey
+                           (reset! polling? false)
+                           (-> (poll-relay-envelopes!
+                                r-url pk-hex privkey
+                                {:since-seq @since-mseq
+                                 :since-broadcast-seq @since-bseq
+                                 :subnets (vec (sort (light-core/effective-subscribed-subnets st)))
+                                 :timeout-ms 2000})
+                               (.then (fn [poll-res]
+                                        (try
+                                          (if (false? (:ok poll-res))
+                                            (record-poll-failure! r-url (or (:error poll-res) "relay-poll-failed"))
+                                            (let [msgs (or (:messages poll-res) [])
+                                                  bcasts (or (:broadcasts poll-res) [])
+                                                  all-items (concat msgs bcasts)]
+                                              (when (seq msgs)
+                                                (let [last-m (last msgs)
+                                                      mseq (or (:relay_seq last-m) (:relay-seq last-m))]
+                                                  (when mseq (reset! since-mseq (long mseq)))))
+                                              (when (seq bcasts)
+                                                (let [last-b (last bcasts)
+                                                      bseq (or (:broadcast_seq last-b) (:broadcast-seq last-b))]
+                                                  (when bseq (reset! since-bseq (long bseq)))))
+                                              (swap! node-atom (fn [n]
+                                                                 (-> n
+                                                                     (assoc-in [:light-state :relay-since-seq] @since-mseq)
+                                                                     (assoc-in [:light-state :relay-since-broadcast-seq] @since-bseq))))
+                                              (when (or (seq msgs) (seq bcasts))
+                                                (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                                                (when (exists? js/localStorage)
+                                                  (try
+                                                    (.setItem js/localStorage "relay-since-seq" (str @since-mseq))
+                                                    (.setItem js/localStorage "relay-since-broadcast-seq" (str @since-bseq))
+                                                    (catch :default _ nil))))
+                                              (doseq [item all-items]
+                                                (let [env-raw (or (:envelope_hex item) (:envelope item))
+                                                      wire-bytes (when env-raw
+                                                                   (try (basalt/hex->bytes (str env-raw)) (catch :default _ nil)))]
+                                                  (when wire-bytes
+                                                    (handle-inbound-wire-envelope! node-atom wire-bytes))))
+                                              (when (or (seq msgs) (seq bcasts))
+                                                (ack-relay-envelopes! r-url pk-hex privkey @since-mseq {:ack-broadcast-seq @since-bseq}))))
+                                          (finally
+                                            (reset! polling? false)))))
+                               (.catch (fn [err]
+                                         (record-poll-failure! r-url (or (when err (.-message err)) err "poll-exception"))
+                                         (reset! polling? false))))))))))]
            (poll-tick!)
            (let [t (js/setInterval poll-tick! 1000)]
              (when (and t (fn? (aget t "unref")))

@@ -2306,9 +2306,48 @@
       (first (last open-candidates)))))
 
 (defn should-poll-http-relay?
-  "RED stub for browser single-transport gate (WebRTC preferred -> HTTP fallback)."
-  [_poll-state _ctx]
-  {:poll? true :reason :unimplemented :next-state {} :diagnose nil})
+  "Pure Sans-IO single-transport gate (WebRTC preferred -> HTTP relay fallback):
+   Returns `{:poll? boolean :reason keyword :next-state map :diagnose map-or-nil}`.
+   - Never polls when `instance-role` is `:secondary`.
+   - WebRTC is considered open when `(= :open conn-phase)` OR `(pos? (long (or open-mesh-peers 0)))`.
+   - When WebRTC is open: allows at most ONE initial boot catch-up poll (`:boot-catchup-done? false`)
+     so offline relay messages are drained once, then pauses HTTP polling completely.
+   - When WebRTC is NOT open: enables HTTP relay fallback polling, emitting a counted
+     `:diagnose` `:webrtc-to-http-fallback` when transitioning out of an open WebRTC state."
+  [poll-state {:keys [conn-phase open-mesh-peers instance-role]}]
+  (let [st (or poll-state {:boot-catchup-done? false :last-webrtc-open? false :paused-ticks 0})
+        webrtc-open? (or (= :open conn-phase) (pos? (long (or open-mesh-peers 0))))]
+    (cond
+      (= :secondary instance-role)
+      {:poll? false
+       :reason :secondary-tab
+       :next-state (assoc st :last-webrtc-open? webrtc-open?)
+       :diagnose nil}
+
+      (and webrtc-open? (:boot-catchup-done? st))
+      {:poll? false
+       :reason :webrtc-primary-active
+       :next-state (-> st
+                       (assoc :last-webrtc-open? true)
+                       (update :paused-ticks (fnil inc 0)))
+       :diagnose nil}
+
+      webrtc-open?
+      {:poll? true
+       :reason :initial-boot-catchup
+       :next-state (assoc st :boot-catchup-done? true :last-webrtc-open? true)
+       :diagnose nil}
+
+      :else
+      {:poll? true
+       :reason :http-relay-fallback
+       :next-state (assoc st :boot-catchup-done? true :last-webrtc-open? false)
+       :diagnose (when (:last-webrtc-open? st)
+                   {:effect :diagnose
+                    :type :diagnose
+                    :reason :webrtc-to-http-fallback
+                    :from-phase :open
+                    :to-phase conn-phase})})))
 
 
 
