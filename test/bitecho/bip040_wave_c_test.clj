@@ -287,4 +287,14 @@
         (is (some #(= "--seed-genesis-policy" (:flag %)) flags/flag-registry)
             "--seed-genesis-policy must be registered in config/flags flag-registry")
         (is (some #{"--seed-genesis-policy"} cli/known-command-flags)
-            "--seed-genesis-policy must be registered in light_node/cli known-command-flags")))))
+            "--seed-genesis-policy must be registered in light_node/cli known-command-flags")))
+    (testing "Wave C live hotfix: full_node_main hydrates cold subnet/policy blob before submit-subnet-event! and allows relay poll CORS headers"
+      (let [fn-src (slurp "src/bitecho/full_node_main.cljs")]
+        (is (str/includes? fn-src "(= \"subnet/policy\" (:pointer/path ptr))")
+            "POST /artifact/v1/pointer must detect subnet/policy pointers and hydrate their cold disk blob via resolve-cid-blob-async! before submit-subnet-event!")
+        (is (str/includes? fn-src "X-Bitecho-Since-Seq")
+            "full_node_main.cljs Access-Control-Allow-Headers must include X-Bitecho-Since-Seq for browser /relay/v1/poll")
+        (is (str/includes? fn-src "X-Bitecho-Since-Broadcast-Seq")
+            "full_node_main.cljs Access-Control-Allow-Headers must include X-Bitecho-Since-Broadcast-Seq for browser /relay/v1/poll")
+        (is (str/includes? fn-src "X-Bitecho-Wait-Ms")
+            "full_node_main.cljs Access-Control-Allow-Headers must include X-Bitecho-Wait-Ms for browser /relay/v1/poll")))))
