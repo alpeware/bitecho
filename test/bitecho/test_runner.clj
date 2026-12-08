@@ -118,6 +118,7 @@
             [bitecho.shell.persistence-test]
             [bitecho.sieve.core-test]
             [bitecho.sim.vopr-test]
+            [bitecho.smtp-starttls-test]
             [bitecho.state-machine-fuzz-test]
             [bitecho.state-machine-portability-test]
             [bitecho.state-machine-test]
