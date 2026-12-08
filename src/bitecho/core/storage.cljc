@@ -486,64 +486,163 @@
     :model/weights
     :network/turn-relay
     :network/gateway
+    :network/transport
     :governance/bounty})
 
+(def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
+
+(defn- normalize-cap-spki-hex
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    (let [h (str/lower-case (str/trim s))]
+      (cond
+        (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) h
+        (= 64 (count h)) (str ed25519-spki-prefix-hex h)
+        :else h))))
+
+(defn- extract-capability-path-pk
+  "Extracts `<node-pk>` from `capability/<node-pk>/<cap-id>` or `subnet/<sid>/capability/<node-pk>/<cap-id>`."
+  [path]
+  (when (string? path)
+    (let [parts (str/split path #"/")]
+      (cond
+        (and (= 3 (count parts)) (= "capability" (first parts)))
+        (second parts)
+
+        (and (>= (count parts) 5) (= "subnet" (first parts)) (= "capability" (nth parts (- (count parts) 3))))
+        (nth parts (- (count parts) 2))
+
+        :else nil))))
+
 (defn pack-capability-descriptor
-  "Creates a canonical capability descriptor Blob and signed Pointer."
+  "Creates a canonical capability descriptor Blob and signed Pointer.
+   BIP-042 §2.1: actively enforces `supported-capability-types` membership."
   [{:keys [privkey pubkey subnet-id capability-id capability-type price-echo burn-floor metadata seq leader-term target-cid path]}]
-  (let [sub-id (str (or subnet-id "global"))
-        cap-id (str capability-id)
-        pubkey-str (str pubkey)
-        cap-path (or path
-                     (if (and subnet-id (not= subnet-id "global"))
-                       (str "subnet/" subnet-id "/capability/" pubkey-str "/" cap-id)
-                       (str "capability/" pubkey-str "/" cap-id)))
-        seq-num (long (or seq 1))
-        term-num (long (or leader-term 1))
-        cap-map {:capability/id cap-id
-                 :capability/type capability-type
-                 :capability/provider pubkey-str
-                 :capability/subnet sub-id
-                 :capability/price-echo (long (or price-echo 0))
-                 :capability/burn-floor (long (or burn-floor 0))
-                 :capability/target-cid target-cid
-                 :capability/metadata (or metadata {})}
-        blob (data/make-blob (fressian/encode-canonical cap-map) "application/x-bitecho-capability")
-        ptr-template {:pointer/subnet sub-id
-                      :pointer/path cap-path
-                      :pointer/authority pubkey-str
-                      :pointer/seq seq-num
-                      :pointer/leader-term term-num
-                      :pointer/target (:blob/cid blob)
-                      :pointer/proof {:proof/type :self}}
-        pointer (data/sign-pointer privkey ptr-template)]
-    {:ok? true
-     :blob blob
-     :pointer pointer
-     :cid (:blob/cid blob)
-     :path cap-path
-     :subnet-id sub-id
-     :seq seq-num}))
+  (if-not (contains? supported-capability-types capability-type)
+    {:ok? false
+     :error :unsupported-capability-type
+     :diagnose {:effect :diagnose
+                :type :diagnose
+                :reason :unsupported-capability-type
+                :capability-type capability-type}}
+    (let [sub-id (str (or subnet-id "global"))
+          cap-id (str (or capability-id (when (= :network/transport capability-type) "transport")))
+          pubkey-str (str pubkey)
+          cap-path (or path
+                       (if (= :network/transport capability-type)
+                         (str "capability/" pubkey-str "/transport")
+                         (if (and subnet-id (not= subnet-id "global"))
+                           (str "subnet/" subnet-id "/capability/" pubkey-str "/" cap-id)
+                           (str "capability/" pubkey-str "/" cap-id))))
+          seq-num (long (or seq 1))
+          term-num (long (or leader-term 1))
+          cap-map {:capability/id cap-id
+                   :capability/type capability-type
+                   :capability/provider pubkey-str
+                   :capability/subnet sub-id
+                   :capability/price-echo (long (or price-echo 0))
+                   :capability/burn-floor (long (or burn-floor 0))
+                   :capability/target-cid target-cid
+                   :capability/metadata (or metadata {})}
+          blob (data/make-blob (fressian/encode-canonical cap-map) "application/x-bitecho-capability")
+          ptr-template {:pointer/subnet sub-id
+                        :pointer/path cap-path
+                        :pointer/authority pubkey-str
+                        :pointer/seq seq-num
+                        :pointer/leader-term term-num
+                        :pointer/target (:blob/cid blob)
+                        :pointer/proof {:proof/type :self}}
+          pointer (data/sign-pointer privkey ptr-template)]
+      {:ok? true
+       :blob blob
+       :pointer pointer
+       :cid (:blob/cid blob)
+       :path cap-path
+       :subnet-id sub-id
+       :seq seq-num})))
 
 (defn unpack-capability-descriptor
-  "Verifies Blob and Pointer, checks anti-rollback, and decodes capability descriptor."
-  [{:keys [blob pointer min-expected-seq]}]
+  "Verifies Blob and Pointer, checks anti-rollback, active `supported-capability-types`,
+   3-way authority/path/provider binding (`expected-path`), same-seq equivocation (`hwm-entry`),
+   and transport expiry + clock-skew tolerance (`120000 ms` default)."
+  [{:keys [blob pointer min-expected-seq expected-path hwm-entry now-ms skew-tolerance-ms]
+    :or {skew-tolerance-ms 120000}}]
   (cond
     (not (data/verify-blob blob))
-    {:ok? false :error :invalid-blob-cid}
+    {:ok? false :error :invalid-blob-cid
+     :diagnose {:effect :diagnose :type :diagnose :reason :invalid-blob-cid}}
 
     (not (:ok? (data/verify-pointer pointer)))
-    {:ok? false :error :invalid-pointer-signature}
+    {:ok? false :error :invalid-pointer-signature
+     :diagnose {:effect :diagnose :type :diagnose :reason :invalid-pointer-signature}}
 
     (not= (:pointer/target pointer) (:blob/cid blob))
-    {:ok? false :error :pointer-target-mismatch}
+    {:ok? false :error :pointer-target-mismatch
+     :diagnose {:effect :diagnose :type :diagnose :reason :pointer-target-mismatch}}
 
     (< (long (:pointer/seq pointer 0)) (long (or min-expected-seq 0)))
-    {:ok? false :error :stale-pointer-rollback}
+    {:ok? false :error :stale-pointer-rollback
+     :diagnose {:effect :diagnose :type :diagnose :reason :stale-pointer-rollback
+                :seq (:pointer/seq pointer) :min-expected-seq min-expected-seq}}
+
+    (and (map? hwm-entry)
+         (integer? (:seq hwm-entry))
+         (= (long (:pointer/seq pointer 0)) (long (:seq hwm-entry)))
+         (some? (:cid hwm-entry))
+         (not= (:blob/cid blob) (:cid hwm-entry)))
+    {:ok? false :error :capability-equivocation
+     :diagnose {:effect :diagnose :type :diagnose :reason :capability-equivocation
+                :seq (:pointer/seq pointer)
+                :expected-cid (:cid hwm-entry)
+                :incoming-cid (:blob/cid blob)}}
 
     :else
-    (let [decoded (fressian/decode-canonical (:blob/bytes blob))]
-      {:ok? true
-       :capability decoded
-       :cid (:blob/cid blob)
-       :seq (:pointer/seq pointer)})))
+    (let [decoded (fressian/decode-canonical (:blob/bytes blob))
+          cap-type (:capability/type decoded)
+          ptr-path (:pointer/path pointer)
+          path-pk (extract-capability-path-pk (or expected-path ptr-path))
+          norm-auth (normalize-cap-spki-hex (:pointer/authority pointer))
+          norm-path-pk (normalize-cap-spki-hex path-pk)
+          norm-prov (normalize-cap-spki-hex (:capability/provider decoded))
+          transports (get-in decoded [:capability/metadata :transports])
+          expired-transport? (and (= :network/transport cap-type)
+                                  (integer? now-ms)
+                                  (seq transports)
+                                  (every? (fn [t]
+                                            (let [exp (:expires t)]
+                                              (and (integer? exp)
+                                                   (> (long now-ms) (+ (long exp) (long skew-tolerance-ms))))))
+                                          transports))]
+      (cond
+        (not (contains? supported-capability-types cap-type))
+        {:ok? false :error :unsupported-capability-type
+         :diagnose {:effect :diagnose :type :diagnose :reason :unsupported-capability-type
+                    :capability-type cap-type}}
+
+        (and (some? expected-path) (not= expected-path ptr-path))
+        {:ok? false :error :capability-authority-mismatch
+         :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
+                    :expected-path expected-path :pointer-path ptr-path}}
+
+        (and (some? norm-path-pk)
+             (or (not= norm-auth norm-path-pk)
+                 (not= norm-auth norm-prov)))
+        {:ok? false :error :capability-authority-mismatch
+         :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
+                    :authority norm-auth :path-pk norm-path-pk :provider norm-prov}}
+
+        (and (some? expected-path) (nil? norm-path-pk))
+        {:ok? false :error :capability-authority-mismatch
+         :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
+                    :expected-path expected-path :pointer-path ptr-path}}
+
+        expired-transport?
+        {:ok? false :error :expired-transport-descriptor
+         :diagnose {:effect :diagnose :type :diagnose :reason :expired-transport-descriptor
+                    :path ptr-path :now-ms now-ms :skew-tolerance-ms skew-tolerance-ms}}
+
+        :else
+        {:ok? true
+         :capability decoded
+         :cid (:blob/cid blob)
+         :seq (:pointer/seq pointer)}))))

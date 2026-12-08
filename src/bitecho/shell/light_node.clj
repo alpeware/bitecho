@@ -11,6 +11,7 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.defense.core :as defense]
@@ -1880,6 +1881,42 @@
      (execute-conn-effects! @effects-ref opts)
      @conn-atom)))
 
+(defn load-transport-floor!
+  "BIP-042 §2.4: Loads persisted generation-tagged anti-rollback floor snapshot
+   (`transport-floor.edn`) into `conn-atom` via `:disco/floor-loaded` (never liveness)."
+  [conn-atom state-dir opts]
+  (let [gen (:generation @conn-atom 0)
+        f (when state-dir (io/file state-dir "transport-floor.edn"))
+        snap (when (and f (.exists f))
+               (try (edn/read-string (slurp f))
+                    (catch Exception _ {:corrupt true})))]
+    (apply-conn-event! conn-atom
+                       (if (some? snap)
+                         {:type :disco/floor-loaded :generation gen :snapshot snap}
+                         {:type :disco/floor-loaded :generation gen :cold? true})
+                       opts)))
+
+(defn save-transport-floor!
+  "BIP-042 §2.4: Persists ONLY the generation-tagged anti-rollback floor snapshot
+   (`disco/build-floor-snapshot`) to `transport-floor.edn`."
+  [conn-atom state-dir]
+  (when state-dir
+    (let [conn @conn-atom
+          snap (disco/build-floor-snapshot (:disco conn) (:generation conn 0))
+          f (io/file state-dir "transport-floor.edn")]
+      (try
+        (.mkdirs (.getParentFile f))
+        (spit f (pr-str snap))
+        {:ok? true :path (.getPath f)}
+        (catch Exception e {:ok? false :error (.getMessage e)})))))
+
+(defn select-jvm-transports
+  "BIP-042 §2.4: Selects peer transports for the JVM runtime via pure `disco/select-transports`."
+  [conn-atom peer-pk opts]
+  (let [{:keys [transports effects]} (disco/select-transports (:disco @conn-atom) peer-pk :jvm)]
+    (execute-conn-effects! effects opts)
+    transports))
+
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
   [conn]
@@ -3415,6 +3452,7 @@
                  (light-rt/resolve-effective-relay-url opts bootstrap (infer-bootstrap-relay-url bootstrap opts))
                  opts))
             conn-atom (atom (init-conn-state))
+            _ (load-transport-floor! conn-atom state-dir nil)
             event-out (fn [ev] (emit-json-line! out-writer ev events-out))
             serve-cmd-lock (Object.)
             conn-opts-atom (atom nil)
@@ -3533,6 +3571,7 @@
                             (swap! state-atom update-in [:diagnostics :control-server-fatal] (fnil inc 0))
                             nil))
             cleanup! (fn []
+                       (save-transport-floor! conn-atom state-dir)
                        (ln-shared/cleanup-serve-resources!
                         {:daemon-running? daemon-running?
                          :release-lock! #(release-serve-lock! state-dir my-lock-pid my-lock-token)

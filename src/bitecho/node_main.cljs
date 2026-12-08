@@ -14,6 +14,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
+            [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.defense.core :as defense]
@@ -3162,6 +3163,41 @@
      (execute-conn-effects! effects opts)
      @conn-atom)))
 
+(defn load-transport-floor!
+  "BIP-042 §2.4: Loads persisted generation-tagged anti-rollback floor snapshot
+   (`transport-floor.edn`) into `conn-atom` via `:disco/floor-loaded` (never liveness)."
+  [conn-atom state-dir opts]
+  (let [gen (:generation @conn-atom 0)
+        floor-path (when state-dir (.join node-path state-dir "transport-floor.edn"))
+        snap (when (and floor-path (.existsSync node-fs floor-path))
+               (try (edn/read-string (.readFileSync node-fs floor-path "utf8"))
+                    (catch :default _ {:corrupt true})))]
+    (apply-conn-event! conn-atom
+                       (if (some? snap)
+                         {:type :disco/floor-loaded :generation gen :snapshot snap}
+                         {:type :disco/floor-loaded :generation gen :cold? true})
+                       opts)))
+
+(defn save-transport-floor!
+  "BIP-042 §2.4: Persists ONLY the generation-tagged anti-rollback floor snapshot
+   (`disco/build-floor-snapshot`) to `transport-floor.edn`."
+  [conn-atom state-dir]
+  (when state-dir
+    (let [conn @conn-atom
+          snap (disco/build-floor-snapshot (:disco conn) (:generation conn 0))
+          floor-path (.join node-path state-dir "transport-floor.edn")]
+      (try
+        (.writeFileSync node-fs floor-path (pr-str snap) "utf8")
+        {:ok? true :path floor-path}
+        (catch :default e {:ok? false :error (.-message e)})))))
+
+(defn select-node-transports
+  "BIP-042 §2.4: Selects peer transports for the Node.js runtime via pure `disco/select-transports`."
+  [conn-atom peer-pk opts]
+  (let [{:keys [transports effects]} (disco/select-transports (:disco @conn-atom) peer-pk :node)]
+    (execute-conn-effects! effects opts)
+    transports))
+
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
   [conn]
@@ -5566,6 +5602,7 @@
                                                 :polling? false :cmd-offset 0}})
                        _ (swap! runtime-atom assoc :state-root (ln-shared/init-light-state-root (:pubkey-hex identity) :light-node nil))
                        state-atom (cursor runtime-atom [:core])
+                       _ (load-transport-floor! (cursor runtime-atom [:conn]) state-dir nil)
                        _ (ln-shared/maybe-auto-restore-corrupt-state!
                           state-atom bootstrap opts
                           {:emit-stderr-diagnose! emit-stderr-diagnose!
@@ -5695,7 +5732,11 @@
                                               (save-light-state-barrier! state-file @state-atom)
                                               (js/Promise.resolve false))))
                                    (.catch (fn [_] nil))
-                                   (.then (fn [_] (stop-all!) (js/clearTimeout wd) (.exit js/process 0))))))))
+                                   (.then (fn [_]
+                                            (save-transport-floor! (cursor runtime-atom [:conn]) state-dir)
+                                            (stop-all!)
+                                            (js/clearTimeout wd)
+                                            (.exit js/process 0))))))))
                        _ (do (.on js/process "exit" (fn [_] (stop-all!)))
                              (.on js/process "beforeExit" (fn [_] (stop-all!)))
                              (.on js/process "SIGINT" graceful-shutdown!)

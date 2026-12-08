@@ -8304,84 +8304,94 @@
 
 (defn- exec-capability-publish
   [state effective-map privkey-bytes sub-id]
-  (let [burn-amt (max 0 (long (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
-        burn-chk (check-and-deduct-burn state burn-amt)]
-    (if-not (:ok? burn-chk)
-      {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
-      (let [st-after-burn (:state burn-chk)
-            subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id "global"))
-            cap-id (str (or (get effective-map "capability_id") (get effective-map "capability-id") (:capability-id effective-map) "default"))
-            raw-type (or (get effective-map "capability_type") (get effective-map "capability-type") (:capability-type effective-map) :storage/blob-pinning)
-            cap-type (cond
-                       (keyword? raw-type) raw-type
-                       (string? raw-type) (keyword (str/replace raw-type #"^:+" ""))
-                       :else :storage/blob-pinning)
-            price (long (or (get effective-map "price_echo") (get effective-map "price-echo") (:price-echo effective-map) 0))
-            burn (long (or (get effective-map "burn_floor") (get effective-map "burn-floor") (:burn-floor effective-map) 0))
-            meta-raw (or (get effective-map "metadata") (:metadata effective-map) {})
-            meta (if (some? meta-raw) (parse-structured-arg meta-raw) {})
-            target (or (get effective-map "target_cid") (get effective-map "target-cid") (:target-cid effective-map))
-            seq-num (long (or (get effective-map "seq") (:seq effective-map) 1))
-            pack-res (storage/pack-capability-descriptor {:privkey privkey-bytes
-                                                          :pubkey (:pubkey state)
-                                                          :subnet-id subnet
-                                                          :capability-id cap-id
-                                                          :capability-type cap-type
-                                                          :price-echo price
-                                                          :burn-floor burn
-                                                          :metadata meta
-                                                          :seq seq-num
-                                                          :target-cid target})
-            cid (:cid pack-res)
-            path (:path pack-res)
-            blob (:blob pack-res)
-            ptr (:pointer pack-res)
-            rep-payload {:protocol-version current-wire-version
-                         :wire-format current-wire-format
-                         :bitecho/type :capability-replicate
-                         :subnet-id subnet
-                         :path path
-                         :blob blob
-                         :pointer ptr
-                         :sender (:pubkey state)
-                         :epoch (or (:epoch state) 0)
-                         :timestamp (now-utc-ms)}
-            outer-sub (if (pos? burn-amt) "*" subnet)
-            rep-envelope (when privkey-bytes
-                           (let [gossip-env (build-gossip-envelope
-                                             (normalize-pubkey-hex (:pubkey state))
-                                             privkey-bytes
-                                             (freeze-payload rep-payload)
-                                             burn-amt
-                                             outer-sub)]
-                             (merge rep-payload gossip-env {:p2p-broadcast? true})))]
-        {:state (-> st-after-burn
-                    (assoc-in [:pointers [subnet path]] ptr)
-                    (assoc-in [:blobs cid] blob)
-                    (assoc-in [:capabilities [subnet path]] ptr)
-                    (assoc-in [:capability-blobs cid] blob)
-                    (sync-read-index-capability st-after-burn subnet path ptr blob))
-         :response {"ok" true
-                    "capability_id" cap-id
-                    "capability_type" (if (keyword? cap-type) (subs (str cap-type) 1) (str cap-type))
-                    "price_echo" price
-                    "burn_floor" burn
-                    "burn" burn-amt
-                    "subnet_id" subnet
-                    "path" path
-                    "cid" cid
-                    "seq" seq-num
-                    "blob" blob
-                    "pointer" ptr}
-         :effects (cond-> [{:effect :http/replicate-pointer
-                            :verb "capability-publish"
-                            :subnet-id subnet
-                            :path path
-                            :cid cid}]
-                    rep-envelope (conj {:effect :net/send-envelopes
-                                        :envelopes [rep-envelope]}))
-         :net-envelopes (if rep-envelope [rep-envelope] [])
-         :stdout-events []}))))
+  (let [raw-type (or (get effective-map "capability_type") (get effective-map "capability-type") (:capability-type effective-map) :storage/blob-pinning)
+        cap-type (cond
+                   (keyword? raw-type) raw-type
+                   (string? raw-type) (keyword (str/replace raw-type #"^:+" ""))
+                   :else :storage/blob-pinning)]
+    (if-not (contains? storage/supported-capability-types cap-type)
+      {:state (update-in state [:diagnostics :unsupported-capability-type] (fnil inc 0))
+       :response {"ok" false "error" "unsupported-capability-type"}
+       :net-envelopes []
+       :stdout-events [{:event "diagnose" :reason "unsupported-capability-type" :capability_type (str cap-type)}]}
+      (let [burn-amt (max 0 (long (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
+            burn-chk (check-and-deduct-burn state burn-amt)]
+        (if-not (:ok? burn-chk)
+          {:state state :response {"ok" false "error" (:error burn-chk)} :net-envelopes [] :stdout-events []}
+          (let [st-after-burn (:state burn-chk)
+                subnet (str (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map) sub-id "global"))
+                cap-id (str (or (get effective-map "capability_id") (get effective-map "capability-id") (:capability-id effective-map) "default"))
+                price (long (or (get effective-map "price_echo") (get effective-map "price-echo") (:price-echo effective-map) 0))
+                burn (long (or (get effective-map "burn_floor") (get effective-map "burn-floor") (:burn-floor effective-map) 0))
+                meta-raw (or (get effective-map "metadata") (:metadata effective-map) {})
+                meta (if (some? meta-raw) (parse-structured-arg meta-raw) {})
+                target (or (get effective-map "target_cid") (get effective-map "target-cid") (:target-cid effective-map))
+                seq-num (long (or (get effective-map "seq") (:seq effective-map) 1))
+                pack-res (storage/pack-capability-descriptor {:privkey privkey-bytes
+                                                              :pubkey (:pubkey state)
+                                                              :subnet-id subnet
+                                                              :capability-id cap-id
+                                                              :capability-type cap-type
+                                                              :price-echo price
+                                                              :burn-floor burn
+                                                              :metadata meta
+                                                              :seq seq-num
+                                                              :target-cid target})]
+            (if-not (:ok? pack-res)
+              {:state (update-in state [:diagnostics (or (:error pack-res) :capability-pack-failed)] (fnil inc 0))
+               :response {"ok" false "error" (name (or (:error pack-res) :capability-pack-failed))}
+               :net-envelopes []
+               :stdout-events []}
+              (let [cid (:cid pack-res)
+                    path (:path pack-res)
+                    blob (:blob pack-res)
+                    ptr (:pointer pack-res)
+                    rep-payload {:protocol-version current-wire-version
+                                 :wire-format current-wire-format
+                                 :bitecho/type :capability-replicate
+                                 :subnet-id subnet
+                                 :path path
+                                 :blob blob
+                                 :pointer ptr
+                                 :sender (:pubkey state)
+                                 :epoch (or (:epoch state) 0)
+                                 :timestamp (now-utc-ms)}
+                    outer-sub (if (pos? burn-amt) "*" subnet)
+                    rep-envelope (when privkey-bytes
+                                   (let [gossip-env (build-gossip-envelope
+                                                     (normalize-pubkey-hex (:pubkey state))
+                                                     privkey-bytes
+                                                     (freeze-payload rep-payload)
+                                                     burn-amt
+                                                     outer-sub)]
+                                     (merge rep-payload gossip-env {:p2p-broadcast? true})))]
+                {:state (-> st-after-burn
+                            (assoc-in [:pointers [subnet path]] ptr)
+                            (assoc-in [:blobs cid] blob)
+                            (assoc-in [:capabilities [subnet path]] ptr)
+                            (assoc-in [:capability-blobs cid] blob)
+                            (sync-read-index-capability st-after-burn subnet path ptr blob))
+                 :response {"ok" true
+                            "capability_id" cap-id
+                            "capability_type" (if (keyword? cap-type) (subs (str cap-type) 1) (str cap-type))
+                            "price_echo" price
+                            "burn_floor" burn
+                            "burn" burn-amt
+                            "subnet_id" subnet
+                            "path" path
+                            "cid" cid
+                            "seq" seq-num
+                            "blob" blob
+                            "pointer" ptr}
+                 :effects (cond-> [{:effect :http/replicate-pointer
+                                    :verb "capability-publish"
+                                    :subnet-id subnet
+                                    :path path
+                                    :cid cid}]
+                            rep-envelope (conj {:effect :net/send-envelopes
+                                                :envelopes [rep-envelope]}))
+                 :net-envelopes (if rep-envelope [rep-envelope] [])
+                 :stdout-events []}))))))))
 
 (defn- exec-capability-resolve
   [state effective-map _privkey-bytes sub-id]
@@ -8465,7 +8475,11 @@
            :response {"ok" false "error" "missing-capability"}
            :net-envelopes []
            :stdout-events []}
-          (let [res (storage/unpack-capability-descriptor {:blob blob :pointer ptr :min-expected-seq min-expected})]
+          (let [res (storage/unpack-capability-descriptor {:blob blob
+                                                           :pointer ptr
+                                                           :min-expected-seq min-expected
+                                                           :expected-path (or (:pointer/path ptr) path)
+                                                           :now-ms (now-utc-ms)})]
             (if (:ok? res)
               (let [desc (:capability res)
                     desc-map {"capability_id" (:capability/id desc)

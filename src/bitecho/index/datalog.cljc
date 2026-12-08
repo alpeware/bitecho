@@ -314,60 +314,66 @@
    atomically retracts prior datoms for `[subnet path]`, and asserts normalized scalar
    capability + pointer datoms. Fails closed (retracts BOTH capability AND pointer datoms
    for `[subnet path]`, closing Axiom M1) if verification fails."
-  [ri subnet path ptr blob]
-  (let [ri0 (or ri (init-read-index))
-        sub-s (or (norm-str subnet) "")
-        path-s (or (norm-str path) "")
-        p-eid (pointer-eid sub-s path-s)
-        c-eid (capability-eid sub-s path-s)
-        blob-cid (norm-str (or (:pointer/target ptr) (:pointer/target-cid ptr)))
-        verified (if (and (map? ptr) (map? blob))
-                   (storage/unpack-capability-descriptor {:blob blob :pointer ptr :min-expected-seq 0})
-                   {:ok? false :error :missing-capability-blob})]
-    (if-not (:ok? verified)
-      (let [db1 (-> (:db ri0)
-                    (retract-entity c-eid)
-                    (retract-entity p-eid))]
-        (-> ri0
-            (assoc :db db1)
-            (update :capability-meta dissoc [sub-s path-s])))
-      (let [desc (:capability verified)
-            cap-sub (or (norm-str (:capability/subnet desc)) sub-s)
-            cap-id (or (norm-str (:capability/id desc)) "")
-            cap-type (or (norm-cap-type (:capability/type desc)) "")
-            provider (or (norm-lower (:capability/provider desc))
-                         (norm-lower (:pointer/authority ptr))
-                         "")
-            price (long (or (:capability/price-echo desc) 0))
-            burn (long (or (:capability/burn-floor desc) 0))
-            seq-n (long (or (:pointer/seq ptr) (:seq verified) 0))
-            target-cid (norm-str (:capability/target-cid desc))
-            [ri1 tx] (next-tx ri0)
-            db1 (-> (:db ri1)
-                    (retract-entity c-eid)
-                    (retract-entity p-eid))
-            cap-attrs (cond-> {:capability/key [sub-s path-s]
-                               :capability/id cap-id
-                               :capability/type cap-type
-                               :capability/provider provider
-                               :capability/subnet cap-sub
-                               :capability/path path-s
-                               :capability/price-echo price
-                               :capability/burn-floor burn
-                               :capability/seq seq-n
-                               :capability/verified? true}
-                        (some? blob-cid) (assoc :capability/blob-cid blob-cid)
-                        (some? target-cid) (assoc :capability/target-cid target-cid))
-            ptr-attrs (pointer-attrs sub-s path-s :capability ptr false)
-            db2 (:db (idx/transact-map db1 c-eid cap-attrs tx))
-            db3 (:db (idx/transact-map db2 p-eid ptr-attrs tx))]
-        (-> ri1
-            (assoc :db db3)
-            (assoc-in [:capability-meta [sub-s path-s]]
-                      {:metadata (:capability/metadata desc)
-                       :capability desc
-                       :cid (or (:cid verified) blob-cid)
-                       :seq seq-n}))))))
+  ([ri subnet path ptr blob]
+   (upsert-capability ri subnet path ptr blob nil))
+  ([ri subnet path ptr blob now-ms]
+   (let [ri0 (or ri (init-read-index))
+         sub-s (or (norm-str subnet) "")
+         path-s (or (norm-str path) "")
+         p-eid (pointer-eid sub-s path-s)
+         c-eid (capability-eid sub-s path-s)
+         blob-cid (norm-str (or (:pointer/target ptr) (:pointer/target-cid ptr)))
+         verified (if (and (map? ptr) (map? blob))
+                    (storage/unpack-capability-descriptor (cond-> {:blob blob
+                                                                   :pointer ptr
+                                                                   :min-expected-seq 0
+                                                                   :expected-path path-s}
+                                                            (integer? now-ms) (assoc :now-ms now-ms)))
+                    {:ok? false :error :missing-capability-blob})]
+     (if-not (:ok? verified)
+       (let [db1 (-> (:db ri0)
+                     (retract-entity c-eid)
+                     (retract-entity p-eid))]
+         (-> ri0
+             (assoc :db db1)
+             (update :capability-meta dissoc [sub-s path-s])))
+       (let [desc (:capability verified)
+             cap-sub (or (norm-str (:capability/subnet desc)) sub-s)
+             cap-id (or (norm-str (:capability/id desc)) "")
+             cap-type (or (norm-cap-type (:capability/type desc)) "")
+             provider (or (norm-lower (:capability/provider desc))
+                          (norm-lower (:pointer/authority ptr))
+                          "")
+             price (long (or (:capability/price-echo desc) 0))
+             burn (long (or (:capability/burn-floor desc) 0))
+             seq-n (long (or (:pointer/seq ptr) (:seq verified) 0))
+             target-cid (norm-str (:capability/target-cid desc))
+             [ri1 tx] (next-tx ri0)
+             db1 (-> (:db ri1)
+                     (retract-entity c-eid)
+                     (retract-entity p-eid))
+             cap-attrs (cond-> {:capability/key [sub-s path-s]
+                                :capability/id cap-id
+                                :capability/type cap-type
+                                :capability/provider provider
+                                :capability/subnet cap-sub
+                                :capability/path path-s
+                                :capability/price-echo price
+                                :capability/burn-floor burn
+                                :capability/seq seq-n
+                                :capability/verified? true}
+                         (some? blob-cid) (assoc :capability/blob-cid blob-cid)
+                         (some? target-cid) (assoc :capability/target-cid target-cid))
+             ptr-attrs (pointer-attrs sub-s path-s :capability ptr false)
+             db2 (:db (idx/transact-map db1 c-eid cap-attrs tx))
+             db3 (:db (idx/transact-map db2 p-eid ptr-attrs tx))]
+         (-> ri1
+             (assoc :db db3)
+             (assoc-in [:capability-meta [sub-s path-s]]
+                       {:metadata (:capability/metadata desc)
+                        :capability desc
+                        :cid (or (:cid verified) blob-cid)
+                        :seq seq-n})))))))
 
 (defn query-subscribed-subnets
   "Returns sorted vector of subscribed subnet IDs from the derived read index."

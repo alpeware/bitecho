@@ -1,7 +1,8 @@
 (ns bitecho.light-node.conn
   "Shared pure Sans-IO single-authority connection lifecycle reducer (`Rule 4`, `BIP-037` Wave 4 §A4).
    Consumed identically by Node.js (`node_main.cljs`), JVM (`shell/light_node.clj`),
-   and browser/sim shells so zero connection state-machine logic is duplicated across shells.")
+   and browser/sim shells so zero connection state-machine logic is duplicated across shells."
+  (:require [bitecho.core.transport-disco :as disco]))
 
 (defn init-conn-state
   "Initializes the pure single-authority connection lifecycle state map."
@@ -20,6 +21,7 @@
    :validator-id nil
    :validator-cursor 0
    :failover-count 0
+   :disco (disco/init-disco-state)
    :diagnostics []})
 
 (defn push-diagnostic
@@ -202,6 +204,27 @@
                            (assoc :last-error "finalized-epoch-stalled")
                            (push-diagnostic diag-eff))]
           [new-conn [diag-eff]])
+
+        :disco/floor-loaded
+        (let [[new-disco effs] (disco/transition-disco (:disco conn) (assoc event :type :floor-loaded))
+              diag-cnt (count (filter #(= :diagnose (:effect %)) effs))
+              new-conn (-> conn
+                           (assoc :disco new-disco)
+                           (cond-> (pos? diag-cnt)
+                             (update :dropped (fnil + 0) diag-cnt))
+                           (as-> c (reduce push-diagnostic c effs)))]
+          [new-conn effs])
+
+        :disco/descriptor-received
+        (let [[new-disco effs] (disco/transition-disco (:disco conn) (assoc event :type :descriptor-received))
+              diag-cnt (count (filter #(= :diagnose (:effect %)) effs))
+              last-err (some :reason effs)
+              new-conn (-> conn
+                           (assoc :disco new-disco)
+                           (cond-> last-err (assoc :last-error (name last-err))
+                                   (pos? diag-cnt) (update :dropped (fnil + 0) diag-cnt))
+                           (as-> c (reduce push-diagnostic c effs)))]
+          [new-conn effs])
 
         :shutdown
         (let [node-to-close (:node conn)

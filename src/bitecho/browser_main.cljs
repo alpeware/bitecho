@@ -10,6 +10,7 @@
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.transport-disco :as disco]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -4966,6 +4967,12 @@
 (gobj/set api "initWebCryptoKeyProvider" (gobj/get light-node-api "initWebCryptoKeyProvider"))
 (gobj/set api "signAsync" (gobj/get light-node-api "signAsync"))
 (gobj/set api "signQuorumPointer" (gobj/get light-node-api "signQuorumPointer"))
+(gobj/set api "selectBrowserTransports"
+          (fn [peer-pk]
+            (let [na @active-node-atom
+                  disco-st (when na (get-in @na [:conn :disco]))
+                  {:keys [transports effects]} (disco/select-transports disco-st (str peer-pk) :browser)]
+              (clj->js {:transports transports :diagnostics effects}))))
 
 (when (exists? js/goog)
   (.exportSymbol js/goog "BitechoBrowser" api)
