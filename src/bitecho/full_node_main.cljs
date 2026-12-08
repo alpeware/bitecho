@@ -2386,45 +2386,51 @@
                    ptr (core-infra/normalize-artifact-pointer raw-ptr)]
                (if-not ptr
                  (send-json! res 400 {:ok false :error "invalid-pointer"})
-                 (let [sub-res (submit-subnet-event! rt {:type :publish-pointer
-                                                         :pointer ptr
-                                                         :sender (or (:pointer/authority ptr) (:default-sender rt))
-                                                         :epoch (current-finalized-epoch rt)
-                                                         :now-ms now-ms
-                                                         :from-peer? replicated?})
-                       accepted? (boolean (:applied? sub-res))
-                       inst @(:subnet-atom rt)
-                       sid (:subnet-id inst)
-                       existing (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                                    (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
-                       idempotent? (boolean (and (not accepted?)
-                                                 existing
-                                                 (= (:pointer/target existing) (:pointer/target ptr))
-                                                 (>= (long (or (:pointer/seq existing) 0))
-                                                     (long (or (:pointer/seq ptr) 0)))))]
-                   (cond
-                     accepted?
-                     (send-json! res 200 {:ok true
-                                          :path (:pointer/path ptr)
-                                          :cid (:pointer/target ptr)
-                                          :seq (:pointer/seq ptr)
-                                          :authority (:pointer/authority ptr)
-                                          :tombstoned (nil? (:pointer/target ptr))})
+                 (let [submit-and-respond!
+                       (fn []
+                         (let [sub-res (submit-subnet-event! rt {:type :publish-pointer
+                                                                 :pointer ptr
+                                                                 :sender (or (:pointer/authority ptr) (:default-sender rt))
+                                                                 :epoch (current-finalized-epoch rt)
+                                                                 :now-ms now-ms
+                                                                 :from-peer? replicated?})
+                               accepted? (boolean (:applied? sub-res))
+                               inst @(:subnet-atom rt)
+                               sid (:subnet-id inst)
+                               existing (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                                            (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
+                               idempotent? (boolean (and (not accepted?)
+                                                         existing
+                                                         (= (:pointer/target existing) (:pointer/target ptr))
+                                                         (>= (long (or (:pointer/seq existing) 0))
+                                                             (long (or (:pointer/seq ptr) 0)))))]
+                           (cond
+                             accepted?
+                             (send-json! res 200 {:ok true
+                                                  :path (:pointer/path ptr)
+                                                  :cid (:pointer/target ptr)
+                                                  :seq (:pointer/seq ptr)
+                                                  :authority (:pointer/authority ptr)
+                                                  :tombstoned (nil? (:pointer/target ptr))})
 
-                     idempotent?
-                     (send-json! res 200 {:ok true
-                                          :idempotent true
-                                          :path (:pointer/path ptr)
-                                          :cid (:pointer/target existing)
-                                          :seq (:pointer/seq existing)
-                                          :authority (:pointer/authority existing)
-                                          :tombstoned (nil? (:pointer/target existing))})
+                             idempotent?
+                             (send-json! res 200 {:ok true
+                                                  :idempotent true
+                                                  :path (:pointer/path ptr)
+                                                  :cid (:pointer/target existing)
+                                                  :seq (:pointer/seq existing)
+                                                  :authority (:pointer/authority existing)
+                                                  :tombstoned (nil? (:pointer/target existing))})
 
-                     :else
-                     (send-json! res 403 {:ok false
-                                          :error (name (or (:error sub-res) :pointer-rejected))
-                                          :path (:pointer/path ptr)
-                                          :seq (:pointer/seq ptr)})))))))))
+                             :else
+                             (send-json! res 403 {:ok false
+                                                  :error (name (or (:error sub-res) :pointer-rejected))
+                                                  :path (:pointer/path ptr)
+                                                  :seq (:pointer/seq ptr)}))))]
+                   (if (and (= "subnet/policy" (:pointer/path ptr))
+                            (some? (:pointer/target ptr)))
+                     (resolve-cid-blob-async! rt (:pointer/target ptr) now-ms (fn [_] (submit-and-respond!)))
+                     (submit-and-respond!)))))))))
 
       (= clean-path "/artifact/v1/list")
       (if-not (contains? #{"GET" "HEAD"} method)
@@ -3464,7 +3470,7 @@
       (do
         (.writeHead res 204 #js {"Access-Control-Allow-Origin" "*"
                                  "Access-Control-Allow-Methods" "GET, HEAD, POST, OPTIONS"
-                                 "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms"})
+                                 "Access-Control-Allow-Headers" "Content-Type, Range, If-None-Match, If-Match, X-Bitecho-DAC, X-Bitecho-Pubkey, X-Bitecho-Signature, X-Bitecho-Nonce, X-Bitecho-Timestamp-Ms, X-Bitecho-Since-Seq, X-Bitecho-Since-Broadcast-Seq, X-Bitecho-Wait-Ms"})
         (.end res))
 
       (str/starts-with? raw-path "/relay/v1/")
