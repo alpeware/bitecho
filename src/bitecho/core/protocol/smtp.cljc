@@ -29,12 +29,16 @@
                                        (str/trim)
                                        (str/lower-case))))
                                (or (:allowed-recipients opts) [])))
-         tls? (boolean (:tls-active? opts))]
+         tls? (boolean (:tls-active? opts))
+         tls-capable? (if (contains? opts :tls-capable?)
+                        (boolean (:tls-capable? opts))
+                        true)]
      {:state :connected
       :domain domain
       :max-message-bytes max-bytes
       :allowed-recipients recipients
       :tls-active? tls?
+      :tls-capable? tls-capable?
       :helo nil
       :mail-from nil
       :rcpt-to []
@@ -158,7 +162,8 @@
                 clean-helo (if (str/blank? helo-arg) "client" helo-arg)
                 responses (concat
                            [(str "250-" (:domain state))]
-                           (when-not (:tls-active? state)
+                           (when (and (:tls-capable? state true)
+                                      (not (:tls-active? state)))
                              ["250-STARTTLS"])
                            [(str "250-SIZE " (:max-message-bytes state))
                             "250 8BITMIME"])]
@@ -186,10 +191,18 @@
              :effects []})
 
           (= upper "STARTTLS")
-          (if (:tls-active? state)
+          (cond
+            (not (:tls-capable? state true))
+            {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
+             :responses ["454 4.7.0 TLS not available due to temporary reason"]
+             :effects [{:effect :diagnose :reason :smtp-starttls-unavailable}]}
+
+            (:tls-active? state)
             {:state (update-in state [:diagnostics :protocol-errors] (fnil inc 0))
              :responses ["503 5.5.1 TLS already active"]
              :effects [{:effect :diagnose :reason :smtp-tls-already-active}]}
+
+            :else
             {:state (assoc state
                            :helo nil
                            :mail-from nil

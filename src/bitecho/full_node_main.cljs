@@ -4218,6 +4218,7 @@
                                                 :pointer/path path
                                                 :pointer/seq s
                                                 :pointer/target (:blob/cid blob)
+                                                :pointer/leader-term 1
                                                 :pointer/proof {:proof/type :self}})]
           (submit-subnet-event! rt {:type :publish-pointer :sender auth-pub :pointer ptr :now-ms now-ms}))))))
 
@@ -4232,60 +4233,91 @@
         domain (or (:domain config) "localhost")
         max-bytes (long (get smtp-cfg :max-message-bytes 131072))
         allowed (get smtp-cfg :allowed-recipients #{})
+        socket-timeout-ms (long (get smtp-cfg :socket-timeout-ms 30000))
         seq-counter (atom 0)
         srv (.createServer
              node-net
              (fn [sock]
                (let [remote-ip (or (.-remoteAddress sock) "127.0.0.1")
+                     tls-ctx (when-let [a (:tls-ctx-atom rt)] @a)
                      greet (smtp-proto/greeting (smtp-proto/init-session {:domain domain
                                                                           :max-message-bytes max-bytes
                                                                           :allowed-recipients allowed
-                                                                          :tls-active? false}))
+                                                                          :tls-active? false
+                                                                          :tls-capable? (boolean tls-ctx)}))
                      st-atom (atom (:state greet))
-                     buf-atom (atom "")]
-                 (.setTimeout sock (long (get smtp-cfg :socket-timeout-ms 30000)))
+                     buf-atom (atom "")
+                     attach-stream!
+                     (fn attach-stream! [stream]
+                       (.setTimeout stream socket-timeout-ms)
+                       (.on stream "data"
+                            (fn [chunk]
+                              (let [chunk-str (.toString chunk "utf8")
+                                    bound-res (state-root/check-smtp-line-buffer-bound
+                                               (state-root/utf8-byte-length @buf-atom)
+                                               (state-root/utf8-byte-length chunk-str))]
+                                (if-not (:ok? bound-res)
+                                  (do
+                                    (doseq [eff (:effects bound-res)]
+                                      (apply-shell-event! shell-atom eff))
+                                    (try (.end stream "500 Line too long\r\n") (catch :default _ nil))
+                                    (try (.destroy stream) (catch :default _ nil)))
+                                  (do
+                                    (swap! buf-atom str chunk-str)
+                                    (loop []
+                                      (let [s @buf-atom
+                                            idx (.indexOf s "\n")]
+                                        (when (>= idx 0)
+                                          (let [raw-line (subs s 0 idx)
+                                                line (if (str/ends-with? raw-line "\r")
+                                                       (subs raw-line 0 (dec (count raw-line)))
+                                                       raw-line)]
+                                            (reset! buf-atom (subs s (inc idx)))
+                                            (let [res (smtp-proto/handle-smtp-line @st-atom line)
+                                                  effects (:effects res)
+                                                  want-starttls? (boolean (some #(= :starttls (:type %)) effects))
+                                                  want-close? (boolean (some #(= :close (:type %)) effects))]
+                                              (reset! st-atom (:state res))
+                                              (doseq [eff effects]
+                                                (when (= :diagnose (:effect eff))
+                                                  (apply-shell-event! shell-atom {:type :drop :reason (:reason eff)})))
+                                              (doseq [resp (:responses res)]
+                                                (.write stream (str resp "\r\n")))
+                                              (when-let [deliv (first (filter #(= :deliver-mail (:type %)) effects))]
+                                                (deliver-smtp-mail! rt domain remote-ip deliv seq-counter))
+                                              (cond
+                                                want-close?
+                                                (.end stream)
+
+                                                want-starttls?
+                                                (let [cur-ctx (or (when-let [a (:tls-ctx-atom rt)] @a) tls-ctx)]
+                                                  ;; RFC 3207 §4.2: discard any buffered plaintext & detach plaintext listener before TLS handshake
+                                                  (reset! buf-atom "")
+                                                  (.removeAllListeners stream "data")
+                                                  (if-not cur-ctx
+                                                    (do
+                                                      (apply-shell-event! shell-atom {:type :drop :reason :smtp-starttls-upgrade-failed :detail "missing-tls-context"})
+                                                      (try (.destroy stream) (catch :default _ nil)))
+                                                    (try
+                                                      (let [tls-sock (new (.-TLSSocket node-tls)
+                                                                          stream
+                                                                          #js {:isServer true
+                                                                               :secureContext cur-ctx})]
+                                                        (attach-stream! tls-sock))
+                                                      (catch :default e
+                                                        (apply-shell-event! shell-atom {:type :drop :reason :smtp-starttls-upgrade-failed :detail (or (.-message e) (str e))})
+                                                        (try (.destroy stream) (catch :default _ nil))))))
+
+                                                :else
+                                                (recur))))))))))))
+                       (.on stream "timeout" (fn []
+                                               (apply-shell-event! shell-atom {:type :drop :reason :smtp-timeout})
+                                               (.destroy stream)))
+                       (.on stream "error" (fn [e]
+                                             (apply-shell-event! shell-atom {:type :drop :reason :smtp-socket-error :detail (.-message e)}))))]
                  (doseq [r (:responses greet)]
                    (.write sock (str r "\r\n")))
-                 (.on sock "data"
-                      (fn [chunk]
-                        (let [chunk-str (.toString chunk "utf8")
-                              bound-res (state-root/check-smtp-line-buffer-bound
-                                         (state-root/utf8-byte-length @buf-atom)
-                                         (state-root/utf8-byte-length chunk-str))]
-                          (if-not (:ok? bound-res)
-                            (do
-                              (doseq [eff (:effects bound-res)]
-                                (apply-shell-event! shell-atom eff))
-                              (try (.end sock "500 Line too long\r\n") (catch :default _ nil))
-                              (try (.destroy sock) (catch :default _ nil)))
-                            (do
-                              (swap! buf-atom str chunk-str)
-                              (loop []
-                                (let [s @buf-atom
-                                      idx (.indexOf s "\n")]
-                                  (when (>= idx 0)
-                                    (let [raw-line (subs s 0 idx)
-                                          line (if (str/ends-with? raw-line "\r")
-                                                 (subs raw-line 0 (dec (count raw-line)))
-                                                 raw-line)]
-                                      (reset! buf-atom (subs s (inc idx)))
-                                      (let [res (smtp-proto/handle-smtp-line @st-atom line)]
-                                        (reset! st-atom (:state res))
-                                        (doseq [eff (:effects res)]
-                                          (when (= :diagnose (:effect eff))
-                                            (apply-shell-event! shell-atom {:type :drop :reason (:reason eff)})))
-                                        (doseq [resp (:responses res)]
-                                          (.write sock (str resp "\r\n")))
-                                        (when-let [deliv (first (filter #(= :deliver-mail (:type %)) (:effects res)))]
-                                          (deliver-smtp-mail! rt domain remote-ip deliv seq-counter))
-                                        (if (some #(= :close (:type %)) (:effects res))
-                                          (.end sock)
-                                          (recur))))))))))))
-                 (.on sock "timeout" (fn []
-                                       (apply-shell-event! shell-atom {:type :drop :reason :smtp-timeout})
-                                       (.destroy sock)))
-                 (.on sock "error" (fn [e]
-                                     (apply-shell-event! shell-atom {:type :drop :reason :smtp-socket-error :detail (.-message e)}))))))]
+                 (attach-stream! sock))))]
     (apply-server-hardening! srv :tcp-smtp smtp-cfg)
     (.on srv "error" (fn [e]
                        (apply-shell-event! shell-atom {:type :diagnose :reason :smtp-server-error :detail (.-message e)})))
