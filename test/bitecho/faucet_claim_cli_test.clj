@@ -1,0 +1,208 @@
+(ns bitecho.faucet-claim-cli-test
+  "Strict TDD generative & E2E tests for the native `faucet-claim` CLI verb (BIP-038 onboarding DX):
+   - Pure Sans-IO `faucet/build-spend-dac-claim-request` verified directly against `faucet/reduce-faucet-spend-dac-issue`
+   - Fail-closed validation with counted `:diagnose` effects (Rule 5)
+   - CLI parsing, desugaring (`ctl`), and flag inventory registration (`--faucet-url`, `--invite-code`) (Rule 6)
+   - Pure `light-core/prepare-faucet-claim` and `light-core/commit-faucet-claim-outcome`
+   - Live JVM HTTP E2E `light-node/handle-jvm-faucet-claim!` against `http-shell/handle-faucet-endpoint`."
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config.flags :as config-flags]
+            [bitecho.core.protocol.faucet :as faucet]
+            [bitecho.crypto :as crypto]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.core :as light-core]
+            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.shell.http :as http-shell]
+            [bitecho.shell.light-node :as light-node]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop])
+  (:import [com.sun.net.httpserver HttpHandler HttpServer]
+           [java.net InetSocketAddress]))
+
+(defn- kp->pk-hex [kp]
+  (str/lower-case (basalt/bytes->hex (:public kp))))
+
+(defn- start-test-faucet-http-server
+  [faucet-atom config]
+  (let [srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+        port (.getPort (.getAddress srv))]
+    (.createContext srv "/faucet/v1/"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (let [uri (.getRequestURI ex)
+                              req {:request/method (keyword (.getRequestMethod ex))
+                                   :request/uri {:path (.getPath uri)
+                                                 :query (.getRawQuery uri)}
+                                   :request/remote-ip "127.0.0.1"}]
+                          (http-shell/handle-faucet-endpoint ex req faucet-atom config nil nil)))))
+    (.start srv)
+    {:port port :stop! #(.stop srv 0)}))
+
+(defspec ^{:doc "Pure Sans-IO `faucet/build-spend-dac-claim-request` signs canonical v2 Fressian PoP accepted by `faucet/reduce-faucet-spend-dac-issue`."}
+  prop-build-spend-dac-claim-request-accepted-by-faucet-reducer 25
+  (prop/for-all [seed (gen/not-empty gen/string-alphanumeric)
+                 invite-suffix (gen/not-empty gen/string-alphanumeric)
+                 net-suffix (gen/not-empty gen/string-alphanumeric)]
+                (let [faucet-kp (crypto/generate-keypair (str "fc-faucet-" seed))
+                      holder-kp (crypto/generate-keypair (str "fc-holder-" seed))
+                      faucet-pk (kp->pk-hex faucet-kp)
+                      holder-pk (kp->pk-hex holder-kp)
+                      net-uri (str "net-" (str/lower-case net-suffix) ".bitecho.org")
+                      invite-code (str "INV-" invite-suffix)
+                      f-st0 (faucet/init-faucet-state
+                             {:network-uri net-uri
+                              :network-genesis-cid "abcd"
+                              :spend-dac-endpoint-enabled? true
+                              :faucet-vault-id "v-prop-faucet"
+                              :treasury-pubkey faucet-pk
+                              :treasury-privkey (:private faucet-kp)})
+                      f-st1 (:state (faucet/register-faucet-invite f-st0 {:invite-code invite-code :expires-epoch 1000}))
+                      ch-res (faucet/issue-faucet-challenge f-st1 {:network-uri net-uri} 1000)
+                      nonce (faucet/extract-challenge-nonce {"challenge" {"nonce" (or (get-in ch-res [:challenge :nonce]) (:nonce ch-res))}})
+                      req-res (faucet/build-spend-dac-claim-request
+                               {:holder-privkey (:private holder-kp)
+                                :holder-pubkey holder-pk
+                                :network-uri net-uri
+                                :nonce nonce
+                                :invite-code invite-code})
+                      body (:body req-res)
+                      issue-res (faucet/reduce-faucet-spend-dac-issue
+                                 (:state ch-res)
+                                 {:nonce (get body "nonce")
+                                  :network-uri (get body "network_uri")
+                                  :holder-pubkey (get body "holder_pubkey")
+                                  :holder-pop-sig (get body "holder_pop_sig")
+                                  :invite-code (get body "invite_code")
+                                  :epoch 10}
+                                 2000)]
+                  (and (true? (:ok? req-res))
+                       (= nonce (get body "nonce"))
+                       (= holder-pk (get body "holder_pubkey"))
+                       (true? (:ok? issue-res))
+                       (= holder-pk (:holder issue-res))
+                       (map? (:signed-spend-dac issue-res))))))
+
+(defspec ^{:doc "Pure Sans-IO `faucet/build-spend-dac-claim-request` fails closed with counted `:diagnose` effect on missing/invalid inputs (Rule 5)."}
+  prop-build-spend-dac-claim-request-fails-closed-on-invalid-inputs 25
+  (prop/for-all [bad-case (gen/elements [:missing-invite :blank-nonce :nil-privkey :bad-pubkey])]
+                (let [holder-kp (crypto/generate-keypair "fc-bad-case")
+                      holder-pk (kp->pk-hex holder-kp)
+                      base {:holder-privkey (:private holder-kp)
+                            :holder-pubkey holder-pk
+                            :network-uri "devnet.bitecho.org"
+                            :nonce "nonce-123"
+                            :invite-code "INV-OK"}
+                      req (case bad-case
+                            :missing-invite (assoc base :invite-code "   ")
+                            :blank-nonce (assoc base :nonce "")
+                            :nil-privkey (assoc base :holder-privkey nil)
+                            :bad-pubkey (assoc base :holder-pubkey "not-a-pubkey"))
+                      res (faucet/build-spend-dac-claim-request req)]
+                  (and (false? (:ok? res))
+                       (keyword? (:error res))
+                       (some #(= :diagnose (:effect %)) (:effects res))))))
+
+(deftest test-cli-parse-faucet-claim-verb-and-flags
+  (testing "faucet-claim parses flags, desugars cleanly to ctl, and registers --faucet-url / --invite-code in inventory"
+    (let [parsed (cli/parse-cli-command
+                  "faucet-claim --invite-code TRIAL-999 --faucet-url https://faucet.ingress.bitecho.org --subnet-id devnet.bitecho.org")
+          cmd-map (:cmd-map parsed)
+          desugared (cli/desugar-cli-cmd-map cmd-map)
+          known-flags (set cli/known-command-flags)
+          reg-flags (set (map :flag config-flags/flag-registry))
+          cls (light-rt/classify-command-execution "faucet-claim" cmd-map {} nil)]
+      (is (true? (:ok? parsed)))
+      (is (= "faucet-claim" (get cmd-map "cmd")))
+      (is (= "TRIAL-999" (get cmd-map "invite_code")))
+      (is (= "https://faucet.ingress.bitecho.org" (get cmd-map "faucet_url")))
+      (is (= "devnet.bitecho.org" (get cmd-map "subnet_id")))
+      (is (= "ctl" (get desugared "canonical_cmd")))
+      (is (= "faucet-claim" (get desugared "cmd")))
+      (is (contains? cli/all-recognized-cli-verbs-set "faucet-claim"))
+      (is (= 13 (count cli/canonical-cli-verbs)))
+      (is (contains? known-flags "--faucet-url"))
+      (is (contains? known-flags "--invite-code"))
+      (is (contains? reg-flags "--faucet-url"))
+      (is (contains? reg-flags "--invite-code"))
+      (is (true? (:faucet-claim-verb? cls))))))
+
+(deftest test-prepare-and-commit-faucet-claim-lifecycle
+  (testing "prepare-faucet-claim validates & defaults URL; commit-faucet-claim-outcome records success or counted failure"
+    (let [kp (crypto/generate-keypair "fc-prep")
+          pk (kp->pk-hex kp)
+          st0 (light-core/init-light-state {:pubkey-hex pk} {:subnet-id "devnet.bitecho.org"})
+          bad-missing (light-core/prepare-faucet-claim st0 {"cmd" "faucet-claim"})
+          bad-url (light-core/prepare-faucet-claim st0 {"cmd" "faucet-claim"
+                                                        "invite_code" "INV-1"
+                                                        "faucet_url" "ftp://evil.example"})
+          ok-prep (light-core/prepare-faucet-claim st0 {"cmd" "faucet-claim"
+                                                        "invite_code" "INV-1"})]
+      (is (false? (:ok? bad-missing)))
+      (is (= 1 (get-in bad-missing [:state :diagnostics :faucet-claim-invalid-request])))
+      (is (some #(= :diagnose (:effect %)) (:effects bad-missing)))
+      (is (false? (:ok? bad-url)))
+      (is (= 1 (get-in bad-url [:state :diagnostics :faucet-claim-invalid-request])))
+      (is (true? (:ok? ok-prep)))
+      (is (= "https://faucet.ingress.bitecho.org/faucet/v1/challenge" (:challenge-url ok-prep)))
+      (is (= "https://faucet.ingress.bitecho.org/faucet/v1/spend-dac" (:spend-dac-url ok-prep)))
+      (let [fail-commit (light-core/commit-faucet-claim-outcome
+                         st0 ok-prep {:ok? false :stage :spend-dac :status 403 :error "invalid-invite-code"})
+            ok-commit (light-core/commit-faucet-claim-outcome
+                       st0 ok-prep {:ok? true
+                                    :status 200
+                                    :parsed {"ok" true
+                                             "dac_id" "dac-001"
+                                             "vault_id" "v-faucet"
+                                             "cap" 25000
+                                             "holder" pk
+                                             "spend_dac" {"dac_id" "dac-001" "holder" pk}}})]
+        (is (false? (get-in fail-commit [:response "ok"])))
+        (is (false? (get-in fail-commit [:response "claimed"])))
+        (is (= 403 (get-in fail-commit [:response "http_status"])))
+        (is (= 1 (get-in fail-commit [:state :diagnostics :faucet-claim-failed])))
+        (is (some #(= :diagnose (:effect %)) (:effects fail-commit)))
+        (is (true? (get-in ok-commit [:response "ok"])))
+        (is (true? (get-in ok-commit [:response "claimed"])))
+        (is (= "dac-001" (get-in ok-commit [:response "dac_id"])))
+        (is (= "v-faucet" (get-in ok-commit [:response "vault_id"])))
+        (is (map? (get-in ok-commit [:state :faucet-spend-dacs "dac-001"])))))))
+
+(deftest test-jvm-handle-faucet-claim-e2e-against-live-http-faucet
+  (testing "JVM handle-jvm-faucet-claim! claims single-use Spend-DAC over live HTTP and fails closed on replay"
+    (let [faucet-kp (crypto/generate-keypair "fc-e2e-faucet")
+          holder-kp (crypto/generate-keypair "fc-e2e-holder")
+          faucet-pk (kp->pk-hex faucet-kp)
+          holder-pk (kp->pk-hex holder-kp)
+          f-st0 (faucet/init-faucet-state
+                 {:network-uri "devnet.bitecho.org"
+                  :network-genesis-cid "abcd"
+                  :spend-dac-endpoint-enabled? true
+                  :faucet-vault-id "v-e2e-faucet"
+                  :treasury-pubkey faucet-pk
+                  :treasury-privkey (:private faucet-kp)})
+          f-st1 (:state (faucet/register-faucet-invite f-st0 {:invite-code "E2E-INVITE-42" :expires-epoch 1000}))
+          f-atom (atom f-st1)
+          srv (start-test-faucet-http-server f-atom {:network-uri "devnet.bitecho.org"})]
+      (try
+        (let [base-url (str "http://127.0.0.1:" (:port srv))
+              state-atom (atom (light-core/init-light-state {:pubkey-hex holder-pk} {:subnet-id "devnet.bitecho.org"}))
+              identity {:pubkey-hex holder-pk :privkey-bytes (:private holder-kp)}
+              cmd-map {"cmd" "faucet-claim"
+                       "faucet_url" base-url
+                       "invite_code" "E2E-INVITE-42"
+                       "subnet_id" "devnet.bitecho.org"}
+              res1 (light-node/handle-jvm-faucet-claim! cmd-map state-atom identity)
+              res2 (light-node/handle-jvm-faucet-claim! cmd-map state-atom identity)]
+          (is (true? (get-in res1 [:response "ok"])))
+          (is (true? (get-in res1 [:response "claimed"])))
+          (is (= holder-pk (get-in res1 [:response "holder_pubkey"])))
+          (is (= "v-e2e-faucet" (get-in res1 [:response "vault_id"])))
+          (is (string? (get-in res1 [:response "dac_id"])))
+          (is (false? (get-in res2 [:response "ok"])))
+          (is (false? (get-in res2 [:response "claimed"])))
+          (is (= 1 (get-in @state-atom [:diagnostics :faucet-claim-failed]))))
+        (finally
+          ((:stop! srv)))))))

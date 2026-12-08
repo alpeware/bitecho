@@ -92,6 +92,7 @@
             [bitecho.economy.puzzle-test]
             [bitecho.economy.treasury-test]
             [bitecho.experiments-test]
+            [bitecho.faucet-claim-cli-test]
             [bitecho.fix-16-leave-and-6-cold-readthrough-test]
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
