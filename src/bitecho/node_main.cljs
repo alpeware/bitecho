@@ -755,6 +755,7 @@
                    (.once tls-sock "secureConnect"
                           (fn []
                             (try (.setTimeout tls-sock 0) (catch :default _ nil))
+                            (try (.setTimeout sock 0) (catch :default _ nil))
                             (done! tls-sock nil))))
                  (catch :default e
                    (try (.destroy sock) (catch :default _ nil))
@@ -878,8 +879,7 @@
              run-get! (fn [tls-sock]
                         (try
                           (let [^js client (if https? node-https node-http)
-                                hdrs #js {"Connection" "close"
-                                          "Accept-Encoding" "identity"}
+                                hdrs #js {"Accept-Encoding" "identity"}
                                 _ (when (and (vector? range-vec) (= 2 (count range-vec)))
                                     (gobj/set hdrs "Range" (str "bytes=" (first range-vec) "-" (second range-vec))))
                                 opts-obj #js {:protocol (.-protocol url-obj)
@@ -889,12 +889,13 @@
                                               :method "GET"
                                               :headers hdrs
                                               :timeout inactivity-ms}
-                                ;; F8: On Node 22, setting `agent: false` alongside `createConnection`
-                                ;; silently ignores `createConnection` and bypasses the proxy tunnel.
-                                ;; Omit `agent` when using a proxy `tls-sock`, and set `agent: false`
-                                ;; only for direct connections to avoid keep-alive pool reuse.
+                                ;; Omit Connection: close so CONNECT proxies do not half-close truncate
+                                ;; mid-drain; use a dedicated Agent({keepAlive: false}) when tunneling
+                                ;; via `tls-sock` so Node 22 honors `createConnection` without pooling.
                                 _ (if tls-sock
-                                    (gobj/set opts-obj "createConnection" (fn [_ _] tls-sock))
+                                    (let [AgentCtor (.-Agent node-https)]
+                                      (gobj/set opts-obj "agent" (new AgentCtor #js {:keepAlive false}))
+                                      (gobj/set opts-obj "createConnection" (fn [_ _] tls-sock)))
                                     (gobj/set opts-obj "agent" false))
                                 ^js req (.request
                                          client opts-obj
@@ -974,7 +975,7 @@
                                                               :etag etag
                                                               :error (str err)})))))))]
                             (reset! active-req req)
-                            (.on req "timeout" (fn [] (.destroy req) (done! {:ok? false :status 408 :error "timeout"})))
+                            (.on req "timeout" (fn [] (done! {:ok? false :status 408 :error "timeout"}) (try (.destroy req) (catch :default _ nil))))
                             (.on req "error" (fn [err] (done! {:ok? false :status 500 :error (str err)})))
                             ;; BIP-026 S6.3 (B11): Defensive .once socket ECONNRESET guard
                             (.once req "socket"
@@ -988,9 +989,9 @@
                             (done! {:ok? false :status 500 :error (str e)}))))]
          (reset! total-timer
                  (js/setTimeout (fn []
+                                  (done! {:ok? false :status 408 :error "total-transfer-timeout"})
                                   (when-let [^js r @active-req]
-                                    (try (.destroy r) (catch :default _ nil)))
-                                  (done! {:ok? false :status 408 :error "total-transfer-timeout"}))
+                                    (try (.destroy r) (catch :default _ nil))))
                                 total-deadline-ms))
          (if eff-proxy
            (open-https-proxy-tls-socket!
@@ -5434,12 +5435,12 @@
                                                                    (.catch (fn [_] nil))
                                                                    (.then (fn [_] (.rename node-fsp tmp-p bundle-path)))
                                                                    (.then (fn [_]
+                                                                            (when save-state-fn! (save-state-fn!))
+                                                                            (when stop-all! (stop-all!))
                                                                             (emit-json-line! {"event" "auto-update-applied"
                                                                                               "cid" cid
                                                                                               "restarting" true}
                                                                                              events-out)
-                                                                            (when save-state-fn! (save-state-fn!))
-                                                                            (when stop-all! (stop-all!))
                                                                             (.exit js/process 0)))
                                                                    (.catch (fn [e]
                                                                              (emit-json-line! {"event" "auto-update-diagnose"

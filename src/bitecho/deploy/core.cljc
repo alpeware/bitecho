@@ -1659,15 +1659,15 @@
   5000)
 
 (defn compute-mesh-fetch-ceiling-ms
-  "Size-scaled total mesh fetch ceiling (BIP-021 §2.6.2):
-   `clamp(15000, 120000, 5000 + ceil(size_MiB) * 3000)`."
+  "Size-scaled total mesh fetch ceiling (BIP-021 §2.6.2, tuned for DTLS-in-CONNECT):
+   `clamp(30000, 120000, 10000 + ceil(size_MiB) * 10000)`."
   [size-bytes]
   (let [bytes-val (max 0 (long (or size-bytes 0)))
         mib-ceil (if (zero? bytes-val)
                    1
                    (long (quot (+ bytes-val 1048575) 1048576)))
-        raw (+ 5000 (* mib-ceil 3000))]
-    (long (max 15000 (min 120000 raw)))))
+        raw (+ 10000 (* mib-ceil 10000))]
+    (long (max 30000 (min 120000 raw)))))
 
 (def max-mesh-bundle-bytes
   "Hard ceiling (64 MiB) for BIP-017a mesh-assembled bundle blobs."
