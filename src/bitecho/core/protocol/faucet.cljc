@@ -1295,6 +1295,34 @@
        :state (update-in state [:diagnostics :unknown-invite] (fnil inc 0))
        :effects [{:effect :diagnose :reason :unknown-invite :detail "invite-not-found"}]})))
 
+(def default-faucet-url
+  "Canonical public Bitecho faucet base URL for Spend-DAC onboarding claims."
+  "https://faucet.ingress.bitecho.org")
+
+(defn normalize-faucet-base-url
+  "Purely trims and validates an HTTP(S) faucet base URL (defaults to `default-faucet-url`
+   when blank/nil; returns `nil` on non-http(s) schemes so callers fail closed)."
+  [raw-url]
+  (let [s (if (or (nil? raw-url) (str/blank? (str raw-url)))
+            default-faucet-url
+            (str/trim (str raw-url)))
+        cleaned (str/replace s #"/+$" "")]
+    (when (or (str/starts-with? cleaned "https://")
+              (str/starts-with? cleaned "http://"))
+      cleaned)))
+
+(defn extract-challenge-nonce
+  "Purely extracts the single-use challenge nonce string from a parsed `/faucet/v1/challenge`
+   JSON/EDN response map, returning `nil` if missing or blank."
+  [parsed]
+  (when (map? parsed)
+    (let [raw (or (get-in parsed ["challenge" "nonce"])
+                  (get-in parsed [:challenge :nonce])
+                  (get parsed "nonce")
+                  (:nonce parsed))]
+      (when (and (string? raw) (not (str/blank? raw)))
+        (str/trim raw)))))
+
 (defn holder-spend-dac-pop-tuple
   "Canonical Fressian signing tuple proving caller control of `holder-pubkey` for a
    single-use faucet challenge `nonce` (BIP-038 §3.5)."
@@ -1312,6 +1340,52 @@
     (crypto/sign-canonical
      holder-privkey
      (holder-spend-dac-pop-tuple network-uri nonce holder-pubkey)))))
+
+(defn build-spend-dac-claim-request
+  "Pure Sans-IO builder for `POST /faucet/v1/spend-dac` JSON payloads (BIP-038 §3.5).
+   Signs the canonical v2 Fressian holder PoP tuple and fails closed with a counted
+   `:diagnose` effect on any missing/invalid input."
+  [{:keys [holder-privkey holder-pubkey network-uri nonce invite-code]}]
+  (let [fail! (fn [err detail]
+                {:ok? false
+                 :error err
+                 :reason detail
+                 :effects [{:effect :diagnose
+                            :type :diagnose
+                            :reason err
+                            :detail detail}]})
+        net-uri (if (and (string? network-uri) (not (str/blank? network-uri)))
+                  (str/trim network-uri)
+                  "devnet.bitecho.org")
+        norm-pk (circle/normalize-spki-pubkey holder-pubkey)
+        clean-nonce (when (and (string? nonce) (not (str/blank? nonce)))
+                      (str/trim nonce))
+        clean-invite (when (and (string? invite-code) (not (str/blank? invite-code)))
+                       (str/trim invite-code))]
+    (cond
+      (nil? holder-privkey)
+      (fail! :missing-holder-privkey "missing-holder-privkey")
+
+      (not (valid-claimant-pubkey? norm-pk))
+      (fail! :invalid-holder-pubkey "invalid-holder-pubkey")
+
+      (nil? clean-nonce)
+      (fail! :missing-faucet-nonce "missing-or-blank-challenge-nonce")
+
+      (nil? clean-invite)
+      (fail! :missing-invite-code "missing-or-blank-invite-code")
+
+      :else
+      (let [pop-sig (sign-holder-spend-dac-pop holder-privkey net-uri clean-nonce norm-pk)]
+        {:ok? true
+         :network-uri net-uri
+         :holder-pubkey norm-pk
+         :holder-pop-sig pop-sig
+         :body {"nonce" clean-nonce
+                "network_uri" net-uri
+                "holder_pubkey" norm-pk
+                "holder_pop_sig" pop-sig
+                "invite_code" clean-invite}}))))
 
 (defn reduce-faucet-spend-dac-issue
   "Pure Sans-IO fail-closed reducer for `POST /faucet/v1/spend-dac` (BIP-038 §3.5, Lock 3).

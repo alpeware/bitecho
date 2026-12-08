@@ -179,6 +179,7 @@
      :sync-wanted? sync-wanted?
      :poll-verb? poll-verb?
      :stage-c-verb? (contains? stage-c-verbs v)
+     :faucet-claim-verb? (= "faucet-claim" v)
      :storage-put-net? (and (= eff-domain-verb "storage-put") (not local-only?))
      :artifact-put-net? (and (= eff-domain-verb "artifact-put") (not local-only?))
      :directory-fetch? (and (contains? #{"directory-lookup" "directory-verify"} v)

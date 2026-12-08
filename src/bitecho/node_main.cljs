@@ -12,6 +12,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.transport-disco :as disco]
@@ -2497,6 +2498,75 @@
                        :status (:status p-res)
                        :stage :publish-pointer})))))))))))
 
+(defn handle-node-faucet-claim!
+  "BIP-038 onboarding DX (Node.js): Executes native `faucet-claim` (`POST /faucet/v1/challenge` ->
+   sign canonical v2 Fressian holder PoP -> `POST /faucet/v1/spend-dac`) and commits the outcome
+   through pure `light-core/commit-faucet-claim-outcome`."
+  [cmd-map state-atom identity on-done]
+  (let [prep (light-core/prepare-faucet-claim @state-atom cmd-map)]
+    (if-not (:ok? prep)
+      (do
+        (reset! state-atom (:state prep))
+        (on-done (dissoc prep :ok?)))
+      (let [commit-and-done! (fn [outcome]
+                               (let [committed (light-core/commit-faucet-claim-outcome @state-atom prep outcome)]
+                                 (when (:state committed) (reset! state-atom (:state committed)))
+                                 (on-done committed)))
+            ch-body (.stringify js/JSON (clj->js {"network_uri" (:network-uri prep)}))]
+        (http-post-bytes-detailed!
+         (:challenge-url prep)
+         ch-body
+         {"Content-Type" "application/json"}
+         15000
+         (fn [ch-resp]
+           (let [ch-status (:status ch-resp)
+                 ch-parsed (when (string? (:body ch-resp))
+                             (try (parse-json-safe (:body ch-resp)) (catch :default _ nil)))
+                 nonce (when (and ch-status (<= 200 ch-status 299))
+                         (faucet/extract-challenge-nonce ch-parsed))]
+             (if-not nonce
+               (commit-and-done!
+                {:ok? false
+                 :stage :challenge
+                 :status ch-status
+                 :parsed ch-parsed
+                 :error (or (when (map? ch-parsed) (get ch-parsed "error"))
+                            (:error ch-resp)
+                            "faucet-challenge-failed")})
+               (let [req-res (faucet/build-spend-dac-claim-request
+                              {:holder-privkey (:privkey-bytes identity)
+                               :holder-pubkey (:holder-pubkey prep)
+                               :network-uri (:network-uri prep)
+                               :nonce nonce
+                               :invite-code (:invite-code prep)})]
+                 (if-not (:ok? req-res)
+                   (commit-and-done!
+                    {:ok? false
+                     :stage :sign-pop
+                     :error (name (or (:error req-res) :faucet-pop-sign-failed))})
+                   (let [sd-body (.stringify js/JSON (clj->js (:body req-res)))]
+                     (http-post-bytes-detailed!
+                      (:spend-dac-url prep)
+                      sd-body
+                      {"Content-Type" "application/json"}
+                      15000
+                      (fn [sd-resp]
+                        (let [sd-status (:status sd-resp)
+                              sd-parsed (when (string? (:body sd-resp))
+                                          (try (parse-json-safe (:body sd-resp)) (catch :default _ nil)))]
+                          (if (and sd-status (<= 200 sd-status 299)
+                                   (map? sd-parsed)
+                                   (true? (get sd-parsed "ok")))
+                            (commit-and-done! {:ok? true :status sd-status :parsed sd-parsed})
+                            (commit-and-done!
+                             {:ok? false
+                              :stage :spend-dac
+                              :status sd-status
+                              :parsed sd-parsed
+                              :error (or (when (map? sd-parsed) (get sd-parsed "error"))
+                                         (:error sd-resp)
+                                         "faucet-spend-dac-failed")}))))))))))))))))
+
 (defn post-directory-register-async!
   "BIP-037 Wave 3 F4 (Node.js): Executes `:http/post-directory` effect against the full-node
    authority-signing endpoint `POST /directory/v1/<domain>/<nickname>` (Axiom M1: never weakens
@@ -4667,6 +4737,7 @@
                                (when state-file (.dirname node-path (str state-file)))
                                state-file rurl copts
                                (fn [res] (on-done (dissoc res :ok?)))))
+      :handle-faucet-claim! handle-node-faucet-claim!
       :hydrate-state-for-read! (fn [sf sa verb m _urls on-done]
                                  (on-done (maybe-hydrate-state-for-read! sf @sa verb m {:state-atom sa})))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
@@ -5996,6 +6067,7 @@
     :poll-relay-once! poll-and-ingest-relay-once!
     :handle-stage-c-verb! (fn [v m sa id sf rurl o on-done]
                             (handle-node-stage-c-verb! (str v) m sa id (when sf (.dirname node-path (str sf))) sf rurl o on-done))
+    :handle-faucet-claim! handle-node-faucet-claim!
     :hydrate-state-for-read! (fn [sf sa verb m _urls on-done]
                                (on-done (maybe-hydrate-state-for-read! sf @sa verb m {:state-atom sa})))
     :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]

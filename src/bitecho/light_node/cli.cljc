@@ -234,9 +234,14 @@
    "import-state"     {:canonical "put" :domain-cmd "import-state"}
    "identity-migrate" {:canonical "ctl" :domain-cmd "identity-migrate"}})
 
+(def faucet-verb-desugar-table
+  "BIP-038 onboarding DX faucet-claim verb desugaring table."
+  {"faucet-claim" {:canonical "ctl" :domain-cmd "faucet-claim"}})
+
 (def all-recognized-cli-verbs-set
   "Union of all 68 legacy verbs, 12 canonical verbs, shell/runner aliases, BIP-016 Rolodex/Memento verbs,
-   BIP-017a chunked-artifact verbs, BIP-017b web-release verbs, and BIP-022 Stage C backup/identity verbs."
+   BIP-017a chunked-artifact verbs, BIP-017b web-release verbs, BIP-022 Stage C backup/identity verbs,
+   and BIP-038 onboarding faucet-claim verbs."
   (-> supported-cli-verbs-set
       (into canonical-cli-verbs-set)
       (into (keys legacy-verb-desugar-table))
@@ -244,7 +249,8 @@
       (into (keys memento-verb-desugar-table))
       (into (keys chunked-artifact-verb-desugar-table))
       (into (keys web-release-verb-desugar-table))
-      (into (keys backup-identity-verb-desugar-table))))
+      (into (keys backup-identity-verb-desugar-table))
+      (into (keys faucet-verb-desugar-table))))
 
 (def known-command-flags
   "Inventory of all supported CLI flags across Bitecho shells (Rule 6)."
@@ -276,7 +282,8 @@
    "--spend-dac" "--dacs" "--spend-dacs" "--vault" "--vault-id" "--max-per-epoch-bps"
    "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
    "--pointer-file" "--blob-file" "--anchor-file" "--mode"
-   "--state-hex" "--sha256"])
+   "--state-hex" "--sha256"
+   "--faucet-url" "--invite-code"])
 
 ;; =============================================================================
 ;; 2. Pure CLI Tokenizer & JSONL Command Splitter (Rule 2)
@@ -1225,6 +1232,17 @@
           hex (assoc "state_hex" hex)
           sha (assoc "sha256" sha)))
 
+      "faucet-claim"
+      (let [furl (extract-flag-value clean-tokens "--faucet-url" nil)
+            inv (extract-flag-value clean-tokens "--invite-code" nil)
+            sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                    (extract-flag-value clean-tokens "--subnet" nil))
+            m {"cmd" "faucet-claim"}]
+        (cond-> m
+          furl (assoc "faucet_url" furl)
+          inv (assoc "invite_code" inv)
+          sub (assoc "subnet_id" sub)))
+
       "export-reveal"
       (let [oh (extract-flag-value clean-tokens "--offer-hash" nil)
             from (extract-flag-value clean-tokens "--from" nil)
@@ -2154,7 +2172,8 @@
         memento-entry (get memento-verb-desugar-table raw-verb)
         chunked-entry (get chunked-artifact-verb-desugar-table raw-verb)
         web-release-entry (get web-release-verb-desugar-table raw-verb)
-        backup-id-entry (get backup-identity-verb-desugar-table raw-verb)]
+        backup-id-entry (get backup-identity-verb-desugar-table raw-verb)
+        faucet-entry (get faucet-verb-desugar-table raw-verb)]
     (cond
       (some? (get m "canonical_cmd"))
       m
@@ -2173,6 +2192,11 @@
       (assoc m
              "cmd" (:domain-cmd backup-id-entry)
              "canonical_cmd" (:canonical backup-id-entry))
+
+      faucet-entry
+      (assoc m
+             "cmd" (:domain-cmd faucet-entry)
+             "canonical_cmd" (:canonical faucet-entry))
 
       memento-entry
       (assoc m

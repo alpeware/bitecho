@@ -490,6 +490,9 @@
                             (:stage-c-verb? cls2)
                             ((:handle-stage-c-verb! io) verb effective-map-with-now state-atom identity relay-url conn-opts after-cmd!)
 
+                            (and (:faucet-claim-verb? cls2) (:handle-faucet-claim! io))
+                            ((:handle-faucet-claim! io) effective-map-with-now state-atom identity after-cmd!)
+
                             (:storage-put-net? cls2)
                             (let [st0 @state-atom
                                   art-relay (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
@@ -850,6 +853,9 @@
                                               (cond
                                                 (:stage-c-verb? cls)
                                                 ((:handle-stage-c-verb! io) verb cmd-map state-atom identity state-file effective-relay-url opts after-cmd!)
+
+                                                (and (:faucet-claim-verb? cls) (:handle-faucet-claim! io))
+                                                ((:handle-faucet-claim! io) cmd-map state-atom identity after-cmd!)
 
                                                 (:storage-put-net? cls)
                                                 (let [st0 @state-atom

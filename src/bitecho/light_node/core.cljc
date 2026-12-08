@@ -13,6 +13,7 @@
             [bitecho.core.delta :as delta]
             [bitecho.core.executor :as executor]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
@@ -9059,6 +9060,136 @@
                      status (assoc "http_status" status))
          :effects []}))))
 
+(defn prepare-faucet-claim
+  "Pure Sans-IO pre-flight validator for `faucet-claim` (BIP-038 onboarding DX).
+   Validates `invite_code`, `faucet_url`, and local `pubkey-hex`, failing closed
+   with counted `:faucet-claim-invalid-request` diagnostics (Rule 5)."
+  [state cmd-map]
+  (let [fail! (fn [err detail]
+                (let [st' (update-in state [:diagnostics :faucet-claim-invalid-request] (fnil inc 0))]
+                  {:ok? false
+                   :state st'
+                   :response {"ok" false
+                              "cmd" "faucet-claim"
+                              "claimed" false
+                              "error" err
+                              "detail" detail}
+                   :effects [{:effect :diagnose
+                              :type :diagnose
+                              :reason :faucet-claim-invalid-request
+                              :detail detail}]
+                   :net-envelopes []
+                   :stdout-events []}))
+        raw-url (or (get cmd-map "faucet_url")
+                    (get cmd-map "faucet-url")
+                    (:faucet-url cmd-map))
+        faucet-base (faucet/normalize-faucet-base-url raw-url)
+        raw-invite (or (get cmd-map "invite_code")
+                       (get cmd-map "invite-code")
+                       (:invite-code cmd-map))
+        invite-code (when (and (string? raw-invite) (not (str/blank? raw-invite)))
+                      (str/trim raw-invite))
+        net-uri (let [s (or (get cmd-map "subnet_id")
+                            (get cmd-map "subnet-id")
+                            (:subnet-id cmd-map)
+                            (:subnet-id state)
+                            "devnet.bitecho.org")]
+                  (if (or (nil? s) (str/blank? (str s)) (= "global" (str s)))
+                    "devnet.bitecho.org"
+                    (str/trim (str s))))
+        holder-pk (or (:pubkey-hex state) (:pubkey state))]
+    (cond
+      (nil? invite-code)
+      (fail! "missing-invite-code" "missing-or-blank-invite-code")
+
+      (nil? faucet-base)
+      (fail! "invalid-faucet-url" "faucet-url-must-use-http-or-https")
+
+      (or (not (string? holder-pk)) (str/blank? holder-pk))
+      (fail! "missing-holder-pubkey" "local-node-identity-pubkey-missing")
+
+      :else
+      {:ok? true
+       :state state
+       :faucet-url faucet-base
+       :challenge-url (str faucet-base "/faucet/v1/challenge")
+       :spend-dac-url (str faucet-base "/faucet/v1/spend-dac")
+       :network-uri net-uri
+       :invite-code invite-code
+       :holder-pubkey holder-pk
+       :response {"ok" true
+                  "cmd" "faucet-claim"
+                  "prepared" true
+                  "faucet_url" faucet-base
+                  "network_uri" net-uri
+                  "holder_pubkey" holder-pk}
+       :effects []
+       :net-envelopes []
+       :stdout-events []})))
+
+(defn commit-faucet-claim-outcome
+  "Pure Sans-IO post-HTTP outcome reducer for `faucet-claim` (BIP-038 onboarding DX).
+   Records claimed Spend-DAC metadata in local state on HTTP 2xx, or increments
+   `:faucet-claim-failed` and emits a counted `:diagnose` effect on failure (Rule 5)."
+  [state prep outcome]
+  (let [ok? (true? (:ok? outcome))
+        status (:status outcome)
+        stage (:stage outcome)
+        parsed (when (map? (:parsed outcome)) (:parsed outcome))]
+    (if-not ok?
+      (let [err (str (or (:error outcome)
+                         (when parsed (get parsed "error"))
+                         "faucet-claim-failed"))
+            st' (update-in state [:diagnostics :faucet-claim-failed] (fnil inc 0))]
+        {:state st'
+         :response (cond-> {"ok" false
+                            "cmd" "faucet-claim"
+                            "claimed" false
+                            "error" err
+                            "faucet_url" (:faucet-url prep)
+                            "network_uri" (:network-uri prep)}
+                     status (assoc "http_status" status)
+                     stage (assoc "stage" (name stage)))
+         :effects [{:effect :diagnose
+                    :type :diagnose
+                    :reason :faucet-claim-failed
+                    :stage stage
+                    :status status
+                    :detail err}]
+         :net-envelopes []
+         :stdout-events []})
+      (let [dac-id (or (get parsed "dac_id") (get-in parsed ["spend_dac" "dac_id"]))
+            vault-id (or (get parsed "vault_id") (get-in parsed ["spend_dac" "vault_id"]))
+            cap-val (or (get parsed "cap") (get parsed "cap_ech") (get-in parsed ["spend_dac" "cap"]))
+            spend-dac-map (get parsed "spend_dac")
+            st' (if (and (string? dac-id) (not (str/blank? dac-id)))
+                  (assoc-in state [:faucet-spend-dacs dac-id]
+                            (cond-> {:dac-id dac-id
+                                     :vault-id vault-id
+                                     :cap cap-val
+                                     :holder-pubkey (:holder-pubkey prep)
+                                     :network-uri (:network-uri prep)
+                                     :faucet-url (:faucet-url prep)}
+                              (map? spend-dac-map) (assoc :spend-dac spend-dac-map)))
+                  state)]
+        {:state st'
+         :response (cond-> {"ok" true
+                            "cmd" "faucet-claim"
+                            "claimed" true
+                            "faucet_url" (:faucet-url prep)
+                            "network_uri" (:network-uri prep)
+                            "holder_pubkey" (:holder-pubkey prep)}
+                     status (assoc "http_status" status)
+                     dac-id (assoc "dac_id" dac-id)
+                     vault-id (assoc "vault_id" vault-id)
+                     (some? cap-val) (assoc "cap" cap-val)
+                     (contains? parsed "consensus_submitted")
+                     (assoc "consensus_submitted" (boolean (get parsed "consensus_submitted")))
+                     (map? spend-dac-map) (assoc "spend_dac" spend-dac-map))
+         :effects []
+         :net-envelopes []
+         :stdout-events []}))))
+
 (defn plan-command-effects
   "Pure declarative shell-effect planner (`BIP-037` Wave 2 #1 & #2).
    Computes the canonical `:effects` vector for any command result so JVM, CLJS, and Hive
@@ -10164,6 +10295,7 @@
                   "backup-status" (exec-backup-status state)
                   "export-state" (exec-export-state state)
                   "import-state" (exec-import-state state effective-map)
+                  "faucet-claim" (dissoc (prepare-faucet-claim state effective-map) :ok?)
                   {:state (update-in state [:diagnostics :protocol-mismatch] (fnil inc 0))
                    :response {"ok" false
                               "error" "unknown-command"

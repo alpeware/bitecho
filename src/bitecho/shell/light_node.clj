@@ -10,6 +10,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
@@ -890,6 +891,71 @@
                 {:ok? true :status (.statusCode p-resp) :stage :publish-pointer}))))
         (catch Exception e
           {:ok? false :stage :put-blob :body (.getMessage e)})))))
+
+(defn handle-jvm-faucet-claim!
+  "BIP-038 onboarding DX (JVM): Executes native `faucet-claim` (`POST /faucet/v1/challenge` ->
+   sign canonical v2 Fressian holder PoP -> `POST /faucet/v1/spend-dac`) and commits the outcome
+   through pure `light-core/commit-faucet-claim-outcome`."
+  [cmd-map state-atom identity]
+  (let [prep (light-core/prepare-faucet-claim @state-atom cmd-map)]
+    (if-not (:ok? prep)
+      (do
+        (reset! state-atom (:state prep))
+        (dissoc prep :ok?))
+      (let [commit! (fn [outcome]
+                      (let [committed (light-core/commit-faucet-claim-outcome @state-atom prep outcome)]
+                        (when (:state committed) (reset! state-atom (:state committed)))
+                        committed))]
+        (try
+          (let [ch-req (-> (HttpRequest/newBuilder (URI/create (:challenge-url prep)))
+                           (.timeout (Duration/ofMillis 15000))
+                           (.header "Content-Type" "application/json")
+                           (.POST (HttpRequest$BodyPublishers/ofString
+                                   (json/write-str {"network_uri" (:network-uri prep)})))
+                           (.build))
+                ch-resp (.send ^HttpClient @shared-http11-client ch-req (HttpResponse$BodyHandlers/ofString))
+                ch-status (.statusCode ch-resp)
+                ch-parsed (try (json/read-str (.body ch-resp)) (catch Exception _ nil))
+                nonce (when (<= 200 ch-status 299)
+                        (faucet/extract-challenge-nonce ch-parsed))]
+            (if-not nonce
+              (commit! {:ok? false
+                        :stage :challenge
+                        :status ch-status
+                        :parsed ch-parsed
+                        :error (or (when (map? ch-parsed) (get ch-parsed "error"))
+                                   "faucet-challenge-failed")})
+              (let [req-res (faucet/build-spend-dac-claim-request
+                             {:holder-privkey (:privkey-bytes identity)
+                              :holder-pubkey (:holder-pubkey prep)
+                              :network-uri (:network-uri prep)
+                              :nonce nonce
+                              :invite-code (:invite-code prep)})]
+                (if-not (:ok? req-res)
+                  (commit! {:ok? false
+                            :stage :sign-pop
+                            :error (name (or (:error req-res) :faucet-pop-sign-failed))})
+                  (let [sd-req (-> (HttpRequest/newBuilder (URI/create (:spend-dac-url prep)))
+                                   (.timeout (Duration/ofMillis 15000))
+                                   (.header "Content-Type" "application/json")
+                                   (.POST (HttpRequest$BodyPublishers/ofString
+                                           (json/write-str (:body req-res))))
+                                   (.build))
+                        sd-resp (.send ^HttpClient @shared-http11-client sd-req (HttpResponse$BodyHandlers/ofString))
+                        sd-status (.statusCode sd-resp)
+                        sd-parsed (try (json/read-str (.body sd-resp)) (catch Exception _ nil))]
+                    (if (and (<= 200 sd-status 299)
+                             (map? sd-parsed)
+                             (true? (get sd-parsed "ok")))
+                      (commit! {:ok? true :status sd-status :parsed sd-parsed})
+                      (commit! {:ok? false
+                                :stage :spend-dac
+                                :status sd-status
+                                :parsed sd-parsed
+                                :error (or (when (map? sd-parsed) (get sd-parsed "error"))
+                                           "faucet-spend-dac-failed")})))))))
+          (catch Exception e
+            (commit! {:ok? false :stage :http :error (or (.getMessage e) "faucet-http-error")})))))))
 
 (defn post-directory-register!
   "BIP-037 Wave 3 F4 (JVM): Executes `:http/post-directory` against `POST /directory/v1/<domain>/<nickname>`."
@@ -2809,6 +2875,8 @@
       :enrich-artifact-cmd-map enrich-artifact-cmd-map
       :handle-stage-c-verb! (fn [v m sa id rurl copts on-done]
                               (on-done (handle-jvm-stage-c-verb! v m sa id rurl copts)))
+      :handle-faucet-claim! (fn [m sa id on-done]
+                              (on-done (handle-jvm-faucet-claim! m sa id)))
       :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                  (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
@@ -3701,6 +3769,8 @@
       :poll-relay-once! (fn [rurl id sa sf o on-done] (on-done (poll-and-ingest-relay-once! rurl id sa sf o)))
       :handle-stage-c-verb! (fn [v m sa id _sf rurl o on-done]
                               (binding [*out* *err*] (on-done (handle-jvm-stage-c-verb! v m sa id rurl o))))
+      :handle-faucet-claim! (fn [m sa id on-done]
+                              (binding [*out* *err*] (on-done (handle-jvm-faucet-claim! m sa id))))
       :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                  (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]

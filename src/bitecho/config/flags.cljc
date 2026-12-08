@@ -123,6 +123,18 @@
     :type :long
     :default 15000
     :shells #{:browser :node-light :jvm-light}
+    :security-relevant? false}
+   {:flag "--faucet-url"
+    :config-key :faucet-url
+    :type :string
+    :default "https://faucet.ingress.bitecho.org"
+    :shells light-cli-shells
+    :security-relevant? false}
+   {:flag "--invite-code"
+    :config-key :invite-code
+    :type :string
+    :default nil
+    :shells light-cli-shells
     :security-relevant? false}])
 
 (def security-relevant-flags
