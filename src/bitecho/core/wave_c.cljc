@@ -141,6 +141,16 @@
    :burn-floor 100
    :faucet-max-grant-ech 1000})
 
+(defn resolve-operational-param
+  "Pure Sans-IO downstream reader for circle-owned `:operational-params` (BIP-040 Wave C L2).
+   Reads `(get-in state [:operational-params k])` with fail-safe fallback to
+   `default-devnet-operational-params`."
+  [state k]
+  (let [v (get-in state [:operational-params k])]
+    (if (some? v)
+      v
+      (get default-devnet-operational-params k))))
+
 (defn validate-operational-params
   "Pure validator for circle-owned `params/operational` pointer payload.
    Fails closed with counted `:diagnose` `:invalid-operational-params` on any missing/out-of-range field."

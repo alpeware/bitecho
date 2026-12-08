@@ -8096,7 +8096,7 @@
                                   :pointer/seq seq-num
                                   :pointer/leader-term 1
                                   :pointer/target nil
-                                  :pointer/proof {:proof/type :self}
+                                  :pointer/proof (artifact-put-pointer-proof st-after-burn path)
                                   :pointer/timestamp ts}
                     ptr (assoc (data/sign-pointer eff-priv unsigned-ptr) :pointer/timestamp ts)
                     rep-payload {:protocol-version current-wire-version

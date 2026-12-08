@@ -3282,13 +3282,149 @@
                 {:ok? true :data {:capability_id cap-id :subnet_id sid :pointer ptr}}
                 {:ok? false :error :capability-not-found})))))}}))
 
+(defn- resolve-faucet-validator-urls
+  "Resolves upstream validator HTTPS URLs for standalone faucet epoch sync and Spend-DAC
+   validator forwarding (BIP-038 Gaps 1 & 2)."
+  [config]
+  (let [raw (or (get-in config [:faucet :validator-urls])
+                (get-in config [:faucet :upstream-urls])
+                (:validator-bootstrap-urls config)
+                (when (string? (:validator-bootstrap config))
+                  (when (str/starts-with? (str/trim (:validator-bootstrap config)) "http")
+                    [(:validator-bootstrap config)]))
+                (when (sequential? (:validator-bootstrap config))
+                  (:validator-bootstrap config))
+                ["https://ns1.bitecho.org"
+                 "https://ns2.bitecho.org"
+                 "https://ns3.bitecho.org"])]
+    (->> raw
+         (keep (fn [u]
+                 (when (and (string? u) (str/starts-with? (str/trim u) "http"))
+                   (str/replace (str/trim u) #"/+$" ""))))
+         distinct
+         vec)))
+
+(defn- poll-standalone-faucet-epoch!
+  "Fetches `/statusz` across upstream validator URLs when running standalone (`:validator-node nil`)
+   and monotonically advances `(:epoch-atom rt)` via `faucet/select-upstream-finalized-epoch`."
+  [rt]
+  (when (and (nil? (:validator-node rt))
+             (some? (:epoch-atom rt)))
+    (let [urls (resolve-faucet-validator-urls (:config rt))
+          total (count urls)]
+      (when (pos? total)
+        (let [snaps-atom (atom [])
+              done-atom (atom 0)
+              finish! (fn []
+                        (when (= (swap! done-atom inc) total)
+                          (let [res (faucet/select-upstream-finalized-epoch @(:epoch-atom rt) @snaps-atom)]
+                            (if (:ok? res)
+                              (swap! (:epoch-atom rt) max (:finalized-epoch res))
+                              (when-let [d (:diagnose res)]
+                                (apply-shell-event! (:shell-atom rt) d))))))]
+          (doseq [base urls]
+            (try
+              (let [target-url (str base "/statusz")
+                    mod (if (str/starts-with? target-url "https://") node-https node-http)
+                    req (.get mod target-url
+                              #js {:timeout 5000}
+                              (fn [^js resp]
+                                (let [chunks #js []]
+                                  (.on resp "data" (fn [c] (.push chunks c)))
+                                  (.on resp "end"
+                                       (fn []
+                                         (try
+                                           (let [txt (.toString (.concat js/Buffer chunks) "utf8")
+                                                 parsed (js->clj (js/JSON.parse txt) :keywordize-keys true)]
+                                             (swap! snaps-atom conj parsed))
+                                           (catch :default _ nil))
+                                         (finish!))))))]
+                (.on req "error" (fn [_] (finish!)))
+                (.on req "timeout" (fn [] (.destroy req) (finish!))))
+              (catch :default _ (finish!)))))))))
+
+(defn- start-standalone-faucet-epoch-loop!
+  "BIP-038 Gap 1 (M1): Runs `poll-standalone-faucet-epoch!` immediately at startup and
+   every 15s when running as a standalone faucet (`:validator-node nil`, `:faucet {:enabled? true}`)."
+  [config rt]
+  (when (and (nil? (:validator-node rt))
+             (boolean (get-in config [:faucet :enabled?] false)))
+    (poll-standalone-faucet-epoch! rt)
+    (let [interval-ms (long (get-in config [:faucet :epoch-sync-interval-ms] 15000))]
+      (js/setInterval #(poll-standalone-faucet-epoch! rt) interval-ms))))
+
+(defn- forward-faucet-spend-dac-issue!
+  "Forwards `:submit-vault-spend-dac-issue` effects from `POST /faucet/v1/spend-dac` to
+   configured upstream validators as signed Fressian agent envelopes (`envelope_hex`, H1),
+   emitting counted `:diagnose` on failure."
+  [rt sd-res]
+  (let [urls (resolve-faucet-validator-urls (:config rt))
+        signer (when (and (:default-sender rt) (:node-privkey rt))
+                 {:pubkey (:default-sender rt)
+                  :privkey (:node-privkey rt)})
+        fwd (faucet/build-validator-spend-dac-forward sd-res urls signer)]
+    (if-not (:ok? fwd)
+      (do
+        (when-let [d (:diagnose fwd)]
+          (apply-shell-event! (:shell-atom rt) d))
+        [])
+      (let [targets (mapv :url (:requests fwd))]
+        (doseq [{:keys [url envelope-hex]} (:requests fwd)]
+          (try
+            (let [body-str (js/JSON.stringify
+                            (clj->js {:envelope_hex envelope-hex}))
+                  body-buf (.from js/Buffer body-str "utf8")
+                  mod (if (str/starts-with? url "https://") node-https node-http)
+                  req (.request mod url
+                                #js {:method "POST"
+                                     :timeout 8000
+                                     :headers #js {"Content-Type" "application/json"
+                                                   "Content-Length" (.-length body-buf)}}
+                                (fn [^js resp]
+                                  (.resume resp)
+                                  (when (>= (long (or (.-statusCode resp) 500)) 400)
+                                    (apply-shell-event! (:shell-atom rt)
+                                                        {:effect :diagnose
+                                                         :type :diagnose
+                                                         :reason :faucet-validator-forward-failed
+                                                         :url url
+                                                         :status (.-statusCode resp)}))))]
+              (.on req "error"
+                   (fn [e]
+                     (apply-shell-event! (:shell-atom rt)
+                                         {:effect :diagnose
+                                          :type :diagnose
+                                          :reason :faucet-validator-forward-failed
+                                          :url url
+                                          :error (or (.-message e) (str e))})))
+              (.on req "timeout"
+                   (fn []
+                     (.destroy req)
+                     (apply-shell-event! (:shell-atom rt)
+                                         {:effect :diagnose
+                                          :type :diagnose
+                                          :reason :faucet-validator-forward-failed
+                                          :url url
+                                          :error "timeout"})))
+              (.write req body-buf)
+              (.end req))
+            (catch :default e
+              (apply-shell-event! (:shell-atom rt)
+                                  {:effect :diagnose
+                                   :type :diagnose
+                                   :reason :faucet-validator-forward-failed
+                                   :url url
+                                   :error (or (.-message e) (str e))}))))
+        targets))))
+
 (defn- handle-faucet-endpoint!
   [req res rt faucet-atom clean-path query-str method]
   (let [now-ms (.now js/Date)
         config (:config rt)]
     (cond
       (= clean-path "/faucet/v1/challenge")
-      (let [qparams (core-infra/parse-query-params query-str)
+      (let [_ (poll-standalone-faucet-epoch! rt)
+            qparams (core-infra/parse-query-params query-str)
             issue! (fn [body-buf _]
                      (let [body-json (when (and body-buf (pos? (.-length body-buf)))
                                        (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
@@ -3384,75 +3520,79 @@
       (= clean-path "/faucet/v1/spend-dac")
       (if (not= method "POST")
         (send-json! res 405 {:ok false :error "method-not-allowed"})
-        (read-req-body-bounded!
-         req 65536
-         (fn [body-buf exceeded?]
-           (if exceeded?
-             (send-json! res 413 {:ok false :error "payload-too-large"})
-             (let [body-json (when (and body-buf (pos? (.-length body-buf)))
-                               (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
-                   raw-att (get body-json "attestation")
-                   attestation (when (map? raw-att)
-                                 {:attestation-object-hex (or (get raw-att "attestation_object_hex")
-                                                              (get raw-att "attestation-object-hex")
-                                                              (get raw-att "attestationObject"))
-                                  :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
-                                                            (get raw-att "client-data-hash-hex")
-                                                            (get raw-att "clientDataHash"))
-                                  :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
-                                  :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
-                                  :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
-                                  :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))})
-                   sd-req (cond-> {:nonce (get body-json "nonce")
-                                   :network-uri (or (get body-json "network_uri") (:network-uri config) "devnet.bitecho.org")
-                                   :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
-                                   :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
-                                   :epoch (current-finalized-epoch rt)}
-                            (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
-                            (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
-                            (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
-                            (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
-                            (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
-                            attestation (assoc :attestation attestation))
-                   res-box (atom nil)
-                   _ (swap! faucet-atom
-                            (fn [st]
-                              (let [r (faucet/reduce-faucet-spend-dac-issue st sd-req now-ms)]
-                                (reset! res-box r)
-                                (:state r))))
-                   sd-res @res-box]
-               (if-not (:ok? sd-res)
-                 (send-json! res (if (= :faucet-spend-dac-disabled (:error sd-res)) 403 400)
-                             {:ok false
-                              :error (name (or (:error sd-res) :faucet-spend-dac-rejected))
-                              :reason (:reason sd-res)})
-                 (do
-                   (when (and (:nullifier-blob sd-res) (:nullifier-pointer sd-res))
-                     (submit-subnet-event! rt {:type :put-blob
-                                               :blob (:nullifier-blob sd-res)
-                                               :sender (:default-sender rt)
-                                               :now-ms now-ms})
-                     (submit-subnet-event! rt {:type :publish-pointer
-                                               :pointer (:nullifier-pointer sd-res)
-                                               :sender (:default-sender rt)
-                                               :now-ms now-ms}))
-                   (send-json! res 200
-                               (cond-> {:ok true
-                                        :dac_id (:dac-id sd-res)
-                                        :vault_id (:vault-id sd-res)
-                                        :issuer (:issuer sd-res)
-                                        :holder (:holder sd-res)
-                                        :cap (:cap sd-res)
-                                        :max_per_epoch_bps (:max-per-epoch-bps sd-res)
-                                        :issued_epoch (:issued-epoch sd-res)
-                                        :expires_epoch (:expires-epoch sd-res)
-                                        :auth_mode (name (or (:auth-mode sd-res) :invite))
-                                        :vault_spend_dac_issue_payload (:vault-spend-dac-issue-payload sd-res)
-                                        :signed_spend_dac (:signed-spend-dac sd-res)}
-                                 (:nullifier-path sd-res)
-                                 (assoc :nullifier_path (:nullifier-path sd-res)
-                                        :nullifier_cid (:nullifier-cid sd-res)
-                                        :hardware_nullifier (:hardware-nullifier sd-res)))))))))))
+        (do
+          (when (<= (current-finalized-epoch rt) 1)
+            (poll-standalone-faucet-epoch! rt))
+          (read-req-body-bounded!
+           req 65536
+           (fn [body-buf exceeded?]
+             (if exceeded?
+               (send-json! res 413 {:ok false :error "payload-too-large"})
+               (let [body-json (when (and body-buf (pos? (.-length body-buf)))
+                                 (try (js->clj (js/JSON.parse (.toString body-buf "utf8"))) (catch :default _ nil)))
+                     raw-att (get body-json "attestation")
+                     attestation (when (map? raw-att)
+                                   {:attestation-object-hex (or (get raw-att "attestation_object_hex")
+                                                                (get raw-att "attestation-object-hex")
+                                                                (get raw-att "attestationObject"))
+                                    :client-data-hash-hex (or (get raw-att "client_data_hash_hex")
+                                                              (get raw-att "client-data-hash-hex")
+                                                              (get raw-att "clientDataHash"))
+                                    :hw-pubkey (or (get raw-att "hw_pubkey") (get raw-att "hw-pubkey"))
+                                    :assertion-sig (or (get raw-att "assertion_sig") (get raw-att "assertion-sig"))
+                                    :claimant-pop-sig (or (get raw-att "claimant_pop_sig") (get raw-att "claimant-pop-sig"))
+                                    :cred-hash-bound? (boolean (or (get raw-att "cred_hash_bound?") (get raw-att "cred-hash-bound?")))})
+                     sd-req (cond-> {:nonce (get body-json "nonce")
+                                     :network-uri (or (get body-json "network_uri") (:network-uri config) "devnet.bitecho.org")
+                                     :holder-pubkey (or (get body-json "holder_pubkey") (get body-json "holder"))
+                                     :holder-pop-sig (or (get body-json "holder_pop_sig") (get body-json "pop_sig"))
+                                     :epoch (current-finalized-epoch rt)}
+                              (get body-json "invite_code") (assoc :invite-code (get body-json "invite_code"))
+                              (get body-json "credential_id_hash") (assoc :credential-id-hash (get body-json "credential_id_hash"))
+                              (some? (get body-json "cap")) (assoc :cap (get body-json "cap"))
+                              (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
+                              (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
+                              attestation (assoc :attestation attestation))
+                     res-box (atom nil)
+                     _ (swap! faucet-atom
+                              (fn [st]
+                                (let [r (faucet/reduce-faucet-spend-dac-issue st sd-req now-ms)]
+                                  (reset! res-box r)
+                                  (:state r))))
+                     sd-res @res-box]
+                 (if-not (:ok? sd-res)
+                   (send-json! res (if (= :faucet-spend-dac-disabled (:error sd-res)) 403 400)
+                               {:ok false
+                                :error (name (or (:error sd-res) :faucet-spend-dac-rejected))
+                                :reason (:reason sd-res)})
+                   (let [fwd-targets (forward-faucet-spend-dac-issue! rt sd-res)]
+                     (when (and (:nullifier-blob sd-res) (:nullifier-pointer sd-res))
+                       (submit-subnet-event! rt {:type :put-blob
+                                                 :blob (:nullifier-blob sd-res)
+                                                 :sender (:default-sender rt)
+                                                 :now-ms now-ms})
+                       (submit-subnet-event! rt {:type :publish-pointer
+                                                 :pointer (:nullifier-pointer sd-res)
+                                                 :sender (:default-sender rt)
+                                                 :now-ms now-ms}))
+                     (send-json! res 200
+                                 (cond-> {:ok true
+                                          :dac_id (:dac-id sd-res)
+                                          :vault_id (:vault-id sd-res)
+                                          :issuer (:issuer sd-res)
+                                          :holder (:holder sd-res)
+                                          :cap (:cap sd-res)
+                                          :max_per_epoch_bps (:max-per-epoch-bps sd-res)
+                                          :issued_epoch (:issued-epoch sd-res)
+                                          :expires_epoch (:expires-epoch sd-res)
+                                          :auth_mode (name (or (:auth-mode sd-res) :invite))
+                                          :vault_spend_dac_issue_payload (:vault-spend-dac-issue-payload sd-res)
+                                          :signed_spend_dac (:signed-spend-dac sd-res)
+                                          :validator_forward_targets fwd-targets}
+                                   (:nullifier-path sd-res)
+                                   (assoc :nullifier_path (:nullifier-path sd-res)
+                                          :nullifier_cid (:nullifier-cid sd-res)
+                                          :hardware_nullifier (:hardware-nullifier sd-res))))))))))))
 
       :else
       (send-json! res 404 {:ok false :error "not-found" :path clean-path}))))
@@ -7045,6 +7185,10 @@
       ;; Heartbeat loop
           (when-let [hb-timer (start-peer-heartbeat-loop! config rt)]
             (swap! stop-fns conj #(js/clearInterval hb-timer)))
+
+      ;; BIP-038 Gap 1 (M1): standalone faucet startup + 15s periodic upstream epoch sync
+          (when-let [faucet-ep-timer (start-standalone-faucet-epoch-loop! config rt)]
+            (swap! stop-fns conj #(js/clearInterval faucet-ep-timer)))
 
       ;; P-OBS-4 / D38.1 / D39.5: 60s signed observability digest & rolling SLA publisher
           (when-not (false? (:publish-telemetry? config))

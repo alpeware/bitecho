@@ -1405,10 +1405,13 @@
                                         (cond-> (:instance init-res)
                                           (:policy snap) (assoc :policy (merge-upgraded-policy default-pol (:policy snap))))
                                         (:pointers snap))
-                                (:instance init-res))]
-                (cond-> (assoc base-inst
-                               :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))
-                  (:ok? op-params-res) (assoc :operational-params (:params op-params-res))))]
+                                (:instance init-res))
+                    inst1 (cond-> (assoc base-inst
+                                         :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))
+                            (:ok? op-params-res) (assoc :operational-params (:params op-params-res)))]
+                (assoc inst1
+                       :effective-sci-escrow-ttl-epochs (wave-c/resolve-operational-param inst1 :sci-escrow-ttl-epochs)
+                       :effective-settled-escrow-ids-cap (wave-c/resolve-operational-param inst1 :settled-escrow-ids-cap)))]
     {:all-nodes all-nodes
      :trust-anchors trust-anchors
      :default-policy default-pol

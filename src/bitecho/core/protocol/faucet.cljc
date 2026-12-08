@@ -1572,3 +1572,108 @@
                                        :nullifier-record nullifier-record
                                        :nullifier-blob nullifier-blob)
                    nullifier-ptr (assoc :nullifier-pointer nullifier-ptr)))))))))))
+
+;; =============================================================================
+;; 7. Standalone Faucet Upstream Epoch Sync & Validator Spend-DAC Forwarding
+;; =============================================================================
+
+(defn select-upstream-finalized-epoch
+  "Pure Sans-IO monotonic quorum-median selector for standalone faucet upstream `/statusz`
+   snapshots (BIP-038 Gap 1). Never regresses below `current-epoch`; emits counted `:diagnose`
+   `:faucet-upstream-epoch-sync-failed` when no valid positive `finalized_epoch` readings exist."
+  [current-epoch snapshots]
+  (let [cur (long (or current-epoch 0))
+        valid-eps (->> snapshots
+                       (keep (fn [s]
+                               (when (map? s)
+                                 (let [ok-val (if (contains? s :ok)
+                                                (:ok s)
+                                                (get s "ok" true))
+                                       raw-ep (or (:finalized_epoch s)
+                                                  (:finalized-epoch s)
+                                                  (get s "finalized_epoch")
+                                                  (get s "finalized-epoch"))]
+                                   (when (and (not (false? ok-val))
+                                              (integer? raw-ep)
+                                              (pos? (long raw-ep)))
+                                     (long raw-ep))))))
+                       sort
+                       vec)]
+    (if (empty? valid-eps)
+      {:ok? false
+       :finalized-epoch cur
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :faucet-upstream-epoch-sync-failed
+                  :current-epoch cur}}
+      (let [median-ep (nth valid-eps (quot (count valid-eps) 2))
+            next-ep (max cur (long median-ep))]
+        {:ok? true
+         :finalized-epoch next-ep
+         :sample-count (count valid-eps)
+         :diagnose nil}))))
+
+(defn build-validator-spend-dac-forward
+  "Pure Sans-IO builder that extracts `:submit-vault-spend-dac-issue` effects from a
+   `reduce-faucet-spend-dac-issue` result, signs a canonical Fressian agent envelope
+   matching `bitecho.core.protocol.relay/verify-envelope-signature` (`relay.cljc:398-405`),
+   and constructs `/relay/v1/send` forward requests for configured upstream validator
+   endpoints (BIP-038 Gap 2, H1). Emits counted `:diagnose` on missing payload, signer,
+   or unconfigured endpoints."
+  ([sd-res validator-urls]
+   (build-validator-spend-dac-forward sd-res validator-urls nil))
+  ([sd-res validator-urls signer]
+   (let [payload (or (some #(when (= :submit-vault-spend-dac-issue (:effect %)) (:payload %))
+                           (:effects sd-res))
+                     (:vault-spend-dac-issue-payload sd-res))
+         urls (->> validator-urls
+                   (keep (fn [u]
+                           (when (and (string? u) (not (str/blank? u)))
+                             (str/replace (str/trim u) #"/+$" ""))))
+                   distinct
+                   vec)
+         signer-pk (when (and (map? signer) (string? (:pubkey signer)) (not (str/blank? (:pubkey signer))))
+                     (str/lower-case (str/trim (:pubkey signer))))
+         signer-sk (when (map? signer) (:privkey signer))]
+     (cond
+       (nil? payload)
+       {:ok? false
+        :requests []
+        :diagnose {:effect :diagnose
+                   :type :diagnose
+                   :reason :faucet-validator-forward-missing-payload}}
+
+       (empty? urls)
+       {:ok? false
+        :requests []
+        :diagnose {:effect :diagnose
+                   :type :diagnose
+                   :reason :faucet-validator-forward-unconfigured
+                   :dac-id (:dac-id sd-res)}}
+
+       (or (nil? signer-pk) (nil? signer-sk))
+       {:ok? false
+        :requests []
+        :diagnose {:effect :diagnose
+                   :type :diagnose
+                   :reason :faucet-validator-forward-missing-signer
+                   :dac-id (:dac-id sd-res)}}
+
+       :else
+       (let [clean-ev (dissoc payload :sender :sender-pubkey-bytes :rng "sender" "sender-pubkey-bytes" "rng")
+             sig-bytes (crypto/sign-canonical signer-sk [signer-pk (crypto/canonicalize-agent-event clean-ev)])
+             envelope {:agent-pubkey signer-pk
+                       :event payload
+                       :signature (basalt/bytes->hex sig-bytes)}
+             wire-bytes (fressian/encode-wire envelope)
+             envelope-hex (basalt/bytes->hex wire-bytes)]
+         {:ok? true
+          :requests (mapv (fn [base]
+                            {:url (str base "/relay/v1/send")
+                             :base-url base
+                             :payload payload
+                             :envelope envelope
+                             :wire-bytes wire-bytes
+                             :envelope-hex envelope-hex})
+                          urls)
+          :diagnose nil})))))
