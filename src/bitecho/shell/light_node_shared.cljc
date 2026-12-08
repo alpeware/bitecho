@@ -1374,87 +1374,175 @@
 
 (defn maybe-sync-account-state!
   "Shared cross-platform CPS-capable chain-state quorum sync (`P-NET-1`):
-   tries explicit relay URL -> fast bootstrap relay -> in-band validator quorum ->
-   relay fallback -> optional `:accountz-fetcher`."
+   respects transport preference via `rpc/choose-rpc-transport-order` — tries in-band
+   wire validator quorum FIRST when available (unless `--relay-only` or `:transport`
+   `#{:http-relay :connect}` is explicitly set), falling back to HTTPS `/relay/v1/chain-state`
+   with a counted `:chain-state-http-fallback` diagnostic on wire failure/unavailability."
   [state-atom bootstrap pubkey privkey-bytes opts io on-done]
   (let [gen-nonce! (:gen-nonce! io)
         fetch-relay! (:fetch-relay-chain-state! io)
+        emit-diag! (:emit-diagnose! io)
+        record-diag! (fn [diag]
+                       (when diag
+                         (when (atom-instance? state-atom)
+                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
+                         (when (fn? emit-diag!) (emit-diag! diag))))
         record-fail! (fn [err]
-                       (swap! state-atom update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0))
-                       (on-done {:ok? false :error err}))]
-    (if (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
-      (let [nonce (gen-nonce!)]
-        (fetch-relay!
-         (:relay-url opts) {:pubkey pubkey :nonce nonce :timeout-ms (:timeout-ms opts)}
-         (fn [relay-resp]
-           (let [r (verify-and-apply-relay-snapshots! state-atom bootstrap pubkey nonce opts relay-resp)]
-             (if (:ok? r)
-               (on-done r)
-               (record-fail! (:error r)))))))
-      (let [proceed-inband!
-            (fn []
-              (let [id (or (:identity opts) {:pubkey-hex pubkey :privkey-bytes privkey-bytes})]
-                ((:fetch-inband-quorum! io)
-                 id bootstrap pubkey privkey-bytes opts
-                 (fn [inband-res]
-                   (cond
-                     (:ok? inband-res)
-                     (do
-                       (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st (:snapshot inband-res))))
-                       (on-done {:ok? true :state @state-atom :quorum-result inband-res}))
+                       (when (atom-instance? state-atom)
+                         (swap! state-atom update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0)))
+                       (on-done {:ok? false :error err}))
+        explicit-relay-url (when (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
+                             (:relay-url opts))
+        inferred-relay-url (when-let [f (:infer-bootstrap-relay-url io)] (f bootstrap opts))
+        fallback-url (or explicit-relay-url
+                         inferred-relay-url
+                         (:relay-url bootstrap)
+                         (get-in bootstrap [:relay :url])
+                         (when (:auto-relay-fallback? opts) "https://bitecho.org/relay/v1"))
+        wire-available? (boolean (and (fn? (:fetch-inband-quorum! io))
+                                      (seq (:nodes bootstrap))))
+        plan (rpc/choose-rpc-transport-order
+              {:op :chain-state
+               :relay-only? (boolean (:relay-only? opts))
+               :transport (:transport opts)
+               :wire-available? wire-available?
+               :http-fallback-url fallback-url})
+        run-http! (fn [url fallback?]
+                    (let [nonce (gen-nonce!)]
+                      (fetch-relay!
+                       url {:pubkey pubkey :nonce nonce :timeout-ms (:timeout-ms opts)}
+                       (fn [relay-resp]
+                         (let [r (verify-and-apply-relay-snapshots! state-atom bootstrap pubkey nonce opts relay-resp)]
+                           (if (:ok? r)
+                             (on-done (assoc r :transport :http :fallback? (boolean fallback?)))
+                             (record-fail! (:error r))))))))]
+    (cond
+      (= [:http] (:order plan))
+      (do
+        (when-let [d (:diagnose plan)]
+          (record-diag! d))
+        (run-http! fallback-url (not (:explicit-http? plan))))
 
-                     (and (or (:auto-relay-fallback? opts)
-                              (:relay-url bootstrap)
-                              (get-in bootstrap [:relay :url]))
-                          (not (:relay-url opts)))
-                     (let [fallback-url (or (:relay-url bootstrap)
-                                            (get-in bootstrap [:relay :url])
-                                            "https://bitecho.org/relay/v1")]
-                       (maybe-sync-account-state! state-atom bootstrap pubkey privkey-bytes
-                                                  (assoc opts :relay-url fallback-url) io on-done))
+      (= :wire (first (:order plan)))
+      (let [id (or (:identity opts) {:pubkey-hex pubkey :privkey-bytes privkey-bytes})]
+        ((:fetch-inband-quorum! io)
+         id bootstrap pubkey privkey-bytes opts
+         (fn [inband-res]
+           (cond
+             (:ok? inband-res)
+             (do
+               (swap! state-atom (fn [st] (light-core/apply-verified-chain-state-snapshot st (:snapshot inband-res))))
+               (on-done {:ok? true :transport :wire :state @state-atom :quorum-result inband-res}))
 
-                     (and (not= (:error inband-res) "no-inband-snapshots-returned")
-                          (not= (:error inband-res) "empty-bootstrap-nodes"))
-                     (on-done {:ok? false :error (:error inband-res)})
+             (and (= [:wire :http] (:order plan)) fallback-url)
+             (do
+               (record-diag! (rpc/make-http-fallback-diagnose :chain-state (or (:error inband-res) :wire-failed)))
+               (run-http! fallback-url true))
 
-                     (:accountz-fetcher opts)
-                     (if-let [resp ((:accountz-fetcher opts) bootstrap pubkey opts)]
-                       (if (:account resp)
-                         (let [cmd {"cmd" "sync-account"
-                                    "balance" (get-in resp [:account :balance] 0)
-                                    "spendable" (:spendable resp)
-                                    "seq" (get-in resp [:account :seq] 0)
-                                    "deps" (vec (get-in resp [:account :deps] []))
-                                    "finalized_epoch" (:finalized-epoch resp 0)}
-                               res (light-core/handle-command @state-atom cmd privkey-bytes)]
-                           (reset! state-atom (:state res))
-                           (on-done {:ok? true :state @state-atom :accountz resp}))
-                         (on-done {:ok? false :error "no-account-in-accountz"}))
-                       (on-done {:ok? false :error "accountz-fetcher-returned-nil"}))
+             (and (not= (:error inband-res) "no-inband-snapshots-returned")
+                  (not= (:error inband-res) "empty-bootstrap-nodes"))
+             (on-done {:ok? false :error (:error inband-res)})
 
-                     :else
-                     (let [err (or (:error inband-res) "no-inband-snapshots-returned")]
-                       (swap! state-atom (fn [st]
-                                           (-> st
-                                               (update-in [:diagnostics :account-sync-inband-failed] (fnil inc 0))
-                                               (update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0)))))
-                       (on-done {:synced false :ok? false :reason err :error err})))))))
-            fast-relay-url (when-let [f (:infer-bootstrap-relay-url io)] (f bootstrap opts))]
-        (if fast-relay-url
-          (let [nonce (gen-nonce!)]
-            (fetch-relay!
-             fast-relay-url {:pubkey pubkey :nonce nonce :timeout-ms (or (:timeout-ms opts) 3000)}
-             (fn [relay-resp]
-               (let [r (verify-and-apply-relay-snapshots! state-atom bootstrap pubkey nonce opts relay-resp)]
-                 (if (:ok? r)
-                   (on-done r)
-                   (proceed-inband!))))))
-          (proceed-inband!))))))
+             (:accountz-fetcher opts)
+             (if-let [resp ((:accountz-fetcher opts) bootstrap pubkey opts)]
+               (if (:account resp)
+                 (let [cmd {"cmd" "sync-account"
+                            "balance" (get-in resp [:account :balance] 0)
+                            "spendable" (:spendable resp)
+                            "seq" (get-in resp [:account :seq] 0)
+                            "deps" (vec (get-in resp [:account :deps] []))
+                            "finalized_epoch" (:finalized-epoch resp 0)}
+                       res (light-core/handle-command @state-atom cmd privkey-bytes)]
+                   (reset! state-atom (:state res))
+                   (on-done {:ok? true :state @state-atom :accountz resp}))
+                 (on-done {:ok? false :error "no-account-in-accountz"}))
+               (on-done {:ok? false :error "accountz-fetcher-returned-nil"}))
+
+             :else
+             (let [err (or (:error inband-res) "no-inband-snapshots-returned")]
+               (swap! state-atom (fn [st]
+                                   (-> st
+                                       (update-in [:diagnostics :account-sync-inband-failed] (fnil inc 0))
+                                       (update-in [:diagnostics :chain-state-sync-failed] (fnil inc 0)))))
+               (on-done {:synced false :ok? false :reason err :error err}))))))
+
+      :else
+      (do
+        (when-let [d (:diagnose plan)]
+          (record-diag! d))
+        (record-fail! (or (:error plan) :no-transport-available))))))
 
 (defn query-statusz-wire-first!
-  "RED stub for wire-first `:statusz` RPC query with HTTP fallback."
-  [_state-atom _opts _io on-done]
-  (on-done {:ok? false :error :unimplemented}))
+  "Shared cross-platform CPS-capable `:statusz` RPC query respecting transport preference
+   (`rpc/choose-rpc-transport-order`): tries wire `:rpc-req :statusz` first when available
+   (zero HTTP calls), falling back to HTTP `GET /statusz` with counted `:statusz-http-fallback`
+   diagnostic when wire fails or is unavailable (honoring explicit `--relay-only` cleanly)."
+  [state-atom opts io on-done]
+  (let [emit-diag! (:emit-diagnose! io)
+        record-diag! (fn [diag]
+                       (when diag
+                         (when (atom-instance? state-atom)
+                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
+                         (when (fn? emit-diag!) (emit-diag! diag))))
+        http-url (or (:http-url opts) (:relay-url opts))
+        wire-available? (boolean (and (fn? (:query-wire-statusz! io))
+                                      (if (contains? opts :wire-available?)
+                                        (:wire-available? opts)
+                                        true)))
+        plan (rpc/choose-rpc-transport-order
+              {:op :statusz
+               :relay-only? (boolean (:relay-only? opts))
+               :transport (:transport opts)
+               :wire-available? wire-available?
+               :http-fallback-url http-url})
+        req-id (or (:req-id opts) (str "statusz-" (now-ms)))
+        payload (cond-> {}
+                  (:node-id opts) (assoc :node-id (:node-id opts)))
+        rpc-req (rpc/make-rpc-req req-id :statusz payload)
+        run-http! (fn [fallback?]
+                    (if (fn? (:fetch-http-statusz! io))
+                      ((:fetch-http-statusz! io)
+                       http-url
+                       (fn [http-res]
+                         (if (:ok? http-res)
+                           (on-done {:ok? true
+                                     :transport :http
+                                     :fallback? (boolean fallback?)
+                                     :statusz (or (:data http-res) (:statusz http-res))})
+                           (on-done {:ok? false
+                                     :transport :http
+                                     :fallback? (boolean fallback?)
+                                     :error (or (:error http-res) :statusz-http-failed)}))))
+                      (on-done {:ok? false :error :http-statusz-adapter-missing})))]
+    (cond
+      (= [:http] (:order plan))
+      (do
+        (when-let [d (:diagnose plan)]
+          (record-diag! d))
+        (run-http! (not (:explicit-http? plan))))
+
+      (= :wire (first (:order plan)))
+      ((:query-wire-statusz! io)
+       rpc-req
+       (fn [wire-res]
+         (if (:ok? wire-res)
+           (on-done {:ok? true
+                     :transport :wire
+                     :fallback? false
+                     :statusz (or (:data wire-res) (:statusz wire-res))})
+           (if (and (= [:wire :http] (:order plan)) http-url)
+             (do
+               (record-diag! (rpc/make-http-fallback-diagnose :statusz (or (:error wire-res) :wire-failed)))
+               (run-http! true))
+             (on-done {:ok? false
+                       :transport :wire
+                       :error (or (:error wire-res) :statusz-wire-failed)})))))
+
+      :else
+      (do
+        (when-let [d (:diagnose plan)]
+          (record-diag! d))
+        (on-done {:ok? false :error (or (:error plan) :no-transport-available)})))))
 
 (defn connect-validators!
   "Shared cross-platform CPS-capable validator failover dialer."

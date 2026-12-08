@@ -20,11 +20,12 @@
 ;; =============================================================================
 
 (def supported-rpc-ops
-  "Exact 13 canonical RPC ops per consented BIP-039 Draft 2 rev 2 §2 Pillar 1."
+  "Exact 14 canonical RPC ops per consented BIP-039 Draft 2 rev 2 §2 Pillar 1 + `:statusz` Tier 1 read."
   #{:relay-send
     :relay-poll
     :relay-ack
     :chain-state
+    :statusz
     :blob-put
     :blob-get-chunk
     :pointer-put
@@ -528,14 +529,66 @@
                 :reason :no-transport-available}}))
 
 (defn make-http-fallback-diagnose
-  "RED stub for wire -> HTTP fallback diagnostic."
-  [_op _cause]
-  nil)
+  "Pure Rule 5 counted diagnostic for wire -> HTTP fallback on `:chain-state` / `:statusz`."
+  [op cause]
+  (let [reason (case op
+                 :statusz :statusz-http-fallback
+                 :chain-state :chain-state-http-fallback
+                 :rpc-http-fallback)]
+    {:effect :diagnose
+     :type :diagnose
+     :reason reason
+     :op op
+     :cause (or cause :wire-unavailable)}))
 
 (defn choose-rpc-transport-order
-  "RED stub for wire-first transport order planner."
-  [_opts]
-  {:order [:http] :diagnose nil})
+  "Pure Sans-IO transport-preference planner for `:chain-state` and `:statusz` across
+   all 3 light-node shells (Browser, Node.js, JVM; Rules 2, 5).
+   - Explicit `--relay-only` (or `:transport` in `#{:http-relay :connect}`): selects `[:http]`
+     directly with zero fallback diagnostic (fails closed with `[]` + `:no-transport-available`
+     if no HTTP URL is available).
+   - When `:wire-available?` is true: prefers `:wire` first (`[:wire :http]` if HTTP fallback URL
+     is present, else `[:wire]`) with zero fallback diagnostic.
+   - When `:wire-available?` is false: falls back to `[:http]` with a counted `:diagnose`
+     (`:chain-state-http-fallback` or `:statusz-http-fallback`), or fails closed with `[]` +
+     `:no-transport-available` if no HTTP URL is present."
+  [{:keys [op relay-only? transport wire-available? http-fallback-url]}]
+  (let [explicit-http? (or (true? relay-only?)
+                           (= :http-relay transport)
+                           (= :connect transport))
+        has-http? (and (string? http-fallback-url) (not (str/blank? http-fallback-url)))]
+    (cond
+      explicit-http?
+      (if has-http?
+        {:order [:http]
+         :explicit-http? true
+         :diagnose nil}
+        {:order []
+         :explicit-http? true
+         :error :no-transport-available
+         :diagnose {:effect :diagnose
+                    :type :diagnose
+                    :reason :no-transport-available
+                    :op op}})
+
+      (true? wire-available?)
+      {:order (if has-http? [:wire :http] [:wire])
+       :explicit-http? false
+       :diagnose nil}
+
+      has-http?
+      {:order [:http]
+       :explicit-http? false
+       :diagnose (make-http-fallback-diagnose op :wire-unavailable)}
+
+      :else
+      {:order []
+       :explicit-http? false
+       :error :no-transport-available
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :no-transport-available
+                  :op op}})))
 
 ;; =============================================================================
 ;; 5. Single-Authority Generation-Tagged RPC Client Correlation Reducer (Rule 4)

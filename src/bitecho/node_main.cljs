@@ -3644,8 +3644,9 @@
         (step candidates)))))
 
 (defn maybe-sync-account-state!
-  "Attempts fast HTTPS `/relay/v1/chain-state` 2f+1 quorum verification first on Node.js, falling back to
-   in-band validator quorum sync. Delegates to `ln-shared/maybe-sync-account-state!`."
+  "Wire-first chain-state 2f+1 quorum sync on Node.js (tries in-band validator quorum first,
+   falling back to HTTPS `/relay/v1/chain-state` with counted `:chain-state-http-fallback`
+   unless explicit `--relay-only` is set). Delegates to `ln-shared/maybe-sync-account-state!`."
   [state-atom bootstrap pubkey privkey-bytes opts cb]
   (let [opts' (if (and (not (:relay-url opts)) (:relay_url opts))
                 (assoc opts :relay-url (:relay_url opts))
@@ -3663,6 +3664,32 @@
                                        (on-res (assoc (or resp {}) "snapshots" parsed))))))
       :fetch-inband-quorum! fetch-inband-chain-state-quorum!}
      cb)))
+
+(defn query-statusz!
+  "Wire-first `:statusz` RPC query on Node.js: prefers `:wire-send!` (`:rpc-req :statusz`)
+   when open, falling back to HTTP `GET <url>/statusz` with counted `:statusz-http-fallback`
+   (honoring explicit `--relay-only`). Delegates to `ln-shared/query-statusz-wire-first!`."
+  [state-atom opts cb]
+  (ln-shared/query-statusz-wire-first!
+   state-atom
+   (assoc opts :wire-available? (boolean (and (not (:relay-only? opts))
+                                              (fn? (:wire-send! opts)))))
+   {:query-wire-statusz! (fn [req on-res]
+                           (if-let [wfn (:wire-send! opts)]
+                             (wfn req on-res)
+                             (on-res {:ok? false :error :wire-adapter-not-configured})))
+    :fetch-http-statusz! (fn [base-url on-res]
+                           (let [clean (relay/normalize-relay-base-url base-url)
+                                 url (when clean (str clean "/statusz"))]
+                             (if-not url
+                               (on-res {:ok? false :error :invalid-http-statusz-url})
+                               (http-get-json!
+                                url (or (:timeout-ms opts) 5000)
+                                (fn [resp]
+                                  (if (map? resp)
+                                    (on-res {:ok? true :data resp})
+                                    (on-res {:ok? false :error :statusz-http-failed})))))))}
+   cb))
 
 (defn- settle-rpc-on-runtime!
   "Settles an in-flight RPC response on `runtime-atom` via `transport-rpc/reduce-rpc-client`

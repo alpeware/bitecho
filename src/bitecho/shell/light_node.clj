@@ -34,6 +34,7 @@
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.rpc :as transport-rpc]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -1888,8 +1889,10 @@
         u))))
 
 (defn maybe-sync-account-state!
-  "Attempts fast HTTPS `/relay/v1/chain-state` 2f+1 quorum verification first, falling back to
-   in-band validator quorum sync over Port 5010/DTLS. Delegates to `ln-shared/maybe-sync-account-state!`."
+  "Wire-first chain-state 2f+1 quorum sync on JVM (tries in-band validator quorum over
+   Port 5010/DTLS first, falling back to HTTPS `/relay/v1/chain-state` with counted
+   `:chain-state-http-fallback` unless explicit `--relay-only` is set). Delegates to
+   `ln-shared/maybe-sync-account-state!`."
   [state-atom bootstrap pubkey privkey-bytes opts]
   (ln-shared/maybe-sync-account-state!
    state-atom bootstrap pubkey privkey-bytes opts
@@ -1900,6 +1903,81 @@
     :fetch-inband-quorum! (fn [id bs pk sk iopts on-res]
                             (on-res (fetch-inband-chain-state-quorum! id bs pk sk iopts)))}
    clojure.core/identity))
+
+(defn query-validator-statusz!
+  "Dials a single validator/relay node over Port 5010/DTLS on JVM, sends a signed
+   `:rpc-req` `:statusz` frame, and awaits the matching `:rpc-res` (or nil on timeout/error)."
+  [identity node req opts]
+  (let [client-node (api/create-node (light-rt/build-validator-node-config identity node opts (identity/generate-random-ice-creds)))
+        res-promise (promise)
+        req-id (:req-id req)
+        transport (or (:transport opts) :datachannel)
+        remote-sdp (light-rt/build-validator-remote-sdp node opts identity/normalize-fingerprint #(resolve-proxy-url nil))
+        callbacks {:on-open (fn []
+                              (try
+                                (let [signed-env (core-mesh/wrap-agent-event req (:pubkey-hex identity) (:privkey-bytes identity))
+                                      wire-bytes (fressian/encode-wire signed-env)]
+                                  (api/send! client-node wire-bytes))
+                                (catch Exception _ nil)))
+                   :on-message (fn [data]
+                                 (try
+                                   (let [decoded (when (bytes? data) (fressian/decode-wire data))
+                                         inner (or (:payload decoded) decoded)]
+                                     (when (and (map? inner)
+                                                (= :rpc-res (:type inner))
+                                                (= req-id (:req-id inner))
+                                                (:ok? (transport-rpc/validate-rpc-res inner)))
+                                       (deliver res-promise inner)))
+                                   (catch Exception _ nil)))}]
+    (try
+      (if (or (= transport :tcp) (= transport :connect))
+        (api/start-tcp! client-node remote-sdp callbacks)
+        (do (api/start! client-node remote-sdp callbacks) (configure-udp-receive-buffer! client-node)))
+      (api/set-max-message-size! client-node)
+      (try (deref res-promise (long (or (:timeout-ms opts) 4000)) nil)
+           (catch InterruptedException _ nil))
+      (catch Exception _ nil)
+      (finally (try (api/close! client-node) (catch Exception _ nil))))))
+
+(defn query-statusz!
+  "Wire-first `:statusz` RPC query on JVM: prefers wire `:rpc-req :statusz` (via `:wire-send!`
+   or `query-validator-statusz!`), falling back to HTTP `GET <url>/statusz` with counted
+   `:statusz-http-fallback` (honoring explicit `--relay-only`). Delegates to
+   `ln-shared/query-statusz-wire-first!`."
+  [state-atom opts]
+  (let [wire-fn (or (:wire-send! opts)
+                    (when (and (:identity opts) (:node opts))
+                      (fn [req cb]
+                        (let [res (query-validator-statusz! (:identity opts) (:node opts) req opts)]
+                          (if (and (map? res) (:ok? res))
+                            (cb {:ok? true :data (:data res)})
+                            (cb {:ok? false :error (or (:error res) :statusz-wire-timeout)}))))))]
+    (ln-shared/query-statusz-wire-first!
+     state-atom
+     (assoc opts :wire-available? (boolean (and (not (:relay-only? opts))
+                                                (fn? wire-fn))))
+     {:query-wire-statusz! (fn [req on-res]
+                             (if (fn? wire-fn)
+                               (wire-fn req on-res)
+                               (on-res {:ok? false :error :wire-adapter-not-configured})))
+      :fetch-http-statusz! (fn [base-url on-res]
+                             (let [clean (relay/normalize-relay-base-url base-url)]
+                               (if-not clean
+                                 (on-res {:ok? false :error :invalid-http-statusz-url})
+                                 (try
+                                   (let [req (-> (HttpRequest/newBuilder (URI/create (str clean "/statusz")))
+                                                 (.timeout (Duration/ofMillis (long (or (:timeout-ms opts) 5000))))
+                                                 (.GET)
+                                                 (.build))
+                                         resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString))
+                                         status (.statusCode resp)
+                                         parsed (try (json/read-str (.body resp)) (catch Exception _ nil))]
+                                     (if (and (<= 200 status 299) (map? parsed))
+                                       (on-res {:ok? true :data parsed})
+                                       (on-res {:ok? false :error :statusz-http-failed :status status})))
+                                   (catch Exception e
+                                     (on-res {:ok? false :error (or (.getMessage e) :statusz-http-error)}))))))}
+     clojure.core/identity)))
 
 (defn init-conn-state
   "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)."
