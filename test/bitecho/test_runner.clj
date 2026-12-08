@@ -18,6 +18,7 @@
             [bitecho.core.protocol.relay-test]
             [bitecho.core.storage-test]
             [bitecho.core.subnet-test]
+            [bitecho.cors-header-inventory-test]
             [bitecho.crypto-test]
             [bitecho.crypto.sealed-test]
             [bitecho.d24-remediation-scenarios-test]
