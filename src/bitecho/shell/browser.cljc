@@ -2349,6 +2349,150 @@
                     :from-phase :open
                     :to-phase conn-phase})})))
 
+(def ^:private known-mesh-peer-ids
+  #{"ns1" "ns2" "ns3" "node1" "node2" "node3"})
 
+(def ^:private infra-aggregator-peer-ids
+  "Infra relay peers that host co-located snapshot aggregation (`:validator-node` in `rt-atom`)."
+  #{"ns1" "ns2" "ns3"})
 
+(defn relay-url->peer-id
+  "Purely maps a relay/validator URL (e.g. `\"https://ns3.bitecho.org\"`) or bare
+   peer identifier (`\"ns3\"` / `:ns3`) to its canonical mesh peer ID string, or
+   `nil` when the input does not identify a specific mesh peer."
+  [url-or-id]
+  (when (some? url-or-id)
+    (let [raw (str/lower-case (str/trim (if (keyword? url-or-id) (name url-or-id) (str url-or-id))))]
+      (cond
+        (contains? known-mesh-peer-ids raw)
+        raw
 
+        (not (str/blank? raw))
+        (let [no-scheme (str/replace raw #"^https?://" "")
+              host (first (str/split no-scheme #"[/:?#]"))
+              label (first (str/split (or host "") #"\."))]
+          (when (contains? known-mesh-peer-ids label)
+            label))
+
+        :else nil))))
+
+(defn choose-chain-state-transport
+  "Pure Sans-IO transport selector for browser `:chain-state` RPCs (Wire-first -> HTTP fallback):
+   - Explicit `:relay-only? true` always selects `:http` with `:fallback? false` and `:diagnose nil`
+     (zero false fallback alarms).
+   - Otherwise, when `:open-peers` is non-empty and `:wire-failed?` is false, selects `:wire`
+     preferring infra aggregator peers (`ns1..ns3`) ahead of standalone validators (`node1..node3`),
+     and preferring `:preferred-peer-id` within the highest available tier.
+   - Otherwise selects `:http` with `:fallback? true` and a counted `:diagnose`
+     `:chain-state-http-fallback` (Rule 5)."
+  [{:keys [open-peers relay-only? wire-failed? preferred-peer-id cause]}]
+  (let [open-set (set (keep #(when (some? %) (if (keyword? %) (name %) (str %))) open-peers))
+        open-infra (set (filter infra-aggregator-peer-ids open-set))
+        pref (when (some? preferred-peer-id)
+               (if (keyword? preferred-peer-id) (name preferred-peer-id) (str preferred-peer-id)))]
+    (cond
+      (boolean relay-only?)
+      {:transport :http
+       :peer-id nil
+       :fallback? false
+       :diagnose nil}
+
+      (and (seq open-set) (not wire-failed?))
+      (let [chosen (cond
+                     (contains? open-infra pref) pref
+                     (seq open-infra) (first (sort open-infra))
+                     (contains? open-set pref) pref
+                     :else (first (sort open-set)))]
+        {:transport :wire
+         :peer-id chosen
+         :fallback? false
+         :diagnose nil})
+
+      :else
+      {:transport :http
+       :peer-id nil
+       :fallback? true
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :chain-state-http-fallback
+                  :cause (or cause (if wire-failed? :wire-rpc-failed :no-open-wire-peers))}})))
+
+(defn choose-statusz-transport
+  "Pure Sans-IO transport selector for browser `:statusz` RPCs (Wire-first -> HTTP fallback):
+   - Explicit `:relay-only? true` always selects `:http` with `:fallback? false` and `:diagnose nil`.
+   - When `:target-peer-id` is specified and open (and not `:wire-failed?`), selects `:wire`
+     to that exact peer. Never silently substitutes a different peer for an explicit target.
+   - When `:target-peer-id` is nil and `:open-peers` is non-empty (and not `:wire-failed?`),
+     selects `:wire` to the first sorted open peer.
+   - Otherwise falls back to `:http` with a counted `:diagnose` `:statusz-http-fallback`."
+  [{:keys [open-peers target-peer-id relay-only? wire-failed? cause]}]
+  (let [open-set (set (keep #(when (some? %) (if (keyword? %) (name %) (str %))) open-peers))
+        target (when (some? target-peer-id)
+                 (if (keyword? target-peer-id) (name target-peer-id) (str target-peer-id)))]
+    (cond
+      (boolean relay-only?)
+      {:transport :http
+       :peer-id nil
+       :fallback? false
+       :diagnose nil}
+
+      (and (some? target) (contains? open-set target) (not wire-failed?))
+      {:transport :wire
+       :peer-id target
+       :fallback? false
+       :diagnose nil}
+
+      (and (nil? target) (seq open-set) (not wire-failed?))
+      {:transport :wire
+       :peer-id (first (sort open-set))
+       :fallback? false
+       :diagnose nil}
+
+      :else
+      {:transport :http
+       :peer-id nil
+       :fallback? true
+       :diagnose (cond-> {:effect :diagnose
+                          :type :diagnose
+                          :reason :statusz-http-fallback
+                          :cause (or cause (if wire-failed? :wire-rpc-failed :target-peer-not-open))}
+                   (some? target) (assoc :target-peer-id target))})))
+
+(defn build-chain-state-rpc-req
+  "Constructs a canonical `:rpc-req` frame for `:chain-state`."
+  [req-id pubkey nonce]
+  {:type :rpc-req
+   :req-id (str req-id)
+   :op :chain-state
+   :payload (cond-> {}
+              (some? pubkey) (assoc :pubkey (str pubkey))
+              (some? nonce) (assoc :nonce (str nonce)))})
+
+(defn build-statusz-rpc-req
+  "Constructs a canonical `:rpc-req` frame for `:statusz`."
+  [req-id]
+  {:type :rpc-req
+   :req-id (str req-id)
+   :op :statusz
+   :payload {}})
+
+(defn sign-wire-rpc-envelope
+  "Wraps a canonical `:rpc-req` map in an Ed25519-authenticated `:agent-event` wire envelope
+   accepted by `core-mesh/unwrap-authenticated-agent-event` on full-node DataChannel/UDP listeners.
+   Returns `nil` fail-closed when `pubkey-hex` or `privkey` is missing."
+  [rpc-req pubkey-hex privkey]
+  (when (and (map? rpc-req)
+             (string? pubkey-hex)
+             (not (str/blank? pubkey-hex))
+             (some? privkey))
+    (let [clean (dissoc rpc-req :sender :sender-pubkey-bytes :rng)
+          sub-id (str (or (:subnet-id clean) "global"))
+          sb (crypto/canonical-signing-bytes [pubkey-hex (crypto/canonicalize-agent-event clean)])
+          sig (crypto/sign privkey sb)
+          sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
+      {:protocol-version light-node/current-wire-version
+       :wire-format light-node/current-wire-format
+       :subnet-id sub-id
+       :agent-pubkey pubkey-hex
+       :event clean
+       :signature sig-hex})))

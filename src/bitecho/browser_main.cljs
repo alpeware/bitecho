@@ -1533,12 +1533,88 @@
                 (set-p2p-channel-state node-atom sid false {:error (or (:error res) "p2p-dial-failed")}))
               res)))))))
 
+(defonce ^:private pending-wire-rpcs-atom
+  (atom {:next-id 0 :pending {}}))
+
+(defn- open-mesh-peer-ids
+  "Returns the set of mesh peer IDs with an currently open WebRTC DataChannel."
+  [node-atom]
+  (if (and node-atom @node-atom)
+    (into #{}
+          (keep (fn [[nid dc]]
+                  (when (and dc (= "open" (.-readyState dc)))
+                    (if (keyword? nid) (name nid) (str nid)))))
+          (:active-channels @node-atom))
+    #{}))
+
+(defn- resolve-wire-rpc!
+  "Resolves a pending wire RPC Promise upon receiving an `:rpc-res` frame,
+   emitting a counted `:diagnose` `:stale-rpc-res` if the `:req-id` is unknown/expired."
+  [node-atom env]
+  (let [req-id (str (:req-id env))
+        entry (get-in @pending-wire-rpcs-atom [:pending req-id])]
+    (if entry
+      (do
+        (swap! pending-wire-rpcs-atom update :pending dissoc req-id)
+        (when-let [t (:timer entry)]
+          (try (js/clearTimeout t) (catch :default _ nil)))
+        ((:resolve entry)
+         {:ok (boolean (:ok? env))
+          :data (:data env)
+          :error (:error env)}))
+      (when (and node-atom @node-atom)
+        (swap! node-atom update-in [:light-state :diagnostics :stale-rpc-res] (fnil inc 0))))))
+
+(defn- send-wire-rpc!
+  "Signs and sends a canonical `:rpc-req` frame (wrapped in an Ed25519 `:agent-event` envelope)
+   over the open WebRTC DataChannel for `peer-id`, returning a Promise resolving to
+   `{:ok true :data ...}` or `{:ok false :error ...}`."
+  [node-atom peer-id rpc-req timeout-ms]
+  (js/Promise.
+   (fn [resolve _]
+     (let [node (when node-atom @node-atom)
+           dc (or (get-in node [:active-channels peer-id])
+                  (get-in node [:active-channels (keyword peer-id)]))
+           pubkey (or (get-in node [:light-state :pubkey])
+                      (when-let [kp (:keypair node)]
+                        (fressian/bytes->hex (:public-key kp))))
+           privkey (get-in node [:keypair :private-key])
+           signed-env (browser/sign-wire-rpc-envelope rpc-req pubkey privkey)
+           req-id (str (:req-id rpc-req))]
+       (cond
+         (not (and dc (= "open" (.-readyState dc))))
+         (resolve {:ok false :error :wire-channel-not-open})
+
+         (nil? signed-env)
+         (resolve {:ok false :error :missing-signing-key})
+
+         :else
+         (let [tid (js/setTimeout
+                    (fn []
+                      (when (get-in @pending-wire-rpcs-atom [:pending req-id])
+                        (swap! pending-wire-rpcs-atom update :pending dissoc req-id)
+                        (when (and node-atom @node-atom)
+                          (swap! node-atom update-in [:light-state :diagnostics :wire-rpc-timeout] (fnil inc 0)))
+                        (resolve {:ok false :error :rpc-timeout})))
+                    (long (or timeout-ms 4000)))]
+           (swap! pending-wire-rpcs-atom assoc-in [:pending req-id] {:resolve resolve :timer tid})
+           (try
+             (.send dc (fressian/encode-wire signed-env))
+             (catch :default e
+               (swap! pending-wire-rpcs-atom update :pending dissoc req-id)
+               (try (js/clearTimeout tid) (catch :default _ nil))
+               (resolve {:ok false :error (str "wire-rpc-send-failed:" (.-message e))})))))))))
+
 (defn handle-inbound-wire-envelope!
   "Processes an incoming wire envelope, updates light state, handles decrypted messages,
    and replies over the WebRTC mesh DataChannel."
   [node-atom env]
   (when (and node-atom env)
-    (if (and (map? env) (= :p2p-link-bind (or (:type env) (:bitecho/type env))))
+    (cond
+      (and (map? env) (= :rpc-res (or (:type env) (:bitecho/type env))))
+      (resolve-wire-rpc! node-atom env)
+
+      (and (map? env) (= :p2p-link-bind (or (:type env) (:bitecho/type env))))
       (let [sender-pk (light-core/normalize-pubkey-hex (:sender env))
             sid (:session-id env)
             sess (get-in @node-atom [:light-state :sessions sid])
@@ -1551,6 +1627,8 @@
                  (contains? #{:offered :offer-received :connecting :open :closed nil} p2p-phase))
           (set-p2p-channel-state node-atom sid true nil)
           (swap! node-atom update-in [:light-state :diagnostics :p2p-signaling-rejected] (fnil inc 0))))
+
+      :else
       (let [node @node-atom
             privkey (:private-key (:keypair node))
             st (:light-state node)
@@ -1759,13 +1837,6 @@
      (clj->js {:ok false :error "untrusted-bootstrap-descriptor"})
      (let [node-atom (or @active-node-atom (init-node nil))
            _opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
-           _ (try
-               (fetch-relay-chain-state! (or (when (and (exists? js/window) (.-location js/window) (.-origin (.-location js/window)))
-                                               (let [o (str (.-origin (.-location js/window)))]
-                                                 (if (str/starts-with? o "http") o "https://ns1.bitecho.org")))
-                                             "https://ns1.bitecho.org")
-                                         {:node-atom node-atom})
-               (catch :default _ nil))
            _ (doseq [[_nid tid] @keepalive-timers-atom]
                (try (js/clearInterval tid) (catch :default _ nil)))
            _ (reset! keepalive-timers-atom {})
@@ -3181,57 +3252,168 @@
             (.catch (fn [err] (resolve {:ok false :error (.-message err)})))))))))
 
 (defn fetch-relay-chain-state!
-  "Fetches chain-state and bootstrap info from `relay-url`.
-   When `node-atom` is provided (or in `opts`), verifies 2f+1 quorum signatures fail-closed
-   via `light-core/verify-chain-state-quorum` and updates `node-atom`'s `:light-state`
-   via `light-core/apply-verified-chain-state-snapshot`. Returns a Promise."
+  "Queries 2f+1 signed chain-state snapshots respecting transport preference:
+   1. When a WebRTC DataChannel is open and `:relay-only?` is not set, sends
+      `:rpc-req :chain-state` over the open WebRTC channel (1 RTT aggregated
+      signed snapshots, zero HTTP calls).
+   2. Only when WebRTC is closed/unavailable or wire RPC fails, emits a counted
+      `:diagnose` `:chain-state-http-fallback` and falls back to HTTPS
+      `GET <relay-url>/relay/v1/chain-state`.
+   3. Always verifies 2f+1 validator quorum signatures fail-closed via
+      `light-core/verify-chain-state-quorum` before updating `node-atom`."
   ([relay-url] (fetch-relay-chain-state! relay-url nil))
   ([relay-url opts]
    (js/Promise.
     (fn [resolve _]
-      (let [clean (relay/normalize-relay-base-url relay-url)
+      (let [opts-map (cond
+                       (map? opts) opts
+                       (and opts (object? opts)) (js->clj opts :keywordize-keys true)
+                       :else {})
+            clean (relay/normalize-relay-base-url (or relay-url "https://ns1.bitecho.org"))
             base-url (str clean "/relay/v1/chain-state")
-            node-atom (if (map? opts) (or (:node-atom opts) @active-node-atom) (or opts @active-node-atom))
-            pk (when node-atom (or (get-in @node-atom [:light-state :pubkey])
-                                   (when-let [kp (:keypair @node-atom)]
-                                     (fressian/bytes->hex (:public-key kp)))))
-            nonce (or (:nonce opts) (str (.now js/Date) "-" (fressian/bytes->hex (crypto/random-bytes 8))))
+            node-atom (or (:node-atom opts-map) (when (and opts (not (map? opts)) (not (object? opts))) opts) @active-node-atom)
+            pk (when (and node-atom @node-atom)
+                 (or (get-in @node-atom [:light-state :pubkey])
+                     (when-let [kp (:keypair @node-atom)]
+                       (fressian/bytes->hex (:public-key kp)))))
+            nonce (or (:nonce opts-map) (str (.now js/Date) "-" (fressian/bytes->hex (crypto/random-bytes 8))))
             q-parts (cond-> []
                       pk (conj (str "pubkey=" (js/encodeURIComponent (str pk))))
                       nonce (conj (str "nonce=" (js/encodeURIComponent (str nonce)))))
-            url (if (seq q-parts) (str base-url "?" (str/join "&" q-parts)) base-url)]
-        (-> (js/fetch url #js {:method "GET"})
-            (.then (fn [res] (.json res)))
-            (.then (fn [data]
-                     (let [resp (js->clj data :keywordize-keys true)
-                           raw-snaps (or (:snapshots resp) [])
-                           signed-snaps (filterv #(or (:signature %) (:sig %)) raw-snaps)]
-                       (if (and node-atom (seq signed-snaps))
-                         (let [bootstrap (or (get-in @node-atom [:light-state :bootstrap]) default-bootstrap-descriptor)
-                               snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (:finalized_epoch %) 0)) signed-snaps))
-                               light-st (assoc (or (:light-state @node-atom) {}) :bootstrap bootstrap)
-                               trusted (light-core/trusted-validators-for-epoch light-st snap-ep)
-                               verify-opts {:expected-pubkey pk
-                                            :expected-nonce nonce
-                                            :trusted-validators trusted
-                                            :min-finalized-epoch (long (or (:min-finalized-epoch opts) 0))}
-                               q-res (light-core/verify-chain-state-quorum signed-snaps verify-opts)]
-                           (if (:ok? q-res)
-                             (let [snap (:snapshot q-res)
-                                   fin-ep (long (or (:finalized-epoch snap) 0))]
-                               (swap! node-atom update :light-state
-                                      (fn [st]
-                                        (-> (light-core/apply-verified-chain-state-snapshot st snap)
-                                            (assoc :epoch fin-ep :epoch-initialized? true))))
-                               (notify-ui-listeners!)
-                               (resolve (assoc resp :ok true :quorum-verified true :quorum-result q-res)))
-                             (resolve {:ok false :error (:error q-res)})))
-                         (if (seq signed-snaps)
-                           (resolve resp)
-                           (if node-atom
-                             (resolve {:ok false :error "no-verified-relay-snapshots"})
-                             (resolve resp)))))))
-            (.catch (fn [err] (resolve {:ok false :error (.-message err)})))))))))
+            url (if (seq q-parts) (str base-url "?" (str/join "&" q-parts)) base-url)
+            relay-only? (boolean (or (:relay-only? opts-map) (:relayOnly opts-map)))
+            verify-and-apply!
+            (fn [resp transport-kw]
+              (let [raw-snaps (or (:snapshots resp) [])
+                    signed-snaps (filterv #(or (:signature %) (:sig %)) raw-snaps)]
+                (if (and node-atom @node-atom (seq signed-snaps))
+                  (let [bootstrap (or (get-in @node-atom [:light-state :bootstrap]) default-bootstrap-descriptor)
+                        snap-ep (reduce max 0 (map #(long (or (:finalized-epoch %) (:finalized_epoch %) 0)) signed-snaps))
+                        light-st (assoc (or (:light-state @node-atom) {}) :bootstrap bootstrap)
+                        trusted (light-core/trusted-validators-for-epoch light-st snap-ep)
+                        verify-opts {:expected-pubkey pk
+                                     :expected-nonce nonce
+                                     :trusted-validators trusted
+                                     :min-finalized-epoch (long (or (:min-finalized-epoch opts-map) 0))}
+                        q-res (light-core/verify-chain-state-quorum signed-snaps verify-opts)]
+                    (if (:ok? q-res)
+                      (let [snap (:snapshot q-res)
+                            fin-ep (long (or (:finalized-epoch snap) 0))]
+                        (swap! node-atom update :light-state
+                               (fn [st]
+                                 (-> (light-core/apply-verified-chain-state-snapshot st snap)
+                                     (assoc :epoch fin-ep :epoch-initialized? true))))
+                        (notify-ui-listeners!)
+                        (assoc resp :ok true :transport transport-kw :quorum-verified true :quorum-result q-res))
+                      {:ok false :transport transport-kw :error (:error q-res)}))
+                  (if (seq signed-snaps)
+                    (assoc resp :transport transport-kw)
+                    (if (and node-atom @node-atom)
+                      {:ok false :transport transport-kw :error "no-verified-relay-snapshots"}
+                      (assoc resp :transport transport-kw))))))
+            record-diag!
+            (fn [diag]
+              (when (and diag node-atom @node-atom)
+                (swap! node-atom update-in [:light-state :diagnostics (:reason diag)] (fnil inc 0))))
+            do-http!
+            (fn [diag]
+              (record-diag! diag)
+              (-> (js/fetch url #js {:method "GET"})
+                  (.then (fn [res] (.json res)))
+                  (.then (fn [data]
+                           (let [resp (js->clj data :keywordize-keys true)]
+                             (resolve (verify-and-apply! resp :http)))))
+                  (.catch (fn [err] (resolve {:ok false :transport :http :error (.-message err)})))))
+            open-peers (open-mesh-peer-ids node-atom)
+            decision (browser/choose-chain-state-transport
+                      {:open-peers open-peers
+                       :relay-only? relay-only?
+                       :preferred-peer-id (browser/relay-url->peer-id clean)})]
+        (if (= :wire (:transport decision))
+          (let [next-n (:next-id (swap! pending-wire-rpcs-atom update :next-id inc))
+                req-id (str "cs-" (.now js/Date) "-" next-n)
+                rpc-req (browser/build-chain-state-rpc-req req-id pk nonce)]
+            (-> (send-wire-rpc! node-atom (:peer-id decision) rpc-req (or (:timeout-ms opts-map) (:timeoutMs opts-map) 4000))
+                (.then (fn [wres]
+                         (if (and (:ok wres) (map? (:data wres)))
+                           (let [applied (verify-and-apply! (:data wres) :wire)]
+                             (if (:ok applied)
+                               (resolve applied)
+                               (let [fb (browser/choose-chain-state-transport
+                                         {:open-peers open-peers
+                                          :relay-only? false
+                                          :wire-failed? true
+                                          :cause (or (:error applied) :wire-quorum-failed)})]
+                                 (do-http! (:diagnose fb)))))
+                           (let [fb (browser/choose-chain-state-transport
+                                     {:open-peers open-peers
+                                      :relay-only? false
+                                      :wire-failed? true
+                                      :cause (or (:error wres) :wire-rpc-failed)})]
+                             (do-http! (:diagnose fb))))))))
+          (do-http! (:diagnose decision))))))))
+
+(defn query-statusz!
+  "Queries `/statusz` for a relay/validator URL or peer ID respecting transport preference:
+   1. When a WebRTC DataChannel to the target peer is open (and `:relay-only?` is not set),
+      sends `:rpc-req :statusz` over WebRTC (zero HTTP calls).
+   2. Otherwise emits a counted `:diagnose` `:statusz-http-fallback` and falls back to
+      HTTPS `GET <relay-url>/statusz`. Returns a Promise resolving to a JS object."
+  ([relay-url-or-peer] (query-statusz! relay-url-or-peer nil))
+  ([relay-url-or-peer opts]
+   (js/Promise.
+    (fn [resolve _]
+      (let [opts-map (cond
+                       (map? opts) opts
+                       (and opts (object? opts)) (js->clj opts :keywordize-keys true)
+                       :else {})
+            node-atom (or (:node-atom opts-map) @active-node-atom)
+            relay-only? (boolean (or (:relay-only? opts-map) (:relayOnly opts-map)))
+            target-peer (browser/relay-url->peer-id relay-url-or-peer)
+            base-url (cond
+                       (and (string? relay-url-or-peer) (str/starts-with? relay-url-or-peer "http"))
+                       (relay/normalize-relay-base-url relay-url-or-peer)
+                       (some? target-peer)
+                       (str "https://" target-peer ".bitecho.org")
+                       :else "https://ns1.bitecho.org")
+            record-diag!
+            (fn [diag]
+              (when (and diag node-atom @node-atom)
+                (swap! node-atom update-in [:light-state :diagnostics (:reason diag)] (fnil inc 0))))
+            do-http!
+            (fn [diag]
+              (record-diag! diag)
+              (-> (js/fetch (str base-url "/statusz") #js {:method "GET" :cache "no-store"})
+                  (.then (fn [res]
+                           (if (.-ok res)
+                             (.json res)
+                             (js/Promise.reject (js/Error. (str "HTTP " (.-status res)))))))
+                  (.then (fn [data]
+                           (let [m (js->clj data :keywordize-keys true)]
+                             (resolve (clj->js (assoc m :ok true :transport "http"))))))
+                  (.catch (fn [err]
+                            (resolve (clj->js {:ok false :transport "http" :error (.-message err)}))))))
+            open-peers (open-mesh-peer-ids node-atom)
+            decision (browser/choose-statusz-transport
+                      {:open-peers open-peers
+                       :target-peer-id target-peer
+                       :relay-only? relay-only?})]
+        (if (= :wire (:transport decision))
+          (let [next-n (:next-id (swap! pending-wire-rpcs-atom update :next-id inc))
+                req-id (str "stz-" (.now js/Date) "-" next-n)
+                rpc-req (browser/build-statusz-rpc-req req-id)]
+            (-> (send-wire-rpc! node-atom (:peer-id decision) rpc-req (or (:timeout-ms opts-map) (:timeoutMs opts-map) 4000))
+                (.then (fn [wres]
+                         (if (and (:ok wres) (map? (:data wres)))
+                           (resolve (clj->js (assoc (:data wres) :ok true :transport "wire")))
+                           (let [fb (browser/choose-statusz-transport
+                                     {:open-peers open-peers
+                                      :target-peer-id target-peer
+                                      :relay-only? false
+                                      :wire-failed? true
+                                      :cause (or (:error wres) :wire-rpc-failed)})]
+                             (do-http! (:diagnose fb))))))))
+          (do-http! (:diagnose decision))))))))
 
 (defn get-supported-verbs
   "Returns JavaScript array of all canonical supported CLI verbs (Priority 4)."
@@ -3649,6 +3831,7 @@
        "pollRelayEnvelopes" poll-relay-envelopes!
        "ackRelayEnvelopes" ack-relay-envelopes!
        "fetchRelayChainState" fetch-relay-chain-state!
+       "queryStatusz" query-statusz!
        "checkBundleFreshness" (fn [remote-ver]
                                 (let [na @active-node-atom
                                       st (if na @na {:diagnostics {}})

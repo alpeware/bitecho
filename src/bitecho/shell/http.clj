@@ -1535,11 +1535,21 @@
                       (and subnet-runtime (:validator-node subnet-runtime) pk)
                       (vec (or (infra/fetch-validator-chain-state-snapshots!
                                 subnet-runtime nil pk (or nonce (str (System/currentTimeMillis)))
-                                {:local-only? true})
+                                {:local-only? (boolean (or (:local-only? p) (:local_only p)))})
                                []))
 
                       :else [])]
           {:ok? true :data {:epoch cur-ep :snapshots snaps :runtime "jvm"}}))
+
+      :statusz
+      (fn [_]
+        (let [sfn (or (:statusz-fn config) (:statusz-fn subnet-runtime))
+              payload (if (fn? sfn)
+                        (sfn)
+                        {:role (if (:validator-node subnet-runtime) "validator" "relay")
+                         :epoch cur-ep
+                         :runtime "jvm"})]
+          {:ok? true :data payload}))
 
       :blob-put
       (fn [p]

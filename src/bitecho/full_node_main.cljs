@@ -3067,6 +3067,16 @@
          :data {:epoch (current-finalized-epoch rt)
                 :node_id (name (or (:node-id rt) :ns3))}})
 
+      :statusz
+      (fn [_]
+        (let [sfn (:statusz-fn rt)
+              payload (if (fn? sfn)
+                        (sfn)
+                        {:role (if (:validator-node rt) "validator" "node")
+                         :epoch (current-finalized-epoch rt)
+                         :node_id (name (or (:node-id rt) :ns3))})]
+          {:ok? true :data payload}))
+
       :blob-get-chunk
       (fn [{:keys [cid offset length]}]
         (let [req-cid (str cid)
@@ -5482,16 +5492,47 @@
                                                       :generation @node-gen})
                                     (cond
                                       rpc-req?
-                                      (let [rpc-ctx (build-full-node-rpc-ctx ctx (:relay-atom ctx) state-atom)
-                                            rpc-res (transport-rpc/dispatch-rpc-request :wire unwrapped rpc-ctx)]
-                                        (try
-                                          (api/send! agent-node (fressian/encode-wire rpc-res) cid)
-                                          (catch :default e
-                                            (log-diagnostic! {:effect :diagnose
-                                                              :reason :wire-rpc-send-failed
-                                                              :req-id (:req-id unwrapped)
-                                                              :op (:op unwrapped)
-                                                              :detail (.-message e)}))))
+                                      (let [effective-rt (or (when-let [ra (:rt-atom ctx)] @ra) ctx)
+                                            effective-relay (or (:relay-atom effective-rt) (:relay-atom ctx))
+                                            send-rpc-res!
+                                            (fn [rpc-res]
+                                              (try
+                                                (api/send! agent-node (fressian/encode-wire rpc-res) cid)
+                                                (catch :default e
+                                                  (log-diagnostic! {:effect :diagnose
+                                                                    :reason :wire-rpc-send-failed
+                                                                    :req-id (:req-id unwrapped)
+                                                                    :op (:op unwrapped)
+                                                                    :detail (.-message e)}))))]
+                                        (cond
+                                          (and (= (:op unwrapped) :chain-state)
+                                               (or (get-in unwrapped [:payload :pubkey])
+                                                   (get-in unwrapped [:payload :nonce]))
+                                               (:validator-node effective-rt))
+                                          (let [payload (or (:payload unwrapped) {})
+                                                effective-pk (or (:pubkey payload) (:default-sender effective-rt))
+                                                eff-nonce (or (:nonce payload) (str (.now js/Date)))
+                                                local-only? (boolean (or (:local-only? payload) (:local_only payload)))]
+                                            (fetch-validator-chain-state-snapshots!
+                                             effective-rt effective-pk eff-nonce {:local-only? local-only?}
+                                             (fn [snapshots]
+                                               (let [fin-ep (long (or (:last-executed-finalized-epoch @state-atom)
+                                                                      (current-finalized-epoch effective-rt)
+                                                                      1))]
+                                                 (send-rpc-res!
+                                                  (transport-rpc/make-rpc-res
+                                                   (:req-id unwrapped)
+                                                   true
+                                                   {:ok true
+                                                    :pubkey effective-pk
+                                                    :snapshots (vec (or snapshots []))
+                                                    :epoch fin-ep
+                                                    :node_id (name (or (:node-id effective-rt) (:node-id ctx) :ns3))}))))))
+
+                                          :else
+                                          (let [rpc-ctx (build-full-node-rpc-ctx effective-rt effective-relay state-atom)
+                                                rpc-res (transport-rpc/dispatch-rpc-request :wire unwrapped rpc-ctx)]
+                                            (send-rpc-res! rpc-res))))
 
                                       chunk-req?
                                       (let [req-cid (str (:cid unwrapped))
@@ -6310,7 +6351,9 @@
               :peer-snapshot-waiters peer-snapshot-waiters
               :ledger-sync-atom ledger-sync-atom
               :node-idx node-idx
-              :nodes-cfg nodes-cfg}
+              :nodes-cfg nodes-cfg
+              :rt-atom (:rt-atom opts)
+              :relay-atom (:relay-atom opts)}
          _ (when persist?
              (if loaded-state
                (swap! last-saved-snapshots assoc (str snapshot-file)
@@ -7168,6 +7211,12 @@
                                (if stun-enabled? 1 0)
                                (if diag-enabled? 1 0))]
         (reset! pending-atom (max 1 total-listeners))
+        (swap! rt-atom assoc :statusz-fn
+               (fn []
+                 (build-statusz-payload
+                  @rt-atom limiter-atom http-shell-atom
+                  (:shell-atom @dns-handle-atom)
+                  (:shell-atom @smtp-handle-atom))))
     ;; Co-located Validator Mesh Engine (when :validator is configured) + bi-directional Relay<->Validator bridge
         (when has-embedded-val?
           (let [val-cfg (assoc raw-val-cfg
@@ -7180,6 +7229,8 @@
                        val-cfg
                        {:identity ident
                         :embedded? true
+                        :rt-atom rt-atom
+                        :relay-atom relay-atom
                         :on-ready (fn [{:keys [http-port]}]
                                     (when diag-enabled?
                                       (swap! ports-atom assoc :diag-port (or http-port 0))
