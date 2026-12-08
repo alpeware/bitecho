@@ -7,6 +7,7 @@
             [bitecho.bip016-shaped-sim-test]
             [bitecho.bip040-wave-a-test]
             [bitecho.bip040-wave-b-test]
+            [bitecho.bip040-wave-c-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
