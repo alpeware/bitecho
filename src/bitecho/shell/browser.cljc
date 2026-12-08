@@ -2305,6 +2305,11 @@
                                            (str sid)])))]
       (first (last open-candidates)))))
 
+(defn should-poll-http-relay?
+  "RED stub for browser single-transport gate (WebRTC preferred -> HTTP fallback)."
+  [_poll-state _ctx]
+  {:poll? true :reason :unimplemented :next-state {} :diagnose nil})
+
 
 
 

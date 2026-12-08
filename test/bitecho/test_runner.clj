@@ -11,6 +11,7 @@
             [bitecho.bip041-dns-delegation-test]
             [bitecho.bip042-transport-discovery-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
+            [bitecho.browser-single-transport-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
             [bitecho.core.data-test]
