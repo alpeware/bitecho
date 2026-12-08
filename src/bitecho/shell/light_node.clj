@@ -5,6 +5,7 @@
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
             [bitecho.cache.core :as cache]
+            [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
@@ -476,7 +477,7 @@
         (if (empty? rem)
           {:ok? false :error :pointer-not-found}
           (let [base (first rem)
-                q-sub (java.net.URLEncoder/encode (or norm-sub "global") "UTF-8")
+                q-sub (java.net.URLEncoder/encode (or norm-sub config/default-network-uri) "UTF-8")
                 q-path (java.net.URLEncoder/encode norm-path "UTF-8")
                 url (str base "/artifact/v1/pointer?subnet=" q-sub "&path=" q-path)
                 res (try
@@ -738,7 +739,7 @@
                 (seq urls)
                 (nil? (cache/resolve-read-target-cid @state-atom eff-verb cmd-map)))
        (when-let [req-path (or (get cmd-map "path") (:path cmd-map))]
-         (let [req-sub (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom) "global")]
+         (let [req-sub (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri)]
            (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub req-path))))
      (let [st @state-atom
            chain-cids (if state-dir (cache/resolve-read-chain-cids st eff-verb cmd-map) [])]

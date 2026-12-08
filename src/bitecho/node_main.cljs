@@ -2312,7 +2312,7 @@
       (fetch-blob-or-done! local-cid)
       (let [req-path (or (get cmd-map "path") (:path cmd-map))
             norm-path (when (string? req-path) (str/replace (str/trim req-path) #"^/+" ""))
-            req-sub (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom) "global")]
+            req-sub (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri)]
         (if-not (and base (not (str/blank? (str norm-path))))
           (cb @state-atom)
           (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str req-sub))

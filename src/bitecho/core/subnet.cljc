@@ -14,6 +14,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
+            [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
@@ -928,65 +929,76 @@
                                        :applied? false
                                        :error :invalid-policy-update
                                        :effects [diag]})
-                                    (let [blob-read (data/get-blob (get-in inst1 [:data :blobs])
-                                                                   (:pointer/target valid-ptr)
-                                                                   {:subnet sid :now-ms now-ms})]
-                                      (if-not (:hit? blob-read)
-                                        {:state (assoc-in inst1 [:data :blobs] (:store blob-read))
+                                    (let [[new-floor floor-effs] (wave-c/apply-policy-update
+                                                                  {:policy-seq-floor (:policy-seq-floor inst1)
+                                                                   :policy-cid (:policy-cid inst1)}
+                                                                  valid-ptr)]
+                                      (if (seq floor-effs)
+                                        {:state (update-in inst1 [:diagnostics :policy-rejected] (fnil inc 0))
                                          :applied? false
-                                         :error :missing-policy-blob
-                                         :effects (:effects blob-read)}
-                                        (let [decoded (try (fressian/decode-wire (get-in blob-read [:blob :blob/bytes]))
-                                                           (catch #?(:clj Exception :cljs :default) _ nil))
-                                              merged-pol (when (map? decoded)
-                                                           (cond-> decoded
-                                                             (:subnet/genesis-policy-cid policy)
-                                                             (dissoc :subnet/genesis-policy-cid)))
-                                              v-pol (validate-subnet-policy merged-pol)]
-                                          (if-not (and (:ok? v-pol) (= sid (:subnet/id merged-pol)))
-                                            (let [diag {:effect :diagnose :reason :invalid-policy-update :subnet sid}]
-                                              {:state (update-in inst1 [:diagnostics :policy-rejected] (fnil inc 0))
-                                               :applied? false
-                                               :error :invalid-policy-update
-                                               :effects [diag]})
-                                            (let [old-anchors (set (concat (map normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{}))
-                                                                           (map normalize-hex (get-in inst2 [:config :subnet/trust-anchors] #{}))))
-                                                  new-anchors (set (map normalize-hex (get-in merged-pol [:subnet/gate :gate/trust-anchors] #{})))
-                                                  removed-anchors (set/difference old-anchors new-anchors)
-                                                  evicted-cnt (count removed-anchors)
-                                                  final-pol (cond-> merged-pol
-                                                              (:subnet/genesis-policy-cid policy)
-                                                              (assoc :subnet/genesis-policy-cid (:subnet/genesis-policy-cid policy)))
-                                                  updated-le (when-let [le (:leader-election inst2)]
-                                                               (let [cur-all (or (:all-nodes le) [])
-                                                                     updated-all (vec (distinct (into (vec (remove #(contains? removed-anchors %) cur-all)) new-anchors)))
-                                                                     updated-healthy (set/difference (set (:healthy-nodes le #{})) removed-anchors)
-                                                                     cur-node-id (:node-id le)
-                                                                     cur-peers (:peers le {})
-                                                                     peers-without-removed (reduce dissoc cur-peers removed-anchors)
-                                                                     new-peer-ids (remove #(= % cur-node-id) new-anchors)
-                                                                     updated-peers (reduce (fn [p nid]
-                                                                                             (if (contains? p nid)
-                                                                                               p
-                                                                                               (assoc p nid {:last-seen-ms nil :connected? false})))
-                                                                                           peers-without-removed
-                                                                                           new-peer-ids)
-                                                                     revoked-leader? (contains? removed-anchors (:leader-id le))]
-                                                                 (cond-> le
-                                                                   true (assoc :all-nodes updated-all
-                                                                               :healthy-nodes updated-healthy
-                                                                               :peers updated-peers)
-                                                                   revoked-leader? (assoc :leader-id nil :role :follower))))]
-                                              {:state (cond-> (-> inst2
-                                                                  (assoc :policy final-pol)
-                                                                  (update :admitted-members (fn [m]
-                                                                                              (-> (or m #{})
-                                                                                                  (set/difference removed-anchors)
-                                                                                                  (into new-anchors)))))
-                                                        updated-le (assoc :leader-election updated-le)
-                                                        (pos? evicted-cnt) (update-in [:diagnostics :revoked-trust-anchors-evicted] (fnil + 0) evicted-cnt))
-                                               :applied? true
-                                               :effects [{:effect :policy-updated :subnet sid :seq (:pointer/seq valid-ptr)}]}))))))))))))))
+                                         :error (:last-error new-floor)
+                                         :effects floor-effs}
+                                        (let [blob-read (data/get-blob (get-in inst1 [:data :blobs])
+                                                                       (:pointer/target valid-ptr)
+                                                                       {:subnet sid :now-ms now-ms})]
+                                          (if-not (:hit? blob-read)
+                                            {:state (assoc-in inst1 [:data :blobs] (:store blob-read))
+                                             :applied? false
+                                             :error :missing-policy-blob
+                                             :effects (:effects blob-read)}
+                                            (let [decoded (try (fressian/decode-wire (get-in blob-read [:blob :blob/bytes]))
+                                                               (catch #?(:clj Exception :cljs :default) _ nil))
+                                                  merged-pol (when (map? decoded)
+                                                               (cond-> decoded
+                                                                 (:subnet/genesis-policy-cid policy)
+                                                                 (dissoc :subnet/genesis-policy-cid)))
+                                                  v-pol (validate-subnet-policy merged-pol)]
+                                              (if-not (and (:ok? v-pol) (= sid (:subnet/id merged-pol)))
+                                                (let [diag {:effect :diagnose :reason :invalid-policy-update :subnet sid}]
+                                                  {:state (update-in inst1 [:diagnostics :policy-rejected] (fnil inc 0))
+                                                   :applied? false
+                                                   :error :invalid-policy-update
+                                                   :effects [diag]})
+                                                (let [old-anchors (set (concat (map normalize-hex (get-in policy [:subnet/gate :gate/trust-anchors] #{}))
+                                                                               (map normalize-hex (get-in inst2 [:config :subnet/trust-anchors] #{}))))
+                                                      new-anchors (set (map normalize-hex (get-in merged-pol [:subnet/gate :gate/trust-anchors] #{})))
+                                                      removed-anchors (set/difference old-anchors new-anchors)
+                                                      evicted-cnt (count removed-anchors)
+                                                      final-pol (cond-> merged-pol
+                                                                  (:subnet/genesis-policy-cid policy)
+                                                                  (assoc :subnet/genesis-policy-cid (:subnet/genesis-policy-cid policy)))
+                                                      updated-le (when-let [le (:leader-election inst2)]
+                                                                   (let [cur-all (or (:all-nodes le) [])
+                                                                         updated-all (vec (distinct (into (vec (remove #(contains? removed-anchors %) cur-all)) new-anchors)))
+                                                                         updated-healthy (set/difference (set (:healthy-nodes le #{})) removed-anchors)
+                                                                         cur-node-id (:node-id le)
+                                                                         cur-peers (:peers le {})
+                                                                         peers-without-removed (reduce dissoc cur-peers removed-anchors)
+                                                                         new-peer-ids (remove #(= % cur-node-id) new-anchors)
+                                                                         updated-peers (reduce (fn [p nid]
+                                                                                                 (if (contains? p nid)
+                                                                                                   p
+                                                                                                   (assoc p nid {:last-seen-ms nil :connected? false})))
+                                                                                               peers-without-removed
+                                                                                               new-peer-ids)
+                                                                         revoked-leader? (contains? removed-anchors (:leader-id le))]
+                                                                     (cond-> le
+                                                                       true (assoc :all-nodes updated-all
+                                                                                   :healthy-nodes updated-healthy
+                                                                                   :peers updated-peers)
+                                                                       revoked-leader? (assoc :leader-id nil :role :follower))))]
+                                                  {:state (cond-> (-> inst2
+                                                                      (assoc :policy final-pol
+                                                                             :policy-seq-floor (:policy-seq-floor new-floor)
+                                                                             :policy-cid (:policy-cid new-floor))
+                                                                      (update :admitted-members (fn [m]
+                                                                                                  (-> (or m #{})
+                                                                                                      (set/difference removed-anchors)
+                                                                                                      (into new-anchors)))))
+                                                            updated-le (assoc :leader-election updated-le)
+                                                            (pos? evicted-cnt) (update-in [:diagnostics :revoked-trust-anchors-evicted] (fnil + 0) evicted-cnt))
+                                                   :applied? true
+                                                   :effects [{:effect :policy-updated :subnet sid :seq (:pointer/seq valid-ptr)}]}))))))))))))))))
 
                   :anchor-subnet
                   (let [anc-cfg (get-in policy [:subnet/anchoring])

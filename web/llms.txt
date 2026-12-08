@@ -29,7 +29,7 @@ Fetch the signed release manifest:
 ```bash
 curl -sSL -i https://bitecho.org/releases/latest/manifest.edn
 ```
-Verify the manifest's `X-Bitecho-Pointer-Pubkey` matches the Cold Infra Root (`302a300506032b6570032100d88b92f094f65be1d32c8c1fb6c85f7913458a99ebdc142009ab2f18fd1bf641`), then verify your binary's SHA-256 matches `:artifacts "<filename>" :cid`:
+Verify the manifest's `X-Bitecho-Pointer-Pubkey` matches the Cold Infra Root (`302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b`), then verify your binary's SHA-256 matches `:artifacts "<filename>" :cid`:
 ```bash
 sha256sum bitecho-light-node
 ```

@@ -44,8 +44,8 @@
    :supply-conserved? true})
 
 (def infra-cold-root-pubkey
-  "Pinned Cold Offline Infra Root Ed25519 public key (HEX) for on-network artifact attestation."
-  "302a300506032b6570032100d88b92f094f65be1d32c8c1fb6c85f7913458a99ebdc142009ab2f18fd1bf641")
+  "Ratified Cold Offline Infra Root Ed25519 public key (HEX, Item #4 Step 6 `a8eeefeb...`)."
+  "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b")
 
 (def devnet-deploy-authority-pubkey
   "Pinned Devnet Online Deploy Authority Ed25519 public key (HEX) for signed release pointers."

@@ -9,6 +9,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.subnet :as subnet]
+            [bitecho.core.wave-c :as wave-c]
             [bitecho.fressian :as fressian]
             [clojure.string :as str])
   #?(:clj (:import [java.net URLDecoder]
@@ -143,7 +144,7 @@
 
 (def k-cold-root-pubkey
   "Tier-0 Cold Root Key (K_cold) for bitecho.org/infra governance and artifact streams (BIP-004 §B.2)."
-  "302a300506032b6570032100d88b92f094f65be1d32c8c1fb6c85f7913458a99ebdc142009ab2f18fd1bf641")
+  "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b")
 
 (def k-nexus-builder-pubkey
   "Tier-1 Nexus Builder Key (K_nexus) for dist/*, releases/*, pkg/*, and docs/blog streams (BIP-004 §B.2)."
@@ -245,6 +246,7 @@
                       :subnet/hosted-subnets hosted
                       :subnet/gate gate
                       :subnet/path-acl [{:pattern "subnet/policy"    :principal {:type :governance}}
+                                        {:pattern "params/*"         :principal {:type :governance}}
                                         {:pattern "dist/*"           :principal {:type :allowlist :signers dist-signers}}
                                         {:pattern "releases/*"       :principal {:type :allowlist :signers releases-signers}}
                                         {:pattern "pkg/*"            :principal {:type :allowlist :signers pkg-signers}}
@@ -1378,20 +1380,40 @@
                                            data/default-infra-max-hot-blob-bytes)
                    :max-pinned-app-bytes (or (:max-pinned-app-bytes http-cfg)
                                              data/default-pinned-app-max-bytes)})
-        inst0 (if (and snap (= (:subnet-id (:instance init-res)) (:subnet-id snap)))
-                (reduce (fn [acc [k ptr]]
-                          (-> acc
-                              (assoc-in [:data :pointers k] ptr)
-                              (update-in [:data :blobs] #(if (:pointer/target ptr)
-                                                           (data/pin-blob % (:pointer/target ptr))
-                                                           %))))
-                        (cond-> (:instance init-res)
-                          (:policy snap) (assoc :policy (merge-upgraded-policy default-pol (:policy snap))))
-                        (:pointers snap))
-                (:instance init-res))]
+        sid (or (:subnet/id default-pol) "bitecho.org/infra")
+        persisted-pol-ptr (when (and snap (= sid (:subnet-id snap)))
+                            (get-in snap [:pointers [sid "subnet/policy"]]))
+        persisted-floor (long (or (when (and snap (= sid (:subnet-id snap)))
+                                    (:policy-seq-floor snap))
+                                  0))
+        policy-boot (wave-c/evaluate-policy-boot
+                     {:infra-enabled? (boolean (:strict-policy-boot? config))
+                      :persisted-policy persisted-pol-ptr
+                      :persisted-floor persisted-floor
+                      :seed-genesis-policy (:seed-genesis-policy config)})
+        op-params-res (wave-c/validate-operational-params
+                       (or (when (and snap (= sid (:subnet-id snap))) (:operational-params snap))
+                           (:operational-params config)
+                           wave-c/default-devnet-operational-params))
+        inst0 (let [base-inst (if (and snap (= (:subnet-id (:instance init-res)) (:subnet-id snap)))
+                                (reduce (fn [acc [k ptr]]
+                                          (-> acc
+                                              (assoc-in [:data :pointers k] ptr)
+                                              (update-in [:data :blobs] #(if (:pointer/target ptr)
+                                                                           (data/pin-blob % (:pointer/target ptr))
+                                                                           %))))
+                                        (cond-> (:instance init-res)
+                                          (:policy snap) (assoc :policy (merge-upgraded-policy default-pol (:policy snap))))
+                                        (:pointers snap))
+                                (:instance init-res))]
+                (cond-> (assoc base-inst
+                               :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))
+                  (:ok? op-params-res) (assoc :operational-params (:params op-params-res))))]
     {:all-nodes all-nodes
      :trust-anchors trust-anchors
      :default-policy default-pol
+     :policy-boot policy-boot
+     :operational-params op-params-res
      :instance inst0}))
 
 (defn build-infra-state-root-specs

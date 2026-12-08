@@ -437,7 +437,7 @@
     (is (contains? #{"0.23.5" "0.23.6" "0.23.7" "0.23.8" "0.23.9" "0.23.10" "0.23.11" "0.23.12" "0.23.13" "0.23.14" "0.23.15" "0.23.16"} config/version)))
 
   (testing "config/infra-cold-root-pubkey is pinned"
-    (is (= "302a300506032b6570032100d88b92f094f65be1d32c8c1fb6c85f7913458a99ebdc142009ab2f18fd1bf641"
+    (is (= "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"
            config/infra-cold-root-pubkey)))
 
   (testing "resources/public/index.html and resources/public/relay.html exist"

@@ -798,9 +798,13 @@
   (when state-dir
     (try
       (let [dest (.join node-path state-dir "subnet-pointers.fressian")
-            payload {:subnet-id (:subnet-id subnet-state)
-                     :policy (:policy subnet-state)
-                     :pointers (get-in subnet-state [:data :pointers] {})}
+            payload (cond-> {:subnet-id (:subnet-id subnet-state)
+                             :policy (:policy subnet-state)
+                             :pointers (get-in subnet-state [:data :pointers] {})}
+                      (some? (:policy-seq-floor subnet-state))
+                      (assoc :policy-seq-floor (long (:policy-seq-floor subnet-state)))
+                      (map? (:operational-params subnet-state))
+                      (assoc :operational-params (:operational-params subnet-state)))
             encoded (fressian/encode-canonical payload)]
         (-> (atomic-write-file-async! dest (u8->buf encoded) nil)
             (.catch (fn [e]
@@ -6841,7 +6845,19 @@
             pk (:pubkey-hex ident)
             sk (:privkey-bytes ident)
             snap (load-pointers-snapshot state-dir rt-shell-atom)
-            {:keys [instance]} (core-infra/hydrate-infra-subnet-instance config node-id pk snap)
+            seed-pol (or (:seed-genesis-policy config)
+                         (when-let [p (:seed-genesis-policy-path config)]
+                           (when (.existsSync node-fs p)
+                             (edn/read-string (.readFileSync node-fs p "utf8")))))
+            eff-config (cond-> config
+                         seed-pol (assoc :seed-genesis-policy seed-pol))
+            {:keys [instance policy-boot]} (core-infra/hydrate-infra-subnet-instance eff-config node-id pk snap)
+            _ (when-let [d (:diagnose policy-boot)]
+                (apply-shell-event! rt-shell-atom d))
+            _ (when-not (:ok? policy-boot)
+                (apply-shell-event! rt-shell-atom {:type :failed :generation rt-gen :error (:error policy-boot)})
+                (throw (ex-info (str "Fail-closed policy boot rejected: " (:error policy-boot))
+                                {:error (:error policy-boot) :diagnose (:diagnose policy-boot)})))
             inst0 instance
             tls-secret (resolve-tls-secret config)
             tls-ctx-atom (atom nil)
@@ -7428,8 +7444,12 @@
         http-port (flag-val "--http-port")
         https-port (flag-val "--https-port")
         dns-port (flag-val "--dns-port")
-        smtp-port (flag-val "--smtp-port")]
+        smtp-port (flag-val "--smtp-port")
+        seed-genesis-policy-path (flag-val "--seed-genesis-policy")
+        strict-policy-boot? (boolean (some #{"--strict-policy-boot"} argv))]
     (cond-> base-cfg
+      strict-policy-boot? (assoc :strict-policy-boot? true)
+      seed-genesis-policy-path (assoc :seed-genesis-policy-path seed-genesis-policy-path)
       node-id (assoc :node/id (keyword node-id))
       state-dir (assoc :state-dir state-dir)
       http-port (assoc-in [:http :http-port] (js/parseInt http-port 10))

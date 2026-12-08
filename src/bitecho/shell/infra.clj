@@ -18,6 +18,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
             [bitecho.core.subnet :as subnet]
+            [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
@@ -250,7 +251,7 @@
 
 (def k-cold-root-pubkey
   "Tier-0 Cold Root Key (K_cold) for bitecho.org/infra governance and artifact streams (BIP-004 §B.2)."
-  "302a300506032b6570032100d88b92f094f65be1d32c8c1fb6c85f7913458a99ebdc142009ab2f18fd1bf641")
+  "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b")
 
 (def k-nexus-builder-pubkey
   "Tier-1 Nexus Builder Key (K_nexus) for dist/*, releases/*, pkg/*, and docs/blog streams (BIP-004 §B.2)."
@@ -338,6 +339,7 @@
                       :subnet/hosted-subnets hosted
                       :subnet/gate gate
                       :subnet/path-acl [{:pattern "subnet/policy"    :principal {:type :governance}}
+                                        {:pattern "params/*"         :principal {:type :governance}}
                                         {:pattern "dist/*"           :principal {:type :allowlist :signers dist-signers}}
                                         {:pattern "releases/*"       :principal {:type :allowlist :signers releases-signers}}
                                         {:pattern "pkg/*"            :principal {:type :allowlist :signers pkg-signers}}
@@ -396,9 +398,13 @@
           parent (.getParentFile f)
           _ (.mkdirs parent)
           tmp (File/createTempFile "ptrs-" ".tmp" parent)
-          payload {:subnet-id (:subnet-id subnet-state)
-                   :policy (:policy subnet-state)
-                   :pointers (get-in subnet-state [:data :pointers] {})}]
+          payload (cond-> {:subnet-id (:subnet-id subnet-state)
+                           :policy (:policy subnet-state)
+                           :pointers (get-in subnet-state [:data :pointers] {})}
+                    (some? (:policy-seq-floor subnet-state))
+                    (assoc :policy-seq-floor (long (:policy-seq-floor subnet-state)))
+                    (map? (:operational-params subnet-state))
+                    (assoc :operational-params (:operational-params subnet-state)))]
       (try
         (Files/write (.toPath tmp) ^bytes (fressian/encode-canonical payload) (into-array OpenOption []))
         (try
@@ -1317,23 +1323,51 @@
         (apply-shell-event! shell-atom {:type :failed :generation gen :error :missing-shared-tls-secret})
         (throw (ex-info "Multi-node infra runtime requires explicit shared :tls-secret or :tls-secret-file"
                         {:error :missing-shared-tls-secret})))
-      (let [init-res (subnet/init-subnet-instance (:policy opts) opts)]
+      (let [snap (load-pointers-snapshot state-dir)
+            sid (or (get-in opts [:policy :subnet/id]) "bitecho.org/infra")
+            persisted-pol-ptr (when (and snap (= sid (:subnet-id snap)))
+                                (get-in snap [:pointers [sid "subnet/policy"]]))
+            persisted-floor (long (or (when (and snap (= sid (:subnet-id snap)))
+                                        (:policy-seq-floor snap))
+                                      0))
+            seed-pol (or (:seed-genesis-policy opts)
+                         (when-let [p (:seed-genesis-policy-path opts)]
+                           (let [f (File. (str p))]
+                             (when (.exists f)
+                               (edn/read-string (slurp f))))))
+            policy-boot (wave-c/evaluate-policy-boot
+                         {:infra-enabled? (boolean (:strict-policy-boot? opts))
+                          :persisted-policy persisted-pol-ptr
+                          :persisted-floor persisted-floor
+                          :seed-genesis-policy seed-pol
+                          :generation gen})
+            _ (when-not (:ok? policy-boot)
+                (apply-shell-event! shell-atom {:type :failed :generation gen :error (:error policy-boot)})
+                (throw (ex-info (str "Fail-closed policy boot rejected: " (:error policy-boot))
+                                {:error (:error policy-boot) :diagnose (:diagnose policy-boot)})))
+            op-params-res (wave-c/validate-operational-params
+                           (or (when (and snap (= sid (:subnet-id snap))) (:operational-params snap))
+                               (:operational-params opts)
+                               wave-c/default-devnet-operational-params))
+            init-res (subnet/init-subnet-instance (:policy opts) opts)]
         (if-not (:ok? init-res)
           (do
             (apply-shell-event! shell-atom {:type :failed :generation gen :error (:error init-res)})
             (throw (ex-info (str "Invalid subnet policy: " (:error init-res)) {:error (:error init-res)})))
-          (let [snap (load-pointers-snapshot state-dir)
-                inst0 (if (and snap (= (:subnet-id (:instance init-res)) (:subnet-id snap)))
-                        (reduce (fn [acc [[_ _ :as k] ptr]]
-                                  (-> acc
-                                      (assoc-in [:data :pointers k] ptr)
-                                      (update-in [:data :blobs] #(if (:pointer/target ptr)
-                                                                   (data/pin-blob % (:pointer/target ptr))
-                                                                   %))))
-                                (cond-> (:instance init-res)
-                                  (:policy snap) (assoc :policy (merge-upgraded-policy (:policy opts) (:policy snap))))
-                                (:pointers snap))
-                        (:instance init-res))
+          (let [inst0 (let [base-inst (if (and snap (= (:subnet-id (:instance init-res)) (:subnet-id snap)))
+                                        (reduce (fn [acc [[_ _ :as k] ptr]]
+                                                  (-> acc
+                                                      (assoc-in [:data :pointers k] ptr)
+                                                      (update-in [:data :blobs] #(if (:pointer/target ptr)
+                                                                                   (data/pin-blob % (:pointer/target ptr))
+                                                                                   %))))
+                                                (cond-> (:instance init-res)
+                                                  (:policy snap) (assoc :policy (merge-upgraded-policy (:policy opts) (:policy snap))))
+                                                (:pointers snap))
+                                        (:instance init-res))]
+                        (cond-> (assoc base-inst
+                                       :policy-seq-floor (long (or (:policy-seq-floor policy-boot) persisted-floor 0)))
+                          (:ok? op-params-res) (assoc :operational-params (:params op-params-res))))
                 subnet-atom (atom inst0)
                 default-sender (or (:default-sender opts)
                                    (when (string? (:node-id opts)) (:node-id opts))

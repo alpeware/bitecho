@@ -94,6 +94,12 @@
     :default nil
     :shells #{:node-light :jvm-light :full-node}
     :security-relevant? false}
+   {:flag "--seed-genesis-policy"
+    :config-key :seed-genesis-policy
+    :type :path
+    :default nil
+    :shells #{:full-node}
+    :security-relevant? true}
    {:flag "--control-port"
     :config-key :control-port
     :type :long

@@ -10,6 +10,7 @@
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.sealed :as sealed]
@@ -641,10 +642,6 @@
                                (:subnet-id opts-map) (:subnetId opts-map)
                                config/default-network-uri)
          raw-subnet-id (or explicit-subnet-id default-subnet-id)
-         subnet-compat (config/resolve-legacy-global-subnet
-                        raw-subnet-id
-                        (or (config/resolve-network-uri opts-map) config/default-network-uri))
-         subnet-id (:subnet-id subnet-compat)
          reset-network-state? (boolean (or (:reset-network-state? opts-map) (:resetNetworkState opts-map)))
          relay-url (or (:relay-url opts-map) (:relayUrl opts-map)
                        (when (and (exists? js/window) (exists? js/URLSearchParams) (some? (.-location js/window)))
@@ -660,6 +657,9 @@
                               (map? b) (if vals-opt (assoc b :validators vals-opt) b)
                               (some? vals-opt) (assoc default-bootstrap-descriptor :validators vals-opt)
                               :else default-bootstrap-descriptor))
+         active-net (or (config/resolve-network-uri opts-map)
+                        (config/resolve-network-uri custom-bootstrap)
+                        config/default-network-uri)
          keypair (crypto/generate-keypair)
          x25519 (sealed/generate-x25519-keypair)
          pubkey-hex (fressian/bytes->hex (:public-key keypair))
@@ -667,11 +667,13 @@
                                (:subscribed-subnets opts-map) (:subscribedSubnets opts-map))
          init-light (light-core/init-light-state {:pubkey-hex pubkey-hex}
                                                  (cond-> {:subnet-id raw-subnet-id
+                                                          :network-uri active-net
                                                           :bootstrap custom-bootstrap
                                                           :economy-enabled? true
                                                           :burn-floor 100
                                                           :autonomous? false}
                                                    (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)))
+         subnet-id (:subnet-id init-light)
          light-st (cond-> (assoc init-light :petnames default-petnames :petname-meta {} :max-epoch-skew 15)
                     relay-url (assoc :relay-url relay-url))
          conn-state (browser/initial-conn-state {:peer-id node-id :subnet-id subnet-id})
@@ -4918,6 +4920,33 @@
                                                "pubkey" (kp/public-key provider)
                                                "keystore_security_tier" (name (kp/security-tier provider))
                                                "signature_hex" (fressian/bytes->hex sig-or-err)}))))))))))
+    (gobj/set obj "signQuorumPointer"
+              (fn [req]
+                (let [na @active-node-atom]
+                  (if-not na
+                    (js/Promise.resolve (clj->js {"ok" false "error" "node-not-initialized"}))
+                    (let [m (if (map? req) req (js->clj req :keywordize-keys true))
+                          subnet (str (or (:subnet m) (:subnet-id m) ""))
+                          path (str (or (:path m) ""))
+                          seq-num (long (or (:seq m) 0))
+                          target-cid (or (:targetCid m) (:target-cid m) (:target_cid m))
+                          provider (active-browser-key-provider @na)
+                          msg-u8 (wave-c/build-quorum-signing-bytes subnet path seq-num target-cid)]
+                      (if (or (str/blank? subnet) (str/blank? path) (not (pos? seq-num)))
+                        (js/Promise.resolve (clj->js {"ok" false "error" "invalid-quorum-pointer-params"}))
+                        (-> (kp/sign-async provider msg-u8)
+                            (.then (fn [sig-or-err]
+                                     (if (and (map? sig-or-err) (false? (:ok? sig-or-err)))
+                                       (clj->js {"ok" false "error" (name (or (:error sig-or-err) :sign-failed))})
+                                       (clj->js {"ok" true
+                                                 "pubkey" (kp/public-key provider)
+                                                 "keystore_security_tier" (name (kp/security-tier provider))
+                                                 "subnet" subnet
+                                                 "path" path
+                                                 "seq" seq-num
+                                                 "target_cid" (or target-cid "tombstone")
+                                                 "signing_bytes_hex" (fressian/bytes->hex msg-u8)
+                                                 "signature_hex" (fressian/bytes->hex sig-or-err)})))))))))))
     obj))
 
 (def light-node-api
@@ -4936,6 +4965,7 @@
 (gobj/set api "keyProviderStatus" (gobj/get light-node-api "keyProviderStatus"))
 (gobj/set api "initWebCryptoKeyProvider" (gobj/get light-node-api "initWebCryptoKeyProvider"))
 (gobj/set api "signAsync" (gobj/get light-node-api "signAsync"))
+(gobj/set api "signQuorumPointer" (gobj/get light-node-api "signQuorumPointer"))
 
 (when (exists? js/goog)
   (.exportSymbol js/goog "BitechoBrowser" api)

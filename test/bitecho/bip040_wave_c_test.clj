@@ -10,10 +10,13 @@
           default-trusted-deploy-authorities); browser_main single active-net + signQuorumPointer;
           node_main.cljs & shell/light_node.clj zero \"global\" pointer-fetch fallbacks; ops script."
   (:require [bitecho.config :as config]
+            [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.light-node.cli :as cli]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -148,9 +151,9 @@
                                               :pointer/proof proof})
                       policy-acl [{:pattern "subnet/policy"
                                    :principal {:type :governance
-                                               :governance/type :quorum
-                                               :signers signers-set
-                                               :threshold 2}}]
+                                               :governance {:governance/type :quorum
+                                                            :signers signers-set
+                                                            :threshold 2}}}]
                       res (data/verify-pointer ptr {:path-acl policy-acl})]
                   (if (>= (count subset) 2)
                     (true? (:ok? res))
@@ -238,4 +241,50 @@
         (is (not (str/includes? jvm-src "\"global\""))
             "Axiom L1: shell/light_node.clj must have zero \"global\" pointer-fetch fallbacks")
         (is (.exists ops-file)
-            "Co-committed loud pre-cutover ops script scripts/ops/verify-bip040-wave-c-cutover.sh must exist")))))
+            "Co-committed loud pre-cutover ops script scripts/ops/verify-bip040-wave-c-cutover.sh must exist")
+        (let [ops-src (slurp ops-file)]
+          (is (str/includes? ops-src "/artifact/v1/blob/")
+              "M1: verify-bip040-wave-c-cutover.sh must use path-form /artifact/v1/blob/<cid>")
+          (is (not (str/includes? ops-src "?cid="))
+              "M1: verify-bip040-wave-c-cutover.sh must not use query-form ?cid= (HTTP 405 on ns1)")
+          (is (str/includes? ops-src "data/verify-pointer")
+              "M1: verify-bip040-wave-c-cutover.sh must cryptographically verify REVERT_POINTER_FILE"))))
+    (testing "H1: core/infra hydrate-infra-subnet-instance wires wave-c fail-closed boot, params/* ACL, and --seed-genesis-policy flag inventory"
+      (let [kp (make-kp "infra-hydrate-h1-node")
+            pk (:pubkey-hex kp)
+            base-cfg {:infra-enabled? true
+                      :strict-policy-boot? true
+                      :all-nodes [pk]
+                      :trust-anchors #{pk}}
+            missing-res (core-infra/hydrate-infra-subnet-instance base-cfg :ns1 pk nil)
+            seeded-res (core-infra/hydrate-infra-subnet-instance
+                        (assoc base-cfg :seed-genesis-policy {:pointer/path "subnet/policy"
+                                                              :pointer/seq 1
+                                                              :pointer/target "58cf974300000000000000000000000000000000000000000000000000000000"})
+                        :ns1 pk nil)
+            persisted-snap {:subnet-id "bitecho.org/infra"
+                            :policy-seq-floor 2
+                            :pointers {["bitecho.org/infra" "subnet/policy"]
+                                       {:pointer/path "subnet/policy"
+                                        :pointer/seq 2
+                                        :pointer/target "a8eeefeb6d6fb58dffa1646f6ccd4b24ef2804c12bc76ae91e8afdadff668bef"}}}
+            persisted-res (core-infra/hydrate-infra-subnet-instance base-cfg :ns1 pk persisted-snap)
+            rollback-res (core-infra/hydrate-infra-subnet-instance
+                          base-cfg :ns1 pk
+                          (assoc persisted-snap :policy-seq-floor 5))]
+        (is (false? (get-in missing-res [:policy-boot :ok?])))
+        (is (= :missing-or-invalid-policy-pointer (get-in missing-res [:policy-boot :error])))
+        (is (true? (get-in seeded-res [:policy-boot :ok?])))
+        (is (= :genesis-seeded (get-in seeded-res [:policy-boot :mode])))
+        (is (= 1 (get-in seeded-res [:instance :policy-seq-floor])))
+        (is (true? (get-in persisted-res [:policy-boot :ok?])))
+        (is (= 2 (get-in persisted-res [:instance :policy-seq-floor])))
+        (is (false? (get-in rollback-res [:policy-boot :ok?])))
+        (is (= :policy-seq-rollback-rejected (get-in rollback-res [:policy-boot :error])))
+        (is (some #(= "params/*" (:pattern %))
+                  (get-in persisted-res [:default-policy :subnet/path-acl]))
+            "params/* must be registered in default infra policy :subnet/path-acl")
+        (is (some #(= "--seed-genesis-policy" (:flag %)) flags/flag-registry)
+            "--seed-genesis-policy must be registered in config/flags flag-registry")
+        (is (some #{"--seed-genesis-policy"} cli/known-command-flags)
+            "--seed-genesis-policy must be registered in light_node/cli known-command-flags")))))

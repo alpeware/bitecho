@@ -1,7 +1,7 @@
 {:schema :bip-040-wave-b-global-inventory
- :verified-head "26e88b4"
+ :verified-head "f821a42"
  :sunset-date "2026-12-21"
- :total-literals 128
+ :total-literals 125
  :files {
          "src/bitecho/backup/core.cljc" {:class :compat-wire :count 2}
          "src/bitecho/browser_cli.cljc" {:class :reject-guard :count 1}
@@ -16,13 +16,11 @@
          "src/bitecho/full_node_main.cljs" {:class :compat-wire :count 3}
          "src/bitecho/index/datalog.cljc" {:class :compat-wire :count 5}
          "src/bitecho/light_node/core.cljc" {:class :compat-wire :count 66}
-         "src/bitecho/node_main.cljs" {:class :compat-wire :count 1}
          "src/bitecho/rendezvous/core.cljc" {:class :compat-wire :count 1}
          "src/bitecho/shell/agent_sim.clj" {:class :compat-wire :count 3}
          "src/bitecho/shell/browser.cljc" {:class :compat-wire :count 3}
          "src/bitecho/shell/http.clj" {:class :compat-wire :count 2}
          "src/bitecho/shell/infra.clj" {:class :compat-wire :count 1}
-         "src/bitecho/shell/light_node.clj" {:class :compat-wire :count 2}
          "src/bitecho/shell/light_node_shared.cljc" {:class :compat-wire :count 4}
          "src/bitecho/shell/mesh.clj" {:class :compat-wire :count 1}
          "src/bitecho/state_machine.cljc" {:class :compat-wire :count 3}
