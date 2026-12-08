@@ -9,6 +9,7 @@
             [bitecho.bip040-wave-b-test]
             [bitecho.bip040-wave-c-test]
             [bitecho.bip041-dns-delegation-test]
+            [bitecho.bip042-transport-discovery-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
