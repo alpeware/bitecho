@@ -275,7 +275,13 @@
           res (integrity/check-bip-index-coverage index-md bip-entries)]
       (is (true? (:ok? res))
           (str "BIP index coverage gaps: " (pr-str res)))
-      (is (>= (count bip-entries) 12)))))
+      (is (>= (count bip-entries) 12))
+      (doseq [spec-name ["BIP-041.md" "BIP-042.md" "BIP-043.md" "BIP-044.md"]]
+        (let [sf (io/file "docs/bips" spec-name)]
+          (is (.exists sf) (str "Missing docs/bips spec " spec-name))
+          (when (.exists sf)
+            (is (str/includes? index-md (sha256-file-hex sf))
+                (str "docs/bips/INDEX.md missing spec CID for " spec-name))))))))
 
 (deftest test-s-d41-4-canonical-channels-and-migration-docs
   (testing "docs/CHANNELS.md and ONBOARDING.md establish bitecho.org/team as primary circle channel and document legacy deprecation"
@@ -379,4 +385,8 @@
             dl-idx (str/index-of onboarding "curl -fsSL")]
         (is (some? gh-idx) "ONBOARDING.md must include public GitHub source link")
         (is (and (some? gh-idx) (some? dl-idx) (< gh-idx dl-idx))
-            "ONBOARDING.md must lead with public GitHub source before any download step")))))
+            "ONBOARDING.md must lead with public GitHub source before any download step"))
+      ;; 7. Strict-Environment / Zero-Credential Isolation & source-built provenance (FOLLOWUP-STRICT-ENV-DOC-PATCH r2: M1)
+      (is (str/includes? onboarding "Strict-Environment / Zero-Credential Isolation"))
+      (is (str/includes? onboarding "./scripts/build-node-light-node.sh"))
+      (is (not (str/includes? onboarding "shadow-cljs"))))))
