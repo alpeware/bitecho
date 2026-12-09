@@ -106,6 +106,7 @@
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
+            [bitecho.index.tracker-test]
             [bitecho.light-node.cli-flag-inventory-test]
             [bitecho.light-node.cli-test]
             [bitecho.light-node.core-test]
