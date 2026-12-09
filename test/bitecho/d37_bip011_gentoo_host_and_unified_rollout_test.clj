@@ -802,24 +802,22 @@
 
 (deftest s-d37-8-ops-scripts-runbook-and-bip011-receipt-test
   (testing "Rule 6: Co-committed ops scripts, OpenRC init scripts, provider-agnostic runbook, version bump, and BIP-011 8-gate receipt"
-    (is (contains? #{"0.23.15" "0.23.16"} config/version))
-    (doseq [path ["scripts/gentoo-stage3-live-migrate.sh"
-                  "docs/runbooks/gentoo-stage3-live-migration.md"
+    (is (some? (re-matches #"^\d+\.\d+\.\d+$" config/version)))
+    (is (not (.exists (io/file "scripts/gentoo-stage3-live-migrate.sh")))
+        "One-time Debian->Gentoo migration script retired by BIP-046 W1c 5.2")
+    (doseq [path ["docs/runbooks/gentoo-stage3-live-migration.md"
                   "scripts/gentoo-openrc/bitecho-infra.initd"
                   "scripts/gentoo-openrc/bitecho-validator.initd"
                   "scripts/run-infra-node.sh"
                   "scripts/run-validator-node.sh"
                   "docs/bips/bip-011-v02315.edn"]]
       (is (.exists (io/file path)) (str "Required co-committed deliverable missing: " path)))
-    (let [migrate-sh (slurp "scripts/gentoo-stage3-live-migrate.sh")
-          infra-initd (slurp "scripts/gentoo-openrc/bitecho-infra.initd")
+    (let [infra-initd (slurp "scripts/gentoo-openrc/bitecho-infra.initd")
           val-initd (slurp "scripts/gentoo-openrc/bitecho-validator.initd")
           run-infra (slurp "scripts/run-infra-node.sh")
           run-val (slurp "scripts/run-validator-node.sh")
           bip011-spec (edn/read-string (slurp "docs/bips/bip-011-v02315.edn"))
           gate-check (gov/verify-bip-admission-gates bip011-spec)]
-      (is (str/includes? migrate-sh "--dry-run"))
-      (is (str/includes? migrate-sh "RENAME_EXCHANGE"))
       (is (str/includes? infra-initd "supervise-daemon"))
       (is (str/includes? val-initd "supervise-daemon"))
       (is (str/includes? run-infra "active.edn"))

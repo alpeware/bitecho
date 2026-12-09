@@ -250,8 +250,8 @@
           "Every Node/JVM CLI verb must be tracked in browser-cli-verb-inventory")
       (is (= (count js-names) (count (distinct js-names)))
           "Every CLI verb must map to a unique camelCase JS method name")
-      ;; Only genuinely OS-impossible verbs are marked unsupported-in-browser
-      (is (= #{"serve" "daemon" "mcp"} browser-cli/browser-unsupported-verbs))
+      ;; Only genuinely OS-impossible verbs are marked unsupported-in-browser (BIP-046 W1c 4.1 retired "daemon")
+      (is (= #{"serve" "mcp"} browser-cli/browser-unsupported-verbs))
       (doseq [v browser-cli/browser-unsupported-verbs]
         (is (= :unsupported-in-browser (get-in inv [v :support])))
         (is (string? (get-in inv [v :reason]))))

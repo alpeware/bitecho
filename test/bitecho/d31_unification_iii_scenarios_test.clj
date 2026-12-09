@@ -686,7 +686,7 @@
       (let [entry (get cli/legacy-verb-desugar-table v)]
         (is (contains? cli/canonical-cli-verbs-set (:canonical entry))
             (str "Legacy verb " v " must map to one of the 12 canonical verbs"))))
-    (doseq [alias-v ["serve" "ctl" "daemon" "wait-event" "export-p2p-offer" "export-p2p-answer" "export-reveal" "import-envelope"]]
+    (doseq [alias-v ["serve" "ctl" "wait-event" "export-p2p-offer" "export-p2p-answer" "export-reveal" "import-envelope"]]
       (let [desugared (cli/desugar-cli-cmd-map {"cmd" alias-v})]
         (is (contains? cli/canonical-cli-verbs-set (get desugared "canonical_cmd"))
             (str "Runner alias " alias-v " must map to one of the 12 canonical verbs")))))

@@ -54,9 +54,8 @@
       (is (= "ensure" (:daemon-action p3)))
       (is (= "/tmp/st3" (:state-dir p3))))
     (let [p4 (shell/parse-light-node-args ["daemon" "--state-dir" "/tmp/st4" "status"])]
-      (is (= :daemon (:mode p4)))
-      (is (= "status" (:daemon-action p4)))
-      (is (= "/tmp/st4" (:state-dir p4))))
+      (is (not= :daemon (:mode p4))
+          "Retired 'daemon' alias must not dispatch :daemon mode (BIP-046 W1c 4.1)"))
     (let [p5 (shell/parse-light-node-args ["ctl" "--state-dir" "/tmp/st5" "send" "--to" "alice" "--text" "hi"])]
       (is (= :ctl (:mode p5)))
       (is (= "send" (:ctl-subverb p5)))
@@ -285,11 +284,13 @@
       (is (= :daemon (:mode parsed)))
       (is (= "ensure" (:daemon-action parsed)))))
 
-  (testing "daemon subverbs (start, stop, status, restart)"
+  (testing "retired daemon alias is absent from CLI verb inventory and does not dispatch :daemon (BIP-046 W1c 4.1)"
+    (is (not (contains? cli/runner-alias-desugar-table "daemon")))
+    (is (not (contains? cli/all-recognized-cli-verbs-set "daemon")))
     (doseq [action ["start" "stop" "status" "restart"]]
       (let [parsed (shell/parse-light-node-args ["daemon" action])]
-        (is (= :daemon (:mode parsed)))
-        (is (= action (:daemon-action parsed))))))
+        (is (not= :daemon (:mode parsed)))
+        (is (nil? (:daemon-action parsed))))))
 
   (testing "ctl wait flags --timeout-ms and --min-seq"
     (let [cmd (shell/build-one-shot-cmd-map "wait" ["--timeout-ms" "45000" "--min-seq" "10"])]

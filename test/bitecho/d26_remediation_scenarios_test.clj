@@ -324,8 +324,9 @@
 ;; =============================================================================
 
 (deftest test-scenario-s20-release-proof-generator-and-deploy-gate
-  (testing "config/version is 0.23.4..0.23.14 and config/legacy-unbound-offer-hash-sunset is defined"
-    (is (contains? #{"0.23.4" "0.23.5" "0.23.6" "0.23.7" "0.23.8" "0.23.9" "0.23.10" "0.23.11" "0.23.12" "0.23.13" "0.23.14" "0.23.15" "0.23.16"} config/version))
+  (testing "config/version is valid semver and config/legacy-unbound-offer-hash-sunset is defined (BIP-046 W1c 5.3)"
+    (is (some? (re-matches #"^\d+\.\d+\.\d+$" config/version))
+        (str "config/version must be valid semver, got: " config/version))
     (is (= "2026-12-31" config/legacy-unbound-offer-hash-sunset)))
 
   (testing "scripts/cluster.sh and scripts/infra_cluster.sh contain verify_release_proof_gate"
@@ -473,14 +474,36 @@
 ;; =============================================================================
 
 (deftest test-scenario-s24-sea-build-script-and-skill-regrounding
-  (testing "scripts/build-sea.sh exists, is executable, and contains SEA configurations"
-    (let [sea-sh (io/file "scripts/build-sea.sh")]
-      (is (.exists sea-sh) "scripts/build-sea.sh must exist")
-      (is (.canExecute sea-sh) "scripts/build-sea.sh must be executable (chmod +x)")
-      (let [content (slurp sea-sh)]
-        (is (str/includes? content "sea-config.json"))
-        (is (str/includes? content "disableExperimentalSEAWarning"))
-        (is (str/includes? content "useCodeCache")))))
+  (testing "BIP-046 W1c 5.1/5.2/5.4: retired SEA & stage3 migration scripts are absent and ops scripts are free of dead Debian systemd blocks"
+    (is (not (.exists (io/file "scripts/build-sea.sh")))
+        "scripts/build-sea.sh must be retired (BIP-046 W1c 5.1)")
+    (is (not (.exists (io/file "scripts/gentoo-stage3-live-migrate.sh")))
+        "scripts/gentoo-stage3-live-migrate.sh must be retired (BIP-046 W1c 5.2)")
+    (is (not (str/includes? (slurp "docs/SPEC.md") "build-sea.sh"))
+        "docs/SPEC.md must not contain stale build-sea.sh reference (BIP-046 W1c 5.1)")
+    (let [harden-sh (slurp "scripts/harden-fleet-ssh-and-watchdog.sh")
+          cluster-sh (slurp "scripts/cluster.sh")
+          infra-sh (slurp "scripts/infra_cluster.sh")]
+      (is (not (str/includes? harden-sh "/etc/systemd/system"))
+          "harden-fleet-ssh-and-watchdog.sh must not write systemd drop-ins (BIP-046 W1c 5.4)")
+      (is (not (str/includes? harden-sh "systemctl"))
+          "harden-fleet-ssh-and-watchdog.sh must not invoke systemctl (BIP-046 W1c 5.4)")
+      (is (not (str/includes? cluster-sh "version:-\"0.23.16\""))
+          "cluster.sh must not hardcode stale 0.23.16 fallback")
+      (is (not (str/includes? cluster-sh "version:-0.23.16"))
+          "cluster.sh must not hardcode stale 0.23.16 fallback (BIP-046 W1c 5.4)")
+      (is (not (str/includes? cluster-sh "/etc/systemd/system/bitecho.service"))
+          "cluster.sh must not write dead Debian systemd unit files (BIP-046 W1c 5.4)")
+      (is (not (str/includes? cluster-sh "systemctl restart bitecho.service"))
+          "cluster.sh must not restart dead systemd bitecho.service (BIP-046 W1c 5.4)")
+      (let [retire-fn-idx (str/index-of infra-sh "cmd_retire_clj_web()")
+            retire-fn-slice (when retire-fn-idx
+                              (subs infra-sh retire-fn-idx (min (count infra-sh) (+ retire-fn-idx 1200))))]
+        (is (some? retire-fn-slice))
+        (is (not (str/includes? (or retire-fn-slice "") "sudo systemctl"))
+            "infra_cluster.sh cmd_retire_clj_web must not invoke sudo systemctl (BIP-046 W1c 5.4)")
+        (is (not (str/includes? (or retire-fn-slice "") "bitecho.jar"))
+            "infra_cluster.sh cmd_retire_clj_web must not roll dead bitecho.jar (BIP-046 W1c 5.4)"))))
 
   (testing "skill/SKILL.md documents v0.23.4 additions"
     (let [skill-md (slurp "skill/SKILL.md")]

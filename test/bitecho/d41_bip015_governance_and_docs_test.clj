@@ -108,7 +108,7 @@
                       synthetic-md (str "# SKILL\n"
                                         (str/join " " (map #(str "`" % "`") cli/canonical-cli-verbs)) "\n"
                                         (str/join " " kept-flags) "\n"
-                                        "BitechoLightNode unsupported: serve daemon mcp\n")
+                                        "BitechoLightNode unsupported: serve mcp\n")
                       res (integrity/check-skill-inventory-parity synthetic-md)]
                   (and (false? (:ok? res))
                        (contains? (set (:missing-flags res)) omitted-flag)
