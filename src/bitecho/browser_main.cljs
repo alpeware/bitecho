@@ -5073,6 +5073,8 @@
     (gobj/set obj "recoverYubiKey" recover-yubikey-v11)
     (gobj/set obj "saveIdentity" save-identity-v11)
     (gobj/set obj "getChunkedArtifact" get-chunked-artifact-v11)
+    ;; Wire-first per-relay statusz RPC (Axiom seq 1717 facade parity)
+    (gobj/set obj "queryStatusz" query-statusz!)
     ;; BIP-022 Stage C Row 6 + Row 11 Phase 1 backup/keystore API
     (gobj/set obj "backupPut" browser-backup-put-v1)
     (gobj/set obj "backupRestore" browser-backup-restore-v1)

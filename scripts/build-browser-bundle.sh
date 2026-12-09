@@ -1391,8 +1391,25 @@ async function test() {
   }
   if (typeof LN.sendMessage !== 'function') throw new Error('BitechoLightNode.sendMessage missing');
   for (const m of ['openChannel', 'openSession', 'acceptOffer', 'approveOffer', 'denyOffer',
-                   'listPendingOffers', 'registerYubiKey', 'recoverYubiKey', 'saveIdentity', 'getChunkedArtifact']) {
+                   'listPendingOffers', 'registerYubiKey', 'recoverYubiKey', 'saveIdentity', 'getChunkedArtifact', 'queryStatusz']) {
     if (typeof LN[m] !== 'function') throw new Error('BitechoLightNode.' + m + ' missing');
+  }
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ epoch: 12345 }) });
+    const stzRes = await LN.queryStatusz('https://ns1.bitecho.org', { timeoutMs: 2000 });
+    if (!stzRes || stzRes.ok !== true || stzRes.transport !== 'http' || stzRes.fallback !== true ||
+        stzRes.fallback_cause !== 'target-peer-not-open' || stzRes.target_peer_id !== 'ns1' || stzRes.epoch !== 12345) {
+      throw new Error('BitechoLightNode.queryStatusz facade smoke check failed: ' + JSON.stringify(stzRes));
+    }
+    const lnStatusAfterStz = await LN.getStatus();
+    const lastFb = lnStatusAfterStz && lnStatusAfterStz.diagnostics && lnStatusAfterStz.diagnostics.last_statusz_fallback;
+    if (!lastFb || lastFb.cause !== 'target-peer-not-open' || lastFb.target_peer_id !== 'ns1') {
+      throw new Error('BitechoLightNode.getStatus() last_statusz_fallback smoke check failed: ' + JSON.stringify(lastFb));
+    }
+    console.log('BitechoLightNode.queryStatusz facade verified on :advanced bundle (fallback_cause=target-peer-not-open)');
+  } finally {
+    globalThis.fetch = origFetch;
   }
   const pendList = await LN.listPendingOffers();
   if (!pendList || !pendList.ok || !Array.isArray(pendList.pendingOffers)) {
