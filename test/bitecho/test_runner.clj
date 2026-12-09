@@ -12,6 +12,7 @@
             [bitecho.bip042-transport-discovery-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-single-transport-test]
+            [bitecho.bug-webrtc-asymmetric-p2p-failover-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
             [bitecho.core.bip043-test]
