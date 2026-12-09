@@ -580,7 +580,7 @@
           carol (make-test-identity "bip020-f1-carol")
           prep (light-core/prepare-broadcast
                 alice-state
-                {"subnet_id" "bip020.test/soak" "text" "soak-broadcast-1" "burn" 0 "now_ms" 1795000000000}
+                {"subnet_id" "bitecho.org/welcome-01" "text" "soak-broadcast-1" "burn" 0 "now_ms" 1795000000000}
                 (:privkey-bytes alice-id))
           wire-bytes (fressian/encode-wire (first (:net-envelopes prep)))
           ns1-0 (relay/init-relay-state {:relay-id "ns1"})
@@ -600,12 +600,12 @@
           _ (is (false? (relay/should-replicate-to-peers? ns3-dup {:replicated? false :from-validator? true})))
           ;; 3. Mesh-only subscriber carol polling ns3 receives the subnet broadcast
           poll-carol (relay/reduce-relay (:state ns3-sub)
-                                         (make-relay-poll-event carol {:subnets ["bip020.test/soak"]
+                                         (make-relay-poll-event carol {:subnets ["bitecho.org/welcome-01"]
                                                                        :now-ms 1795000002000}))
           bcasts (get-in poll-carol [:response "broadcasts"])]
       (is (:ok? poll-carol))
       (is (= 1 (count bcasts)))
-      (is (= "bip020.test/soak" (:subnet-id (first bcasts))))
+      (is (= "bitecho.org/welcome-01" (:subnet-id (first bcasts))))
       (is (some? bob-id)))))
 
 (deftest test-f2-http-relay-send-and-broadcast-commit-delivery-telemetry

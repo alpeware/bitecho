@@ -9,6 +9,7 @@
    - Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.sieve.core :as sieve]
@@ -126,6 +127,7 @@
     :max-recipients (long (or (:max-recipients opts) 1024))
     :ttl-ms (long (or (:ttl-ms opts) 86400000))
     :min-signaling-burn (long (or (:min-signaling-burn opts) 100))
+    :zero-burn-subnets (:zero-burn-subnets opts)
     :max-skew-ms (long (or (:max-skew-ms opts) 300000))
     :max-nonces (long (or (:max-nonces opts) 2048))
     :inboxes {}
@@ -503,9 +505,17 @@
                                             (:bitecho/type decoded)
                                             (get-in decoded [:event :type])
                                             (:type decoded)))
-                    p2p-relay-eligible? (contains? #{:sealed-message :session-ack :p2p-broadcast :p2p-hub-relay
+                    inner-subnet (or (:subnet-id inner-msg)
+                                     (get inner-msg "subnet_id")
+                                     (get inner-msg "subnet-id")
+                                     (:subnet-id decoded))
+                    p2p-relay-eligible? (contains? #{:sealed-message :session-ack :p2p-hub-relay
                                                      :p2p-offer :p2p-answer :p2p-link-bind :p2p-ping :p2p-pong}
                                                    inner-type)
+                    zero-burn-broadcast-exempt? (and (= :p2p-broadcast inner-type)
+                                                     (or (<= min-burn 0)
+                                                         (:from-validator? event)
+                                                         (config/zero-burn-subnet? inner-subnet (get state :zero-burn-subnets))))
                     gossip-id (when gossip-msg
                                 (or (:message-id gossip-msg)
                                     (get gossip-msg "message-id")
@@ -518,7 +528,10 @@
                     dup-id (or (when (contains? seen-set envelope-id) envelope-id)
                                (when (and gossip-id (contains? seen-set gossip-id)) gossip-id))]
                 (cond
-                  (and (= :receive-gossip ev-type) (not p2p-relay-eligible?) (< burn-amt min-burn))
+                  (and (= :receive-gossip ev-type)
+                       (not p2p-relay-eligible?)
+                       (not zero-burn-broadcast-exempt?)
+                       (< burn-amt min-burn))
                   (let [diag {:effect :diagnose
                               :reason :insufficient-burn
                               :required min-burn

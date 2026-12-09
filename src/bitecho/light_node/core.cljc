@@ -947,6 +947,18 @@
   [state]
   (burn/effective-signaling-burn-floor state))
 
+(defn effective-broadcast-burn-floor
+  "Returns the effective minimum burn floor (in ECH) for broadcasting to `subnet-id`.
+   Returns 0 when economy is disabled, `has-valid-dac?` is true, or `subnet-id` is a
+   designated zero-burn subnet; otherwise returns `(effective-signaling-burn-floor state)`."
+  [state subnet-id has-valid-dac?]
+  (let [base-floor (long (or (effective-signaling-burn-floor state) 0))]
+    (if (or (<= base-floor 0)
+            has-valid-dac?
+            (config/zero-burn-subnet? subnet-id (:zero-burn-subnets state)))
+      0
+      base-floor)))
+
 ;; -----------------------------------------------------------------------------
 ;; Petnames Address Book & Counterparty Resolution (Pure Helpers)
 ;; -----------------------------------------------------------------------------
@@ -4167,109 +4179,152 @@
        :response {"ok" false "error" "empty-payload" "mesh_submitted" false "p2p" false "peers_targeted" 0}
        :net-envelopes []
        :stdout-events []}
-      (let [burn-amt (max 0 (long (or (parse-long-safe (or (get cmd-map "burn") (:burn cmd-map)) 0) 0)))
-            burn-chk (check-and-deduct-burn state burn-amt)]
-        (if-not (:ok? burn-chk)
-          (let [err (errors/canonical-error (:error burn-chk) {:burn burn-amt})
-                st-err (errors/record-error-diagnostic state err)]
+      (let [sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) "global"))
+            epoch (long (or (:epoch state) 0))
+            explicit-dac (or (get cmd-map "dac") (:dac cmd-map))
+            dac (or explicit-dac
+                    (when-let [d (:dac state)]
+                      (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
+                                                 :current-epoch epoch
+                                                 :revoked-dac-ids (:revoked-dacs state)
+                                                 :required-scope "broadcast"}))
+                        d)))
+            has-valid-dac? (boolean (when (map? dac)
+                                      (:ok? (verify-dac dac {:expected-agent-pubkey (:pubkey state)
+                                                             :current-epoch epoch
+                                                             :revoked-dac-ids (:revoked-dacs state)
+                                                             :required-scope "broadcast"}))))
+            floor (long (effective-broadcast-burn-floor state sub-id has-valid-dac?))
+            raw-burn (or (get cmd-map "burn") (:burn cmd-map))
+            parsed-burn (if (some? raw-burn) (parse-long-safe raw-burn :invalid) nil)]
+        (cond
+          (or (= parsed-burn :invalid) (and (number? parsed-burn) (neg? (long parsed-burn))))
+          (let [diag {:effect :diagnose
+                      :reason :invalid-burn
+                      :subnet-id sub-id
+                      :provided raw-burn}]
             {:ok? false
-             :state st-err
-             :response (errors/canonical-error->wire err {"mesh_submitted" false "p2p" false "peers_targeted" 0})
-             :effects [(errors/diagnose-effect err)]
+             :state (update-in state [:diagnostics :invalid-burn] (fnil inc 0))
+             :response {"ok" false "error" "invalid-burn" "mesh_submitted" false "p2p" false "peers_targeted" 0}
+             :effects [diag]
              :net-envelopes []
              :stdout-events []})
-          (let [st-after-burn (:state burn-chk)
-                sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) "global"))
-                sender (normalize-pubkey-hex (:pubkey state))
-                next-seq (inc (long (or (:broadcast-seq state) 0)))
-                msg-id (compute-broadcast-msg-id sub-id sender next-seq text)
-                epoch (long (or (:epoch state) 0))
-                now-ms (long (or (parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) 0))
-                explicit-dac (or (get cmd-map "dac") (:dac cmd-map))
-                dac (or explicit-dac
-                        (when-let [d (:dac state)]
-                          (when (:ok? (verify-dac d {:expected-agent-pubkey (:pubkey state)
-                                                     :current-epoch epoch
-                                                     :revoked-dac-ids (:revoked-dacs state)
-                                                     :required-scope "broadcast"}))
-                            d)))
-                dac-id (when (map? dac) (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id")))
-                sig-str (canonical-broadcast-str sub-id sender next-seq msg-id text epoch dac-id)
-                sig-bytes (crypto/sign privkey-bytes (fressian/utf8->bytes sig-str))
-                sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
+
+          (and (number? parsed-burn) (pos? floor) (< (long parsed-burn) floor))
+          (let [provided (long parsed-burn)
+                diag {:effect :diagnose
+                      :reason :burn-below-floor
+                      :subnet-id sub-id
+                      :required floor
+                      :provided provided}]
+            {:ok? false
+             :state (update-in state [:diagnostics :burn-below-floor] (fnil inc 0))
+             :response {"ok" false
+                        "error" "burn-below-floor"
+                        "required_floor" floor
+                        "provided" provided
+                        "subnet_id" sub-id
+                        "mesh_submitted" false
+                        "p2p" false
+                        "peers_targeted" 0}
+             :effects [diag]
+             :net-envelopes []
+             :stdout-events []})
+
+          :else
+          (let [burn-amt (long (or parsed-burn floor))
+                burn-chk (check-and-deduct-burn state burn-amt)]
+            (if-not (:ok? burn-chk)
+              (let [err (errors/canonical-error (:error burn-chk) {:burn burn-amt})
+                    st-err (errors/record-error-diagnostic state err)]
+                {:ok? false
+                 :state st-err
+                 :response (errors/canonical-error->wire err {"mesh_submitted" false "p2p" false "peers_targeted" 0})
+                 :effects [(errors/diagnose-effect err)]
+                 :net-envelopes []
+                 :stdout-events []})
+              (let [st-after-burn (:state burn-chk)
+                    sender (normalize-pubkey-hex (:pubkey state))
+                    next-seq (inc (long (or (:broadcast-seq state) 0)))
+                    msg-id (compute-broadcast-msg-id sub-id sender next-seq text)
+                    now-ms (long (or (parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) 0))
+                    dac-id (when (map? dac) (or (:dac-id dac) (get dac "dac_id") (get dac "dac-id")))
+                    sig-str (canonical-broadcast-str sub-id sender next-seq msg-id text epoch dac-id)
+                    sig-bytes (crypto/sign privkey-bytes (fressian/utf8->bytes sig-str))
+                    sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
                 ;; N-1 wire invariant: ZERO route metadata inside signed wire payload
-                payload (cond-> {:protocol-version current-wire-version
-                                 :wire-format current-wire-format
-                                 :subnet-id sub-id
-                                 :bitecho/type :p2p-broadcast
-                                 :type :p2p-broadcast
-                                 :sender sender
-                                 :seq next-seq
-                                 :msg-id msg-id
-                                 :text text
-                                 :epoch epoch
-                                 :signature sig-hex}
-                          dac (assoc :dac dac))
-                outer-sub (if (pos? burn-amt) "*" sub-id)
-                raw-env (build-gossip-envelope sender privkey-bytes (freeze-payload payload) burn-amt outer-sub)
+                    payload (cond-> {:protocol-version current-wire-version
+                                     :wire-format current-wire-format
+                                     :subnet-id sub-id
+                                     :bitecho/type :p2p-broadcast
+                                     :type :p2p-broadcast
+                                     :sender sender
+                                     :seq next-seq
+                                     :msg-id msg-id
+                                     :text text
+                                     :epoch epoch
+                                     :signature sig-hex}
+                              dac (assoc :dac dac))
+                    outer-sub (if (pos? burn-amt) "*" sub-id)
+                    raw-env (build-gossip-envelope sender privkey-bytes (freeze-payload payload) burn-amt outer-sub)
                 ;; F-BCAST-1 (BIP-013): Broadcast NEVER sets :p2p-direct? true so stale P2P session metadata
                 ;; cannot divert mesh broadcast or cause relay mirroring to skip it.
-                env (assoc (dissoc raw-env :p2p-direct? :p2p-peer :p2p-session-id)
-                           :p2p-broadcast? true
-                           :mesh-broadcast? true)
-                dedup-key [sender next-seq msg-id]
-                b-entry {:type :broadcast
-                         :from sender
-                         :seq next-seq
-                         :msg-id msg-id
-                         :msg_id msg-id
-                         "msg_id" msg-id
-                         :text text
-                         :subnet-id sub-id
-                         :subnet_id sub-id
-                         "subnet_id" sub-id
-                         :epoch epoch
-                         :broadcast? true
-                         :self true
-                         "self" true}
-                intent {:kind :broadcast
-                        :msg-id msg-id
-                        :subnet-id sub-id
-                        :seq next-seq
-                        :burn burn-amt
-                        :zero-burn? (zero? burn-amt)
-                        :ts-ms now-ms}
-                new-state (-> st-after-burn
-                              (assoc :broadcast-seq next-seq)
-                              (record-broadcast-seen dedup-key)
-                              (update :broadcast-inbox append-bounded-inbox b-entry)
-                              (append-delivery-ring-entry {:msg-id msg-id
-                                                           :kind :broadcast
-                                                           :state :submitted
-                                                           :subnet-id sub-id
-                                                           :seq next-seq
-                                                           :ts-ms now-ms}))]
-            {:ok? true
-             :state new-state
-             :fanout-intent intent
-             :response {"ok" false
-                        "pending" true
-                        "status" "prepared"
-                        "subnet_id" sub-id
-                        "seq" next-seq
-                        "msg_id" msg-id
-                        "burn" burn-amt
-                        "zero_burn" (zero? burn-amt)
-                        "p2p" false
-                        "p2p_direct" false
-                        "mesh_submitted" false
-                        "peers_targeted" 0
-                        "fanout" {"route" "pending"
-                                  "mesh_submitted" false
-                                  "p2p_direct" false
-                                  "peers_targeted" 0}}
-             :net-envelopes [env]
-             :stdout-events []}))))))
+                    env (assoc (dissoc raw-env :p2p-direct? :p2p-peer :p2p-session-id)
+                               :p2p-broadcast? true
+                               :mesh-broadcast? true)
+                    dedup-key [sender next-seq msg-id]
+                    b-entry {:type :broadcast
+                             :from sender
+                             :seq next-seq
+                             :msg-id msg-id
+                             :msg_id msg-id
+                             "msg_id" msg-id
+                             :text text
+                             :subnet-id sub-id
+                             :subnet_id sub-id
+                             "subnet_id" sub-id
+                             :epoch epoch
+                             :broadcast? true
+                             :self true
+                             "self" true}
+                    intent {:kind :broadcast
+                            :msg-id msg-id
+                            :subnet-id sub-id
+                            :seq next-seq
+                            :burn burn-amt
+                            :zero-burn? (zero? burn-amt)
+                            :ts-ms now-ms}
+                    new-state (-> st-after-burn
+                                  (assoc :broadcast-seq next-seq)
+                                  (record-broadcast-seen dedup-key)
+                                  (update :broadcast-inbox append-bounded-inbox b-entry)
+                                  (append-delivery-ring-entry {:msg-id msg-id
+                                                               :kind :broadcast
+                                                               :state :submitted
+                                                               :subnet-id sub-id
+                                                               :seq next-seq
+                                                               :ts-ms now-ms}))]
+                {:ok? true
+                 :state new-state
+                 :fanout-intent intent
+                 :response {"ok" false
+                            "pending" true
+                            "status" "prepared"
+                            "subnet_id" sub-id
+                            "seq" next-seq
+                            "msg_id" msg-id
+                            "burn" burn-amt
+                            "zero_burn" (zero? burn-amt)
+                            "p2p" false
+                            "p2p_direct" false
+                            "mesh_submitted" false
+                            "peers_targeted" 0
+                            "fanout" {"route" "pending"
+                                      "mesh_submitted" false
+                                      "p2p_direct" false
+                                      "peers_targeted" 0}}
+                 :net-envelopes [env]
+                 :stdout-events []}))))))))
 
 (defn prepare-send
   "Pure two-phase sealed send preparation (BIP-020 Catch 1).
@@ -10344,19 +10399,22 @@
                            (not (and (= cmd-name "offer")
                                      (some? offer-action)
                                      (not (contains? #{"" "offer" "create"} offer-action)))))
-        spendable (long (or (get-in state [:account :spendable]) (get-in state [:account :balance]) 0))
-        required-burn (long (cond
-                              (= cmd-name "transfer")
-                              (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)) nil) 500)
-                              :else
-                              (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)
-                                                       (get effective-map "price") (:price effective-map)) nil)
-                                  (effective-signaling-burn-floor state))))
         sub-id-raw (or (get effective-map "subnet_id")
                        (get effective-map "subnet-id")
                        (:subnet-id effective-map)
                        (:subnet-id state))
-        sub-id-str (when sub-id-raw (str sub-id-raw))]
+        sub-id-str (when sub-id-raw (str sub-id-raw))
+        spendable (long (or (get-in state [:account :spendable]) (get-in state [:account :balance]) 0))
+        required-burn (long (cond
+                              (= cmd-name "transfer")
+                              (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)) nil) 500)
+                              (= cmd-name "broadcast")
+                              (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)) nil)
+                                  (effective-broadcast-burn-floor state (or sub-id-str "global") false))
+                              :else
+                              (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)
+                                                       (get effective-map "price") (:price effective-map)) nil)
+                                  (effective-signaling-burn-floor state))))]
     (if (and burn-bearing? min-balance (< (- spendable required-burn) (long min-balance)))
       (let [ev {"event" "budget-floor-reached"
                 "spendable" spendable

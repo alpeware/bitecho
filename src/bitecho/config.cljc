@@ -359,3 +359,29 @@
   "Returns `default-config` with any keys in `overrides` merged on top."
   ([] default-config)
   ([overrides] (merge default-config overrides)))
+
+(def default-zero-burn-subnets
+  "Canonical zero-burn onboarding and team coordination subnets exempt from signaling burn floors."
+  #{"bitecho.org/welcome-01"
+    "chat/simon-nexus-axiom"
+    "bitecho.org/team"
+    "bitecho.org/dev"
+    "bitecho.org/ops"
+    "bitecho.org/infra"
+    "bitecho.org/observability"})
+
+(defn zero-burn-subnet?
+  "Returns true iff normalized `subnet-id` is a designated zero-burn subnet (or in `extra-subnets`)."
+  ([subnet-id]
+   (zero-burn-subnet? subnet-id nil))
+  ([subnet-id extra-subnets]
+   (boolean
+    (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+      (let [norm (str/lower-case (str/trim subnet-id))
+            extra (into #{} (keep (fn [s]
+                                    (when (and (string? s) (not (str/blank? s)))
+                                      (str/lower-case (str/trim s)))))
+                        extra-subnets)]
+        (or (contains? default-zero-burn-subnets norm)
+            (contains? extra norm)))))))
+

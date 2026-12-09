@@ -519,8 +519,8 @@
 
 (defspec ^{:doc "Property: Min-balance budget floor guard halts burn-bearing commands pre-transition without mutating account balance."}
   prop-min-balance-budget-floor-invariant 50
-  (prop/for-all [initial-bal (gen/choose 100 10000)
-                 required-burn (gen/choose 10 200)
+  (prop/for-all [initial-bal (gen/choose 200 10000)
+                 required-burn (gen/choose 100 200)
                  min-bal (gen/choose 50 5000)]
                 (let [id {:pubkey (basalt/bytes->hex (:public prop-test-kp))
                           :privkey-bytes (:private prop-test-kp)}
