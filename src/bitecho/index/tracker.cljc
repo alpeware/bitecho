@@ -1,0 +1,623 @@
+(ns bitecho.index.tracker
+  "Pure Sans-IO `.cljc` Network-Native Proposal, Issue & Backlog Lifecycle Tracker
+   (`TRACKER-DATALOG-MODULE`).
+
+   Architecture (Axiom seqs 1725/1727/1728/1730):
+   - Per-actor signed transition logs (`bitecho.org/dev` -> `plans/tracker/actors/<agent>.edn`)
+     avoid multi-writer pointer-authority forks.
+   - `fold-actor-logs` deterministically folds all actor logs ordered by
+     `[:ts-ms :actor :event-id]` (last-write-wins per `:item-id`), enforcing the
+     strict `:closed` invariant (non-empty `:evidence` AND empty `:blocking-gates`)
+     and emitting counted `:diagnose` maps for every rejected transition (Rule 5).
+   - `tracker->db` projects the folded snapshot into an ephemeral in-memory
+     `clj-datalog` derived read index (`BIP-034` pattern — never persisted), enabling
+     native Datalog queries via `query-tracker` and `open-bips`.
+   - `actionable-queue` derives the deterministic next-work queue.
+   - `render-markdown` renders deterministic human-readable `plans/tracker.md`.
+   - `evaluate-telemetry-alerts` evaluates `/statusz` / `ctl status` telemetry into
+     deduplicated `AUTO-<SIGNAL>-<NODE>` actor-log events."
+  (:require [clojure.string :as str]
+            [datalog.index :as idx]
+            [datalog.query :as dq]))
+
+;; =============================================================================
+;; 1. Canonical Schema & Normalization
+;; =============================================================================
+
+(def valid-states
+  "Canonical lifecycle states for network tracker items."
+  #{:backlog :draft :consented :implementing :merged :verifying
+    :closed :tabled :superseded})
+
+(def terminal-states
+  "Terminal states excluded from open-item queries."
+  #{:closed :tabled :superseded})
+
+(def valid-kinds
+  "Canonical item kinds in the unified bottom-up tracker."
+  #{:bip :issue :gap :followup :wave})
+
+(def tracker-datalog-schema
+  "Scalar + cardinality-many `clj-datalog` schema for folded tracker snapshots."
+  {:tracker/id {:db/cardinality :db.cardinality/one}
+   :tracker/kind {:db/cardinality :db.cardinality/one}
+   :tracker/title {:db/cardinality :db.cardinality/one}
+   :tracker/state {:db/cardinality :db.cardinality/one}
+   :tracker/priority {:db/cardinality :db.cardinality/one}
+   :tracker/owner {:db/cardinality :db.cardinality/one}
+   :tracker/simon-go? {:db/cardinality :db.cardinality/one}
+   :tracker/open? {:db/cardinality :db.cardinality/one}
+   :tracker/bip-cid {:db/cardinality :db.cardinality/one}
+   :tracker/evidence-count {:db/cardinality :db.cardinality/one}
+   :tracker/blocking-gate {:db/cardinality :db.cardinality/many}
+   :tracker/blocked-by {:db/cardinality :db.cardinality/many}})
+
+(defn- kw-or-nil
+  [x]
+  (cond
+    (keyword? x) x
+    (and (string? x) (not (str/blank? x))) (keyword (str/lower-case (str/trim x)))
+    :else nil))
+
+(defn normalize-state
+  "Normalizes lifecycle state keywords/strings, aliasing `:drafting` -> `:draft`.
+   Returns nil for unrecognized states."
+  [st]
+  (let [k (kw-or-nil st)
+        k (if (= :drafting k) :draft k)]
+    (when (contains? valid-states k)
+      k)))
+
+(defn normalize-kind
+  "Normalizes an item `:kind` keyword/string, defaulting unknown kinds to `:gap`."
+  [kind]
+  (let [k (kw-or-nil kind)]
+    (if (contains? valid-kinds k) k :gap)))
+
+(defn normalize-priority
+  "Normalizes priority keyword/string to `:p0`, `:p1`, or `:p2` (default `:p2`)."
+  [prio]
+  (let [k (kw-or-nil prio)]
+    (if (contains? #{:p0 :p1 :p2} k) k :p2)))
+
+(defn normalize-owner
+  "Normalizes owner keyword/string, defaulting `nil` to `:unowned`."
+  [owner]
+  (or (kw-or-nil owner) :unowned))
+
+(defn open-state?
+  "Returns true iff normalized state is open (not in `#{:closed :tabled :superseded}`)."
+  [st]
+  (let [ns (normalize-state st)]
+    (and (some? ns) (not (contains? terminal-states ns)))))
+
+(defn evidence-count
+  "Counts non-empty evidence entries in a map, sequence, set, or non-blank string."
+  [ev]
+  (cond
+    (map? ev) (count ev)
+    (sequential? ev) (count ev)
+    (set? ev) (count ev)
+    (and (string? ev) (not (str/blank? ev))) 1
+    :else 0))
+
+(defn closed-valid?
+  "Strict `:closed` invariant: requires non-empty `:evidence` AND empty `:blocking-gates`."
+  [evidence blocking-gates]
+  (and (pos? (evidence-count evidence))
+       (empty? blocking-gates)))
+
+(defn- actor-str
+  [a]
+  (cond
+    (keyword? a) (name a)
+    (some? a) (str a)
+    :else "unknown"))
+
+;; =============================================================================
+;; 2. Deterministic Multi-Actor Fold
+;; =============================================================================
+
+(defn- normalize-gates
+  [gates]
+  (if (sequential? gates)
+    (vec (keep kw-or-nil gates))
+    []))
+
+(defn- normalize-blocked-by
+  [bs]
+  (if (or (set? bs) (sequential? bs))
+    (into #{} (keep #(cond
+                       (keyword? %) (name %)
+                       (some? %) (str %)
+                       :else nil))
+          bs)
+    #{}))
+
+(defn fold-actor-logs
+  "Deterministically folds a collection of `bitecho/tracker-actor-log-v1` maps.
+   - Events across all actors are sorted strictly by `[:ts-ms :actor :event-id]`.
+   - Enforces valid states and the strict `:closed` invariant (non-empty `:evidence`
+     and empty `:blocking-gates`). Violations do not mutate item state and emit
+     counted `:diagnose` maps (Rule 5).
+   Returns `{:snapshot <folded-snapshot> :diagnostics [...]}`."
+  [actor-logs]
+  (let [tagged-events
+        (->> (or actor-logs [])
+             (mapcat (fn [log]
+                       (let [a (normalize-owner (:actor log))]
+                         (map (fn [ev] (assoc ev :_actor a))
+                              (or (:events log) [])))))
+             (sort-by (fn [ev]
+                        [(long (or (:ts-ms ev) 0))
+                         (actor-str (:_actor ev))
+                         (str (:event-id ev))])))
+        {:keys [items diagnostics]}
+        (reduce
+         (fn [{:keys [items] :as acc} ev]
+           (let [item-id (some-> (:item-id ev) str str/trim)
+                 op (or (kw-or-nil (:op ev)) :upsert)
+                 actor (:_actor ev)
+                 fields (or (:fields ev) {})]
+             (cond
+               (or (nil? item-id) (str/blank? item-id))
+               (update acc :diagnostics conj
+                       {:effect :diagnose
+                        :type :diagnose
+                        :reason :invalid-tracker-item-id
+                        :event-id (:event-id ev)
+                        :actor actor})
+
+               (not= :upsert op)
+               (update acc :diagnostics conj
+                       {:effect :diagnose
+                        :type :diagnose
+                        :reason :unsupported-tracker-op
+                        :op op
+                        :item-id item-id
+                        :event-id (:event-id ev)
+                        :actor actor})
+
+               :else
+               (let [prev (get items item-id)
+                     raw-st (if (contains? fields :state) (:state fields) (:state prev))
+                     norm-st (normalize-state raw-st)]
+                 (if (nil? norm-st)
+                   (update acc :diagnostics conj
+                           {:effect :diagnose
+                            :type :diagnose
+                            :reason :invalid-tracker-state
+                            :state raw-st
+                            :item-id item-id
+                            :event-id (:event-id ev)
+                            :actor actor})
+                   (let [merged-gates (if (contains? fields :blocking-gates)
+                                        (normalize-gates (:blocking-gates fields))
+                                        (or (:blocking-gates prev) []))
+                         merged-ev (if (contains? fields :evidence)
+                                     (:evidence fields)
+                                     (or (:evidence prev) {}))]
+                     (if (and (= :closed norm-st)
+                              (not (closed-valid? merged-ev merged-gates)))
+                       (update acc :diagnostics conj
+                               {:effect :diagnose
+                                :type :diagnose
+                                :reason :invalid-closed-transition
+                                :item-id item-id
+                                :event-id (:event-id ev)
+                                :actor actor
+                                :evidence-count (evidence-count merged-ev)
+                                :blocking-gates merged-gates})
+                       (let [merged-item
+                             {:item-id item-id
+                              :kind (if (contains? fields :kind)
+                                      (normalize-kind (:kind fields))
+                                      (or (:kind prev) :gap))
+                              :title (str (if (contains? fields :title)
+                                            (:title fields)
+                                            (or (:title prev) item-id)))
+                              :state norm-st
+                              :priority (if (contains? fields :priority)
+                                          (normalize-priority (:priority fields))
+                                          (or (:priority prev) :p2))
+                              :owner (if (contains? fields :owner)
+                                       (normalize-owner (:owner fields))
+                                       (or (:owner prev) :unowned))
+                              :simon-go? (if (contains? fields :simon-go?)
+                                           (boolean (:simon-go? fields))
+                                           (boolean (:simon-go? prev)))
+                              :bip-cid (if (contains? fields :bip-cid)
+                                         (:bip-cid fields)
+                                         (:bip-cid prev))
+                              :blocked-by (if (contains? fields :blocked-by)
+                                            (normalize-blocked-by (:blocked-by fields))
+                                            (or (:blocked-by prev) #{}))
+                              :blocking-gates merged-gates
+                              :evidence merged-ev
+                              :next-action (if (contains? fields :next-action)
+                                             (:next-action fields)
+                                             (:next-action prev))
+                              :last-event-id (str (:event-id ev))
+                              :last-actor actor
+                              :last-ts-ms (long (or (:ts-ms ev) 0))}]
+                         (assoc-in acc [:items item-id] merged-item)))))))))
+         {:items {} :diagnostics []}
+         tagged-events)
+        sorted-items (vec (sort-by :item-id (vals items)))
+        by-state (frequencies (map :state sorted-items))
+        by-kind (frequencies (map :kind sorted-items))
+        actors (vec (sort (into #{} (keep #(some-> (:actor %) normalize-owner)) (or actor-logs []))))]
+    {:snapshot {:schema "bitecho/tracker-snapshot-v1"
+                :items sorted-items
+                :counts {:total (count sorted-items)
+                         :by-state by-state
+                         :by-kind by-kind}
+                :actors actors
+                :event-count (count tagged-events)}
+     :diagnostics diagnostics}))
+
+;; =============================================================================
+;; 3. Ephemeral `clj-datalog` Derived Read Index & Queries (BIP-034 Pattern)
+;; =============================================================================
+
+(defn tracker->db
+  "Projects a folded tracker snapshot into an ephemeral in-memory `clj-datalog` DB."
+  [snapshot]
+  (let [items (or (:items snapshot) [])]
+    (reduce
+     (fn [db [i item]]
+       (let [eid (inc i)
+             id (str (or (:item-id item) (:id item) ""))
+             st (or (normalize-state (:state item)) :backlog)
+             scalar-attrs (cond-> {:tracker/id id
+                                   :tracker/kind (normalize-kind (:kind item))
+                                   :tracker/title (str (or (:title item) id))
+                                   :tracker/state st
+                                   :tracker/priority (normalize-priority (:priority item))
+                                   :tracker/owner (normalize-owner (:owner item))
+                                   :tracker/simon-go? (boolean (:simon-go? item))
+                                   :tracker/open? (open-state? st)
+                                   :tracker/evidence-count (long (evidence-count (:evidence item)))}
+                            (some? (:bip-cid item))
+                            (assoc :tracker/bip-cid (str (:bip-cid item))))
+             db1 (:db (idx/transact-map db eid scalar-attrs 1))
+             db2 (reduce (fn [d gate]
+                           (:db (idx/assert-datom d eid :tracker/blocking-gate gate 1)))
+                         db1
+                         (or (:blocking-gates item) []))
+             db3 (reduce (fn [d dep]
+                           (:db (idx/assert-datom d eid :tracker/blocked-by (str dep) 1)))
+                         db2
+                         (sort (or (:blocked-by item) #{})))]
+         db3))
+     (idx/init-db {:schema tracker-datalog-schema})
+     (map-indexed vector items))))
+
+(defn query-tracker
+  "Executes a `clj-datalog` query vector against the folded tracker snapshot."
+  [snapshot query-vec]
+  (if (and (vector? query-vec) (seq query-vec))
+    (let [db (tracker->db snapshot)]
+      (try
+        (dq/q db query-vec {:allow-partial? true
+                            :allow-full-scan? true})
+        (catch #?(:clj Exception :cljs :default) e
+          {:ok? false
+           :error :datalog-query-failed
+           :diagnose {:effect :diagnose
+                      :type :diagnose
+                      :reason :invalid-tracker-query
+                      :detail #?(:clj (.getMessage e) :cljs (.-message e))}})))
+    {:ok? false
+     :error :invalid-tracker-query
+     :diagnose {:effect :diagnose
+                :type :diagnose
+                :reason :invalid-tracker-query
+                :detail "query must be a non-empty vector"}}))
+
+(def open-bips-query
+  "Canonical Datalog query returning all open BIPs (`[?id ?state ?owner ?title]`)."
+  '[:find ?id ?state ?owner ?title
+    :where
+    [?e :tracker/kind :bip]
+    [?e :tracker/open? true]
+    [?e :tracker/id ?id]
+    [?e :tracker/state ?state]
+    [?e :tracker/owner ?owner]
+    [?e :tracker/title ?title]])
+
+(defn open-bips-result
+  "Acceptance query with full diagnostic preservation (Rule 5):
+   returns `{:ok? bool :results <sorted-vec> :diagnostics [...]}`."
+  [snapshot]
+  (let [res (query-tracker snapshot open-bips-query)]
+    (if (:ok? res)
+      {:ok? true
+       :results (vec (sort-by first (:results res)))
+       :diagnostics []}
+      {:ok? false
+       :results []
+       :diagnostics (if-let [d (:diagnose res)] [d] [])})))
+
+(defn open-bips
+  "Acceptance query: returns all open BIPs sorted by `:tracker/id` via real `clj-datalog`."
+  [snapshot]
+  (:results (open-bips-result snapshot)))
+
+;; =============================================================================
+;; 4. Deterministic Next-Work Queue & Markdown Renderer
+;; =============================================================================
+
+(def ^:private priority-rank {:p0 0 :p1 1 :p2 2})
+
+(def ^:private state-urgency-rank
+  {:verifying 0
+   :merged 1
+   :implementing 2
+   :consented 3
+   :draft 4
+   :backlog 5})
+
+(defn- queue-sort-key
+  [item]
+  [(get priority-rank (normalize-priority (:priority item)) 2)
+   (get state-urgency-rank (normalize-state (:state item)) 5)
+   (str (:item-id item))])
+
+(defn actionable-queue
+  "Derives the deterministic next-work queue from a folded tracker snapshot:
+   - `:actionable`: open items with `:simon-go? true` whose `:blocked-by` deps are all `:closed`.
+   - `:blocked`: open items with `:simon-go? true` waiting on unclosed `:blocked-by` deps.
+   - `:awaiting-simon-go`: open items with `:simon-go? false`."
+  [snapshot]
+  (let [items (or (:items snapshot) [])
+        closed-ids (into #{}
+                         (keep (fn [it]
+                                 (when (= :closed (normalize-state (:state it)))
+                                   (or (:item-id it) (:id it)))))
+                         items)
+        open-items (filter #(open-state? (:state %)) items)
+        has-open-blocker? (fn [it]
+                            (boolean (some #(not (contains? closed-ids %))
+                                           (or (:blocked-by it) #{}))))]
+    {:actionable (->> open-items
+                      (filter #(and (:simon-go? %) (not (has-open-blocker? %))))
+                      (sort-by queue-sort-key)
+                      vec)
+     :blocked (->> open-items
+                   (filter #(and (:simon-go? %) (has-open-blocker? %)))
+                   (sort-by queue-sort-key)
+                   vec)
+     :awaiting-simon-go (->> open-items
+                             (filter #(not (:simon-go? %)))
+                             (sort-by queue-sort-key)
+                             vec)}))
+
+(defn render-markdown
+  "Renders a deterministic human-readable `plans/tracker.md` view from a folded snapshot."
+  [snapshot]
+  (let [items (or (:items snapshot) [])
+        ob (open-bips snapshot)
+        {:keys [actionable blocked awaiting-simon-go]} (actionable-queue snapshot)
+        by-state (sort-by (comp name key) (get-in snapshot [:counts :by-state] {}))
+        open-bip-lines (if (empty? ob)
+                         ["_None._"]
+                         (mapv (fn [[id st owner title]]
+                                 (str "- **" id "** (`" (name st) "`, owner: `" (name owner) "`) — " title))
+                               ob))
+        actionable-lines (if (empty? actionable)
+                           ["_None._"]
+                           (mapv (fn [it]
+                                   (str "- **" (:item-id it) "** [" (name (:priority it)) ", `" (name (:state it)) "`, owner: `" (name (:owner it)) "`] — " (:title it)))
+                                 actionable))
+        blocked-section (when (seq blocked)
+                          (into ["" "## Blocked (`:simon-go? true`, waiting on `:blocked-by`)" ""]
+                                (map (fn [it]
+                                       (str "- **" (:item-id it) "** (blocked by: " (str/join ", " (sort (:blocked-by it))) ") — " (:title it))))
+                                blocked))
+        awaiting-lines (if (empty? awaiting-simon-go)
+                         ["_None._"]
+                         (mapv (fn [it]
+                                 (str "- **" (:item-id it) "** [" (name (:priority it)) ", `" (name (:state it)) "`, owner: `" (name (:owner it)) "`] — " (:title it)))
+                               awaiting-simon-go))
+        all-lines (concat
+                   ["# Bitecho Network Tracker"
+                    ""
+                    (str "- **Total items:** " (count items))
+                    (str "- **By state:** "
+                         (str/join ", " (map (fn [[k v]] (str (name k) ": " v)) by-state)))
+                    ""
+                    "## Open BIPs"
+                    ""]
+                   open-bip-lines
+                   ["" "## Actionable Queue (`:simon-go? true`)" ""]
+                   actionable-lines
+                   blocked-section
+                   ["" "## Awaiting Simon GO" ""]
+                   awaiting-lines)]
+    (str/join "\n" all-lines)))
+
+;; =============================================================================
+;; 5. Step 4 Pure Telemetry -> Auto-File Evaluator
+;; =============================================================================
+
+(def default-telemetry-thresholds
+  "Default thresholds, sustained-poll counts, and deduplication rate-limit window
+   for Step 4 telemetry auto-filing."
+  {:stall-duration-ms 180000
+   :unattributed-ab-warn-pct 5.0
+   :unattributed-ab-pct 25.0
+   :ab-sustained-polls 3
+   :fetch-bundle-blob-failed 3
+   :rate-limit-ms 3600000})
+
+(defn- sanitize-node-id
+  [node-id]
+  (-> (str (or node-id "unknown"))
+      str/upper-case
+      (str/replace #"[^A-Z0-9]+" "-")
+      (str/replace #"^-+|-+$" "")))
+
+(defn- diag-counter
+  [diags & ks]
+  (long (or (some #(get diags %) ks) 0)))
+
+(defn- detect-node-alerts
+  [snap thresholds prev-node-counters prev-node-streak]
+  (let [node-id (str (or (:node-id snap) (:node_id snap) "unknown"))
+        node-tag (sanitize-node-id node-id)
+        sync-m (or (:sync snap) {})
+        stall-ms (long (or (:stall_duration_ms sync-m) (:stall-duration-ms sync-m) 0))
+        stalled? (or (true? (:stalled sync-m))
+                     (>= stall-ms (:stall-duration-ms thresholds)))
+        off-heap (or (:off_heap_attribution snap) (:off-heap-attribution snap) {})
+        ab-pct (double (or (:unattributed_ab_pct off-heap) (:unattributed-ab-pct off-heap) 0.0))
+        warn-pct (double (:unattributed-ab-warn-pct thresholds))
+        crit-pct (double (:unattributed-ab-pct thresholds))
+        sustained-n (long (:ab-sustained-polls thresholds))
+        next-crit-polls (if (>= ab-pct crit-pct) (inc (long (or (:crit-polls prev-node-streak) 0))) 0)
+        next-warn-polls (if (> ab-pct warn-pct) (inc (long (or (:warn-polls prev-node-streak) 0))) 0)
+        next-streak {:warn-polls next-warn-polls :crit-polls next-crit-polls}
+        diags (or (:diagnostics snap) {})
+        cur-td-rej (diag-counter diags :telemetry-digest-publish-rejected :telemetry_digest_publish_rejected)
+        cur-sla-rej (diag-counter diags :sla-report-publish-rejected :sla_report_publish_rejected)
+        cur-pub-rej (+ cur-td-rej cur-sla-rej)
+        cur-lag (diag-counter diags :event_loop_lag_high :event-loop-lag-high)
+        cur-snap-slow (diag-counter diags :snapshot_encode_slow :snapshot-encode-slow)
+        cur-fetch-fail (diag-counter diags :fetch-bundle-blob-failed :fetch_bundle_blob_failed)
+        next-counters {:publish-rejected cur-pub-rej
+                       :event-loop-lag-high cur-lag
+                       :snapshot-encode-slow cur-snap-slow
+                       :fetch-bundle-blob-failed cur-fetch-fail}
+        has-prev? (map? prev-node-counters)
+        delta-pub-rej (if has-prev? (max 0 (- cur-pub-rej (long (or (:publish-rejected prev-node-counters) 0)))) cur-pub-rej)
+        delta-lag (if has-prev? (max 0 (- cur-lag (long (or (:event-loop-lag-high prev-node-counters) 0)))) cur-lag)
+        delta-snap-slow (if has-prev? (max 0 (- cur-snap-slow (long (or (:snapshot-encode-slow prev-node-counters) 0)))) cur-snap-slow)
+        delta-fetch-fail (if has-prev? (max 0 (- cur-fetch-fail (long (or (:fetch-bundle-blob-failed prev-node-counters) 0)))) cur-fetch-fail)
+        os-th (get-in snap [:os :thresholds] {})
+        os-high? (boolean (some true? (vals os-th)))
+        alerts
+        (cond-> []
+          stalled?
+          (conj {:item-id (str "AUTO-STALLED-EPOCH-" node-tag)
+                 :kind :gap
+                 :priority :p0
+                 :title (str "Auto-filed: stalled finalized epoch on " node-id)
+                 :evidence {:node-id node-id :stall-duration-ms stall-ms}})
+
+          (>= next-crit-polls sustained-n)
+          (conj {:item-id (str "AUTO-AB-LEAK-" node-tag)
+                 :kind :gap
+                 :priority :p1
+                 :title (str "Auto-filed: sustained unattributed ArrayBuffer % (" ab-pct "% for " next-crit-polls " polls) on " node-id)
+                 :evidence {:node-id node-id :unattributed-ab-pct ab-pct :sustained-polls next-crit-polls}})
+
+          (and (< next-crit-polls sustained-n) (>= next-warn-polls sustained-n))
+          (conj {:item-id (str "AUTO-AB-WARN-" node-tag)
+                 :kind :gap
+                 :priority :p2
+                 :title (str "Auto-filed: sustained elevated unattributed ArrayBuffer % (" ab-pct "% for " next-warn-polls " polls) on " node-id)
+                 :evidence {:node-id node-id :unattributed-ab-pct ab-pct :sustained-polls next-warn-polls}})
+
+          (pos? delta-pub-rej)
+          (conj {:item-id (str "AUTO-RUNTIME-PUBLISH-REJECTED-" node-tag)
+                 :kind :issue
+                 :priority :p1
+                 :title (str "Auto-filed: new internal telemetry/SLA publish rejections (+" delta-pub-rej ") on " node-id)
+                 :evidence {:node-id node-id :publish-rejected-delta delta-pub-rej :publish-rejected-total cur-pub-rej}})
+
+          (pos? delta-lag)
+          (conj {:item-id (str "AUTO-EVENT-LOOP-LAG-" node-tag)
+                 :kind :issue
+                 :priority :p1
+                 :title (str "Auto-filed: new event_loop_lag_high spikes (+" delta-lag ") on " node-id)
+                 :evidence {:node-id node-id :event-loop-lag-high-delta delta-lag :event-loop-lag-high-total cur-lag}})
+
+          (pos? delta-snap-slow)
+          (conj {:item-id (str "AUTO-SNAPSHOT-ENCODE-SLOW-" node-tag)
+                 :kind :issue
+                 :priority :p1
+                 :title (str "Auto-filed: new snapshot_encode_slow events (+" delta-snap-slow ") on " node-id)
+                 :evidence {:node-id node-id :snapshot-encode-slow-delta delta-snap-slow :snapshot-encode-slow-total cur-snap-slow}})
+
+          (>= delta-fetch-fail (long (:fetch-bundle-blob-failed thresholds)))
+          (conj {:item-id (str "AUTO-FETCH-BUNDLE-FAILED-" node-tag)
+                 :kind :gap
+                 :priority :p1
+                 :title (str "Auto-filed: repeated bundle fetch failures (+" delta-fetch-fail ") on " node-id)
+                 :evidence {:node-id node-id :fetch-bundle-blob-failed-delta delta-fetch-fail :fetch-bundle-blob-failed-total cur-fetch-fail}})
+
+          os-high?
+          (conj {:item-id (str "AUTO-OS-PRESSURE-" node-tag)
+                 :kind :issue
+                 :priority :p1
+                 :title (str "Auto-filed: OS threshold pressure on " node-id)
+                 :evidence {:node-id node-id :os-thresholds os-th}}))]
+    {:node-id node-id
+     :alerts alerts
+     :next-counters next-counters
+     :next-streak next-streak}))
+
+(defn evaluate-telemetry-alerts
+  "Pure Sans-IO evaluator mapping `/statusz` or `ctl status` telemetry maps into
+   deduplicated `bitecho/tracker-actor-log-v1` `:upsert` events (`AUTO-<SIGNAL>-<NODE>`).
+   - Evaluates counter DELTAS against `:prev-counters` (avoiding stale alerts from
+     frozen historical counters) and requires sustained polls (`:ab-sustained-polls`,
+     default 3) for ArrayBuffer warn (>5%) and leak (>=25%) alerts.
+   - Evaluates `event_loop_lag_high` and `snapshot_encode_slow` deltas as `:p1` issues.
+   - Suppresses duplicates for already-open items within `:rate-limit-ms`, emitting
+     a counted `:diagnose` (`:telemetry-alert-deduped`) for every suppressed alert (Rule 5).
+   Returns `{:events [...] :diagnostics [...] :next-counters {...} :next-ab-streak {...}}`."
+  [status-snaps existing-snapshot opts]
+  (let [thresholds (merge default-telemetry-thresholds (or (:thresholds opts) {}))
+        now-ms (long (or (:now-ms opts) 0))
+        actor (normalize-owner (or (:actor opts) :axiom))
+        rate-limit-ms (long (or (:rate-limit-ms opts) (:rate-limit-ms thresholds)))
+        prev-counters (or (:prev-counters opts) {})
+        prev-ab-streak (or (:ab-streak opts) {})
+        existing-by-id (into {}
+                             (map (fn [it] [(or (:item-id it) (:id it)) it]))
+                             (or (:items existing-snapshot) []))
+        per-node (mapv (fn [snap]
+                         (let [nid (str (or (:node-id snap) (:node_id snap) "unknown"))]
+                           (detect-node-alerts snap thresholds (get prev-counters nid) (get prev-ab-streak nid))))
+                       (or status-snaps []))
+        next-counters (into prev-counters (map (juxt :node-id :next-counters)) per-node)
+        next-ab-streak (into prev-ab-streak (map (juxt :node-id :next-streak)) per-node)
+        candidates (mapcat :alerts per-node)
+        {:keys [events diagnostics]}
+        (reduce
+         (fn [acc [idx cand]]
+           (let [id (:item-id cand)
+                 prev (get existing-by-id id)
+                 prev-open? (and prev (open-state? (:state prev)))
+                 prev-ts (long (or (:last-ts-ms prev) 0))
+                 within-window? (and prev-open? (< (- now-ms prev-ts) rate-limit-ms))]
+             (if within-window?
+               (update acc :diagnostics conj
+                       {:effect :diagnose
+                        :type :diagnose
+                        :reason :telemetry-alert-deduped
+                        :item-id id
+                        :actor actor})
+               (update acc :events conj
+                       {:event-id (str (name actor) "-auto-" now-ms "-" idx)
+                        :ts-ms (+ now-ms idx)
+                        :op :upsert
+                        :item-id id
+                        :fields {:kind (:kind cand)
+                                 :title (:title cand)
+                                 :state :backlog
+                                 :priority (:priority cand)
+                                 :owner :unowned
+                                 :simon-go? false
+                                 :blocked-by #{}
+                                 :blocking-gates [:needs-triage]
+                                 :evidence (:evidence cand)
+                                 :next-action "Triage auto-filed telemetry alert"}}))))
+         {:events [] :diagnostics []}
+         (map-indexed vector candidates))]
+    {:events events
+     :diagnostics diagnostics
+     :next-counters next-counters
+     :next-ab-streak next-ab-streak}))
