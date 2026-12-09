@@ -2430,9 +2430,19 @@
                                                   :error (name (or (:error sub-res) :pointer-rejected))
                                                   :path (:pointer/path ptr)
                                                   :seq (:pointer/seq ptr)}))))]
-                   (if (and (= "subnet/policy" (:pointer/path ptr))
-                            (some? (:pointer/target ptr)))
-                     (resolve-cid-blob-async! rt (:pointer/target ptr) now-ms (fn [_] (submit-and-respond!)))
+                   (if (core-infra/pointer-requires-target-blob-hydration? ptr)
+                     (let [inst @(:subnet-atom rt)
+                           sid (or (:subnet-id inst) (:pointer/subnet ptr))
+                           prev-ptr (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
+                                      (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                                          (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])))
+                           prev-target (:pointer/target prev-ptr)]
+                       (resolve-cid-blob-async!
+                        rt (:pointer/target ptr) now-ms
+                        (fn [_]
+                          (if (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
+                            (resolve-cid-blob-async! rt prev-target now-ms (fn [_] (submit-and-respond!)))
+                            (submit-and-respond!)))))
                      (submit-and-respond!)))))))))
 
       (= clean-path "/artifact/v1/list")

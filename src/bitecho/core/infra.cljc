@@ -695,6 +695,23 @@
           (and has-depth? (some? depth-raw))
           (assoc :pointer/chain-depth (long (parse-long-safe depth-raw 0))))))))
 
+(defn pointer-requires-target-blob-hydration?
+  "MATRIX-V3-15: Pure predicate returning true when `POST /artifact/v1/pointer`
+   must hydrate a cold target blob from disk into `[:data :blobs :entries]` before
+   `reduce-subnet` validates the pointer (`subnet/policy`, `anchor/*`, and
+   `:anchor`/`:cert`/`:acme-key-auth`/`:dac` proofs matching `core.subnet:877-881`)."
+  [ptr]
+  (let [target (:pointer/target ptr)
+        path (str (or (:pointer/path ptr) ""))
+        ptype (get-in ptr [:pointer/proof :proof/type])]
+    (boolean
+     (and (some? target)
+          (not (str/blank? (str target)))
+          (or (= "subnet/policy" path)
+              (str/starts-with? path "anchor/")
+              (= :anchor ptype)
+              (contains? #{:cert :acme-key-auth :dac} ptype))))))
+
 (defn normalize-artifact-blob
   "Normalizes an EDN/JSON/raw artifact blob map and verifies optional declared CID."
   [raw-b]
