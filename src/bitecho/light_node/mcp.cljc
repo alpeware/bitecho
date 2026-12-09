@@ -639,3 +639,130 @@
            "id" id
            "error" {"code" -32601
                     "message" (str "Method not found: " method)}})))))
+
+;; =============================================================================
+;; Standalone Streamable HTTP MCP Server Helpers (ONBOARDING-DAVE-BUN-MCP)
+;; =============================================================================
+
+(def default-mcp-http-host
+  "Default loopback bind host for standalone Streamable HTTP MCP mode."
+  "127.0.0.1")
+
+(def default-mcp-http-port
+  "Default localhost TCP port for standalone Streamable HTTP MCP mode."
+  7878)
+
+(def max-mcp-http-body-bytes
+  "Maximum JSON-RPC HTTP request body size (1 MiB) for standalone HTTP MCP mode."
+  1048576)
+
+(def ^:private allowed-loopback-hosts
+  #{"127.0.0.1" "::1" "localhost"})
+
+(defn validate-mcp-http-bind
+  "Pure Sans-IO fail-closed bind validator for standalone HTTP MCP mode.
+   Strictly permits loopback hosts (`127.0.0.1`, `::1`, `localhost`) and ports `0..65535`."
+  [raw-host raw-port]
+  (let [host (let [h (when (some? raw-host) (str/lower-case (str/trim (str raw-host))))]
+               (if (or (nil? h) (str/blank? h)) default-mcp-http-host h))
+        port (cond
+               (integer? raw-port) (long raw-port)
+               (nil? raw-port) default-mcp-http-port
+               :else nil)]
+    (cond
+      (not (contains? allowed-loopback-hosts host))
+      {:ok? false
+       :error :non-loopback-mcp-bind-rejected
+       :host host
+       :effects [{:effect :diagnose
+                  :reason :non-loopback-mcp-bind-rejected
+                  :detail (str "refusing-non-loopback-mcp-host:" host)}]}
+
+      (or (nil? port) (< port 0) (> port 65535))
+      {:ok? false
+       :error :invalid-mcp-port
+       :port raw-port
+       :effects [{:effect :diagnose
+                  :reason :invalid-mcp-port
+                  :detail (str "invalid-mcp-port:" raw-port)}]}
+
+      :else
+      {:ok? true
+       :host host
+       :port port
+       :effects []})))
+
+(defn loopback-origin?
+  "Returns true when `origin` is absent/blank/`null` or strictly targets loopback
+   (`http(s)://127.0.0.1`, `http(s)://localhost`, `http(s)://[::1]` with optional port)."
+  [origin]
+  (let [o (when (some? origin) (str/lower-case (str/trim (str origin))))]
+    (or (nil? o)
+        (str/blank? o)
+        (= "null" o)
+        (boolean (re-matches #"^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?$" o)))))
+
+(defn validate-mcp-http-request
+  "Pure Sans-IO validator for standalone Streamable HTTP MCP requests:
+   - Enforces DNS-rebinding Origin guard (403 + `:mcp-http-origin-rejected`).
+   - Enforces 1 MiB body byte ceiling (413 + `:mcp-http-body-too-large`).
+   - Routes `POST /mcp` -> `:mcp-rpc`, `OPTIONS /mcp` -> `:cors-preflight`, `GET /healthz` -> `:healthz`."
+  [{:keys [method path origin body-bytes]}]
+  (let [m (str/upper-case (str (or method "")))
+        clean-path (first (str/split (str (or path "")) #"\?"))
+        sz (long (or body-bytes 0))]
+    (cond
+      (not (loopback-origin? origin))
+      {:ok? false
+       :status 403
+       :error :mcp-http-origin-rejected
+       :effects [{:effect :diagnose
+                  :reason :mcp-http-origin-rejected
+                  :detail (str "rejected-origin:" origin)}]}
+
+      (> sz max-mcp-http-body-bytes)
+      {:ok? false
+       :status 413
+       :error :mcp-http-body-too-large
+       :effects [{:effect :diagnose
+                  :reason :mcp-http-body-too-large
+                  :detail (str "body-bytes-" sz "-exceeds-" max-mcp-http-body-bytes)}]}
+
+      (and (= m "GET") (= clean-path "/healthz"))
+      {:ok? true :route :healthz :effects []}
+
+      (and (= m "OPTIONS") (= clean-path "/mcp"))
+      {:ok? true :route :cors-preflight :effects []}
+
+      (and (= m "POST") (= clean-path "/mcp"))
+      {:ok? true :route :mcp-rpc :effects []}
+
+      (contains? #{"/mcp" "/healthz"} clean-path)
+      {:ok? false
+       :status 405
+       :error :method-not-allowed
+       :effects [{:effect :diagnose
+                  :reason :mcp-http-method-not-allowed
+                  :detail (str m " " clean-path)}]}
+
+      :else
+      {:ok? false
+       :status 404
+       :error :not-found
+       :effects []})))
+
+(defn build-claude-mcp-config-snippet
+  "Pure helper building ready-to-paste Claude Desktop / Claude Code MCP config maps
+   for both standalone HTTP (`http://127.0.0.1:<port>/mcp`) and stdio binary modes."
+  [{:keys [host port binary-path state-dir]}]
+  (let [h (or host default-mcp-http-host)
+        p (long (or port default-mcp-http-port))
+        url (str "http://" (if (= h "::1") "[::1]" h) ":" p "/mcp")
+        bin (or binary-path "/Applications/bitecho-mcp-darwin-arm64")
+        sdir (or state-dir "~/.bitecho-mcp")]
+    {:url url
+     :http-config {"mcpServers" {"bitecho" {"url" url}}}
+     :stdio-config {"mcpServers" {"bitecho" {"command" bin
+                                             "args" ["light-node" "mcp"
+                                                     "--state-dir" sdir
+                                                     "--bootstrap" "https://bitecho.org/bootstrap.txt"]}}}}))

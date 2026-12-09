@@ -106,6 +106,18 @@
     :default 5020
     :shells light-cli-shells
     :security-relevant? false}
+   {:flag "--mcp-port"
+    :config-key :mcp-port
+    :type :long
+    :default nil
+    :shells light-cli-shells
+    :security-relevant? false}
+   {:flag "--mcp-host"
+    :config-key :mcp-host
+    :type :string
+    :default "127.0.0.1"
+    :shells light-cli-shells
+    :security-relevant? true}
    {:flag "--bootstrap"
     :config-key :bootstrap
     :type :string

@@ -270,7 +270,7 @@
    "--price-max" "--burn" "--to" "--from" "--callee" "--peer" "--receiver" "--recipient"
    "--amount" "--text" "--message" "--payload-hex" "--peek" "--poll" "--sync" "--no-poll"
    "--autonomous" "--auto-sync" "--auto-register-home-set" "--no-auto-register-home-set" "--relay-only"
-   "--wait-open-ms" "--block" "--until-event" "--help" "--mcp"
+   "--wait-open-ms" "--block" "--until-event" "--help" "--mcp" "--mcp-port" "--mcp-host"
    "--invariant-diff-edn" "--jurisdiction-map" "--human-anchor-sunset" "--bip-cid"
    "--path" "--cid" "--file" "--out" "--local-only" "--hex" "--seq" "--authority" "--prefix" "--endpoint" "--candidates"
    "--nickname" "--name" "--domain"
@@ -484,7 +484,7 @@
 
 (def pre-verb-valued-flags
   "Canonical set of valued CLI flags that may appear before a subverb across all Bitecho shells."
-  #{"--state-dir" "--control-port" "--bootstrap" "--relay-url"
+  #{"--state-dir" "--control-port" "--mcp-port" "--mcp-host" "--bootstrap" "--relay-url"
     "--subnet-id" "--subnet" "--subscribe-subnets" "--subnets"
     "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
     "--cmd-file" "--events-out" "--session-id" "--session"

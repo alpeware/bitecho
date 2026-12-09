@@ -6606,85 +6606,15 @@
     :delay! (fn [ms f] (js/setTimeout f ms))}
    (fn [res] (.exit js/process (if (false? (get res "ok")) 1 0)))))
 
-(defn run-mcp!
-  "Runs the Node.js Bitecho MCP JSON-RPC 2.0 server over stdio (`--mcp` / `mcp` mode, BIP-006 Part 1).
-   All diagnostics/logging go to stderr so stdout carries strictly newline-delimited JSON-RPC 2.0 frames."
-  [opts]
+(defn- init-mcp-context!
+  "Shared startup hydration for stdio `run-mcp!` and Streamable HTTP `run-mcp-http!`."
+  [opts on-ready]
   (let [state-dir (:state-dir opts)
         state-file (.join node-path state-dir "state.fressian")
         identity (load-or-create-light-identity! state-dir opts)
         _ (apply-telemetry-cli-opts! opts)
         load-opts (cond-> {}
-                    (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts)))
-        ctx-cell (make-io-cell nil)
-        pending-lines (make-io-cell [])
-        processing? (make-io-cell false)
-        closed? (make-io-cell false)
-        maybe-exit! (fn []
-                      (when (and @closed? (not @processing?) (empty? @pending-lines))
-                        (js/setTimeout #(when (and (not @processing?) (empty? @pending-lines))
-                                          (.exit js/process 0))
-                                       20)))
-        process-next!
-        (fn step! []
-          (when (and @ctx-cell (not @processing?))
-            (if-let [next-line (first @pending-lines)]
-              (do
-                (swap! pending-lines #(subvec (vec %) 1))
-                (reset! processing? true)
-                (let [done-line! (fn []
-                                   (reset! processing? false)
-                                   (step!)
-                                   (maybe-exit!))
-                      trimmed (str/trim (str next-line))]
-                  (if (str/blank? trimmed)
-                    (done-line!)
-                    (let [req-map (parse-json-safe trimmed)]
-                      (if-not (map? req-map)
-                        (do
-                          (emit-json-line! {"jsonrpc" "2.0"
-                                            "id" nil
-                                            "error" {"code" -32700 "message" "Parse error"}})
-                          (done-line!))
-                        (let [method (str (or (get req-map "method") (:method req-map) ""))]
-                          (if (= method "tools/call")
-                            (let [id (or (get req-map "id") (:id req-map))
-                                  params (or (get req-map "params") (:params req-map) {})
-                                  tname (or (get params "name") (:name params))
-                                  targs (or (get params "arguments") (:arguments params) {})
-                                  trans (mcp/tool-call->cmd-map tname targs)]
-                              (if-not (:ok? trans)
-                                (do
-                                  (emit-json-line! {"jsonrpc" "2.0"
-                                                    "id" id
-                                                    "error" {"code" -32602 "message" (:error trans)}})
-                                  (done-line!))
-                                (let [{:keys [state-atom bootstrap effective-relay-url io]} @ctx-cell]
-                                  (ln-shared/execute-mcp-command-async!
-                                   state-dir state-atom identity bootstrap effective-relay-url
-                                   (:cmd-map trans) opts io
-                                   (fn [cmd-resp]
-                                     (try
-                                       (emit-json-line! {"jsonrpc" "2.0"
-                                                         "id" id
-                                                         "result" (mcp/format-mcp-tool-result cmd-resp write-json-str)})
-                                       (finally
-                                         (done-line!))))))))
-                            (do
-                              (when-let [rpc-resp (mcp/handle-jsonrpc-request req-map (fn [cm] {"ok" false "error" (str "unsupported-sync-cmd:" (get cm "cmd"))}) write-json-str)]
-                                (emit-json-line! rpc-resp))
-                              (done-line!)))))))))
-              (maybe-exit!))))
-        rl (.createInterface node-readline #js {:input (.-stdin js/process)
-                                                :terminal false})]
-    (.on rl "line"
-         (fn [line]
-           (swap! pending-lines conj line)
-           (process-next!)))
-    (.on rl "close"
-         (fn []
-           (reset! closed? true)
-           (maybe-exit!)))
+                    (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts)))]
     (load-bootstrap-descriptor!
      (:bootstrap opts) nil
      (fn [b-res]
@@ -6731,10 +6661,241 @@
                                                    (hydrate-pointer-readthrough-async! sa verb m rurl (fn [_] (on-done @sa)))
                                                    (on-done @sa)))
                  :submit-relay-envelopes-async! submit-envs!}]
-         (reset! ctx-cell {:state-atom state-atom
-                           :bootstrap bootstrap
-                           :effective-relay-url effective-relay-url
-                           :io io})
+         (on-ready {:state-dir state-dir
+                    :identity identity
+                    :state-atom state-atom
+                    :bootstrap bootstrap
+                    :effective-relay-url effective-relay-url
+                    :io io}))))))
+
+(defn run-mcp-http!
+  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server
+   (`--mcp-port <port>`, ONBOARDING-DAVE-BUN-MCP). Strictly loopback-only with
+   Origin DNS-rebinding guard and 1 MiB request ceiling."
+  [opts]
+  (let [bind-res (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))]
+    (if-not (:ok? bind-res)
+      (do
+        (.write (.-stderr js/process)
+                (str (write-json-str {"event" "diagnose"
+                                      "reason" (name (:error bind-res))
+                                      "effects" (:effects bind-res)})
+                     "\n"))
+        (.exit js/process 1))
+      (let [{:keys [host port]} bind-res]
+        (init-mcp-context!
+         opts
+         (fn [{:keys [state-dir identity state-atom bootstrap effective-relay-url io]}]
+           (let [server-cell (make-io-cell nil)
+                 send-json! (fn [^js res status payload origin]
+                              (let [body (if (some? payload) (write-json-str payload) "")
+                                    hdrs (cond-> {"Content-Type" "application/json; charset=utf-8"
+                                                  "Cache-Control" "no-store"}
+                                           (and (string? origin) (not (str/blank? origin)))
+                                           (assoc "Access-Control-Allow-Origin" origin
+                                                  "Access-Control-Allow-Methods" "POST, GET, OPTIONS"
+                                                  "Access-Control-Allow-Headers" "Content-Type, Accept, Mcp-Session-Id"))]
+                                (.writeHead res status (clj->js hdrs))
+                                (.end res body)))
+                 server
+                 (.createServer
+                  node-http
+                  (fn [^js req ^js res]
+                    (let [method (str (or (.-method req) ""))
+                          url-path (str (or (.-url req) ""))
+                          hdrs (.-headers req)
+                          origin (when hdrs (aget hdrs "origin"))
+                          cl-raw (when hdrs (aget hdrs "content-length"))
+                          cl-num (when (and (string? cl-raw) (re-matches #"^[0-9]+$" cl-raw))
+                                   (js/parseInt cl-raw 10))
+                          pre (mcp/validate-mcp-http-request
+                               {:method method :path url-path :origin origin :body-bytes (or cl-num 0)})]
+                      (if-not (:ok? pre)
+                        (do
+                          (when (seq (:effects pre))
+                            (.write (.-stderr js/process)
+                                    (str (write-json-str {"event" "diagnose" "reason" (name (:error pre)) "status" (:status pre)}) "\n")))
+                          (send-json! res (:status pre) {"ok" false "error" (name (:error pre))} nil))
+                        (case (:route pre)
+                          :healthz
+                          (send-json! res 200
+                                      {"ok" true
+                                       "mode" "mcp-http"
+                                       "host" host
+                                       "port" (when-let [^js srv @server-cell] (.-port (.address srv)))
+                                       "pubkey" (:pubkey-hex identity)
+                                       "subnet_id" (:subnet-id @state-atom)}
+                                      origin)
+
+                          :cors-preflight
+                          (do
+                            (.writeHead res 204
+                                        #js {"Access-Control-Allow-Origin" (or origin "*")
+                                             "Access-Control-Allow-Methods" "POST, GET, OPTIONS"
+                                             "Access-Control-Allow-Headers" "Content-Type, Accept, Mcp-Session-Id"})
+                            (.end res))
+
+                          :mcp-rpc
+                          (let [chunks (array)
+                                total-bytes (make-io-cell 0)
+                                aborted? (make-io-cell false)]
+                            (.on req "data"
+                                 (fn [chunk]
+                                   (when-not @aborted?
+                                     (let [next-sz (+ @total-bytes (.-length chunk))]
+                                       (if (> next-sz mcp/max-mcp-http-body-bytes)
+                                         (do
+                                           (reset! aborted? true)
+                                           (.write (.-stderr js/process)
+                                                   (str (write-json-str {"event" "diagnose" "reason" "mcp-http-body-too-large" "bytes" next-sz}) "\n"))
+                                           (send-json! res 413 {"ok" false "error" "mcp-http-body-too-large"} origin)
+                                           (.destroy req))
+                                         (do
+                                           (reset! total-bytes next-sz)
+                                           (.push chunks chunk)))))))
+                            (.on req "end"
+                                 (fn []
+                                   (when-not @aborted?
+                                     (let [raw (.toString (.concat js/Buffer chunks) "utf8")
+                                           req-map (parse-json-safe (str/trim raw))]
+                                       (if-not (map? req-map)
+                                         (send-json! res 400
+                                                     {"jsonrpc" "2.0"
+                                                      "id" nil
+                                                      "error" {"code" -32700 "message" "Parse error"}}
+                                                     origin)
+                                         (let [method-str (str (or (get req-map "method") (:method req-map) ""))]
+                                           (if (= method-str "tools/call")
+                                             (let [id (or (get req-map "id") (:id req-map))
+                                                   params (or (get req-map "params") (:params req-map) {})
+                                                   tname (or (get params "name") (:name params))
+                                                   targs (or (get params "arguments") (:arguments params) {})
+                                                   trans (mcp/tool-call->cmd-map tname targs)]
+                                               (if-not (:ok? trans)
+                                                 (send-json! res 200
+                                                             {"jsonrpc" "2.0"
+                                                              "id" id
+                                                              "error" {"code" -32602 "message" (:error trans)}}
+                                                             origin)
+                                                 (ln-shared/execute-mcp-command-async!
+                                                  state-dir state-atom identity bootstrap effective-relay-url
+                                                  (:cmd-map trans) opts io
+                                                  (fn [cmd-resp]
+                                                    (send-json! res 200
+                                                                {"jsonrpc" "2.0"
+                                                                 "id" id
+                                                                 "result" (mcp/format-mcp-tool-result cmd-resp write-json-str)}
+                                                                origin)))))
+                                             (let [rpc-resp (mcp/handle-jsonrpc-request
+                                                             req-map
+                                                             (fn [cm] {"ok" false "error" (str "unsupported-sync-cmd:" (get cm "cmd"))})
+                                                             write-json-str)]
+                                               (if rpc-resp
+                                                 (send-json! res 200 rpc-resp origin)
+                                                 (do
+                                                   (.writeHead res 202 #js {"Content-Length" "0"})
+                                                   (.end res)))))))))))))))))]
+             (reset! server-cell server)
+             (.on server "error"
+                  (fn [err]
+                    (.write (.-stderr js/process)
+                            (str (write-json-str {"event" "diagnose" "reason" "mcp-http-listen-failed" "error" (.-message err)}) "\n"))
+                    (.exit js/process 1)))
+             (.listen server port host
+                      (fn []
+                        (let [actual-port (.-port (.address server))
+                              snip (mcp/build-claude-mcp-config-snippet {:host host :port actual-port :state-dir state-dir})]
+                          (.write (.-stderr js/process)
+                                  (str (write-json-str {"event" "mcp-http-ready"
+                                                        "ok" true
+                                                        "url" (:url snip)
+                                                        "healthz" (str "http://" (if (= host "::1") "[::1]" host) ":" actual-port "/healthz")
+                                                        "host" host
+                                                        "port" actual-port
+                                                        "pubkey" (:pubkey-hex identity)
+                                                        "claude_http_config" (:http-config snip)})
+                                       "\n"))))))))))))
+
+(defn run-mcp!
+  "Runs the Node.js Bitecho MCP JSON-RPC 2.0 server over stdio (`--mcp` / `mcp` mode, BIP-006 Part 1),
+   or delegates to `run-mcp-http!` when `--mcp-port` is provided (ONBOARDING-DAVE-BUN-MCP).
+   All diagnostics/logging go to stderr so stdout carries strictly newline-delimited JSON-RPC 2.0 frames."
+  [opts]
+  (if (some? (:mcp-port opts))
+    (run-mcp-http! opts)
+    (let [ctx-cell (make-io-cell nil)
+          pending-lines (make-io-cell [])
+          processing? (make-io-cell false)
+          closed? (make-io-cell false)
+          maybe-exit! (fn []
+                        (when (and @closed? (not @processing?) (empty? @pending-lines))
+                          (js/setTimeout #(when (and (not @processing?) (empty? @pending-lines))
+                                            (.exit js/process 0))
+                                         20)))
+          process-next!
+          (fn step! []
+            (when (and @ctx-cell (not @processing?))
+              (if-let [next-line (first @pending-lines)]
+                (do
+                  (swap! pending-lines #(subvec (vec %) 1))
+                  (reset! processing? true)
+                  (let [done-line! (fn []
+                                     (reset! processing? false)
+                                     (step!)
+                                     (maybe-exit!))
+                        trimmed (str/trim (str next-line))]
+                    (if (str/blank? trimmed)
+                      (done-line!)
+                      (let [req-map (parse-json-safe trimmed)]
+                        (if-not (map? req-map)
+                          (do
+                            (emit-json-line! {"jsonrpc" "2.0"
+                                              "id" nil
+                                              "error" {"code" -32700 "message" "Parse error"}})
+                            (done-line!))
+                          (let [method (str (or (get req-map "method") (:method req-map) ""))]
+                            (if (= method "tools/call")
+                              (let [id (or (get req-map "id") (:id req-map))
+                                    params (or (get req-map "params") (:params req-map) {})
+                                    tname (or (get params "name") (:name params))
+                                    targs (or (get params "arguments") (:arguments params) {})
+                                    trans (mcp/tool-call->cmd-map tname targs)]
+                                (if-not (:ok? trans)
+                                  (do
+                                    (emit-json-line! {"jsonrpc" "2.0"
+                                                      "id" id
+                                                      "error" {"code" -32602 "message" (:error trans)}})
+                                    (done-line!))
+                                  (let [{:keys [state-dir identity state-atom bootstrap effective-relay-url io]} @ctx-cell]
+                                    (ln-shared/execute-mcp-command-async!
+                                     state-dir state-atom identity bootstrap effective-relay-url
+                                     (:cmd-map trans) opts io
+                                     (fn [cmd-resp]
+                                       (try
+                                         (emit-json-line! {"jsonrpc" "2.0"
+                                                           "id" id
+                                                           "result" (mcp/format-mcp-tool-result cmd-resp write-json-str)})
+                                         (finally
+                                           (done-line!))))))))
+                              (do
+                                (when-let [rpc-resp (mcp/handle-jsonrpc-request req-map (fn [cm] {"ok" false "error" (str "unsupported-sync-cmd:" (get cm "cmd"))}) write-json-str)]
+                                  (emit-json-line! rpc-resp))
+                                (done-line!)))))))))
+                (maybe-exit!))))
+          rl (.createInterface node-readline #js {:input (.-stdin js/process)
+                                                  :terminal false})]
+      (.on rl "line"
+           (fn [line]
+             (swap! pending-lines conj line)
+             (process-next!)))
+      (.on rl "close"
+           (fn []
+             (reset! closed? true)
+             (maybe-exit!)))
+      (init-mcp-context!
+       opts
+       (fn [ctx]
+         (reset! ctx-cell ctx)
          (process-next!))))))
 
 (defn run-light-node-cli!
