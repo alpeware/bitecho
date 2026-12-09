@@ -192,15 +192,19 @@
       (is (= "fressian-v1" (:wire-format unver)))
       (is (:legacy-unversioned? unver)))
 
-    ;; Supported formats
+    ;; Supported formats (BIP-046 W1a: fressian-v1 only; legacy-nippy rejected fail-closed)
     (let [f-str (light-node/check-wire-format-compatibility {:wire-format "fressian-v1"})
           f-kw (light-node/check-wire-format-compatibility {:wire-format :fressian-v1})
           n-str (light-node/check-wire-format-compatibility {:wire-format "legacy-nippy"})
           n-kw (light-node/check-wire-format-compatibility {:wire-format :legacy-nippy})]
       (is (and (:ok? f-str) (= "fressian-v1" (:wire-format f-str))))
       (is (and (:ok? f-kw) (= "fressian-v1" (:wire-format f-kw))))
-      (is (and (:ok? n-str) (= "legacy-nippy" (:wire-format n-str))))
-      (is (and (:ok? n-kw) (= "legacy-nippy" (:wire-format n-kw)))))
+      (is (not (:ok? n-str)))
+      (is (= "unsupported-wire-format" (:error n-str)))
+      (is (= ["fressian-v1"] (:supported-formats n-str)))
+      (is (not (:ok? n-kw)))
+      (is (= "unsupported-wire-format" (:error n-kw)))
+      (is (= ["fressian-v1"] (:supported-formats n-kw))))
 
     ;; Reserved formats fail-closed
     (let [t-json (light-node/check-wire-format-compatibility {:wire-format "transit-json"})
@@ -242,9 +246,18 @@
           wp (get-in st [:response "wire_protocol"])]
       (is (= 1 (get wp "version")))
       (is (= "fressian-v1" (get wp "wire_format")))
-      (is (= ["fressian-v1" "legacy-nippy"] (get wp "supported_formats")))
+      (is (= ["fressian-v1"] (get wp "supported_formats")))
       (is (= 0 (get wp "unsupported_format_dropped")))
       (is (nil? (get wp "last_unsupported_format"))))))
+
+(defspec ^{:doc "BIP-046 W1a: legacy-nippy wire format is strictly rejected fail-closed across light-node compatibility checks."}
+  prop-bip046-w1a-legacy-nippy-wire-rejected-fail-closed 25
+  (for-all
+   [fmt (gen/elements ["legacy-nippy" :legacy-nippy "transit-json" "protobuf-v99"])]
+   (let [res (light-node/check-wire-format-compatibility {:wire-format fmt})]
+     (and (false? (:ok? res))
+          (= "unsupported-wire-format" (:error res))
+          (= ["fressian-v1"] (:supported-formats res))))))
 
 ;; =============================================================================
 ;; 3. Step 9C: AES-256-GCM AEAD & Cross-Runtime Golden Vectors
