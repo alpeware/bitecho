@@ -8,7 +8,9 @@
    - Dual-axis rate + byte token buckets & global relay leg/egress priority shedding
    - Strict 5-step pre-crypto `evaluate-zero-burn-relay-frame` (F1) + hard ceiling on `:max-relay-hops` (Axiom N2)
    - Single-authority generation-tagged `transition-defense-policy` (Rule 4) & unified `defense-status-summary`."
-  (:require [bitecho.observability.core :as obs]
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.observability.core :as obs]
             [clojure.string :as str]))
 
 (def ^:const HARD-MAX-RELAY-HOPS
@@ -61,6 +63,7 @@
    :detail-sample-cap-per-window 16
    :allowlist-pubkeys #{}
    :allowlist-source-hashes #{}
+   :pre-auth-cookie-enforce? false
    :hmac-salt "bitecho-defense-v1"})
 
 (defn effective-max-relay-hops
@@ -92,6 +95,9 @@
       :detail-window-start-ms 0
       :detail-emitted-in-window 0
       :next-obs-seq 1
+      :pressure-state :nominal
+      :pressure-updated-ms 0
+      :pressure-backoff-ms 0
       :counters {:allowed 0
                  :throttled 0
                  :dropped 0
@@ -99,6 +105,10 @@
                  :exempt-allowed 0
                  :relay-pressure-shed 0
                  :source-table-evicted 0
+                 :pre-auth-challenged 0
+                 :pre-auth-verified 0
+                 :pre-auth-rejected 0
+                 :pressure-transitions 0
                  :strikes-by-class {}}
       :diagnostics {}})))
 
@@ -582,7 +592,13 @@
          pressure (cond
                     (>= leg-pct shed-pct) :shedding
                     (or (>= leg-pct 50) (pos? active-bans)) :elevated
-                    :else :nominal)]
+                    :else :nominal)
+         rank {:nominal 0 :elevated 1 :shedding 2}
+         stored-pressure (or (:pressure-state defense-state) :nominal)
+         eff-pressure (if (> (get rank stored-pressure 0) (get rank pressure 0))
+                        stored-pressure
+                        pressure)
+         c (or (:counters defense-state) {})]
      {:enabled (boolean (:enabled? policy true))
       :policy-generation (long (or (:policy-generation defense-state) 0))
       :tracked-sources (count sources)
@@ -590,7 +606,16 @@
       :active-bans active-bans
       :relay-legs-active legs
       :relay-legs-max max-legs
-      :pressure-state pressure
+      :pressure-state eff-pressure
+      :phase2 {:cookie_required (boolean (or (:pre-auth-cookie-force? policy)
+                                             (not= :nominal eff-pressure)))
+               :enforce (boolean (or (:pre-auth-cookie-enforce? policy)
+                                     (:pre-auth-cookie-force? policy)))
+               :backoff_ms (long (or (:pressure-backoff-ms defense-state) 0))
+               :pre_auth_challenged (long (:pre-auth-challenged c 0))
+               :pre_auth_verified (long (:pre-auth-verified c 0))
+               :pre_auth_rejected (long (:pre-auth-rejected c 0))
+               :pressure_transitions (long (:pressure-transitions c 0))}
       :counters (defense-digest-counters defense-state)})))
 
 ;; =============================================================================
@@ -733,3 +758,231 @@
               :source-hash (:source-hash dec1)}]
     [st1 (assoc dec1 :action forced-act :violation :malformed)
      (conj (vec effs1) diag)]))
+
+;; =============================================================================
+;; 4. BIP-030 Phase 2: Stateless Pre-Auth Cookie & Adaptive Backpressure
+;; =============================================================================
+
+(def default-pre-auth-cookie-window-ms
+  "Default stateless pre-auth cookie rotation window (30s)."
+  30000)
+
+(def default-pressure-hold-ms
+  "Default hysteresis hold duration before stepping down adaptive pressure (10s)."
+  10000)
+
+(def ^:private pressure-tier-rank
+  {:nominal 0
+   :elevated 1
+   :shedding 2})
+
+(def ^:private pressure-tier-backoff-ms
+  {:nominal 0
+   :elevated 250
+   :shedding 1000})
+
+(defn- constant-time-str=
+  "Constant-time equality check over ASCII hex strings (JVM + CLJS safe)."
+  [a b]
+  (if (and (string? a) (string? b) (= (count a) (count b)))
+    (zero? (reduce (fn [acc i]
+                     (let [ca #?(:clj (int (.charAt ^String a i))
+                                 :cljs (.charCodeAt a i))
+                           cb #?(:clj (int (.charAt ^String b i))
+                                 :cljs (.charCodeAt b i))]
+                       (bit-or acc (bit-xor ca cb))))
+                   0
+                   (range (count a))))
+    false))
+
+(defn- compute-cookie-for-bucket
+  [secret ip bucket]
+  (let [hex (fressian/bytes->hex
+             (crypto/sha256
+              (fressian/encode-canonical
+               ["bip030-pre-auth-cookie-v1" (str secret) (long bucket) (extract-transport-ip ip)])))]
+    (subs hex 0 32)))
+
+(defn compute-pre-auth-cookie
+  "Computes a deterministic stateless 32-hex (128-bit) DTLS/UDP pre-auth cookie
+   bound to `(secret, transport-ip, time-bucket)` with zero per-source state allocation."
+  ([secret transport-ip now-ms]
+   (compute-pre-auth-cookie secret transport-ip now-ms default-pre-auth-cookie-window-ms))
+  ([secret transport-ip now-ms window-ms]
+   (let [win (max 1000 (long (or window-ms default-pre-auth-cookie-window-ms)))
+         bucket (quot (max 0 (long (or now-ms 0))) win)]
+     (compute-cookie-for-bucket secret transport-ip bucket))))
+
+(defn verify-pre-auth-cookie
+  "Verifies a stateless 32-hex DTLS/UDP pre-auth cookie against the current time bucket
+   and previous time bucket (graceful boundary rotation). Fails closed on nil/malformed/wrong-IP."
+  ([secret transport-ip cookie now-ms]
+   (verify-pre-auth-cookie secret transport-ip cookie now-ms default-pre-auth-cookie-window-ms))
+  ([secret transport-ip cookie now-ms window-ms]
+   (let [c (when (string? cookie) (str/lower-case (str/trim cookie)))]
+     (if (and c (= 32 (count c)))
+       (let [win (max 1000 (long (or window-ms default-pre-auth-cookie-window-ms)))
+             bucket (quot (max 0 (long (or now-ms 0))) win)
+             cur-c (compute-cookie-for-bucket secret transport-ip bucket)
+             prev-c (when (pos? bucket)
+                      (compute-cookie-for-bucket secret transport-ip (dec bucket)))]
+         (boolean (or (constant-time-str= c cur-c)
+                      (and prev-c (constant-time-str= c prev-c)))))
+       false))))
+
+(defn compute-adaptive-pressure
+  "Pure adaptive backpressure tier evaluator from relay utilization, event-loop lag,
+   and FD utilization signals."
+  [policy {:keys [relay-legs-active event-loop-lag-ms fd-utilization-pct]}]
+  (let [max-legs (max 1 (long (:max-concurrent-relay-legs policy 128)))
+        legs (max 0 (long (or relay-legs-active 0)))
+        leg-pct (* 100.0 (/ (double legs) (double max-legs)))
+        shed-pct (double (:unanchored-shed-utilization-pct policy 80))
+        lag-ms (double (or event-loop-lag-ms 0.0))
+        fd-pct (double (or fd-utilization-pct 0.0))
+        tier (cond
+               (or (>= leg-pct (max shed-pct 95.0))
+                   (>= lag-ms 500.0)
+                   (>= fd-pct 90.0))
+               :shedding
+
+               (or (>= leg-pct (min shed-pct 75.0))
+                   (>= lag-ms 150.0)
+                   (>= fd-pct 75.0))
+               :elevated
+
+               :else
+               :nominal)]
+    {:pressure-state tier
+     :backoff-ms (get pressure-tier-backoff-ms tier 0)
+     :cookie-required? (not= :nominal tier)
+     :shed-unanchored? (= :shedding tier)
+     :leg-utilization-pct leg-pct}))
+
+(defn update-adaptive-pressure
+  "Single-authority adaptive backpressure reducer with hysteresis cooldown (Rules 2, 4, 5).
+   Escalates immediately on load spikes; holds elevated/shedding tier for `:pressure-hold-ms`
+   before stepping down. Emits a counted `:defense-pressure-transition` `:diagnose` on tier changes.
+   Returns `[new-defense-state pressure-map effects]`."
+  [defense-state {:keys [now-ms] :as signals}]
+  (let [policy (:policy defense-state default-defense-policy)
+        now (long (or now-ms 0))
+        hold-ms (max 0 (long (:pressure-hold-ms policy default-pressure-hold-ms)))
+        prev-tier (or (:pressure-state defense-state) :nominal)
+        prev-ts (long (or (:pressure-updated-ms defense-state) 0))
+        raw (compute-adaptive-pressure policy signals)
+        raw-tier (:pressure-state raw)
+        prev-rank (get pressure-tier-rank prev-tier 0)
+        raw-rank (get pressure-tier-rank raw-tier 0)
+        within-hold? (and (pos? prev-ts) (< (- now prev-ts) hold-ms))
+        next-tier (cond
+                    (> raw-rank prev-rank) raw-tier
+                    (< raw-rank prev-rank) (if within-hold? prev-tier raw-tier)
+                    :else prev-tier)
+        changed? (not= next-tier prev-tier)
+        next-ts (cond
+                  changed? now
+                  (> raw-rank 0) now
+                  :else prev-ts)
+        next-backoff (get pressure-tier-backoff-ms next-tier 0)
+        pressure-out (assoc raw
+                            :pressure-state next-tier
+                            :backoff-ms next-backoff
+                            :cookie-required? (or (boolean (:pre-auth-cookie-force? policy))
+                                                  (not= :nominal next-tier))
+                            :shed-unanchored? (= :shedding next-tier))
+        st' (cond-> (assoc defense-state
+                           :pressure-state next-tier
+                           :pressure-updated-ms next-ts
+                           :pressure-backoff-ms next-backoff)
+              changed?
+              (-> (update-in [:counters :pressure-transitions] (fnil inc 0))
+                  (update-in [:diagnostics :defense-pressure-transition] (fnil inc 0))))
+        effects (if changed?
+                  [{:effect :diagnose
+                    :type :diagnose
+                    :reason :defense-pressure-transition
+                    :from prev-tier
+                    :to next-tier
+                    :backoff-ms next-backoff
+                    :now-ms now}]
+                  [])]
+    [st' pressure-out effects]))
+
+(defn evaluate-dtls-pre-auth-cookie
+  "Pure BIP-030 Phase 2 DTLS/UDP pre-auth cookie admission gate.
+   - Under `:nominal` pressure (unless `:pre-auth-cookie-force? true`), admits immediately.
+   - Under `:elevated` or `:shedding` pressure:
+     - When `:pre-auth-cookie-enforce?` is false (default shadow/observe mode until wire cookie
+       round-trip lands, H2), counts `:pre-auth-challenged` + emits `:dtls-pre-auth-cookie-shadow-challenged`
+       and returns `:action :allow :shadow-challenge? true` so legitimate peers are never locked out.
+     - When `:pre-auth-cookie-enforce?` (or `:pre-auth-cookie-force?`) is true, enforces a valid
+       stateless cookie bound to `(secret, transport-ip, time-bucket)`, failing closed on missing secret
+       (`:action :drop`) and returning `:action :challenge` with a fresh `:cookie` on missing/invalid cookie.
+   Returns `[new-defense-state decision effects]`."
+  [defense-state {:keys [transport-ip cookie now-ms]}]
+  (let [policy (:policy defense-state default-defense-policy)
+        tier (or (:pressure-state defense-state) :nominal)
+        enforce? (boolean (or (:pre-auth-cookie-enforce? policy)
+                              (:pre-auth-cookie-force? policy)))
+        require-cookie? (or (boolean (:pre-auth-cookie-force? policy))
+                            (not= :nominal tier))]
+    (if-not require-cookie?
+      [defense-state {:action :allow :cookie-required? false :enforced? enforce?} []]
+      (let [ip (extract-transport-ip transport-ip)
+            now (long (or now-ms 0))
+            raw-secret (or (:cookie-secret policy) (:hmac-secret policy))
+            secret (when (and (string? raw-secret) (not (str/blank? raw-secret))) raw-secret)
+            win (long (:pre-auth-cookie-window-ms policy default-pre-auth-cookie-window-ms))]
+        (if-not secret
+          (if-not enforce?
+            (let [st' (-> defense-state
+                          (update-in [:diagnostics :missing-cookie-secret] (fnil inc 0)))]
+              [st'
+               {:action :allow
+                :cookie-required? true
+                :enforced? false
+                :shadow-challenge? true
+                :reason :missing-cookie-secret}
+               [{:effect :diagnose
+                 :type :diagnose
+                 :reason :missing-cookie-secret
+                 :pressure-state tier}]])
+            (let [st' (-> defense-state
+                          (update-in [:counters :pre-auth-rejected] (fnil inc 0))
+                          (update-in [:diagnostics :missing-cookie-secret] (fnil inc 0)))]
+              [st'
+               {:action :drop
+                :cookie-required? true
+                :enforced? true
+                :reason :missing-cookie-secret}
+               [{:effect :diagnose
+                 :type :diagnose
+                 :reason :missing-cookie-secret
+                 :pressure-state tier}]]))
+          (if (verify-pre-auth-cookie secret ip cookie now win)
+            [(update-in defense-state [:counters :pre-auth-verified] (fnil inc 0))
+             {:action :allow :cookie-required? true :enforced? enforce? :cookie-verified? true}
+             []]
+            (let [fresh (compute-pre-auth-cookie secret ip now win)
+                  supplied? (and (string? cookie) (not (str/blank? cookie)))
+                  reason (cond
+                           (not enforce?) :dtls-pre-auth-cookie-shadow-challenged
+                           supplied? :dtls-pre-auth-cookie-rejected
+                           :else :dtls-pre-auth-cookie-challenged)
+                  counter-k (if (and enforce? supplied?) :pre-auth-rejected :pre-auth-challenged)
+                  st' (-> defense-state
+                          (update-in [:counters counter-k] (fnil inc 0))
+                          (update-in [:diagnostics reason] (fnil inc 0)))]
+              [st'
+               (cond-> {:action (if enforce? :challenge :allow)
+                        :cookie fresh
+                        :cookie-required? true
+                        :enforced? enforce?
+                        :reason reason
+                        :backoff-ms (long (or (:pressure-backoff-ms defense-state) 250))}
+                 (not enforce?) (assoc :shadow-challenge? true))
+               [{:effect :diagnose
+                 :type :diagnose
+                 :reason reason
+                 :pressure-state tier}]])))))))

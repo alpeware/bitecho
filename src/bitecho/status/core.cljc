@@ -585,7 +585,10 @@
                                        "nominal")
      "counters" (map->snake-str-map (or (safe-map-get defense-summary :counters)
                                         (safe-map-get defense-summary "counters")
-                                        {}))}))
+                                        {}))
+     "phase2" (map->snake-str-map (or (safe-map-get defense-summary :phase2)
+                                      (safe-map-get defense-summary "phase2")
+                                      {}))}))
 
 (def default-latency-ring-max
   "BIP-025 §5.3: Bounded 60-sample ring buffer window for latency telemetry."

@@ -79,7 +79,9 @@
   config/version)
 
 (def ^:private obs-router-atom (atom (obs/init-sink-router {:node-id "full-node"})))
-(def ^:private defense-state-atom (atom (defense/init-defense-state)))
+(def ^:private defense-state-atom
+  (atom (defense/init-defense-state
+         {:cookie-secret (.toString (.randomBytes node-crypto 32) "hex")})))
 (def ^:private status-rate-limiter-atom (atom (incident/init-status-rate-limiter)))
 (def ^:private status-snapshot-cache-atom (atom {:json nil :updated-at-ms 0}))
 (def ^:private poll-telemetry-atom (atom {:poll-count 0 :last-sample-ms 0 :last-heap-used 0}))
@@ -5325,23 +5327,35 @@
                        (or (when-let [ra (:remote-addr agent-node)]
                              (if (satisfies? IDeref ra) @ra ra))
                            (:routing-key agent-node)))
+            active-cnt (if agent-conns
+                         (core-mesh/live-agent-conns-count @agent-conns)
+                         0)
+            now-ms (.now js/Date)
             conn-def-box (atom nil)
             _ (swap! defense-state-atom
                      (fn [dst]
-                       (let [[dst' dec effs] (defense/evaluate-dtls-ingress-connect
-                                              dst {:transport-ip remote-ip
-                                                   :route "/dtls/agent-connect"
-                                                   :now-ms (.now js/Date)})]
-                         (reset! conn-def-box [dec effs])
-                         dst')))
+                       (let [[dst0 _ p-effs] (defense/update-adaptive-pressure
+                                              dst {:relay-legs-active active-cnt
+                                                   :now-ms now-ms})
+                             [dst1 ck-dec ck-effs] (defense/evaluate-dtls-pre-auth-cookie
+                                                    dst0 {:transport-ip remote-ip
+                                                          :cookie (:pre-auth-cookie agent-node)
+                                                          :now-ms now-ms})]
+                         (if (not= :allow (:action ck-dec))
+                           (do
+                             (reset! conn-def-box [ck-dec (into (vec p-effs) ck-effs)])
+                             dst1)
+                           (let [[dst2 dec effs] (defense/evaluate-dtls-ingress-connect
+                                                  dst1 {:transport-ip remote-ip
+                                                        :route "/dtls/agent-connect"
+                                                        :now-ms now-ms})]
+                             (reset! conn-def-box [dec (into (into (vec p-effs) ck-effs) effs)])
+                             dst2)))))
             [conn-dec conn-effs] @conn-def-box
             _ (doseq [eff conn-effs]
-                (log-diagnostic! eff))
-            active-cnt (if agent-conns
-                         (core-mesh/live-agent-conns-count @agent-conns)
-                         0)]
+                (log-diagnostic! eff))]
         (cond
-          (contains? #{:drop :ban} (:action conn-dec))
+          (contains? #{:drop :ban :challenge} (:action conn-dec))
           (try (api/close! agent-node) (catch :default _ nil))
 
           (>= active-cnt state-root/default-max-agent-conns)
