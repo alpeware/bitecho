@@ -693,7 +693,21 @@
       (emit-p2p-channel-state! state-atom privkey-bytes emit-event!
                                sid true (when-let [tr (:transport existing-p2p)] {:transport tr})
                                state-file save-state!)
-      (let [candidates (or (:remote-candidates dial-info) [])
+      (let [raw-candidates (or (:remote-candidates dial-info) [])
+            dial-plan (when-let [plan-fn (:plan-dial-targets io)]
+                        (try (plan-fn peer-pk raw-candidates)
+                             (catch #?(:clj Throwable :cljs :default) e
+                               (when state-atom
+                                 (swap! state-atom update-in [:diagnostics :dial-plan-failed] (fnil inc 0)))
+                               (when emit-event!
+                                 (emit-event! {:event "diagnose"
+                                               :reason "dial-plan-failed"
+                                               :peer peer-pk
+                                               :error #?(:clj (.getMessage e) :cljs (.-message e))}))
+                               nil)))
+            candidates (if (and (map? dial-plan) (sequential? (:targets dial-plan)))
+                         (vec (:targets dial-plan))
+                         raw-candidates)
             mdns-svc (or (when (map? mdns-atom) mdns-atom)
                          (when (and mdns-atom #?(:clj (instance? clojure.lang.IMeta mdns-atom)
                                                  :cljs (satisfies? IMeta mdns-atom)))

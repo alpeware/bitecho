@@ -1466,7 +1466,20 @@
           existing-dc (:channel existing-entry)]
       (if (and existing-dc (= (.-readyState existing-dc) "open"))
         (set-p2p-channel-state node-atom sid true nil)
-        (let [candidates (or (:remote-candidates dial-info) [])
+        (let [raw-candidates (or (:remote-candidates dial-info) [])
+              disco-st (get-in @node-atom [:conn :disco])
+              disco-plan (when disco-st
+                           (disco/plan-dial-targets disco-st peer-pk :browser raw-candidates))
+              _ (when (seq (:effects disco-plan))
+                  (swap! node-atom
+                         (fn [st]
+                           (reduce (fn [acc eff]
+                                     (update-in acc [:diagnostics (or (:reason eff) :disco-diagnose)] (fnil inc 0)))
+                                   st
+                                   (:effects disco-plan)))))
+              candidates (if (and disco-plan (seq (:targets disco-plan)))
+                           (:targets disco-plan)
+                           raw-candidates)
               parsed-candidates (keep #(light-core/parse-p2p-candidate % nil) candidates)
               udp-candidates (vec (filter #(= :udp (or (:transport %) :udp)) parsed-candidates))
               cand (first udp-candidates)]
@@ -5177,6 +5190,14 @@
                   disco-st (when na (get-in @na [:conn :disco]))
                   {:keys [transports effects]} (disco/select-transports disco-st (str peer-pk) :browser)]
               (clj->js {:transports transports :diagnostics effects}))))
+(gobj/set api "planBrowserDialTargets"
+          (fn [peer-pk & [fallback-cands]]
+            (let [na @active-node-atom
+                  disco-st (when na (get-in @na [:conn :disco]))
+                  fb (if fallback-cands (js->clj fallback-cands) [])
+                  {:keys [targets discovered-count effects]}
+                  (disco/plan-dial-targets disco-st (str peer-pk) :browser fb)]
+              (clj->js {:targets targets :discoveredCount discovered-count :diagnostics effects}))))
 
 (when (exists? js/goog)
   (.exportSymbol js/goog "BitechoBrowser" api)

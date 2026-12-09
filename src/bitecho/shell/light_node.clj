@@ -2062,6 +2062,63 @@
     (execute-conn-effects! effects opts)
     transports))
 
+(defn fetch-transport-descriptors-from-relays!
+  "BIP-042 Stage 1: Fetches `bitecho.org/infra @ capability/<peer-pk>/transport` signed pointer
+   and blob bytes from each relay URL in `relay-urls` (bounded `timeout-ms`) for ingestion into
+   `discover-peer-transports!`."
+  [relay-urls peer-pk timeout-ms]
+  (let [t-ms (long (or timeout-ms 1500))
+        norm-path (str "capability/" peer-pk "/transport")
+        q-sub (java.net.URLEncoder/encode "bitecho.org/infra" "UTF-8")
+        q-path (java.net.URLEncoder/encode norm-path "UTF-8")]
+    (vec
+     (keep (fn [rurl]
+             (when (and (string? rurl) (not (str/blank? rurl)))
+               (let [base (str/replace (str/trim rurl) #"/+$" "")
+                     base (if (str/ends-with? base "/relay/v1")
+                            (subs base 0 (- (count base) (count "/relay/v1")))
+                            base)
+                     ptr-url (str base "/artifact/v1/pointer?subnet=" q-sub "&path=" q-path)]
+                 (try
+                   (let [req (-> (HttpRequest/newBuilder (URI/create ptr-url))
+                                 (.timeout (Duration/ofMillis t-ms))
+                                 (.GET)
+                                 (.build))
+                         resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
+                     (when (= 200 (.statusCode resp))
+                       (let [parsed (edn/read-string (.body resp))
+                             ptr (:pointer parsed)
+                             cid (or (:cid parsed) (:pointer/target ptr))]
+                         (when (and (map? ptr) (string? cid))
+                           (let [b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob/" cid)))
+                                           (.timeout (Duration/ofMillis t-ms))
+                                           (.GET)
+                                           (.build))
+                                 b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofByteArray))]
+                             (when (= 200 (.statusCode b-resp))
+                               {:pointer ptr
+                                :blob {:blob/cid cid :blob/bytes (.body b-resp)}
+                                :seed-id base}))))))
+                   (catch Throwable _ nil)))))
+           relay-urls))))
+
+(defn discover-peer-transports!
+  "BIP-042 Stage 1: Feeds fetched `{:pointer :blob :seed-id}` capability descriptor responses
+   for `peer-pk` into `conn-atom`'s single-authority `:disco` sub-reducer and executes
+   resulting `:diagnose` effects."
+  [conn-atom peer-pk responses now-ms opts]
+  (doseq [{:keys [pointer blob seed-id]} responses]
+    (apply-conn-event!
+     conn-atom
+     (disco/ingest-capability-pointer-response
+      {:peer-pk peer-pk
+       :pointer pointer
+       :blob blob
+       :now-ms now-ms
+       :seed-id seed-id})
+     opts))
+  (:disco @conn-atom))
+
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
   [conn]
@@ -2479,6 +2536,20 @@
   (ln-shared/dial-p2p-peer!
    state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info nil
    {:resolve-proxy-url #(resolve-proxy-url nil)
+    :plan-dial-targets (fn [pk cands]
+                         (let [ca (:conn-atom (meta state-atom))
+                               relays (or (:relay-urls dial-info) (:relay-urls @state-atom))
+                               _ (when (and ca (nil? (get-in @ca [:disco :hwm pk])) (seq relays))
+                                   (let [resps (fetch-transport-descriptors-from-relays! relays pk 1500)]
+                                     (when (seq resps)
+                                       (discover-peer-transports! ca pk resps (System/currentTimeMillis) nil))))
+                               disco-st (or (:disco dial-info)
+                                            (when ca (:disco @ca))
+                                            (:disco @state-atom))
+                               plan (disco/plan-dial-targets disco-st pk :jvm cands)]
+                           (when (seq (:effects plan))
+                             (execute-conn-effects! (:effects plan) nil))
+                           plan))
     :after-mdns-delay! (fn [queried? f]
                          (when queried? (try (Thread/sleep 50) (catch Throwable _ nil)))
                          (f))
@@ -3848,6 +3919,7 @@
                  (light-rt/resolve-effective-relay-url opts bootstrap (infer-bootstrap-relay-url bootstrap opts))
                  opts))
             conn-atom (atom (init-conn-state))
+            _ (alter-meta! state-atom assoc :conn-atom conn-atom)
             _ (load-transport-floor! conn-atom state-dir nil)
             event-out (fn [ev] (emit-json-line! out-writer ev events-out))
             serve-cmd-lock (Object.)

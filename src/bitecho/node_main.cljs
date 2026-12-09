@@ -3273,6 +3273,53 @@
     (execute-conn-effects! effects opts)
     transports))
 
+(defn discover-peer-transports!
+  "BIP-042 Stage 1: Feeds fetched `{:pointer :blob :seed-id}` capability descriptor responses
+   for `peer-pk` into `conn-atom`'s single-authority `:disco` sub-reducer and executes
+   resulting `:diagnose` effects."
+  [conn-atom peer-pk responses now-ms opts]
+  (doseq [{:keys [pointer blob seed-id]} responses]
+    (apply-conn-event!
+     conn-atom
+     (disco/ingest-capability-pointer-response
+      {:peer-pk peer-pk
+       :pointer pointer
+       :blob blob
+       :now-ms now-ms
+       :seed-id seed-id})
+     opts))
+  (:disco @conn-atom))
+
+(defn fetch-and-discover-peer-transports!
+  "BIP-042 Stage 1 (Node.js): Asynchronously fetches `bitecho.org/infra @ capability/<peer-pk>/transport`
+   across seed `relay-urls` and dispatches responses into `discover-peer-transports!`."
+  [conn-atom relay-urls peer-pk opts]
+  (let [norm-path (str "capability/" peer-pk "/transport")]
+    (doseq [rurl relay-urls]
+      (when (and (string? rurl) (not (str/blank? rurl)))
+        (let [base (str/replace (str/trim rurl) #"/+$" "")
+              base (if (str/ends-with? base "/relay/v1")
+                     (subs base 0 (- (count base) (count "/relay/v1")))
+                     base)
+              ptr-url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent "bitecho.org/infra")
+                           "&path=" (js/encodeURIComponent norm-path))]
+          (http-get-string!
+           ptr-url 1500
+           (fn [body-str]
+             (when (string? body-str)
+               (let [parsed (try (edn/read-string body-str) (catch :default _ nil))
+                     ptr (:pointer parsed)
+                     cid (or (:cid parsed) (:pointer/target ptr))]
+                 (when (and (map? ptr) (string? cid))
+                   (http-get-bytes!
+                    (str base "/artifact/v1/blob/" cid) nil 1500
+                    (fn [b-res]
+                      (when-let [bs (and (map? b-res) (or (:bytes b-res) (:body b-res)))]
+                        (discover-peer-transports!
+                         conn-atom peer-pk
+                         [{:pointer ptr :blob {:blob/cid cid :blob/bytes bs} :seed-id base}]
+                         (.now js/Date) opts))))))))))))))
+
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
   [conn]
@@ -4322,6 +4369,18 @@
   (ln-shared/dial-p2p-peer!
    state-atom p2p-peers-atom ingress-peers-atom mdns-atom privkey-bytes emit-event! dial-info state-file
    {:resolve-proxy-url #(resolve-proxy-url nil)
+    :plan-dial-targets (fn [pk cands]
+                         (let [ca (:conn-atom dial-info)
+                               relays (or (:relay-urls dial-info) (:relay-urls @state-atom))
+                               _ (when (and ca (nil? (get-in @ca [:disco :hwm pk])) (seq relays))
+                                   (fetch-and-discover-peer-transports! ca relays pk nil))
+                               disco-st (or (:disco dial-info)
+                                            (when ca (:disco @ca))
+                                            (:disco @state-atom))
+                               plan (disco/plan-dial-targets disco-st pk :node cands)]
+                           (when (seq (:effects plan))
+                             (execute-conn-effects! (:effects plan) nil))
+                           plan))
     :save-state-async! save-light-state-async!
     :after-mdns-delay! (fn [queried? f]
                          (if queried? (js/setTimeout f 50) (f)))
@@ -6313,7 +6372,12 @@
                                                  :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
                                                  :save-state-async! save-light-state-async!
                                                  :event-out event-out
-                                                 :dial-p2p-peer! dial-p2p-peer!
+                                                 :dial-p2p-peer! (fn [sa p2p ing mdns pk em di & [sf]]
+                                                                   (dial-p2p-peer! sa p2p ing mdns pk em
+                                                                                   (assoc di
+                                                                                          :conn-atom (cursor runtime-atom [:conn])
+                                                                                          :disco (get-in @runtime-atom [:conn :disco]))
+                                                                                   sf))
                                                  :send-routed-envelopes! send-routed-envelopes!
                                                  :send-routed-envelopes-async! (fn [envs conn p2p-peers-atom ingress-peers-atom state-atom privkey-bytes cb]
                                                                                  (if (and (= :http-relay (:transport conn))

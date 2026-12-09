@@ -101,6 +101,79 @@
         {:transports allowed
          :effects skip-effs}))))
 
+(defn transport->dial-candidate
+  "Converts a `:network/transport` descriptor entry into a canonical dial candidate string,
+   or returns `nil` if unparseable."
+  [entry]
+  (when (map? entry)
+    (let [ep (or (:endpoint entry) (:url entry) (:addr entry))]
+      (cond
+        (and (string? ep) (not (str/blank? ep)))
+        (str/trim ep)
+
+        (and (string? (:host entry)) (:port entry))
+        (let [scheme (case (:kind entry)
+                       :http-relay "https"
+                       :webrtc "webrtc"
+                       :tcp "tcp"
+                       :udp "udp"
+                       (name (or (:kind entry) :https)))]
+          (str scheme "://" (str/trim (:host entry)) ":" (:port entry)))
+
+        :else nil))))
+
+(defn- browser-disallowed-candidate?
+  [cand-str]
+  (let [s (str/lower-case (str/trim (str cand-str)))]
+    (or (str/starts-with? s "tcp://")
+        (str/starts-with? s "udp://"))))
+
+(defn plan-dial-targets
+  "Pure BIP-042 Stage 1 dial-path planner.
+   Selects runtime-allowed `:network/transport` descriptors for `peer-pk` via
+   `select-transports`, prepends them ahead of deduplicated `fallback-candidates`,
+   and enforces `:browser` exclusion of raw `tcp://`/`udp://` fallbacks with counted
+   `:diagnose` effects."
+  [disco peer-pk runtime fallback-candidates]
+  (let [{:keys [transports effects]} (select-transports disco peer-pk runtime)
+        discovered (vec (keep transport->dial-candidate transports))
+        browser? (= :browser runtime)
+        raw-fallbacks (vec (keep (fn [c]
+                                   (when (and (string? c) (not (str/blank? c)))
+                                     (str/trim c)))
+                                 (or fallback-candidates [])))
+        [allowed-fb fb-effs]
+        (if-not browser?
+          [raw-fallbacks []]
+          (reduce (fn [[acc effs] c]
+                    (if (browser-disallowed-candidate? c)
+                      [acc (conj effs {:effect :diagnose
+                                       :type :diagnose
+                                       :reason :transport-filtered-for-runtime
+                                       :peer-pk peer-pk
+                                       :runtime runtime
+                                       :candidate c})]
+                      [(conj acc c) effs]))
+                  [[] []]
+                  raw-fallbacks))
+        targets (vec (distinct (concat discovered allowed-fb)))]
+    {:targets targets
+     :discovered-count (count discovered)
+     :effects (vec (concat effects fb-effs))}))
+
+(defn ingest-capability-pointer-response
+  "Constructs the pure Rule-4 `conn.cljc` `:disco/descriptor-received` event from a
+   fetched capability pointer + blob pair."
+  [{:keys [peer-pk pointer blob now-ms seed-id skew-tolerance-ms expected-path]}]
+  (cond-> {:type :disco/descriptor-received
+           :peer-pk peer-pk
+           :pointer pointer
+           :blob blob
+           :now-ms now-ms
+           :seed-id seed-id}
+    skew-tolerance-ms (assoc :skew-tolerance-ms skew-tolerance-ms)
+    expected-path (assoc :expected-path expected-path)))
+
 (defn transition-disco
   "Pure `(transition disco event) -> [disco' effects]` sub-reducer for BIP-042 Stage 1."
   [disco event]
