@@ -463,7 +463,7 @@
                         "unsupported_dropped" (long (or (safe-map-get wire-diag :unsupported-dropped) 0))
                         "last_unsupported_version" (safe-map-get wire-diag :last-unsupported-version)
                         "wire_format" "fressian-v1"
-                        "supported_formats" ["fressian-v1" "legacy-nippy"]
+                        "supported_formats" ["fressian-v1"]
                         "unsupported_format_dropped" (long (or (safe-map-get wire-diag :unsupported-format-dropped) 0))
                         "last_unsupported_format" (safe-map-get wire-diag :last-unsupported-format)})
         ver (str (or (safe-map-get rctx :version) config/version))

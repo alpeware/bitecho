@@ -320,7 +320,7 @@
   current-wire-format "fressian-v1")
 
 (def ^{:doc "Set of supported wire encoding formats."}
-  supported-wire-formats #{"fressian-v1" "legacy-nippy" :fressian-v1 :legacy-nippy})
+  supported-wire-formats #{"fressian-v1" :fressian-v1})
 
 (def ^{:doc "Set of reserved wire formats for future milestones."}
   reserved-wire-formats #{"transit-json" "transit-msgpack" :transit-json :transit-msgpack})
@@ -1987,13 +1987,9 @@
     (fressian/encode-wire evt-or-bytes)
 
     (bytes? evt-or-bytes)
-    (if (fressian/nippy-payload? evt-or-bytes)
-      (when-let [decoded (try (fressian/decode-wire evt-or-bytes) (catch Exception _ nil))]
-        (when (map? decoded)
-          (fressian/encode-wire decoded)))
-      (when-let [decoded (try (fressian/decode-wire evt-or-bytes) (catch Exception _ nil))]
-        (when (map? decoded)
-          evt-or-bytes)))
+    (when-let [decoded (try (fressian/decode-wire evt-or-bytes) (catch Exception _ nil))]
+      (when (map? decoded)
+        evt-or-bytes))
 
     :else nil))
 
@@ -2513,10 +2509,7 @@
                                  (do
                                    (async/put! (:network-in shell-node) unwrapped)
                                    (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
-                                     (let [fressian-payload (if (and (bytes? (:payload evt)) (fressian/nippy-payload? (:payload evt)))
-                                                              (fressian/encode-wire {:type :receive-gossip :message (:message unwrapped)})
-                                                              (:payload evt))]
-                                       (forward-gossip-to-agents! agent-conns fressian-payload (:sender unwrapped)))))))))))))))
+                                     (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped))))))))))))))
              :on-close (fn [_]
                          (when agent-conns
                            (apply-mesh-conn-event! agent-conns @conn-key

@@ -292,7 +292,7 @@
         :message
         (let [env (:envelope event)
               wire-fmt (or (:wire-format env) (when (map? env) "fressian-v1"))
-              fmt-supported? (contains? #{"fressian-v1" "legacy-nippy"} wire-fmt)]
+              fmt-supported? (contains? #{"fressian-v1"} wire-fmt)]
           (cond
             (not= (:phase conn) :open)
             ;; Dropped: message received while not open

@@ -5606,10 +5606,7 @@
                                       (do
                                         (step-validator-event! ctx unwrapped true)
                                         (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
-                                          (let [fressian-payload (if (and (fressian/bytes? (:payload evt)) (fressian/nippy-payload? (:payload evt)))
-                                                                   (fressian/encode-wire {:type :receive-gossip :message (:message unwrapped)})
-                                                                   (:payload evt))]
-                                            (forward-gossip-to-agents! agent-conns fressian-payload (:sender unwrapped)))))))))))))))))
+                                          (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped))))))))))))))))
               :on-close (fn [_]
                           (when agent-conns
                             (apply-mesh-conn-event! agent-conns @conn-key

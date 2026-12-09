@@ -428,7 +428,7 @@
 
 (def supported-wire-formats
   "Set of supported wire encoding formats (strings and keywords)."
-  #{"fressian-v1" "legacy-nippy" :fressian-v1 :legacy-nippy})
+  #{"fressian-v1" :fressian-v1})
 
 (def reserved-wire-formats
   "Set of reserved wire encoding formats for future milestones (fail-closed if encountered)."
@@ -452,7 +452,7 @@
    for reserved or unknown wire formats."
   [msg]
   (if-not (map? msg)
-    {:ok? false :error "unsupported-wire-format" :wire-format nil :supported-formats ["fressian-v1" "legacy-nippy"]}
+    {:ok? false :error "unsupported-wire-format" :wire-format nil :supported-formats ["fressian-v1"]}
     (let [has-fmt? (or (contains? msg :wire-format)
                        (contains? msg "wire_format")
                        (contains? msg "wire-format"))
@@ -473,7 +473,7 @@
         {:ok? false
          :error "unsupported-wire-format"
          :wire-format raw-fmt
-         :supported-formats ["fressian-v1" "legacy-nippy"]}))))
+         :supported-formats ["fressian-v1"]}))))
 
 (defn- wrap-agent-event
   ([event pubkey privkey]
@@ -6372,7 +6372,7 @@
                      "unsupported_dropped" (get-in state [:wire-version-diagnostics :unsupported-dropped] 0)
                      "last_unsupported_version" (get-in state [:wire-version-diagnostics :last-unsupported-version])
                      "wire_format" current-wire-format
-                     "supported_formats" ["fressian-v1" "legacy-nippy"]
+                     "supported_formats" ["fressian-v1"]
                      "unsupported_format_dropped" (get-in state [:wire-version-diagnostics :unsupported-format-dropped] 0)
                      "last_unsupported_format" (get-in state [:wire-version-diagnostics :last-unsupported-format])}
          eff-rctx (merge {:runtime #?(:clj :jvm :cljs :nodejs)
@@ -12967,7 +12967,7 @@
                      diag-event {"event" "wire-format-rejected"
                                  "error" err-msg
                                  "wire_format" unsupported-fmt
-                                 "supported_formats" ["fressian-v1" "legacy-nippy"]}]
+                                 "supported_formats" ["fressian-v1"]}]
                  {:state new-state
                   :response {"ok" false "error" err-msg "wire_format" unsupported-fmt}
                   :net-envelopes []
