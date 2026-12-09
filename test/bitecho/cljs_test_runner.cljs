@@ -5,6 +5,7 @@
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
+            [bitecho.core.bip043-test]
             [bitecho.core.data-test]
             [bitecho.core.protocol-test]
             [bitecho.core.protocol.relay-test]
@@ -103,6 +104,7 @@
              'bitecho.wire-negotiation-test
              'bitecho.fractal-federation-test
              'bitecho.core.anchoring-test
+             'bitecho.core.bip043-test
              'bitecho.core.data-test
              'bitecho.core.protocol-test
              'bitecho.core.protocol.relay-test
