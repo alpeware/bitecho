@@ -157,7 +157,7 @@
            sig-bytes (to-bytes (:signature ack))
            verify-data (fn [data]
                          (try
-                           (boolean (crypto/verify-with-fallback pub-bytes data sig-bytes))
+                           (boolean (crypto/verify-canonical pub-bytes data sig-bytes))
                            (catch #?(:clj Exception :cljs :default) _ false)))]
        (boolean
         (or (verify-data (ack-payload-data ack))
@@ -279,7 +279,7 @@
                        :wire-format wire-fmt
                        :coordinator-pubkey (str coord-pub)}
               payload (subnet-advertisement-payload base-ad)
-              valid? (crypto/verify-with-fallback (str coord-pub) payload sig)]
+              valid? (crypto/verify-canonical (str coord-pub) payload sig)]
           (if valid?
             {:ok? true :advertisement (assoc base-ad :signature sig)}
             {:ok? false :error "invalid-signature"}))))))

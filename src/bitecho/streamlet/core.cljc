@@ -57,9 +57,9 @@
               (valid-hex-string? (:signature block))
               (bytes? proposer-pubkey-bytes))
      (try
-       (crypto/verify-with-fallback proposer-pubkey-bytes
-                                    [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
-                                    (hex->bytes (:signature block)))
+       (crypto/verify-canonical proposer-pubkey-bytes
+                                [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
+                                (hex->bytes (:signature block)))
        (catch #?(:clj Exception :cljs :default) _ false)))))
 
 (defn verify-vote-signature
@@ -79,7 +79,7 @@
            (let [sig-bytes (hex->bytes (:voter-signature vote))
                  msg-bytes (fressian/utf8->bytes (:block-hash vote))]
              (or (crypto/verify pk-bytes msg-bytes sig-bytes)
-                 (crypto/verify-with-fallback pk-bytes (:block-hash vote) sig-bytes)))
+                 (crypto/verify-canonical pk-bytes (:block-hash vote) sig-bytes)))
            (catch #?(:clj Exception :cljs :default) _ false)))))))
 
 (defn hash-block

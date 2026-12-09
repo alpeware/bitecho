@@ -259,7 +259,7 @@
             payload [(:epoch signed-log) peer-hex sorted-ids]
             pub-bytes (to-bytes peer-hex)
             sig-bytes (to-bytes (:signature signed-log))]
-        (boolean (crypto/verify-with-fallback pub-bytes payload sig-bytes)))
+        (boolean (crypto/verify-canonical pub-bytes payload sig-bytes)))
       false)
     (catch #?(:clj Exception :cljs :default) _
       false)))

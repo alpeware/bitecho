@@ -134,7 +134,7 @@
           (some? pk)
           (string? sig)
           (try
-            (crypto/verify-with-fallback
+            (crypto/verify-canonical
              (basalt/hex->bytes pk)
              payload
              (basalt/hex->bytes sig))

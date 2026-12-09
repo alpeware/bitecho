@@ -922,7 +922,7 @@
       false)))
 
 ;; =============================================================================
-;; Canonical Signing Bytes & N/N-1 Verification Fallback (Standing Constraint 4)
+;; Canonical Signing Bytes & Strict Canonical Verification (BIP-046 W1b)
 ;; =============================================================================
 
 (defn canonical-signing-bytes
@@ -930,36 +930,17 @@
   [payload]
   (fressian/canonical-signing-bytes payload))
 
-(defn legacy-pr-str-signing-bytes
-  "Encodes payload using (pr-str payload) as UTF-8 bytes (v1 legacy format)."
-  [payload]
-  (fressian/legacy-pr-str-signing-bytes payload))
-
 (defn sign-canonical
   "Signs canonical Fressian bytes (v2 format) using Ed25519 private key."
   [private-key payload]
   (let [b (canonical-signing-bytes payload)]
     (sign private-key b)))
 
-(def ^:dynamic *allow-legacy-v1-signing-fallback*
-  "Controls whether verify-with-fallback accepts v1 pr-str signatures during N/N-1 rolling upgrades.
-   Sunset in Milestone 10; defaults to false. Set to true for explicit opt-in."
-  false)
-
-(defn verify-with-fallback
-  "Verifies signature against v2 canonical Fressian signing bytes first.
-   If false, falls back to v1 legacy (pr-str) signing bytes when allowed.
-   Enforces Standing Constraint 4: N/N-1 rolling upgrade compatibility without breaking in-flight signatures."
-  ([public-key payload signature]
-   (verify-with-fallback public-key payload signature {:allow-v1-fallback? *allow-legacy-v1-signing-fallback*}))
-  ([public-key payload signature opts]
-   (let [v2-bytes (canonical-signing-bytes payload)]
-     (if (verify public-key v2-bytes signature)
-       true
-       (if (get opts :allow-v1-fallback? *allow-legacy-v1-signing-fallback*)
-         (let [v1-bytes (legacy-pr-str-signing-bytes payload)]
-           (boolean (verify public-key v1-bytes signature)))
-         false)))))
+(defn verify-canonical
+  "Verifies Ed25519 signature strictly against canonical Fressian signing bytes (v2 format).
+   Legacy v1 `pr-str` fallback was retired in BIP-046 W1b."
+  [public-key payload signature]
+  (boolean (verify public-key (canonical-signing-bytes payload) signature)))
 
 ;; =============================================================================
 ;; Shell-Boundary Crypto Protocol (Decision A(i))
@@ -1404,7 +1385,7 @@
                         (try
                           (if (fressian/bytes? payload)
                             (verify sender payload sig)
-                            (verify-with-fallback sender payload sig))
+                            (verify-canonical sender payload sig))
                           (catch #?(:clj Exception :cljs :default) _ false))))]
     (if verified?
       (assoc clean-env :crypto/verified? true :crypto/verification-status :ok)

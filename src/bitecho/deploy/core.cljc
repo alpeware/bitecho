@@ -134,7 +134,7 @@
                        (or (= 64 (count signer)) (= 88 (count signer)))
                        (re-matches #"^[0-9a-fA-F]+$" signer))
                   (try
-                    (crypto/verify-with-fallback
+                    (crypto/verify-canonical
                      (basalt/hex->bytes signer)
                      canon-vec
                      (basalt/hex->bytes sig))
@@ -337,7 +337,7 @@
                                (string? sig)
                                (not (str/blank? sig)))
                       (try
-                        (crypto/verify-with-fallback
+                        (crypto/verify-canonical
                          (basalt/hex->bytes author)
                          (canonical-config-pointer-signing-payload canon)
                          (basalt/hex->bytes sig))
@@ -541,7 +541,7 @@
                  (when (and norm-target norm-bip norm-auth
                             (string? pointer-sig) (not (str/blank? pointer-sig)))
                    (try
-                     (crypto/verify-with-fallback
+                     (crypto/verify-canonical
                       (basalt/hex->bytes norm-auth)
                       (canonical-code-pointer-signing-payload
                        {:target-cid norm-target
@@ -1215,7 +1215,7 @@
            (let [norm-pk (normalize-hex pk)]
              (if (and (contains? trusted norm-pk)
                       (try
-                        (crypto/verify-with-fallback
+                        (crypto/verify-canonical
                          (basalt/hex->bytes norm-pk)
                          payload
                          (basalt/hex->bytes sig))
@@ -1294,7 +1294,7 @@
            (let [norm-pk (normalize-hex pk)]
              (if (and (or (empty? trusted) (contains? trusted norm-pk))
                       (try
-                        (crypto/verify-with-fallback
+                        (crypto/verify-canonical
                          (basalt/hex->bytes norm-pk)
                          payload
                          (basalt/hex->bytes sig))

@@ -12724,7 +12724,7 @@
                                                    (assoc body :weight (double (:weight body))))))]
                           (and sender-bytes sig-bytes
                                (some (fn [b]
-                                       (crypto/verify-with-fallback
+                                       (crypto/verify-canonical
                                         sender-bytes
                                         (canonical-governance-replicate-payload subnet op sender ep b)
                                         sig-bytes))
@@ -12851,7 +12851,7 @@
                                                              :cljs (js/Uint8Array. (clj->js sig-raw)))
                                           :else nil)]
                           (and sender-bytes sig-bytes
-                               (crypto/verify-with-fallback sender-bytes unsigned-tf sig-bytes)))
+                               (crypto/verify-canonical sender-bytes unsigned-tf sig-bytes)))
                         (catch #?(:clj Exception :cljs :default) _ false))))]
     (cond
       replay?
@@ -13431,7 +13431,7 @@
 
             :else
             (let [payload (canonical-bootstrap-payload desc)
-                  valid? (crypto/verify-with-fallback expected-pub payload sig)]
+                  valid? (crypto/verify-canonical expected-pub payload sig)]
               (if valid?
                 {:ok? true :valid? true :descriptor desc}
                 {:ok? false :valid? false :error "invalid-authority-signature"})))))

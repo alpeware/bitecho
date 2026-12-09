@@ -241,7 +241,7 @@
                                   (= att-seq (long (or (:vault-seq norm-env) -2)))
                                   (<= 0 score-bps 10000)
                                   (string? sig)
-                                  (crypto/verify-with-fallback pk (fressian/encode-canonical tuple) sig))))
+                                  (crypto/verify-canonical pk (fressian/encode-canonical tuple) sig))))
                           (catch #?(:clj Throwable :cljs :default) _ false)))
         safe-range (fn [& args]
                      (let [n (case (count args)

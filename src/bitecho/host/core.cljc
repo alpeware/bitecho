@@ -169,7 +169,7 @@
         sig-ok? (boolean
                  (when (and (some? signer) (some? sig))
                    (try
-                     (crypto/verify-with-fallback
+                     (crypto/verify-canonical
                       (basalt/hex->bytes signer)
                       (canonical-binpkg-signing-payload pkg-meta)
                       (basalt/hex->bytes sig))

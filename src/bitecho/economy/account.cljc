@@ -64,7 +64,7 @@
                        #?(:clj (byte-array (map byte (:signature transfer)))
                           :cljs (js/Uint8Array. (clj->js (:signature transfer))))
                        (:signature transfer))
-           valid-signature? (crypto/verify-with-fallback sender-bytes unsigned-transfer sig-bytes)]
+           valid-signature? (crypto/verify-canonical sender-bytes unsigned-transfer sig-bytes)]
 
        (and valid-network-uri? valid-seq? valid-deps? valid-balance? (boolean valid-signature?)))
      (catch #?(:clj Exception :cljs :default) _

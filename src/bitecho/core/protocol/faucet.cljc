@@ -177,7 +177,7 @@
 
 (defn verify-cose-assertion-sig
   "BIP-031 §3.1: Verifies a FIDO2 hardware assertion signature dispatched by parsed COSE key type:
-   - `:ed25519`: Ed25519 via `crypto/verify-with-fallback`
+   - `:ed25519`: Ed25519 via `crypto/verify-canonical`
    - `:ec2-p256`: real `SHA256withECDSA` (JVM) / `node:crypto` `verify(\"sha256\", ...)` (Node CLJS)
    Fails closed (`false`) for unsupported key types or malformed signatures."
   [key-type spki-hex assertion-tuple sig-hex]
@@ -185,7 +185,7 @@
     false
     (case key-type
       :ed25519
-      (boolean (crypto/verify-with-fallback spki-hex assertion-tuple sig-hex))
+      (boolean (crypto/verify-canonical spki-hex assertion-tuple sig-hex))
 
       :ec2-p256
       (try
@@ -897,7 +897,7 @@
 
               (and (not blinded?)
                    (or (nil? cl-spki) (not (string? pop-sig))
-                       (not (crypto/verify-with-fallback cl-spki pop-tuple pop-sig))))
+                       (not (crypto/verify-canonical cl-spki pop-tuple pop-sig))))
               {:ok? false :error :faucet-claimant-pop-invalid :reason "invalid-claimant-pop-signature"}
 
               :else
@@ -1198,7 +1198,7 @@
 
       (or (nil? issuer)
           (and expected-issuer (not= issuer expected-issuer))
-          (not (crypto/verify-with-fallback issuer tuple (:issuer-sig voucher))))
+          (not (crypto/verify-canonical issuer tuple (:issuer-sig voucher))))
       {:ok? false :error :invalid-voucher-signature :state (update-in state [:diagnostics :invalid-voucher-signature] (fnil inc 0))
        :effects [{:effect :diagnose :reason :invalid-voucher-signature}]}
 
@@ -1476,7 +1476,7 @@
 
        (or (not (string? pop-sig))
            (str/blank? pop-sig)
-           (not (crypto/verify-with-fallback
+           (not (crypto/verify-canonical
                  holder-pk
                  (holder-spend-dac-pop-tuple net-uri nonce holder-pk)
                  pop-sig)))

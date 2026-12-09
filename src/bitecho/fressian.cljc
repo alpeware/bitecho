@@ -239,15 +239,6 @@
     payload
     (encode-canonical (strip-untrusted-crypto-tags payload))))
 
-(defn legacy-pr-str-signing-bytes
-  "Encodes payload using (pr-str payload) as UTF-8 bytes (v1 legacy format).
-   If payload is already a raw byte array, returns it directly.
-   Always recursively strips untrusted shell-boundary crypto tags before encoding."
-  [payload]
-  (if (bytes? payload)
-    payload
-    (utf8->bytes (pr-str (strip-untrusted-crypto-tags payload)))))
-
 ;; =============================================================================
 ;; Wire Normalization & Layered LZ4 (`BTEC`) Wire Codec
 ;; =============================================================================

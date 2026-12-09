@@ -351,7 +351,7 @@
   (try
     (and (string? pubkey-hex) (not (str/blank? pubkey-hex))
          (string? sig-hex) (not (str/blank? sig-hex))
-         (crypto/verify-with-fallback
+         (crypto/verify-canonical
           (basalt/hex->bytes pubkey-hex)
           payload
           (basalt/hex->bytes sig-hex)))

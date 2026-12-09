@@ -564,7 +564,7 @@
                                       (= (:sender transfer-map) agent-pub-hex)
                                       (some? tx-sig-bytes)
                                       (some? unsigned-tx)
-                                      (crypto/verify-with-fallback agent-pub-bytes unsigned-tx tx-sig-bytes))
+                                      (crypto/verify-canonical agent-pub-bytes unsigned-tx tx-sig-bytes))
                              (-> base-event
                                  (dissoc :sender :sender-pubkey-bytes :rng)
                                  (assoc :sender agent-pub-hex

@@ -243,7 +243,7 @@
                                    (contains? allowed-set spki)
                                    (not (advisory-twin? twin-set spki))
                                    (string? sig)
-                                   (crypto/verify-with-fallback spki tuple sig))
+                                   (crypto/verify-canonical spki tuple sig))
                           spki)))
                     (or sigs {}))]
     (count (distinct valid))))
@@ -352,7 +352,7 @@
          all-pops-valid? (every? (fn [pk]
                                    (let [sig (get pop-sigs pk)
                                          pt (incoming-pop-signing-tuple desc pk)]
-                                     (and (string? sig) (crypto/verify-with-fallback pk pt sig))))
+                                     (and (string? sig) (crypto/verify-canonical pk pt sig))))
                                  newly-added-pks)
          has-twin-owner? (some #(advisory-twin? twin-set %) pks)]
      (cond
@@ -510,7 +510,7 @@
                                               tuple (consent-ballot-signing-tuple proposal-cid pk vote)]
                                           (not (and (string? sig)
                                                     (not (str/blank? sig))
-                                                    (crypto/verify-with-fallback pk tuple sig)))))
+                                                    (crypto/verify-canonical pk tuple sig)))))
                                       ballots))
         non-twin-consents (count (filter (fn [[pk v]]
                                            (and (= :consent (vote-of v)) (not (advisory-twin? twin-set pk))))
@@ -864,8 +864,8 @@
           (integer? ep)
           (some? m1) (some? m2) (not= m1 m2)
           (string? s1) (string? s2)
-          (crypto/verify-with-fallback pk m1 s1)
-          (crypto/verify-with-fallback pk m2 s2)))))
+          (crypto/verify-canonical pk m1 s1)
+          (crypto/verify-canonical pk m2 s2)))))
 
 (def min-validator-activation-lead-epochs
   "Minimum activation lead time in epochs for normal scheduled validator-set rotations
@@ -1110,7 +1110,7 @@
                                                  (let [spki (normalize-spki-pubkey pk)]
                                                    (when (and spki
                                                               (contains? comm spki)
-                                                              (crypto/verify-with-fallback spki ["streamlet-vote" (:epoch b) (:block-hash b)] sig))
+                                                              (crypto/verify-canonical spki ["streamlet-vote" (:epoch b) (:block-hash b)] sig))
                                                      spki)))
                                                votes)]
                              (>= (count (distinct valid-v)) th))

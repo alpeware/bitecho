@@ -96,7 +96,7 @@
               (let [sender-bytes (to-bytes sender)
                     sig-bytes (to-bytes sig)
                     target-payload (or payload {:type expected-type :message-id mid})]
-                (boolean (crypto/verify-with-fallback sender-bytes target-payload sig-bytes))))
+                (boolean (crypto/verify-canonical sender-bytes target-payload sig-bytes))))
 
          require-signed?
          false

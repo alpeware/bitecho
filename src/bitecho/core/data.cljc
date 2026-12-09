@@ -1075,7 +1075,7 @@
                                       (when (and spki
                                                  (contains? allowed spki)
                                                  (string? sig)
-                                                 (crypto/verify-with-fallback spki tuple sig))
+                                                 (crypto/verify-canonical spki tuple sig))
                                         spki)))
                                   sigs)
               incoming-pks (or (:incoming-pubkeys acl-res) #{})
@@ -1088,7 +1088,7 @@
                                                path
                                                (long (:pointer/seq pointer 0))
                                                spki]]
-                                       (and spki (string? sig) (crypto/verify-with-fallback spki pt sig))))
+                                       (and spki (string? sig) (crypto/verify-canonical spki pt sig))))
                                    incoming-pks)]
           (cond
             (< threshold 1)
@@ -1119,11 +1119,11 @@
             (or (nil? agent-pub) (str/blank? (str pop-sig)) (nil? target))
             {:ok? false :error :malformed-pop-proof}
 
-            (not (crypto/verify-with-fallback agent-pub tuple pop-sig))
+            (not (crypto/verify-canonical agent-pub tuple pop-sig))
             {:ok? false :error :invalid-pop-signature}
 
             (and prev-pub (not (and (string? rot-sig)
-                                    (crypto/verify-with-fallback prev-pub tuple rot-sig))))
+                                    (crypto/verify-canonical prev-pub tuple rot-sig))))
             {:ok? false :error :invalid-rotation-signature}
 
             :else
@@ -1143,7 +1143,7 @@
                                       (when (and npk
                                                  (contains? allowed npk)
                                                  (string? sig)
-                                                 (crypto/verify-with-fallback npk tuple sig))
+                                                 (crypto/verify-canonical npk tuple sig))
                                         npk)))
                                   sigs)]
           (if (>= (count (distinct valid-signers)) threshold)
@@ -1403,7 +1403,7 @@
                          payload (canonical-pointer-signing-payload canon)
                          auth (:pointer/authority canon)
                          sig (:pointer/sig pointer)]
-                     (if-not (crypto/verify-with-fallback auth payload sig)
+                     (if-not (crypto/verify-canonical auth payload sig)
                        {:ok? false :error :invalid-pointer-signature}
                        (let [proof-res (verify-pointer-proof canon acl-res ctx)]
                          (if-not (:ok? proof-res)
@@ -1773,7 +1773,7 @@
            sig (:pointer/sig ptr)
            canon (canonical-pointer-map ptr)
            payload (canonical-pointer-signing-payload canon)]
-       (if-not (and (string? auth) (string? sig) (crypto/verify-with-fallback auth payload sig))
+       (if-not (and (string? auth) (string? sig) (crypto/verify-canonical auth payload sig))
          {:ok? false :error :invalid-pointer-signature}
          (let [actual-leaf (merkle-leaf-hash ptr)
                proof-leaf (normalize-hex (:leaf-hash proof))]

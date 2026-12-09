@@ -4761,7 +4761,7 @@
                      r-nonce vpk (:finalized-epoch resp)
                      (:latest-finalized-block-hash resp) (:ledger-hash resp))
             sig-ok? (try
-                      (boolean (crypto/verify-with-fallback vpk payload sig))
+                      (boolean (crypto/verify-canonical vpk payload sig))
                       (catch #?(:clj Exception :cljs :default) _ false))]
         (if sig-ok?
           {:ok? true :response (assoc resp :validator-pubkey vpk)}

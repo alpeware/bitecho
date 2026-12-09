@@ -154,7 +154,7 @@
           payload (canonical-spend-dac-signing-payload spend-dac)]
       (boolean
        (try
-         (crypto/verify-with-fallback
+         (crypto/verify-canonical
           (basalt/hex->bytes issuer)
           payload
           (basalt/hex->bytes sig))
@@ -209,7 +209,7 @@
           (string? sig)
           (not (str/blank? sig))
           (try
-            (crypto/verify-with-fallback
+            (crypto/verify-canonical
              (basalt/hex->bytes holder)
              payload
              (basalt/hex->bytes sig))
@@ -370,7 +370,7 @@
           (some? norm-issuer)
           (string? sig)
           (try
-            (crypto/verify-with-fallback
+            (crypto/verify-canonical
              (basalt/hex->bytes norm-issuer)
              payload
              (basalt/hex->bytes sig))

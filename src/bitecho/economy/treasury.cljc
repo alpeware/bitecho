@@ -395,7 +395,7 @@
                        :else #?(:clj (byte-array (map byte sig))
                                 :cljs (js/Uint8Array. (clj->js sig))))
            sorted-allocs (into (sorted-map) allocations)]
-       (boolean (crypto/verify-with-fallback pub-bytes [epoch sorted-allocs] sig-bytes)))
+       (boolean (crypto/verify-canonical pub-bytes [epoch sorted-allocs] sig-bytes)))
      (catch #?(:clj Exception :cljs :default) _
        false)))
   ([expected-pub sig epoch allocations mint-dust]
@@ -407,7 +407,7 @@
                        :else #?(:clj (byte-array (map byte sig))
                                 :cljs (js/Uint8Array. (clj->js sig))))
            sorted-allocs (into (sorted-map) allocations)]
-       (boolean (crypto/verify-with-fallback pub-bytes [epoch sorted-allocs mint-dust] sig-bytes)))
+       (boolean (crypto/verify-canonical pub-bytes [epoch sorted-allocs mint-dust] sig-bytes)))
      (catch #?(:clj Exception :cljs :default) _
        false))))
 

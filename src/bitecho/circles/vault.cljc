@@ -195,7 +195,7 @@
                                    (contains? allowed-set spki)
                                    (not (circle/advisory-twin? twin-set spki))
                                    (string? sig)
-                                   (crypto/verify-with-fallback spki tuple sig))
+                                   (crypto/verify-canonical spki tuple sig))
                           spki)))
                     (or sigs {}))]
     (count (distinct valid))))
@@ -231,7 +231,7 @@
                          (and (map? ms)
                               (= 1 (long (or (:threshold ms) 1)))
                               (contains? (set (circle/dedup-spki-pubkeys (:pubkeys ms))) single-pk)))]
-        (boolean (and allowed? (crypto/verify-with-fallback single-pk tuple signature))))
+        (boolean (and allowed? (crypto/verify-canonical single-pk tuple signature))))
 
       :else false)))
 
@@ -323,7 +323,7 @@
                          (not (circle/advisory-twin? twin-set norm-payer))
                          (string? signature)
                          (not (str/blank? signature))
-                         (crypto/verify-with-fallback norm-payer tuple signature))
+                         (crypto/verify-canonical norm-payer tuple signature))
             ledger-k (lookup-ledger-key (:ledger state) payer norm-payer)
             payer-bal (if ledger-k (long (or (get-in state [:ledger ledger-k :balance]) 0)) 0)]
         (cond
@@ -458,7 +458,7 @@
                                           :metric-id (:metric-id att)
                                           :score-bps (long score-bps)}
                       bytes-primary (sla-attestation-bytes params-with-metric)
-                      sig-ok? (boolean (crypto/verify-with-fallback norm-pk bytes-primary sig))]
+                      sig-ok? (boolean (crypto/verify-canonical norm-pk bytes-primary sig))]
                   (if-not sig-ok?
                     {:ok? false :error :invalid-oracle-signature :detail {:oracle-pubkey norm-pk}}
                     (recur (rest rem-entries)
@@ -714,7 +714,7 @@
           (circle/advisory-twin? twin-set holder-pk)
           (not (string? signature))
           (str/blank? signature)
-          (not (crypto/verify-with-fallback holder-pk tuple signature)))
+          (not (crypto/verify-canonical holder-pk tuple signature)))
       (diag-fail state :unauthorized-dac-spend {:dac-id dac-id :vault-id (:vault-id dac)})
       :else
       (let [already-spent (long (get-in dac [:epoch-spent ep] 0))
