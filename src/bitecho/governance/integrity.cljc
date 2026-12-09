@@ -235,6 +235,11 @@
       :stale-references stale-hits
       :diagnostics diags})))
 
+(defn parse-bip-index-rows
+  "RED stub pending parser-backed docs/bips/INDEX.md table parser (MAINT-PARSER-BIPS-INVENTORY)."
+  [_index-md]
+  [])
+
 (defn check-bip-index-coverage
   "Verifies that `index-md` (`docs/bips/INDEX.md`) references every committed BIP filename
    and its exact 64-char SHA-256 CID (S-D41-3 / P-DOCS-3)."

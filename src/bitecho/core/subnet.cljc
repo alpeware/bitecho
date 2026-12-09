@@ -1324,28 +1324,30 @@
 
 (defn verify-dac-pointer
   "Verifies a `\"dac/<agent>\"` `Pointer` + `Blob` against `expected-anchor-pubkey` and `current-epoch`."
-  [pointer blob expected-anchor-pubkey current-epoch]
-  (let [norm-anchor (normalize-hex expected-anchor-pubkey)
-        put-res (data/put-blob (data/init-blob-store) blob)
-        ctx {:subnet (:pointer/subnet pointer)
-             :path-acl [{:pattern "dac/*" :principal {:type :pubkey :pubkey norm-anchor}}]}]
-    (cond
-      (not (:ok? put-res))
-      {:ok? false :error :blob-cid-mismatch}
+  ([pointer blob expected-anchor-pubkey current-epoch]
+   (verify-dac-pointer pointer blob expected-anchor-pubkey current-epoch nil))
+  ([pointer blob expected-anchor-pubkey current-epoch _revoked-dac-ids]
+   (let [norm-anchor (normalize-hex expected-anchor-pubkey)
+         put-res (data/put-blob (data/init-blob-store) blob)
+         ctx {:subnet (:pointer/subnet pointer)
+              :path-acl [{:pattern "dac/*" :principal {:type :pubkey :pubkey norm-anchor}}]}]
+     (cond
+       (not (:ok? put-res))
+       {:ok? false :error :blob-cid-mismatch}
 
-      (not= (:blob/cid blob) (:pointer/target pointer))
-      {:ok? false :error :pointer-target-mismatch}
+       (not= (:blob/cid blob) (:pointer/target pointer))
+       {:ok? false :error :pointer-target-mismatch}
 
-      :else
-      (let [v-ptr (data/verify-pointer pointer ctx)]
-        (if-not (:ok? v-ptr)
-          v-ptr
-          (let [dac (try (fressian/decode-wire (:blob/bytes blob))
-                         (catch #?(:clj Exception :cljs :default) _ nil))]
-            (if (and (map? dac)
-                     (verify-dac-credential dac (:agent-pubkey dac) #{norm-anchor} current-epoch))
-              {:ok? true :valid? true :dac dac :pointer (:pointer v-ptr)}
-              {:ok? false :error :invalid-dac})))))))
+       :else
+       (let [v-ptr (data/verify-pointer pointer ctx)]
+         (if-not (:ok? v-ptr)
+           v-ptr
+           (let [dac (try (fressian/decode-wire (:blob/bytes blob))
+                          (catch #?(:clj Exception :cljs :default) _ nil))]
+             (if (and (map? dac)
+                      (verify-dac-credential dac (:agent-pubkey dac) #{norm-anchor} current-epoch))
+               {:ok? true :valid? true :dac dac :pointer (:pointer v-ptr)}
+               {:ok? false :error :invalid-dac}))))))))
 
 (defn sign-home-set-pointer
   "Wraps an agent's Home-Set registration into a Canonical Fressian `Blob` + `:home-set`-proven `Pointer`

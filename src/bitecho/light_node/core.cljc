@@ -8881,6 +8881,20 @@
       :effects eff0}
      capped)))
 
+(def max-capability-list-readthrough-entries
+  "Maximum number of entries hydrated per `:capability-list` read-through."
+  32)
+
+(defn plan-capability-list-readthrough-entries
+  "RED stub pending MAINT-CAPABILITY-LIST-TRUNCATION implementation."
+  [state _subnet raw-entries]
+  (let [entries (if (sequential? raw-entries) (vec raw-entries) [])]
+    {:state state
+     :entries entries
+     :truncated? false
+     :total-entries (count entries)
+     :effects []}))
+
 (def ^:private permanent-relay-send-errors
   #{"not-found" "forbidden" "unauthorized" "bad-request"
     "invalid-envelope" "invalid-signature" "payload-too-large"

@@ -108,6 +108,7 @@
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
             [bitecho.index.tracker-test]
+            [bitecho.ledger5-maint-hygiene-test]
             [bitecho.light-node.cli-flag-inventory-test]
             [bitecho.light-node.cli-test]
             [bitecho.light-node.core-test]

@@ -807,14 +807,18 @@
              "on-chunk-res must never branch on nonexistent (:status step)")
          (is (str/includes? node-src ":mesh-chunk-dispatch-error")
              "try-dispatch-mesh-chunk-res! must emit counted Rule 5 diagnostic on handler exception")))
-     (testing "--trusted-deploy-authorities CLI flag is co-committed across cli.cljc, node_main.cljs, shell/light_node.clj, and skill/SKILL.md (Rule 6)"
-       (let [cli-src (slurp "src/bitecho/light_node/cli.cljc")
+     (testing "--trusted-deploy-authorities CLI flag is co-committed across config/flags.cljc, args.cljc, cli.cljc, node_main.cljs, shell/light_node.clj, and skill/SKILL.md (Rule 6)"
+       (let [flags-src (slurp "src/bitecho/config/flags.cljc")
+             args-src (slurp "src/bitecho/light_node/args.cljc")
+             cli-src (slurp "src/bitecho/light_node/cli.cljc")
              node-src (slurp "src/bitecho/node_main.cljs")
              jvm-src (slurp "src/bitecho/shell/light_node.clj")
              skill-src (slurp "skill/SKILL.md")]
+         (is (str/includes? flags-src ":flag \"--trusted-deploy-authorities\""))
+         (is (str/includes? args-src "\"--trusted-deploy-authorities\""))
          (is (str/includes? cli-src "\"--trusted-deploy-authorities\""))
-         (is (str/includes? node-src "\"--trusted-deploy-authorities\""))
-         (is (str/includes? jvm-src "\"--trusted-deploy-authorities\""))
+         (is (str/includes? node-src "light-args/parse-light-node-args"))
+         (is (str/includes? jvm-src "light-args/parse-light-node-args"))
          (is (str/includes? skill-src "--trusted-deploy-authorities"))))
      (testing ":443 passthrough splice-sockets! and handle-passthrough-socket! use ^js hints (no Closure :advanced mangling of .unpipe/.removeAllListeners/.writableFinished) and zero silent catches"
        (let [full-src (slurp "src/bitecho/full_node_main.cljs")]
