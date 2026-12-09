@@ -14,6 +14,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.light-node.conn :as conn]
             [bitecho.light-node.core :as light-core]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
@@ -254,3 +255,122 @@
       (is (str/includes? jvm-src "disco/build-floor-snapshot"))
       (is (str/includes? jvm-src ":disco/floor-loaded"))
       (is (str/includes? browser-src "selectBrowserTransports")))))
+
+;; =============================================================================
+;; 6. BIP-042 Stage 1 Dial-Path Wiring (plan-dial-targets + shared dialer + shells)
+;; =============================================================================
+
+(defspec ^{:doc "BIP-042 Stage 1 dial-path: plan-dial-targets prioritizes discovered transports, deduplicates fallbacks, and strictly filters :tcp/:udp on :browser with counted :diagnose."}
+  prop-bip042-plan-dial-targets-precedence-and-browser-filter 25
+  (prop/for-all
+   [seed-n gen/nat
+    runtime (gen/elements [:jvm :node :browser])]
+   (let [alice (make-kp (str "dial-plan-" seed-n))
+         now-ms 1796844000000
+         desc (make-transport-desc alice 1 now-ms (+ now-ms 3600000)
+                                   [{:kind :http-relay :endpoint "https://peer.example.org:443"}
+                                    {:kind :tcp :endpoint "tcp://192.0.2.10:5011"}
+                                    {:kind :udp :endpoint "udp://192.0.2.10:5010"}])
+         d0 (first (disco/transition-disco (disco/init-disco-state)
+                                           {:type :floor-loaded :cold? true :generation 1}))
+         [d1 _] (disco/transition-disco d0 {:type :descriptor-received
+                                            :peer-pk (:pubkey alice)
+                                            :blob (:blob desc)
+                                            :pointer (:pointer desc)
+                                            :now-ms now-ms
+                                            :seed-id :ns1})
+         [d2 _] (disco/transition-disco d1 {:type :descriptor-received
+                                            :peer-pk (:pubkey alice)
+                                            :blob (:blob desc)
+                                            :pointer (:pointer desc)
+                                            :now-ms now-ms
+                                            :seed-id :ns2})
+         fallbacks ["https://peer.example.org:443" "udp://198.51.100.2:5010" "https://fallback.example.org:443"]
+         plan (disco/plan-dial-targets d2 (:pubkey alice) runtime fallbacks)
+         targets (:targets plan)
+         effects (:effects plan)]
+     (and (vector? targets)
+          (= "https://peer.example.org:443" (first targets))
+          (= (count targets) (count (distinct targets)))
+          (if (= :browser runtime)
+            (and (every? #(not (or (str/starts-with? % "tcp://")
+                                   (str/starts-with? % "udp://")))
+                         targets)
+                 (>= (count (filter #(= :transport-filtered-for-runtime (:reason %)) effects)) 3))
+            (and (some #(= "tcp://192.0.2.10:5011" %) targets)
+                 (some #(= "udp://198.51.100.2:5010" %) targets)))))))
+
+(deftest test-bip042-dial-path-wiring-and-ingest-helper
+  (let [alice (make-kp "dial-wire-alice")
+        now-ms 1796844000000
+        desc (make-transport-desc alice 1 now-ms (+ now-ms 3600000)
+                                  [{:kind :http-relay :endpoint "https://discovered.bitecho.org:443"}])
+        ev1 (disco/ingest-capability-pointer-response
+             {:peer-pk (:pubkey alice) :pointer (:pointer desc) :blob (:blob desc)
+              :now-ms now-ms :seed-id :ns1})
+        ev2 (disco/ingest-capability-pointer-response
+             {:peer-pk (:pubkey alice) :pointer (:pointer desc) :blob (:blob desc)
+              :now-ms now-ms :seed-id :ns2})
+        c0 (conn/init-conn-state)
+        [c1 _] (conn/transition-conn c0 {:type :disco/floor-loaded :cold? true :generation 1})
+        [c2 _] (conn/transition-conn c1 ev1)
+        [c3 _] (conn/transition-conn c2 ev2)
+        plan (disco/plan-dial-targets (:disco c3) (:pubkey alice) :jvm ["https://fallback.bitecho.org:443"])]
+    (is (= :disco/descriptor-received (:type ev1)))
+    (is (= ["https://discovered.bitecho.org:443" "https://fallback.bitecho.org:443"] (:targets plan)))
+    (is (= 1 (:discovered-count plan)))
+    ;; Shared dial-p2p-peer! invokes :plan-dial-targets and dials discovered target first
+    (let [dialed (atom [])
+          st-atom (atom {:pubkey (:pubkey alice) :sessions {}})
+          p2p-atom (atom {})
+          ing-atom (atom {})]
+      (ln-shared/dial-p2p-peer!
+       st-atom p2p-atom ing-atom nil (:privkey alice) (fn [_] nil)
+       {:peer (:pubkey alice)
+        :session-id "sess-bip042-wire"
+        :remote-candidates ["https://fallback.bitecho.org:443"]}
+       nil
+       {:resolve-proxy-url (constantly nil)
+        :after-mdns-delay! (fn [_ f] (f))
+        :plan-dial-targets (fn [pk cands]
+                             (disco/plan-dial-targets (:disco c3) pk :jvm cands))
+        :dial-https-leg! (fn [cand _ctx on-res]
+                           (swap! dialed conj (:url cand))
+                           (on-res true))
+        :dial-datachannel-leg! (fn [_ _ on-res] (on-res false))})
+      (is (= ["https://discovered.bitecho.org:443"] @dialed)
+          "Shared dial-p2p-peer! must dial BIP-042 discovered transport before fallback"))
+    ;; L1: :plan-dial-targets exception emits counted :dial-plan-failed :diagnose (never silent)
+    (let [emitted (atom [])
+          st-atom (atom {:pubkey (:pubkey alice) :sessions {}})
+          p2p-atom (atom {})
+          ing-atom (atom {})]
+      (ln-shared/dial-p2p-peer!
+       st-atom p2p-atom ing-atom nil (:privkey alice) #(swap! emitted conj %)
+       {:peer (:pubkey alice)
+        :session-id "sess-bip042-err"
+        :remote-candidates ["https://fallback.bitecho.org:443"]}
+       nil
+       {:resolve-proxy-url (constantly nil)
+        :after-mdns-delay! (fn [_ f] (f))
+        :plan-dial-targets (fn [_ _] (throw (ex-info "boom" {})))
+        :dial-https-leg! (fn [_ _ on-res] (on-res true))
+        :dial-datachannel-leg! (fn [_ _ on-res] (on-res false))})
+      (is (= 1 (get-in @st-atom [:diagnostics :dial-plan-failed])))
+      (is (some #(= "dial-plan-failed" (:reason %)) @emitted)))
+    ;; Source-level wiring verification across shared + JVM + Node + Browser shells (M1, M2, L1, L2)
+    (let [shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")
+          jvm-src (slurp "src/bitecho/shell/light_node.clj")
+          node-src (slurp "src/bitecho/node_main.cljs")
+          browser-src (slurp "src/bitecho/browser_main.cljs")]
+      (is (str/includes? shared-src ":plan-dial-targets"))
+      (is (str/includes? shared-src ":dial-plan-failed"))
+      (is (str/includes? jvm-src "disco/plan-dial-targets"))
+      (is (str/includes? jvm-src "fetch-transport-descriptors-from-relays!"))
+      (is (str/includes? jvm-src "discover-peer-transports!"))
+      (is (str/includes? node-src "disco/plan-dial-targets"))
+      (is (str/includes? node-src "fetch-and-discover-peer-transports!"))
+      (is (str/includes? node-src "discover-peer-transports!"))
+      (is (str/includes? browser-src "disco/select-transports"))
+      (is (str/includes? browser-src "planBrowserDialTargets"))
+      (is (str/includes? browser-src "disco/plan-dial-targets")))))
