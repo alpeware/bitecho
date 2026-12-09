@@ -3596,6 +3596,23 @@
      {:emit! (fn [p] (emit-json-line! out-writer p))
       :emit-raw! (fn [s] (.println out-writer s))
       :finish! (fn [r _code] r)
+      :write-utf8! (fn [path content]
+                     (try
+                       (let [f (io/file path)
+                             tmp (io/file (str path ".tmp." (System/nanoTime)))]
+                         (spit tmp content)
+                         (try
+                           (Files/move (.toPath tmp) (.toPath f)
+                                       (into-array java.nio.file.CopyOption
+                                                   [StandardCopyOption/REPLACE_EXISTING
+                                                    StandardCopyOption/ATOMIC_MOVE]))
+                           (catch Exception _
+                             (Files/move (.toPath tmp) (.toPath f)
+                                         (into-array java.nio.file.CopyOption
+                                                     [StandardCopyOption/REPLACE_EXISTING]))))
+                         {:ok? true})
+                       (catch Exception e
+                         {:ok? false :error (.getMessage e)})))
       :control-exists? (fn [sd] (.exists (io/file sd "control.json")))
       :read-control-json (fn [sd]
                            (try (json/read-str (slurp (io/file sd "control.json")))

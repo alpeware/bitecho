@@ -133,7 +133,23 @@
           (and (contains? #{"import" "import-envelope"} cmd)
                (nil? (extract-flag-value args "--hex" nil))
                file-arg)
-          (assoc "hex" (or (read-str file-arg) "")))]
+          (assoc "hex" (or (read-str file-arg) ""))
+
+          (and (= cmd "import-state")
+               (nil? (get raw-map "state_hex"))
+               (exists? (or (get raw-map "in") file-arg)))
+          (into (let [in-path (or (get raw-map "in") file-arg)
+                      raw-content (str/trim (str (or (read-str in-path) "")))
+                      parsed-in (when (and parse-json (str/starts-with? raw-content "{"))
+                                  (parse-json raw-content))
+                      extracted-hex (if (map? parsed-in)
+                                      (or (get parsed-in "state_hex") (get parsed-in :state_hex))
+                                      (when-not (str/blank? raw-content) raw-content))
+                      extracted-sha (when (and (map? parsed-in) (nil? (get raw-map "sha256")))
+                                      (or (get parsed-in "sha256") (get parsed-in :sha256)))]
+                  (cond-> {}
+                    (string? extracted-hex) (assoc "state_hex" extracted-hex)
+                    (string? extracted-sha) (assoc "sha256" extracted-sha)))))]
     (if (map? json-args)
       (merge base-map json-args {"cmd" (get base-map "cmd")})
       base-map)))

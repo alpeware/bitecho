@@ -5524,6 +5524,26 @@
                   (.unlinkSync node-fs ctrl-file))
                 (catch :default _ nil)))}))
 
+(defn- exit-after-stdout-drain!
+  "MATRIX-V3-21: Drains buffered non-blocking `process.stdout` pipe output (> 64 KiB)
+   before terminating the Node.js CLI process."
+  [code]
+  (let [stdout (.-stdout js/process)]
+    (set! (.-exitCode js/process) code)
+    (if (and stdout (fn? (.-write stdout)))
+      (.write stdout "" (fn [] (.exit js/process code)))
+      (.exit js/process code))))
+
+(defn- write-utf8-atomic!
+  [path content]
+  (try
+    (let [tmp-path (str path ".tmp." (.-pid js/process) "." (js/Date.now))]
+      (.writeFileSync node-fs tmp-path content "utf8")
+      (.renameSync node-fs tmp-path path)
+      {:ok? true})
+    (catch :default e
+      {:ok? false :error (.-message e)})))
+
 (defn run-ctl!
   "Executes a CLI command against a running light-node daemon via loopback control socket on Node.js.
    BIP-039 Wave B (Lumen L4): supports `--cmd-file <json>` without a positional subverb."
@@ -5541,7 +5561,8 @@
      eff-opts
      {:emit! (fn [p] (emit-json-line! p))
       :emit-raw! (fn [s] (println s))
-      :finish! (fn [_r code] (.exit js/process code))
+      :finish! (fn [_r code] (exit-after-stdout-drain! code))
+      :write-utf8! write-utf8-atomic!
       :control-exists? (fn [sd] (.existsSync node-fs (.join node-path sd "control.json")))
       :read-control-json (fn [sd]
                            (try (parse-json-safe (.readFileSync node-fs (.join node-path sd "control.json") "utf8"))

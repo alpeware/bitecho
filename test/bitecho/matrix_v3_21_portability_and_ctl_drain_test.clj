@@ -4,14 +4,14 @@
    2. `run-ctl!` atomic `--out` write with concise summary & fail-closed error on write failure (Rule 5).
    3. `args/build-one-shot-cmd-map` `--in` file hydration (JSON export & raw hex, explicit `--sha256` override).
    4. `node_main.cljs` `run-ctl!` stdout drain before process exit (no 64 KiB pipe truncation)."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [bitecho.light-node.args :as args]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]
-            [clojure.string :as str]
-            [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.args :as args]
-            [bitecho.shell.light-node-shared :as ln-shared]))
+            [clojure.test.check.properties :as prop]))
 
 (def ^:private gen-path-slug
   (gen/fmap #(str "/tmp/bitecho-m21-" % ".json")

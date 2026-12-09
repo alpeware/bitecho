@@ -286,7 +286,7 @@
    "--spend-dac" "--dacs" "--spend-dacs" "--vault" "--vault-id" "--max-per-epoch-bps"
    "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
    "--pointer-file" "--blob-file" "--anchor-file" "--mode"
-   "--state-hex" "--sha256"
+   "--state-hex" "--sha256" "--in"
    "--faucet-url" "--invite-code"])
 
 ;; =============================================================================
@@ -1226,15 +1226,20 @@
           hn (assoc "home_node" hn)))
 
       "export-state"
-      {"cmd" "export-state"}
+      (let [out-file (extract-flag-value clean-tokens "--out" nil)]
+        (cond-> {"cmd" "export-state"}
+          out-file (assoc "out" out-file)))
 
       "import-state"
       (let [hex (extract-flag-value clean-tokens "--state-hex" nil)
             sha (extract-flag-value clean-tokens "--sha256" nil)
+            in-file (or (extract-flag-value clean-tokens "--in" nil)
+                        (extract-flag-value clean-tokens "--file" nil))
             m {"cmd" "import-state"}]
         (cond-> m
           hex (assoc "state_hex" hex)
-          sha (assoc "sha256" sha)))
+          sha (assoc "sha256" sha)
+          in-file (assoc "in" in-file)))
 
       "faucet-claim"
       (let [furl (extract-flag-value clean-tokens "--faucet-url" nil)

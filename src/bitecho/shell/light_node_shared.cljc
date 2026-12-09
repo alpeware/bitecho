@@ -1329,6 +1329,8 @@
         (+ 5000 (long (or (get cmd-map "timeout_ms") (get cmd-map "timeout-ms") 30000))))
       (contains? #{"put" "artifact-put"} subverb)
       60000
+      (contains? #{"export-state" "import-state"} subverb)
+      30000
       :else
       10000)))
 
@@ -1365,11 +1367,36 @@
                    (emit! err)
                    (finish! err 1))
                  (if (= status 200)
-                   (let [parsed ((:parse-json-or-raw io) body)]
-                     (if (map? parsed)
-                       (emit! parsed)
-                       ((:emit-raw! io) body))
-                     (finish! parsed (if (and (map? parsed) (false? (get parsed "ok"))) 1 0)))
+                   (let [parsed ((:parse-json-or-raw io) body)
+                         out-path (when (and (= (get cmd-map "cmd") "export-state")
+                                             (map? parsed)
+                                             (true? (get parsed "ok")))
+                                    (let [p (get cmd-map "out")]
+                                      (when (and (string? p) (not (str/blank? p))) p)))]
+                     (if (and out-path (:write-utf8! io))
+                       (let [w-res ((:write-utf8! io) out-path body)]
+                         (if (:ok? w-res)
+                           (let [summary (cond-> {"ok" true "out" out-path}
+                                           (some? (get parsed "size_bytes")) (assoc "size_bytes" (get parsed "size_bytes"))
+                                           (some? (get parsed "sha256")) (assoc "sha256" (get parsed "sha256"))
+                                           (some? (get parsed "epoch")) (assoc "epoch" (get parsed "epoch")))]
+                             (emit! summary)
+                             (finish! summary 0))
+                           (let [err {"ok" false
+                                      "error" "export-state-write-failed"
+                                      "out" out-path
+                                      "message" (str (:error w-res))
+                                      "diagnose" {:effect :diagnose
+                                                  :type :diagnose
+                                                  :reason :export-state-write-failed
+                                                  :out out-path}}]
+                             (emit! err)
+                             (finish! err 1))))
+                       (do
+                         (if (map? parsed)
+                           (emit! parsed)
+                           ((:emit-raw! io) body))
+                         (finish! parsed (if (and (map? parsed) (false? (get parsed "ok"))) 1 0)))))
                    (let [err {"ok" false "status" status "error" body}]
                      (emit! err)
                      (finish! err 1))))))))))))
