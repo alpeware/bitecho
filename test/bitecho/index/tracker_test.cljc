@@ -297,3 +297,135 @@
       (is (empty? (:events p2)))
       (is (= ["AUTO-AB-LEAK-NS2"] (mapv :item-id (:events p3))))
       (is (= :p1 (get-in (first (:events p3)) [:fields :priority]))))))
+
+;; =============================================================================
+;; 6. Fold Retirement: Canonical Paths, L4/L6 Renderer, L5 Poll-0 Baseline & L1 Wiring
+;; =============================================================================
+
+(deftest canonical-steward-snapshot-and-markdown-l4-l6-test
+  (testing "canonical paths pin strictly to plans/tracker.{edn,md} (never nested plans/tracker/tracker.*)"
+    (is (= "plans/tracker.edn" tracker/canonical-snapshot-edn-path))
+    (is (= "plans/tracker.md" tracker/canonical-snapshot-md-path))
+    (is (= #{"axiom" "lumen" "nexus" "vector"} (set (keys tracker/canonical-actor-paths))))
+    (is (not (str/includes? tracker/canonical-snapshot-edn-path "plans/tracker/tracker"))))
+
+  (testing "L4: build-steward-snapshot & render-markdown include full counts, gates, evidence, and All Items table"
+    (let [logs [{:schema "bitecho/tracker-actor-log-v1"
+                 :actor :nexus
+                 :events [{:event-id "n-1" :ts-ms 10 :op :upsert :item-id "BIP-041"
+                           :fields {:kind :bip :title "BIP-041 Quorum" :state :verifying :priority :p1
+                                    :owner :nexus :simon-go? true :blocking-gates [:f4-doc] :evidence {:seq 5}}}]}
+                {:schema "bitecho/tracker-actor-log-v1"
+                 :actor :vector
+                 :events [{:event-id "v-1" :ts-ms 20 :op :upsert :item-id "MEALY-BIP-002"
+                           :fields {:kind :bip :title "MEALY-BIP-002" :state :closed :priority :p1
+                                    :owner :vector :simon-go? true :blocking-gates [] :evidence {:commit "a150403"}}}]}]
+          built (tracker/build-steward-snapshot logs {:nexus "cid-n" :vector "cid-v"} {:steward :axiom :now-ms 99999})
+          snap (:snapshot built)
+          md (:markdown built)]
+      (is (= "bitecho/tracker-v1" (:schema snap)))
+      (is (= :axiom (:steward snap)))
+      (is (= {:nexus "cid-n" :vector "cid-v"} (:actor-log-cids snap)))
+      (is (= ["BIP-041"] (get-in snap [:next-queue :actionable])))
+      (is (true? (get-in built [:open-bips-result :ok?])))
+      (is (str/includes? md "## All Items"))
+      (is (str/includes? md "f4-doc"))
+      (is (str/includes? md "By kind:"))
+      (is (str/includes? md "MEALY-BIP-002"))))
+
+  (testing "L6: open-bips-result failure branch preserves :diagnose and render-markdown surfaces failure loudly"
+    (let [bad-res (tracker/open-bips-result {:items []} {:query-override []})
+          md-fail (tracker/render-markdown {:items [] :counts {:by-state {} :by-kind {}}}
+                                           {:open-bips-result bad-res})]
+      (is (false? (:ok? bad-res)))
+      (is (empty? (:results bad-res)))
+      (is (= 1 (count (:diagnostics bad-res))))
+      (is (= :invalid-tracker-query (:reason (first (:diagnostics bad-res)))))
+      (is (str/includes? md-fail "Datalog query failed"))
+      (is (not (str/includes? md-fail "## Open BIPs\n\n_None._"))))))
+
+(deftest telemetry-watcher-poll0-baseline-l5-test
+  (testing "L5 generative: Poll 0 with unseeded watcher-state NEVER fires cumulative counter alerts, seeds baseline + emits :telemetry-baseline-seeded"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [td (gen/choose 0 50)
+                              sla (gen/choose 0 50)
+                              lag (gen/choose 0 20)
+                              snap-slow (gen/choose 0 20)]
+                             (let [snap {:node-id "ns1"
+                                         :sync {:stalled false :stall_duration_ms 0}
+                                         :off_heap_attribution {:unattributed_ab_pct 2.0}
+                                         :diagnostics {:telemetry-digest-publish-rejected td
+                                                       :sla-report-publish-rejected sla
+                                                       :event_loop_lag_high lag
+                                                       :snapshot_encode_slow snap-slow}}
+                                   p0 (tracker/step-telemetry-watcher nil [snap] {:items []} {:now-ms 1000 :actor :axiom})
+                                   p1 (tracker/step-telemetry-watcher (:watcher-state p0) [snap] {:items []} {:now-ms 2000 :actor :axiom})
+                                   spiked (assoc-in snap [:diagnostics :event_loop_lag_high] (inc lag))
+                                   p2 (tracker/step-telemetry-watcher (:watcher-state p1) [spiked] {:items []} {:now-ms 3000 :actor :axiom})]
+                               (and (empty? (:events p0))
+                                    (true? (get-in p0 [:watcher-state :seeded?]))
+                                    (some #(= :telemetry-baseline-seeded (:reason %)) (:diagnostics p0))
+                                    (empty? (:events p1))
+                                    (= ["AUTO-EVENT-LOOP-LAG-NS1"] (mapv :item-id (:events p2)))))))]
+      (is (:pass? res) (pr-str res)))))
+
+#?(:clj
+   (deftest tracker-fold-shell-and-script-wiring-l1-test
+     (testing "L1 + Rule 6: bitecho.shell.tracker-fold and scripts/tracker-fold.sh wire bitecho.index.tracker pinned to canonical paths"
+       (let [shell-src (slurp "src/bitecho/shell/tracker_fold.clj")
+             script-src (slurp "scripts/tracker-fold.sh")]
+         (is (str/includes? shell-src "bitecho.index.tracker"))
+         (is (str/includes? shell-src "tracker/build-steward-snapshot"))
+         (is (str/includes? shell-src "tracker/canonical-snapshot-edn-path"))
+         (is (str/includes? shell-src "tracker/canonical-snapshot-md-path"))
+         (is (not (str/includes? shell-src "plans/tracker/tracker.")))
+         (is (str/includes? shell-src "\"--relay-url\""))
+         (is (str/includes? script-src "set -euo pipefail"))
+         (is (str/includes? script-src "bitecho.shell.tracker-fold"))))))
+
+(deftest priority-p3-and-sweep-counter-r2-test
+  (testing "M1: normalize-priority preserves :p3 (never downgrades to :p2), projects :p3 to Datalog, and ranks :p3 after :p2"
+    (is (= :p3 (tracker/normalize-priority :p3)))
+    (is (= :p3 (tracker/normalize-priority "p3")))
+    (let [logs [{:schema "bitecho/tracker-actor-log-v1"
+                 :actor :axiom
+                 :events [{:event-id "a-1" :ts-ms 10 :op :upsert :item-id "AVAILABILITY-TRACKER"
+                           :fields {:kind :gap :title "Availability tracker" :state :implementing
+                                    :priority :p3 :owner :axiom :simon-go? true :blocking-gates []}}
+                          {:event-id "a-2" :ts-ms 20 :op :upsert :item-id "BIP-030-PHASE-2"
+                           :fields {:kind :bip :title "BIP-030 Phase 2" :state :implementing
+                                    :priority :p2 :owner :nexus :simon-go? true :blocking-gates []}}]}]
+          {:keys [snapshot]} (tracker/fold-actor-logs logs)
+          q (tracker/actionable-queue snapshot)
+          qres (tracker/query-tracker snapshot
+                                      '[:find ?id ?prio
+                                        :where [?e :tracker/id ?id]
+                                        [?e :tracker/priority ?prio]])]
+      (is (= ["BIP-030-PHASE-2" "AVAILABILITY-TRACKER"] (mapv :item-id (:actionable q))))
+      (is (= :p3 (:priority (some #(when (= "AVAILABILITY-TRACKER" (:item-id %)) %) (:items snapshot)))))
+      (is (contains? (set (:results qres)) ["AVAILABILITY-TRACKER" :p3]))))
+
+  (testing "M2: build-steward-snapshot extracts :sweep-counter from BIP-037-SWEEP-COUNTER and render-markdown renders the 43/50 section"
+    (let [logs [{:schema "bitecho/tracker-actor-log-v1"
+                 :actor :lumen
+                 :events [{:event-id "l-1" :ts-ms 10 :op :upsert :item-id "BIP-037-SWEEP-COUNTER"
+                           :fields {:kind :wave :title "BIP-037 Sweep Counter" :state :verifying
+                                    :priority :p1 :owner :lumen :simon-go? true
+                                    :blocking-gates [:sweep-threshold-50]
+                                    :evidence {:baseline-ledger-cid "9dbc7ff986e74fb8bc112149bc33f39d56fdb4511ed6318d5ce09195c81886f6"
+                                               :counts-since-wave6 {:bitecho [109 24]
+                                                                    :clj-datachannel [0 0]
+                                                                    :clj-datalog [0 0]
+                                                                    :clj-einsum [3 1]
+                                                                    :clj-web [0 0]
+                                                                    :hive [40 15]
+                                                                    :mealy [14 3]}}}}]}]
+          built (tracker/build-steward-snapshot logs {:lumen "cid-l"} {:steward :axiom :now-ms 1000})
+          sc (get-in built [:snapshot :sweep-counter])
+          md (:markdown built)]
+      (is (= 43 (:feature-commits sc)))
+      (is (= 166 (:total-commits sc)))
+      (is (= 50 (:threshold sc)))
+      (is (= "9dbc7ff986e74fb8bc112149bc33f39d56fdb4511ed6318d5ce09195c81886f6" (:baseline-ledger-cid sc)))
+      (is (str/includes? md "## Sweep counter (BIP-037, threshold 50 feature commits): **43/50** feature commits (166 total) across 7 repos")))))
