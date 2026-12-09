@@ -68,6 +68,7 @@
             [bitecho.d60-bip028-phase4-accountability-test]
             [bitecho.d61-bip030-relay-defense-test]
             [bitecho.d62-bip031-spend-dac-cose-closeout-test]
+            [bitecho.d63-bip030-phase2-cookie-backpressure-test]
             [bitecho.d63-bip030-shell-wiring-test]
             [bitecho.d64-fd-diagnostics-test]
             [bitecho.d65-d3-d4-preeval-and-vault-ctl-test]
