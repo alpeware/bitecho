@@ -6,7 +6,7 @@
  :date "2026-12-08"
  :bip/subnet-id "bitecho.org/dev"
  :change-class :git-patch-and-release-workflow
- :spec-cid "c9f420056bf05787da8f65426213c63aca3568330a2202b6c050f8e121f2ab53"
+ :spec-cid "6f77c22c88ff201b8873ed7919e48c559c08f9ad81d98d7ad9ced92d6e7b1ddb"
  :verified-head "5746388"
  :consensus-impact :none
  :consensus-impact-note "Eliminates GitHub as an operational dependency via strict main + signed .mbox workflow, Option A monorepo plan, GLEP-74 checksum manifests, per-actor transition logs + Datalog snapshot, and pointer-addressed releases."

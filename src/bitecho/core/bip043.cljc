@@ -242,16 +242,16 @@
     (not (contains? supported-storage-formats (:storage-format manifest)))
     (diagnose-error :unsupported-storage-format {:storage-format (:storage-format manifest)})
 
-    (not (every? #(contains? manifest %) required-manifest-keys))
-    (let [missing (vec (sort-by name (remove #(contains? manifest %) required-manifest-keys)))]
+    (not (every? #(some? (get manifest %)) required-manifest-keys))
+    (let [missing (vec (sort-by name (remove #(some? (get manifest %)) required-manifest-keys)))]
       (diagnose-error :missing-required-field {:missing missing}))
 
     (and (= :git-bundle-v2 (:storage-format manifest))
-         (not (contains? manifest :bundle-cid)))
+         (nil? (:bundle-cid manifest)))
     (diagnose-error :missing-bundle-cid)
 
     (and (= :bitecho-git-v1 (:storage-format manifest))
-         (not (contains? manifest :root-tree-cid)))
+         (nil? (:root-tree-cid manifest)))
     (diagnose-error :missing-root-tree-cid)
 
     (not (pos-int? (:manifest/version manifest)))
@@ -264,16 +264,28 @@
     (not (valid-commit-sha? (:commit-sha manifest)))
     (diagnose-error :invalid-commit-sha {:commit-sha (:commit-sha manifest)})
 
-    (not-every? (fn [k]
-                  (or (not (contains? manifest k))
-                      (nil? (get manifest k))
-                      (valid-cid-hex? (get manifest k))))
-                optional-and-required-cid-keys)
-    (let [bad-k (some (fn [k]
-                        (when (and (contains? manifest k)
-                                   (some? (get manifest k))
-                                   (not (valid-cid-hex? (get manifest k))))
-                          k))
+    (let [req-cid-keys (case (:storage-format manifest)
+                         :git-bundle-v2 #{:manifest-cid :bundle-cid}
+                         :bitecho-git-v1 #{:manifest-cid :root-tree-cid}
+                         #{:manifest-cid})]
+      (not-every? (fn [k]
+                    (let [v (get manifest k)]
+                      (if (contains? req-cid-keys k)
+                        (valid-cid-hex? v)
+                        (or (not (contains? manifest k))
+                            (nil? v)
+                            (valid-cid-hex? v)))))
+                  optional-and-required-cid-keys))
+    (let [req-cid-keys (case (:storage-format manifest)
+                         :git-bundle-v2 #{:manifest-cid :bundle-cid}
+                         :bitecho-git-v1 #{:manifest-cid :root-tree-cid}
+                         #{:manifest-cid})
+          bad-k (some (fn [k]
+                        (let [v (get manifest k)]
+                          (when (and (or (contains? req-cid-keys k)
+                                         (and (contains? manifest k) (some? v)))
+                                     (not (valid-cid-hex? v)))
+                            k)))
                       optional-and-required-cid-keys)]
       (diagnose-error :invalid-cid {:field bad-k :cid (get manifest bad-k)}))
 
