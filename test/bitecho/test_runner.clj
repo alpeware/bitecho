@@ -55,6 +55,7 @@
             [bitecho.d51-http-connect-mesh-restart-fixes-test]
             [bitecho.d52-bip022-stage-d1-mesh-updater-test]
             [bitecho.d53-bip025-cache-persistence-telemetry-test]
+            [bitecho.d53-faucet-config-runbook-test]
             [bitecho.d54-bip024-circles-on-subnets-test]
             [bitecho.d54-bip024-integration-test]
             [bitecho.d55-bip028-phase1-state-root-test]
