@@ -1275,6 +1275,43 @@
          :state (assoc-in state [:invites h] rec)
          :effects []}))))
 
+(defn build-faucet-invite-config-entry
+  "Pure Sans-IO helper for operators minting single-use faucet invites (GAP-FAUCET-CONFIG-RUNBOOK).
+   Hashes `:invite-code` via `register-faucet-invite` and returns `{:ok? true :invite-hash h :entry rec :edn-pair [h rec] :effects []}`.
+   Plaintext `:invite-code` is NEVER included in `:entry` or `:edn-pair`."
+  [opts]
+  (let [res (register-faucet-invite {:invites {} :diagnostics {}} opts)]
+    (if-not (:ok? res)
+      {:ok? false
+       :error (:error res)
+       :effects (:effects res)}
+      (let [h (:invite-hash res)
+            rec (get-in (:state res) [:invites h])]
+        {:ok? true
+         :invite-hash h
+         :entry rec
+         :edn-pair [h rec]
+         :effects []}))))
+
+(defn default-standalone-faucet-config
+  "Returns the canonical safe-by-default `:faucet` configuration map for standalone
+   Spend-DAC faucet deployments (post-02ee159), optionally merged with `overrides`."
+  ([] (default-standalone-faucet-config {}))
+  ([overrides]
+   (merge
+    {:enabled? true
+     :spend-dac-endpoint-enabled? true
+     :validator-urls ["https://node1.bitecho.org"
+                      "https://node2.bitecho.org"
+                      "https://node3.bitecho.org"]
+     :epoch-sync-interval-ms 15000
+     :spend-dac-max-cap-ech 1000000
+     :spend-dac-max-per-epoch-bps 500
+     :spend-dac-max-ttl-epochs 720
+     :epoch-spend-dac-cap-ech 100000000
+     :invites {}}
+    (or overrides {}))))
+
 (defn revoke-faucet-invite
   "Off-chain pre-claim invite revocation (BIP-038 §1 / §3.5). Accepts either the
    plaintext invite code (hashed immediately) or its 64-hex `:invite-hash`."
