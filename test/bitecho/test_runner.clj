@@ -54,6 +54,7 @@
             [bitecho.d51-bip022-stage-c-state-identity-test]
             [bitecho.d51-http-connect-mesh-restart-fixes-test]
             [bitecho.d52-bip022-stage-d1-mesh-updater-test]
+            [bitecho.d52-chunked-artifact-put-get-test]
             [bitecho.d53-bip025-cache-persistence-telemetry-test]
             [bitecho.d53-faucet-config-runbook-test]
             [bitecho.d54-bip024-circles-on-subnets-test]
