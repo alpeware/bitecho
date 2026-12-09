@@ -365,7 +365,7 @@
                                         {:pattern "web/app/*"        :principal {:type :allowlist :signers releases-signers}}
                                         {:pattern "web/*"            :principal {:type :allowlist :signers anchors}}
                                         {:pattern "bootstrap"        :principal {:type :allowlist :signers anchors}}
-                                        {:pattern "dir/*"            :principal {:type :allowlist :signers anchors}}
+                                        {:pattern "dir/*"            :principal {:type :allowlist :signers anchors :threshold 1}}
                                         {:pattern "acme/challenge/*" :principal {:type :leader}}
                                         {:pattern "tls/*"            :principal {:type :leader}}
                                         {:pattern "bounty/*"         :principal {:type :allowlist :signers anchors}}

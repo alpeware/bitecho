@@ -8217,6 +8217,33 @@
            :net-envelopes []
            :stdout-events []}
 
+          (let [ptr-v (when ptr (data/verify-pointer ptr))]
+            (and ptr (not (:ok? ptr-v))))
+          (let [ptr-v (data/verify-pointer ptr)
+                v-err (name (or (:error ptr-v) :invalid-pointer))
+                diag {"reason" "pointer-verify-failed"
+                      "verify_error" v-err
+                      "subnet_id" subnet
+                      "path" path
+                      "cid" cid}]
+            {:state (-> state
+                        (update-in [:diagnostics :rejected-pointers] (fnil inc 0))
+                        (update-in [:diagnostics :artifact-get-pointer-invalid] (fnil inc 0)))
+             :response (cond-> {"ok" false
+                                "error" "invalid-pointer"
+                                "verify_error" v-err
+                                "subnet_id" subnet
+                                "path" path
+                                "diagnose" diag}
+                         cid (assoc "cid" cid))
+             :effects [{:effect :diagnose
+                        :reason :pointer-verify-failed
+                        :verify-error (:error ptr-v)
+                        :subnet subnet
+                        :path path}]
+             :net-envelopes []
+             :stdout-events []})
+
           (not (and ptr blob (data/verify-blob blob) (:ok? (data/verify-pointer ptr))))
           (let [missing-reps (vec (or replicas []))
                 diag {"reason" "artifact-missing-on-replicas"
@@ -8886,14 +8913,30 @@
   32)
 
 (defn plan-capability-list-readthrough-entries
-  "RED stub pending MAINT-CAPABILITY-LIST-TRUNCATION implementation."
-  [state _subnet raw-entries]
-  (let [entries (if (sequential? raw-entries) (vec raw-entries) [])]
-    {:state state
-     :entries entries
-     :truncated? false
-     :total-entries (count entries)
-     :effects []}))
+  "Pure Sans-IO helper capping `:capability-list` HTTP read-through entries at
+   `max-capability-list-readthrough-entries` (32), counting
+   `[:diagnostics :capability-list-readthrough-truncated]` and emitting a `:diagnose`
+   effect when truncated (MAINT-CAPABILITY-LIST-TRUNCATION / Rule 5)."
+  [state subnet raw-entries]
+  (let [entries (if (sequential? raw-entries) (vec raw-entries) [])
+        total (count entries)
+        truncated? (> total max-capability-list-readthrough-entries)
+        capped (if truncated? (subvec entries 0 max-capability-list-readthrough-entries) entries)
+        st' (if truncated?
+              (update-in state [:diagnostics :capability-list-readthrough-truncated] (fnil inc 0))
+              state)
+        effs (if truncated?
+               [{:effect :diagnose
+                 :reason :capability-list-readthrough-truncated
+                 :subnet subnet
+                 :total total
+                 :limit max-capability-list-readthrough-entries}]
+               [])]
+    {:state st'
+     :entries capped
+     :truncated? truncated?
+     :total-entries total
+     :effects effs}))
 
 (def ^:private permanent-relay-send-errors
   #{"not-found" "forbidden" "unauthorized" "bad-request"

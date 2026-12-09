@@ -294,12 +294,15 @@
 (defn- verify-dac-credential
   "Verifies a DAC map against `:gate/trust-anchors` and expected `sender-pubkey`.
    Delegates directly to the single canonical `bitecho.core.data/verify-dac` (BIP-040 Wave A1)."
-  [dac sender-pubkey trust-anchors current-epoch]
-  (boolean
-   (and (integer? current-epoch)
-        (:ok? (data/verify-dac dac {:expected-agent-pubkey sender-pubkey
-                                    :trust-anchors trust-anchors
-                                    :current-epoch current-epoch})))))
+  ([dac sender-pubkey trust-anchors current-epoch]
+   (verify-dac-credential dac sender-pubkey trust-anchors current-epoch nil))
+  ([dac sender-pubkey trust-anchors current-epoch revoked-dac-ids]
+   (boolean
+    (and (integer? current-epoch)
+         (:ok? (data/verify-dac dac {:expected-agent-pubkey sender-pubkey
+                                     :trust-anchors trust-anchors
+                                     :current-epoch current-epoch
+                                     :revoked-dac-ids revoked-dac-ids}))))))
 
 (defn- path-acl-signers
   [policy]
@@ -534,14 +537,14 @@
 
         :dac
         (if (and sender (or (contains? anchors sender)
-                            (verify-dac-credential (:dac event) sender anchors (:epoch event))))
+                            (verify-dac-credential (:dac event) sender anchors (:epoch event) (:revoked-dac-ids state))))
           {:admitted? true :member sender}
           {:admitted? false :error :invalid-or-missing-dac})
 
         :mtls-cert
         (let [cert-pub (normalize-hex (or (:mtls-client-pubkey event) sender))]
           (if (and cert-pub (or (contains? anchors cert-pub)
-                                (verify-dac-credential (:dac event) cert-pub anchors (:epoch event))))
+                                (verify-dac-credential (:dac event) cert-pub anchors (:epoch event) (:revoked-dac-ids state))))
             {:admitted? true :member cert-pub}
             {:admitted? false :error :mtls-admission-denied}))
 
@@ -1326,7 +1329,7 @@
   "Verifies a `\"dac/<agent>\"` `Pointer` + `Blob` against `expected-anchor-pubkey` and `current-epoch`."
   ([pointer blob expected-anchor-pubkey current-epoch]
    (verify-dac-pointer pointer blob expected-anchor-pubkey current-epoch nil))
-  ([pointer blob expected-anchor-pubkey current-epoch _revoked-dac-ids]
+  ([pointer blob expected-anchor-pubkey current-epoch revoked-dac-ids]
    (let [norm-anchor (normalize-hex expected-anchor-pubkey)
          put-res (data/put-blob (data/init-blob-store) blob)
          ctx {:subnet (:pointer/subnet pointer)
@@ -1345,7 +1348,7 @@
            (let [dac (try (fressian/decode-wire (:blob/bytes blob))
                           (catch #?(:clj Exception :cljs :default) _ nil))]
              (if (and (map? dac)
-                      (verify-dac-credential dac (:agent-pubkey dac) #{norm-anchor} current-epoch))
+                      (verify-dac-credential dac (:agent-pubkey dac) #{norm-anchor} current-epoch revoked-dac-ids))
                {:ok? true :valid? true :dac dac :pointer (:pointer v-ptr)}
                {:ok? false :error :invalid-dac}))))))))
 

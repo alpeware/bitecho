@@ -2363,9 +2363,12 @@
                (let [parsed (when (and (string? body) (not (str/blank? body)))
                               (or (try (js->clj (js/JSON.parse body)) (catch :default _ nil))
                                   (try (edn/read-string body) (catch :default _ nil))))
-                     entries (vec (take 32 (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
-                                               (when (sequential? parsed) parsed)
-                                               [])))]
+                     raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
+                                     (when (sequential? parsed) parsed)
+                                     [])
+                     planned (light-core/plan-capability-list-readthrough-entries @state-atom sub raw-entries)
+                     _ (reset! state-atom (:state planned))
+                     entries (:entries planned)]
                  (letfn [(step [rem]
                            (if (empty? rem)
                              (cb @state-atom)

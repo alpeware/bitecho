@@ -236,28 +236,90 @@
       :diagnostics diags})))
 
 (defn parse-bip-index-rows
-  "RED stub pending parser-backed docs/bips/INDEX.md table parser (MAINT-PARSER-BIPS-INVENTORY)."
-  [_index-md]
-  [])
+  "Parses Markdown table rows in `docs/bips/INDEX.md` into structured entries:
+   `{:bip-label ... :filename ... :links [...] :cids [...] :primary-cid ...}`."
+  [index-md]
+  (let [lines (str/split-lines (or index-md ""))]
+    (->> lines
+         (mapcat
+          (fn [line]
+            (let [trimmed (str/trim line)]
+              (when (and (str/starts-with? trimmed "|")
+                         (not (re-find #"\|\s*:?-{3,}" trimmed)))
+                (let [cells (->> (str/split trimmed #"\|")
+                                 (drop 1)
+                                 (mapv str/trim))]
+                  (when (>= (count cells) 5)
+                    (let [bip-cell (nth cells 0)
+                          file-cell (nth cells 3)
+                          cid-cell (nth cells 4)
+                          links (mapv second (re-seq #"\[[^\]]+\]\(([^)]+)\)" file-cell))
+                          edn-file (some #(when (str/ends-with? % ".edn") %) links)
+                          row-cids (mapv str/lower-case (re-seq #"\b[0-9a-fA-F]{64}\b" cid-cell))]
+                      (when (and (not= bip-cell "BIP")
+                                 (seq links)
+                                 (seq row-cids))
+                        (let [primary-fname (or edn-file (first links))
+                              primary-entry {:bip-label bip-cell
+                                             :filename primary-fname
+                                             :links links
+                                             :cids row-cids
+                                             :primary-cid (first row-cids)}
+                              companions (->> (re-seq #"\[[^\]]+\]\(([^)]+\.edn)\)\s*`?([0-9a-fA-F]{64})`?" file-cell)
+                                              (keep (fn [[_ fname chex]]
+                                                      (when (not= fname primary-fname)
+                                                        (let [lc (str/lower-case chex)]
+                                                          {:bip-label bip-cell
+                                                           :filename fname
+                                                           :links [fname]
+                                                           :cids [lc]
+                                                           :primary-cid lc})))))]
+                          (cons primary-entry companions))))))))))
+         vec)))
 
 (defn check-bip-index-coverage
-  "Verifies that `index-md` (`docs/bips/INDEX.md`) references every committed BIP filename
-   and its exact 64-char SHA-256 CID (S-D41-3 / P-DOCS-3)."
+  "Verifies via `parse-bip-index-rows` that `index-md` (`docs/bips/INDEX.md`) parses
+   a dedicated table row binding every committed `.edn` filename to its exact 64-char SHA-256 CID,
+   with zero swapped CIDs and zero duplicate filename rows (S-D41-3 / P-DOCS-3 / MAINT-PARSER-BIPS-INVENTORY)."
   [index-md bip-entries]
   (let [text (or index-md "")
+        rows (parse-bip-index-rows text)
+        rows-by-file (group-by :filename rows)
+        duplicate-rows (->> rows-by-file
+                            (filter (fn [[_ rs]] (> (count rs) 1)))
+                            (mapv key))
         missing-files (->> bip-entries
-                           (remove #(str/includes? text (:filename %)))
+                           (remove (fn [{:keys [filename]}]
+                                     (contains? rows-by-file filename)))
                            (mapv :filename))
+        mismatched-rows (->> bip-entries
+                             (keep (fn [{:keys [filename cid]}]
+                                     (when-let [rs (get rows-by-file filename)]
+                                       (let [row (first rs)
+                                             norm-cid (when (valid-sha256-cid? cid) (str/lower-case (str/trim cid)))]
+                                         (when (or (nil? norm-cid)
+                                                   (not= norm-cid (:primary-cid row)))
+                                           {:filename filename
+                                            :expected-cid norm-cid
+                                            :actual-cid (:primary-cid row)})))))
+                             vec)
         missing-cids (->> bip-entries
-                          (remove #(and (valid-sha256-cid? (:cid %))
-                                        (str/includes? text (:cid %))))
+                          (remove (fn [{:keys [filename cid]}]
+                                    (and (valid-sha256-cid? cid)
+                                         (when-let [rs (get rows-by-file filename)]
+                                           (= (str/lower-case (str/trim cid))
+                                              (:primary-cid (first rs)))))))
                           (mapv #(select-keys % [:filename :cid])))
         errors (cond-> []
-                 (seq missing-files) (conj (str "Missing BIP filenames in docs/bips/INDEX.md: " (pr-str missing-files)))
-                 (seq missing-cids) (conj (str "Missing or mismatched 64-char CIDs in docs/bips/INDEX.md: " (pr-str missing-cids))))
+                 (seq missing-files) (conj (str "Missing BIP row(s) in docs/bips/INDEX.md: " (pr-str missing-files)))
+                 (seq duplicate-rows) (conj (str "Duplicate BIP row(s) in docs/bips/INDEX.md: " (pr-str duplicate-rows)))
+                 (seq mismatched-rows) (conj (str "Mismatched row CID(s) in docs/bips/INDEX.md: " (pr-str mismatched-rows))))
         diags (mapv #(diag :bip-index-gap %) errors)]
     {:ok? (empty? errors)
+     :parsed-row-count (count rows)
      :missing-files missing-files
+     :duplicate-rows duplicate-rows
+     :mismatched-rows mismatched-rows
      :missing-cids missing-cids
      :errors errors
      :diagnostics diags}))
