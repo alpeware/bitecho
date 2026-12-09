@@ -1,0 +1,15 @@
+{:bip/id "BIP-042"
+ :bip/title "BIP-042: Home-Node Capability Advertisement & Discovery (Stage 1: Transport Discovery)"
+ :bip/version "v0.23.32"
+ :bip/milestone "D86"
+ :bip/status :consented
+ :date "2026-12-07"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :home-node-transport-discovery
+ :spec-cid "97e8797e881695a88840334fadbfba92cf1138638dfb7bfec64a54673ca50f3e"
+ :twin-draft-cid "5566274d63cf1d4042aa301630d429143ff9b56dd6d8fcb14dc4b8da628fbedf"
+ :twin-trace-cid "163851d77f698e7df62e58c0c95ff8c0b340df84e7f2786d17c6dcab26821c4a"
+ :verified-head "9255fa8"
+ :consensus-impact :none
+ :consensus-impact-note "Stage 1 ships standalone on capability/<pubkey>/* (:self-path-owner) and bootstrap (:allowlist) ACLs with zero consensus changes. Stage 2 (dir/*, sealed mail/*, storage reclaim) stays separately gated."
+ :open-findings ["dial-path-wiring" "section-2.5-soak"]}

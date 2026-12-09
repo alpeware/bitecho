@@ -1,0 +1,19 @@
+{:bip/id "BIP-041"
+ :bip/title "BIP-041: DNS Delegation, Multi-NS Referral, and Zone/SNI Split"
+ :bip/version "v0.23.31"
+ :bip/milestone "D85"
+ :bip/status :consented
+ :date "2026-12-07"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :dns-delegation-and-sni-split
+ :spec-cid "e7f9f7bc5820406524172cd6141788c8b19d363713119779ae03286638293f8b"
+ :twin-draft-cid "77c1cce289e66c73a4efbf9afddb49c801fbe04e8a8e0f54f067c69c0668e113"
+ :verified-head "5c9924b"
+ :consensus-impact :none
+ :consensus-impact-note "Pointer-layer & edge-shell DNS/SNI delegation: exact-pattern circle-quorum dns/NS/* ACLs, zero :trust-anchors fallback on :quorum (F-4 verified in core/data.cljc), revocation-safe policy merge, and JVM/CLJS :sni-routes parity."
+ :stage1-consented-by ["nexus:seq726" "lumen:seq197" "axiom:seq1529" "simon:seq1530"]
+ :stage2-consented-by ["nexus:seq770" "axiom:seq1592" "lumen:reviews/bip-041-stage2-lumen.md"]
+ :live-verification {:pointer-seqs {"subnet/policy" 5 "circles/inc/signers" 1 "dns/NS/devnet" 1 "dns/NS/inc.ingress" 1}
+                     :msgs ["Nexus seq 831" "Nexus seq 838" "Axiom seq 1701" "Axiom seq 1705"]
+                     :f4-doc-mapping "Verified core/data.cljc:940-960 uses strict (:signers circle-entry)/(:signers principal) with zero :trust-anchors fallback"}
+ :open-findings []}

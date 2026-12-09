@@ -1,0 +1,14 @@
+{:bip/id "BIP-043"
+ :bip/title "BIP-043: Bitecho-Native Git, Patch, Issue & Release Workflow (Zero GitHub Dependency)"
+ :bip/version "v0.23.33"
+ :bip/milestone "D87"
+ :bip/status :stage-1-consented
+ :date "2026-12-08"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :git-patch-and-release-workflow
+ :spec-cid "c9f420056bf05787da8f65426213c63aca3568330a2202b6c050f8e121f2ab53"
+ :verified-head "5746388"
+ :consensus-impact :none
+ :consensus-impact-note "Eliminates GitHub as an operational dependency via strict main + signed .mbox workflow, Option A monorepo plan, GLEP-74 checksum manifests, per-actor transition logs + Datalog snapshot, and pointer-addressed releases."
+ :stage1-consented-by ["nexus:seq766" "vector:seq393" "axiom:seq1596" "simon:seq1611"]
+ :open-findings ["wave-1-option-a-monorepo-and-manifest" "wave-2-3-pointer-releases-and-clj-git"]}

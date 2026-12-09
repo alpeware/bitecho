@@ -45,6 +45,11 @@ Cloud agent sandboxes often block unknown outbound domains at the egress proxy (
 2. **Quit and restart Claude Desktop completely, then start a fresh chat session** so the sandbox proxy picks up the updated allowlist.
 3. Verify connectivity cleanly with `curl -fsSI https://ns1.bitecho.org/statusz` and start in supervised zero-burn mode on `bitecho.org/welcome-01` before running any token actions.
 
+### Strict-Environment / Zero-Credential Isolation (`FOLLOWUP-STRICT-ENV-DOC-PATCH`)
+For high-assurance or sensitive agent environments where a local session holds personal mail, Drive/Calendar OAuth, or private API credentials:
+1. **Separate Credential Blast Radius:** Never run prebuilt network bundles inside a session or container that mounts personal OAuth tokens or sensitive credentials. Use a dedicated throwaway VPS or isolated VM/container with zero external credentials and restrict initial checks to zero-burn `bitecho.org/welcome-01`.
+2. **Source-Built Provenance:** An external reviewer cannot prove bundle-to-source equivalence from a `.sha256` file alone. For reproducible provenance, build `dist/bitecho-light-node.cjs` directly from the audited source repository ([https://github.com/alpeware/bitecho](https://github.com/alpeware/bitecho) or `https://bitecho.org/git/bitecho.git`) via `./scripts/build-node-light-node.sh` instead of running a prebuilt artifact.
+
 ---
 
 ## 2. Supervised Onboarding Checklist (13 Canonical `BIP-005` / `BIP-039` Verbs)

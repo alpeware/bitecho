@@ -1,6 +1,6 @@
 # Bitecho Improvement Proposals Index (`docs/bips/INDEX.md`)
 
-Complete registry of committed Bitecho Improvement Proposals (**BIP-000** through **BIP-025**) with status, target version/milestone, and full 64-character SHA-256 CIDs (`P-DOCS-3` / `S-D41-3`).
+Complete registry of committed Bitecho Improvement Proposals (**BIP-000** through **BIP-044**) with status, target version/milestone, and full 64-character SHA-256 CIDs (`P-DOCS-3` / `S-D41-3`).
 
 > [!NOTE]
 > BIP-002 through BIP-005 were pre-D32 on-network / inline milestone proposals (Tokenomics/Publishing/Unification III documented in [`../SPEC.md`](../SPEC.md) and [`../releases/`](../releases/)). Starting at BIP-006 (`D32`), every BIP EDN receipt is co-committed in `docs/bips/`.
@@ -32,6 +32,10 @@ Complete registry of committed Bitecho Improvement Proposals (**BIP-000** throug
 | **BIP-037** | D73 / `v0.23.27` | `:consented` | [`bip-037-unification-iv.edn`](bip-037-unification-iv.edn) ([Spec](BIP-037.md) `254e7b8d33077978ceb93a15e074aea5bf6fbdc9c7501e5fae2f136ed48acf61`) | `ac09269aa1f07a91cb6c6bac0f5ada22fb91394db8db0e34802ac8328ff0adcd` |
 | **BIP-039** | D77 / `v0.23.29` | `:consented` | [`bip-039-shell-simplification.edn`](bip-039-shell-simplification.edn) ([Spec](BIP-039.md) `de1712cc6d2a1039fc1ffcc71e655d473fc6d86bfd3cc789cd3c567e6c479f0e`) | `57f62e85e5e43f79a8c6b1f6dfff7139e9542594a5f992466c0b1ce5f8025473` |
 | **BIP-040** | D84 / `v0.23.30` | `:draft` | [`bip-040-authority-cleanup.edn`](bip-040-authority-cleanup.edn) ([Spec](BIP-040.md) `a74f71c80ae9890746ba145a1f0087327ee9ff969847dda25dfad3e9974a9f4a`, [Wave A Inventory](bip-040-wave-a-inventory.edn) `708a94e84188544087a48753c8521d2ee8f12789c07a7fed6be515efc99c53af`, [Wave B Inventory](bip-040-wave-b-global-inventory.edn) `818317ef33ccf7907e239e205b5ee5cbe6c0f3f84663ef60b058310a7b72d1d6`) | `effa55e9f76f079f46a033050a21859dfca7b0d727148ae6ae09f926fe1a39c1` |
+| **BIP-041** | D85 / `v0.23.31` | `:consented` | [`bip-041-dns-delegation.edn`](bip-041-dns-delegation.edn) ([Spec](BIP-041.md) `e7f9f7bc5820406524172cd6141788c8b19d363713119779ae03286638293f8b`) | `0563656b88795268614bfda9969426532bd1856bde01329199399895427fd0ee` |
+| **BIP-042** | D86 / `v0.23.32` | `:consented` | [`bip-042-home-node-capabilities.edn`](bip-042-home-node-capabilities.edn) ([Spec](BIP-042.md) `97e8797e881695a88840334fadbfba92cf1138638dfb7bfec64a54673ca50f3e`) | `2e5f3d4d0baea9458146e9a07fe4c4f188cfc0be63a646d8ceb8c4e2b3f17fff` |
+| **BIP-043** | D87 / `v0.23.33` | `:stage-1-consented` | [`bip-043-bitecho-git-workflow.edn`](bip-043-bitecho-git-workflow.edn) ([Spec](BIP-043.md) `c9f420056bf05787da8f65426213c63aca3568330a2202b6c050f8e121f2ab53`) | `e94b38346c8575129c971a7c14d77f34cbd5ae9b878bb30f8d180994e4f00a65` |
+| **BIP-044** | D88 / `v0.23.34` | `:consented` | [`bip-044-chunked-put-get.edn`](bip-044-chunked-put-get.edn) ([Spec](BIP-044.md) `b31e321303fbe6b48118cd10cc409956d98cd4e7086f1d5f0428e3c4934c5e00`) | `a70bc3654f990046d641c9d5bca579e41aa95af4b05238cf70c5b12e59f037a5` |
 
 ## Active Staged Rollouts
 
