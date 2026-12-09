@@ -1644,6 +1644,7 @@
             max-bytes (extract-long-flag clean-tokens "--max-bytes" nil)
             relay-url (extract-flag-value clean-tokens "--relay-url" nil)
             owner-pk (extract-flag-value clean-tokens "--owner-pubkey" nil)
+            seq-num (extract-long-flag clean-tokens "--seq" nil)
             m {"cmd" "artifact-put-chunked" "subnet_id" sub}]
         (-> (cond-> m
               path (assoc "path" path)
@@ -1653,7 +1654,8 @@
               grace-epochs (assoc "grace_epochs" grace-epochs)
               max-bytes (assoc "max_bytes" max-bytes)
               relay-url (assoc "relay_url" relay-url)
-              owner-pk (assoc "owner_pubkey" owner-pk))
+              owner-pk (assoc "owner_pubkey" owner-pk)
+              (some? seq-num) (assoc "seq" seq-num))
             (assoc-relay-pool-flags clean-tokens)))
 
       "artifact-get-chunked"

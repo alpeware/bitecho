@@ -33,6 +33,7 @@
             [bitecho.snapshot.core :as snap]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
@@ -2931,6 +2932,249 @@
             {:applied? true :ok? false :response (errors/canonical-error->wire err)})))
       {:applied? false :ok? true :response resp})))
 
+(defn- jvm-upload-blob-with-retry!
+  [^HttpClient client base-url ^bytes raw-bytes content-type expected-cid max-retries]
+  (loop [n 0]
+    (let [res (try
+                (let [req (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/blob")))
+                              (.timeout (Duration/ofSeconds 30))
+                              (.header "Content-Type" content-type)
+                              (.POST (HttpRequest$BodyPublishers/ofByteArray raw-bytes))
+                              (.build))
+                      resp (.send client req (HttpResponse$BodyHandlers/ofString))
+                      status (.statusCode resp)
+                      body (.body resp)
+                      parsed (try (json/read-str body) (catch Exception _ nil))
+                      got-cid (some-> (get parsed "cid") str str/lower-case)]
+                  (cond
+                    (and (= 200 status) (or (nil? expected-cid) (= got-cid expected-cid)))
+                    {:ok? true :cid (or got-cid expected-cid)}
+
+                    (and (= 200 status) expected-cid (not= got-cid expected-cid))
+                    {:ok? false :status status :error "cid-mismatch" :detail (str got-cid "!=" expected-cid)}
+
+                    :else
+                    {:ok? false :status status :error (str "http-" status) :detail body}))
+                (catch Exception e
+                  {:ok? false :error (.getMessage e)}))]
+      (cond
+        (:ok? res) res
+        (< n max-retries) (do (Thread/sleep (* 250 (inc n))) (recur (inc n)))
+        :else res))))
+
+(defn handle-jvm-artifact-put-chunked!
+  "BIP-044 / BIP-017a JVM light-node handler for `artifact-put-chunked`."
+  [cmd-map state-atom identity relay-url]
+  (let [file-path (or (get cmd-map "file") (:file cmd-map))
+        sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "devnet.bitecho.org"))
+        path-str (or (get cmd-map "path") (:path cmd-map))
+        req-chunk (or (get cmd-map "chunk_size") (:chunk-size cmd-map))
+        grace-epochs (or (get cmd-map "grace_epochs") (:grace-epochs cmd-map) chunk-const/min-grace-epochs)
+        max-bytes (or (get cmd-map "max_bytes") (:max-bytes cmd-map))
+        req-seq (or (get cmd-map "seq") (:seq cmd-map))
+        art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
+        base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
+        owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (:pubkey-hex identity) "")))
+        f (when (and (string? file-path) (not (str/blank? file-path))) (io/file file-path))]
+    (cond
+      (or (nil? f) (not (.exists f)))
+      {:response {"ok" false "error" "missing-file" "detail" (str "file-not-found:" file-path)}}
+
+      (nil? base-url)
+      {:response {"ok" false "error" "no-relay-configured" "detail" "missing-relay-url"}}
+
+      :else
+      (let [total-bytes (.length f)
+            plan (chunk-const/plan-chunk-slices total-bytes req-chunk)]
+        (if-not (:ok? plan)
+          {:response {"ok" false "error" (name (:error plan)) "detail" (:reason plan)}}
+          (let [client (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 15)) (.build))
+                total-md (java.security.MessageDigest/getInstance "SHA-256")
+                eff-cs (:chunk-size plan)
+                slices (:slices plan)]
+            (with-open [raf (RandomAccessFile. f "r")]
+              (let [upload-res
+                    (try
+                      (loop [remaining slices acc []]
+                        (if (empty? remaining)
+                          {:ok? true :chunks acc}
+                          (let [{:keys [index offset size]} (first remaining)
+                                buf (byte-array size)]
+                            (.seek raf offset)
+                            (.readFully raf buf)
+                            (.update total-md buf)
+                            (let [ch-cid (fressian/bytes->hex (crypto/sha256 buf))
+                                  ures (jvm-upload-blob-with-retry!
+                                        client base-url buf "application/octet-stream" ch-cid
+                                        chunk-const/default-max-retries-per-chunk)]
+                              (if-not (:ok? ures)
+                                {:ok? false :error "chunk-upload-failed" :detail (:error ures) :chunk-index index :chunk-cid ch-cid}
+                                (recur (rest remaining) (conj acc {"index" index "cid" ch-cid "size" size})))))))
+                      (catch Exception e
+                        {:ok? false :error "file-read-failed" :detail (.getMessage e)}))]
+                (if-not (:ok? upload-res)
+                  {:response {"ok" false "error" (:error upload-res) "detail" (:detail upload-res)
+                              "chunk_index" (:chunk-index upload-res) "chunk_cid" (:chunk-cid upload-res)}}
+                  (let [total-sha256 (fressian/bytes->hex (.digest total-md))
+                        art-name (if (and (string? path-str) (not (str/blank? path-str)))
+                                   (.getName (io/file path-str))
+                                   (.getName f))
+                        built (chunk-const/build-chunk-manifest
+                               {:artifact-name art-name
+                                :content-type "application/octet-stream"
+                                :chunk-size eff-cs
+                                :total-bytes total-bytes
+                                :total-sha256 total-sha256
+                                :state-owner owner-pk
+                                :grace-epochs grace-epochs
+                                :max-bytes max-bytes
+                                :chunks (:chunks upload-res)})]
+                    (if-not (:ok? built)
+                      {:response {"ok" false "error" (name (:error built)) "detail" (:reason built)}}
+                      (let [jcs-bytes (fressian/utf8->bytes (:jcs-json built))
+                            blob-cid (:blob-cid built)
+                            mcid (:manifest-cid built)
+                            mres (jvm-upload-blob-with-retry!
+                                  client base-url jcs-bytes "application/json" blob-cid
+                                  chunk-const/default-max-retries-per-chunk)]
+                        (if-not (:ok? mres)
+                          {:response {"ok" false "error" "manifest-blob-upload-failed" "detail" (:error mres)}}
+                          (if (or (nil? path-str) (str/blank? (str path-str)))
+                            {:response {"ok" true "subnet_id" sub-str "cid" blob-cid "manifest_cid" mcid
+                                        "total_bytes" total-bytes "total_sha256" total-sha256
+                                        "chunk_size" eff-cs "chunks_count" (count slices)}}
+                            (let [seq-res (chunk-const/resolve-chunked-pointer-seq
+                                           @state-atom sub-str path-str req-seq)]
+                              (if-not (:ok? seq-res)
+                                {:response {"ok" false "error" (name (:error seq-res)) "detail" (:reason seq-res)
+                                            "seq" (:seq seq-res) "current_seq" (:current-seq seq-res)
+                                            "cid" blob-cid "manifest_cid" mcid}}
+                                (let [seq-num (:seq seq-res)
+                                      clean-path (:path seq-res)
+                                      ptr (data/sign-pointer
+                                           (:privkey-bytes identity)
+                                           {:pointer/authority owner-pk
+                                            :pointer/subnet sub-str
+                                            :pointer/path clean-path
+                                            :pointer/seq seq-num
+                                            :pointer/target blob-cid
+                                            :pointer/leader-term 1
+                                            :pointer/proof {:proof/type :self}})
+                                      preq (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/pointer")))
+                                               (.timeout (Duration/ofSeconds 15))
+                                               (.header "Content-Type" "application/edn")
+                                               (.POST (HttpRequest$BodyPublishers/ofString (pr-str ptr)))
+                                               (.build))
+                                      pres (.send client preq (HttpResponse$BodyHandlers/ofString))]
+                                  (if (= 200 (.statusCode pres))
+                                    (do
+                                      (swap! state-atom
+                                             (fn [st]
+                                               (-> st
+                                                   (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
+                                                   (assoc-in [:artifact-pointers [sub-str clean-path]] ptr))))
+                                      {:response {"ok" true "subnet_id" sub-str "path" clean-path "seq" seq-num
+                                                  "cid" blob-cid "manifest_cid" mcid
+                                                  "total_bytes" total-bytes "total_sha256" total-sha256
+                                                  "chunk_size" eff-cs "chunks_count" (count slices)
+                                                  "confirmed_replicas" [base-url]}})
+                                    {:response {"ok" false "error" "artifact-pointer-upload-failed"
+                                                "status" (.statusCode pres) "detail" (.body pres)
+                                                "cid" blob-cid "manifest_cid" mcid}}))))))))))))))))))
+
+(defn handle-jvm-artifact-get-chunked!
+  "BIP-044 / BIP-017a JVM light-node handler for `artifact-get-chunked`."
+  [cmd-map state-atom _identity relay-url]
+  (let [raw-cid (or (get cmd-map "cid") (:cid cmd-map))
+        sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "devnet.bitecho.org"))
+        path-str (or (get cmd-map "path") (:path cmd-map))
+        out-file (or (get cmd-map "out_file") (:out-file cmd-map) (get cmd-map "out"))
+        max-bytes (or (get cmd-map "max_bytes") (:max-bytes cmd-map))
+        art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
+        base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))]
+    (if (nil? base-url)
+      {:response {"ok" false "error" "no-relay-configured" "detail" "missing-relay-url"}}
+      (let [client (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 15)) (.build))
+            manifest-blob-cid
+            (cond
+              (and (string? raw-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim raw-cid)))
+              (str/lower-case (str/trim raw-cid))
+
+              (and (string? path-str) (not (str/blank? path-str)))
+              (try
+                (let [url (str base-url "/artifact/v1/pointer?subnet=" (java.net.URLEncoder/encode sub-str "UTF-8")
+                               "&path=" (java.net.URLEncoder/encode (str path-str) "UTF-8"))
+                      req (-> (HttpRequest/newBuilder (URI/create url)) (.timeout (Duration/ofSeconds 15)) (.GET) (.build))
+                      resp (.send client req (HttpResponse$BodyHandlers/ofString))
+                      parsed (when (= 200 (.statusCode resp)) (edn/read-string (.body resp)))]
+                  (some-> (or (:cid parsed) (get-in parsed [:pointer :pointer/target])) str str/lower-case))
+                (catch Exception _ nil))
+
+              :else nil)]
+        (if-not (and (string? manifest-blob-cid) (re-matches #"^[0-9a-f]{64}$" manifest-blob-cid))
+          {:response {"ok" false "error" "pointer-not-found" "detail" (str sub-str "/" path-str)}}
+          (try
+            (let [mreq (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/blob/" manifest-blob-cid)))
+                           (.timeout (Duration/ofSeconds 30)) (.GET) (.build))
+                  mresp (.send client mreq (HttpResponse$BodyHandlers/ofString))
+                  parsed (when (= 200 (.statusCode mresp)) (json/read-str (.body mresp)))
+                  val-res (chunk-const/validate-manifest
+                           parsed (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))]
+              (if-not (:ok? val-res)
+                {:response {"ok" false "error" (name (:error val-res)) "detail" (:reason val-res)}}
+                (let [manifest (:manifest val-res)
+                      chunks (get manifest "chunks")
+                      expected-sha (get manifest "total_sha256")
+                      total-bytes (long (get manifest "total_bytes"))
+                      md (java.security.MessageDigest/getInstance "SHA-256")
+                      write-out? (and (string? out-file) (not (str/blank? out-file)))
+                      tmp-file (when write-out? (io/file (str out-file ".tmp." (System/currentTimeMillis))))
+                      fos-ref (atom nil)]
+                  (try
+                    (when tmp-file (reset! fos-ref (java.io.FileOutputStream. tmp-file)))
+                    (let [err (loop [rem chunks]
+                                (when (seq rem)
+                                  (let [ch (first rem)
+                                        cid (get ch "cid")
+                                        exp-sz (long (get ch "size"))
+                                        creq (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/blob/" cid)))
+                                                 (.timeout (Duration/ofSeconds 30)) (.GET) (.build))
+                                        cresp (.send client creq (HttpResponse$BodyHandlers/ofByteArray))
+                                        ^bytes bs (.body cresp)
+                                        got-cid (when (= 200 (.statusCode cresp)) (fressian/bytes->hex (crypto/sha256 bs)))]
+                                    (if (and (= 200 (.statusCode cresp)) (= (alength bs) exp-sz) (= got-cid cid))
+                                      (do
+                                        (.update md bs)
+                                        (when-let [^java.io.FileOutputStream fos @fos-ref] (.write fos bs))
+                                        (recur (rest rem)))
+                                      {:error "chunk-fetch-failed" :chunk-cid cid :status (.statusCode cresp)}))))]
+                      (when-let [^java.io.FileOutputStream fos @fos-ref]
+                        (.close fos)
+                        (reset! fos-ref nil))
+                      (if err
+                        (do
+                          (when tmp-file (.delete tmp-file))
+                          {:response {"ok" false "error" (:error err) "chunk_cid" (:chunk-cid err) "status" (:status err)}})
+                        (let [got-sha (fressian/bytes->hex (.digest md))]
+                          (if (not= got-sha expected-sha)
+                            (do
+                              (when tmp-file (.delete tmp-file))
+                              {:response {"ok" false "error" "total-sha256-mismatch" "detail" (str got-sha "!=" expected-sha)}})
+                            (do
+                              (when tmp-file
+                                (Files/move (.toPath tmp-file) (.toPath (io/file out-file))
+                                            (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING])))
+                              {:response (cond-> {"ok" true "cid" manifest-blob-cid "manifest_cid" (:manifest-cid val-res)
+                                                  "total_bytes" total-bytes "total_sha256" got-sha
+                                                  "chunks_count" (count chunks)}
+                                           write-out? (assoc "out_file" out-file))})))))
+                    (catch Exception e
+                      (when-let [^java.io.FileOutputStream fos @fos-ref] (try (.close fos) (catch Exception _ nil)))
+                      (when tmp-file (try (.delete tmp-file) (catch Exception _ nil)))
+                      {:response {"ok" false "error" "assemble-failed" "detail" (.getMessage e)}})))))
+            (catch Exception e
+              {:response {"ok" false "error" "manifest-fetch-failed" "detail" (.getMessage e)}})))))))
+
 (defn handle-serve-line!
   "Processes a single STDIN, --cmd-file JSON line, or control-socket command map in serve mode,
    delegating shared orchestration to `bitecho.shell.light-node-shared/handle-serve-line!`."
@@ -2957,6 +3201,10 @@
                               (on-done (handle-jvm-faucet-claim! m sa id)))
       :handle-statusz! (fn [m sa id rurl copts on-done]
                          (on-done (handle-jvm-statusz! m sa id rurl copts)))
+      :handle-artifact-put-chunked! (fn [m sa id rurl on-done]
+                                      (on-done (handle-jvm-artifact-put-chunked! m sa id rurl)))
+      :handle-artifact-get-chunked! (fn [m sa id rurl on-done]
+                                      (on-done (handle-jvm-artifact-get-chunked! m sa id rurl)))
       :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                  (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
@@ -3853,6 +4101,10 @@
                               (binding [*out* *err*] (on-done (handle-jvm-faucet-claim! m sa id))))
       :handle-statusz! (fn [m sa id rurl o on-done]
                          (binding [*out* *err*] (on-done (handle-jvm-statusz! m sa id rurl o))))
+      :handle-artifact-put-chunked! (fn [m sa id rurl on-done]
+                                      (binding [*out* *err*] (on-done (handle-jvm-artifact-put-chunked! m sa id rurl))))
+      :handle-artifact-get-chunked! (fn [m sa id rurl on-done]
+                                      (binding [*out* *err*] (on-done (handle-jvm-artifact-get-chunked! m sa id rurl))))
       :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                  (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]

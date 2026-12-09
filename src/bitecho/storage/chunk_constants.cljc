@@ -505,3 +505,120 @@
       (some? content-length) (assoc "Content-Length" (str content-length))
       (and (string? content-range) (not (str/blank? content-range))) (assoc "Content-Range" content-range)
       sandbox-csp? (assoc "Content-Security-Policy" "sandbox"))))
+
+;; =============================================================================
+;; 8. Pure BIP-044 Chunked Upload Planning & Canonical Manifest Construction
+;; =============================================================================
+
+(defn plan-chunk-slices
+  "Pure Sans-IO chunk slice planner for BIP-044 / BIP-017a `artifact-put-chunked`:
+   - Fails closed on non-positive `total-bytes` or `requested-chunk-size < min-chunk-bytes`.
+   - Clamps `requested-chunk-size` to `max-chunk-bytes` via `clamp-cap`, emitting a
+     counted `:cap-ceiling-clamped` `:diagnose` effect when exceeded (Rule 5).
+   - Enforces `<= max-chunks-per-manifest` (8192).
+   - Returns `{:ok? true :chunk-size N :slices [{:index i :offset o :size s} ...] :effects [...]}`."
+  ([total-bytes] (plan-chunk-slices total-bytes nil))
+  ([total-bytes requested-chunk-size]
+   (cond
+     (or (not (integer-number? total-bytes)) (not (pos? (long total-bytes))))
+     {:ok? false
+      :error :invalid-total-bytes
+      :reason "total-bytes-must-be-positive-integer"
+      :effects [{:type :diagnose :kind :invalid-total-bytes :reason "total-bytes-must-be-positive-integer"}]}
+
+     (and (some? requested-chunk-size)
+          (or (not (integer-number? requested-chunk-size))
+              (< (long requested-chunk-size) min-chunk-bytes)))
+     {:ok? false
+      :error :chunk-size-too-small
+      :reason (str "chunk-size-must-be-at-least-" min-chunk-bytes)
+      :effects [{:type :diagnose :kind :chunk-size-too-small :reason (str "chunk-size-must-be-at-least-" min-chunk-bytes)}]}
+
+     :else
+     (let [tb (long total-bytes)
+           raw-cs (long (or requested-chunk-size default-chunk-bytes))
+           {:keys [value effects]} (clamp-cap :chunk-bytes max-chunk-bytes raw-cs)
+           eff-cs (long value)
+           chunk-count (quot (+ tb (dec eff-cs)) eff-cs)]
+       (if (> chunk-count max-chunks-per-manifest)
+         {:ok? false
+          :error :too-many-chunks
+          :reason (str "chunk-count-" chunk-count "-exceeds-max-" max-chunks-per-manifest)
+          :effects (conj (vec effects)
+                         {:type :diagnose
+                          :kind :too-many-chunks
+                          :chunk-count chunk-count
+                          :ceiling max-chunks-per-manifest
+                          :reason (str "chunk-count-" chunk-count "-exceeds-max-" max-chunks-per-manifest)})}
+         (let [slices (vec
+                       (for [i (range chunk-count)]
+                         (let [off (* i eff-cs)
+                               sz (min eff-cs (- tb off))]
+                           {:index i :offset off :size sz})))]
+           {:ok? true
+            :chunk-size eff-cs
+            :total-bytes tb
+            :slices slices
+            :effects (vec effects)}))))))
+
+(defn build-chunk-manifest
+  "Pure Sans-IO BIP-017a v1 manifest builder for `artifact-put-chunked`:
+   - Constructs the canonical manifest map, validates fail-closed via `validate-manifest`,
+     and returns RFC 8785 JCS JSON (`:jcs-json`), content-addressed `:blob-cid`
+     (`SHA-256(jcs-bytes)`), and domain-separated `:manifest-cid`."
+  [{:keys [artifact-name content-type chunk-size total-bytes total-sha256 state-owner grace-epochs chunks max-bytes]}]
+  (let [raw-manifest {"version" 1
+                      "artifact_name" (str (or artifact-name "artifact.bin"))
+                      "content_type" (or content-type "application/octet-stream")
+                      "chunk_size" (long (or chunk-size default-chunk-bytes))
+                      "total_bytes" (long (or total-bytes 0))
+                      "total_sha256" (when (string? total-sha256) (str/lower-case (str/trim total-sha256)))
+                      "state_owner" (when (string? state-owner) (str/lower-case (str/trim state-owner)))
+                      "retention_policy" {"grace_epochs" (long (or grace-epochs min-grace-epochs))}
+                      "chunks" (vec (or chunks []))}
+        val-res (validate-manifest raw-manifest (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))]
+    (if-not (:ok? val-res)
+      val-res
+      (let [norm-m (:manifest val-res)
+            jcs-json (jcs-canonicalize norm-m)
+            blob-cid (fressian/bytes->hex (crypto/sha256 (fressian/utf8->bytes jcs-json)))]
+        {:ok? true
+         :manifest norm-m
+         :jcs-json jcs-json
+         :blob-cid blob-cid
+         :manifest-cid (:manifest-cid val-res)
+         :effects []}))))
+
+(defn resolve-chunked-pointer-seq
+  "Pure Sans-IO monotonic pointer sequence resolver for BIP-044 `artifact-put-chunked`
+   (mirrors `bitecho.light-node.core/prepare-artifact-put`):
+   - Computes `prev-seq` as `(max local-min-seq local-pointer-seq local-tombstone-seq remote-seq)`.
+   - Defaults to `(inc prev-seq)` when `explicit-seq` is nil.
+   - Fails closed with `:stale-pointer-seq` + counted `:diagnose` effect when `seq-num <= prev-seq`."
+  ([state subnet path explicit-seq]
+   (resolve-chunked-pointer-seq state subnet path explicit-seq 0))
+  ([state subnet path explicit-seq remote-seq]
+   (let [clean-path (str/replace (str/trim (str (or path ""))) #"^/+" "")
+         local-min (long (or (get-in state [:artifact-min-seqs [subnet clean-path]]) 0))
+         local-ptr (long (or (get-in state [:artifact-pointers [subnet clean-path] :pointer/seq]) 0))
+         local-tomb (long (or (get-in state [:artifact-tombstones [subnet clean-path] :pointer/seq]) 0))
+         rem-s (long (or remote-seq 0))
+         prev-seq (max local-min local-ptr local-tomb rem-s)
+         seq-num (long (if (some? explicit-seq) explicit-seq (inc prev-seq)))]
+     (if (<= seq-num prev-seq)
+       {:ok? false
+        :error :stale-pointer-seq
+        :seq seq-num
+        :current-seq prev-seq
+        :path clean-path
+        :reason (str "stale-pointer-seq:" seq-num "<=" prev-seq)
+        :effects [{:type :diagnose
+                   :kind :stale-pointer-seq
+                   :seq seq-num
+                   :current-seq prev-seq
+                   :path clean-path}]}
+       {:ok? true
+        :seq seq-num
+        :prev-seq prev-seq
+        :path clean-path
+        :effects []}))))

@@ -498,6 +498,12 @@
                             (and (:statusz-verb? cls2) (:handle-statusz! io))
                             ((:handle-statusz! io) effective-map-with-now state-atom identity relay-url conn-opts after-cmd!)
 
+                            (and (:chunked-artifact-put-verb? cls2) (:handle-artifact-put-chunked! io))
+                            ((:handle-artifact-put-chunked! io) effective-map-with-now state-atom identity relay-url after-cmd!)
+
+                            (and (:chunked-artifact-get-verb? cls2) (:handle-artifact-get-chunked! io))
+                            ((:handle-artifact-get-chunked! io) effective-map-with-now state-atom identity relay-url after-cmd!)
+
                             (:storage-put-net? cls2)
                             (let [st0 @state-atom
                                   art-relay (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
@@ -864,6 +870,12 @@
 
                                                 (and (:statusz-verb? cls) (:handle-statusz! io))
                                                 ((:handle-statusz! io) cmd-map state-atom identity effective-relay-url opts after-cmd!)
+
+                                                (and (:chunked-artifact-put-verb? cls) (:handle-artifact-put-chunked! io))
+                                                ((:handle-artifact-put-chunked! io) cmd-map state-atom identity effective-relay-url after-cmd!)
+
+                                                (and (:chunked-artifact-get-verb? cls) (:handle-artifact-get-chunked! io))
+                                                ((:handle-artifact-get-chunked! io) cmd-map state-atom identity effective-relay-url after-cmd!)
 
                                                 (:storage-put-net? cls)
                                                 (let [st0 @state-atom

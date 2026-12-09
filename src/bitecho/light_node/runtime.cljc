@@ -181,6 +181,8 @@
      :stage-c-verb? (contains? stage-c-verbs v)
      :faucet-claim-verb? (= "faucet-claim" v)
      :statusz-verb? (= "statusz" v)
+     :chunked-artifact-put-verb? (= "artifact-put-chunked" eff-domain-verb)
+     :chunked-artifact-get-verb? (= "artifact-get-chunked" eff-domain-verb)
      :storage-put-net? (and (= eff-domain-verb "storage-put") (not local-only?))
      :artifact-put-net? (and (= eff-domain-verb "artifact-put") (not local-only?))
      :directory-fetch? (and (contains? #{"directory-lookup" "directory-verify"} v)
