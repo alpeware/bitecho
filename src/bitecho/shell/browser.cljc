@@ -2549,3 +2549,207 @@
        :agent-pubkey pubkey-hex
        :event clean
        :signature sig-hex})))
+
+;; =============================================================================
+;; BUG-WEBRTC-ASYMMETRIC-P2P-FAILOVER: Single-Authority P2P Liveness & Failover
+;; =============================================================================
+
+(def default-p2p-stall-timeout-ms
+  "Unacked outbound P2P TX stall threshold before automatic failover to mesh (15s)."
+  15000)
+
+(def default-p2p-ice-disconnect-grace-ms
+  "Grace window for ICE 'disconnected' before automatic failover to mesh (5s)."
+  5000)
+
+(defn initial-p2p-liveness-state
+  "Pure initial single-authority P2P liveness state map (Rule 4)."
+  []
+  {:peers {}
+   :diagnostics {:asymmetric-stall-failovers 0
+                 :ice-failovers 0
+                 :reconnect-teardowns 0
+                 :ignored-stale 0}})
+
+(defn next-p2p-peer-generation
+  "Pure helper (H1 fix): computes the next monotonic generation for `peer-pk` across BOTH
+   active `:p2p-channels` and `:p2p-liveness` so post-teardown re-dials never reset to gen 1
+   after `:close-p2p-peer` dissocs the channel entry."
+  [p2p-channels p2p-liveness peer-pk]
+  (let [ch-gen (long (or (get-in p2p-channels [peer-pk :generation]) 0))
+        live-gen (long (or (get-in p2p-liveness [:peers peer-pk :generation]) 0))]
+    (inc (max ch-gen live-gen))))
+
+(defn- p2p-stale-event?
+  [prev-peer ev-gen]
+  (let [cur-gen (long (or (:generation prev-peer) 0))]
+    (and (some? ev-gen) (< (long ev-gen) cur-gen))))
+
+(defn transition-p2p-liveness
+  "Pure single-authority generation-tagged reducer `(transition-p2p-liveness state event) -> [new-state effects]`.
+   Detects half-open asymmetric WebRTC P2P stalls (unacked TX >= stall-timeout-ms), ICE failures/disconnects,
+   ignores stale-generation callbacks with counted `:diagnose`, and tears down all open P2P peers on `:reconnect-teardown`."
+  [state event]
+  (let [st0 (or state (initial-p2p-liveness-state))
+        ev-type (:type event)
+        now-ms (long (or (:now-ms event) 0))
+        pid (:peer-pk event)
+        sid (:session-id event)
+        ev-gen (:generation event)]
+    (case ev-type
+      :p2p-open
+      (let [prev (get-in st0 [:peers pid])]
+        (if (p2p-stale-event? prev ev-gen)
+          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
+           [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+          (let [next-gen (max (long (or ev-gen 1)) (long (or (:generation prev) 0)))]
+            [(assoc-in st0 [:peers pid]
+                       {:peer-pk pid
+                        :session-id (or sid (:session-id prev))
+                        :generation next-gen
+                        :phase :open
+                        :ice-state "connected"
+                        :last-rx-ms now-ms
+                        :last-tx-ms nil
+                        :unacked-count 0
+                        :unacked-since-ms nil
+                        :ice-disconnected-since-ms nil})
+             []])))
+
+      :p2p-tx
+      (let [prev (get-in st0 [:peers pid])]
+        (cond
+          (p2p-stale-event? prev ev-gen)
+          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
+           [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+
+          (not= :open (:phase prev))
+          [st0 []]
+
+          :else
+          [(assoc-in st0 [:peers pid]
+                     (assoc prev
+                            :last-tx-ms now-ms
+                            :unacked-count (inc (long (or (:unacked-count prev) 0)))
+                            :unacked-since-ms (or (:unacked-since-ms prev) now-ms)))
+           []]))
+
+      :p2p-rx
+      (let [prev (get-in st0 [:peers pid])]
+        (cond
+          (p2p-stale-event? prev ev-gen)
+          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
+           [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+
+          (nil? prev)
+          [st0 []]
+
+          :else
+          [(assoc-in st0 [:peers pid]
+                     (assoc prev
+                            :last-rx-ms now-ms
+                            :unacked-count 0
+                            :unacked-since-ms nil))
+           []]))
+
+      :p2p-ice-state
+      (let [prev (get-in st0 [:peers pid])
+            ice-s (str/lower-case (str (or (:state event) "")))]
+        (cond
+          (p2p-stale-event? prev ev-gen)
+          [(update-in st0 [:diagnostics :ignored-stale] (fnil inc 0))
+           [{:effect :diagnose :reason :ignored-stale :peer-pk pid :event-gen ev-gen :current-gen (:generation prev)}]]
+
+          (nil? prev)
+          [st0 []]
+
+          (contains? #{"failed" "closed"} ice-s)
+          (if (= :closed (:phase prev))
+            [st0 []]
+            (let [eff-sid (or sid (:session-id prev))]
+              [(-> st0
+                   (assoc-in [:peers pid] (assoc prev :phase :closed :ice-state ice-s :unacked-count 0 :unacked-since-ms nil))
+                   (update-in [:diagnostics :ice-failovers] (fnil inc 0)))
+               [{:effect :close-p2p-peer :peer-pk pid :session-id eff-sid :generation (:generation prev)}
+                {:effect :downgrade-to-mesh :peer-pk pid :session-id eff-sid :reason (str "p2p-ice-" ice-s)}
+                {:effect :diagnose :reason :p2p-ice-failover :peer-pk pid :session-id eff-sid :ice-state ice-s}]]))
+
+          (= "disconnected" ice-s)
+          [(assoc-in st0 [:peers pid]
+                     (assoc prev
+                            :ice-state "disconnected"
+                            :ice-disconnected-since-ms (or (:ice-disconnected-since-ms prev) now-ms)))
+           []]
+
+          (contains? #{"connected" "completed"} ice-s)
+          [(assoc-in st0 [:peers pid]
+                     (assoc prev
+                            :ice-state ice-s
+                            :ice-disconnected-since-ms nil))
+           []]
+
+          :else
+          [st0 []]))
+
+      :tick
+      (let [stall-ms (long (or (:stall-timeout-ms event) default-p2p-stall-timeout-ms))
+            grace-ms (long (or (:ice-grace-ms event) default-p2p-ice-disconnect-grace-ms))]
+        (reduce-kv
+         (fn [[acc-st acc-effs] pk p]
+           (if-not (= :open (:phase p))
+             [acc-st acc-effs]
+             (let [unacked? (and (pos? (long (or (:unacked-count p) 0)))
+                                 (some? (:unacked-since-ms p))
+                                 (>= (- now-ms (long (:unacked-since-ms p))) stall-ms))
+                   ice-timed-out? (and (= "disconnected" (:ice-state p))
+                                       (some? (:ice-disconnected-since-ms p))
+                                       (>= (- now-ms (long (:ice-disconnected-since-ms p))) grace-ms))]
+               (cond
+                 unacked?
+                 [(-> acc-st
+                      (assoc-in [:peers pk] (assoc p :phase :closed :unacked-count 0 :unacked-since-ms nil))
+                      (update-in [:diagnostics :asymmetric-stall-failovers] (fnil inc 0)))
+                  (into acc-effs
+                        [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
+                         {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-asymmetric-stall"}
+                         {:effect :diagnose :reason :p2p-asymmetric-stall-failover :peer-pk pk :session-id (:session-id p)}])]
+
+                 ice-timed-out?
+                 [(-> acc-st
+                      (assoc-in [:peers pk] (assoc p :phase :closed :ice-state "failed" :ice-disconnected-since-ms nil))
+                      (update-in [:diagnostics :ice-failovers] (fnil inc 0)))
+                  (into acc-effs
+                        [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation (:generation p)}
+                         {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "p2p-ice-disconnect-timeout"}
+                         {:effect :diagnose :reason :p2p-ice-failover :peer-pk pk :session-id (:session-id p) :ice-state "disconnected"}])]
+
+                 :else
+                 [acc-st acc-effs]))))
+         [st0 []]
+         (:peers st0)))
+
+      :reconnect-teardown
+      (reduce-kv
+       (fn [[acc-st acc-effs] pk p]
+         (let [next-gen (inc (long (or (:generation p) 0)))
+               was-open? (= :open (:phase p))
+               p' (assoc p
+                         :generation next-gen
+                         :phase :closed
+                         :ice-state "closed"
+                         :unacked-count 0
+                         :unacked-since-ms nil
+                         :ice-disconnected-since-ms nil)]
+           (if was-open?
+             [(-> acc-st
+                  (assoc-in [:peers pk] p')
+                  (update-in [:diagnostics :reconnect-teardowns] (fnil inc 0)))
+              (into acc-effs
+                    [{:effect :close-p2p-peer :peer-pk pk :session-id (:session-id p) :generation next-gen}
+                     {:effect :downgrade-to-mesh :peer-pk pk :session-id (:session-id p) :reason "reconnect-teardown"}
+                     {:effect :diagnose :reason :p2p-reconnect-teardown :peer-pk pk :session-id (:session-id p)}])]
+             [(assoc-in acc-st [:peers pk] p') acc-effs])))
+       [st0 []]
+       (:peers st0))
+
+      [st0 []])))

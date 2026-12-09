@@ -166,7 +166,7 @@
     (seq? x) (mapv redact-for-js x)
     :else x))
 
-(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state!)
+(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event!)
 
 (defn- prune-ghost-sessions
   "Removes restored sessions whose ephemeral/session keys (:tx-key, :ephemeral-priv)
@@ -1443,7 +1443,13 @@
                                                           :timestamp-ms (.now js/Date)})
                           false))]
           (if p2p-ok?
-            {:mesh-submitted? false :p2p-direct? true :mesh-peers-targeted 0 :p2p-peers-targeted 1 :error nil}
+            (do
+              (apply-p2p-liveness-event! node-atom {:type :p2p-tx
+                                                    :peer-pk peer-pk
+                                                    :session-id (or (:p2p-session-id env) (:session-id entry))
+                                                    :generation (long (or (:generation entry) 1))
+                                                    :now-ms (.now js/Date)})
+              {:mesh-submitted? false :p2p-direct? true :mesh-peers-targeted 0 :p2p-peers-targeted 1 :error nil})
             (let [mesh-res (send-to-all-channels! node-atom env)]
               (assoc mesh-res :p2p-direct? false :p2p-peers-targeted 0))))
         (do
@@ -1455,6 +1461,37 @@
     :else
     (let [mesh-res (send-to-all-channels! node-atom env)]
       (assoc mesh-res :p2p-direct? false :p2p-peers-targeted 0))))
+
+(defn- apply-p2p-liveness-event!
+  "BUG-WEBRTC-ASYMMETRIC-P2P-FAILOVER: Drives pure single-authority `browser/transition-p2p-liveness`
+   on `node-atom` and executes resulting `:close-p2p-peer`, `:downgrade-to-mesh`, and `:diagnose` effects."
+  [node-atom event]
+  (when (and node-atom @node-atom)
+    (let [[next-st effs] (browser/transition-p2p-liveness (:p2p-liveness @node-atom) event)]
+      (swap! node-atom assoc :p2p-liveness next-st)
+      (doseq [eff effs]
+        (case (:effect eff)
+          :close-p2p-peer
+          (let [pk (:peer-pk eff)
+                entry (get-in @node-atom [:p2p-channels pk])]
+            (when-let [^js ch (:channel entry)]
+              (try (.close ch) (catch :default _ nil)))
+            (swap! node-atom update :p2p-channels dissoc pk))
+
+          :downgrade-to-mesh
+          (when-let [sid (:session-id eff)]
+            (set-p2p-channel-state node-atom sid false {:error (or (:reason eff) "p2p-failover")}))
+
+          :diagnose
+          (let [reason (or (:reason eff) :p2p-liveness-diagnose)]
+            (swap! node-atom update-in [:light-state :diagnostics reason] (fnil inc 0))
+            (emit-browser-event! node-atom {:type "diagnose"
+                                            :kind reason
+                                            :peer-id (:peer-pk eff)
+                                            :session-id (:session-id eff)
+                                            :reason (name reason)
+                                            :timestamp-ms (.now js/Date)}))
+          nil)))))
 
 (defn dial-browser-p2p-peer!
   "Dials a remote P2P candidate peer via WebRTC DataChannel in the browser per Rule 4."
@@ -1497,7 +1534,11 @@
                         :channel-label "bitecho-p2p"
                         :on-open
                         (fn [{:keys [channel]}]
-                          (let [my-gen (inc (long (or (get-in @node-atom [:p2p-channels peer-pk :generation]) 0)))
+                          (let [st-snap @node-atom
+                                my-gen (browser/next-p2p-peer-generation
+                                        (:p2p-channels st-snap)
+                                        (:p2p-liveness st-snap)
+                                        peer-pk)
                                 new-entry {:channel channel
                                            :conn-atom p2p-conn-atom
                                            :session-id sid
@@ -1538,9 +1579,19 @@
                                 bind-env (build-p2p-link-bind-envelope local-pub local-priv sid)
                                 wire-bytes (fressian/encode-wire bind-env)]
                             (try (.send channel wire-bytes) (catch :default _ nil)))
+                          (apply-p2p-liveness-event! node-atom {:type :p2p-open
+                                                                :peer-pk peer-pk
+                                                                :session-id sid
+                                                                :generation (long (or (get-in @node-atom [:p2p-channels peer-pk :generation]) 1))
+                                                                :now-ms (.now js/Date)})
                           (set-p2p-channel-state node-atom sid true {:transport tr-name}))
                         :on-deliver-message
                         (fn [env]
+                          (apply-p2p-liveness-event! node-atom {:type :p2p-rx
+                                                                :peer-pk peer-pk
+                                                                :session-id sid
+                                                                :generation (long (or (get-in @node-atom [:p2p-channels peer-pk :generation]) 1))
+                                                                :now-ms (.now js/Date)})
                           (handle-inbound-wire-envelope! node-atom env))})]
               (when-not (:ok? res)
                 (set-p2p-channel-state node-atom sid false {:error (or (:error res) "p2p-dial-failed")}))
@@ -2288,7 +2339,8 @@
                                                 :visibility vis
                                                 :active? active?})]
                                (swap! node-atom assoc :auto-sync st')
-                               (execute-browser-auto-sync-effects! node-atom effs))))
+                               (execute-browser-auto-sync-effects! node-atom effs)
+                               (apply-p2p-liveness-event! node-atom {:type :tick :now-ms (.now js/Date)}))))
                          interval-ms)]
           (when (and new-timer (fn? (aget new-timer "unref")))
             (.call (aget new-timer "unref") new-timer))
@@ -5039,6 +5091,18 @@
                                   (record-browser-backup-diag! na :backup-restore-failed {:stage :network :error msg})
                                   (clj->js {"ok" false "error" "backup-restore-failed" "detail" msg}))))))))))))))
 
+(defn- reconnect-browser-node!
+  "BUG-WEBRTC-ASYMMETRIC-P2P-FAILOVER: Tears down stale P2P datachannels and mesh channels
+   cleanly (bumping generations via `:reconnect-teardown`) before re-dialing the mesh."
+  [opts]
+  (when-let [na @active-node-atom]
+    (apply-p2p-liveness-event! na {:type :reconnect-teardown :now-ms (.now js/Date)})
+    (doseq [[_ ^js ch] (:active-channels @na)]
+      (when ch
+        (try (.close ch) (catch :default _ nil))))
+    (swap! na assoc :active-channels {}))
+  (js/Promise.resolve (connect-mesh opts)))
+
 (defn build-light-node-api
   "Constructs the unified `BitechoLightNode` browser console CLI & v1.1.0 Headless API object
    exposing EVERY Node/JVM CLI verb from `browser-cli/browser-cli-verb-inventory` as a camelCase
@@ -5054,7 +5118,7 @@
                  "cli" exec-light-node-cli
                  "verbs" (fn [] (js/Promise.resolve (clj->js browser-cli/browser-cli-verb-inventory)))
                  "peers" (fn [] (get-peers-status @active-node-atom))
-                 "reconnect" (fn [& [opts]] (js/Promise.resolve (connect-mesh opts)))
+                 "reconnect" (fn [& [opts]] (reconnect-browser-node! opts))
                  "autoUpdaterStatus" (fn [] (js/Promise.resolve (clj->js (or @browser-updater-atom {:status "not-started"}))))
                  "initNode" init-node
                  "stopNode" stop-node
@@ -5176,7 +5240,7 @@
 (gobj/set api "cli" exec-light-node-cli)
 (gobj/set api "verbs" (fn [] (js/Promise.resolve (clj->js browser-cli/browser-cli-verb-inventory))))
 (gobj/set api "peers" (fn [] (get-peers-status @active-node-atom)))
-(gobj/set api "reconnect" (fn [& [opts]] (js/Promise.resolve (connect-mesh opts))))
+(gobj/set api "reconnect" (fn [& [opts]] (reconnect-browser-node! opts)))
 (gobj/set api "backupPut" browser-backup-put-v1)
 (gobj/set api "backupRestore" browser-backup-restore-v1)
 (gobj/set api "backupStatus" browser-backup-status-v1)
