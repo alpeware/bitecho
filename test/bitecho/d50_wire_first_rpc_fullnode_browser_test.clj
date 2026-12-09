@@ -355,3 +355,57 @@
       (is (= 3 (get-in sanitized [:light-state :diagnostics :statusz-http-fallback])))
       (is (= {:cause "target-peer-not-open" :target_peer_id "ns2"}
              (get-in sanitized [:light-state :diagnostics :last_statusz_fallback]))))))
+
+;; =============================================================================
+;; 7. `BitechoLightNode` Facade `queryStatusz` Export & Probe-Path Invariant
+;; =============================================================================
+
+(deftest light-node-facade-exposes-query-statusz-test
+  (let [browser-src (slurp "src/bitecho/browser_main.cljs")
+        build-script (slurp "scripts/build-browser-bundle.sh")
+        facade-start (.indexOf browser-src "(defn build-light-node-api")
+        facade-end (.indexOf browser-src "(def light-node-api" facade-start)
+        facade-body (when (and (>= facade-start 0) (> facade-end facade-start))
+                      (subs browser-src facade-start facade-end))]
+    (testing "build-light-node-api explicitly exposes queryStatusz on the window.BitechoLightNode facade"
+      (is (some? facade-body)
+          "browser_main.cljs must define build-light-node-api before light-node-api")
+      (is (and (some? facade-body)
+               (boolean (re-find #"\"queryStatusz\"\s+query-statusz!" facade-body)))
+          "build-light-node-api must attach \"queryStatusz\" -> query-statusz! on the BitechoLightNode facade"))
+    (testing "build-browser-bundle.sh pure-browser :advanced smoke check verifies BitechoLightNode.queryStatusz"
+      (is (str/includes? build-script "'queryStatusz'")
+          "scripts/build-browser-bundle.sh must assert BitechoLightNode.queryStatusz is a function on the :advanced bundle")
+      (is (str/includes? build-script "LN.queryStatusz")
+          "scripts/build-browser-bundle.sh must invoke LN.queryStatusz on the :advanced bundle"))))
+
+(deftest statusz-probe-badge-transport-generative-test
+  (testing "when BitechoLightNode.queryStatusz is wired, Relay Pool Health badge transport is always wire or true fallback cause (never direct-fetch)"
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [open-peers gen-open-peers
+                              target gen-peer-id
+                              wire-failed? gen/boolean
+                              epoch (gen/choose 1 1000000)]
+                             (let [d1 (browser/choose-statusz-transport
+                                       {:open-peers open-peers
+                                        :target-peer-id target
+                                        :relay-only? false})
+                                   result (if (= :wire (:transport d1))
+                                            (if wire-failed?
+                                              (let [fb (browser/choose-statusz-transport
+                                                        {:open-peers open-peers
+                                                         :target-peer-id target
+                                                         :relay-only? false
+                                                         :wire-failed? true})]
+                                                (browser/format-statusz-result {:epoch epoch} "http" (:diagnose fb)))
+                                              (browser/format-statusz-result {:epoch epoch} "wire" nil))
+                                            (browser/format-statusz-result {:epoch epoch} "http" (:diagnose d1)))
+                                   badge-transport (:transport result)
+                                   badge-cause (:fallback_cause result)]
+                               (and (not= "direct-fetch" badge-cause)
+                                    (if (and (contains? (set open-peers) target) (not wire-failed?))
+                                      (and (= "wire" badge-transport) (nil? badge-cause))
+                                      (and (= "http" badge-transport)
+                                           (contains? #{"target-peer-not-open" "wire-rpc-failed"} badge-cause)))))))]
+      (is (:pass? res) (pr-str res)))))
