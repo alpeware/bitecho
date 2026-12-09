@@ -37,9 +37,12 @@
                        (false? (core-infra/pointer-requires-target-blob-hydration? tomb-anc))
                        (false? (core-infra/pointer-requires-target-blob-hydration? ord-ptr))))))
 
-(deftest test-full-node-main-hydrates-anchor-cold-blobs-before-submit
-  (let [src (slurp "src/bitecho/full_node_main.cljs")]
-    (is (str/includes? src "core-infra/pointer-requires-target-blob-hydration?")
+(deftest test-full-node-and-jvm-http-hydrate-anchor-cold-blobs-before-submit
+  (let [node-src (slurp "src/bitecho/full_node_main.cljs")
+        jvm-src (slurp "src/bitecho/shell/http.clj")]
+    (is (str/includes? node-src "core-infra/pointer-requires-target-blob-hydration?")
         "full_node_main.cljs POST /artifact/v1/pointer must hydrate cold blobs for anchor/* and blob-validated pointers")
-    (is (not (str/includes? src "(if (and (= \"subnet/policy\" (:pointer/path ptr))"))
-        "full_node_main.cljs must not restrict cold-blob pre-hydration solely to subnet/policy")))
+    (is (not (str/includes? node-src "(if (and (= \"subnet/policy\" (:pointer/path ptr))"))
+        "full_node_main.cljs must not restrict cold-blob pre-hydration solely to subnet/policy")
+    (is (>= (count (re-seq #"core-infra/pointer-requires-target-blob-hydration\?" jvm-src)) 2)
+        "shell/http.clj must pre-hydrate cold blobs on BOTH RPC :pointer-put and HTTP POST /artifact/v1/pointer (M2 parity)")))

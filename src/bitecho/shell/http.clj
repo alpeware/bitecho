@@ -1595,11 +1595,22 @@
         (if-not (and (map? (:pointer p)) subnet-runtime)
           {:ok? false :error (if subnet-runtime :invalid-pointer :subnet-runtime-unavailable)}
           (let [ptr (core-infra/normalize-artifact-pointer (:pointer p))
+                now-ms (System/currentTimeMillis)
+                _ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
+                    (infra/resolve-cid-blob! subnet-runtime (:pointer/target ptr) now-ms)
+                    (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
+                      (let [inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
+                            sid (or (:subnet-id inst) (:pointer/subnet ptr))
+                            prev-ptr (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                                         (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
+                            prev-target (:pointer/target prev-ptr)]
+                        (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
+                          (infra/resolve-cid-blob! subnet-runtime prev-target now-ms)))))
                 r (infra/submit-event! subnet-runtime
                                        {:type :publish-pointer
                                         :pointer ptr
                                         :sender (or (:pointer/authority ptr) (:sender p))
-                                        :now-ms (System/currentTimeMillis)})]
+                                        :now-ms now-ms})]
             (if (:ok? r)
               {:ok? true :data {:pointer ptr}}
               {:ok? false :error (or (:error r) :pointer-put-failed)}))))
@@ -2834,7 +2845,17 @@
                                  {:response/status 400
                                   :response/headers {"Content-Type" "application/json; charset=utf-8"}
                                   :response/body (json/write-str {"ok" false "error" "invalid-pointer"})})
-                  (let [sub-res (infra/submit-event! target-rt
+                  (let [_ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
+                            (infra/resolve-cid-blob! target-rt (:pointer/target ptr) now-ms)
+                            (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
+                              (let [inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
+                                    sid (or (:subnet-id inst) (:pointer/subnet ptr))
+                                    prev-ptr (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                                                 (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
+                                    prev-target (:pointer/target prev-ptr)]
+                                (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
+                                  (infra/resolve-cid-blob! target-rt prev-target now-ms)))))
+                        sub-res (infra/submit-event! target-rt
                                                      {:type :publish-pointer
                                                       :pointer ptr
                                                       :sender (or (:pointer/authority ptr) (:default-sender target-rt))

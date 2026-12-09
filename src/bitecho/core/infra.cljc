@@ -696,10 +696,11 @@
           (assoc :pointer/chain-depth (long (parse-long-safe depth-raw 0))))))))
 
 (defn pointer-requires-target-blob-hydration?
-  "MATRIX-V3-15: Pure predicate returning true when `POST /artifact/v1/pointer`
-   must hydrate a cold target blob from disk into `[:data :blobs :entries]` before
-   `reduce-subnet` validates the pointer (`subnet/policy`, `anchor/*`, and
-   `:anchor`/`:cert`/`:acme-key-auth`/`:dac` proofs matching `core.subnet:877-881`)."
+  "MATRIX-V3-15: Pure predicate returning true when `POST /artifact/v1/pointer` or
+   RPC `:pointer-put` must hydrate a cold target blob from disk into `[:data :blobs :entries]`
+   before `reduce-subnet` validates the pointer. Expresses the union of shell `subnet/policy`
+   pre-hydration and `core.subnet` blob-validated pointer rules (`anchor/*`, `:anchor`,
+   `:cert`, `:acme-key-auth`, `:dac`)."
   [ptr]
   (let [target (:pointer/target ptr)
         path (str (or (:pointer/path ptr) ""))
