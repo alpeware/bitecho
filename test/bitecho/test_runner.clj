@@ -59,6 +59,7 @@
             [bitecho.d53-faucet-config-runbook-test]
             [bitecho.d54-bip024-circles-on-subnets-test]
             [bitecho.d54-bip024-integration-test]
+            [bitecho.d54-standalone-mcp-http-and-bun-test]
             [bitecho.d55-bip028-phase1-state-root-test]
             [bitecho.d56-bip028-phase2-shells-test]
             [bitecho.d57-bip028-phase3-jvm-shells-test]
