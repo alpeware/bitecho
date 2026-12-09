@@ -92,7 +92,15 @@
             r-no-tree (bip043/validate-repo-manifest (dissoc valid-bitecho-git :root-tree-cid))
             r-bad-cid (bip043/validate-repo-manifest (assoc valid-v2 :manifest-cid "deadbeef"))
             r-bad-sha (bip043/validate-repo-manifest (assoc valid-v2 :commit-sha "not-a-sha"))
-            r-empty-sig (bip043/validate-repo-manifest (assoc valid-v2 :sigs []))]
+            r-empty-sig (bip043/validate-repo-manifest (assoc valid-v2 :sigs []))
+            r-nil-mcid (bip043/validate-repo-manifest (assoc valid-v2 :manifest-cid nil))
+            r-nil-bundle (bip043/validate-repo-manifest (assoc valid-v2 :bundle-cid nil))
+            r-nil-tree (bip043/validate-repo-manifest (assoc valid-bitecho-git :root-tree-cid nil))
+            r-nil-opt (bip043/validate-repo-manifest (assoc valid-v2
+                                                            :base-bundle-cid nil
+                                                            :base-manifest-cid nil
+                                                            :tarball-cid nil
+                                                            :deps-manifest-cid nil))]
         (is (false? (:ok? r-fmt)))
         (is (= :unsupported-storage-format (:error r-fmt)))
         (is (= :diagnose (get-in r-fmt [:diagnose :effect])))
@@ -107,7 +115,11 @@
         (is (false? (:ok? r-bad-sha)))
         (is (= :invalid-commit-sha (:error r-bad-sha)))
         (is (false? (:ok? r-empty-sig)))
-        (is (= :invalid-signatures (:error r-empty-sig)))))))
+        (is (= :invalid-signatures (:error r-empty-sig)))
+        (is (false? (:ok? r-nil-mcid)))
+        (is (false? (:ok? r-nil-bundle)))
+        (is (false? (:ok? r-nil-tree)))
+        (is (true? (:ok? r-nil-opt)))))))
 
 (deftest test-repo-manifest-quorum-and-tamper-rejection
   (let [s1 (make-signer "bip043-q1")
