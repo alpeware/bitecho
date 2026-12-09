@@ -153,12 +153,10 @@
         no-poll? (boolean (some #{"--no-poll"} clean-args))
         ctl? (= verb "ctl")
         serve? (= verb "serve")
-        daemon? (= verb "daemon")
         wait-event? (= verb "wait-event")
         keep-alive-eof? (boolean (some #{"--keep-alive-eof"} clean-args))
         serve-daemon? (and serve? (boolean (some #{"--daemon"} clean-args)))
         ctl-sub (when ctl? (cli/extract-subverb-and-args (rest clean-args)))
-        daemon-sub (when daemon? (cli/extract-subverb-and-args (rest clean-args)))
         ctl-ensure? (and ctl? (= (:subverb ctl-sub) "ensure"))
         default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"
         state-dir (or (extract-flag-value clean-args "--state-dir" nil) default-state-dir)
@@ -246,7 +244,7 @@
     (cond-> {:mode (cond
                      help? :help
                      mcp? :mcp
-                     (or daemon? ctl-ensure? serve-daemon?) :daemon
+                     (or ctl-ensure? serve-daemon?) :daemon
                      ctl? :ctl
                      serve? :serve
                      wait-event? :wait-event
@@ -259,7 +257,7 @@
              :auto-register-home-set? (boolean auto-register-home-set?)
              :keep-alive-eof? keep-alive-eof?
              :transport transport
-             :cmd-map (let [m (when-not (or help? mcp? ctl? serve? wait-event? daemon? ctl-ensure? serve-daemon?)
+             :cmd-map (let [m (when-not (or help? mcp? ctl? serve? wait-event? ctl-ensure? serve-daemon?)
                                 ((or build-cmd-map-fn cli/build-cmd-map)
                                  verb
                                  (if (and (string? first-tok) (str/starts-with? first-tok "--"))
@@ -281,14 +279,12 @@
       ctl-warn-ms (assoc :ctl-warn-ms ctl-warn-ms)
       event-loop-lag-warn-ms (assoc :event-loop-lag-warn-ms event-loop-lag-warn-ms)
       snapshot-encode-warn-ms (assoc :snapshot-encode-warn-ms snapshot-encode-warn-ms)
-      (or daemon? ctl-ensure? serve-daemon?)
+      (or ctl-ensure? serve-daemon?)
       (assoc :daemon-action (cond
                               serve-daemon? "start"
                               ctl-ensure? "ensure"
-                              daemon? (or (:subverb daemon-sub) "start")
                               :else "start")
              :daemon-args (cond
-                            daemon? (or (:subargs daemon-sub) [])
                             ctl-ensure? (or (:subargs ctl-sub) [])
                             :else [])
              :raw-args clean-args)

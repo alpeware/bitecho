@@ -620,30 +620,21 @@ CFG_EOF
 
 cmd_retire_clj_web() {
   assert_preconditions
-  echo "--> Building target/bitecho.jar locally for Phase D..."
-  (cd "${ROOT_DIR}" && clojure -T:build uber)
 
   for node in ns3 ns2 ns1; do
     local ip="${NODE_IPS[$node]}"
-    echo "=== Phase D on ${node} (${ip}): retiring clj-web.git & rolling bitecho.jar ==="
-    rsync -az -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i ${SSH_KEY}" \
-      "${ROOT_DIR}/target/bitecho.jar" "${SSH_USER}@${ip}:/opt/bitecho-infra/bitecho.jar"
+    echo "=== Phase D on ${node} (${ip}): retiring clj-web.git & restarting OpenRC bitecho-infra ==="
 
     ssh_ns "$node" bash -s << 'REMOTE_RETIRE'
 set -euo pipefail
-sudo rm -rf /var/www/clj-web/public/git/clj-web.git
+rm -rf /var/www/clj-web/public/git/clj-web.git
 for doc in /var/www/clj-web/public/index.md /var/www/clj-web/public/llms.txt /var/www/clj-web/public/git/index.md; do
   if [[ -f "$doc" ]]; then
-    sudo sed -i '/clj-web\.git/d' "$doc"
+    sed -i '/clj-web\.git/d' "$doc"
   fi
 done
-sudo /opt/jdk-25/bin/java -Xms64m -Xmx256m \
-  --enable-native-access=ALL-UNNAMED \
-  --add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED \
-  --add-exports=java.base/sun.security.x509=ALL-UNNAMED \
-  -jar /opt/bitecho-infra/bitecho.jar migrate-infra /etc/bitecho-infra/config.edn
-sudo chown -R cljweb:cljweb /var/lib/clj-web
-sudo systemctl restart bitecho-infra.service
+chown -R cljweb:cljweb /var/lib/clj-web
+rc-service bitecho-infra restart
 REMOTE_RETIRE
 
     for _ in {1..20}; do

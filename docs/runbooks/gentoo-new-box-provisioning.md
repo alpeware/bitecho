@@ -69,7 +69,7 @@ gcloud compute disks snapshot "$INSTANCE" \
    sudo cp "$HOME/.ssh/authorized_keys" /root/.ssh/authorized_keys
    sudo chmod 0600 /root/.ssh/authorized_keys
    ```
-3. Run `./scripts/gentoo-stage3-live-migrate.sh` with `--arch amd64 --stage3-url <url> --stage3-sha512 <sha512> --confirm-snapshot`.
+3. Run the one-time Stage3 live migration script (retired from `scripts/` by `BIP-046` after all fleet nodes migrated to Hardened Gentoo OpenRC; recover from git history if ever provisioning from a Debian image) with `--arch amd64 --stage3-url <url> --stage3-sha512 <sha512> --confirm-snapshot`.
    - Ensure `/gentoo/etc/ssh/sshd_config` contains:
      ```text
      PermitRootLogin prohibit-password

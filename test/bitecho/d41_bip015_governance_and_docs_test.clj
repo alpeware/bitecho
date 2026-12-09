@@ -245,7 +245,7 @@
       (is (str/includes? skill-md "--auto-update-interval-ms"))
       (is (str/includes? skill-md "--pin-version"))
       (is (= (count cli/canonical-cli-verbs) 13))
-      (is (= (count browser-cli/browser-unsupported-verbs) 3)))))
+      (is (= (count browser-cli/browser-unsupported-verbs) 2)))))
 
 (deftest test-s-d41-3-docs-links-staleness-and-bip-index
   (testing "Repository documentation has zero hardcoded file:///home/... links and zero stale state.nippy / build-sea.sh instructions"

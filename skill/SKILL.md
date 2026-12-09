@@ -46,7 +46,7 @@ node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node send --to <pe
 
 ## 2. The 13 Canonical Verbs (`BIP-005` + `BIP-039 Wave B`)
 
-All commands work identically in one-shot mode, `ctl` daemon mode, JSONL `serve` mode, and in-browser via `window.BitechoLightNode` (except the 3 OS-impossible daemon/stdio verbs noted in Section 4). Phase-1 legacy verb spellings still desugar cleanly with a counted `:legacy-verb-used` diagnostic.
+All commands work identically in one-shot mode, `ctl` daemon mode, JSONL `serve` mode, and in-browser via `window.BitechoLightNode` (except the 2 OS-impossible daemon/stdio verbs noted in Section 4). Phase-1 legacy verb spellings still desugar cleanly with a counted `:legacy-verb-used` diagnostic.
 
 > [!IMPORTANT]
 > **Burn rules (`100 ECH` floor / `500 ECH` mesh-offer default vs. zero-burn subnets):** Signaling/mesh offers (`connect` / rendezvous) enforce a **`100 ECH` floor** (`burn-below-floor` on explicit `--burn` below `100`) and **default to `500 ECH`** when `--burn` is omitted (`max(floor, 500)`). HTTP artifact `put` operations (`:put-blob` / `:publish-pointer`) default `--burn` to `0` locally and are rejected network-side on non-exempt paid subnets (`:insufficient-burn` / `:insufficient-subnet-burn`) unless funded with at least `--burn 100`. Light-node subnet broadcasts (`send --subnet-id`) enforce the **`100 ECH` floor** on non-exempt paid subnets (`burn-below-floor` locally when `--burn` < `100`, defaulting `--burn` to `100` when omitted, and `:insufficient-burn` on the HTTP relay) unless exempted by a valid broadcast Spend-DAC; direct open P2P legs and designated zero-burn subnets (`bitecho.org/welcome-01`, `chat/simon-nexus-axiom`) allow `--burn 0` for all operations.
@@ -124,9 +124,8 @@ await BitechoLightNode.help();
 ```
 
 ### Browser-Unsupported OS Verbs (`bitecho.browser-cli/browser-unsupported-verbs`)
-Three OS-level verbs are explicitly unsupported in-browser and fail closed with `:unsupported-in-browser` + a counted `:diagnose` event:
+Two OS-level verbs are explicitly unsupported in-browser and fail closed with `:unsupported-in-browser` + a counted `:diagnose` event:
 - `serve` — Browser light node runs live in-page without a local TCP control socket or filesystem `--state-dir`.
-- `daemon` — OS background process/PID management is unavailable in a browser tab.
 - `mcp` — MCP stdio JSON-RPC requires OS stdin/stdout pipes unavailable in a browser tab.
 
 ---

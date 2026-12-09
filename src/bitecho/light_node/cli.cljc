@@ -196,7 +196,6 @@
   {"serve"             {:canonical "serve"   :domain-cmd "serve"}
    "mcp"               {:canonical "serve"   :domain-cmd "mcp"}
    "ctl"               {:canonical "ctl"     :domain-cmd "ctl"}
-   "daemon"            {:canonical "serve"   :domain-cmd "daemon"}
    "wait-event"        {:canonical "wait"    :domain-cmd "wait"}
    "export-p2p-offer"  {:canonical "connect" :domain-cmd "export-p2p-offer"}
    "export-p2p-answer" {:canonical "connect" :domain-cmd "export-p2p-answer"}
@@ -2153,9 +2152,6 @@
 
       "ctl"
       {"cmd" "ctl" "canonical_cmd" "ctl"}
-
-      "daemon"
-      {"cmd" "daemon" "canonical_cmd" "serve"}
 
       "wait-event"
       (assoc (build-cmd-map-inner "wait" clean-tokens) "canonical_cmd" "wait")

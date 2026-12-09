@@ -23,7 +23,6 @@
    (local TCP daemon socket, OS process/PID management, stdio pipe JSON-RPC).
    Every other verb in `cli/all-recognized-cli-verbs-set` is supported in-browser."
   {"serve"  "OS daemon mode (local TCP control socket & filesystem --state-dir) is not available in a browser tab; the browser light node runs live in-page."
-   "daemon" "OS background process management (PID files / start / stop / restart) is not available in a browser tab."
    "mcp"    "MCP stdio JSON-RPC server requires OS stdin/stdout pipes unavailable in a browser tab."})
 
 (def browser-unsupported-verbs

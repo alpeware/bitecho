@@ -366,46 +366,10 @@ if [ ! -x /opt/jdk-25/bin/java ]; then
   rm -f "$TMP_JDK"
 fi
 
-# 4. Log rotation (journald)
-sudo mkdir -p /etc/systemd/journald.conf.d
-cat << 'JOURNALD_CFG' | sudo tee /etc/systemd/journald.conf.d/size-limit.conf > /dev/null
-[Journal]
-SystemMaxUse=100M
-MaxFileSec=7day
-JOURNALD_CFG
-sudo systemctl restart systemd-journald || true
-
-# 5. App directories
+# 4. App directories (Hardened Gentoo + OpenRC supervise-daemon)
 echo "Creating application directories..."
-sudo mkdir -p /opt/bitecho /etc/bitecho /var/lib/bitecho
-sudo chown -R "$(id -un):$(id -gn)" /opt/bitecho /etc/bitecho /var/lib/bitecho
-
-# 6. systemd unit file
-echo "Writing /etc/systemd/system/bitecho.service..."
-cat << 'UNIT' | sudo tee /etc/systemd/system/bitecho.service > /dev/null
-[Unit]
-Description=Bitecho Full Node & Streamlet Validator
-After=network.target
-
-[Service]
-Type=simple
-User=bitecho
-LimitNOFILE=65536
-Restart=always
-RestartSec=3
-ExecStart=/opt/jdk-25/bin/java \
-  -Xms128m -Xmx448m -XX:MaxMetaspaceSize=112m -XX:MaxDirectMemorySize=64m \
-  -XX:+UseCompactObjectHeaders -XX:+UseG1GC \
-  --enable-native-access=ALL-UNNAMED \
-  --add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED \
-  --add-exports=java.base/sun.security.x509=ALL-UNNAMED \
-  -jar /opt/bitecho/bitecho.jar run /etc/bitecho/config.edn
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-sudo systemctl daemon-reload
+mkdir -p /opt/bitecho /etc/bitecho /var/lib/bitecho
+chown -R "$(id -un):$(id -gn)" /opt/bitecho /etc/bitecho /var/lib/bitecho
 REMOTE_BOOTSTRAP
   done
 
@@ -443,7 +407,10 @@ EDN_EOF
 
 verify_release_proof_gate() {
   local version="${1:-$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' "${ROOT_DIR}/src/bitecho/config.cljc" | head -n1)}"
-  version="${version:-0.23.16}"
+  if [[ -z "${version}" ]]; then
+    echo "Error: Could not determine Bitecho version from ${ROOT_DIR}/src/bitecho/config.cljc" >&2
+    return 1
+  fi
   local proof_file="${ROOT_DIR}/docs/releases/v${version}-proof.edn"
 
   echo "--> Step 0a/8: Verifying Release Proof Gate for v${version}..."
@@ -1070,43 +1037,22 @@ TXT_BOOTSTRAP_EOF
   if [[ "$canary_mode" == "true" || "$rolling_mode" == "true" ]]; then
     ordered_nodes=("node3" "node2" "node1")
     echo "Canary Phase 1: Restarting infra canary ns3 and validator canary node3..."
-    ssh_cmd ns3 "sudo systemctl restart bitecho-infra.service 2>/dev/null || true" || true
+    ssh_cmd ns3 "rc-service bitecho-infra restart 2>/dev/null || true" || true
   fi
   for node in "${ordered_nodes[@]}"; do
     local ip
     ip="$(get_ip "$node")"
-    local target_runtime="${VALIDATOR_RUNTIME:-jvm}"
-    echo "Updating bitecho.service (runtime=${target_runtime}) and restarting on ${node} (${ip})..."
+    local target_runtime="${VALIDATOR_RUNTIME:-node}"
+    echo "Updating active-runtime.env (runtime=${target_runtime}) and restarting bitecho-validator via OpenRC on ${node} (${ip})..."
     ssh_cmd "$node" bash -s << SERVICE_UNIT
 set -euo pipefail
-if [ -f /opt/bitecho/run-node.sh ]; then
-  chmod +x /opt/bitecho/run-node.sh
-  printf 'RUNTIME=%s\n' "${target_runtime}" > /opt/bitecho/active-runtime.env
-  EXEC_CMD="/opt/bitecho/run-node.sh /etc/bitecho/config.edn"
-else
-  EXEC_CMD="/opt/jdk-25/bin/java -Xms128m -Xmx448m -XX:MaxMetaspaceSize=112m -XX:MaxDirectMemorySize=64m -XX:+UseCompactObjectHeaders -XX:+UseG1GC --enable-native-access=ALL-UNNAMED --add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED --add-exports=java.base/sun.security.x509=ALL-UNNAMED -jar /opt/bitecho/bitecho.jar run /etc/bitecho/config.edn"
+if [ ! -f /opt/bitecho/run-node.sh ]; then
+  echo "FATAL: /opt/bitecho/run-node.sh missing on ${node}" >&2
+  exit 1
 fi
-cat << UNIT | sudo tee /etc/systemd/system/bitecho.service > /dev/null
-[Unit]
-Description=Bitecho Full Node & Streamlet Validator
-After=network.target
-
-[Service]
-Type=simple
-User=bitecho
-LimitNOFILE=65536
-Restart=always
-RestartSec=3
-ExecStart=\${EXEC_CMD}
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=bitecho
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-sudo systemctl daemon-reload
-sudo systemctl restart bitecho.service
+chmod +x /opt/bitecho/run-node.sh
+printf 'RUNTIME=%s\n' "${target_runtime}" > /opt/bitecho/active-runtime.env
+rc-service bitecho-validator restart
 SERVICE_UNIT
 
     echo "Polling healthz on ${node}..."
@@ -1124,8 +1070,8 @@ SERVICE_UNIT
     if [[ "$ok" == true ]]; then
       echo "${node} is healthy (healthz ok)."
     else
-      echo "Error: ${node} health check timed out. Inspecting journal..." >&2
-      ssh_cmd "$node" sudo journalctl -u bitecho -n 20 --no-pager || true
+      echo "Error: ${node} health check timed out. Inspecting OpenRC log..." >&2
+      ssh_cmd "$node" tail -n 20 /var/log/bitecho-validator.log 2>/dev/null || true
       deploy_failed=true
     fi
 
@@ -1799,7 +1745,7 @@ cmd_chaos() {
   for (( i = 1; i <= rounds; i++ )); do
     local victim="${NODES[$(( RANDOM % ${#NODES[@]} ))]}"
     echo "=== Chaos Round ${i}/${rounds}: Restarting ${victim} ==="
-    ssh_cmd "$victim" sudo systemctl restart bitecho.service
+    ssh_cmd "$victim" rc-service bitecho-validator restart
 
     echo "Polling healthz on ${victim} (up to 30s)..."
     local retries=15
@@ -2172,7 +2118,7 @@ cp -pf /opt/bitecho/bitecho.jar.prev /opt/bitecho/bitecho.jar
 if [ -f /etc/bitecho/config.edn.prev ]; then
   cp -pf /etc/bitecho/config.edn.prev /etc/bitecho/config.edn
 fi
-sudo systemctl restart bitecho.service
+rc-service bitecho-validator restart
 REMOTE_RB_NODE
     fi
     echo "Polling /healthz on ${node} after rollback..."

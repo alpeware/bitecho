@@ -87,8 +87,6 @@ rm -f "${BACKUP_FILE:-}"
 # Reload sshd safely after both sshd -t and live key-only SSH test succeeded
 if command -v rc-service >/dev/null 2>&1; then
   rc-service sshd reload
-elif command -v systemctl >/dev/null 2>&1; then
-  systemctl reload sshd || systemctl reload ssh
 else
   kill -HUP "$(cat /run/sshd.pid 2>/dev/null || pgrep -xo sshd)"
 fi
@@ -108,14 +106,7 @@ apply_oom_score() {
   done
 }
 
-# Persist OOMScoreAdjust for systemd if present, and apply live to running processes
-if [[ -d /etc/systemd/system ]]; then
-  mkdir -p /etc/systemd/system/sshd.service.d /etc/systemd/system/bitecho-infra.service.d
-  printf "[Service]\nOOMScoreAdjust=-500\n" > /etc/systemd/system/sshd.service.d/99-bitecho-oom.conf
-  printf "[Service]\nOOMScoreAdjust=200\n" > /etc/systemd/system/bitecho-infra.service.d/99-bitecho-oom.conf
-  systemctl daemon-reload >/dev/null 2>&1 || true
-fi
-
+# Persist OOMScoreAdjust for OpenRC /etc/conf.d and apply live to running processes
 if [[ -d /etc/conf.d ]]; then
   grep -q "OOMScoreAdjust=-500" /etc/conf.d/sshd 2>/dev/null || echo "# OOMScoreAdjust=-500" >> /etc/conf.d/sshd
   grep -q "OOMScoreAdjust=200" /etc/conf.d/bitecho-infra 2>/dev/null || echo "# OOMScoreAdjust=200" >> /etc/conf.d/bitecho-infra
@@ -164,8 +155,8 @@ if [[ "\${fails}" -ge 3 ]]; then
   echo "\$(date -u +%Y-%m-%dT%H:%M:%SZ) ACTION WATCHDOG_RESTART bitecho-infra after 3 consecutive /statusz failures" >> "\${LOG_FILE}"
   if command -v rc-service >/dev/null 2>&1; then
     rc-service bitecho-infra restart
-  elif command -v systemctl >/dev/null 2>&1; then
-    systemctl restart bitecho-infra
+  else
+    echo "\$(date -u +%Y-%m-%dT%H:%M:%SZ) ERROR rc-service not found; cannot restart bitecho-infra" >> "\${LOG_FILE}"
   fi
 fi
 EOF
