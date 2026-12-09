@@ -45,6 +45,7 @@
             [bitecho.d78-bip039-wave-b-13-verbs-test]
             [bitecho.d79-bip039-wave-c-rpc-transport-test]
             [bitecho.d80-bip039-wave-d-rpc-hardening-test]
+            [bitecho.d84-broadcast-burn-enforcement-test]
             [bitecho.economy.account-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
@@ -145,6 +146,7 @@
              'bitecho.d78-bip039-wave-b-13-verbs-test
              'bitecho.d79-bip039-wave-c-rpc-transport-test
              'bitecho.d80-bip039-wave-d-rpc-hardening-test
+             'bitecho.d84-broadcast-burn-enforcement-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)
