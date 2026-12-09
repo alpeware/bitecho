@@ -167,27 +167,24 @@
              (fressian/bytes->hex (fressian/encode-canonical s2)))))))
 
 (deftest test-signing-fallback
-  (testing "verify-with-fallback verifies v2 canonical bytes, falls back to v1 pr-str bytes, rejects tampered"
+  (testing "BIP-046 W1b: verify-canonical verifies v2 canonical bytes strictly and rejects legacy pr-str UTF-8 signatures and tampered payloads"
     (let [kp (crypto/generate-keypair)
           payload {:offer-id "off-123" :price 50 :caller "alice"}
-          ;; v2 canonical signature
           sig-v2 (crypto/sign-canonical (:private kp) payload)
-          ;; v1 legacy signature
-          v1-bytes (crypto/legacy-pr-str-signing-bytes payload)
-          sig-v1 (crypto/sign (:private kp) v1-bytes)]
-      ;; By default (Step 10A sunset), v2 passes and v1 legacy signature is rejected
-      (is (true? (crypto/verify-with-fallback (:public kp) payload sig-v2)))
-      (is (false? (crypto/verify-with-fallback (:public kp) payload sig-v1)))
-      ;; When fallback is enabled via dynamic binding, v1 passes
-      (binding [crypto/*allow-legacy-v1-signing-fallback* true]
-        (is (true? (crypto/verify-with-fallback (:public kp) payload sig-v2)))
-        (is (true? (crypto/verify-with-fallback (:public kp) payload sig-v1))))
-      ;; When fallback is enabled via 4-arity options map, v1 passes
-      (is (true? (crypto/verify-with-fallback (:public kp) payload sig-v2 {:allow-v1-fallback? true})))
-      (is (true? (crypto/verify-with-fallback (:public kp) payload sig-v1 {:allow-v1-fallback? true})))
-      ;; Tampered payload fails closed
-      (is (false? (crypto/verify-with-fallback (:public kp) (assoc payload :price 999) sig-v2)))
-      (is (false? (crypto/verify-with-fallback (:public kp) (assoc payload :price 999) sig-v1))))))
+          v1-pr-str-bytes (fressian/utf8->bytes (pr-str payload))
+          sig-v1 (crypto/sign (:private kp) v1-pr-str-bytes)]
+      (is (true? (crypto/verify-canonical (:public kp) payload sig-v2)))
+      (is (false? (crypto/verify-canonical (:public kp) payload sig-v1)))
+      (is (false? (crypto/verify-canonical (:public kp) (assoc payload :price 999) sig-v2)))
+      (is (false? (crypto/verify-canonical (:public kp) (assoc payload :price 999) sig-v1)))
+      #?(:clj
+         (do
+           (is (nil? (ns-resolve 'bitecho.crypto 'verify-with-fallback))
+               "BIP-046 W1b: verify-with-fallback must be removed")
+           (is (nil? (ns-resolve 'bitecho.crypto 'legacy-pr-str-signing-bytes))
+               "BIP-046 W1b: legacy-pr-str-signing-bytes must be removed")
+           (is (nil? (ns-resolve 'bitecho.crypto '*allow-legacy-v1-signing-fallback*))
+               "BIP-046 W1b: *allow-legacy-v1-signing-fallback* must be removed"))))))
 
 (deftest test-standard-data-fressian-vectors-decode
   (testing "Decodes standard org.clojure/data.fressian byte sequences on both JVM and CLJS"
