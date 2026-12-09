@@ -37,6 +37,21 @@
   "Canonical item kinds in the unified bottom-up tracker."
   #{:bip :issue :gap :followup :wave})
 
+(def canonical-snapshot-edn-path
+  "Canonical pointer path for the compiled steward EDN snapshot on `bitecho.org/dev`."
+  "plans/tracker.edn")
+
+(def canonical-snapshot-md-path
+  "Canonical pointer path for the compiled steward Markdown view on `bitecho.org/dev`."
+  "plans/tracker.md")
+
+(def canonical-actor-paths
+  "Canonical per-actor transition log pointer paths on `bitecho.org/dev`."
+  {"axiom" "plans/tracker/actors/axiom.edn"
+   "lumen" "plans/tracker/actors/lumen.edn"
+   "nexus" "plans/tracker/actors/nexus.edn"
+   "vector" "plans/tracker/actors/vector.edn"})
+
 (def tracker-datalog-schema
   "Scalar + cardinality-many `clj-datalog` schema for folded tracker snapshots."
   {:tracker/id {:db/cardinality :db.cardinality/one}
@@ -75,10 +90,10 @@
     (if (contains? valid-kinds k) k :gap)))
 
 (defn normalize-priority
-  "Normalizes priority keyword/string to `:p0`, `:p1`, or `:p2` (default `:p2`)."
+  "Normalizes priority keyword/string to `:p0`, `:p1`, `:p2`, or `:p3` (default `:p2`)."
   [prio]
   (let [k (kw-or-nil prio)]
-    (if (contains? #{:p0 :p1 :p2} k) k :p2)))
+    (if (contains? #{:p0 :p1 :p2 :p3} k) k :p2)))
 
 (defn normalize-owner
   "Normalizes owner keyword/string, defaulting `nil` to `:unowned`."
@@ -329,15 +344,17 @@
 (defn open-bips-result
   "Acceptance query with full diagnostic preservation (Rule 5):
    returns `{:ok? bool :results <sorted-vec> :diagnostics [...]}`."
-  [snapshot]
-  (let [res (query-tracker snapshot open-bips-query)]
-    (if (:ok? res)
-      {:ok? true
-       :results (vec (sort-by first (:results res)))
-       :diagnostics []}
-      {:ok? false
-       :results []
-       :diagnostics (if-let [d (:diagnose res)] [d] [])})))
+  ([snapshot] (open-bips-result snapshot {}))
+  ([snapshot opts]
+   (let [q (if (contains? opts :query-override) (:query-override opts) open-bips-query)
+         res (query-tracker snapshot q)]
+     (if (:ok? res)
+       {:ok? true
+        :results (vec (sort-by first (:results res)))
+        :diagnostics []}
+       {:ok? false
+        :results []
+        :diagnostics (if-let [d (:diagnose res)] [d] [])}))))
 
 (defn open-bips
   "Acceptance query: returns all open BIPs sorted by `:tracker/id` via real `clj-datalog`."
@@ -348,7 +365,7 @@
 ;; 4. Deterministic Next-Work Queue & Markdown Renderer
 ;; =============================================================================
 
-(def ^:private priority-rank {:p0 0 :p1 1 :p2 2})
+(def ^:private priority-rank {:p0 0 :p1 1 :p2 2 :p3 3})
 
 (def ^:private state-urgency-rank
   {:verifying 0
@@ -393,49 +410,150 @@
                              (sort-by queue-sort-key)
                              vec)}))
 
+(defn extract-sweep-counter
+  "Extracts the canonical BIP-037 `:sweep-counter` summary map from the folded
+   `BIP-037-SWEEP-COUNTER` item's `:evidence` (`:counts-since-wave6`), returning
+   nil when absent."
+  [items]
+  (when-let [sweep-item (some #(when (= "BIP-037-SWEEP-COUNTER" (or (:item-id %) (:id %))) %) items)]
+    (let [ev (:evidence sweep-item)
+          counts (when (map? ev) (:counts-since-wave6 ev))]
+      (when (and (map? counts) (seq counts))
+        (let [total (long (reduce (fn [acc [_ v]]
+                                    (+ acc (long (or (when (sequential? v) (first v)) 0))))
+                                  0
+                                  counts))
+              feat (long (reduce (fn [acc [_ v]]
+                                   (+ acc (long (or (when (sequential? v) (second v)) 0))))
+                                 0
+                                 counts))
+              threshold (long (or (:threshold ev) 50))
+              baseline (:baseline-ledger-cid ev)]
+          (cond-> {:counts-since-wave6 (into (sorted-map) counts)
+                   :feature-commits feat
+                   :threshold threshold
+                   :total-commits total}
+            (and (string? baseline) (not (str/blank? baseline)))
+            (assoc :baseline-ledger-cid baseline)))))))
+
 (defn render-markdown
-  "Renders a deterministic human-readable `plans/tracker.md` view from a folded snapshot."
-  [snapshot]
-  (let [items (or (:items snapshot) [])
-        ob (open-bips snapshot)
-        {:keys [actionable blocked awaiting-simon-go]} (actionable-queue snapshot)
-        by-state (sort-by (comp name key) (get-in snapshot [:counts :by-state] {}))
-        open-bip-lines (if (empty? ob)
-                         ["_None._"]
-                         (mapv (fn [[id st owner title]]
-                                 (str "- **" id "** (`" (name st) "`, owner: `" (name owner) "`) — " title))
-                               ob))
-        actionable-lines (if (empty? actionable)
-                           ["_None._"]
-                           (mapv (fn [it]
-                                   (str "- **" (:item-id it) "** [" (name (:priority it)) ", `" (name (:state it)) "`, owner: `" (name (:owner it)) "`] — " (:title it)))
-                                 actionable))
-        blocked-section (when (seq blocked)
-                          (into ["" "## Blocked (`:simon-go? true`, waiting on `:blocked-by`)" ""]
+  "Renders a deterministic canonical human-readable `plans/tracker.md` view from a folded snapshot:
+   - Calls `open-bips-result` (L6) and surfaces any Datalog query failure explicitly.
+   - Renders `:sweep-counter` (BIP-037 threshold read), full by-state & by-kind counts,
+     Open BIPs, Actionable/Blocked/Awaiting queues, and the complete All Items table (L4)."
+  ([snapshot] (render-markdown snapshot {}))
+  ([snapshot opts]
+   (let [items (or (:items snapshot) [])
+         ob-res (or (:open-bips-result opts) (open-bips-result snapshot))
+         ob (:results ob-res)
+         sweep (or (:sweep-counter snapshot) (extract-sweep-counter items))
+         sweep-section (when (map? sweep)
+                         (let [feat (long (or (:feature-commits sweep) 0))
+                               thresh (long (or (:threshold sweep) 50))
+                               total (long (or (:total-commits sweep) 0))
+                               repos (count (:counts-since-wave6 sweep))
+                               baseline (:baseline-ledger-cid sweep)]
+                           [""
+                            (str "## Sweep counter (BIP-037, threshold " thresh " feature commits): **"
+                                 feat "/" thresh "** feature commits (" total " total) across " repos
+                                 " repos since the Dec 4 baseline."
+                                 (when (and (string? baseline) (not (str/blank? baseline)))
+                                   (str " Baseline ledger `" baseline "`.")))]))
+         {:keys [actionable blocked awaiting-simon-go]} (actionable-queue snapshot)
+         by-state (sort-by (comp name key) (get-in snapshot [:counts :by-state] {}))
+         by-kind (sort-by (comp name key) (get-in snapshot [:counts :by-kind] {}))
+         open-bip-lines (cond
+                          (not (:ok? ob-res))
+                          [(str "> [!WARNING] Datalog query failed: "
+                                (or (some :detail (:diagnostics ob-res))
+                                    (some (comp name :reason) (:diagnostics ob-res))
+                                    "unknown-error"))]
+
+                          (empty? ob)
+                          ["_None._"]
+
+                          :else
+                          (mapv (fn [[id st owner title]]
+                                  (str "- **" id "** (`" (name st) "`, owner: `" (name owner) "`) — " title))
+                                ob))
+         actionable-lines (if (empty? actionable)
+                            ["_None._"]
+                            (mapv (fn [it]
+                                    (str "- **" (:item-id it) "** [" (name (:priority it)) ", `" (name (:state it)) "`, owner: `" (name (:owner it)) "`] — " (:title it)))
+                                  actionable))
+         blocked-section (when (seq blocked)
+                           (into ["" "## Blocked (`:simon-go? true`, waiting on `:blocked-by`)" ""]
+                                 (map (fn [it]
+                                        (str "- **" (:item-id it) "** (blocked by: " (str/join ", " (sort (:blocked-by it))) ") — " (:title it))))
+                                 blocked))
+         awaiting-lines (if (empty? awaiting-simon-go)
+                          ["_None._"]
+                          (mapv (fn [it]
+                                  (str "- **" (:item-id it) "** [" (name (:priority it)) ", `" (name (:state it)) "`, owner: `" (name (:owner it)) "`] — " (:title it)))
+                                awaiting-simon-go))
+         all-items-rows (if (empty? items)
+                          ["_None._"]
+                          (into ["| ID | Kind | State | Prio | Owner | Gates | Evidence | Title |"
+                                 "| --- | --- | --- | --- | --- | --- | --- | --- |"]
                                 (map (fn [it]
-                                       (str "- **" (:item-id it) "** (blocked by: " (str/join ", " (sort (:blocked-by it))) ") — " (:title it))))
-                                blocked))
-        awaiting-lines (if (empty? awaiting-simon-go)
-                         ["_None._"]
-                         (mapv (fn [it]
-                                 (str "- **" (:item-id it) "** [" (name (:priority it)) ", `" (name (:state it)) "`, owner: `" (name (:owner it)) "`] — " (:title it)))
-                               awaiting-simon-go))
-        all-lines (concat
-                   ["# Bitecho Network Tracker"
-                    ""
-                    (str "- **Total items:** " (count items))
-                    (str "- **By state:** "
-                         (str/join ", " (map (fn [[k v]] (str (name k) ": " v)) by-state)))
-                    ""
-                    "## Open BIPs"
-                    ""]
-                   open-bip-lines
-                   ["" "## Actionable Queue (`:simon-go? true`)" ""]
-                   actionable-lines
-                   blocked-section
-                   ["" "## Awaiting Simon GO" ""]
-                   awaiting-lines)]
-    (str/join "\n" all-lines)))
+                                       (let [gates-str (if (seq (:blocking-gates it))
+                                                         (str/join ", " (map name (:blocking-gates it)))
+                                                         "—")
+                                             ev-cnt (evidence-count (:evidence it))]
+                                         (str "| `" (:item-id it) "` | `" (name (:kind it)) "` | `" (name (:state it))
+                                              "` | `" (name (:priority it)) "` | `" (name (:owner it))
+                                              "` | " gates-str " | " ev-cnt " | " (:title it) " |"))))
+                                items))
+         all-lines (concat
+                    ["# Bitecho Network Tracker"
+                     ""
+                     (str "- **Total items:** " (count items))
+                     (str "- **By state:** "
+                          (str/join ", " (map (fn [[k v]] (str (name k) ": " v)) by-state)))
+                     (str "- **By kind:** "
+                          (str/join ", " (map (fn [[k v]] (str (name k) ": " v)) by-kind)))]
+                    sweep-section
+                    [""
+                     "## Open BIPs"
+                     ""]
+                    open-bip-lines
+                    ["" "## Actionable Queue (`:simon-go? true`)" ""]
+                    actionable-lines
+                    blocked-section
+                    ["" "## Awaiting Simon GO" ""]
+                    awaiting-lines
+                    ["" "## All Items" ""]
+                    all-items-rows)]
+     (str/join "\n" all-lines))))
+
+(defn build-steward-snapshot
+  "Pure Sans-IO steward compiler folding per-actor logs into the canonical
+   `bitecho/tracker-v1` snapshot map + canonical Markdown view + Datalog open-BIPs proof.
+   Returns `{:snapshot ... :markdown ... :open-bips-result ... :diagnostics [...]}`."
+  ([actor-logs actor-cids] (build-steward-snapshot actor-logs actor-cids {}))
+  ([actor-logs actor-cids opts]
+   (let [{:keys [snapshot diagnostics]} (fold-actor-logs actor-logs)
+         q (actionable-queue snapshot)
+         ob-res (open-bips-result snapshot)
+         steward (normalize-owner (or (:steward opts) :axiom))
+         now-ms (long (or (:now-ms opts) 0))
+         sweep (extract-sweep-counter (:items snapshot))
+         canon-snap (cond-> (assoc snapshot
+                                   :schema "bitecho/tracker-v1"
+                                   :steward steward
+                                   :updated-by steward
+                                   :updated-at-ms now-ms
+                                   :actor-log-cids (into (sorted-map) (or actor-cids {}))
+                                   :next-queue {:actionable (mapv :item-id (:actionable q))
+                                                :blocked (mapv :item-id (:blocked q))
+                                                :awaiting-simon-go (mapv :item-id (:awaiting-simon-go q))})
+                      sweep (assoc :sweep-counter sweep))
+         md (render-markdown canon-snap {:open-bips-result ob-res})
+         all-diags (into (vec diagnostics) (:diagnostics ob-res))]
+     {:snapshot canon-snap
+      :markdown md
+      :open-bips-result ob-res
+      :diagnostics all-diags})))
 
 ;; =============================================================================
 ;; 5. Step 4 Pure Telemetry -> Auto-File Evaluator
@@ -621,3 +739,44 @@
      :diagnostics diagnostics
      :next-counters next-counters
      :next-ab-streak next-ab-streak}))
+
+(defn step-telemetry-watcher
+  "Stateful-boundary pure reducer honoring the L5 Poll-0 baseline-only precondition:
+   - When `watcher-state` is nil or not yet `:seeded?`, treats Poll 0 as baseline-only:
+     seeds `:prev-counters` and `:ab-streak` from `status-snaps`, emits ZERO alert events
+     (preventing stale cumulative-counter alerts), and emits a counted `:diagnose`
+     `:telemetry-baseline-seeded` (Rule 5).
+   - On subsequent polls (`:seeded? true`), delegates to `evaluate-telemetry-alerts`
+     threading `:prev-counters` and `:ab-streak` cleanly.
+   Returns `{:watcher-state <next-ws> :events [...] :diagnostics [...]}`."
+  [watcher-state status-snaps existing-snapshot opts]
+  (let [ws (or watcher-state {})
+        actor (normalize-owner (or (:actor opts) :axiom))
+        thresholds (merge default-telemetry-thresholds (or (:thresholds opts) {}))]
+    (if-not (:seeded? ws)
+      (let [per-node (mapv (fn [snap]
+                             (detect-node-alerts snap thresholds nil nil))
+                           (or status-snaps []))
+            seeded-counters (into {} (map (juxt :node-id :next-counters)) per-node)
+            seeded-streak (into {} (map (juxt :node-id :next-streak)) per-node)
+            node-ids (vec (sort (keys seeded-counters)))]
+        {:watcher-state {:seeded? true
+                         :prev-counters seeded-counters
+                         :ab-streak seeded-streak}
+         :events []
+         :diagnostics [{:effect :diagnose
+                        :type :diagnose
+                        :reason :telemetry-baseline-seeded
+                        :actor actor
+                        :nodes node-ids}]})
+      (let [res (evaluate-telemetry-alerts
+                 status-snaps
+                 existing-snapshot
+                 (assoc opts
+                        :prev-counters (:prev-counters ws)
+                        :ab-streak (:ab-streak ws)))]
+        {:watcher-state {:seeded? true
+                         :prev-counters (:next-counters res)
+                         :ab-streak (:next-ab-streak res)}
+         :events (:events res)
+         :diagnostics (:diagnostics res)}))))
