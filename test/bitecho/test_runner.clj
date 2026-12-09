@@ -115,6 +115,7 @@
             [bitecho.light-node.cli-flag-inventory-test]
             [bitecho.light-node.cli-test]
             [bitecho.light-node.core-test]
+            [bitecho.matrix-v3-15-anchor-cold-blob-hydration-test]
             [bitecho.memento-golden-vectors-test]
             [bitecho.memento-lumen-wakeup-sim-test]
             [bitecho.murmur.core-test]
