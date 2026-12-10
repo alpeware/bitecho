@@ -10,6 +10,7 @@
             [bitecho.bip040-wave-c-test]
             [bitecho.bip041-dns-delegation-test]
             [bitecho.bip042-transport-discovery-test]
+            [bitecho.bip047-pqc-crypto-agility-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-single-transport-test]
             [bitecho.bug-webrtc-asymmetric-p2p-failover-test]
