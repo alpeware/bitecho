@@ -6,6 +6,7 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [clojure.string :as str])
   #?(:clj (:import [java.nio ByteBuffer]
@@ -24,11 +25,34 @@
 (def ^{:doc "ChaCha20-Poly1305 AEAD crypto suite identifier."}
   suite-v1-chacha20poly1305 "suite-v1-chacha20poly1305")
 
-(def ^{:doc "Default list of advertised crypto-suites in priority order."}
+(def ^{:doc "BIP-047 Phase 1 hybrid X25519 + ML-KEM-768 + AES-256-GCM crypto suite identifier."}
+  suite-v2-x25519-mlkem768-aes256gcm "suite-v2-x25519-mlkem768-aes256gcm")
+
+(def ^{:doc "BIP-047 Phase 1 hybrid X25519 + ML-KEM-768 + ChaCha20-Poly1305 crypto suite identifier."}
+  suite-v2-x25519-mlkem768-chacha20poly1305 "suite-v2-x25519-mlkem768-chacha20poly1305")
+
+(def ^{:doc "Default list of advertised classical crypto-suites in priority order (N+1 compatible)."}
   default-crypto-suites [suite-v1-aes256gcm suite-v1-chacha20poly1305])
 
-(def ^{:doc "Set of supported crypto-suite identifiers."}
-  supported-crypto-suites #{suite-v1-aes256gcm suite-v1-chacha20poly1305})
+(def ^{:doc "BIP-047 Phase 1 hybrid-preferred suite list (hybrid v2 ahead of classical v1 fallback)."}
+  hybrid-default-crypto-suites
+  [suite-v2-x25519-mlkem768-aes256gcm
+   suite-v2-x25519-mlkem768-chacha20poly1305
+   suite-v1-aes256gcm
+   suite-v1-chacha20poly1305])
+
+(def ^{:doc "Set of supported crypto-suite identifiers (classical v1 + BIP-047 Phase 1 hybrid v2)."}
+  supported-crypto-suites
+  #{suite-v1-aes256gcm
+    suite-v1-chacha20poly1305
+    suite-v2-x25519-mlkem768-aes256gcm
+    suite-v2-x25519-mlkem768-chacha20poly1305})
+
+(defn hybrid-suite?
+  "Returns true iff `suite` is a BIP-047 hybrid post-quantum sealed-channel suite."
+  [suite]
+  (let [res (pqc/resolve-sealed-suite suite)]
+    (boolean (and (:ok? res) (get-in res [:suite :pqc?])))))
 
 (defn negotiate-crypto-suite
   "Negotiates a mutual crypto-suite between caller and callee.
@@ -783,6 +807,33 @@
          salt-str (str (or offer-hash ""))]
      (derive-channel-keys shared-secret salt-str role))))
 
+(defn derive-hybrid-session-keys
+  "BIP-047 Phase 1A hybrid key derivation for `suite-v2-x25519-mlkem768-*`.
+   Combines classical X25519 shared secret with FIPS 203 ML-KEM-768 shared secret via
+   `pqc/combine-hybrid-shared-secret` (HKDF-SHA256) and derives directional `:tx-key` / `:rx-key`.
+   Fails closed with counted `:diagnose` on malformed X25519 keys, ML-KEM secret, or session-id."
+  [my-x25519-priv peer-x25519-pub mlkem768-ss session-id role]
+  (let [x25519-res (try
+                     (let [priv-bytes (if (string? my-x25519-priv) (basalt/hex->bytes my-x25519-priv) my-x25519-priv)
+                           peer-bytes (if (string? peer-x25519-pub) (basalt/hex->bytes peer-x25519-pub) peer-x25519-pub)]
+                       {:ok? true :ss (x25519-shared-secret priv-bytes peer-bytes)})
+                     (catch #?(:clj Throwable :cljs :default) t
+                       {:ok? false
+                        :error :pqc-x25519-failed
+                        :message #?(:clj (.getMessage t) :cljs (.-message t))
+                        :diagnose {:effect :diagnose :reason :pqc-x25519-failed}}))]
+    (if-not (:ok? x25519-res)
+      x25519-res
+      (let [norm-role (case role
+                        (:initiator :caller) :initiator
+                        (:responder :callee) :responder
+                        role)
+            combined (pqc/combine-hybrid-shared-secret (:ss x25519-res) mlkem768-ss session-id hkdf-sha256)]
+        (if-not (:ok? combined)
+          combined
+          (assoc (derive-channel-keys (:shared-secret combined) (str session-id) norm-role)
+                 :ok? true))))))
+
 (defn seq->nonce
   "Deterministically encodes a 64-bit sequence number into a 12-byte (96-bit) nonce:
    4 zero prefix bytes followed by 8-byte big-endian sequence number."
@@ -916,18 +967,23 @@
          suite-norm (if (keyword? suite) (name suite) (or suite suite-v1-aes256gcm))
          nonce (seq->nonce seq-num)
          ct (case suite-norm
-              "suite-v1-aes256gcm" (aes-gcm-seal k nonce plaintext aad)
-              "suite-v1-chacha20poly1305" (chacha-poly-seal k nonce plaintext aad)
+              ("suite-v1-aes256gcm" "suite-v2-x25519-mlkem768-aes256gcm") (aes-gcm-seal k nonce plaintext aad)
+              ("suite-v1-chacha20poly1305" "suite-v2-x25519-mlkem768-chacha20poly1305") (chacha-poly-seal k nonce plaintext aad)
               (throw (ex-info (str "Unsupported crypto-suite for sealing: " suite-norm) {:suite suite-norm})))]
      {:seq seq-num
       :nonce nonce
       :ciphertext ct
       :suite suite-norm}))
   ([tx-key seq-num plaintext aad]
-   (if (or (= aad suite-v1-aes256gcm)
-           (= aad suite-v1-chacha20poly1305)
-           (= aad :suite-v1-aes256gcm)
-           (= aad :suite-v1-chacha20poly1305))
+   (if (contains? #{suite-v1-aes256gcm
+                    suite-v1-chacha20poly1305
+                    suite-v2-x25519-mlkem768-aes256gcm
+                    suite-v2-x25519-mlkem768-chacha20poly1305
+                    :suite-v1-aes256gcm
+                    :suite-v1-chacha20poly1305
+                    :suite-v2-x25519-mlkem768-aes256gcm
+                    :suite-v2-x25519-mlkem768-chacha20poly1305}
+                  aad)
      (seal-message tx-key seq-num plaintext nil aad)
      (seal-message tx-key seq-num plaintext aad suite-v1-aes256gcm))))
 
@@ -952,10 +1008,10 @@
        (let [target-suite (or f-norm s-norm)
              nonce (seq->nonce seq-num)]
          (case target-suite
-           "suite-v1-aes256gcm"
+           ("suite-v1-aes256gcm" "suite-v2-x25519-mlkem768-aes256gcm")
            (aes-gcm-open k nonce ct aad)
 
-           "suite-v1-chacha20poly1305"
+           ("suite-v1-chacha20poly1305" "suite-v2-x25519-mlkem768-chacha20poly1305")
            (chacha-poly-open k nonce ct aad)
 
            nil

@@ -5,7 +5,8 @@
    - Ed25519 signing and verification (JDK on JVM, node:crypto on Node/CLJS)
    - Canonical signing bytes & N/N-1 rolling-upgrade verification (Decision A(i) / Standing Constraint 4)
    - Shell-boundary crypto protocol (ICryptoBoundary) for async envelope pre-verification and egress effects."
-  (:require [bitecho.fressian :as fressian])
+  (:require [bitecho.crypto.pqc :as pqc]
+            [bitecho.fressian :as fressian])
   #?(:clj
      (:import [java.security MessageDigest KeyPairGenerator KeyFactory Signature]
               [java.security.spec X509EncodedKeySpec PKCS8EncodedKeySpec]
@@ -1477,3 +1478,26 @@
      "Creates a WebCryptoBoundary instance for Node/browser environments."
      []
      (make-crypto-boundary)))
+
+;; =============================================================================
+;; BIP-047 Phase 1: Signature Suite Registry & Additive Envelope :suite-id Plumbing
+;; =============================================================================
+
+(def default-signature-suite
+  "Default signature suite for N+1 compatibility (`:ed25519`)."
+  pqc/default-signature-suite)
+
+(defn resolve-signature-suite
+  "Resolves a signature suite ID against `pqc/signature-suite-registry`, failing closed with `:diagnose`."
+  [suite-id]
+  (pqc/resolve-signature-suite suite-id))
+
+(defn tag-envelope-suite
+  "Attaches validated `:suite-id` to `envelope`, failing closed with `:diagnose` on unknown suites."
+  [envelope suite-id]
+  (pqc/tag-envelope-suite envelope suite-id))
+
+(defn validate-envelope-suite
+  "Validates `:suite-id` on `envelope` (omitted defaults to `:ed25519`; unknown fails closed with `:diagnose`)."
+  [envelope]
+  (pqc/validate-envelope-suite envelope))
