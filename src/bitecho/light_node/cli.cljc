@@ -231,7 +231,8 @@
    "backup-status"    {:canonical "get" :domain-cmd "backup-status"}
    "export-state"     {:canonical "get" :domain-cmd "export-state"}
    "import-state"     {:canonical "put" :domain-cmd "import-state"}
-   "identity-migrate" {:canonical "ctl" :domain-cmd "identity-migrate"}})
+   "identity-migrate" {:canonical "ctl" :domain-cmd "identity-migrate"}
+   "rotate-principal" {:canonical "ctl" :domain-cmd "rotate-principal"}})
 
 (def faucet-verb-desugar-table
   "BIP-038 onboarding DX faucet-claim verb desugaring table."

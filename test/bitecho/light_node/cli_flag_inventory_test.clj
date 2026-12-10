@@ -634,7 +634,7 @@
           (is (contains? flags "--slot"))
           (is (= "/etc/bitecho/ks.pw" (:keystore-passphrase-file p-ks)))
           (is (= "state-backup-v1" (:slot p-ks)))
-          (doseq [v ["backup-put" "backup-restore" "backup-status" "identity-migrate"]]
+          (doseq [v ["backup-put" "backup-restore" "backup-status" "identity-migrate" "rotate-principal"]]
             (is (contains? cli/all-recognized-cli-verbs-set v))
             (is (some? (get (cli/desugar-cli-cmd-map {"cmd" v}) "canonical_cmd"))))))
 

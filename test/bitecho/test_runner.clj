@@ -164,6 +164,7 @@
             [bitecho.track1-p1-faucet-and-revoke-test]
             [bitecho.v02322-hotfix-test]
             [bitecho.window1-ceremony-prep-test]
+            [bitecho.window1-step2-mldsa65-shell-test]
             [bitecho.wire-first-statusz-chain-state-test]
             [bitecho.wire-negotiation-test]
             [clojure.string :as str]

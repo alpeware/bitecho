@@ -251,6 +251,7 @@
     :release-intent
     :refund-intent
     :reconfigure-membership
+    :principal-rotate
     :query-chain-state
     :artifact-blob-chunk-req})
 
@@ -442,6 +443,19 @@
                                   (some? mesh-coll)
                                   (string? sig)
                                   (not (str/blank? sig)))
+                         (-> base-event
+                             (dissoc :sender :sender-pubkey-bytes :rng)
+                             (assoc :sender agent-pub-hex
+                                    :sender-pubkey-bytes agent-pub-bytes
+                                    :rng (java.util.Random.)))))
+
+                     :principal-rotate
+                     (let [rec (:record base-event)]
+                       (when (and (map? rec)
+                                  (string? (:prev-principal-id rec))
+                                  (string? (:new-principal-id rec))
+                                  (map? (:prev-proof rec))
+                                  (map? (:new-proof rec)))
                          (-> base-event
                              (dissoc :sender :sender-pubkey-bytes :rng)
                              (assoc :sender agent-pub-hex
@@ -642,8 +656,12 @@
                    (get-in cluster-cfg [:treasury-privkey]))
         cp-raw (or (:custody-privkey cfg)
                    (get-in cfg [:protocol :custody-privkey])
-                   (get-in cluster-cfg [:custody-privkey]))]
+                   (get-in cluster-cfg [:custody-privkey]))
+        vk-raw (or (:validator-keys cfg)
+                   (get-in cfg [:protocol :validator-keys])
+                   (get-in cluster-cfg [:validator-keys]))]
     (cond-> {}
+      vk-raw (assoc :validator-keys vk-raw)
       (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger]))
       (assoc :genesis-ledger (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger])))
 
@@ -2599,6 +2617,7 @@
     :release-intent
     :refund-intent
     :reconfigure-membership
+    :principal-rotate
     :receive-receipt
     :request-checkpoint
     :receive-request-checkpoint

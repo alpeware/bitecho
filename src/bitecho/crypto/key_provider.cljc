@@ -3,6 +3,7 @@
    (`bitecho.keystore/v1`) shared across Browser, Node.js Light, JVM Light, and Full Node (Rules 2, 4, 5)."
   (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [clojure.string :as str])
@@ -248,6 +249,89 @@
                     (map? (:metadata decoded)) (assoc :metadata (:metadata decoded)))))))))
       (catch #?(:clj Exception :cljs :default) _
         {:ok? false :error :invalid-passphrase-or-corrupt}))))
+
+(defn open-keystore-mldsa65
+  "Purely reconstructs and verifies an independent ML-DSA-65 keypair stored in
+   `(:metadata opened-ks)` (`:mldsa65-seed-hex`, `:principal-id`, `:sig-alg`).
+   Returns `{:ok? true :present? false}` if no ML-DSA-65 key is stored yet,
+   `{:ok? true :present? true :principal-id ... :sig-alg \"mldsa65\" :public-key ... :private-key ... :pk-hex ... :kdesc ...}`
+   on match, or `{:ok? false :error <:mldsa65-keygen-failed | :mldsa65-principal-mismatch | :invalid-mldsa65-seed>}`."
+  ([opened-ks]
+   (open-keystore-mldsa65 opened-ks nil))
+  ([opened-ks _dsa-provider]
+   (let [meta-m (:metadata opened-ks)
+         seed-hex (:mldsa65-seed-hex meta-m)]
+     (if (str/blank? (str seed-hex))
+       {:ok? true :present? false}
+       (let [seed-bytes (try (fressian/hex->bytes (str seed-hex))
+                             (catch #?(:clj Exception :cljs :default) _ nil))]
+         (if (or (nil? seed-bytes) (not= 32 (fressian/count-bytes seed-bytes)))
+           {:ok? false :error :invalid-mldsa65-seed}
+           (let [dsa-kp (pqc/mldsa65-keygen-deterministic seed-bytes)]
+             (if-not (:ok? dsa-kp)
+               {:ok? false :error :mldsa65-keygen-failed}
+               (let [derived (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))
+                     pid (:principal-id derived)
+                     expected-pid (:principal-id meta-m)]
+                 (if (and (string? expected-pid) (not= expected-pid pid))
+                   {:ok? false :error :mldsa65-principal-mismatch :expected expected-pid :actual pid}
+                   {:ok? true
+                    :present? true
+                    :principal-id pid
+                    :sig-alg "mldsa65"
+                    :public-key (:public-key dsa-kp)
+                    :private-key (:private-key dsa-kp)
+                    :pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))
+                    :kdesc {:alg :mldsa65 :pk-bytes (:public-key dsa-kp)}}))))))))))
+
+(defn build-v0-to-mldsa65-rotation-bundle
+  "Pure Sans-IO helper generating an independent ML-DSA-65 keypair from `mldsa65-seed-bytes`
+   (or fresh 32-byte random entropy, NEVER derived from the retired Ed25519 seed), deriving its
+   canonical `echp1...` principal ID, dual-signing a §2.4 `principal/sign-rotation-record` linking
+   the v0 Ed25519 identity to the new ML-DSA-65 principal ID, and verifying the record fail-closed."
+  ([opts]
+   (build-v0-to-mldsa65-rotation-bundle opts (pqc/default-mldsa65-provider)))
+  ([{:keys [ed25519-pubkey-hex ed25519-privkey-bytes mldsa65-seed-bytes epoch]} dsa-provider]
+   (let [dsa-seed (or mldsa65-seed-bytes (crypto/random-bytes 32))
+         dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
+     (if-not (:ok? dsa-kp)
+       {:ok? false :error :mldsa65-keygen-failed}
+       (let [derived (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))
+             new-pid (:principal-id derived)
+             ed-pub-bytes (if (fressian/bytes? ed25519-pubkey-hex)
+                            ed25519-pubkey-hex
+                            (fressian/hex->bytes (str ed25519-pubkey-hex)))
+             ed-pub-str (if (string? ed25519-pubkey-hex)
+                          (str/lower-case ed25519-pubkey-hex)
+                          (str/lower-case (fressian/bytes->hex ed-pub-bytes)))
+             rot (principal/sign-rotation-record
+                  {:prev-principal-id ed-pub-str
+                   :prev-signer {:signer-pk ed-pub-bytes
+                                 :signer-sk ed25519-privkey-bytes}
+                   :new-principal-id new-pid
+                   :new-signer {:signer-alg :mldsa65
+                                :signer-pk (:public-key dsa-kp)
+                                :signer-sk (:private-key dsa-kp)}
+                   :epoch (long (or epoch 0))}
+                  dsa-provider)]
+         (if-not (:ok? rot)
+           rot
+           (let [ver (principal/verify-rotation-record (:record rot) dsa-provider)]
+             (if-not (:ok? ver)
+               ver
+               (let [seed-hex (str/lower-case (fressian/bytes->hex dsa-seed))
+                     pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))]
+                 {:ok? true
+                  :prev-principal-id (get-in rot [:record :prev-principal-id])
+                  :principal-id new-pid
+                  :sig-alg "mldsa65"
+                  :mldsa65-pk-hex pk-hex
+                  :mldsa65-seed-hex seed-hex
+                  :record (:record rot)
+                  :metadata-patch {:mldsa65-seed-hex seed-hex
+                                   :mldsa65-pk-hex pk-hex
+                                   :principal-id new-pid
+                                   :sig-alg "mldsa65"}})))))))))
 
 ;; =============================================================================
 ;; Pure In-Memory & Locked Providers

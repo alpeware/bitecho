@@ -2807,21 +2807,30 @@
                  cert-pem (or (:cert-pem meta-m) (:cert-pem gen-cert))
                  key-pem (or (:key-pem meta-m) (:key-pem gen-cert))
                  fp (normalize-fingerprint (or (:fingerprint meta-m) (:fingerprint gen-cert)))
-                 ice-creds (or (:ice-creds meta-m) (generate-random-ice-creds :light-node fp))]
-             {:node-id :light-node
-              :key-provider provider
-              :keystore-security-tier :encrypted-keystore-0600
-              :raw-pubkey-hex (kp/public-key provider)
-              :pubkey-hex pub-hex
-              :privkey-hex priv-hex
-              :privkey-bytes (:private kp-map)
-              :keypair kp-map
-              :fingerprint fp
-              :ice-creds ice-creds
-              :cert-data {:cert cert-pem
-                          :key key-pem
-                          :fingerprint fp}
-              :diagnostics (vec diagnostics)})))
+                 ice-creds (or (:ice-creds meta-m) (generate-random-ice-creds :light-node fp))
+                 mldsa-res (kp/open-keystore-mldsa65 opened)
+                 _ (when-not (:ok? mldsa-res)
+                     (throw (ex-info (str "Keystore ML-DSA-65 unlock failed: " (name (or (:error mldsa-res) :invalid-mldsa65)))
+                                     {:error :keystore-unlock-failed :detail (:error mldsa-res)})))]
+             (cond-> {:node-id :light-node
+                      :key-provider provider
+                      :keystore-security-tier :encrypted-keystore-0600
+                      :raw-pubkey-hex (kp/public-key provider)
+                      :pubkey-hex pub-hex
+                      :privkey-hex priv-hex
+                      :privkey-bytes (:private kp-map)
+                      :keypair kp-map
+                      :fingerprint fp
+                      :ice-creds ice-creds
+                      :cert-data {:cert cert-pem
+                                  :key key-pem
+                                  :fingerprint fp}
+                      :diagnostics (vec diagnostics)}
+               (:present? mldsa-res)
+               (assoc :principal-id (:principal-id mldsa-res)
+                      :sig-alg (:sig-alg mldsa-res)
+                      :mldsa65-pk-hex (:pk-hex mldsa-res)
+                      :mldsa65-privkey-bytes (:private-key mldsa-res))))))
 
        ;; Case 2: Legacy node-identity.edn exists -> migrate if passphrase supplied, else loud advisory
        (.existsSync node-fs identity-file)
@@ -3185,7 +3194,105 @@
                    :response {"ok" true
                               "migrated" true
                               "keystore_security_tier" "encrypted-keystore-0600"
-                              "path" enc-file}}))))))))
+                              "path" enc-file}}))))))
+
+    "rotate-principal"
+    (let [pw-file (or (get cmd-map "keystore_passphrase_file")
+                      (get cmd-map "keystore-passphrase-file")
+                      (get cmd-map "passphrase_file")
+                      (get cmd-map "passphrase-file")
+                      (:keystore-passphrase-file opts))
+          {:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase!
+                                            {:passphrase (or (get cmd-map "passphrase") (:passphrase cmd-map))
+                                             :passphrase-file pw-file})]
+      (doseq [d diagnostics] (emit-stderr-diagnose! d))
+      (if (str/blank? (str passphrase))
+        (cb {:ok? false
+             :state @state-atom
+             :response (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail "missing-passphrase"}))})
+        (let [st @state-atom
+              identity-dir (.join node-path (str state-dir) "identity")
+              _ (.mkdirSync node-fs identity-dir #js {:recursive true})
+              enc-file (.join node-path identity-dir "keystore.enc.edn")
+              existing-open (when (.existsSync node-fs enc-file)
+                              (try (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8")) passphrase)
+                                   (catch :default _ nil)))
+              existing-meta (when (:ok? existing-open) (:metadata existing-open))
+              existing-mldsa (when (:ok? existing-open) (kp/open-keystore-mldsa65 existing-open))]
+          (cond
+            (and (.existsSync node-fs enc-file) (not (:ok? existing-open)))
+            (cb {:ok? false
+                 :state st
+                 :response (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail "existing-keystore-unlock-failed"}))})
+
+            (and (:ok? existing-mldsa) (:present? existing-mldsa))
+            (cb {:ok? false
+                 :state st
+                 :response {"ok" false
+                            "error" "already-rotated"
+                            "principal_id" (:principal-id existing-mldsa)
+                            "sig_alg" (:sig-alg existing-mldsa)}})
+
+            :else
+            (let [epoch (long (or (get cmd-map "epoch") (:epoch cmd-map) (:epoch st) 0))
+                  bundle (kp/build-v0-to-mldsa65-rotation-bundle
+                          {:ed25519-pubkey-hex (:pubkey-hex identity)
+                           :ed25519-privkey-bytes (:privkey-bytes identity)
+                           :epoch epoch})]
+              (if-not (:ok? bundle)
+                (cb {:ok? false
+                     :state st
+                     :response {"ok" false "error" (name (or (:error bundle) :principal-rotation-failed))}})
+                (let [seed (kp/extract-ed25519-seed (:privkey-bytes identity))
+                      meta-merged (merge (when (map? existing-meta) existing-meta)
+                                         {:cert-pem (get-in identity [:cert-data :cert])
+                                          :key-pem (get-in identity [:cert-data :key])
+                                          :fingerprint (:fingerprint identity)
+                                          :ice-creds (:ice-creds identity)}
+                                         (:metadata-patch bundle))
+                      sealed-ks (kp/seal-keystore-edn {:pubkey (:pubkey-hex identity)
+                                                       :seed-bytes seed
+                                                       :passphrase passphrase
+                                                       :created-ms (.now js/Date)
+                                                       :metadata meta-merged})
+                      _ (write-bytes-atomic! enc-file (js/Buffer.from (pr-str sealed-ks) "utf8"))
+                      verify-open (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8")) passphrase)
+                      verify-mldsa (when (:ok? verify-open) (kp/open-keystore-mldsa65 verify-open))]
+                  (if-not (and (:ok? verify-open) (:ok? verify-mldsa) (:present? verify-mldsa))
+                    (cb {:ok? false
+                         :state st
+                         :response (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail "rotation-verify-failed"}))})
+                    (let [st' (-> st
+                                  (assoc :keystore-security-tier :encrypted-keystore-0600
+                                         :principal-id (:principal-id bundle)
+                                         :sig-alg "mldsa65")
+                                  (update-in [:diagnostics :principal-rotated] (fnil inc 0)))
+                          rot-env (light-core/build-principal-rotate-envelope
+                                   (:pubkey-hex identity)
+                                   (:privkey-bytes identity)
+                                   (or (:subnet-id st') "devnet.bitecho.org")
+                                   (:record bundle))
+                          finish! (fn [submitted?]
+                                    (emit-stderr-diagnose! {:reason :principal-rotated
+                                                            :principal-id (:principal-id bundle)
+                                                            :path enc-file})
+                                    (reset! state-atom st')
+                                    (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
+                                    (cb {:ok? true
+                                         :state st'
+                                         :response {"ok" true
+                                                    "rotated" true
+                                                    "prev_principal_id" (:prev-principal-id bundle)
+                                                    "principal_id" (:principal-id bundle)
+                                                    "sig_alg" "mldsa65"
+                                                    "epoch" epoch
+                                                    "mesh_submitted" (boolean submitted?)
+                                                    "keystore_security_tier" "encrypted-keystore-0600"
+                                                    "path" enc-file}}))]
+                      (if (and (string? relay-url) (not (str/blank? relay-url)))
+                        (submit-relay-envelope! relay-url rot-env {:timeout-ms 5000}
+                                                (fn [r] (finish! (boolean (and (map? r) (or (true? (:ok r)) (true? (get r "ok"))))))))
+                        (finish! false)))))))))))))
 
 (defn pack-node-encrypted-backup
   "Node.js Light encrypted backup packer backed by `bitecho.backup.core` (Row 6)."

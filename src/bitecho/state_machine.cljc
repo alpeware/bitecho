@@ -1291,6 +1291,7 @@
                                                 :cold-root-recovery -2
                                                 :rotate-validator-set -1
                                                 :reconfigure-membership -1
+                                                :principal-rotate -1
                                                 :register-home-set 0
                                                 :burn 1
                                                 :transfer 2
@@ -2924,6 +2925,12 @@
                                                (update-in [:diagnostics :membership-reconfigured] (fnil inc 0))))
                                          (update s :failed-receipts-count (fnil inc 0)))
 
+                                       :principal-rotate
+                                       (let [rot-res (apply-principal-rotation s (:record r))]
+                                         (if (:ok? rot-res)
+                                           (:state rot-res)
+                                           (update (:state rot-res) :failed-receipts-count (fnil inc 0))))
+
                                        (-> s
                                            (update :failed-receipts-count (fnil inc 0))
                                            (update-in [:diagnostics :unknown-receipt-type] (fnil inc 0))))
@@ -4304,6 +4311,9 @@
            :reconfigure-membership
            (verify-reconfigure-membership? state receipt)
 
+           :principal-rotate
+           (boolean (:ok? (apply-principal-rotation state (:record receipt))))
+
            false))))
 
 (defn handle-receive-receipt
@@ -5124,11 +5134,22 @@
 
       :else
       (case (:type event)
-        :principal-rotate (let [r (apply-principal-rotation state (:record event)
-                                                            (or (:dsa-provider event) (pqc/default-mldsa65-provider)))]
-                            (if (:ok? r)
-                              {:state (:state r) :commands []}
-                              {:state (:state r) :commands [(:diagnose r)]}))
+        :principal-rotate (let [rec (:record event)
+                                dsa-prov (or (:dsa-provider event) (pqc/default-mldsa65-provider))
+                                r (apply-principal-rotation state rec dsa-prov)]
+                            (if-not (:ok? r)
+                              {:state (:state r) :commands [(:diagnose r)]}
+                              (if (consensus-mode? state)
+                                (let [rid (or (:receipt-id event)
+                                              (str "principal-rotate:" (:prev-principal-id rec) ":" (:new-principal-id rec)))
+                                      rcpt {:type :principal-rotate
+                                            :receipt-id rid
+                                            :record rec}
+                                      staged (stage-receipt state rcpt)]
+                                  (if (:ok? staged)
+                                    {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                                    {:state state :commands []}))
+                                {:state (:state r) :commands []})))
         :stage-config-pointer (let [r (deploy/stage-config-pointer state (:pointer event))]
                                 {:state (:state r) :commands (:effects r)})
         :genesis-reset (let [r (deploy/execute-balance-preserving-genesis-reset

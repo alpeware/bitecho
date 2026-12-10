@@ -479,6 +479,7 @@
     :release-intent
     :refund-intent
     :reconfigure-membership
+    :principal-rotate
     :query-chain-state
     :artifact-blob-chunk-req
     :rpc-req
@@ -694,6 +695,19 @@
                                     :sender-pubkey-bytes agent-pub-bytes
                                     :rng (make-event-rng)))))
 
+                     :principal-rotate
+                     (let [rec (:record base-event)]
+                       (when (and (map? rec)
+                                  (string? (:prev-principal-id rec))
+                                  (string? (:new-principal-id rec))
+                                  (map? (:prev-proof rec))
+                                  (map? (:new-proof rec)))
+                         (-> base-event
+                             (dissoc :sender :sender-pubkey-bytes :rng)
+                             (assoc :sender agent-pub-hex
+                                    :sender-pubkey-bytes agent-pub-bytes
+                                    :rng (make-event-rng)))))
+
                      :lock-intent
                      (let [payer (:payer base-event)
                            receiver (:receiver base-event)
@@ -898,8 +912,8 @@
     (string? pk) (try (basalt/hex->bytes pk) (catch #?(:clj Exception :cljs :default) _ nil))
     :else nil))
 
-(defn- extract-top-level-overrides
-  "Extracts and normalizes treasury, custody, and ledger overrides from config."
+(defn extract-top-level-overrides
+  "Extracts and normalizes treasury, custody, validator-keys, and ledger overrides from config."
   [cfg cluster-cfg]
   (let [resolve-opt-bytes (fn [v] (when v (resolve-pubkey-bytes v)))
         tp-raw (or (:treasury-privkey cfg)
@@ -907,8 +921,12 @@
                    (get-in cluster-cfg [:treasury-privkey]))
         cp-raw (or (:custody-privkey cfg)
                    (get-in cfg [:protocol :custody-privkey])
-                   (get-in cluster-cfg [:custody-privkey]))]
+                   (get-in cluster-cfg [:custody-privkey]))
+        vk-raw (or (:validator-keys cfg)
+                   (get-in cfg [:protocol :validator-keys])
+                   (get-in cluster-cfg [:validator-keys]))]
     (cond-> {}
+      vk-raw (assoc :validator-keys vk-raw)
       (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger]))
       (assoc :genesis-ledger (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger])))
 
@@ -1956,6 +1974,7 @@
     :release-intent
     :refund-intent
     :reconfigure-membership
+    :principal-rotate
     :receive-receipt
     :request-checkpoint
     :receive-request-checkpoint

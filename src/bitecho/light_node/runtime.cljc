@@ -59,6 +59,8 @@
                                 (:trusted-dac-anchors opts) (assoc :trusted-dac-anchors (:trusted-dac-anchors opts))
                                 (:fingerprint identity) (assoc :fingerprint (:fingerprint identity))
                                 (:ice-creds identity) (assoc :ice-creds (:ice-creds identity))
+                                (:principal-id identity) (assoc :principal-id (:principal-id identity))
+                                (:sig-alg identity) (assoc :sig-alg (:sig-alg identity))
                                 (contains? bootstrap :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? bootstrap)))
                                 (:burn-floor bootstrap) (assoc :burn-floor (long (:burn-floor bootstrap)))
                                 (:min-signaling-burn bootstrap) (assoc :min-signaling-burn (long (:min-signaling-burn bootstrap)))
@@ -161,7 +163,7 @@
 
 (def stage-c-verbs
   "Set of BIP-022 Stage C backup/identity verbs."
-  #{"backup-put" "backup-restore" "identity-migrate"})
+  #{"backup-put" "backup-restore" "identity-migrate" "rotate-principal"})
 
 (def relay-poll-verbs
   "Set of CLI verbs that trigger an immediate relay poll in one-shot mode."

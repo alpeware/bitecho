@@ -524,6 +524,15 @@
                                :message (assoc sieve-msg :message-id message-id)}]
               (wrap-agent-event agent-event pub-hex sender-priv-bytes)))))
 
+(defn build-principal-rotate-envelope
+  "Builds and signs a `:principal-rotate` agent envelope carrying a §2.4 dual-PoP rotation record."
+  [sender-pub-hex sender-priv-bytes subnet-id record]
+  (wrap-agent-event {:type :principal-rotate
+                     :subnet-id (str (or subnet-id "devnet.bitecho.org"))
+                     :record record}
+                    sender-pub-hex
+                    sender-priv-bytes))
+
 (defn build-home-set-envelope
   "Builds a signed `:register-home-set` agent envelope across JVM and ClojureScript."
   ([agent-pub-hex agent-priv-bytes candidates price epoch]
