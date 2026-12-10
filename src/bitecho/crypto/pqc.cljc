@@ -6,13 +6,15 @@
    (Rules 1, 2, 5)."
   (:require [bitecho.fressian :as fressian]
             [clojure.string :as str]
-            #?(:cljs [bitecho.crypto.noble-mlkem768]))
-  #?(:clj (:import [java.security KeyFactory KeyPairGenerator PrivateKey PublicKey SecureRandom]
+            #?(:cljs [bitecho.crypto.noble-mlkem768])
+            #?(:cljs [bitecho.crypto.noble-mldsa65]))
+  #?(:clj (:import [java.security KeyFactory KeyPairGenerator PrivateKey PublicKey SecureRandom Signature]
                    [java.security.spec PKCS8EncodedKeySpec X509EncodedKeySpec]
                    [java.util Arrays]
-                   [org.bouncycastle.crypto.generators MLKEMKeyPairGenerator]
+                   [org.bouncycastle.crypto.generators MLDSAKeyPairGenerator MLKEMKeyPairGenerator]
                    [org.bouncycastle.crypto.kems MLKEMExtractor MLKEMGenerator]
-                   [org.bouncycastle.crypto.params MLKEMKeyGenerationParameters MLKEMParameters MLKEMPrivateKeyParameters MLKEMPublicKeyParameters]
+                   [org.bouncycastle.crypto.params MLDSAKeyGenerationParameters MLDSAParameters MLDSAPrivateKeyParameters MLDSAPublicKeyParameters MLKEMKeyGenerationParameters MLKEMParameters MLKEMPrivateKeyParameters MLKEMPublicKeyParameters ParametersWithRandom]
+                   [org.bouncycastle.crypto.signers MLDSASigner]
                    [org.bouncycastle.util.test FixedSecureRandom])))
 
 ;; =============================================================================
@@ -40,8 +42,20 @@
 (def ^{:doc "FIPS 204 ML-DSA-65 public key length in bytes (Phase 2)."}
   mldsa65-pk-bytes 1952)
 
+(def ^{:doc "X.509 SPKI-encoded ML-DSA-65 public key length in bytes (22-byte header + 1952-byte raw key)."}
+  mldsa65-spki-pk-bytes 1974)
+
+(def ^{:doc "FIPS 204 ML-DSA-65 raw secret key length in bytes (Phase 2)."}
+  mldsa65-sk-bytes 4032)
+
 (def ^{:doc "FIPS 204 ML-DSA-65 signature length in bytes (Phase 2)."}
   mldsa65-sig-bytes 3309)
+
+(def ^{:doc "Classical Ed25519 raw public key length in bytes."}
+  ed25519-pk-bytes 32)
+
+(def ^{:doc "Classical Ed25519 signature length in bytes."}
+  ed25519-sig-bytes 64)
 
 (def ^{:doc "HKDF-SHA256 domain separation info string for BIP-047 Phase 1A/1B hybrid combiner."}
   hybrid-v2-hkdf-info "bitecho-hybrid-x25519-mlkem768-v2")
@@ -50,6 +64,11 @@
    (def ^:private mlkem768-spki-header
      "Standard 22-byte X.509 SubjectPublicKeyInfo ASN.1 DER prefix for OID 2.16.840.1.101.3.4.4.2 (id-alg-ml-kem-768)."
      (fressian/hex->bytes "308204b2300b0609608648016503040402038204a100")))
+
+#?(:clj
+   (def ^:private mldsa65-spki-header
+     "Standard 22-byte X.509 SubjectPublicKeyInfo ASN.1 DER prefix for OID 2.16.840.1.101.3.4.3.18 (id-ml-dsa-65)."
+     (fressian/hex->bytes "308207b2300b0609608648016503040312038207a100")))
 
 ;; =============================================================================
 ;; 2. Cross-Runtime PQC Protocols (BIP-047 §3)
@@ -810,3 +829,705 @@
                {:ok? false
                 :error :pqc-provider-unavailable
                 :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+;; =============================================================================
+;; 8. Cross-Runtime BIP-047 Phase 2A FIPS 204 ML-DSA-65 Providers
+;; =============================================================================
+
+(defn jdk-mldsa65-available?
+  "Returns true iff the active runtime exposes native JCA FIPS 204 ML-DSA-65."
+  []
+  #?(:clj (try
+            (and (some? (KeyPairGenerator/getInstance "ML-DSA-65"))
+                 (some? (Signature/getInstance "ML-DSA-65")))
+            (catch Throwable _ false))
+     :cljs false))
+
+(defn bc-mldsa65-available?
+  "Returns true iff BouncyCastle FIPS 204 ML-DSA-65 is available on the JVM classpath."
+  []
+  #?(:clj (try
+            (some? MLDSAParameters/ml_dsa_65)
+            (catch Throwable _ false))
+     :cljs false))
+
+#?(:clj
+   (defn spki->raw-mldsa65-pk
+     "Extracts the raw 1,952-byte FIPS 204 ML-DSA-65 public key from either
+      a raw 1,952-byte key or a 1,974-byte X.509 SPKI-wrapped key. Returns nil if invalid."
+     [^bytes pk-bytes]
+     (when (fressian/bytes? pk-bytes)
+       (let [n (alength pk-bytes)
+             ^bytes hdr mldsa65-spki-header
+             hdr-len (alength hdr)]
+         (cond
+           (= n mldsa65-pk-bytes) pk-bytes
+           (and (= n mldsa65-spki-pk-bytes)
+                (Arrays/equals (Arrays/copyOfRange pk-bytes 0 hdr-len) hdr))
+           (Arrays/copyOfRange pk-bytes hdr-len n)
+           :else nil)))))
+
+#?(:clj
+   (defn- decode-mldsa65-public-key
+     ^PublicKey [^bytes pk-bytes]
+     (let [n (alength pk-bytes)
+           spki-bytes (cond
+                        (= n mldsa65-spki-pk-bytes) pk-bytes
+                        (= n mldsa65-pk-bytes) (concat-bytes mldsa65-spki-header pk-bytes)
+                        :else nil)]
+       (when spki-bytes
+         (let [kf (KeyFactory/getInstance "ML-DSA-65")]
+           (.generatePublic kf (X509EncodedKeySpec. spki-bytes)))))))
+
+#?(:clj
+   (defn- decode-mldsa65-private-key
+     ^PrivateKey [sk-key]
+     (cond
+       (instance? PrivateKey sk-key) sk-key
+       (fressian/bytes? sk-key)
+       (let [kf (KeyFactory/getInstance "ML-DSA-65")]
+         (.generatePrivate kf (PKCS8EncodedKeySpec. ^bytes sk-key)))
+       :else nil)))
+
+(defn make-jdk-mldsa65-provider
+  "Returns an `IPqcDsa` provider backed by native JDK 25+ FIPS 204 ML-DSA-65 JCA."
+  []
+  #?(:clj
+     (reify IPqcDsa
+       (mldsa65-keygen [_]
+         (if-not (jdk-mldsa65-available?)
+           {:ok? false
+            :error :pqc-provider-unavailable
+            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+           (try
+             (let [kpg (KeyPairGenerator/getInstance "ML-DSA-65")
+                   kp (.generateKeyPair kpg)
+                   raw-pk (spki->raw-mldsa65-pk (.getEncoded (.getPublic kp)))]
+               (if raw-pk
+                 {:ok? true
+                  :public-key raw-pk
+                  :private-key (.getEncoded (.getPrivate kp))}
+                 {:ok? false
+                  :error :pqc-dsa-keygen-failed
+                  :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))
+             (catch Throwable t
+               {:ok? false
+                :error :pqc-dsa-keygen-failed
+                :message (.getMessage t)
+                :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))))
+
+       (mldsa65-sign [_ sk-key msg-bytes]
+         (cond
+           (not (jdk-mldsa65-available?))
+           {:ok? false
+            :error :pqc-provider-unavailable
+            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+
+           (not (fressian/bytes? msg-bytes))
+           {:ok? false
+            :error :pqc-dsa-invalid-message
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+
+           (not (or (instance? PrivateKey sk-key) (fressian/bytes? sk-key)))
+           {:ok? false
+            :error :pqc-dsa-invalid-key
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+
+           :else
+           (try
+             (let [priv-obj (decode-mldsa65-private-key sk-key)
+                   signer (doto (Signature/getInstance "ML-DSA-65")
+                            (.initSign priv-obj)
+                            (.update ^bytes msg-bytes))]
+               {:ok? true
+                :signature (.sign signer)})
+             (catch Throwable t
+               {:ok? false
+                :error :pqc-dsa-sign-failed
+                :message (.getMessage t)
+                :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))))
+
+       (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes]
+         (cond
+           (not (jdk-mldsa65-available?))
+           {:ok? false
+            :error :pqc-provider-unavailable
+            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+
+           (or (not (fressian/bytes? pk-bytes))
+               (not (contains? #{mldsa65-pk-bytes mldsa65-spki-pk-bytes}
+                               (fressian/count-bytes pk-bytes))))
+           {:ok? false
+            :error :pqc-dsa-invalid-key
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+
+           (not (fressian/bytes? msg-bytes))
+           {:ok? false
+            :error :pqc-dsa-invalid-message
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+
+           (or (not (fressian/bytes? sig-bytes))
+               (not= mldsa65-sig-bytes (fressian/count-bytes sig-bytes)))
+           {:ok? false
+            :error :pqc-dsa-invalid-sig
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}
+
+           :else
+           (try
+             (let [pub-obj (decode-mldsa65-public-key pk-bytes)
+                   verifier (doto (Signature/getInstance "ML-DSA-65")
+                              (.initVerify pub-obj)
+                              (.update ^bytes msg-bytes))]
+               (if (.verify verifier ^bytes sig-bytes)
+                 {:ok? true}
+                 {:ok? false
+                  :error :pqc-dsa-verify-failed
+                  :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}}))
+             (catch Throwable t
+               {:ok? false
+                :error :pqc-dsa-verify-failed
+                :message (.getMessage t)
+                :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}})))))
+     :cljs
+     (reify IPqcDsa
+       (mldsa65-keygen [_]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mldsa65-sign [_ _ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mldsa65-verify [_ _ _ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+(defn make-bc-mldsa65-provider
+  "Returns an `IPqcDsa` provider backed by BouncyCastle (`bcprov-jdk18on >= 1.79`) FIPS 204 ML-DSA-65.
+   Serves as the JDK 21 fallback on JVM runtimes lacking native JDK 25+ ML-DSA-65."
+  []
+  #?(:clj
+     (reify IPqcDsa
+       (mldsa65-keygen [_]
+         (try
+           (let [kpg (doto (MLDSAKeyPairGenerator.)
+                       (.init (MLDSAKeyGenerationParameters. (SecureRandom.) MLDSAParameters/ml_dsa_65)))
+                 kp (.generateKeyPair kpg)
+                 pub ^MLDSAPublicKeyParameters (.getPublic kp)
+                 priv ^MLDSAPrivateKeyParameters (.getPrivate kp)]
+             {:ok? true
+              :public-key (.getEncoded pub)
+              :private-key (.getEncoded priv)})
+           (catch Throwable t
+             {:ok? false
+              :error :pqc-dsa-keygen-failed
+              :message (.getMessage t)
+              :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}})))
+
+       (mldsa65-sign [_ sk-bytes msg-bytes]
+         (cond
+           (not (fressian/bytes? msg-bytes))
+           {:ok? false
+            :error :pqc-dsa-invalid-message
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+
+           (or (not (fressian/bytes? sk-bytes))
+               (not= mldsa65-sk-bytes (fressian/count-bytes sk-bytes)))
+           {:ok? false
+            :error :pqc-dsa-invalid-key
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+
+           :else
+           (try
+             (let [priv (MLDSAPrivateKeyParameters. MLDSAParameters/ml_dsa_65 ^bytes sk-bytes)
+                   signer (doto (MLDSASigner.)
+                            (.init true (ParametersWithRandom. priv (SecureRandom.)))
+                            (.update ^bytes msg-bytes 0 (alength ^bytes msg-bytes)))]
+               {:ok? true
+                :signature (.generateSignature signer)})
+             (catch Throwable t
+               {:ok? false
+                :error :pqc-dsa-sign-failed
+                :message (.getMessage t)
+                :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))))
+
+       (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes]
+         (let [raw-pk (when (fressian/bytes? pk-bytes) (spki->raw-mldsa65-pk pk-bytes))]
+           (cond
+             (not raw-pk)
+             {:ok? false
+              :error :pqc-dsa-invalid-key
+              :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+
+             (not (fressian/bytes? msg-bytes))
+             {:ok? false
+              :error :pqc-dsa-invalid-message
+              :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+
+             (or (not (fressian/bytes? sig-bytes))
+                 (not= mldsa65-sig-bytes (fressian/count-bytes sig-bytes)))
+             {:ok? false
+              :error :pqc-dsa-invalid-sig
+              :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}
+
+             :else
+             (try
+               (let [pub (MLDSAPublicKeyParameters. MLDSAParameters/ml_dsa_65 raw-pk)
+                     verifier (doto (MLDSASigner.)
+                                (.init false pub)
+                                (.update ^bytes msg-bytes 0 (alength ^bytes msg-bytes)))]
+                 (if (.verifySignature verifier ^bytes sig-bytes)
+                   {:ok? true}
+                   {:ok? false
+                    :error :pqc-dsa-verify-failed
+                    :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}}))
+               (catch Throwable t
+                 {:ok? false
+                  :error :pqc-dsa-verify-failed
+                  :message (.getMessage t)
+                  :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}}))))))
+     :cljs
+     (reify IPqcDsa
+       (mldsa65-keygen [_]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mldsa65-sign [_ _ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mldsa65-verify [_ _ _ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+#?(:cljs
+   (defn- get-noble-mldsa65-api []
+     (when (and (exists? js/globalThis) (some? (.-__BITECHO_NOBLE_MLDSA65__ js/globalThis)))
+       (.-__BITECHO_NOBLE_MLDSA65__ js/globalThis))))
+
+(defn noble-mldsa65-available?
+  "Returns true iff the vendored @noble/post-quantum ML-DSA-65 bundle is loaded in CLJS."
+  []
+  #?(:clj false
+     :cljs (boolean (get-noble-mldsa65-api))))
+
+(defn make-noble-mldsa65-provider
+  "Returns an `IPqcDsa` provider backed by Cure53-audited @noble/post-quantum ML-DSA-65
+   for Node.js and Browser CLJS runtimes."
+  []
+  #?(:cljs
+     (reify IPqcDsa
+       (mldsa65-keygen [_]
+         (if-let [api (get-noble-mldsa65-api)]
+           (try
+             (let [kp (.keygen api)]
+               {:ok? true
+                :public-key (.-publicKey kp)
+                :private-key (.-secretKey kp)})
+             (catch :default e
+               {:ok? false
+                :error :pqc-dsa-keygen-failed
+                :message (str e)
+                :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))
+           {:ok? false
+            :error :pqc-provider-unavailable
+            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))
+
+       (mldsa65-sign [_ sk-bytes msg-bytes]
+         (cond
+           (not (get-noble-mldsa65-api))
+           {:ok? false
+            :error :pqc-provider-unavailable
+            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+
+           (not (fressian/bytes? msg-bytes))
+           {:ok? false
+            :error :pqc-dsa-invalid-message
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+
+           (or (not (fressian/bytes? sk-bytes))
+               (not= mldsa65-sk-bytes (fressian/count-bytes sk-bytes)))
+           {:ok? false
+            :error :pqc-dsa-invalid-key
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+
+           :else
+           (try
+             (let [api (get-noble-mldsa65-api)]
+               {:ok? true
+                :signature (.sign api msg-bytes sk-bytes)})
+             (catch :default e
+               {:ok? false
+                :error :pqc-dsa-sign-failed
+                :message (str e)
+                :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))))
+
+       (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes]
+         (cond
+           (not (get-noble-mldsa65-api))
+           {:ok? false
+            :error :pqc-provider-unavailable
+            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+
+           (or (not (fressian/bytes? pk-bytes))
+               (not= mldsa65-pk-bytes (fressian/count-bytes pk-bytes)))
+           {:ok? false
+            :error :pqc-dsa-invalid-key
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+
+           (not (fressian/bytes? msg-bytes))
+           {:ok? false
+            :error :pqc-dsa-invalid-message
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+
+           (or (not (fressian/bytes? sig-bytes))
+               (not= mldsa65-sig-bytes (fressian/count-bytes sig-bytes)))
+           {:ok? false
+            :error :pqc-dsa-invalid-sig
+            :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}
+
+           :else
+           (try
+             (let [api (get-noble-mldsa65-api)]
+               (if (.verify api sig-bytes msg-bytes pk-bytes)
+                 {:ok? true}
+                 {:ok? false
+                  :error :pqc-dsa-verify-failed
+                  :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}}))
+             (catch :default e
+               {:ok? false
+                :error :pqc-dsa-verify-failed
+                :message (str e)
+                :diagnose {:effect :diagnose :reason :pqc-dsa-verify-failed}})))))
+     :clj
+     (reify IPqcDsa
+       (mldsa65-keygen [_]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mldsa65-sign [_ _ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mldsa65-verify [_ _ _ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+(defn default-mldsa65-provider
+  "Returns the active runtime's default `IPqcDsa` provider:
+   - JVM (`:clj`): native JDK 25+ JCA when available (with automatic BouncyCastle dispatch
+     for raw 4,032-byte secret keys), else BouncyCastle JDK 21 fallback.
+   - CLJS (`:cljs`): vendored `@noble/post-quantum` ML-DSA-65."
+  []
+  #?(:clj (if (jdk-mldsa65-available?)
+            (let [jdk (make-jdk-mldsa65-provider)
+                  bc (make-bc-mldsa65-provider)]
+              (reify IPqcDsa
+                (mldsa65-keygen [_] (mldsa65-keygen jdk))
+                (mldsa65-sign [_ sk-key msg-bytes]
+                  (if (and (fressian/bytes? sk-key)
+                           (= mldsa65-sk-bytes (fressian/count-bytes sk-key)))
+                    (mldsa65-sign bc sk-key msg-bytes)
+                    (mldsa65-sign jdk sk-key msg-bytes)))
+                (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes]
+                  (mldsa65-verify jdk pk-bytes msg-bytes sig-bytes))))
+            (make-bc-mldsa65-provider))
+     :cljs (make-noble-mldsa65-provider)))
+
+(defn mldsa65-keygen-deterministic
+  "Deterministic FIPS 204 ML-DSA.KeyGen_internal(seed-32) for NIST KATs & deterministic identity derivation."
+  [seed-32]
+  (if (or (not (fressian/bytes? seed-32))
+          (not= 32 (fressian/count-bytes seed-32)))
+    {:ok? false
+     :error :pqc-dsa-invalid-seed
+     :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-seed}}
+    #?(:clj (try
+              (let [kpg (doto (MLDSAKeyPairGenerator.)
+                          (.init (MLDSAKeyGenerationParameters. (FixedSecureRandom. ^bytes seed-32)
+                                                                MLDSAParameters/ml_dsa_65)))
+                    kp (.generateKeyPair kpg)
+                    pub ^MLDSAPublicKeyParameters (.getPublic kp)
+                    priv ^MLDSAPrivateKeyParameters (.getPrivate kp)]
+                {:ok? true
+                 :public-key (.getEncoded pub)
+                 :private-key (.getEncoded priv)})
+              (catch Throwable t
+                {:ok? false
+                 :error :pqc-dsa-keygen-failed
+                 :message (.getMessage t)
+                 :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))
+       :cljs (if-let [api (get-noble-mldsa65-api)]
+               (try
+                 (let [kp (.keygen api seed-32)]
+                   {:ok? true
+                    :public-key (.-publicKey kp)
+                    :private-key (.-secretKey kp)})
+                 (catch :default e
+                   {:ok? false
+                    :error :pqc-dsa-keygen-failed
+                    :message (str e)
+                    :diagnose {:effect :diagnose :reason :pqc-dsa-keygen-failed}}))
+               {:ok? false
+                :error :pqc-provider-unavailable
+                :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+(defn mldsa65-sign-deterministic
+  "Deterministic FIPS 204 ML-DSA.Sign (zero extra entropy) for NIST KAT verification."
+  [sk-bytes msg-bytes]
+  (cond
+    (not (fressian/bytes? msg-bytes))
+    {:ok? false
+     :error :pqc-dsa-invalid-message
+     :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+
+    (or (not (fressian/bytes? sk-bytes))
+        (not= mldsa65-sk-bytes (fressian/count-bytes sk-bytes)))
+    {:ok? false
+     :error :pqc-dsa-invalid-key
+     :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+
+    :else
+    #?(:clj (try
+              (let [priv (MLDSAPrivateKeyParameters. MLDSAParameters/ml_dsa_65 ^bytes sk-bytes)
+                    signer (doto (MLDSASigner.)
+                             (.init true priv)
+                             (.update ^bytes msg-bytes 0 (alength ^bytes msg-bytes)))]
+                {:ok? true
+                 :signature (.generateSignature signer)})
+              (catch Throwable t
+                {:ok? false
+                 :error :pqc-dsa-sign-failed
+                 :message (.getMessage t)
+                 :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))
+       :cljs (if-let [api (get-noble-mldsa65-api)]
+               (try
+                 {:ok? true
+                  :signature (.sign api msg-bytes sk-bytes #js {:extraEntropy false})}
+                 (catch :default e
+                   {:ok? false
+                    :error :pqc-dsa-sign-failed
+                    :message (str e)
+                    :diagnose {:effect :diagnose :reason :pqc-dsa-sign-failed}}))
+               {:ok? false
+                :error :pqc-provider-unavailable
+                :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+;; =============================================================================
+;; 9. Hybrid Ed25519 + ML-DSA-65 Signatures, Fixed-Width Account IDs & BIP-043 Widening
+;; =============================================================================
+
+(defn compute-account-id
+  "Computes a canonical fixed-width 64-hex account/authority identifier (BIP-047 §4 Phase 2):
+   - `:ed25519` (or raw Ed25519 bytes/hex): canonical lowercase hex.
+   - `:hybrid-ed25519-mldsa65`: `SHA-256(\"bitecho-hybrid-id-v2|\" || ed25519-pk || mldsa65-pk)`
+     so on-chain and pointer account IDs remain fixed-width 32 bytes (64 hex chars)."
+  [pk-or-map sha256-fn]
+  (cond
+    (and (map? pk-or-map) (= :hybrid-ed25519-mldsa65 (:sig-alg pk-or-map)))
+    (let [ed-pk (:ed25519-pk pk-or-map)
+          dsa-pk (:mldsa65-pk pk-or-map)]
+      (when (and (fressian/bytes? ed-pk) (fressian/bytes? dsa-pk))
+        (let [domain (fressian/utf8->bytes "bitecho-hybrid-id-v2|")
+              buf (concat-bytes (concat-bytes domain ed-pk) dsa-pk)]
+          (fressian/bytes->hex (sha256-fn buf)))))
+
+    (and (map? pk-or-map) (fressian/bytes? (:ed25519-pk pk-or-map)))
+    (fressian/bytes->hex (:ed25519-pk pk-or-map))
+
+    (fressian/bytes? pk-or-map)
+    (fressian/bytes->hex pk-or-map)
+
+    (string? pk-or-map)
+    (str/lower-case (str/trim pk-or-map))
+
+    :else nil))
+
+(defn hybrid-sign
+  "Signs `msg-bytes` with BOTH Ed25519 and ML-DSA-65 (`:hybrid-ed25519-mldsa65`).
+   Returns `{:ok? true :sig-alg :hybrid-ed25519-mldsa65 :ed25519-sig <64B> :mldsa65-sig <3309B>}`
+   or fails closed with counted `:diagnose`."
+  ([hybrid-sk msg-bytes ed25519-sign-fn]
+   (hybrid-sign hybrid-sk msg-bytes ed25519-sign-fn (default-mldsa65-provider)))
+  ([hybrid-sk msg-bytes ed25519-sign-fn dsa-provider]
+   (if-not (and (map? hybrid-sk)
+                (= :hybrid-ed25519-mldsa65 (:sig-alg hybrid-sk))
+                (:ed25519-sk hybrid-sk)
+                (:mldsa65-sk hybrid-sk)
+                (fressian/bytes? msg-bytes))
+     {:ok? false
+      :error :pqc-dsa-invalid-key
+      :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+     (let [ed-sig (try (ed25519-sign-fn (:ed25519-sk hybrid-sk) msg-bytes)
+                       (catch #?(:clj Throwable :cljs :default) _ nil))
+           dsa-res (mldsa65-sign dsa-provider (:mldsa65-sk hybrid-sk) msg-bytes)]
+       (cond
+         (or (not (fressian/bytes? ed-sig))
+             (not= ed25519-sig-bytes (fressian/count-bytes ed-sig)))
+         {:ok? false
+          :error :pqc-ed25519-sign-failed
+          :diagnose {:effect :diagnose :reason :pqc-ed25519-sign-failed}}
+
+         (not (:ok? dsa-res))
+         dsa-res
+
+         :else
+         {:ok? true
+          :sig-alg :hybrid-ed25519-mldsa65
+          :ed25519-sig ed-sig
+          :mldsa65-sig (:signature dsa-res)})))))
+
+(defn hybrid-verify
+  "Verifies a `:hybrid-ed25519-mldsa65` signature map against `hybrid-pk` and `msg-bytes`.
+   BOTH Ed25519 AND ML-DSA-65 must verify; tampering either fails closed with counted `:diagnose`."
+  ([hybrid-pk msg-bytes sig-map ed25519-verify-fn]
+   (hybrid-verify hybrid-pk msg-bytes sig-map ed25519-verify-fn (default-mldsa65-provider)))
+  ([hybrid-pk msg-bytes sig-map ed25519-verify-fn dsa-provider]
+   (cond
+     (not (and (map? hybrid-pk)
+               (= :hybrid-ed25519-mldsa65 (:sig-alg hybrid-pk))
+               (:ed25519-pk hybrid-pk)
+               (:mldsa65-pk hybrid-pk)))
+     {:ok? false
+      :error :pqc-dsa-invalid-key
+      :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-key}}
+
+     (not (and (map? sig-map)
+               (= :hybrid-ed25519-mldsa65 (:sig-alg sig-map))
+               (fressian/bytes? (:ed25519-sig sig-map))
+               (fressian/bytes? (:mldsa65-sig sig-map))))
+     {:ok? false
+      :error :pqc-dsa-invalid-sig
+      :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}
+
+     (not (fressian/bytes? msg-bytes))
+     {:ok? false
+      :error :pqc-dsa-invalid-message
+      :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-message}}
+
+     :else
+     (let [ed-ok? (try (boolean (ed25519-verify-fn (:ed25519-pk hybrid-pk) msg-bytes (:ed25519-sig sig-map)))
+                       (catch #?(:clj Throwable :cljs :default) _ false))
+           dsa-res (mldsa65-verify dsa-provider (:mldsa65-pk hybrid-pk) msg-bytes (:mldsa65-sig sig-map))]
+       (cond
+         (not ed-ok?)
+         {:ok? false
+          :error :pqc-ed25519-verify-failed
+          :diagnose {:effect :diagnose :reason :pqc-ed25519-verify-failed}}
+
+         (not (:ok? dsa-res))
+         dsa-res
+
+         :else
+         {:ok? true
+          :sig-alg :hybrid-ed25519-mldsa65})))))
+
+(defn verify-manifest-sig-entry
+  "BIP-043 `repo-manifest` `:sigs` widening helper (BIP-047 §4 Phase 2):
+   - Legacy v1: raw Ed25519 hex string -> verifies Ed25519, returns `{:ok? true :sig-alg :ed25519}`.
+   - Hybrid v2: `{:sig-alg :hybrid-ed25519-mldsa65 :ed25519-sig <hex|bytes> :mldsa65-sig <hex|bytes>}`
+     -> verifies BOTH Ed25519 and ML-DSA-65, returns `{:ok? true :sig-alg :hybrid-ed25519-mldsa65}`.
+   - Unknown `:sig-alg` or invalid signatures fail closed with counted `:diagnose`."
+  ([pubkey-map msg-bytes sig-entry ed25519-verify-fn]
+   (verify-manifest-sig-entry pubkey-map msg-bytes sig-entry ed25519-verify-fn (default-mldsa65-provider)))
+  ([pubkey-map msg-bytes sig-entry ed25519-verify-fn dsa-provider]
+   (let [as-bytes (fn [v]
+                    (cond
+                      (fressian/bytes? v) v
+                      (and (string? v) (not (str/blank? v)))
+                      (try (fressian/hex->bytes v) (catch #?(:clj Throwable :cljs :default) _ nil))
+                      :else nil))]
+     (cond
+       (string? sig-entry)
+       (let [sig-b (as-bytes sig-entry)
+             ed-pk (:ed25519-pk pubkey-map)]
+         (if (and sig-b ed-pk (try (boolean (ed25519-verify-fn ed-pk msg-bytes sig-b))
+                                   (catch #?(:clj Throwable :cljs :default) _ false)))
+           {:ok? true :sig-alg :ed25519}
+           {:ok? false
+            :error :pqc-ed25519-verify-failed
+            :diagnose {:effect :diagnose :reason :pqc-ed25519-verify-failed}}))
+
+       (map? sig-entry)
+       (let [alg (:sig-alg sig-entry)]
+         (cond
+           (= :hybrid-ed25519-mldsa65 alg)
+           (hybrid-verify (assoc pubkey-map :sig-alg :hybrid-ed25519-mldsa65)
+                          msg-bytes
+                          {:sig-alg :hybrid-ed25519-mldsa65
+                           :ed25519-sig (as-bytes (:ed25519-sig sig-entry))
+                           :mldsa65-sig (as-bytes (:mldsa65-sig sig-entry))}
+                          ed25519-verify-fn
+                          dsa-provider)
+
+           (= :ed25519 alg)
+           (verify-manifest-sig-entry pubkey-map msg-bytes (:ed25519-sig sig-entry) ed25519-verify-fn dsa-provider)
+
+           :else
+           {:ok? false
+            :error :pqc-unsupported-sig-alg
+            :sig-alg alg
+            :diagnose {:effect :diagnose :reason :pqc-unsupported-sig-alg :sig-alg alg}}))
+
+       :else
+       {:ok? false
+        :error :pqc-dsa-invalid-sig
+        :diagnose {:effect :diagnose :reason :pqc-dsa-invalid-sig}}))))
+
+;; =============================================================================
+;; 10. Phase 2 MTU, BFT QC & BIP-030 Defense Ceiling Budget (Nexus seq 900)
+;; =============================================================================
+
+(defn phase2-mtu-budget
+  "Pure Phase 2 wire-size budget calculator for hybrid Ed25519 + ML-DSA-65 BFT votes/QCs
+   and signed pointers (BIP-047 §4 Phase 2)."
+  [{:keys [quorum-sigs payload-bytes include-pubkeys?]
+    :or {quorum-sigs 1 payload-bytes 0 include-pubkeys? false}}]
+  (let [q (max 0 (long quorum-sigs))
+        p (max 0 (long payload-bytes))
+        hyb-sig (+ ed25519-sig-bytes mldsa65-sig-bytes)
+        hyb-pk (+ ed25519-pk-bytes mldsa65-pk-bytes)
+        qc-sigs (* q hyb-sig)
+        pk-bytes (if include-pubkeys? (* q hyb-pk) 0)]
+    {:hybrid-sig-bytes hyb-sig
+     :hybrid-pk-bytes hyb-pk
+     :quorum-sigs q
+     :qc-sigs-bytes qc-sigs
+     :pubkeys-bytes pk-bytes
+     :payload-bytes p
+     :total-bytes (+ qc-sigs pk-bytes p)}))
+
+(defn check-phase2-frame-budget
+  "Checks a `phase2-mtu-budget` map against `defense/core.cljc` frame caps
+   (`:max-frame-bytes-unanchored` 16 KiB / `:max-frame-bytes-authenticated` 64 KiB)
+   and optional SCTP `:max-message-size`. Fails closed with counted `:diagnose`."
+  [budget {:keys [max-frame-bytes-unanchored max-frame-bytes-authenticated max-message-size transport-class]
+           :or {max-frame-bytes-unanchored 16384
+                max-frame-bytes-authenticated 65536
+                max-message-size 65536
+                transport-class :authenticated}}]
+  (let [total (long (:total-bytes budget 0))
+        class-cap (if (= :unanchored transport-class)
+                    (long max-frame-bytes-unanchored)
+                    (long max-frame-bytes-authenticated))
+        eff-cap (min class-cap (long max-message-size))]
+    (if (<= total eff-cap)
+      {:ok? true
+       :total-bytes total
+       :effective-cap-bytes eff-cap
+       :headroom-bytes (- eff-cap total)
+       :transport-class transport-class}
+      {:ok? false
+       :error :pqc-frame-exceeds-budget
+       :total-bytes total
+       :effective-cap-bytes eff-cap
+       :overflow-bytes (- total eff-cap)
+       :transport-class transport-class
+       :diagnose {:effect :diagnose
+                  :reason :pqc-frame-exceeds-budget
+                  :total-bytes total
+                  :effective-cap-bytes eff-cap
+                  :transport-class transport-class}})))

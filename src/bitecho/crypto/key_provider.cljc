@@ -2,6 +2,7 @@
   "Row 11 Phase 1 — Pluggable Pure Sans-IO `IKeyProvider` / `Signer` Protocol & Encrypted Keystore
    (`bitecho.keystore/v1`) shared across Browser, Node.js Light, JVM Light, and Full Node (Rules 2, 4, 5)."
   (:require [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [clojure.string :as str])
@@ -309,3 +310,77 @@
       (sign-async [_ _message-bytes]
         #?(:clj {:ok? false :error :hardware-unlock-required}
            :cljs (js/Promise.resolve {:ok? false :error :hardware-unlock-required}))))))
+
+;; =============================================================================
+;; BIP-047 Phase 2A: Algorithm-Tagged Hybrid Identity Protocol & Provider
+;; =============================================================================
+
+(defprotocol IHybridKeyProvider
+  "Algorithm-tagged hybrid post-quantum identity boundary (BIP-047 §4 Phase 2).
+   Coexists with `IKeyProvider` for N+1 backward compatibility."
+  (sig-alg [this]
+    "Returns signature algorithm tag keyword (`:ed25519` or `:hybrid-ed25519-mldsa65`).")
+  (hybrid-public-key [this]
+    "Returns algorithm-tagged public key map `{:sig-alg :hybrid-ed25519-mldsa65 :ed25519-pk <32B> :mldsa65-pk <1952B>}`.")
+  (account-id [this]
+    "Returns fixed-width 64-hex account/authority identifier (`SHA-256` fingerprint for hybrid keys).")
+  (sign-hybrid [this message-bytes]
+    "Signs `message-bytes` with BOTH Ed25519 and ML-DSA-65, returning
+     `{:ok? true :sig-alg :hybrid-ed25519-mldsa65 :ed25519-sig <64B> :mldsa65-sig <3309B>}`."))
+
+(defn make-hybrid-software-key-provider
+  "Pure `.cljc` hybrid `IKeyProvider` + `IHybridKeyProvider` backed by a 32-byte Ed25519 seed
+   and an optional 32-byte ML-DSA-65 seed (deterministically derived via domain-separated HKDF
+   from `ed25519-seed` when omitted so existing 32-byte keystores upgrade seamlessly)."
+  ([seed-bytes]
+   (make-hybrid-software-key-provider seed-bytes nil :ephemeral-memory))
+  ([seed-bytes mldsa65-seed-bytes]
+   (make-hybrid-software-key-provider seed-bytes mldsa65-seed-bytes :ephemeral-memory))
+  ([seed-bytes mldsa65-seed-bytes tier]
+   (let [seed (extract-ed25519-seed seed-bytes)
+         _ (when-not seed
+             (throw (ex-info "make-hybrid-software-key-provider requires 32-byte Ed25519 seed or 48-byte PKCS#8 DER" {})))
+         eff-tier (if (contains? security-tiers tier) tier :ephemeral-memory)
+         pub-raw (seed->raw-pubkey-bytes seed)
+         pub-hex (str/lower-case (fressian/bytes->hex pub-raw))
+         pkcs8 (seed->pkcs8-bytes seed)
+         x-kp (sealed/x25519-keypair-from-seed seed)
+         dsa-seed (or mldsa65-seed-bytes
+                      (sealed/hkdf-sha256 seed
+                                          nil
+                                          (fressian/utf8->bytes "bitecho-bip047-mldsa65-seed-v2")
+                                          32))
+         dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)
+         _ (when-not (:ok? dsa-kp)
+             (throw (ex-info "make-hybrid-software-key-provider ML-DSA-65 keygen failed" dsa-kp)))
+         hyb-pk {:sig-alg :hybrid-ed25519-mldsa65
+                 :ed25519-pk pub-raw
+                 :mldsa65-pk (:public-key dsa-kp)}
+         hyb-sk {:sig-alg :hybrid-ed25519-mldsa65
+                 :ed25519-sk pkcs8
+                 :mldsa65-sk (:private-key dsa-kp)}
+         acct (pqc/compute-account-id hyb-pk crypto/sha256)]
+     (reify
+       IKeyProvider
+       (public-key [_] pub-hex)
+       (public-key-bytes [_] pub-raw)
+       (sign [_ message-bytes]
+         (crypto/sign pkcs8 message-bytes))
+       (x25519-agree [_ peer-x25519-pubkey-bytes]
+         (sealed/x25519-shared-secret (:private x-kp) peer-x25519-pubkey-bytes))
+       (derive-domain-key [_ domain-context]
+         (sealed/hkdf-sha256 (fressian/utf8->bytes "bitecho-key-provider-v1")
+                             seed
+                             (fressian/utf8->bytes (str (or domain-context "default")))
+                             32))
+       (security-tier [_] eff-tier)
+       IAsyncKeyProvider
+       (sign-async [_ message-bytes]
+         #?(:clj (crypto/sign pkcs8 message-bytes)
+            :cljs (js/Promise.resolve (crypto/sign pkcs8 message-bytes))))
+       IHybridKeyProvider
+       (sig-alg [_] :hybrid-ed25519-mldsa65)
+       (hybrid-public-key [_] hyb-pk)
+       (account-id [_] acct)
+       (sign-hybrid [_ message-bytes]
+         (pqc/hybrid-sign hyb-sk message-bytes crypto/sign))))))
