@@ -4,6 +4,7 @@
             [bitecho.basalt.core-test]
             [bitecho.bip047-phase1b-hybrid-handshake-test]
             [bitecho.bip047-phase2a-hybrid-signatures-test]
+            [bitecho.bip047-phase2b-live-hybrid-wiring-test]
             [bitecho.bip047-pqc-crypto-agility-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.contagion.core-test]
@@ -91,6 +92,7 @@
   (run-tests 'bitecho.anchor-webauthn-test
              'bitecho.bip047-phase1b-hybrid-handshake-test
              'bitecho.bip047-phase2a-hybrid-signatures-test
+             'bitecho.bip047-phase2b-live-hybrid-wiring-test
              'bitecho.bip047-pqc-crypto-agility-test
              'bitecho.browser-cli-and-webrtc-diagnostics-test
              'bitecho.fressian-test
