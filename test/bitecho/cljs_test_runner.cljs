@@ -6,6 +6,7 @@
             [bitecho.bip047-phase2a-hybrid-signatures-test]
             [bitecho.bip047-phase2b-live-hybrid-wiring-test]
             [bitecho.bip047-phase2c-bft-hybrid-qc-test]
+            [bitecho.bip047-phase2d-shell-pointer-ingress-test]
             [bitecho.bip047-pqc-crypto-agility-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.contagion.core-test]
@@ -95,6 +96,7 @@
              'bitecho.bip047-phase2a-hybrid-signatures-test
              'bitecho.bip047-phase2b-live-hybrid-wiring-test
              'bitecho.bip047-phase2c-bft-hybrid-qc-test
+             'bitecho.bip047-phase2d-shell-pointer-ingress-test
              'bitecho.bip047-pqc-crypto-agility-test
              'bitecho.browser-cli-and-webrtc-diagnostics-test
              'bitecho.fressian-test
