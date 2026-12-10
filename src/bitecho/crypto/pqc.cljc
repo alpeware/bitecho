@@ -323,8 +323,8 @@
          (cond
            (= n mlkem768-ek-bytes) ek-bytes
            (and (= n mlkem768-spki-ek-bytes)
-                (Arrays/equals (Arrays/copyOfRange ek-bytes (int 0) (int hdr-len)) hdr))
-           (Arrays/copyOfRange ek-bytes (int hdr-len) (int n))
+                (Arrays/equals (Arrays/copyOfRange ek-bytes 0 hdr-len) hdr))
+           (Arrays/copyOfRange ek-bytes hdr-len n)
            :else nil)))))
 
 #?(:clj

@@ -2531,6 +2531,16 @@
          :net-envelopes []
          :stdout-events []}))))
 
+(defn- rendezvous-classical-suites
+  "Filters advertised crypto suites to classical v1 suites for the 2-phase rendezvous
+   handshake (which currently performs X25519 without ML-KEM-768), preventing suite-v2
+   mislabeling / silent PQC downgrade."
+  [suites]
+  (let [cs (filterv (complement sealed/hybrid-suite?) (or suites sealed/default-crypto-suites))]
+    (if (seq cs)
+      cs
+      [sealed/suite-v1-aes256gcm sealed/suite-v1-chacha20poly1305])))
+
 (defn- exec-rendezvous-offer
   "Phase 1 introduction: Caller initiates two-phase rendezvous offer header,
    withholding ephemeral X25519 key until callee DeliveryAck voucher is returned."
@@ -2584,7 +2594,7 @@
                                           (or (contains? sc "offer") (contains? sc "rendezvous"))))
                                d))
                 dac-id (when active-dac (or (:dac-id active-dac) (get active-dac "dac_id")))
-                suites (or (:crypto-suites state) sealed/default-crypto-suites)
+                suites (rendezvous-classical-suites (:crypto-suites state))
                 sub-id (str (or (:subnet-id state) config/default-network-uri))
                 net-uri (resolve-offer-network-uri state)
                 offer-hash (compute-offer-hash (cond-> {:session-id session-id
@@ -2669,10 +2679,11 @@
         callee-x25519-pub (basalt/bytes->hex (:public kp-callee))
         has-caller-suites? (boolean (seq (:crypto-suites pending-header)))
         selected-suite (if has-caller-suites?
-                         (or (:selected-suite pending-header)
+                         (or (when-not (sealed/hybrid-suite? (:selected-suite pending-header))
+                               (:selected-suite pending-header))
                              (:selected-suite (sealed/negotiate-crypto-suite
                                                (:crypto-suites pending-header)
-                                               (or (:crypto-suites state) sealed/default-crypto-suites)))
+                                               (rendezvous-classical-suites (:crypto-suites state))))
                              sealed/suite-v1-aes256gcm)
                          sealed/suite-v1-chacha20poly1305)
         ack-str (canonical-rendezvous-ack-str caller callee offer-hash callee-x25519-pub epoch (:signature signed-ack)
@@ -11446,7 +11457,7 @@
                     caller-pub (try (basalt/hex->bytes caller) (catch #?(:clj Exception :cljs :default) _ nil))
                     sig-bytes (try (basalt/hex->bytes (:signature msg)) (catch #?(:clj Exception :cljs :default) _ nil))
                     suite-neg (sealed/negotiate-crypto-suite (or suites [sealed/suite-v1-chacha20poly1305])
-                                                             (or (:crypto-suites state) sealed/default-crypto-suites))
+                                                             (rendezvous-classical-suites (:crypto-suites state)))
                     valid-sig? (and (:ok? suite-neg)
                                     caller-pub sig-bytes
                                     (crypto/verify caller-pub (fressian/utf8->bytes header-str) sig-bytes))]
@@ -11521,9 +11532,10 @@
                     raw-sel-suite (or (:selected-suite msg) (:suite msg))
                     sel-str (when raw-sel-suite (if (keyword? raw-sel-suite) (name raw-sel-suite) (str raw-sel-suite)))
                     offered-suites (set (map #(if (keyword? %) (name %) (str %))
-                                             (or (:crypto-suites outbound) sealed/default-crypto-suites)))
+                                             (rendezvous-classical-suites (:crypto-suites outbound))))
                     suite-valid? (if sel-str
-                                   (and (contains? offered-suites sel-str)
+                                   (and (not (sealed/hybrid-suite? sel-str))
+                                        (contains? offered-suites sel-str)
                                         (contains? sealed/supported-crypto-suites sel-str))
                                    (contains? offered-suites sealed/suite-v1-chacha20poly1305))
                     effective-suite (or sel-str sealed/suite-v1-chacha20poly1305)

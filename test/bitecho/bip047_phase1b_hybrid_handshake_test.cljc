@@ -12,6 +12,7 @@
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as ln]
+            [bitecho.shell.browser :as browser]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -292,3 +293,50 @@
       (is (pos? (long (get-in res-missing [:state :diagnostics :pqc-accept-kem-failed] 0))))
       (is (= "offered" (get-in res-tampered [:state :sessions sid :state])))
       (is (pos? (long (get-in res-tampered [:state :diagnostics :pqc-accept-kem-failed] 0)))))))
+
+;; =============================================================================
+;; 6. Regression Tests (Nexus seq 950 H1 & M1)
+;; =============================================================================
+
+(deftest rendezvous-never-claims-hybrid-suite-without-mlkem-test
+  (testing "H1 regression: 2-phase rendezvous advertises and negotiates classical suite-v1-aes256gcm (never mislabeling as suite-v2-*)"
+    (let [alice (make-test-node {})
+          bob (make-test-node {})
+          rend-res (ln/handle-command (:state alice)
+                                      {"cmd" "rendezvous-offer" "callee" (:pubkey bob) "burn" 0 "topic" "pqc-h1"}
+                                      (:priv alice))
+          offer-msg (extract-gossip-payload (:net-envelopes rend-res))
+          oh (:offer-hash offer-msg)
+          bob-recv (ln/handle-wire-payload (:state bob) offer-msg (:priv bob))
+          bob-ack (ln/handle-command (:state bob-recv) {"cmd" "rendezvous-accept" "offer_hash" oh} (:priv bob))
+          ack-msg (extract-gossip-payload (:net-envelopes bob-ack))
+          alice-est (ln/handle-wire-payload (:state rend-res) ack-msg (:priv alice))
+          sid (get-in rend-res [:state :outbound-rendezvous oh :session-id])]
+      (is (every? (complement sealed/hybrid-suite?) (:crypto-suites offer-msg)))
+      (is (= sealed/suite-v1-aes256gcm (:selected-suite ack-msg)))
+      (is (= sealed/suite-v1-aes256gcm (get-in alice-est [:state :sessions sid :suite])))
+      (is (false? (sealed/hybrid-suite? (get-in alice-est [:state :sessions sid :suite])))))))
+
+(deftest browser-persistence-preserves-public-kem-fields-and-strips-secret-dk-test
+  (testing "M1 regression: sanitize-state-for-persistence preserves :caller-mlkem-ek/:caller-mlkem-sig in :pending-offers and strips secret :ephemeral-kem-dk"
+    (let [alice (make-test-node {})
+          bob (make-test-node {})
+          offer-res (ln/handle-command (:state alice)
+                                       {"cmd" "offer" "callee" (:pubkey bob) "price" 0 "burn" 0}
+                                       (:priv alice))
+          offer-msg (extract-gossip-payload (:net-envelopes offer-res))
+          sid (get-in offer-res [:response "session_id"])
+          bob-recv (ln/handle-wire-offer (:state bob) offer-msg (:priv bob))
+          sanitized-bob (browser/sanitize-state-for-persistence (:state bob-recv))
+          sanitized-alice (browser/sanitize-state-for-persistence (:state offer-res))]
+      (is (= (:caller-mlkem-ek offer-msg)
+             (get-in sanitized-bob [:pending-offers sid :caller-mlkem-ek])))
+      (is (= (:caller-mlkem-sig offer-msg)
+             (get-in sanitized-bob [:pending-offers sid :caller-mlkem-sig])))
+      (is (nil? (get-in sanitized-alice [:sessions sid :ephemeral-kem-dk]))
+          "Secret ML-KEM-768 decapsulation key must NEVER be persisted")
+      ;; Accepting after simulated page refresh succeeds cleanly
+      (let [bob-acc (ln/handle-command sanitized-bob {"cmd" "accept" "session_id" sid} (:priv bob))]
+        (is (true? (get-in bob-acc [:response "ok"])))
+        (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm
+               (get-in bob-acc [:state :sessions sid :suite])))))))

@@ -429,11 +429,11 @@
             ack-msg (or (fressian/decode-wire (get-in ack-env [:event :message :payload]))
                         (fressian/decode-wire (get-in ack-env [:message :payload])))
             caller-outbound-state (:state rend-res)]
-        ;; Legitimate ack establishes caller session with default hybrid suite-v2-x25519-mlkem768-aes256gcm
+        ;; Legitimate ack establishes caller session with classical suite-v1-aes256gcm (2-phase rendezvous does not perform ML-KEM-768)
         (let [caller-est (light-node/handle-wire-payload caller-outbound-state ack-msg (:private kp-caller))
               sid (get-in caller-outbound-state [:outbound-rendezvous oh :session-id])]
           (is (= "open" (get-in (:state caller-est) [:sessions sid :state])))
-          (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm (get-in (:state caller-est) [:sessions sid :suite]))))
+          (is (= sealed/suite-v1-aes256gcm (get-in (:state caller-est) [:sessions sid :suite]))))
         ;; Stripping :selected-suite from rendezvous-ack-voucher is rejected
         (let [stripped-ack (dissoc ack-msg :selected-suite)
               bad-est-1 (light-node/handle-wire-payload caller-outbound-state stripped-ack (:private kp-caller))]
