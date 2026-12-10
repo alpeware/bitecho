@@ -90,7 +90,7 @@
          hyb-ptr (data/sign-pointer-hybrid base-ptr prov)
          ver-ok (data/verify-pointer hyb-ptr)
          ;; N+1 legacy verifier ignoring hybrid keys still validates classical Ed25519 :pointer/sig
-         legacy-view (dissoc hyb-ptr :pointer/sig-alg :pointer/mldsa65-sig :pointer/mldsa65-pk)
+         legacy-view (dissoc hyb-ptr :pointer/sig-alg :pointer/mldsa65-sig :pointer/mldsa65-pk :pointer/mldsa65-pk-sig)
          ver-legacy (data/verify-pointer legacy-view)
          ;; Tampered ML-DSA-65 signature fails closed
          bad-dsa-ptr (update hyb-ptr :pointer/mldsa65-sig flip-first-hex)
@@ -166,3 +166,96 @@
                                          :ed25519-pk (:public ed-kp)
                                          :mldsa65-pk short-bytes}
                                         crypto/sha256))))))
+
+;; =============================================================================
+;; 5. Nexus seq 958 H1 Regression: Key-Substitution & Pinned Anti-Downgrade
+;; =============================================================================
+
+(deftest h1-key-substitution-and-pinned-anti-downgrade-test
+  (testing "H1: Classical MITM attaching eve-dsa-pk + eve-dsa-sig onto Alice's v1 pointer or manifest fails closed"
+    (let [alice-ed (crypto/generate-keypair)
+          eve-ed (crypto/generate-keypair)
+          alice-prov (kp/make-hybrid-software-key-provider (kp/extract-ed25519-seed (:private alice-ed)))
+          eve-prov (kp/make-hybrid-software-key-provider (kp/extract-ed25519-seed (:private eve-ed)))
+          alice-pub (kp/public-key alice-prov)
+          alice-dsa-pk-hex (basalt/bytes->hex (:mldsa65-pk (kp/hybrid-public-key alice-prov)))
+          eve-dsa-pk-hex (basalt/bytes->hex (:mldsa65-pk (kp/hybrid-public-key eve-prov)))
+          ;; (a) Pointer: Alice signs v1; Eve attaches eve-dsa-pk + eve-dsa-sig + forged binding sig
+          base-ptr {:pointer/subnet "bitecho.org/dev"
+                    :pointer/path "plans/h1-test.md"
+                    :pointer/seq 1
+                    :pointer/target "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                    :pointer/timestamp 1796875000000
+                    :pointer/proof {:proof/type :self}}
+          alice-v1-ptr (data/sign-pointer (:private alice-ed)
+                                          (assoc base-ptr :pointer/authority (kp/pubkey-hex->spki-hex alice-pub)))
+          payload-bytes (crypto/canonical-signing-bytes (data/canonical-pointer-signing-payload alice-v1-ptr))
+          eve-ptr-sig (:mldsa65-sig (kp/sign-hybrid eve-prov payload-bytes))
+          eve-bind-sig (kp/sign eve-prov (pqc/mldsa65-pk-binding-bytes alice-pub eve-dsa-pk-hex))
+          mitm-ptr (assoc alice-v1-ptr
+                          :pointer/sig-alg :hybrid-ed25519-mldsa65
+                          :pointer/mldsa65-pk eve-dsa-pk-hex
+                          :pointer/mldsa65-sig (basalt/bytes->hex eve-ptr-sig)
+                          :pointer/mldsa65-pk-sig (basalt/bytes->hex eve-bind-sig))
+          ;; (b) Manifest: Alice signs v1; Eve attaches eve-dsa-pk + eve-dsa-sig + forged binding sig
+          m0 (sample-manifest)
+          alice-v1-m (bip043/sign-repo-manifest m0 (:private alice-ed) alice-pub)
+          m-bytes (fressian/utf8->bytes (bip043/canonical-repo-manifest-signing-str m0))
+          eve-m-sig (:mldsa65-sig (kp/sign-hybrid eve-prov m-bytes))
+          mitm-m (assoc-in alice-v1-m [:sigs 0]
+                           (assoc (first (:sigs alice-v1-m))
+                                  :sig-alg :hybrid-ed25519-mldsa65
+                                  :mldsa65-pk eve-dsa-pk-hex
+                                  :mldsa65-sig (basalt/bytes->hex eve-m-sig)
+                                  :mldsa65-pk-sig (basalt/bytes->hex eve-bind-sig)))
+          ;; (c) Pinned CRQC simulation: Alice's Ed25519 key is compromised, Eve signs valid binding sig for eve-dsa-pk!
+          crqc-bind-sig (kp/sign alice-prov (pqc/mldsa65-pk-binding-bytes alice-pub eve-dsa-pk-hex))
+          crqc-ptr (assoc mitm-ptr :pointer/mldsa65-pk-sig (basalt/bytes->hex crqc-bind-sig))
+          crqc-m (assoc-in mitm-m [:sigs 0 :mldsa65-pk-sig] (basalt/bytes->hex crqc-bind-sig))
+          alice-hyb-ptr (data/sign-pointer-hybrid base-ptr alice-prov)
+          alice-hyb-m (bip043/sign-repo-manifest-hybrid m0 alice-prov)
+          pin-ctx {:path-acl [{:pattern "plans/*" :principal {:type :allowlist :signers #{alice-pub}}}]
+                   :trusted-mldsa65-pubkeys {alice-pub alice-dsa-pk-hex}}
+          ;; (d) Fetch-plan forwarding: tip hybrid + parent v1 downgrade must be rejected when pinned
+          parent-bytes (fressian/utf8->bytes "parent-bundle")
+          parent-cid (data/compute-cid parent-bytes)
+          tip-bytes (fressian/utf8->bytes "tip-bundle")
+          tip-cid (data/compute-cid tip-bytes)
+          parent-m0 (assoc m0 :bundle-cid parent-cid :base-bundle-cid nil)
+          parent-hyb (bip043/sign-repo-manifest-hybrid parent-m0 alice-prov)
+          parent-v1 (bip043/sign-repo-manifest parent-m0 (:private alice-ed) alice-pub)
+          tip-m0 (assoc m0 :bundle-cid tip-cid :base-bundle-cid parent-cid)
+          tip-hyb (bip043/sign-repo-manifest-hybrid tip-m0 alice-prov)]
+      ;; Classical MITM rejected even without pinning
+      (is (false? (:ok? (data/verify-pointer mitm-ptr))))
+      (is (= :invalid-pointer-pqc-signature (:error (data/verify-pointer mitm-ptr))))
+      (is (false? (:ok? (bip043/verify-repo-manifest-quorum mitm-m [alice-pub] 1))))
+      ;; Pinned verification accepts genuine Alice hybrid pointer & manifest (and preserves :pointer/mldsa65-pk-sig)
+      (let [ok-ptr (data/verify-pointer alice-hyb-ptr pin-ctx)]
+        (is (true? (:ok? ok-ptr)))
+        (is (= (:pointer/mldsa65-pk-sig alice-hyb-ptr)
+               (get-in ok-ptr [:pointer :pointer/mldsa65-pk-sig]))))
+      (is (true? (:ok? (bip043/verify-repo-manifest-quorum alice-hyb-m [alice-pub] 1 pin-ctx))))
+      ;; Pinned verification rejects CRQC key-substitution (even with valid Ed25519 binding sig!)
+      (is (false? (:ok? (data/verify-pointer crqc-ptr pin-ctx))))
+      (is (= :pqc-mldsa65-pk-mismatch (:error (data/verify-pointer crqc-ptr pin-ctx))))
+      (is (false? (:ok? (bip043/verify-repo-manifest-quorum crqc-m [alice-pub] 1 pin-ctx))))
+      ;; Pinned verification rejects v1 classical downgrade!
+      (is (false? (:ok? (data/verify-pointer alice-v1-ptr pin-ctx))))
+      (is (= :pqc-downgrade-rejected (:error (data/verify-pointer alice-v1-ptr pin-ctx))))
+      (is (false? (:ok? (bip043/verify-repo-manifest-quorum alice-v1-m [alice-pub] 1 pin-ctx))))
+      ;; Fetch-plan forwards :trusted-mldsa65-pubkeys to BOTH tip and parent manifests
+      (is (true? (:ok? (bip043/resolve-repo-fetch-plan
+                        tip-hyb
+                        {:trusted-owners [alice-pub]
+                         :quorum-threshold 1
+                         :trusted-mldsa65-pubkeys {alice-pub alice-dsa-pk-hex}
+                         :manifest-by-bundle-cid {parent-cid parent-hyb}
+                         :blob-bytes-by-cid {parent-cid parent-bytes tip-cid tip-bytes}}))))
+      (is (false? (:ok? (bip043/resolve-repo-fetch-plan
+                         tip-hyb
+                         {:trusted-owners [alice-pub]
+                          :quorum-threshold 1
+                          :trusted-mldsa65-pubkeys {alice-pub alice-dsa-pk-hex}
+                          :manifest-by-bundle-cid {parent-cid parent-v1}
+                          :blob-bytes-by-cid {parent-cid parent-bytes tip-cid tip-bytes}})))))))

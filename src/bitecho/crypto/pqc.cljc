@@ -1320,6 +1320,16 @@
 ;; 9. Hybrid Ed25519 + ML-DSA-65 Signatures, Fixed-Width Account IDs & BIP-043 Widening
 ;; =============================================================================
 
+(defn mldsa65-pk-binding-bytes
+  "Canonical domain-separated bytes for binding an ML-DSA-65 public key to an Ed25519
+   authority/owner public key (`bitecho-mldsa65-pk-bind-v2|<norm-ed25519-hex>|<norm-mldsa65-hex>`).
+   Prevents classical MITM inline key-substitution during N+1 unpinned migration."
+  [norm-ed25519-hex norm-mldsa65-hex]
+  (fressian/utf8->bytes (str "bitecho-mldsa65-pk-bind-v2|"
+                             (str/lower-case (str/trim (str norm-ed25519-hex)))
+                             "|"
+                             (str/lower-case (str/trim (str norm-mldsa65-hex))))))
+
 (defn compute-account-id
   "Computes a canonical fixed-width 64-hex account/authority identifier (BIP-047 §4 Phase 2):
    - `:ed25519` (or raw Ed25519 bytes/hex): canonical lowercase hex.
