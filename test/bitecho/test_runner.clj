@@ -11,6 +11,7 @@
             [bitecho.bip041-dns-delegation-test]
             [bitecho.bip042-transport-discovery-test]
             [bitecho.bip047-phase1b-hybrid-handshake-test]
+            [bitecho.bip047-phase2a-hybrid-signatures-test]
             [bitecho.bip047-pqc-crypto-agility-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-single-transport-test]
