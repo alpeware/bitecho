@@ -4,6 +4,8 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [clojure.set :as set]
             [clojure.string :as str]))
@@ -48,39 +50,128 @@
   (let [sig-bytes (crypto/sign-canonical private-key [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)])]
     (assoc block :signature (bytes->hex sig-bytes))))
 
+(defn sign-block-hybrid
+  "BIP-047 Phase 2C: Signs a Streamlet block with BOTH Ed25519 (`:signature`, N+1 compatible)
+   and ML-DSA-65 (`:sig-alg :hybrid-ed25519-mldsa65`, `:mldsa65-sig`, `:mldsa65-pk`,
+   `:mldsa65-pk-sig`) using an `IHybridKeyProvider`."
+  [block hybrid-provider]
+  (let [msg-bytes (block-signing-bytes block)
+        hyb-sig (kp/sign-hybrid hybrid-provider msg-bytes)
+        hyb-pk (kp/hybrid-public-key hybrid-provider)
+        _ (when-not (:ok? hyb-sig)
+            (throw (ex-info "Hybrid block signing failed" hyb-sig)))
+        ed-raw64 (kp/normalize-pubkey-hex (kp/public-key hybrid-provider))
+        dsa-pk-hex (str/lower-case (bytes->hex (:mldsa65-pk hyb-pk)))
+        bind-sig-hex (str/lower-case (bytes->hex (kp/sign hybrid-provider
+                                                          (pqc/mldsa65-pk-binding-bytes ed-raw64 dsa-pk-hex))))]
+    (assoc block
+           :signature (str/lower-case (bytes->hex (:ed25519-sig hyb-sig)))
+           :sig-alg :hybrid-ed25519-mldsa65
+           :mldsa65-sig (str/lower-case (bytes->hex (:mldsa65-sig hyb-sig)))
+           :mldsa65-pk dsa-pk-hex
+           :mldsa65-pk-sig bind-sig-hex)))
+
+(defn verify-hybrid-signature-fields
+  "BIP-047 Phase 2C: Purely verifies optional ML-DSA-65 hybrid fields (`:sig-alg`, `:mldsa65-pk`,
+   `:mldsa65-sig`, `:mldsa65-pk-sig`) and optional `:trusted-mldsa65-pubkeys` pinning on any
+   Ed25519-verified BFT object (block, vote, or checkpoint attestation).
+   - If `:sig-alg` is `nil` or `:ed25519`: returns `true` iff the signer is NOT pinned in `:trusted-mldsa65-pubkeys`.
+   - If `:sig-alg` is `:hybrid-ed25519-mldsa65`: requires exact pin match (when pinned), valid
+     domain-separated Ed25519 key-binding signature (`pqc/mldsa65-pk-binding-bytes`), and valid
+     FIPS 204 ML-DSA-65 signature over `msg-bytes`.
+   - Any other `:sig-alg` fails closed (`false`)."
+  [entry pk-bytes msg-bytes opts]
+  (let [sig-alg (:sig-alg entry)
+        norm-ed64 (kp/normalize-pubkey-hex (bytes->hex pk-bytes))
+        pinned-dsa (some (fn [[k v]]
+                           (when (and norm-ed64
+                                      (= norm-ed64 (kp/normalize-pubkey-hex k))
+                                      (string? v)
+                                      (not (str/blank? v)))
+                             (str/lower-case (str/trim v))))
+                         (:trusted-mldsa65-pubkeys opts))]
+    (cond
+      (or (nil? sig-alg) (= :ed25519 sig-alg))
+      (nil? pinned-dsa)
+
+      (= :hybrid-ed25519-mldsa65 sig-alg)
+      (let [dsa-pk-hex (when (string? (:mldsa65-pk entry))
+                         (str/lower-case (str/trim (:mldsa65-pk entry))))
+            dsa-sig-hex (:mldsa65-sig entry)
+            pk-sig-hex (:mldsa65-pk-sig entry)
+            pin-ok? (or (nil? pinned-dsa) (= pinned-dsa dsa-pk-hex))
+            bind-ok? (and pin-ok?
+                          (string? norm-ed64)
+                          (string? dsa-pk-hex)
+                          (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk-hex))
+                          (string? pk-sig-hex)
+                          (= 128 (count pk-sig-hex))
+                          (valid-hex-string? pk-sig-hex)
+                          (try
+                            (boolean (crypto/verify pk-bytes
+                                                    (pqc/mldsa65-pk-binding-bytes norm-ed64 dsa-pk-hex)
+                                                    (hex->bytes pk-sig-hex)))
+                            (catch #?(:clj Throwable :cljs :default) _ false)))
+            dsa-pk-b (when bind-ok?
+                       (try (hex->bytes dsa-pk-hex)
+                            (catch #?(:clj Throwable :cljs :default) _ nil)))
+            dsa-sig-b (when (and bind-ok?
+                                 (string? dsa-sig-hex)
+                                 (= (* 2 pqc/mldsa65-sig-bytes) (count dsa-sig-hex))
+                                 (valid-hex-string? dsa-sig-hex))
+                        (try (hex->bytes dsa-sig-hex)
+                             (catch #?(:clj Throwable :cljs :default) _ nil)))
+            res (when (and dsa-pk-b dsa-sig-b)
+                  (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
+                                      dsa-pk-b
+                                      msg-bytes
+                                      dsa-sig-b))]
+        (boolean (:ok? res)))
+
+      :else false)))
+
 (defn verify-block-signature
-  "Verifies the Ed25519 signature of a block against the proposer's public key bytes.
-   Supports N/N-1 rolling verification."
-  [block proposer-pubkey-bytes]
-  (boolean
-   (when (and (map? block)
-              (valid-hex-string? (:signature block))
-              (bytes? proposer-pubkey-bytes))
-     (try
-       (crypto/verify-canonical proposer-pubkey-bytes
-                                [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
-                                (hex->bytes (:signature block)))
-       (catch #?(:clj Exception :cljs :default) _ false)))))
+  "Verifies the Ed25519 (and optional BIP-047 Phase 2C ML-DSA-65 hybrid) signature of a block
+   against the proposer's public key bytes. Supports N/N-1 rolling verification and optional
+   `{:trusted-mldsa65-pubkeys ...}` pinning."
+  ([block proposer-pubkey-bytes]
+   (verify-block-signature block proposer-pubkey-bytes nil))
+  ([block proposer-pubkey-bytes opts]
+   (boolean
+    (when (and (map? block)
+               (valid-hex-string? (:signature block))
+               (bytes? proposer-pubkey-bytes))
+      (try
+        (and (crypto/verify-canonical proposer-pubkey-bytes
+                                      [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
+                                      (hex->bytes (:signature block)))
+             (verify-hybrid-signature-fields block proposer-pubkey-bytes (block-signing-bytes block) opts))
+        (catch #?(:clj Exception :cljs :default) _ false))))))
 
 (defn verify-vote-signature
-  "Verifies the Ed25519 signature of a vote against voter-pubkey-bytes.
-   Supports N/N-1 rolling verification.
+  "Verifies the Ed25519 (and optional BIP-047 Phase 2C ML-DSA-65 hybrid) signature of a vote
+   against voter-pubkey-bytes. Supports N/N-1 rolling verification and optional
+   `{:trusted-mldsa65-pubkeys ...}` pinning.
    Returns false on any non-string field, malformed hex, or verification error."
-  [vote voter-pubkey-bytes]
-  (boolean
-   (when (and (map? vote)
-              (string? (:block-hash vote))
-              (valid-hex-string? (:voter-signature vote)))
-     (let [pk-bytes (if (string? voter-pubkey-bytes)
-                      (hex->bytes voter-pubkey-bytes)
-                      voter-pubkey-bytes)]
-       (when (bytes? pk-bytes)
-         (try
-           (let [sig-bytes (hex->bytes (:voter-signature vote))
-                 msg-bytes (fressian/utf8->bytes (:block-hash vote))]
-             (or (crypto/verify pk-bytes msg-bytes sig-bytes)
-                 (crypto/verify-canonical pk-bytes (:block-hash vote) sig-bytes)))
-           (catch #?(:clj Exception :cljs :default) _ false)))))))
+  ([vote voter-pubkey-bytes]
+   (verify-vote-signature vote voter-pubkey-bytes nil))
+  ([vote voter-pubkey-bytes opts]
+   (boolean
+    (when (and (map? vote)
+               (string? (:block-hash vote))
+               (valid-hex-string? (:voter-signature vote)))
+      (let [pk-bytes (if (string? voter-pubkey-bytes)
+                       (hex->bytes voter-pubkey-bytes)
+                       voter-pubkey-bytes)]
+        (when (bytes? pk-bytes)
+          (try
+            (let [sig-bytes (hex->bytes (:voter-signature vote))
+                  msg-bytes (fressian/utf8->bytes (:block-hash vote))
+                  ed-ok? (or (crypto/verify pk-bytes msg-bytes sig-bytes)
+                             (crypto/verify-canonical pk-bytes (:block-hash vote) sig-bytes))]
+              (and ed-ok?
+                   (verify-hybrid-signature-fields vote pk-bytes msg-bytes opts)))
+            (catch #?(:clj Exception :cljs :default) _ false))))))))
 
 (defn hash-block
   "Serializes a block to canonical bytes, hashes via SHA-256, and returns a hex string."
@@ -339,6 +430,32 @@
             private-key (get-in state [:keypair :private])
             sig-bytes (crypto/sign private-key (fressian/utf8->bytes b-hash))]
         (->Vote b-hash epoch (bytes->hex sig-bytes))))))
+
+(defn cast-vote-hybrid
+  "BIP-047 Phase 2C: Casts a hybrid Ed25519 + ML-DSA-65 Streamlet vote using an `IHybridKeyProvider`,
+   preserving N+1 `:voter-signature` while attaching `:sig-alg :hybrid-ed25519-mldsa65`,
+   `:mldsa65-sig`, `:mldsa65-pk`, and `:mldsa65-pk-sig`."
+  [state block hybrid-provider]
+  (let [epoch (:epoch block)
+        parent-hash (:parent-hash block)
+        voted (get state :voted-epochs #{})]
+    (when (and (not (contains? voted epoch))
+               (longest-notarized-parent? state parent-hash epoch))
+      (let [b-hash (hash-block block)
+            msg-bytes (fressian/utf8->bytes b-hash)
+            hyb-sig (kp/sign-hybrid hybrid-provider msg-bytes)
+            hyb-pk (kp/hybrid-public-key hybrid-provider)
+            _ (when-not (:ok? hyb-sig)
+                (throw (ex-info "Hybrid vote signing failed" hyb-sig)))
+            ed-raw64 (kp/normalize-pubkey-hex (kp/public-key hybrid-provider))
+            dsa-pk-hex (str/lower-case (bytes->hex (:mldsa65-pk hyb-pk)))
+            bind-sig-hex (str/lower-case (bytes->hex (kp/sign hybrid-provider
+                                                              (pqc/mldsa65-pk-binding-bytes ed-raw64 dsa-pk-hex))))]
+        (assoc (->Vote b-hash epoch (str/lower-case (bytes->hex (:ed25519-sig hyb-sig))))
+               :sig-alg :hybrid-ed25519-mldsa65
+               :mldsa65-sig (str/lower-case (bytes->hex (:mldsa65-sig hyb-sig)))
+               :mldsa65-pk dsa-pk-hex
+               :mldsa65-pk-sig bind-sig-hex)))))
 
 (defn quorum-threshold
   "Calculates the 2n/3 quorum threshold for a network of size n."

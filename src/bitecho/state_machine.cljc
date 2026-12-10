@@ -10,6 +10,9 @@
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
             [bitecho.economy.attestation :as attestation]
@@ -4384,6 +4387,30 @@
     :state-digest (str state-digest)
     :signature (sign-checkpoint-attestation privkey finalized-epoch latest-finalized-block-hash state-digest)}))
 
+(defn sign-checkpoint-attestation-hybrid
+  "BIP-047 Phase 2C: Signs a checkpoint attestation with BOTH Ed25519 (`:signature`, N+1 compatible)
+   and ML-DSA-65 (`:sig-alg :hybrid-ed25519-mldsa65`, `:mldsa65-sig`, `:mldsa65-pk`, `:mldsa65-pk-sig`)
+   using an `IHybridKeyProvider`."
+  [hybrid-provider validator-pubkey finalized-epoch latest-finalized-block-hash state-digest]
+  (let [msg-bytes (checkpoint-signing-bytes finalized-epoch latest-finalized-block-hash state-digest)
+        hyb-sig (kp/sign-hybrid hybrid-provider msg-bytes)
+        hyb-pk (kp/hybrid-public-key hybrid-provider)
+        _ (when-not (:ok? hyb-sig)
+            (throw (ex-info "Hybrid checkpoint attestation signing failed" hyb-sig)))
+        ed-raw64 (kp/normalize-pubkey-hex (kp/public-key hybrid-provider))
+        dsa-pk-hex (string/lower-case (basalt/bytes->hex (:mldsa65-pk hyb-pk)))
+        bind-sig-hex (string/lower-case (basalt/bytes->hex (kp/sign hybrid-provider
+                                                                    (pqc/mldsa65-pk-binding-bytes ed-raw64 dsa-pk-hex))))]
+    {:validator (str validator-pubkey)
+     :finalized-epoch (long finalized-epoch)
+     :block-hash (str latest-finalized-block-hash)
+     :state-digest (str state-digest)
+     :signature (string/lower-case (basalt/bytes->hex (:ed25519-sig hyb-sig)))
+     :sig-alg :hybrid-ed25519-mldsa65
+     :mldsa65-sig (string/lower-case (basalt/bytes->hex (:mldsa65-sig hyb-sig)))
+     :mldsa65-pk dsa-pk-hex
+     :mldsa65-pk-sig bind-sig-hex}))
+
 (defn build-checkpoint-snapshot
   "Constructs a checkpoint payload from the current node state, attaching a local validator attestation if keypair is present."
   [state]
@@ -4437,103 +4464,126 @@
            :checkpoint-qc qc)))
 
 (defn verify-checkpoint-qc?
-  "Verifies a checkpoint payload fail-closed (INV-D15-4, B-CARB-2):
+  "Verifies a checkpoint payload fail-closed (INV-D15-4, B-CARB-2, BIP-047 Phase 2C):
    1. :latest-finalized-block hashes to :latest-finalized-block-hash and matches :finalized-epoch.
    2. :state-digest matches (compute-checkpoint-state-digest snapshot).
-   3. :checkpoint-qc contains >= quorum-threshold(|:validators|) valid Ed25519 signatures from distinct authoritative :validators
-      over [\"bitecho-state-checkpoint-v1\" finalized-epoch latest-finalized-block-hash state-digest].
-   4. If :notarization-proofs is non-empty, verifies >= quorum-threshold valid Streamlet vote signatures over :latest-finalized-block-hash."
-  [state checkpoint]
-  (let [snapshot (or (:snapshot checkpoint) checkpoint)
-        fin-epoch (long (or (:finalized-epoch checkpoint) (:finalized-epoch snapshot) -1))
-        raw-block (or (:latest-finalized-block checkpoint) (:latest-finalized-block snapshot))
-        block (when (map? raw-block) (streamlet/map->Block raw-block))
-        b-hash (or (:latest-finalized-block-hash checkpoint) (:latest-finalized-block-hash snapshot))
-        digest (or (:state-digest checkpoint) (:state-digest snapshot))
-        active-res (streamlet/resolve-active-validators state (max 0 fin-epoch))
-        auth-vals (set (if (:ok? active-res) (:validators active-res) (streamlet/extract-validator-hexes state)))
-        q-thresh (streamlet/quorum-threshold (count auth-vals))
-        raw-qc (or (when (seq (:qc-signatures checkpoint)) (:qc-signatures checkpoint))
-                   (when (seq (:checkpoint-qc checkpoint)) (:checkpoint-qc checkpoint))
-                   (when (seq (:qc-signatures snapshot)) (:qc-signatures snapshot))
-                   (when (seq (:checkpoint-qc snapshot)) (:checkpoint-qc snapshot))
-                   [])
-        qc (if (map? raw-qc)
-             (mapv (fn [[k v]] {:validator (if (keyword? k) (name k) (str k)) :signature v}) raw-qc)
-             raw-qc)
-        proofs (or (:notarization-proofs checkpoint) (:notarization-proofs snapshot) [])]
-    (boolean
-     (and (pos? fin-epoch)
-          (some? block)
-          (string? b-hash)
-          (not (string/blank? b-hash))
-          (= fin-epoch (long (or (:epoch block) -2)))
-          (= b-hash (streamlet/hash-block block))
-          (string? digest)
-          (= digest (compute-checkpoint-state-digest snapshot))
-          (pos? (count auth-vals))
-          (let [msg-bytes (checkpoint-signing-bytes fin-epoch b-hash digest)
-                valid-signers
-                (reduce
-                 (fn [acc att]
-                   (let [v-hex (:validator att)
-                         sig (:signature att)
-                         pub-raw (or (get-in state [:peers-map v-hex])
-                                     (when (and (string? v-hex)
-                                                (or (= 64 (count v-hex)) (= 88 (count v-hex)))
-                                                (re-matches #"^[0-9a-fA-F]+$" v-hex))
-                                       (fressian/hex->bytes v-hex)))]
-                     (if (and (string? v-hex)
-                              (contains? auth-vals v-hex)
-                              (not (contains? acc v-hex))
-                              pub-raw
-                              sig
-                              (try
-                                (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))
-                                      sig-bytes (cond
-                                                  (fressian/bytes? sig) sig
-                                                  (string? sig) (fressian/hex->bytes sig)
-                                                  :else (to-byte-array sig))]
-                                  (crypto/verify pub-bytes msg-bytes sig-bytes))
-                                (catch #?(:clj Exception :cljs :default) _
-                                  false)))
-                       (conj acc v-hex)
-                       acc)))
-                 #{}
-                 qc)]
-            (>= (count valid-signers) q-thresh))
-          (or (empty? proofs)
-              (let [vote-msg-bytes (fressian/utf8->bytes b-hash)
-                    valid-voters
-                    (reduce
-                     (fn [acc p]
-                       (let [v-hex (or (:voter p) (when (string? (:voter p)) (:voter p)))
-                             sig (or (:voter-signature p) (:signature p))
-                             pub-raw (or (get-in state [:peers-map v-hex])
-                                         (when (and (string? v-hex)
-                                                    (or (= 64 (count v-hex)) (= 88 (count v-hex)))
-                                                    (re-matches #"^[0-9a-fA-F]+$" v-hex))
-                                           (fressian/hex->bytes v-hex)))]
-                         (if (and (string? v-hex)
-                                  (contains? auth-vals v-hex)
-                                  (not (contains? acc v-hex))
-                                  pub-raw
-                                  sig
-                                  (try
-                                    (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))
-                                          sig-bytes (cond
-                                                      (fressian/bytes? sig) sig
-                                                      (string? sig) (fressian/hex->bytes sig)
-                                                      :else (to-byte-array sig))]
-                                      (or (crypto/verify pub-bytes vote-msg-bytes sig-bytes)
-                                          (streamlet/verify-vote-signature p pub-bytes)))
-                                    (catch #?(:clj Exception :cljs :default) _
-                                      false)))
-                           (conj acc v-hex)
-                           acc)))
-                     #{}
-                     proofs)]
-                (>= (count valid-voters) q-thresh)))))))
+   3. If any QC attestation or notarization proof is hybrid (`:hybrid-ed25519-mldsa65`), enforces
+      `defense/check-hybrid-bft-frame-budget` against SCTP max-message-size (`262,144 B` default).
+   4. :checkpoint-qc contains >= quorum-threshold(|:validators|) valid Ed25519 (and optional ML-DSA-65
+      hybrid + pinned anti-downgrade) signatures from distinct authoritative :validators over
+      [\"bitecho-state-checkpoint-v1\" finalized-epoch latest-finalized-block-hash state-digest].
+   5. If :notarization-proofs is non-empty, verifies >= quorum-threshold valid Streamlet vote
+      signatures (Ed25519 + optional ML-DSA-65 hybrid + pinned anti-downgrade) over :latest-finalized-block-hash."
+  ([state checkpoint]
+   (verify-checkpoint-qc? state checkpoint nil))
+  ([state checkpoint opts]
+   (let [snapshot (or (:snapshot checkpoint) checkpoint)
+         fin-epoch (long (or (:finalized-epoch checkpoint) (:finalized-epoch snapshot) -1))
+         raw-block (or (:latest-finalized-block checkpoint) (:latest-finalized-block snapshot))
+         block (when (map? raw-block) (streamlet/map->Block raw-block))
+         b-hash (or (:latest-finalized-block-hash checkpoint) (:latest-finalized-block-hash snapshot))
+         digest (or (:state-digest checkpoint) (:state-digest snapshot))
+         active-res (streamlet/resolve-active-validators state (max 0 fin-epoch))
+         auth-vals (set (if (:ok? active-res) (:validators active-res) (streamlet/extract-validator-hexes state)))
+         q-thresh (streamlet/quorum-threshold (count auth-vals))
+         raw-qc (or (when (seq (:qc-signatures checkpoint)) (:qc-signatures checkpoint))
+                    (when (seq (:checkpoint-qc checkpoint)) (:checkpoint-qc checkpoint))
+                    (when (seq (:qc-signatures snapshot)) (:qc-signatures snapshot))
+                    (when (seq (:checkpoint-qc snapshot)) (:checkpoint-qc snapshot))
+                    [])
+         qc (if (map? raw-qc)
+              (mapv (fn [[k v]] {:validator (if (keyword? k) (name k) (str k)) :signature v}) raw-qc)
+              raw-qc)
+         proofs (or (:notarization-proofs checkpoint) (:notarization-proofs snapshot) [])
+         pin-opts (or opts
+                      (when-let [tp (:trusted-mldsa65-pubkeys state)]
+                        {:trusted-mldsa65-pubkeys tp}))
+         hybrid-qc-count (count (filter #(= :hybrid-ed25519-mldsa65 (:sig-alg %)) qc))
+         hybrid-proof-count (count (filter #(= :hybrid-ed25519-mldsa65 (:sig-alg %)) proofs))
+         max-hybrid-count (max hybrid-qc-count hybrid-proof-count)
+         budget-ok? (if (pos? max-hybrid-count)
+                      (boolean
+                       (:ok? (defense/check-hybrid-bft-frame-budget
+                              (:defense-policy state)
+                              {:quorum-sigs max-hybrid-count
+                               :include-pubkeys? true
+                               :transport-class :authenticated
+                               :max-message-size (or (:hybrid-bft-max-message-size state)
+                                                     pqc/default-sctp-max-message-size)})))
+                      true)]
+     (boolean
+      (and budget-ok?
+           (pos? fin-epoch)
+           (some? block)
+           (string? b-hash)
+           (not (string/blank? b-hash))
+           (= fin-epoch (long (or (:epoch block) -2)))
+           (= b-hash (streamlet/hash-block block))
+           (string? digest)
+           (= digest (compute-checkpoint-state-digest snapshot))
+           (pos? (count auth-vals))
+           (let [msg-bytes (checkpoint-signing-bytes fin-epoch b-hash digest)
+                 valid-signers
+                 (reduce
+                  (fn [acc att]
+                    (let [v-hex (:validator att)
+                          sig (:signature att)
+                          pub-raw (or (get-in state [:peers-map v-hex])
+                                      (when (and (string? v-hex)
+                                                 (or (= 64 (count v-hex)) (= 88 (count v-hex)))
+                                                 (re-matches #"^[0-9a-fA-F]+$" v-hex))
+                                        (fressian/hex->bytes v-hex)))]
+                      (if (and (string? v-hex)
+                               (contains? auth-vals v-hex)
+                               (not (contains? acc v-hex))
+                               pub-raw
+                               sig
+                               (try
+                                 (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))
+                                       sig-bytes (cond
+                                                   (fressian/bytes? sig) sig
+                                                   (string? sig) (fressian/hex->bytes sig)
+                                                   :else (to-byte-array sig))]
+                                   (and (crypto/verify pub-bytes msg-bytes sig-bytes)
+                                        (streamlet/verify-hybrid-signature-fields att pub-bytes msg-bytes pin-opts)))
+                                 (catch #?(:clj Exception :cljs :default) _
+                                   false)))
+                        (conj acc v-hex)
+                        acc)))
+                  #{}
+                  qc)]
+             (>= (count valid-signers) q-thresh))
+           (or (empty? proofs)
+               (let [valid-voters
+                     (reduce
+                      (fn [acc p]
+                        (let [v-hex (or (:voter p) (when (string? (:voter p)) (:voter p)))
+                              sig (or (:voter-signature p) (:signature p))
+                              pub-raw (or (get-in state [:peers-map v-hex])
+                                          (when (and (string? v-hex)
+                                                     (or (= 64 (count v-hex)) (= 88 (count v-hex)))
+                                                     (re-matches #"^[0-9a-fA-F]+$" v-hex))
+                                            (fressian/hex->bytes v-hex)))]
+                          (if (and (string? v-hex)
+                                   (contains? auth-vals v-hex)
+                                   (not (contains? acc v-hex))
+                                   pub-raw
+                                   sig
+                                   (try
+                                     (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))
+                                           vote-map (cond-> (assoc p :block-hash (or (:block-hash p) b-hash))
+                                                      (nil? (:voter-signature p))
+                                                      (assoc :voter-signature (if (fressian/bytes? sig)
+                                                                                (basalt/bytes->hex sig)
+                                                                                (str sig))))]
+                                       (streamlet/verify-vote-signature vote-map pub-bytes pin-opts))
+                                     (catch #?(:clj Exception :cljs :default) _
+                                       false)))
+                            (conj acc v-hex)
+                            acc)))
+                      #{}
+                      proofs)]
+                 (>= (count valid-voters) q-thresh))))))))
 
 (defn handle-request-checkpoint
   "Handles a :request-checkpoint or :receive-request-checkpoint event.

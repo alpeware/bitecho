@@ -23,73 +23,77 @@
   (let [ed (crypto/generate-keypair)
         seed (kp/extract-ed25519-seed (:private ed))
         prov (kp/make-hybrid-software-key-provider seed)
-        pub-hex (kp/public-key prov)
+        raw-pub-hex (kp/public-key prov)
+        pub-hex (kp/pubkey-hex->spki-hex raw-pub-hex)
         dsa-pk-hex (basalt/bytes->hex (:mldsa65-pk (kp/hybrid-public-key prov)))]
     {:ed ed
      :provider prov
+     :raw-pub-hex raw-pub-hex
      :pub-hex pub-hex
      :pub-bytes (:public ed)
      :dsa-pk-hex dsa-pk-hex}))
 
-(defspec prop-hybrid-streamlet-block-sign-verify-and-fail-closed
+(defspec ^{:doc "Hybrid Streamlet block signing verifies unpinned/pinned and fails closed on tamper or pinned downgrade."}
+  prop-hybrid-streamlet-block-sign-verify-and-fail-closed
   8
   (prop/for-all [epoch (gen/choose 1 10000)
                  payload-str gen/string-alphanumeric]
-    (let [v (make-hybrid-validator)
-          raw-block (streamlet/->Block epoch "genesis" [payload-str] (:pub-hex v))
-          v1-block (streamlet/sign-block raw-block (get-in v [:ed :private]))
-          hyb-block (streamlet/sign-block-hybrid raw-block (:provider v))
-          pin-opts {:trusted-mldsa65-pubkeys {(:pub-hex v) (:dsa-pk-hex v)}}
-          bad-dsa-sig (assoc hyb-block :mldsa65-sig
-                             (str (if (= \0 (first (:mldsa65-sig hyb-block))) "1" "0")
-                                  (subs (:mldsa65-sig hyb-block) 1)))
-          bad-ed-sig (assoc hyb-block :signature
-                            (str (if (= \0 (first (:signature hyb-block))) "1" "0")
-                                 (subs (:signature hyb-block) 1)))
-          bad-alg (assoc hyb-block :sig-alg :unknown-pqc-alg)]
-      (and
+                (let [v (make-hybrid-validator)
+                      raw-block (streamlet/->Block epoch "genesis" [payload-str] (:pub-hex v))
+                      v1-block (streamlet/sign-block raw-block (get-in v [:ed :private]))
+                      hyb-block (streamlet/sign-block-hybrid raw-block (:provider v))
+                      pin-opts {:trusted-mldsa65-pubkeys {(:pub-hex v) (:dsa-pk-hex v)}}
+                      bad-dsa-sig (assoc hyb-block :mldsa65-sig
+                                         (str (if (= \0 (first (:mldsa65-sig hyb-block))) "1" "0")
+                                              (subs (:mldsa65-sig hyb-block) 1)))
+                      bad-ed-sig (assoc hyb-block :signature
+                                        (str (if (= \0 (first (:signature hyb-block))) "1" "0")
+                                             (subs (:signature hyb-block) 1)))
+                      bad-alg (assoc hyb-block :sig-alg :unknown-pqc-alg)]
+                  (and
        ;; N+1 legacy v1 verifies unpinned
-       (true? (streamlet/verify-block-signature v1-block (:pub-bytes v)))
+                   (true? (streamlet/verify-block-signature v1-block (:pub-bytes v)))
        ;; Hybrid verifies unpinned and pinned
-       (= :hybrid-ed25519-mldsa65 (:sig-alg hyb-block))
-       (true? (streamlet/verify-block-signature hyb-block (:pub-bytes v)))
-       (true? (streamlet/verify-block-signature hyb-block (:pub-bytes v) pin-opts))
+                   (= :hybrid-ed25519-mldsa65 (:sig-alg hyb-block))
+                   (true? (streamlet/verify-block-signature hyb-block (:pub-bytes v)))
+                   (true? (streamlet/verify-block-signature hyb-block (:pub-bytes v) pin-opts))
        ;; Tampered ML-DSA-65 or Ed25519 or unknown alg fails closed
-       (false? (streamlet/verify-block-signature bad-dsa-sig (:pub-bytes v)))
-       (false? (streamlet/verify-block-signature bad-ed-sig (:pub-bytes v)))
-       (false? (streamlet/verify-block-signature bad-alg (:pub-bytes v)))
+                   (false? (streamlet/verify-block-signature bad-dsa-sig (:pub-bytes v)))
+                   (false? (streamlet/verify-block-signature bad-ed-sig (:pub-bytes v)))
+                   (false? (streamlet/verify-block-signature bad-alg (:pub-bytes v)))
        ;; Pinned v1 downgrade fails closed
-       (false? (streamlet/verify-block-signature v1-block (:pub-bytes v) pin-opts))))))
+                   (false? (streamlet/verify-block-signature v1-block (:pub-bytes v) pin-opts))))))
 
-(defspec prop-hybrid-streamlet-vote-sign-verify-and-fail-closed
+(defspec ^{:doc "Hybrid Streamlet vote signing verifies unpinned/pinned and fails closed on tamper or pinned downgrade."}
+  prop-hybrid-streamlet-vote-sign-verify-and-fail-closed
   8
   (prop/for-all [epoch (gen/choose 1 10000)
                  payload-str gen/string-alphanumeric]
-    (let [v (make-hybrid-validator)
-          block (streamlet/sign-block-hybrid
-                 (streamlet/->Block epoch "genesis" [payload-str] (:pub-hex v))
-                 (:provider v))
-          state {:keypair (:ed v)
-                 :voted-epochs #{}
-                 :notarized-blocks #{"genesis"}
-                 :blocks {}}
-          v1-vote (streamlet/cast-vote state block)
-          hyb-vote (streamlet/cast-vote-hybrid state block (:provider v))
-          pin-opts {:trusted-mldsa65-pubkeys {(:pub-hex v) (:dsa-pk-hex v)}}
-          bad-dsa-sig (assoc hyb-vote :mldsa65-sig
-                             (str (if (= \0 (first (:mldsa65-sig hyb-vote))) "1" "0")
-                                  (subs (:mldsa65-sig hyb-vote) 1)))
-          bad-ed-sig (assoc hyb-vote :voter-signature
-                            (str (if (= \0 (first (:voter-signature hyb-vote))) "1" "0")
-                                 (subs (:voter-signature hyb-vote) 1)))]
-      (and
-       (true? (streamlet/verify-vote-signature v1-vote (:pub-bytes v)))
-       (= :hybrid-ed25519-mldsa65 (:sig-alg hyb-vote))
-       (true? (streamlet/verify-vote-signature hyb-vote (:pub-bytes v)))
-       (true? (streamlet/verify-vote-signature hyb-vote (:pub-bytes v) pin-opts))
-       (false? (streamlet/verify-vote-signature bad-dsa-sig (:pub-bytes v)))
-       (false? (streamlet/verify-vote-signature bad-ed-sig (:pub-bytes v)))
-       (false? (streamlet/verify-vote-signature v1-vote (:pub-bytes v) pin-opts))))))
+                (let [v (make-hybrid-validator)
+                      block (streamlet/sign-block-hybrid
+                             (streamlet/->Block epoch "genesis" [payload-str] (:pub-hex v))
+                             (:provider v))
+                      state {:keypair (:ed v)
+                             :voted-epochs #{}
+                             :notarized-blocks #{}
+                             :blocks {}}
+                      v1-vote (streamlet/cast-vote state block)
+                      hyb-vote (streamlet/cast-vote-hybrid state block (:provider v))
+                      pin-opts {:trusted-mldsa65-pubkeys {(:pub-hex v) (:dsa-pk-hex v)}}
+                      bad-dsa-sig (assoc hyb-vote :mldsa65-sig
+                                         (str (if (= \0 (first (:mldsa65-sig hyb-vote))) "1" "0")
+                                              (subs (:mldsa65-sig hyb-vote) 1)))
+                      bad-ed-sig (assoc hyb-vote :voter-signature
+                                        (str (if (= \0 (first (:voter-signature hyb-vote))) "1" "0")
+                                             (subs (:voter-signature hyb-vote) 1)))]
+                  (and
+                   (true? (streamlet/verify-vote-signature v1-vote (:pub-bytes v)))
+                   (= :hybrid-ed25519-mldsa65 (:sig-alg hyb-vote))
+                   (true? (streamlet/verify-vote-signature hyb-vote (:pub-bytes v)))
+                   (true? (streamlet/verify-vote-signature hyb-vote (:pub-bytes v) pin-opts))
+                   (false? (streamlet/verify-vote-signature bad-dsa-sig (:pub-bytes v)))
+                   (false? (streamlet/verify-vote-signature bad-ed-sig (:pub-bytes v)))
+                   (false? (streamlet/verify-vote-signature v1-vote (:pub-bytes v) pin-opts))))))
 
 (deftest h1-bft-key-substitution-and-pinned-anti-downgrade-test
   (testing "Classical MITM and pinned CRQC key-substitution fail closed on Streamlet blocks and votes"
@@ -99,17 +103,17 @@
           alice-v1-block (streamlet/sign-block raw-block (get-in alice [:ed :private]))
           block-bytes (streamlet/block-signing-bytes raw-block)
           eve-blk-sig (:mldsa65-sig (kp/sign-hybrid (:provider eve) block-bytes))
-          eve-bind-sig (kp/sign (:provider eve) (pqc/mldsa65-pk-binding-bytes (:pub-hex alice) (:dsa-pk-hex eve)))
+          eve-bind-sig (kp/sign (:provider eve) (pqc/mldsa65-pk-binding-bytes (:raw-pub-hex alice) (:dsa-pk-hex eve)))
           mitm-block (assoc alice-v1-block
                             :sig-alg :hybrid-ed25519-mldsa65
                             :mldsa65-pk (:dsa-pk-hex eve)
                             :mldsa65-sig (basalt/bytes->hex eve-blk-sig)
                             :mldsa65-pk-sig (basalt/bytes->hex eve-bind-sig))
-          crqc-bind-sig (kp/sign (:provider alice) (pqc/mldsa65-pk-binding-bytes (:pub-hex alice) (:dsa-pk-hex eve)))
+          crqc-bind-sig (kp/sign (:provider alice) (pqc/mldsa65-pk-binding-bytes (:raw-pub-hex alice) (:dsa-pk-hex eve)))
           crqc-block (assoc mitm-block :mldsa65-pk-sig (basalt/bytes->hex crqc-bind-sig))
           b-hash (streamlet/hash-block alice-v1-block)
           alice-v1-vote (streamlet/->Vote b-hash 42 (basalt/bytes->hex (crypto/sign (get-in alice [:ed :private])
-                                                                                   (fressian/utf8->bytes b-hash))))
+                                                                                    (fressian/utf8->bytes b-hash))))
           eve-vote-sig (:mldsa65-sig (kp/sign-hybrid (:provider eve) (fressian/utf8->bytes b-hash)))
           mitm-vote (assoc alice-v1-vote
                            :sig-alg :hybrid-ed25519-mldsa65
@@ -167,7 +171,7 @@
           att1-hyb (sm/sign-checkpoint-attestation-hybrid (:provider v1) (:pub-hex v1) 7 b-hash digest)
           att2-hyb (sm/sign-checkpoint-attestation-hybrid (:provider v2) (:pub-hex v2) 7 b-hash digest)
           att2-v1 (sm/sign-checkpoint-attestation (get-in v2 [:ed :private]) (:pub-hex v2) 7 b-hash digest)
-          vote-state {:notarized-blocks #{"genesis"} :voted-epochs #{} :blocks {}}
+          vote-state {:notarized-blocks #{} :voted-epochs #{} :blocks {}}
           vote1-hyb (assoc (streamlet/cast-vote-hybrid vote-state block (:provider v1)) :voter (:pub-hex v1))
           vote2-hyb (assoc (streamlet/cast-vote-hybrid vote-state block (:provider v2)) :voter (:pub-hex v2))
           vote2-v1 (assoc (streamlet/cast-vote (assoc vote-state :keypair (:ed v2)) block) :voter (:pub-hex v2))
