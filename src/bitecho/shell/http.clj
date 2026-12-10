@@ -2131,7 +2131,7 @@
                                                             ""))))
             valid-pk? (or (nil? pubkey)
                           (and (string? pubkey)
-                               (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" (str/trim pubkey))))]
+                               (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$|^echp1[02-9ac-hj-np-z]{58}$" (str/trim pubkey))))]
         (if-not valid-pk?
           (send-response exchange
                          {:response/status 400
@@ -2151,7 +2151,7 @@
 
                             (and local-only? subnet-runtime (:validator-node subnet-runtime))
                             (let [effective-pk (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                              (if (and effective-pk (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" (str/trim (str effective-pk))))
+                              (if (and effective-pk (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$|^echp1[02-9ac-hj-np-z]{58}$" (str/trim (str effective-pk))))
                                 (infra/fetch-validator-chain-state-snapshots!
                                  subnet-runtime
                                  nil
@@ -2170,7 +2170,7 @@
                                                     (:validator-bootstrap config)
                                                     (:validator-bootstrap subnet-runtime)))
                             (let [effective-pk (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                              (if (and effective-pk (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" (str/trim (str effective-pk))))
+                              (if (and effective-pk (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$|^echp1[02-9ac-hj-np-z]{58}$" (str/trim (str effective-pk))))
                                 (let [v-snaps (try
                                                 (infra/fetch-validator-chain-state-snapshots!
                                                  subnet-runtime

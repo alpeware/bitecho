@@ -189,14 +189,40 @@
 
      :else nil)))
 
-(defn bech32m->pubkey
-  "Decodes a Bech32m address into public key hex and bytes.
-   Returns `{:hex raw-hex :spki-hex spki-der-hex :bytes byte-array :hrp hrp}`."
+(defn bech32m->pubkey-strict
+  "Decodes a legacy v0 Bech32m Ed25519 public key (`ech1...`, 32-byte payload).
+   Fails closed with counted `:diagnose` on any non-`ech` HRP (including v1 `echp1...`),
+   bad checksum, or payload length != 32 bytes."
   [bech32m-str]
-  (when-let [dec (decode-address bech32m-str)]
-    (assoc dec :spki-hex (if (= (count (:hex dec)) 64)
-                           (str "302a300506032b6570032100" (:hex dec))
-                           (:hex dec)))))
+  (if-not (and (string? bech32m-str) (not (str/blank? bech32m-str)))
+    {:ok? false :error :invalid-bech32m :diagnose {:effect :diagnose :reason :invalid-bech32m}}
+    (let [dec (decode-address bech32m-str)]
+      (cond
+        (nil? dec)
+        {:ok? false :error :invalid-bech32m :diagnose {:effect :diagnose :reason :invalid-bech32m}}
+
+        (not= "ech" (:hrp dec))
+        {:ok? false
+         :error :wrong-hrp
+         :diagnose {:effect :diagnose :reason :wrong-hrp :expected "ech" :actual (:hrp dec)}}
+
+        (not= 64 (count (:hex dec)))
+        {:ok? false
+         :error :invalid-pubkey-length
+         :diagnose {:effect :diagnose :reason :invalid-pubkey-length :expected 32 :actual (quot (count (:hex dec)) 2)}}
+
+        :else
+        (assoc dec
+               :ok? true
+               :spki-hex (str "302a300506032b6570032100" (:hex dec)))))))
+
+(defn bech32m->pubkey
+  "Decodes a legacy v0 Bech32m Ed25519 address (`ech1...`, 32-byte payload) into public key hex and bytes.
+   Returns `{:hex raw-hex :spki-hex spki-der-hex :bytes byte-array :hrp \"ech\"}` or nil on wrong HRP (incl. `echp1...`)."
+  [bech32m-str]
+  (let [res (bech32m->pubkey-strict bech32m-str)]
+    (when (:ok? res)
+      (dissoc res :ok?))))
 
 (def ^{:doc "Canonical Bech32m HRP for v1 decoupled 32-byte Principal IDs (`echp1...`, 63 chars)."}
   principal-hrp "echp")

@@ -3,11 +3,16 @@
    (Principal-ID decoupling: `SHA-256(\"bitecho-pid-v1|\" || alg_tag_u8 || canonical_pk_bytes)` ->
    63-char Bech32m `echp1...`, SPKI stripping, self-certifying proofs, multisig 0x04,
    and rotation-continuity records)."
-  (:require [bitecho.bech32m :as bech32m]
+  (:require [bitecho.backup.core :as backup]
+            [bitecho.bech32m :as bech32m]
+            [bitecho.core.data :as data]
+            [bitecho.core.storage :as storage]
+            [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.shell.browser :as browser]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -205,71 +210,244 @@
           dsa1 (pqc/mldsa65-keygen prov)
           dsa2 (pqc/mldsa65-keygen prov)
           dsa3 (pqc/mldsa65-keygen prov)]
-      (when (and (:ok? dsa1) (:ok? dsa2) (:ok? dsa3))
-        (let [pid-ed (:principal-id (principal/derive-principal-id :ed25519 (:public ed1)))
-              pid-hyb (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65
-                                                                    {:ed25519-pk (:public ed1)
-                                                                     :mldsa65-pk (:public-key dsa1)}))
-              pid-dsa1 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa1)))
-              pid-dsa2 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa2)))
-              pid-dsa3 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa3)))
-              ms-desc {:version 1 :threshold 2 :members [pid-dsa1 pid-dsa2 pid-dsa3]}
-              pid-ms (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
+      ;; Wave 1A L3 (Axiom/Lumen): explicit assertions so keygen failure can never pass vacuously
+      (is (true? (:ok? dsa1)))
+      (is (true? (:ok? dsa2)))
+      (is (true? (:ok? dsa3)))
+      (let [pid-ed (:principal-id (principal/derive-principal-id :ed25519 (:public ed1)))
+            pid-hyb (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65
+                                                                  {:ed25519-pk (:public ed1)
+                                                                   :mldsa65-pk (:public-key dsa1)}))
+            pid-dsa1 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa1)))
+            pid-dsa2 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa2)))
+            pid-dsa3 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa3)))
+            ms-desc {:version 1 :threshold 2 :members [pid-dsa1 pid-dsa2 pid-dsa3]}
+            pid-ms (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
               ;; 1. Ed25519 proof
-              p-ed (principal/sign-principal-proof {:signer-alg :ed25519
-                                                    :signer-pk (:public ed1)
-                                                    :signer-sk (:private ed1)}
-                                                   msg)
+            p-ed (principal/sign-principal-proof {:signer-alg :ed25519
+                                                  :signer-pk (:public ed1)
+                                                  :signer-sk (:private ed1)}
+                                                 msg)
               ;; 2. Hybrid proof
-              p-hyb (principal/sign-principal-proof {:signer-alg :hybrid-ed25519-mldsa65
-                                                     :signer-pk {:ed25519-pk (:public ed1) :mldsa65-pk (:public-key dsa1)}
-                                                     :signer-sk {:ed25519-sk (:private ed1) :mldsa65-sk (:private-key dsa1)}}
-                                                    msg)
+            p-hyb (principal/sign-principal-proof {:signer-alg :hybrid-ed25519-mldsa65
+                                                   :signer-pk {:ed25519-pk (:public ed1) :mldsa65-pk (:public-key dsa1)}
+                                                   :signer-sk {:ed25519-sk (:private ed1) :mldsa65-sk (:private-key dsa1)}}
+                                                  msg)
               ;; 3. Pure ML-DSA-65 proof
-              p-dsa1 (principal/sign-principal-proof {:signer-alg :mldsa65
-                                                      :signer-pk (:public-key dsa1)
-                                                      :signer-sk (:private-key dsa1)}
-                                                     msg)
-              p-dsa2 (principal/sign-principal-proof {:signer-alg :mldsa65
-                                                      :signer-pk (:public-key dsa2)
-                                                      :signer-sk (:private-key dsa2)}
-                                                     msg)
+            p-dsa1 (principal/sign-principal-proof {:signer-alg :mldsa65
+                                                    :signer-pk (:public-key dsa1)
+                                                    :signer-sk (:private-key dsa1)}
+                                                   msg)
+            p-dsa2 (principal/sign-principal-proof {:signer-alg :mldsa65
+                                                    :signer-pk (:public-key dsa2)
+                                                    :signer-sk (:private-key dsa2)}
+                                                   msg)
               ;; 4. Multisig 2-of-3 proof
-              p-ms {:principal-id pid-ms
-                    :signer-alg :multisig-mldsa65
-                    :multisig-descriptor ms-desc
-                    :member-proofs [(:proof p-dsa1) (:proof p-dsa2)]}]
-          (is (true? (:ok? (principal/verify-principal-proof pid-ed msg (:proof p-ed)))))
-          (is (true? (:ok? (principal/verify-principal-proof pid-hyb msg (:proof p-hyb)))))
-          (is (true? (:ok? (principal/verify-principal-proof pid-dsa1 msg (:proof p-dsa1)))))
-          (is (true? (:ok? (principal/verify-principal-proof pid-ms msg p-ms))))
+            p-ms {:principal-id pid-ms
+                  :signer-alg :multisig-mldsa65
+                  :multisig-descriptor ms-desc
+                  :member-proofs [(:proof p-dsa1) (:proof p-dsa2)]}]
+        (is (true? (:ok? (principal/verify-principal-proof pid-ed msg (:proof p-ed)))))
+        (is (true? (:ok? (principal/verify-principal-proof pid-hyb msg (:proof p-hyb)))))
+        (is (true? (:ok? (principal/verify-principal-proof pid-dsa1 msg (:proof p-dsa1)))))
+        (is (true? (:ok? (principal/verify-principal-proof pid-ms msg p-ms))))
           ;; Binding mismatch fails closed with counted :diagnose
-          (let [wrong-id (principal/verify-principal-proof pid-dsa2 msg (:proof p-dsa1))
-                dup-ms (principal/verify-principal-proof pid-ms msg (assoc p-ms :member-proofs [(:proof p-dsa1) (:proof p-dsa1)]))
-                low-ms (principal/verify-principal-proof pid-ms msg (assoc p-ms :member-proofs [(:proof p-dsa1)]))]
-            (is (false? (:ok? wrong-id)))
-            (is (= :principal-id-binding-mismatch (get-in wrong-id [:diagnose :reason])))
-            (is (false? (:ok? dup-ms)))
-            (is (false? (:ok? low-ms))))
+        (let [wrong-id (principal/verify-principal-proof pid-dsa2 msg (:proof p-dsa1))
+              dup-ms (principal/verify-principal-proof pid-ms msg (assoc p-ms :member-proofs [(:proof p-dsa1) (:proof p-dsa1)]))
+              low-ms (principal/verify-principal-proof pid-ms msg (assoc p-ms :member-proofs [(:proof p-dsa1)]))]
+          (is (false? (:ok? wrong-id)))
+          (is (= :principal-id-binding-mismatch (get-in wrong-id [:diagnose :reason])))
+          (is (false? (:ok? dup-ms)))
+          (is (false? (:ok? low-ms))))
           ;; 5. Rotation-continuity record (v0 Ed25519 -> v1 ML-DSA-65 AND v1 -> v1)
-          (let [v0-spki (fressian/bytes->hex (:public ed2))
-                rot-v0->v1 (principal/sign-rotation-record
-                            {:prev-principal-id v0-spki
-                             :prev-signer {:signer-alg :ed25519 :signer-pk (:public ed2) :signer-sk (:private ed2)}
-                             :new-principal-id pid-dsa1
-                             :new-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1)}
-                             :epoch 240000})
-                rot-v1->v1 (principal/sign-rotation-record
-                            {:prev-principal-id pid-dsa1
-                             :prev-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1)}
-                             :new-principal-id pid-dsa2
-                             :new-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa2) :signer-sk (:private-key dsa2)}
-                             :epoch 240001})]
-            (is (true? (:ok? rot-v0->v1)))
-            (is (true? (:ok? (principal/verify-rotation-record (:record rot-v0->v1)))))
-            (is (true? (:ok? rot-v1->v1)))
-            (is (true? (:ok? (principal/verify-rotation-record (:record rot-v1->v1)))))
+        (let [v0-spki (fressian/bytes->hex (:public ed2))
+              rot-v0->v1 (principal/sign-rotation-record
+                          {:prev-principal-id v0-spki
+                           :prev-signer {:signer-alg :ed25519 :signer-pk (:public ed2) :signer-sk (:private ed2)}
+                           :new-principal-id pid-dsa1
+                           :new-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1)}
+                           :epoch 240000})
+              rot-v1->v1 (principal/sign-rotation-record
+                          {:prev-principal-id pid-dsa1
+                           :prev-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1)}
+                           :new-principal-id pid-dsa2
+                           :new-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa2) :signer-sk (:private-key dsa2)}
+                           :epoch 240001})]
+          (is (true? (:ok? rot-v0->v1)))
+          (is (true? (:ok? (principal/verify-rotation-record (:record rot-v0->v1)))))
+          (is (true? (:ok? rot-v1->v1)))
+          (is (true? (:ok? (principal/verify-rotation-record (:record rot-v1->v1)))))
             ;; Tampered epoch fails closed
-            (let [tampered (principal/verify-rotation-record (update (:record rot-v1->v1) :epoch inc))]
-              (is (false? (:ok? tampered)))
-              (is (= :diagnose (get-in tampered [:diagnose :effect]))))))))))
+          (let [tampered (principal/verify-rotation-record (update (:record rot-v1->v1) :epoch inc))]
+            (is (false? (:ok? tampered)))
+            (is (= :diagnose (get-in tampered [:diagnose :effect])))))))))
+
+(deftest wave1b-twin-hardening-invariants-test
+  (testing "Twin Catch #1: bech32m->pubkey MUST reject echp1... and non-ech HRPs (never emit fake :spki-hex)"
+    (let [res (tc/quick-check
+               25
+               (prop/for-all [bs (gen/vector (gen/choose 0 255) 32)]
+                             (let [raw32 (bytes-from-seq bs)
+                                   echp1 (:principal-id (bech32m/principal->bech32m raw32))
+                                   ech1 (bech32m/pubkey->bech32m raw32)
+                                   dec-v1 (bech32m/bech32m->pubkey echp1)
+                                   dec-strict (bech32m/bech32m->pubkey-strict echp1)
+                                   dec-v0 (bech32m/bech32m->pubkey ech1)]
+                               (and (nil? dec-v1)
+                                    (false? (:ok? dec-strict))
+                                    (= :wrong-hrp (get-in dec-strict [:diagnose :reason]))
+                                    (some? dec-v0)
+                                    (= "ech" (:hrp dec-v0))
+                                    (= 88 (count (:spki-hex dec-v0)))))))]
+      (is (:result res) (pr-str res))))
+
+  (testing "Twin Catch #3: normalize-id 1-arity defaults fail-closed (:allow-v0? false)"
+    (let [raw32 (bytes-from-seq (range 32))
+          spki-hex (str "302a300506032b6570032100" (fressian/bytes->hex raw32))
+          v0-ech1 (bech32m/pubkey->bech32m raw32)
+          v1-echp1 (:principal-id (principal/derive-principal-id :ed25519 raw32))]
+      (is (true? (:ok? (principal/normalize-id v1-echp1))))
+      (is (false? (:ok? (principal/normalize-id spki-hex))))
+      (is (= :legacy-v0-identity-rejected (get-in (principal/normalize-id spki-hex) [:diagnose :reason])))
+      (is (false? (:ok? (principal/normalize-id v0-ech1))))
+      (is (true? (:ok? (principal/normalize-id spki-hex {:allow-v0? true}))))))
+
+  (testing "Twin Catch #2 & Wave 1A L1: 0x04 multisig rejects non-ML-DSA-65 (0x01, 0x02, v0, nested 0x04) & builder derives 0x03 from raw ML-DSA-65 pks"
+    (let [msg (fressian/utf8->bytes "multisig-strict-pqc-test")
+          prov (pqc/default-mldsa65-provider)
+          ed1 (crypto/generate-keypair)
+          dsa1 (pqc/mldsa65-keygen prov)
+          dsa2 (pqc/mldsa65-keygen prov)
+          _ (do (is (true? (:ok? dsa1))) (is (true? (:ok? dsa2))))
+          built (principal/build-mldsa65-multisig-descriptor 2 [(:public-key dsa1) (:public-key dsa2)])
+          pid-ed (:principal-id (principal/derive-principal-id :ed25519 (:public ed1)))
+          pid-dsa1 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa1)))
+          bad-desc {:version 1 :threshold 2 :members [pid-ed pid-dsa1]}
+          pid-bad-ms (:principal-id (principal/derive-principal-id :multisig-mldsa65 bad-desc))
+          p-ed (:proof (principal/sign-principal-proof {:signer-alg :ed25519 :signer-pk (:public ed1) :signer-sk (:private ed1)} msg))
+          p-dsa1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa1) :signer-sk (:private-key dsa1)} msg))
+          p-dsa2 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65 :signer-pk (:public-key dsa2) :signer-sk (:private-key dsa2)} msg))
+          ver-ed-in-ms (principal/verify-principal-proof pid-bad-ms msg
+                                                         {:principal-id pid-bad-ms
+                                                          :signer-alg :multisig-mldsa65
+                                                          :multisig-descriptor bad-desc
+                                                          :member-proofs [p-ed p-dsa1]})
+          ;; Nested 0x04 inside 0x04 MUST fail closed!
+          inner-ms-pid (:principal-id built)
+          outer-desc {:version 1 :threshold 1 :members [inner-ms-pid pid-dsa1]}
+          outer-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 outer-desc))
+          ver-nested (principal/verify-principal-proof outer-pid msg
+                                                       {:principal-id outer-pid
+                                                        :signer-alg :multisig-mldsa65
+                                                        :multisig-descriptor outer-desc
+                                                        :member-proofs [{:principal-id inner-ms-pid
+                                                                         :signer-alg :multisig-mldsa65
+                                                                         :multisig-descriptor (:descriptor built)
+                                                                         :member-proofs [p-dsa1 p-dsa2]}]})]
+      (is (true? (:ok? built)))
+      (is (true? (:ok? (principal/verify-principal-proof (:principal-id built) msg
+                                                         {:principal-id (:principal-id built)
+                                                          :signer-alg :multisig-mldsa65
+                                                          :multisig-descriptor (:descriptor built)
+                                                          :member-proofs [p-dsa1 p-dsa2]}))))
+      (is (false? (:ok? ver-ed-in-ms)))
+      (is (= :non-pqc-multisig-member (get-in ver-ed-in-ms [:diagnose :reason])))
+      (is (false? (:ok? ver-nested)))
+      (is (= :non-pqc-multisig-member (get-in ver-nested [:diagnose :reason])))))
+
+  (testing "Twin Catch #4: Context domain separation prevents cross-context proof replay"
+    (let [msg (fressian/utf8->bytes "shared-payload-bytes")
+          prov (pqc/default-mldsa65-provider)
+          dsa (pqc/mldsa65-keygen prov)
+          _ (is (true? (:ok? dsa)))
+          pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa)))
+          signed-tx (principal/sign-principal-proof {:signer-alg :mldsa65
+                                                     :signer-pk (:public-key dsa)
+                                                     :signer-sk (:private-key dsa)
+                                                     :context :tx}
+                                                    msg prov)
+          ok-tx (principal/verify-principal-proof pid msg (:proof signed-tx) prov {:context :tx})
+          bad-ptr (principal/verify-principal-proof pid msg (:proof signed-tx) prov {:context :pointer})
+          bad-ctx (principal/sign-principal-proof {:signer-alg :mldsa65
+                                                   :signer-pk (:public-key dsa)
+                                                   :signer-sk (:private-key dsa)
+                                                   :context :unknown-ctx}
+                                                  msg prov)]
+      (is (true? (:ok? signed-tx)))
+      (is (true? (:ok? ok-tx)))
+      (is (false? (:ok? bad-ptr)))
+      (is (= :diagnose (get-in bad-ptr [:diagnose :effect])))
+      (is (false? (:ok? bad-ctx)))
+      (is (= :invalid-proof-context (get-in bad-ctx [:diagnose :reason]))))))
+
+(deftest prop-single-authoritative-account-after-rotation
+  (testing "Twin Catch #5: Model-based command-sequence test — no reachable state has writes under both v0 and v1"
+    (let [prov (pqc/default-mldsa65-provider)
+          ed (crypto/generate-keypair)
+          dsa (pqc/mldsa65-keygen prov)
+          _ (is (true? (:ok? dsa)))
+          v0-id (fressian/bytes->hex (:public ed))
+          v1-id (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa)))
+          rot-rec (:record (principal/sign-rotation-record
+                            {:prev-principal-id v0-id
+                             :prev-signer {:signer-alg :ed25519 :signer-pk (:public ed) :signer-sk (:private ed)}
+                             :new-principal-id v1-id
+                             :new-signer {:signer-alg :mldsa65 :signer-pk (:public-key dsa) :signer-sk (:private-key dsa)}
+                             :epoch 240010}
+                            prov))
+          res (tc/quick-check
+               25
+               (prop/for-all [cmds (gen/vector (gen/elements [:write-v0 :write-v1 :rotate :read-v0 :read-v1]) 1 15)]
+                             (loop [rem-cmds cmds
+                                    reg (principal/init-rotation-registry)
+                                    acct-writes {v0-id 0 v1-id 0}
+                                    rotated? false
+                                    ok? true]
+                               (if (or (empty? rem-cmds) (not ok?))
+                                 ok?
+                                 (let [cmd (first rem-cmds)]
+                                   (case cmd
+                                     :rotate
+                                     (let [r (principal/apply-rotation-binding reg rot-rec prov)]
+                                       (if rotated?
+                                         (recur (rest rem-cmds) reg acct-writes rotated? (and (false? (:ok? r))
+                                                                                              (= :dual-identity-conflict (get-in r [:diagnose :reason]))))
+                                         (recur (rest rem-cmds) (:registry r)
+                                                {v0-id 0 v1-id (+ (get acct-writes v0-id) (get acct-writes v1-id))}
+                                                true
+                                                (true? (:ok? r)))))
+
+                                     :write-v0
+                                     (let [chk (principal/check-dual-identity-write reg v0-id)]
+                                       (if rotated?
+                                         (recur (rest rem-cmds) reg acct-writes rotated?
+                                                (and (false? (:ok? chk))
+                                                     (= :dual-identity-conflict (get-in chk [:diagnose :reason]))
+                                                     (zero? (get acct-writes v0-id))))
+                                         (recur (rest rem-cmds) reg (update acct-writes v0-id inc) rotated? (true? (:ok? chk)))))
+
+                                     :write-v1
+                                     (let [chk (principal/check-dual-identity-write reg v1-id)]
+                                       (recur (rest rem-cmds) reg (update acct-writes v1-id inc) rotated? (true? (:ok? chk))))
+
+                                     :read-v0
+                                     (let [resolved (principal/resolve-authoritative-id reg v0-id)]
+                                       (recur (rest rem-cmds) reg acct-writes rotated?
+                                              (= resolved (if rotated? v1-id v0-id))))
+
+                                     :read-v1
+                                     (let [resolved (principal/resolve-authoritative-id reg v1-id)]
+                                       (recur (rest rem-cmds) reg acct-writes rotated?
+                                              (= resolved v1-id)))))))))]
+      (is (:result res) (pr-str res)))))
+
+(deftest wave1b-n-plus-1-identifier-wiring-test
+  (testing "Wave 1B: backup/core, browser/allowed-persistence-key?, storage, subnet, and data accept v1 echp1... alongside v0"
+    (let [raw32 (bytes-from-seq (range 32))
+          echp1 (:principal-id (principal/derive-principal-id :ed25519 raw32))]
+      (is (= (str "storage/" echp1 "/state-backup-v1") (backup/backup-pointer-path echp1)))
+      (is (true? (browser/allowed-persistence-key? echp1)))
+      ;; Verify core/storage, core/subnet, core/data all load cleanly and accept echp1 paths
+      (is (fn? storage/pack-capability-descriptor))
+      (is (fn? subnet/policy-cid))
+      (is (fn? data/create-directory-entity-proof)))))

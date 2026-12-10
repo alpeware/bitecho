@@ -1024,7 +1024,10 @@
                       (str/starts-with? (second k) "subnet/")
                       (allowed-persistence-key? (second k)))))) true
     (and (string? k)
-         (boolean (re-matches #"^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{88})$" k))) true
+         (or (boolean (re-matches #"^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{88})$" k))
+             (and (str/starts-with? k "echp1")
+                  (= 63 (count k))
+                  (boolean (re-matches #"^echp1[02-9ac-hj-np-z]{58}$" k))))) true
     (and (string? k)
          (or (str/starts-with? k "vault:")
              (boolean (re-matches #"^[a-z0-9.-]+\.[a-z]{2,}/[a-zA-Z0-9._/-]+$" k)))) true

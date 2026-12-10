@@ -31,13 +31,13 @@
     (str/lower-case (str/trim s))))
 
 (defn- normalize-pubkey-hex
-  "Normalizes 88-char X.509 SPKI-DER Ed25519 hex and 64-char raw Ed25519 hex identically."
+  "Normalizes v1 `echp1...` Principal IDs, 88-char X.509 SPKI-DER Ed25519 hex, and 64-char raw Ed25519 hex."
   [s]
   (when-let [h (normalize-hex s)]
-    (if (and (= 88 (count h))
-             (str/starts-with? h ed25519-spki-prefix-hex))
-      (subs h 24)
-      h)))
+    (cond
+      (and (str/starts-with? h "echp1") (= 63 (count h))) h
+      (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) (subs h 24)
+      :else h)))
 
 ;; =============================================================================
 ;; 1. Subnet Policy Hashing & Constrained-Axis Validation (Gaps G5 & G10)

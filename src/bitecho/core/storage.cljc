@@ -496,6 +496,7 @@
   (when (and (string? s) (not (str/blank? s)))
     (let [h (str/lower-case (str/trim s))]
       (cond
+        (and (str/starts-with? h "echp1") (= 63 (count h))) h
         (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) h
         (= 64 (count h)) (str ed25519-spki-prefix-hex h)
         :else h))))

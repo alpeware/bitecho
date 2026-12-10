@@ -47,10 +47,13 @@
      not-found)))
 
 (defn backup-pointer-path
-  "Returns canonical self-owned storage path: `\"storage/<normalized-64-hex-pubkey>/<slot>\"`."
+  "Returns canonical self-owned storage path: `\"storage/<id>/<slot>\"` (supports v1 `echp1...` and v0 hex)."
   ([pubkey-hex] (backup-pointer-path pubkey-hex default-backup-slot))
   ([pubkey-hex slot]
-   (let [norm-pk (or (kp/normalize-pubkey-hex pubkey-hex) (str pubkey-hex))
+   (let [s (when (string? pubkey-hex) (str/trim pubkey-hex))
+         norm-pk (if (and s (str/starts-with? (str/lower-case s) "echp1"))
+                   (str/lower-case s)
+                   (or (kp/normalize-pubkey-hex pubkey-hex) (str pubkey-hex)))
          slot-str (if (and (string? slot) (not (str/blank? slot)))
                     (str/trim slot)
                     default-backup-slot)]
