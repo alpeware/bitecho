@@ -1330,23 +1330,66 @@
                              "|"
                              (str/lower-case (str/trim (str norm-mldsa65-hex))))))
 
+(defn- strip-ed25519-raw32
+  [ed-pk]
+  (when (fressian/bytes? ed-pk)
+    (let [n (fressian/count-bytes ed-pk)]
+      (cond
+        (= n ed25519-pk-bytes) ed-pk
+        (= n 44) (let [hdr (fressian/hex->bytes "302a300506032b6570032100")
+                       ok? (every? true? (for [i (range 12)]
+                                           (= #?(:clj (aget ^bytes ed-pk i) :cljs (aget ^js ed-pk i))
+                                              #?(:clj (aget ^bytes hdr i) :cljs (aget ^js hdr i)))))]
+                   (when ok?
+                     #?(:clj (let [out (byte-array 32)]
+                               (System/arraycopy ed-pk 12 out 0 32)
+                               out)
+                        :cljs (.subarray ed-pk 12 44))))
+        :else nil))))
+
+(defn- strip-mldsa65-raw1952
+  [dsa-pk]
+  (when (fressian/bytes? dsa-pk)
+    (let [n (fressian/count-bytes dsa-pk)]
+      (cond
+        (= n mldsa65-pk-bytes) dsa-pk
+        (= n mldsa65-spki-pk-bytes)
+        (let [hdr (fressian/hex->bytes "308207b2300b0609608648016503040312038207a100")
+              ok? (every? true? (for [i (range 22)]
+                                  (= #?(:clj (aget ^bytes dsa-pk i) :cljs (aget ^js dsa-pk i))
+                                     #?(:clj (aget ^bytes hdr i) :cljs (aget ^js hdr i)))))]
+          (when ok?
+            #?(:clj (let [out (byte-array mldsa65-pk-bytes)]
+                      (System/arraycopy dsa-pk 22 out 0 mldsa65-pk-bytes)
+                      out)
+               :cljs (.subarray dsa-pk 22 mldsa65-spki-pk-bytes))))
+        :else nil))))
+
 (defn compute-account-id
-  "Computes a canonical fixed-width 64-hex account/authority identifier (BIP-047 §4 Phase 2):
-   - `:ed25519` (or raw Ed25519 bytes/hex): canonical lowercase hex.
-   - `:hybrid-ed25519-mldsa65`: `SHA-256(\"bitecho-hybrid-id-v2|\" || ed25519-pk || mldsa65-pk)`
-     so on-chain and pointer account IDs remain fixed-width 32 bytes (64 hex chars)."
+  "Computes a canonical fixed-width 64-hex account/authority digest unified onto Wave 1
+   `\"bitecho-pid-v1|\"` domain separation (with SPKI stripping to canonical raw bytes):
+   - `:hybrid-ed25519-mldsa65`: `SHA-256(\"bitecho-pid-v1|\" || 0x02 || raw-ed25519-32B || raw-mldsa65-1952B)`
+   - `:mldsa65`: `SHA-256(\"bitecho-pid-v1|\" || 0x03 || raw-mldsa65-1952B)`
+   - `:ed25519` (or raw Ed25519 bytes/hex): canonical lowercase hex (v0 N+1 compat)."
   [pk-or-map sha256-fn]
   (cond
     (and (map? pk-or-map) (= :hybrid-ed25519-mldsa65 (:sig-alg pk-or-map)))
-    (let [ed-pk (:ed25519-pk pk-or-map)
-          dsa-pk (:mldsa65-pk pk-or-map)]
-      (when (and (fressian/bytes? ed-pk)
-                 (contains? #{ed25519-pk-bytes 44} (fressian/count-bytes ed-pk))
-                 (fressian/bytes? dsa-pk)
-                 (= mldsa65-pk-bytes (fressian/count-bytes dsa-pk)))
-        (let [domain (fressian/utf8->bytes "bitecho-hybrid-id-v2|")
-              buf (concat-bytes (concat-bytes domain ed-pk) dsa-pk)]
+    (let [ed-raw (strip-ed25519-raw32 (:ed25519-pk pk-or-map))
+          dsa-raw (strip-mldsa65-raw1952 (:mldsa65-pk pk-or-map))]
+      (when (and ed-raw dsa-raw)
+        (let [domain (fressian/utf8->bytes "bitecho-pid-v1|")
+              tag #?(:clj (byte-array [(unchecked-byte 0x02)])
+                     :cljs (js/Uint8Array. #js [0x02]))
+              buf (concat-bytes (concat-bytes (concat-bytes domain tag) ed-raw) dsa-raw)]
           (fressian/bytes->hex (sha256-fn buf)))))
+
+    (and (map? pk-or-map) (= :mldsa65 (:sig-alg pk-or-map)))
+    (when-let [dsa-raw (strip-mldsa65-raw1952 (:mldsa65-pk pk-or-map))]
+      (let [domain (fressian/utf8->bytes "bitecho-pid-v1|")
+            tag #?(:clj (byte-array [(unchecked-byte 0x03)])
+                   :cljs (js/Uint8Array. #js [0x03]))
+            buf (concat-bytes (concat-bytes domain tag) dsa-raw)]
+        (fressian/bytes->hex (sha256-fn buf))))
 
     (and (map? pk-or-map) (fressian/bytes? (:ed25519-pk pk-or-map)))
     (fressian/bytes->hex (:ed25519-pk pk-or-map))

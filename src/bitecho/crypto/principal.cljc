@@ -1,0 +1,568 @@
+(ns bitecho.crypto.principal
+  "Wave 1 / Part 1: Pure Sans-IO Principal-ID Decoupling authority (`.cljc`).
+   Decouples fixed-width 32-byte Principal IDs (`echp1...`, 63-char Bech32m) from
+   signing key material (`:ed25519`, `:hybrid-ed25519-mldsa65`, `:mldsa65`, `:multisig-mldsa65`),
+   consolidating identity parsing, SPKI stripping, self-certifying proof verification,
+   and rotation-continuity records."
+  (:require [bitecho.bech32m :as bech32m]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.fressian :as fressian]
+            [clojure.string :as str]))
+
+;; =============================================================================
+;; 1. Constants & Domain Separation
+;; =============================================================================
+
+(def ^{:doc "Domain-separation prefix for all v1 Principal IDs."}
+  pid-domain-prefix "bitecho-pid-v1|")
+
+(def ^{:doc "Domain-separation prefix for §2.4 identity rotation-continuity records."}
+  rotation-domain-prefix "bitecho-pid-rotate-v1|")
+
+(def ^{:doc "12-byte X.509 SPKI ASN.1 DER prefix for Ed25519."}
+  ed25519-spki-prefix-hex "302a300506032b6570032100")
+
+(def ^{:doc "22-byte X.509 SPKI ASN.1 DER prefix for FIPS 204 ML-DSA-65 (OID 2.16.840.1.101.3.4.3.18)."}
+  mldsa65-spki-prefix-hex "308207b2300b0609608648016503040312038207a100")
+
+(def ^{:doc "Algorithm tag bytes for v1 Principal ID derivation."}
+  alg-tags
+  {:ed25519 0x01
+   :hybrid-ed25519-mldsa65 0x02
+   :mldsa65 0x03
+   :multisig-mldsa65 0x04})
+
+(def ^{:doc "Maximum members permitted in a `0x04` `:multisig-mldsa65` descriptor."}
+  max-multisig-members 64)
+
+(def ^:private ed25519-spki-prefix-bytes (fressian/hex->bytes ed25519-spki-prefix-hex))
+(def ^:private mldsa65-spki-prefix-bytes (fressian/hex->bytes mldsa65-spki-prefix-hex))
+(def ^:private pid-domain-bytes (fressian/utf8->bytes pid-domain-prefix))
+
+;; =============================================================================
+;; 2. Portable Byte Utilities (Zero External IO)
+;; =============================================================================
+
+(defn- fail-diag
+  ([reason] (fail-diag reason {}))
+  ([reason detail]
+   {:ok? false
+    :error reason
+    :diagnose (merge {:effect :diagnose :reason reason} detail)}))
+
+(defn- byte-at
+  [bs idx]
+  #?(:clj (bit-and 0xFF (aget ^bytes bs (int idx)))
+     :cljs (bit-and 0xFF (aget ^js bs idx))))
+
+(defn- slice-bytes
+  [bs start end]
+  (let [n (- end start)
+        out #?(:clj (byte-array n)
+               :cljs (js/Uint8Array. n))]
+    #?(:clj (System/arraycopy bs (int start) out 0 (int n))
+       :cljs (.set out (.subarray bs start end) 0))
+    out))
+
+(defn- concat-bytes
+  [bs-list]
+  (let [total (reduce + 0 (map fressian/count-bytes bs-list))
+        out #?(:clj (byte-array total)
+               :cljs (js/Uint8Array. total))]
+    (loop [rem-bs bs-list
+           off 0]
+      (if (empty? rem-bs)
+        out
+        (let [cur (first rem-bs)
+              n (fressian/count-bytes cur)]
+          #?(:clj (System/arraycopy cur 0 out (int off) (int n))
+             :cljs (.set out cur off))
+          (recur (rest rem-bs) (+ off n)))))))
+
+(defn- bytes-prefix=?
+  [bs prefix]
+  (let [plen (fressian/count-bytes prefix)]
+    (and (>= (fressian/count-bytes bs) plen)
+         (loop [i 0]
+           (cond
+             (>= i plen) true
+             (not= (byte-at bs i) (byte-at prefix i)) false
+             :else (recur (inc i)))))))
+
+(defn- compare-bytes-unsigned
+  [a b]
+  (let [na (fressian/count-bytes a)
+        nb (fressian/count-bytes b)
+        m (min na nb)]
+    (loop [i 0]
+      (if (>= i m)
+        (compare na nb)
+        (let [d (compare (byte-at a i) (byte-at b i))]
+          (if (zero? d)
+            (recur (inc i))
+            d))))))
+
+(defn- u8-bytes
+  [xs]
+  #?(:clj (byte-array (map unchecked-byte xs))
+     :cljs (js/Uint8Array. (clj->js xs))))
+
+(defn- constant-time-str=
+  [a b]
+  (and (string? a)
+       (string? b)
+       (= (count a) (count b))
+       (zero? (reduce bit-or 0 (map #(bit-xor (int %1) (int %2)) a b)))))
+
+;; =============================================================================
+;; 3. SPKI Stripping (`Ed25519` 44 B -> 32 B, `ML-DSA-65` 1,974 B -> 1,952 B)
+;; =============================================================================
+
+(defn strip-ed25519-spki
+  "Extracts raw 32-byte Ed25519 public key from raw 32 B, SPKI 44 B, or hex string."
+  [pk]
+  (let [bs (cond
+             (fressian/bytes? pk) pk
+             (and (string? pk) (re-matches #"(?i)[0-9a-f]{64}|[0-9a-f]{88}" (str/trim pk)))
+             (fressian/hex->bytes (str/lower-case (str/trim pk)))
+             :else nil)]
+    (if-not bs
+      (fail-diag :invalid-ed25519-key {:type (type pk)})
+      (let [n (fressian/count-bytes bs)]
+        (cond
+          (= n pqc/ed25519-pk-bytes)
+          {:ok? true :bytes bs}
+
+          (and (= n 44) (bytes-prefix=? bs ed25519-spki-prefix-bytes))
+          {:ok? true :bytes (slice-bytes bs 12 44)}
+
+          :else
+          (fail-diag :invalid-ed25519-spki {:length n}))))))
+
+(defn strip-mldsa65-spki
+  "Extracts raw 1,952-byte FIPS 204 ML-DSA-65 public key from raw 1,952 B,
+   SPKI 1,974 B (OID 2.16.840.1.101.3.4.3.18), or hex string."
+  [pk]
+  (let [bs (cond
+             (fressian/bytes? pk) pk
+             (and (string? pk)
+                  (let [s (str/trim pk)]
+                    (and (contains? #{(* 2 pqc/mldsa65-pk-bytes)
+                                      (* 2 pqc/mldsa65-spki-pk-bytes)} (count s))
+                         (re-matches #"(?i)[0-9a-f]+" s))))
+             (fressian/hex->bytes (str/lower-case (str/trim pk)))
+             :else nil)]
+    (if-not bs
+      (fail-diag :invalid-mldsa65-key {:type (type pk)})
+      (let [n (fressian/count-bytes bs)]
+        (cond
+          (= n pqc/mldsa65-pk-bytes)
+          {:ok? true :bytes bs}
+
+          (and (= n pqc/mldsa65-spki-pk-bytes) (bytes-prefix=? bs mldsa65-spki-prefix-bytes))
+          {:ok? true :bytes (slice-bytes bs 22 pqc/mldsa65-spki-pk-bytes)}
+
+          :else
+          (fail-diag :invalid-mldsa65-spki {:length n}))))))
+
+;; =============================================================================
+;; 4. Canonical `0x04` Multisig Framing & Principal-ID Derivation
+;; =============================================================================
+
+(defn- member->32b
+  [m]
+  (cond
+    (string? m)
+    (let [r (bech32m/bech32m->principal m)]
+      (if (:ok? r) r (fail-diag :invalid-multisig-member {:member m :cause (:error r)})))
+
+    (and (fressian/bytes? m) (= bech32m/principal-byte-len (fressian/count-bytes m)))
+    {:ok? true :bytes m}
+
+    :else
+    (fail-diag :invalid-multisig-member {:type (type m)})))
+
+(defn encode-multisig-canonical-bytes
+  "Encodes a `0x04` `:multisig-mldsa65` descriptor into deterministic canonical bytes (Axiom M1):
+   `version_u8 (0x01) || threshold_u16_be || member_count_u16_be || sorted_unique_32B_member_pids...`."
+  [{:keys [version threshold members]}]
+  (cond
+    (not= 1 version)
+    (fail-diag :invalid-multisig-version {:version version})
+
+    (or (not (integer? threshold)) (< threshold 1))
+    (fail-diag :invalid-multisig-threshold {:threshold threshold})
+
+    (or (not (sequential? members)) (empty? members) (> (count members) max-multisig-members))
+    (fail-diag :invalid-multisig-members {:count (when (sequential? members) (count members))})
+
+    (> threshold (count members))
+    (fail-diag :invalid-multisig-threshold {:threshold threshold :member-count (count members)})
+
+    :else
+    (let [decoded (mapv member->32b members)
+          first-err (first (remove :ok? decoded))]
+      (if first-err
+        first-err
+        (let [raw-list (mapv :bytes decoded)
+              sorted-list (vec (sort compare-bytes-unsigned raw-list))
+              unique-hexes (set (map fressian/bytes->hex sorted-list))]
+          (if (not= (count unique-hexes) (count sorted-list))
+            (fail-diag :duplicate-multisig-member {:member-count (count sorted-list)
+                                                   :unique-count (count unique-hexes)})
+            (let [n (count sorted-list)
+                  hdr (u8-bytes [0x01
+                                 (bit-and (unsigned-bit-shift-right threshold 8) 0xFF)
+                                 (bit-and threshold 0xFF)
+                                 (bit-and (unsigned-bit-shift-right n 8) 0xFF)
+                                 (bit-and n 0xFF)])]
+              {:ok? true
+               :bytes (concat-bytes (cons hdr sorted-list))
+               :sorted-member-pids (mapv #(:principal-id (bech32m/principal->bech32m %)) sorted-list)})))))))
+
+(defn derive-principal-id
+  "Derives a canonical v1 Principal ID (`echp1...`, 63 chars) from `alg` and `pk-or-desc`:
+   `SHA-256(\"bitecho-pid-v1|\" || alg_tag_u8 || canonical_pk_bytes)`."
+  ([alg pk-or-desc]
+   (derive-principal-id alg pk-or-desc crypto/sha256))
+  ([alg pk-or-desc sha256-fn]
+   (let [tag (get alg-tags alg)]
+     (if-not tag
+       (fail-diag :unsupported-principal-alg {:alg alg})
+       (let [canon (case alg
+                     :ed25519
+                     (strip-ed25519-spki pk-or-desc)
+
+                     :mldsa65
+                     (strip-mldsa65-spki pk-or-desc)
+
+                     :hybrid-ed25519-mldsa65
+                     (if-not (map? pk-or-desc)
+                       (fail-diag :invalid-hybrid-key)
+                       (let [ed (strip-ed25519-spki (:ed25519-pk pk-or-desc))
+                             dsa (strip-mldsa65-spki (:mldsa65-pk pk-or-desc))]
+                         (cond
+                           (not (:ok? ed)) ed
+                           (not (:ok? dsa)) dsa
+                           :else {:ok? true :bytes (concat-bytes [(:bytes ed) (:bytes dsa)])})))
+
+                     :multisig-mldsa65
+                     (if-not (map? pk-or-desc)
+                       (fail-diag :invalid-multisig-descriptor)
+                       (encode-multisig-canonical-bytes pk-or-desc)))]
+         (if-not (:ok? canon)
+           canon
+           (let [digest (sha256-fn (concat-bytes [pid-domain-bytes (u8-bytes [tag]) (:bytes canon)]))
+                 enc (bech32m/principal->bech32m digest)]
+             (if-not (:ok? enc)
+               enc
+               (assoc enc :alg alg :alg-tag tag)))))))))
+
+;; =============================================================================
+;; 5. Unified N+1 Identity Normalizer (Replaces 12 Duplicated SPKI Normalizers)
+;; =============================================================================
+
+(defn normalize-id
+  "Normalizes an identity string across the N+1 migration window:
+   - v1 `echp1...` is always validated and returned as `{:ok? true :version :v1 :principal-id \"echp1...\" ...}`.
+   - v0 `88-hex` Ed25519 SPKI or `ech1...` is accepted ONLY when `:allow-v0? true` (default true),
+     and rejected fail-closed with `:legacy-v0-identity-rejected` when `:allow-v0? false`.
+   - Bare `64-hex` is NEVER treated as a v1 Principal ID."
+  ([id-str]
+   (normalize-id id-str {:allow-v0? true}))
+  ([id-str {:keys [allow-v0?] :or {allow-v0? true}}]
+   (if-not (and (string? id-str) (not (str/blank? id-str)))
+     (fail-diag :invalid-principal-format {:input (type id-str)})
+     (let [s (str/trim id-str)
+           sl (str/lower-case s)]
+       (cond
+         ;; v1 Principal ID (`echp1...`)
+         (str/starts-with? sl "echp1")
+         (let [r (bech32m/bech32m->principal s)]
+           (if (:ok? r)
+             (assoc r :version :v1)
+             r))
+
+         ;; v0 legacy Bech32m (`ech1...`)
+         (str/starts-with? sl "ech1")
+         (if-not allow-v0?
+           (fail-diag :legacy-v0-identity-rejected {:format :bech32m-v0})
+           (let [dec (bech32m/bech32m->pubkey sl)]
+             (if (and dec (= "ech" (:hrp dec)) (= 64 (count (:hex dec))))
+               {:ok? true
+                :version :v0
+                :principal-id (:spki-hex dec)
+                :spki-hex (:spki-hex dec)
+                :bech32m sl
+                :bytes (:bytes dec)}
+               (fail-diag :invalid-v0-bech32m {:input s}))))
+
+         ;; v0 legacy 88-hex Ed25519 SPKI
+         (and (= 88 (count sl))
+              (str/starts-with? sl ed25519-spki-prefix-hex)
+              (re-matches #"[0-9a-f]{88}" sl))
+         (if-not allow-v0?
+           (fail-diag :legacy-v0-identity-rejected {:format :spki-88-hex})
+           {:ok? true
+            :version :v0
+            :principal-id sl
+            :spki-hex sl
+            :bech32m (bech32m/pubkey->bech32m sl)
+            :bytes (fressian/hex->bytes (subs sl 24))})
+
+         :else
+         (fail-diag :invalid-principal-id {:length (count sl)}))))))
+
+;; =============================================================================
+;; 6. Self-Certifying Proof Signing & Verification
+;; =============================================================================
+
+(defn sign-principal-proof
+  "Produces a self-certifying proof map `{:principal-id :signer-alg :signer-pk :sig}`
+   for `:ed25519`, `:hybrid-ed25519-mldsa65`, or `:mldsa65`."
+  ([signer msg-bytes]
+   (sign-principal-proof signer msg-bytes (pqc/default-mldsa65-provider)))
+  ([{:keys [signer-alg signer-pk signer-sk]} msg-bytes dsa-provider]
+   (let [pid-res (derive-principal-id signer-alg signer-pk)]
+     (if-not (:ok? pid-res)
+       pid-res
+       (let [pid (:principal-id pid-res)]
+         (case signer-alg
+           :ed25519
+           (let [sig (crypto/sign signer-sk msg-bytes)]
+             {:ok? true
+              :proof {:principal-id pid
+                      :signer-alg :ed25519
+                      :signer-pk signer-pk
+                      :sig sig}})
+
+           :mldsa65
+           (let [sres (pqc/mldsa65-sign dsa-provider signer-sk msg-bytes)]
+             (if-not (:ok? sres)
+               sres
+               {:ok? true
+                :proof {:principal-id pid
+                        :signer-alg :mldsa65
+                        :signer-pk signer-pk
+                        :sig (:signature sres)}}))
+
+           :hybrid-ed25519-mldsa65
+           (let [sres (pqc/hybrid-sign (assoc signer-sk :sig-alg :hybrid-ed25519-mldsa65)
+                                       msg-bytes
+                                       crypto/sign
+                                       dsa-provider)]
+             (if-not (:ok? sres)
+               sres
+               {:ok? true
+                :proof {:principal-id pid
+                        :signer-alg :hybrid-ed25519-mldsa65
+                        :signer-pk signer-pk
+                        :sig (select-keys sres [:sig-alg :ed25519-sig :mldsa65-sig])}}))
+
+           (fail-diag :unsupported-principal-alg {:alg signer-alg})))))))
+
+(defn verify-principal-proof
+  "Verifies a self-certifying proof against `expected-principal-id` and `msg-bytes`:
+   1. Checks `derive-principal-id(signer-alg, signer-pk) == expected-principal-id` (fail-closed).
+   2. Verifies cryptographic signature(s) for `:ed25519`, `:hybrid-ed25519-mldsa65`, `:mldsa65`,
+      or `:multisig-mldsa65` (`>= threshold` distinct valid member proofs)."
+  ([expected-principal-id msg-bytes proof]
+   (verify-principal-proof expected-principal-id msg-bytes proof (pqc/default-mldsa65-provider)))
+  ([expected-principal-id msg-bytes proof dsa-provider]
+   (let [norm-exp (normalize-id expected-principal-id {:allow-v0? true})]
+     (cond
+       (not (:ok? norm-exp))
+       norm-exp
+
+       (not (map? proof))
+       (fail-diag :invalid-principal-proof)
+
+       ;; Legacy v0 Ed25519 verification path (for rotation records & N+1 compat)
+       (= :v0 (:version norm-exp))
+       (let [spki-bytes (fressian/hex->bytes (:spki-hex norm-exp))
+             pk-check (strip-ed25519-spki (:signer-pk proof))]
+         (cond
+           (not= :ed25519 (:signer-alg proof))
+           (fail-diag :principal-id-binding-mismatch {:expected-version :v0 :alg (:signer-alg proof)})
+
+           (and (:signer-pk proof)
+                (or (not (:ok? pk-check))
+                    (not= (fressian/bytes->hex (:bytes pk-check))
+                          (fressian/bytes->hex (:bytes norm-exp)))))
+           (fail-diag :principal-id-binding-mismatch {:expected expected-principal-id})
+
+           (not (fressian/bytes? (:sig proof)))
+           (fail-diag :invalid-signature-bytes)
+
+           (not (crypto/verify spki-bytes msg-bytes (:sig proof)))
+           (fail-diag :ed25519-signature-invalid {:principal-id expected-principal-id})
+
+           :else
+           {:ok? true :principal-id (:principal-id norm-exp) :version :v0 :signer-alg :ed25519}))
+
+       ;; v1 Multisig (`0x04`) verification path
+       (= :multisig-mldsa65 (:signer-alg proof))
+       (let [desc (:multisig-descriptor proof)
+             derived (derive-principal-id :multisig-mldsa65 desc)]
+         (cond
+           (not (:ok? derived))
+           derived
+
+           (not (constant-time-str= (:principal-id derived) (:principal-id norm-exp)))
+           (fail-diag :principal-id-binding-mismatch {:expected (:principal-id norm-exp)
+                                                      :derived (:principal-id derived)})
+
+           (not (sequential? (:member-proofs proof)))
+           (fail-diag :missing-multisig-proofs)
+
+           :else
+           (let [canon (encode-multisig-canonical-bytes desc)
+                 allowed-members (set (:sorted-member-pids canon))
+                 threshold (:threshold desc)]
+             (loop [rem-proofs (:member-proofs proof)
+                    verified-members #{}]
+               (if (empty? rem-proofs)
+                 (if (>= (count verified-members) threshold)
+                   {:ok? true
+                    :principal-id (:principal-id norm-exp)
+                    :version :v1
+                    :signer-alg :multisig-mldsa65
+                    :verified-count (count verified-members)}
+                   (fail-diag :insufficient-multisig-quorum {:required threshold
+                                                             :verified (count verified-members)}))
+                 (let [mp (first rem-proofs)
+                       mp-id (:principal-id mp)]
+                   (cond
+                     (not (contains? allowed-members mp-id))
+                     (fail-diag :unauthorized-multisig-signer {:member mp-id})
+
+                     (contains? verified-members mp-id)
+                     (fail-diag :duplicate-multisig-signer {:member mp-id})
+
+                     :else
+                     (let [vres (verify-principal-proof mp-id msg-bytes mp dsa-provider)]
+                       (if-not (:ok? vres)
+                         vres
+                         (recur (rest rem-proofs) (conj verified-members mp-id)))))))))))
+
+       ;; v1 Single-signer (`0x01`, `0x02`, `0x03`) verification path
+       :else
+       (let [alg (:signer-alg proof)
+             derived (derive-principal-id alg (:signer-pk proof))]
+         (cond
+           (not (:ok? derived))
+           derived
+
+           (not (constant-time-str= (:principal-id derived) (:principal-id norm-exp)))
+           (fail-diag :principal-id-binding-mismatch {:expected (:principal-id norm-exp)
+                                                      :derived (:principal-id derived)})
+
+           :else
+           (case alg
+             :ed25519
+             (let [raw-ed (:bytes (strip-ed25519-spki (:signer-pk proof)))
+                   spki-ed (concat-bytes [ed25519-spki-prefix-bytes raw-ed])]
+               (if (and (fressian/bytes? (:sig proof))
+                        (crypto/verify spki-ed msg-bytes (:sig proof)))
+                 {:ok? true :principal-id (:principal-id norm-exp) :version :v1 :signer-alg :ed25519}
+                 (fail-diag :ed25519-signature-invalid {:principal-id (:principal-id norm-exp)})))
+
+             :mldsa65
+             (let [raw-dsa (:bytes (strip-mldsa65-spki (:signer-pk proof)))
+                   vres (pqc/mldsa65-verify dsa-provider raw-dsa msg-bytes (:sig proof))]
+               (if (:ok? vres)
+                 {:ok? true :principal-id (:principal-id norm-exp) :version :v1 :signer-alg :mldsa65}
+                 vres))
+
+             :hybrid-ed25519-mldsa65
+             (let [raw-ed (:bytes (strip-ed25519-spki (:ed25519-pk (:signer-pk proof))))
+                   spki-ed (concat-bytes [ed25519-spki-prefix-bytes raw-ed])
+                   raw-dsa (:bytes (strip-mldsa65-spki (:mldsa65-pk (:signer-pk proof))))
+                   vres (pqc/hybrid-verify {:sig-alg :hybrid-ed25519-mldsa65
+                                            :ed25519-pk spki-ed
+                                            :mldsa65-pk raw-dsa}
+                                           msg-bytes
+                                           (:sig proof)
+                                           crypto/verify
+                                           dsa-provider)]
+               (if (:ok? vres)
+                 {:ok? true :principal-id (:principal-id norm-exp) :version :v1 :signer-alg :hybrid-ed25519-mldsa65}
+                 vres))
+
+             (fail-diag :unsupported-principal-alg {:alg alg}))))))))
+
+;; =============================================================================
+;; 7. §2.4 Rotation-Continuity Records (`:prev-principal-id` + Dual PoP, Axiom M2)
+;; =============================================================================
+
+(defn rotation-signing-bytes
+  "Canonical domain-separated bytes signed by BOTH `:prev-proof` and `:new-proof`:
+   `\"bitecho-pid-rotate-v1|\" || prev_id || \"|\" || new_id || \"|\" || epoch`."
+  [prev-id new-id epoch]
+  (fressian/utf8->bytes (str rotation-domain-prefix prev-id "|" new-id "|" (long epoch))))
+
+(defn sign-rotation-record
+  "Constructs and dual-signs a §2.4 identity rotation-continuity record linking
+   `:prev-principal-id` (v0 Ed25519 or v1 `echp1...`) to `:new-principal-id` (`echp1...`)."
+  ([opts]
+   (sign-rotation-record opts (pqc/default-mldsa65-provider)))
+  ([{:keys [prev-principal-id prev-signer new-principal-id new-signer epoch]} dsa-provider]
+   (let [norm-prev (normalize-id prev-principal-id {:allow-v0? true})
+         norm-new (normalize-id new-principal-id {:allow-v0? false})]
+     (cond
+       (not (:ok? norm-prev)) norm-prev
+       (not (:ok? norm-new)) norm-new
+       (or (not (integer? epoch)) (neg? epoch)) (fail-diag :invalid-rotation-epoch {:epoch epoch})
+       (= (:principal-id norm-prev) (:principal-id norm-new)) (fail-diag :self-rotation-forbidden)
+       :else
+       (let [msg (rotation-signing-bytes (:principal-id norm-prev) (:principal-id norm-new) epoch)
+             prev-p (if (= :v0 (:version norm-prev))
+                      {:ok? true
+                       :proof {:principal-id (:principal-id norm-prev)
+                               :signer-alg :ed25519
+                               :signer-pk (:signer-pk prev-signer)
+                               :sig (crypto/sign (:signer-sk prev-signer) msg)}}
+                      (sign-principal-proof prev-signer msg dsa-provider))
+             new-p (sign-principal-proof new-signer msg dsa-provider)]
+         (cond
+           (not (:ok? prev-p)) prev-p
+           (not (:ok? new-p)) new-p
+           :else
+           {:ok? true
+            :record {:version 1
+                     :prev-principal-id (:principal-id norm-prev)
+                     :new-principal-id (:principal-id norm-new)
+                     :epoch (long epoch)
+                     :prev-proof (:proof prev-p)
+                     :new-proof (:proof new-p)}}))))))
+
+(defn verify-rotation-record
+  "Verifies a §2.4 identity rotation-continuity record fail-closed:
+   validates both IDs, rejects self-rotation, and verifies BOTH `:prev-proof` and `:new-proof`
+   against `rotation-signing-bytes`."
+  ([record]
+   (verify-rotation-record record (pqc/default-mldsa65-provider)))
+  ([{:keys [version prev-principal-id new-principal-id epoch prev-proof new-proof]} dsa-provider]
+   (cond
+     (not= 1 version) (fail-diag :invalid-rotation-version {:version version})
+     (or (not (integer? epoch)) (neg? epoch)) (fail-diag :invalid-rotation-epoch {:epoch epoch})
+     :else
+     (let [norm-prev (normalize-id prev-principal-id {:allow-v0? true})
+           norm-new (normalize-id new-principal-id {:allow-v0? false})]
+       (cond
+         (not (:ok? norm-prev)) norm-prev
+         (not (:ok? norm-new)) norm-new
+         (= (:principal-id norm-prev) (:principal-id norm-new)) (fail-diag :self-rotation-forbidden)
+         :else
+         (let [msg (rotation-signing-bytes (:principal-id norm-prev) (:principal-id norm-new) epoch)
+               v-prev (verify-principal-proof (:principal-id norm-prev) msg prev-proof dsa-provider)
+               v-new (verify-principal-proof (:principal-id norm-new) msg new-proof dsa-provider)]
+           (cond
+             (not (:ok? v-prev)) (fail-diag :rotation-prev-proof-invalid {:cause (:error v-prev)})
+             (not (:ok? v-new)) (fail-diag :rotation-new-proof-invalid {:cause (:error v-new)})
+             :else
+             {:ok? true
+              :prev-principal-id (:principal-id norm-prev)
+              :new-principal-id (:principal-id norm-new)
+              :epoch (long epoch)})))))))

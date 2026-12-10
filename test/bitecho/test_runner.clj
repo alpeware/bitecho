@@ -30,6 +30,7 @@
             [bitecho.core.subnet-test]
             [bitecho.cors-header-inventory-test]
             [bitecho.crypto-test]
+            [bitecho.crypto.principal-test]
             [bitecho.crypto.sealed-test]
             [bitecho.ctl-statusz-cli-test]
             [bitecho.d24-remediation-scenarios-test]

@@ -197,3 +197,73 @@
     (assoc dec :spki-hex (if (= (count (:hex dec)) 64)
                            (str "302a300506032b6570032100" (:hex dec))
                            (:hex dec)))))
+
+(def ^{:doc "Canonical Bech32m HRP for v1 decoupled 32-byte Principal IDs (`echp1...`, 63 chars)."}
+  principal-hrp "echp")
+
+(def ^{:doc "Required decoded byte length for a v1 Principal ID."}
+  principal-byte-len 32)
+
+(defn- fail-principal-decode
+  [reason detail]
+  {:ok? false
+   :error reason
+   :diagnose (merge {:effect :diagnose :reason reason} detail)})
+
+(defn principal->bech32m
+  "Encodes a 32-byte v1 Principal ID (byte array, Uint8Array, or 64-char hex string)
+   into a canonical 63-char lowercase Bech32m `echp1...` string (fits a single DNS label)."
+  [id-bytes-or-hex]
+  (let [b-seq (cond
+                (string? id-bytes-or-hex)
+                (let [h (str/lower-case (str/trim id-bytes-or-hex))]
+                  (when (and (= 64 (count h)) (re-matches #"[0-9a-f]{64}" h))
+                    (hex-str->byte-seq h)))
+
+                (or #?(:clj (bytes? id-bytes-or-hex) :cljs (instance? js/Uint8Array id-bytes-or-hex))
+                    (sequential? id-bytes-or-hex))
+                (to-byte-seq id-bytes-or-hex)
+
+                :else nil)]
+    (if (not= principal-byte-len (count b-seq))
+      (fail-principal-decode :invalid-principal-length {:actual (count b-seq)})
+      (let [encoded (encode-address principal-hrp b-seq)]
+        (if-not encoded
+          (fail-principal-decode :principal-encode-failed {})
+          {:ok? true
+           :principal-id encoded
+           :hrp principal-hrp
+           :bytes (to-byte-array b-seq)
+           :hex (bytes->hex-str b-seq)})))))
+
+(defn bech32m->principal
+  "Decodes and strictly validates a canonical lowercase v1 Bech32m Principal ID (`echp1...`).
+   Fails closed with counted `:diagnose` on non-string, mixed/upper case, bad Bech32m checksum,
+   wrong HRP (e.g. legacy v0 `ech1...`), or decoded length != 32 bytes."
+  [s]
+  (cond
+    (or (not (string? s)) (str/blank? s))
+    (fail-principal-decode :invalid-principal-format {:input (type s)})
+
+    (not= s (str/lower-case s))
+    (fail-principal-decode :non-canonical-principal-case {:input s})
+
+    :else
+    (let [dec (decode-address s)]
+      (cond
+        (nil? dec)
+        (fail-principal-decode :invalid-principal-bech32m {:input s})
+
+        (not= principal-hrp (:hrp dec))
+        (fail-principal-decode :wrong-principal-hrp {:expected principal-hrp :actual (:hrp dec)})
+
+        (not= (* 2 principal-byte-len) (count (:hex dec)))
+        (fail-principal-decode :invalid-principal-length {:expected principal-byte-len
+                                                          :actual (quot (count (:hex dec)) 2)})
+
+        :else
+        {:ok? true
+         :principal-id s
+         :hrp principal-hrp
+         :bytes (:bytes dec)
+         :hex (:hex dec)}))))
