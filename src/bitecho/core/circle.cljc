@@ -44,12 +44,15 @@
         :else nil))))
 
 (defn valid-spki-pubkey?
-  "Returns true iff pk is a canonical lowercase 88-char SPKI DER Ed25519 hex string."
+  "Returns true iff pk is a canonical lowercase 88-char SPKI DER Ed25519 hex string
+   OR a checksum-verified v1 `echp1...` Principal ID."
   [pk]
   (and (string? pk)
-       (= 88 (count pk))
-       (str/starts-with? pk spki-ed25519-prefix)
-       (boolean (re-matches #"[0-9a-f]{88}" pk))))
+       (or (and (= 88 (count pk))
+                (str/starts-with? pk spki-ed25519-prefix)
+                (boolean (re-matches #"[0-9a-f]{88}" pk)))
+           (and (str/starts-with? pk "echp1")
+                (true? (:ok? (bech32m/bech32m->principal pk)))))))
 
 (defn dedup-spki-pubkeys
   "Canonicalizes and deduplicates a collection of Ed25519 pubkeys into a deterministically

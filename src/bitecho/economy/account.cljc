@@ -74,15 +74,17 @@
                                                          {:context :tx
                                                           :allow-v0? (boolean (:allow-v0? opts))})]
                (true? (:ok? ver)))
-             (let [sender-bytes (if (string? sender)
-                                  (basalt/hex->bytes sender)
-                                  sender)
-                   unsigned-transfer (into (sorted-map) (fressian/strip-untrusted-crypto-tags (dissoc transfer :signature)))
-                   sig-bytes (if (coll? (:signature transfer))
-                               #?(:clj (byte-array (map byte (:signature transfer)))
-                                  :cljs (js/Uint8Array. (clj->js (:signature transfer))))
-                               (:signature transfer))]
-               (crypto/verify-canonical sender-bytes unsigned-transfer sig-bytes)))]
+             (if (= false (:allow-v0? opts))
+               false
+               (let [sender-bytes (if (string? sender)
+                                    (basalt/hex->bytes sender)
+                                    sender)
+                     unsigned-transfer (into (sorted-map) (fressian/strip-untrusted-crypto-tags (dissoc transfer :signature)))
+                     sig-bytes (if (coll? (:signature transfer))
+                                 #?(:clj (byte-array (map byte (:signature transfer)))
+                                    :cljs (js/Uint8Array. (clj->js (:signature transfer))))
+                                 (:signature transfer))]
+                 (crypto/verify-canonical sender-bytes unsigned-transfer sig-bytes))))]
 
        (and valid-network-uri? not-retired? valid-seq? valid-deps? valid-balance? (boolean valid-signature?)))
      (catch #?(:clj Exception :cljs :default) _

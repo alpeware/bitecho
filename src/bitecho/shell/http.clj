@@ -2103,6 +2103,16 @@
                                     :response/headers {"Content-Type" "application/json; charset=utf-8"}
                                     :response/body (json/write-str (:response r))})))))))))))
 
+(defn valid-pubkey-or-principal?
+  "Returns true iff `s` is a valid legacy v0 64/88-hex Ed25519 key OR a checksum-verified
+   v1 `echp1...` Principal ID (case-insensitive input normalized to lowercase before Bech32m check)."
+  [s]
+  (boolean
+   (when (string? s)
+     (let [t (str/trim s)]
+       (or (boolean (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" t))
+           (true? (:ok? (bech32m/bech32m->principal (str/lower-case t)))))))))
+
 (defn- handle-relay-chain-state
   [^HttpExchange exchange req config subnet-runtime]
   (let [method (:request/method req)
@@ -2131,10 +2141,7 @@
                                                             (get query-params "local-only")
                                                             ""))))
             valid-pk? (or (nil? pubkey)
-                          (and (string? pubkey)
-                               (let [s (str/trim pubkey)]
-                                 (or (boolean (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" s))
-                                     (:ok? (bech32m/bech32m->principal s))))))]
+                          (valid-pubkey-or-principal? pubkey))]
         (if-not valid-pk?
           (send-response exchange
                          {:response/status 400
@@ -2154,10 +2161,7 @@
 
                             (and local-only? subnet-runtime (:validator-node subnet-runtime))
                             (let [effective-pk (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                              (if (and effective-pk
-                                       (let [s (str/trim (str effective-pk))]
-                                         (or (boolean (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" s))
-                                             (:ok? (bech32m/bech32m->principal s)))))
+                              (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
                                 (infra/fetch-validator-chain-state-snapshots!
                                  subnet-runtime
                                  nil
@@ -2176,10 +2180,7 @@
                                                     (:validator-bootstrap config)
                                                     (:validator-bootstrap subnet-runtime)))
                             (let [effective-pk (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                              (if (and effective-pk
-                                       (let [s (str/trim (str effective-pk))]
-                                         (or (boolean (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" s))
-                                             (:ok? (bech32m/bech32m->principal s)))))
+                              (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
                                 (let [v-snaps (try
                                                 (infra/fetch-validator-chain-state-snapshots!
                                                  subnet-runtime

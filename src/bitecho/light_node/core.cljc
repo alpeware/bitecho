@@ -969,13 +969,17 @@
 (def ^:private petname-pattern #"^[a-zA-Z0-9._-]{1,64}$")
 
 (defn valid-pubkey-hex?
-  "Returns true iff s is a string whose trimmed form is an 88-char DER SPKI hex string
-   or a 64-char raw Ed25519 hex string, and cleanly decodes via basalt/hex->bytes."
+  "Returns true iff s is a string whose trimmed form is a checksum-verified v1 `echp1...` Principal ID,
+   an 88-char DER SPKI hex string, or a 64-char raw Ed25519 hex string."
   [s]
   (boolean
    (when (and (string? s) (not (str/blank? s)))
-     (let [t (str/trim s)]
+     (let [t (str/trim s)
+           tl (str/lower-case t)]
        (cond
+         (str/starts-with? tl "echp1")
+         (true? (:ok? (bech32m/bech32m->principal tl)))
+
          (re-matches pubkey-88-pattern t)
          (try
            (let [b (basalt/hex->bytes t)]
@@ -991,14 +995,15 @@
          :else false)))))
 
 (defn normalize-pubkey-hex
-  "Returns lower-case 88-char DER SPKI pubkey hex string when valid-pubkey-hex?,
-   normalizing 64-char raw hex keys by prepending \"302a300506032b6570032100\", else nil."
+  "Returns canonical lowercase v1 `echp1...` Principal ID or lower-case 88-char DER SPKI pubkey hex string
+   when valid-pubkey-hex?, normalizing 64-char raw hex keys by prepending \"302a300506032b6570032100\", else nil."
   [s]
   (when (valid-pubkey-hex? s)
     (let [t (str/lower-case (str/trim s))]
-      (if (= (count t) 64)
-        (str "302a300506032b6570032100" t)
-        t))))
+      (cond
+        (str/starts-with? t "echp1") t
+        (= (count t) 64) (str "302a300506032b6570032100" t)
+        :else t))))
 
 (defn valid-petname?
   "Returns true iff s is a string whose trimmed form (allowing an optional leading @)

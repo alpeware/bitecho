@@ -151,9 +151,9 @@
         (catch #?(:clj Exception :cljs :default) _ false))))))
 
 (defn verify-vote-signature
-  "Verifies the Ed25519 (and optional BIP-047 Phase 2C ML-DSA-65 hybrid) signature of a vote
-   against voter-pubkey-bytes. Supports N/N-1 rolling verification and optional
-   `{:trusted-mldsa65-pubkeys ...}` pinning.
+  "Verifies the Ed25519 (and optional BIP-047 Phase 2C ML-DSA-65 hybrid) OR Wave 1 v1 `echp1...`
+   ML-DSA-65 epoch `:validator-keys` signature of a vote.
+   Supports N/N-1 rolling verification and optional `{:trusted-mldsa65-pubkeys ...}` / `{:validator-keys ...}`.
    Returns false on any non-string field, malformed hex, or verification error."
   ([vote voter-pubkey-bytes]
    (verify-vote-signature vote voter-pubkey-bytes nil))
@@ -162,18 +162,44 @@
     (when (and (map? vote)
                (string? (:block-hash vote))
                (valid-hex-string? (:voter-signature vote)))
-      (let [pk-bytes (if (string? voter-pubkey-bytes)
-                       (hex->bytes voter-pubkey-bytes)
-                       voter-pubkey-bytes)]
-        (when (bytes? pk-bytes)
+      (let [v-id (:voter vote)
+            kdesc (cond
+                    (and (map? voter-pubkey-bytes) (:alg voter-pubkey-bytes) (:pk-bytes voter-pubkey-bytes))
+                    voter-pubkey-bytes
+
+                    (and (string? v-id) (map? (:validator-keys opts)))
+                    (or (get-in opts [:validator-keys v-id])
+                        (when-let [norm (and (str/starts-with? (str/lower-case v-id) "echp1")
+                                             (:ok? (bech32m/bech32m->principal (str/lower-case v-id)))
+                                             (str/lower-case v-id))]
+                          (get-in opts [:validator-keys norm])))
+
+                    :else nil)]
+        (if kdesc
           (try
             (let [sig-bytes (hex->bytes (:voter-signature vote))
                   msg-bytes (fressian/utf8->bytes (:block-hash vote))
-                  ed-ok? (or (crypto/verify pk-bytes msg-bytes sig-bytes)
-                             (crypto/verify-canonical pk-bytes (:block-hash vote) sig-bytes))]
-              (and ed-ok?
-                   (verify-hybrid-signature-fields vote pk-bytes msg-bytes opts)))
-            (catch #?(:clj Exception :cljs :default) _ false))))))))
+                  dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+                  derived (principal/derive-principal-id :mldsa65 (:pk-bytes kdesc))
+                  ctx-res (principal/wrap-context-bytes :vote msg-bytes)]
+              (and (= :mldsa65 (:alg kdesc))
+                   (:ok? derived)
+                   (:ok? ctx-res)
+                   (or (nil? v-id) (= (:principal-id derived) (str/lower-case (str v-id))))
+                   (true? (:ok? (pqc/mldsa65-verify dsa-prov (:pk-bytes kdesc) (:bytes ctx-res) sig-bytes)))))
+            (catch #?(:clj Exception :cljs :default) _ false))
+          (let [pk-bytes (if (string? voter-pubkey-bytes)
+                           (hex->bytes voter-pubkey-bytes)
+                           voter-pubkey-bytes)]
+            (when (bytes? pk-bytes)
+              (try
+                (let [sig-bytes (hex->bytes (:voter-signature vote))
+                      msg-bytes (fressian/utf8->bytes (:block-hash vote))
+                      ed-ok? (or (crypto/verify pk-bytes msg-bytes sig-bytes)
+                                 (crypto/verify-canonical pk-bytes (:block-hash vote) sig-bytes))]
+                  (and ed-ok?
+                       (verify-hybrid-signature-fields vote pk-bytes msg-bytes opts)))
+                (catch #?(:clj Exception :cljs :default) _ false))))))))))
 
 (defn hash-block
   "Serializes a block to canonical bytes, hashes via SHA-256, and returns a hex string."
@@ -465,10 +491,14 @@
   (int #?(:clj (Math/ceil (/ (* 2.0 n) 3)) :cljs (js/Math.ceil (/ (* 2.0 n) 3)))))
 
 (defn- state-pqc-opts
-  "Extracts optional BIP-047 Phase 2C PQC pinning options from Streamlet state."
+  "Extracts optional BIP-047 Phase 2C PQC pinning and Wave 1 epoch `:validator-keys` from Streamlet state."
   [state]
-  (when-let [tp (:trusted-mldsa65-pubkeys state)]
-    {:trusted-mldsa65-pubkeys tp}))
+  (let [opts (cond-> {}
+               (:trusted-mldsa65-pubkeys state)
+               (assoc :trusted-mldsa65-pubkeys (:trusted-mldsa65-pubkeys state))
+               (:validator-keys state)
+               (assoc :validator-keys (:validator-keys state)))]
+    (when (seq opts) opts)))
 
 (defn accumulate-vote
   "Validates a vote and accumulates it into the block's vote set.
@@ -477,7 +507,10 @@
   [state vote voter-pubkey-bytes n]
   (let [b-hash (when (map? vote) (:block-hash vote))]
     (if (and b-hash (verify-vote-signature vote voter-pubkey-bytes (state-pqc-opts state)))
-      (let [pubkey-hex (bytes->hex voter-pubkey-bytes)
+      (let [pubkey-hex (if (map? voter-pubkey-bytes)
+                         (or (when (string? (:voter vote)) (str/lower-case (str/trim (:voter vote))))
+                             (bytes->hex (:pk-bytes voter-pubkey-bytes)))
+                         (bytes->hex voter-pubkey-bytes))
             v-epoch (or (:epoch vote) (get-in state [:blocks b-hash :epoch]))
             prev-b-hash (when v-epoch (get-in state [:epoch-voters v-epoch pubkey-hex]))]
         (if (and prev-b-hash (not= prev-b-hash b-hash))
@@ -824,7 +857,7 @@
           low (str/lower-case s)]
       (cond
         (str/starts-with? low "echp1")
-        (if (:ok? (bech32m/bech32m->principal low)) low s)
+        (when (:ok? (bech32m/bech32m->principal low)) low)
 
         (and (= 64 (count low)) (re-matches #"[0-9a-f]{64}" low))
         (str spki-ed25519-prefix low)
@@ -1425,8 +1458,9 @@
                                              (= ep (:epoch v))
                                              (valid-hex-string? (:voter-signature v))
                                              (verify-vote-signature v
-                                                                    (or (resolve-peer-pubkey-bytes state vhex)
-                                                                        (hex->bytes vhex))
+                                                                    (or (resolve-validator-key state vhex)
+                                                                        (resolve-peer-pubkey-bytes state vhex)
+                                                                        (when (valid-hex-string? vhex) (hex->bytes vhex)))
                                                                     (state-pqc-opts state)))
                                       (conj acc norm-vhex)
                                       acc)))

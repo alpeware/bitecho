@@ -571,7 +571,7 @@
   [s]
   (when-let [h (normalize-hex s)]
     (cond
-      (str/starts-with? h "echp1") (when (:ok? (bech32m/bech32m->principal h)) h)
+      (str/starts-with? h "echp1") (when (valid-principal-or-spki? h) h)
       (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) h
       (= 64 (count h)) (str ed25519-spki-prefix-hex h)
       :else h)))

@@ -1164,10 +1164,11 @@
     (catch #?(:clj Exception :cljs :default) _ false)))
 
 (defn- normalize-spki-hex
-  "Canonicalizes 64-char raw or 88-char SPKI DER Ed25519 hex to lowercase 88-char SPKI DER hex."
+  "Canonicalizes checksum-verified v1 `echp1...` Principal IDs, 64-char raw, or 88-char SPKI DER Ed25519 hex."
   [s]
   (when-let [h (normalize-hex s)]
     (cond
+      (str/starts-with? h "echp1") (normalize-principal-or-pubkey h)
       (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) h
       (= 64 (count h)) (str ed25519-spki-prefix-hex h)
       :else h)))

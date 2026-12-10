@@ -12,6 +12,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
@@ -234,15 +235,38 @@
     state
     (assoc state :network-uri (state-network-uri state))))
 
-(defn- transfer-validation-opts
+(defn transfer-validation-opts
+  "Builds transfer validation options from `state`, plumbing `:network-uri`, `:strict-network-uri?`,
+   `:rotation-registry` (single-authoritative-account guard), and `:allow-v0?` (governed by `:require-pqc-identity?`)."
   [state]
-  (let [net-uri (state-network-uri state)]
-    {:network-uri net-uri
-     :strict-network-uri? (boolean (or (:strict-network-uri? state)
-                                       (get-in state [:config :strict-network-uri?])
-                                       (= net-uri "mainnet.bitecho.org")
-                                       (= (:network state) :mainnet)
-                                       (= (get-in state [:config :network]) :mainnet)))}))
+  (let [net-uri (state-network-uri state)
+        require-pqc? (boolean (or (:require-pqc-identity? state)
+                                  (get-in state [:config :require-pqc-identity?])))]
+    (cond-> {:network-uri net-uri
+             :strict-network-uri? (boolean (or (:strict-network-uri? state)
+                                               (get-in state [:config :strict-network-uri?])
+                                               (= net-uri "mainnet.bitecho.org")
+                                               (= (:network state) :mainnet)
+                                               (= (get-in state [:config :network]) :mainnet)))
+             :allow-v0? (not require-pqc?)}
+      (:rotation-registry state)
+      (assoc :rotation-registry (:rotation-registry state)))))
+
+(defn apply-principal-rotation
+  "Pure transition applying a §2.4 rotation-continuity record into `(:rotation-registry state)`.
+   Once bound, the retired v0/prior ID is rejected on writes by `account/validate-transfer`."
+  ([state record]
+   (apply-principal-rotation state record (pqc/default-mldsa65-provider)))
+  ([state record dsa-provider]
+   (let [reg (or (:rotation-registry state) (principal/init-rotation-registry))
+         res (principal/apply-rotation-binding reg record dsa-provider)]
+     (if-not (:ok? res)
+       (assoc res :state state)
+       {:ok? true
+        :prev-principal-id (:prev-principal-id res)
+        :new-principal-id (:new-principal-id res)
+        :epoch (:epoch res)
+        :state (assoc state :rotation-registry (:registry res))}))))
 
 (defn foreign-network-replay?
   "Returns true if `item` (an event, message, payload map, or Transfer) carries an explicit
@@ -4559,7 +4583,9 @@
                       (fn [acc p]
                         (let [v-hex (or (:voter p) (when (string? (:voter p)) (:voter p)))
                               sig (or (:voter-signature p) (:signature p))
-                              pub-raw (or (get-in state [:peers-map v-hex])
+                              val-kdesc (streamlet/resolve-validator-key state v-hex)
+                              pub-raw (or val-kdesc
+                                          (get-in state [:peers-map v-hex])
                                           (when (and (string? v-hex)
                                                      (or (= 64 (count v-hex)) (= 88 (count v-hex)))
                                                      (re-matches #"^[0-9a-fA-F]+$" v-hex))
@@ -4570,13 +4596,17 @@
                                    pub-raw
                                    sig
                                    (try
-                                     (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))
+                                     (let [pub-or-desc (if (map? pub-raw)
+                                                         pub-raw
+                                                         (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw))))
                                            vote-map (cond-> (assoc p :block-hash (or (:block-hash p) b-hash))
                                                       (nil? (:voter-signature p))
                                                       (assoc :voter-signature (if (fressian/bytes? sig)
                                                                                 (basalt/bytes->hex sig)
-                                                                                (str sig))))]
-                                       (streamlet/verify-vote-signature vote-map pub-bytes pin-opts))
+                                                                                (str sig))))
+                                           eff-opts (cond-> (or pin-opts {})
+                                                      (:validator-keys state) (assoc :validator-keys (:validator-keys state)))]
+                                       (streamlet/verify-vote-signature vote-map pub-or-desc eff-opts))
                                      (catch #?(:clj Exception :cljs :default) _
                                        false)))
                             (conj acc v-hex)
@@ -5064,6 +5094,11 @@
 
       :else
       (case (:type event)
+        :principal-rotate (let [r (apply-principal-rotation state (:record event)
+                                                            (or (:dsa-provider event) (pqc/default-mldsa65-provider)))]
+                            (if (:ok? r)
+                              {:state (:state r) :commands []}
+                              {:state (:state r) :commands [(:diagnose r)]}))
         :stage-config-pointer (let [r (deploy/stage-config-pointer state (:pointer event))]
                                 {:state (:state r) :commands (:effects r)})
         :genesis-reset (let [r (deploy/execute-balance-preserving-genesis-reset

@@ -19,6 +19,7 @@
             [bitecho.core.subnet-test]
             [bitecho.crypto.principal-test]
             [bitecho.crypto.principal-wave1c-test]
+            [bitecho.crypto.principal-wave1d-test]
             [bitecho.d45-bip018-hardening-and-failover-test]
             [bitecho.d46-bip019-fepoch1-test]
             [bitecho.d47-bip020-delivery-telemetry-test]
@@ -127,6 +128,7 @@
              'bitecho.core.subnet-test
              'bitecho.crypto.principal-test
              'bitecho.crypto.principal-wave1c-test
+             'bitecho.crypto.principal-wave1d-test
              'bitecho.d45-bip018-hardening-and-failover-test
              'bitecho.d46-bip019-fepoch1-test
              'bitecho.d47-bip020-delivery-telemetry-test
