@@ -1629,13 +1629,22 @@
                                 :last_error (:last-error conn)
                                 :dropped (long (or (:dropped conn) 0))
                                 :ignored_stale (long (or (:ignored-stale conn) 0))
-                                :diagnostics_buffered (long diag-count)}
+                                :diagnostics_buffered (long diag-count)
+                                :dtls_version (:dtls-version conn)
+                                :dtls_group (:dtls-group conn)}
                          (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn)))))
          peers-summary (into {} (map (fn [[k c]] [k (summarize c)]) peers))
-         agents-summary (into {} (map (fn [[k c]] [(if (keyword? k) (name k) (str k)) (summarize c)]) agents))]
+         agents-summary (into {} (map (fn [[k c]] [(if (keyword? k) (name k) (str k)) (summarize c)]) agents))
+         all-summaries (concat (vals peers-summary) (vals agents-summary))
+         dtls13-peers (long (count (filter #(= "1.3" (:dtls_version %)) all-summaries)))
+         dtls13-pqc-peers (long (count (filter #(and (= "1.3" (:dtls_version %))
+                                                     (= "X25519MLKEM768" (:dtls_group %)))
+                                               all-summaries)))]
      {:protocol_version current-wire-version
       :conn_dropped total-dropped
       :conn_stale total-stale
+      :dtls13_peers dtls13-peers
+      :dtls13_pqc_peers dtls13-pqc-peers
       :peers peers-summary
       :agents agents-summary})))
 

@@ -26,7 +26,8 @@
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [datachannel.api :as api])
+            [datachannel.api :as api]
+            [datachannel.dtls :as dtls])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
            [java.lang.management BufferPoolMXBean ManagementFactory]
            [java.net InetSocketAddress]
@@ -1441,6 +1442,13 @@
      (execute-mesh-conn-effects! @effects-ref opts)
      (get @agent-conns sender-hex))))
 
+(defn- node-dtls-info
+  "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node."
+  [node]
+  (when-let [eng (some-> node :state-atom deref :dtls/engine)]
+    {:dtls-version (dtls/negotiated-version eng)
+     :dtls-group (dtls/negotiated-group eng)}))
+
 (defn mesh-conn-diagnostics-summary
   "Computes aggregate and per-connection diagnostics for peer and agent connections."
   ([peer-conns-map]
@@ -1452,20 +1460,30 @@
          total-dropped (reduce + 0 (map #(long (or (:dropped %) 0)) all-conns))
          total-stale (reduce + 0 (map #(long (or (:ignored-stale %) 0)) all-conns))
          summarize (fn [conn]
-                     (let [diag-count (count (or (:diagnostics conn) []))]
+                     (let [diag-count (count (or (:diagnostics conn) []))
+                           dtls-info (node-dtls-info (:node conn))]
                        (cond-> {:phase (name (or (:phase conn) :down))
                                 :generation (long (or (:generation conn) 0))
                                 :ok? (boolean (:ok? conn))
                                 :last_error (:last-error conn)
                                 :dropped (long (or (:dropped conn) 0))
                                 :ignored_stale (long (or (:ignored-stale conn) 0))
-                                :diagnostics_buffered (long diag-count)}
+                                :diagnostics_buffered (long diag-count)
+                                :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
+                                :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
                          (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn)))))
          peers-summary (into {} (map (fn [[k c]] [k (summarize c)]) peers))
-         agents-summary (into {} (map (fn [[k c]] [(if (keyword? k) (name k) (str k)) (summarize c)]) agents))]
+         agents-summary (into {} (map (fn [[k c]] [(if (keyword? k) (name k) (str k)) (summarize c)]) agents))
+         all-summaries (concat (vals peers-summary) (vals agents-summary))
+         dtls13-peers (long (count (filter #(= "1.3" (:dtls_version %)) all-summaries)))
+         dtls13-pqc-peers (long (count (filter #(and (= "1.3" (:dtls_version %))
+                                                     (= "X25519MLKEM768" (:dtls_group %)))
+                                               all-summaries)))]
      {:protocol_version current-wire-version
       :conn_dropped total-dropped
       :conn_stale total-stale
+      :dtls13_peers dtls13-peers
+      :dtls13_pqc_peers dtls13-pqc-peers
       :peers peers-summary
       :agents agents-summary})))
 

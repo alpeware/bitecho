@@ -5648,15 +5648,31 @@
                      (= path "/statusz")
                      (let [connected (count (filter (fn [[_ c]] (some? (core-mesh/conn-channel-id c)))
                                                     (when peer-conns @peer-conns)))
+                           enrich-dtls (fn [m]
+                                         (into {}
+                                               (map (fn [[k c]]
+                                                      (let [eng (some-> (:node c) :state-atom deref :dtls/engine)]
+                                                        [k (cond-> c
+                                                             eng (assoc :dtls-version (dtls/negotiated-version eng)
+                                                                        :dtls-group (dtls/negotiated-group eng)))])))
+                                               (or m {})))
                            conn-diag (core-mesh/mesh-conn-diagnostics-summary
-                                      (when peer-conns @peer-conns)
-                                      (when agent-conns @agent-conns))]
+                                      (enrich-dtls (when peer-conns @peer-conns))
+                                      (enrich-dtls (when agent-conns @agent-conns)))]
                        (send-text! res 200 (core-mesh/render-statusz st connected total-peers conn-diag) method))
 
                      (= path "/connz")
-                     (let [conn-diag (core-mesh/mesh-conn-diagnostics-summary
-                                      (when peer-conns @peer-conns)
-                                      (when agent-conns @agent-conns))]
+                     (let [enrich-dtls (fn [m]
+                                         (into {}
+                                               (map (fn [[k c]]
+                                                      (let [eng (some-> (:node c) :state-atom deref :dtls/engine)]
+                                                        [k (cond-> c
+                                                             eng (assoc :dtls-version (dtls/negotiated-version eng)
+                                                                        :dtls-group (dtls/negotiated-group eng)))])))
+                                               (or m {})))
+                           conn-diag (core-mesh/mesh-conn-diagnostics-summary
+                                      (enrich-dtls (when peer-conns @peer-conns))
+                                      (enrich-dtls (when agent-conns @agent-conns)))]
                        (send-text! res 200 (str (pr-str conn-diag) "\n") method))
 
                      (= path "/burnsz")

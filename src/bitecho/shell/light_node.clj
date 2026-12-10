@@ -40,6 +40,7 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.api :as api]
+            [datachannel.dtls :as dtls]
             [datachannel.mdns :as mdns])
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
            [java.io BufferedReader InputStreamReader PrintWriter RandomAccessFile]
@@ -2119,10 +2120,18 @@
      opts))
   (:disco @conn-atom))
 
+(defn- node-dtls-info
+  "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node."
+  [node]
+  (when-let [eng (some-> node :state-atom deref :dtls/engine)]
+    {:dtls-version (dtls/negotiated-version eng)
+     :dtls-group (dtls/negotiated-group eng)}))
+
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
   [conn]
-  (let [diag-count (count (or (:diagnostics conn) []))]
+  (let [diag-count (count (or (:diagnostics conn) []))
+        dtls-info (node-dtls-info (:node conn))]
     (cond-> {:phase (name (or (:phase conn) :down))
              :generation (:generation conn 0)
              :last_error (:last-error conn)
@@ -2132,7 +2141,9 @@
              :validator_id (when-let [vid (:validator-id conn)] (name vid))
              :validator_cursor (:validator-cursor conn 0)
              :failover_count (:failover-count conn 0)
-             :diagnostics_buffered (long diag-count)}
+             :diagnostics_buffered (long diag-count)
+             :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
+             :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
       (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn)))))
 
 (defn record-jvm-runtime-root-telemetry!
