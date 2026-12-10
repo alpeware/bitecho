@@ -130,4 +130,12 @@ if [[ "${SELF_TEST_OUT}" != *'"ok":true'* || "${SELF_TEST_OUT}" != *'"runtime":"
   exit 1
 fi
 
+# BIP-047 Phase 3C.1: Assert DTLS 1.3 node:crypto symbols survived Closure :advanced unmangled
+for sym in setAutoPadding RSA_PSS_SALTLEN_DIGEST; do
+  if ! grep -q "${sym}" "dist/bitecho-full-node.cjs"; then
+    echo "ERROR: Closure :advanced mangled required DTLS 1.3 symbol '${sym}' in dist/bitecho-full-node.cjs!" >&2
+    exit 1
+  fi
+done
+
 echo "=== Bitecho Node.js Full-Node Bundle Verified Successfully ==="

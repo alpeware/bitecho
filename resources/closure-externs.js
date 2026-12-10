@@ -114,6 +114,7 @@ var Cipher = {};
 Cipher.setAAD = function(aad) {};
 Cipher.getAuthTag = function() {};
 Cipher.setAuthTag = function(tag) {};
+Cipher.setAutoPadding = function(autoPadding) {};
 Cipher.update = function(data) {};
 Cipher.final = function() {};
 
@@ -129,7 +130,7 @@ var NodeExterns = {
   authTagLength: 0,
   saltLength: 0,
   padding: 0,
-  constants: { RSA_PKCS1_PSS_PADDING: 0 },
+  constants: { RSA_PKCS1_PSS_PADDING: 0, RSA_PSS_SALTLEN_DIGEST: 0 },
   reuseAddr: true,
   recursive: true,
   mode: 0,

@@ -5626,6 +5626,18 @@
                             (apply-mesh-conn-event! agent-conns @conn-key
                                                     {:type :on-close :generation @node-gen :node agent-node})))})))))))
 
+(defn- enrich-conns-with-dtls
+  "Enriches each connection map in `conns-map` with live negotiated `:dtls-version` and `:dtls-group`
+   from `(:dtls/engine @(:state-atom (:node c)))` at the shell boundary (Rule 2 Sans-IO)."
+  [conns-map]
+  (into {}
+        (map (fn [[k c]]
+               (let [eng (some-> (:node c) :state-atom deref :dtls/engine)]
+                 [k (cond-> c
+                      eng (assoc :dtls-version (dtls/negotiated-version eng)
+                                 :dtls-group (dtls/negotiated-group eng)))])))
+        (or conns-map {})))
+
 (defn- start-validator-http-server!
   "Starts embedded validator HTTP server (`127.0.0.1:8080`) serving `/healthz`, `/statusz`, `/connz`, `/burnsz`, `/accountz`."
   [http-cfg ctx total-peers fallback-state on-ready]
@@ -5648,31 +5660,15 @@
                      (= path "/statusz")
                      (let [connected (count (filter (fn [[_ c]] (some? (core-mesh/conn-channel-id c)))
                                                     (when peer-conns @peer-conns)))
-                           enrich-dtls (fn [m]
-                                         (into {}
-                                               (map (fn [[k c]]
-                                                      (let [eng (some-> (:node c) :state-atom deref :dtls/engine)]
-                                                        [k (cond-> c
-                                                             eng (assoc :dtls-version (dtls/negotiated-version eng)
-                                                                        :dtls-group (dtls/negotiated-group eng)))])))
-                                               (or m {})))
                            conn-diag (core-mesh/mesh-conn-diagnostics-summary
-                                      (enrich-dtls (when peer-conns @peer-conns))
-                                      (enrich-dtls (when agent-conns @agent-conns)))]
+                                      (enrich-conns-with-dtls (when peer-conns @peer-conns))
+                                      (enrich-conns-with-dtls (when agent-conns @agent-conns)))]
                        (send-text! res 200 (core-mesh/render-statusz st connected total-peers conn-diag) method))
 
                      (= path "/connz")
-                     (let [enrich-dtls (fn [m]
-                                         (into {}
-                                               (map (fn [[k c]]
-                                                      (let [eng (some-> (:node c) :state-atom deref :dtls/engine)]
-                                                        [k (cond-> c
-                                                             eng (assoc :dtls-version (dtls/negotiated-version eng)
-                                                                        :dtls-group (dtls/negotiated-group eng)))])))
-                                               (or m {})))
-                           conn-diag (core-mesh/mesh-conn-diagnostics-summary
-                                      (enrich-dtls (when peer-conns @peer-conns))
-                                      (enrich-dtls (when agent-conns @agent-conns)))]
+                     (let [conn-diag (core-mesh/mesh-conn-diagnostics-summary
+                                      (enrich-conns-with-dtls (when peer-conns @peer-conns))
+                                      (enrich-conns-with-dtls (when agent-conns @agent-conns)))]
                        (send-text! res 200 (str (pr-str conn-diag) "\n") method))
 
                      (= path "/burnsz")

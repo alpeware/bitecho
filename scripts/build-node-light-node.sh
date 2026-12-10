@@ -168,4 +168,12 @@ if [[ "${SERVE_OUT}" != *'"mdns_hostname":'* ]]; then
   exit 1
 fi
 
+# BIP-047 Phase 3C.1: Assert DTLS 1.3 node:crypto symbols survived Closure :advanced unmangled
+for sym in setAutoPadding RSA_PSS_SALTLEN_DIGEST; do
+  if ! grep -q "${sym}" "dist/bitecho-light-node.cjs"; then
+    echo "ERROR: Closure :advanced mangled required DTLS 1.3 symbol '${sym}' in dist/bitecho-light-node.cjs!" >&2
+    exit 1
+  fi
+done
+
 echo "=== Bitecho Node.js Light-Node Bundle Verified Successfully ==="
