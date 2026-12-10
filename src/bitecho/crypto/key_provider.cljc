@@ -333,6 +333,34 @@
                                    :principal-id new-pid
                                    :sig-alg "mldsa65"}})))))))))
 
+(defn rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
+  "Pure Sans-IO helper (Axiom `seq 1997` M1 + L3) that deterministically rebuilds
+   and verifies a §2.4 v0 -> ML-DSA-65 rotation bundle from an already-rotated
+   `opened-ks` without generating a new seed or mutating the keystore.
+   Fails closed if `:mldsa65-seed-hex` is absent, corrupt, or mismatches `:principal-id`."
+  ([opened-ks opts]
+   (rebuild-v0-to-mldsa65-rotation-bundle-from-keystore opened-ks opts (pqc/default-mldsa65-provider)))
+  ([opened-ks {:keys [ed25519-pubkey-hex ed25519-privkey-bytes epoch]} dsa-provider]
+   (let [existing (open-keystore-mldsa65 opened-ks dsa-provider)]
+     (cond
+       (not (:ok? existing))
+       existing
+
+       (not (:present? existing))
+       {:ok? false :error :mldsa65-not-present}
+
+       :else
+       (let [seed-bytes (try (fressian/hex->bytes (str (get-in opened-ks [:metadata :mldsa65-seed-hex])))
+                             (catch #?(:clj Exception :cljs :default) _ nil))]
+         (if (or (nil? seed-bytes) (not= 32 (fressian/count-bytes seed-bytes)))
+           {:ok? false :error :invalid-mldsa65-seed}
+           (build-v0-to-mldsa65-rotation-bundle
+            {:ed25519-pubkey-hex ed25519-pubkey-hex
+             :ed25519-privkey-bytes ed25519-privkey-bytes
+             :mldsa65-seed-bytes seed-bytes
+             :epoch epoch}
+            dsa-provider)))))))
+
 ;; =============================================================================
 ;; Pure In-Memory & Locked Providers
 ;; =============================================================================

@@ -3225,13 +3225,46 @@
                  :state st
                  :response (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail "existing-keystore-unlock-failed"}))})
 
-            (and (:ok? existing-mldsa) (:present? existing-mldsa))
+            (and (some? existing-mldsa) (not (:ok? existing-mldsa)))
             (cb {:ok? false
                  :state st
-                 :response {"ok" false
-                            "error" "already-rotated"
-                            "principal_id" (:principal-id existing-mldsa)
-                            "sig_alg" (:sig-alg existing-mldsa)}})
+                 :response (errors/canonical-error->wire (errors/canonical-error :keystore-unlock-failed {:detail (name (or (:error existing-mldsa) :invalid-mldsa65-seed))}))})
+
+            (and (:ok? existing-mldsa) (:present? existing-mldsa))
+            (let [epoch (long (or (get cmd-map "epoch") (:epoch cmd-map) (:epoch st) 0))
+                  rebuilt (kp/rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
+                           existing-open
+                           {:ed25519-pubkey-hex (:pubkey-hex identity)
+                            :ed25519-privkey-bytes (:privkey-bytes identity)
+                            :epoch epoch})]
+              (if-not (:ok? rebuilt)
+                (cb {:ok? false
+                     :state st
+                     :response {"ok" false
+                                "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
+                                "principal_id" (:principal-id existing-mldsa)}})
+                (let [rot-env (light-core/build-principal-rotate-envelope
+                               (:pubkey-hex identity)
+                               (:privkey-bytes identity)
+                               (or (:subnet-id st) "devnet.bitecho.org")
+                               (:record rebuilt))
+                      finish-resubmit! (fn [submitted?]
+                                         (cb {:ok? true
+                                              :state st
+                                              :response {"ok" true
+                                                         "already_rotated" true
+                                                         "resubmitted" true
+                                                         "prev_principal_id" (:prev-principal-id rebuilt)
+                                                         "principal_id" (:principal-id rebuilt)
+                                                         "sig_alg" (:sig-alg rebuilt)
+                                                         "epoch" epoch
+                                                         "mesh_submitted" (boolean submitted?)
+                                                         "keystore_security_tier" "encrypted-keystore-0600"
+                                                         "path" enc-file}}))]
+                  (if (and (string? relay-url) (not (str/blank? relay-url)))
+                    (submit-relay-envelope! relay-url rot-env {:timeout-ms 5000}
+                                            (fn [r] (finish-resubmit! (boolean (and (map? r) (or (true? (:ok r)) (true? (get r "ok"))))))))
+                    (finish-resubmit! false)))))
 
             :else
             (let [epoch (long (or (get cmd-map "epoch") (:epoch cmd-map) (:epoch st) 0))

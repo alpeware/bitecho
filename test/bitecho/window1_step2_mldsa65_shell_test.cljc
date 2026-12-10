@@ -163,3 +163,42 @@
       (is (= :principal-rotate (:type staged-rcpt)))
       (is (pos? (count gossip-cmds)))
       (is (= 1 (count (get-in peer-res [:state :pending-receipts])))))))
+
+(deftest test-idempotent-rotation-resubmit-from-keystore-m1
+  (testing "Axiom seq 1997 M1 + L3: rebuild-v0-to-mldsa65-rotation-bundle-from-keystore deterministically rebuilds a valid rotation record from stored seed and fails closed on corrupt seed"
+    (let [ed-kp (crypto/generate-keypair)
+          ed-pub-hex (fressian/bytes->hex (:public ed-kp))
+          ed-seed (kp/extract-ed25519-seed (:private ed-kp))
+          dsa-seed (crypto/random-bytes 32)
+          prov (pqc/default-mldsa65-provider)
+          orig (kp/build-v0-to-mldsa65-rotation-bundle
+                {:ed25519-pubkey-hex ed-pub-hex
+                 :ed25519-privkey-bytes (:private ed-kp)
+                 :mldsa65-seed-bytes dsa-seed
+                 :epoch 240710}
+                prov)
+          sealed-ks (kp/seal-keystore-edn {:pubkey ed-pub-hex
+                                           :seed-bytes ed-seed
+                                           :passphrase "test-pass"
+                                           :created-ms 1796944000000
+                                           :metadata (:metadata-patch orig)})
+          opened (kp/open-keystore-edn sealed-ks "test-pass")
+          rebuilt (kp/rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
+                   opened
+                   {:ed25519-pubkey-hex ed-pub-hex
+                    :ed25519-privkey-bytes (:private ed-kp)
+                    :epoch 240712}
+                   prov)
+          corrupt-opened (assoc-in opened [:metadata :mldsa65-seed-hex] "deadbeef")
+          corrupt-res (kp/rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
+                       corrupt-opened
+                       {:ed25519-pubkey-hex ed-pub-hex
+                        :ed25519-privkey-bytes (:private ed-kp)
+                        :epoch 240712}
+                       prov)]
+      (is (true? (:ok? rebuilt)))
+      (is (= (:principal-id orig) (:principal-id rebuilt)))
+      (is (= (:prev-principal-id orig) (:prev-principal-id rebuilt)))
+      (is (true? (:ok? (principal/verify-rotation-record (:record rebuilt) prov))))
+      (is (false? (:ok? corrupt-res)))
+      (is (= :invalid-mldsa65-seed (:error corrupt-res))))))
