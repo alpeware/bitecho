@@ -96,7 +96,11 @@
                       :trusted-deploy-authorities (safe-map-get state :trusted-deploy-authorities)
                       :pin-version (safe-map-get state :pin-version)
                       :auto-update-pointer (safe-map-get state :auto-update-pointer)
-                      :keystore-security-tier (or (safe-map-get state :keystore-security-tier) :legacy-file-0600)}))
+                      :keystore-security-tier (or (safe-map-get state :keystore-security-tier) :legacy-file-0600)
+                      :principal-id (safe-map-get state :principal-id)
+                      :sig-alg (safe-map-get state :sig-alg)
+                      :require-pqc-identity? (boolean (safe-map-get state :require-pqc-identity? false))
+                      :require-pqc? (boolean (safe-map-get state :require-pqc? false))}))
         wire (flags/security-flags->wire base-echo)]
     (assoc wire
            "subnet_override" (boolean (get wire "subnet_id_overridden"))

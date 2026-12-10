@@ -17,6 +17,7 @@
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.state-machine :as sm]
+            [bitecho.status.core :as status-core]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -244,4 +245,11 @@
       (is (= "echp1test" (get sf-fresh "principal_id")))
       (is (= "mldsa65" (get sf-fresh "sig_alg")))
       (is (true? (get sf-fresh "require_pqc_identity")))
-      (is (true? (get sf-fresh "require_pqc"))))))
+      (is (true? (get sf-fresh "require_pqc")))
+      ;; Axiom M1: ctl status / /statusz (status-core/render-status) must also echo all 4 flags from state
+      (let [rendered (status-core/render-status st-fresh {:runtime :nodejs})
+            sf-status (get rendered "security_flags")]
+        (is (= "echp1test" (get sf-status "principal_id")))
+        (is (= "mldsa65" (get sf-status "sig_alg")))
+        (is (true? (get sf-status "require_pqc_identity")))
+        (is (true? (get sf-status "require_pqc")))))))
