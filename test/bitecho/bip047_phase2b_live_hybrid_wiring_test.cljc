@@ -86,7 +86,7 @@
                    :pointer/seq seq-num
                    :pointer/target "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                    :pointer/timestamp 1796875000000
-                   :pointer/proof {:type :self}}
+                   :pointer/proof {:proof/type :self}}
          hyb-ptr (data/sign-pointer-hybrid base-ptr prov)
          ver-ok (data/verify-pointer hyb-ptr)
          ;; N+1 legacy verifier ignoring hybrid keys still validates classical Ed25519 :pointer/sig
@@ -156,10 +156,11 @@
 
   (testing "Lumen seq 373 L1: compute-account-id rejects malformed Ed25519 or ML-DSA-65 key lengths"
     (let [ed-kp (crypto/generate-keypair)
+          dsa-kp (pqc/mldsa65-keygen (pqc/default-mldsa65-provider))
           short-bytes (fressian/utf8->bytes "too-short")]
       (is (nil? (pqc/compute-account-id {:sig-alg :hybrid-ed25519-mldsa65
                                          :ed25519-pk short-bytes
-                                         :mldsa65-pk (fressian/byte-array pqc/mldsa65-pk-bytes)}
+                                         :mldsa65-pk (:public-key dsa-kp)}
                                         crypto/sha256)))
       (is (nil? (pqc/compute-account-id {:sig-alg :hybrid-ed25519-mldsa65
                                          :ed25519-pk (:public ed-kp)

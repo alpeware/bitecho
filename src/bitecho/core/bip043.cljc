@@ -13,6 +13,8 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [clojure.set :as set]
             [clojure.string :as str]))
@@ -222,12 +224,40 @@
         existing (vec (or (:sigs manifest) []))]
     (assoc manifest :sigs (conj existing entry))))
 
+(defn sign-repo-manifest-hybrid
+  "BIP-047 Phase 2B: Appends an algorithm-tagged hybrid Ed25519 + ML-DSA-65 signature
+   over `(canonical-repo-manifest-signing-str manifest)` using an `IHybridKeyProvider`."
+  [manifest hybrid-provider]
+  (let [signing-bytes (fressian/utf8->bytes (canonical-repo-manifest-signing-str manifest))
+        hyb-sig (kp/sign-hybrid hybrid-provider signing-bytes)
+        hyb-pk (kp/hybrid-public-key hybrid-provider)
+        _ (when-not (:ok? hyb-sig)
+            (throw (ex-info "Hybrid repo-manifest signing failed" hyb-sig)))
+        entry {:owner-pubkey (str/lower-case (str/trim (str (kp/public-key hybrid-provider))))
+               :sig-alg :hybrid-ed25519-mldsa65
+               :sig (str/lower-case (basalt/bytes->hex (:ed25519-sig hyb-sig)))
+               :mldsa65-sig (str/lower-case (basalt/bytes->hex (:mldsa65-sig hyb-sig)))
+               :mldsa65-pk (str/lower-case (basalt/bytes->hex (:mldsa65-pk hyb-pk)))}
+        existing (vec (or (:sigs manifest) []))]
+    (assoc manifest :sigs (conj existing entry))))
+
 (defn- valid-sig-entry?
   [entry]
   (and (map? entry)
        (some? (normalize-owner-pubkey (:owner-pubkey entry)))
        (string? (:sig entry))
-       (boolean (re-matches #"[0-9a-f]{128}" (:sig entry)))))
+       (boolean (re-matches #"[0-9a-f]{128}" (:sig entry)))
+       (let [alg (:sig-alg entry)]
+         (cond
+           (or (nil? alg) (= :ed25519 alg)) true
+           (= :hybrid-ed25519-mldsa65 alg)
+           (and (string? (:mldsa65-sig entry))
+                (= (* 2 pqc/mldsa65-sig-bytes) (count (:mldsa65-sig entry)))
+                (boolean (re-matches #"[0-9a-f]+" (:mldsa65-sig entry)))
+                (string? (:mldsa65-pk entry))
+                (= (* 2 pqc/mldsa65-pk-bytes) (count (:mldsa65-pk entry)))
+                (boolean (re-matches #"[0-9a-f]+" (:mldsa65-pk entry))))
+           :else false))))
 
 (defn validate-repo-manifest
   "Validates a `repo-manifest` EDN document fail-closed while preserving reserved/unknown keys."
@@ -313,12 +343,31 @@
                                                   :trusted-count (count trusted-set)})
           (let [signing-bytes (fressian/utf8->bytes (canonical-repo-manifest-signing-str manifest))
                 verified-signers
-                (reduce (fn [acc {:keys [owner-pubkey sig]}]
-                          (let [norm-pk (normalize-owner-pubkey owner-pubkey)]
-                            (if (and norm-pk
-                                     (contains? trusted-set norm-pk)
-                                     (not (contains? acc norm-pk))
-                                     (crypto/verify owner-pubkey signing-bytes sig))
+                (reduce (fn [acc {:keys [owner-pubkey sig sig-alg mldsa65-sig mldsa65-pk]}]
+                          (let [norm-pk (normalize-owner-pubkey owner-pubkey)
+                                verified?
+                                (when (and norm-pk
+                                           (contains? trusted-set norm-pk)
+                                           (not (contains? acc norm-pk)))
+                                  (cond
+                                    (or (nil? sig-alg) (= :ed25519 sig-alg))
+                                    (boolean (crypto/verify owner-pubkey signing-bytes sig))
+
+                                    (= :hybrid-ed25519-mldsa65 sig-alg)
+                                    (let [ed-ok? (boolean (crypto/verify owner-pubkey signing-bytes sig))
+                                          dsa-pk-b (try (fressian/hex->bytes mldsa65-pk)
+                                                        (catch #?(:clj Throwable :cljs :default) _ nil))
+                                          dsa-sig-b (try (fressian/hex->bytes mldsa65-sig)
+                                                         (catch #?(:clj Throwable :cljs :default) _ nil))
+                                          dsa-res (when (and ed-ok? dsa-pk-b dsa-sig-b)
+                                                    (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
+                                                                        dsa-pk-b
+                                                                        signing-bytes
+                                                                        dsa-sig-b))]
+                                      (boolean (and ed-ok? (:ok? dsa-res))))
+
+                                    :else false))]
+                            (if verified?
                               (conj acc norm-pk)
                               acc)))
                         #{}

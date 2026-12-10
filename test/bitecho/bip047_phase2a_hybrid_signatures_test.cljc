@@ -20,8 +20,9 @@
             [clojure.test.check.properties :as prop]))
 
 ;; =============================================================================
-;; Deterministic FIPS 204 ML-DSA-65 KAT Constants
-;; (Verified bit-for-bit identical across BouncyCastle 1.87 and @noble/post-quantum 0.8.0)
+;; Cross-Provider Deterministic FIPS 204 ML-DSA-65 Golden Vectors
+;; (Self-generated deterministic seed/msg verified bit-for-bit identical across
+;;  BouncyCastle 1.87 and @noble/post-quantum 0.8.0)
 ;; =============================================================================
 
 (defn- byte->hex2 [n]

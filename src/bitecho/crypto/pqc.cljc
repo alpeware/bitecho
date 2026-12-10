@@ -1330,7 +1330,10 @@
     (and (map? pk-or-map) (= :hybrid-ed25519-mldsa65 (:sig-alg pk-or-map)))
     (let [ed-pk (:ed25519-pk pk-or-map)
           dsa-pk (:mldsa65-pk pk-or-map)]
-      (when (and (fressian/bytes? ed-pk) (fressian/bytes? dsa-pk))
+      (when (and (fressian/bytes? ed-pk)
+                 (contains? #{ed25519-pk-bytes 44} (fressian/count-bytes ed-pk))
+                 (fressian/bytes? dsa-pk)
+                 (= mldsa65-pk-bytes (fressian/count-bytes dsa-pk)))
         (let [domain (fressian/utf8->bytes "bitecho-hybrid-id-v2|")
               buf (concat-bytes (concat-bytes domain ed-pk) dsa-pk)]
           (fressian/bytes->hex (sha256-fn buf)))))
@@ -1441,7 +1444,7 @@
                       (try (fressian/hex->bytes v) (catch #?(:clj Throwable :cljs :default) _ nil))
                       :else nil))]
      (cond
-       (string? sig-entry)
+       (or (string? sig-entry) (fressian/bytes? sig-entry))
        (let [sig-b (as-bytes sig-entry)
              ed-pk (:ed25519-pk pubkey-map)]
          (if (and sig-b ed-pk (try (boolean (ed25519-verify-fn ed-pk msg-bytes sig-b))
@@ -1500,14 +1503,18 @@
      :payload-bytes p
      :total-bytes (+ qc-sigs pk-bytes p)}))
 
+(def ^{:doc "Default SCTP WebRTC DataChannel max-message-size in bytes (matching browser.cljc & clj-datachannel 256 KiB)."}
+  default-sctp-max-message-size 262144)
+
 (defn check-phase2-frame-budget
   "Checks a `phase2-mtu-budget` map against `defense/core.cljc` frame caps
    (`:max-frame-bytes-unanchored` 16 KiB / `:max-frame-bytes-authenticated` 64 KiB)
-   and optional SCTP `:max-message-size`. Fails closed with counted `:diagnose`."
+   and optional SCTP `:max-message-size` (defaults to `default-sctp-max-message-size` 256 KiB).
+   Fails closed with counted `:diagnose`."
   [budget {:keys [max-frame-bytes-unanchored max-frame-bytes-authenticated max-message-size transport-class]
            :or {max-frame-bytes-unanchored 16384
                 max-frame-bytes-authenticated 65536
-                max-message-size 65536
+                max-message-size default-sctp-max-message-size
                 transport-class :authenticated}}]
   (let [total (long (:total-bytes budget 0))
         class-cap (if (= :unanchored transport-class)

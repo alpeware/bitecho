@@ -13,6 +13,8 @@
             [bitecho.core.delta :as delta]
             [bitecho.core.protocol.acme :as acme]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
@@ -1402,13 +1404,69 @@
                    (let [canon (canonical-pointer-map pointer)
                          payload (canonical-pointer-signing-payload canon)
                          auth (:pointer/authority canon)
-                         sig (:pointer/sig pointer)]
-                     (if-not (crypto/verify-canonical auth payload sig)
+                         sig (:pointer/sig pointer)
+                         sig-alg (:pointer/sig-alg pointer)]
+                     (cond
+                       (not (or (nil? sig-alg) (= :ed25519 sig-alg) (= :hybrid-ed25519-mldsa65 sig-alg)))
+                       {:ok? false
+                        :error :unsupported-pointer-sig-alg
+                        :sig-alg sig-alg
+                        :diagnose {:effect :diagnose :reason :unsupported-pointer-sig-alg :sig-alg sig-alg}}
+
+                       (not (crypto/verify-canonical auth payload sig))
                        {:ok? false :error :invalid-pointer-signature}
-                       (let [proof-res (verify-pointer-proof canon acl-res ctx)]
-                         (if-not (:ok? proof-res)
-                           proof-res
-                           {:ok? true :pointer (assoc canon :pointer/sig (normalize-hex sig))}))))))))))))))
+
+                       :else
+                       (let [pqc-ok? (if-not (= :hybrid-ed25519-mldsa65 sig-alg)
+                                       true
+                                       (let [dsa-pk-hex (:pointer/mldsa65-pk pointer)
+                                             dsa-sig-hex (:pointer/mldsa65-sig pointer)
+                                             dsa-pk-b (when (and (string? dsa-pk-hex)
+                                                                 (= (* 2 pqc/mldsa65-pk-bytes) (count dsa-pk-hex)))
+                                                        (try (fressian/hex->bytes dsa-pk-hex)
+                                                             (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                             dsa-sig-b (when (and (string? dsa-sig-hex)
+                                                                  (= (* 2 pqc/mldsa65-sig-bytes) (count dsa-sig-hex)))
+                                                         (try (fressian/hex->bytes dsa-sig-hex)
+                                                              (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                             res (when (and dsa-pk-b dsa-sig-b)
+                                                   (pqc/mldsa65-verify (pqc/default-mldsa65-provider)
+                                                                       dsa-pk-b
+                                                                       (crypto/canonical-signing-bytes payload)
+                                                                       dsa-sig-b))]
+                                         (boolean (:ok? res))))]
+                         (if-not pqc-ok?
+                           {:ok? false
+                            :error :invalid-pointer-pqc-signature
+                            :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
+                           (let [proof-res (verify-pointer-proof canon acl-res ctx)]
+                             (if-not (:ok? proof-res)
+                               proof-res
+                               {:ok? true
+                                :pointer (cond-> (assoc canon :pointer/sig (normalize-hex sig))
+                                           (= :hybrid-ed25519-mldsa65 sig-alg)
+                                           (assoc :pointer/sig-alg :hybrid-ed25519-mldsa65
+                                                  :pointer/mldsa65-sig (normalize-hex (:pointer/mldsa65-sig pointer))
+                                                  :pointer/mldsa65-pk (normalize-hex (:pointer/mldsa65-pk pointer))))}))))))))))))))))
+
+(defn sign-pointer-hybrid
+  "BIP-047 Phase 2B: Signs a Pointer with BOTH Ed25519 (`:pointer/sig`, N+1 compatible with v1
+   verifiers) and ML-DSA-65 (`:pointer/sig-alg :hybrid-ed25519-mldsa65`, `:pointer/mldsa65-sig`,
+   `:pointer/mldsa65-pk`) using an `IHybridKeyProvider`."
+  [pointer hybrid-provider]
+  (let [auth-spki (kp/pubkey-hex->spki-hex (kp/public-key hybrid-provider))
+        canon (canonical-pointer-map (assoc pointer :pointer/authority auth-spki))
+        payload (canonical-pointer-signing-payload canon)
+        payload-bytes (crypto/canonical-signing-bytes payload)
+        hyb-sig (kp/sign-hybrid hybrid-provider payload-bytes)
+        hyb-pk (kp/hybrid-public-key hybrid-provider)
+        _ (when-not (:ok? hyb-sig)
+            (throw (ex-info "Hybrid pointer signing failed" hyb-sig)))]
+    (assoc canon
+           :pointer/sig (str/lower-case (basalt/bytes->hex (:ed25519-sig hyb-sig)))
+           :pointer/sig-alg :hybrid-ed25519-mldsa65
+           :pointer/mldsa65-sig (str/lower-case (basalt/bytes->hex (:mldsa65-sig hyb-sig)))
+           :pointer/mldsa65-pk (str/lower-case (basalt/bytes->hex (:mldsa65-pk hyb-pk))))))
 
 ;; =============================================================================
 ;; 3. Combined Pure Data State (Blobs + Pointers Table)

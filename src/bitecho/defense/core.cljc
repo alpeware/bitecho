@@ -9,6 +9,7 @@
    - Strict 5-step pre-crypto `evaluate-zero-burn-relay-frame` (F1) + hard ceiling on `:max-relay-hops` (Axiom N2)
    - Single-authority generation-tagged `transition-defense-policy` (Rule 4) & unified `defense-status-summary`."
   (:require [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [bitecho.observability.core :as obs]
             [clojure.string :as str]))
@@ -986,3 +987,28 @@
                  :type :diagnose
                  :reason reason
                  :pressure-state tier}]])))))))
+
+;; =============================================================================
+;; BIP-047 Phase 2B: Hybrid BFT QC Frame Budget Gate (Plumbs Defense & SCTP Caps)
+;; =============================================================================
+
+(defn check-hybrid-bft-frame-budget
+  "Evaluates a hybrid Ed25519 + ML-DSA-65 BFT vote/QC frame budget against the active
+   `defense/core.cljc` policy ceilings (`:max-frame-bytes-unanchored` / `:max-frame-bytes-authenticated`)
+   and real `clj-datachannel` SCTP `max-message-size` (`pqc/default-sctp-max-message-size` 262,144 B).
+   Fails closed with counted `:diagnose` (`:pqc-frame-exceeds-budget`)."
+  [policy {:keys [quorum-sigs payload-bytes include-pubkeys? transport-class max-message-size]
+           :or {quorum-sigs 1
+                payload-bytes 0
+                include-pubkeys? false
+                transport-class :authenticated}}]
+  (let [eff-policy (merge default-defense-policy policy)
+        budget (pqc/phase2-mtu-budget {:quorum-sigs quorum-sigs
+                                       :payload-bytes payload-bytes
+                                       :include-pubkeys? include-pubkeys?})]
+    (pqc/check-phase2-frame-budget
+     budget
+     {:max-frame-bytes-unanchored (:max-frame-bytes-unanchored eff-policy 16384)
+      :max-frame-bytes-authenticated (:max-frame-bytes-authenticated eff-policy 65536)
+      :max-message-size (or max-message-size pqc/default-sctp-max-message-size)
+      :transport-class transport-class})))
