@@ -501,16 +501,22 @@
         :else h))))
 
 (defn- extract-capability-path-pk
-  "Extracts `<node-pk>` from `capability/<node-pk>/<cap-id>` or `subnet/<sid>/capability/<node-pk>/<cap-id>`."
+  "Extracts `<node-pk>` from `capability/<node-pk>/<cap-id>` or `subnet/<sid>/capability/<node-pk>/<cap-id>`.
+   Supports multi-segment `<sid>` and `<cap-id>` paths containing `/`."
   [path]
   (when (string? path)
-    (let [parts (str/split path #"/")]
+    (let [parts (str/split path #"/")
+          n (count parts)]
       (cond
-        (and (= 3 (count parts)) (= "capability" (first parts)))
+        (and (>= n 3) (= "capability" (first parts)))
         (second parts)
 
-        (and (>= (count parts) 5) (= "subnet" (first parts)) (= "capability" (nth parts (- (count parts) 3))))
-        (nth parts (- (count parts) 2))
+        (and (>= n 5) (= "subnet" (first parts)))
+        (when-let [cap-idx (some (fn [idx]
+                                   (when (= "capability" (nth parts idx))
+                                     idx))
+                                 (range 2 (- n 2)))]
+          (nth parts (inc cap-idx)))
 
         :else nil))))
 

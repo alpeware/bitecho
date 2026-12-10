@@ -7881,14 +7881,15 @@
                     gossip-env (when (not (boolean (or (get effective-map "local_only")
                                                        (get effective-map "local-only")
                                                        (:local-only effective-map))))
-                                 (build-gossip-envelope eff-pub eff-priv (freeze-payload rep-payload) burn-amt subnet))]
+                                 (build-gossip-envelope eff-pub eff-priv (freeze-payload rep-payload) burn-amt subnet))
+                    committed-burn (if gossip-env burn-amt 0)]
                 {:ok? true
                  :state state
                  :publish-intent {:subnet subnet
                                   :path path
                                   :cid cid
                                   :seq seq-num
-                                  :burn burn-amt
+                                  :burn committed-burn
                                   :blob blob
                                   :pointer ptr
                                   "cid" cid
@@ -7898,12 +7899,15 @@
                  :stdout-events []}))))))))
 
 (defn commit-artifact-put-outcome
-  "BIP-026 S4.2 (B10): Phase 2 of 2-phase fail-closed `artifact-put`.
-   Commits pointer, blob, and burn ONLY when `net-receipt` confirms `>= 1` replica
+  "BIP-026 S4.2 (B10) & MATRIX-V3-08 (#8): Phase 2 of 2-phase fail-closed `artifact-put`.
+   Commits pointer, blob, and committed burn ONLY when `net-receipt` confirms `>= 1` replica
    (or `:ok? true` with confirmed endpoints). On 0 confirmed replicas / upload failure,
-   returns `artifact-replica-quorum-unmet` with ZERO local pointer advance and ZERO burn."
+   returns `artifact-replica-quorum-unmet` with ZERO local pointer advance and ZERO burn.
+   Updates `:spendable` and `:local-accounting :burned-ech` when `burn > 0` without mutating
+   authoritative finalized `:balance` (avoiding double-deduction on validator sync)."
   [state publish-intent net-receipt]
   (let [{:keys [subnet path cid seq blob pointer]} publish-intent
+        burn-amt (long (max 0 (long (or (:burn publish-intent) 0))))
         confirmed (vec (or (:confirmed-replicas net-receipt)
                            (:endpoints net-receipt)
                            (when (:ok? net-receipt) ["relay"])
@@ -7925,12 +7929,14 @@
                     "diagnose" diag}
          :net-envelopes []
          :stdout-events []})
-      ;; Batch 2 (#8): 2-phase HTTP artifact upload emits 0 on-chain debit envelopes,
-      ;; so never deduct phantom local burn (keeps local balance conserved with validator sync).
-      (let [next-state (-> state
-                           (assoc-in [:artifact-blobs cid] blob)
-                           (assoc-in [:artifact-pointers [subnet path]] pointer)
-                           (assoc-in [:artifact-min-seqs [subnet path]] seq))]
+      (let [next-state (cond-> (-> state
+                                   (assoc-in [:artifact-blobs cid] blob)
+                                   (assoc-in [:artifact-pointers [subnet path]] pointer)
+                                   (assoc-in [:artifact-min-seqs [subnet path]] seq))
+                         (pos? burn-amt)
+                         (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt)
+                         (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
+                         (update-in [:account :spendable] #(max 0 (- (long %) burn-amt))))]
         {:ok? true
          :state next-state
          :response {"ok" true
@@ -7940,7 +7946,7 @@
                     "seq" seq
                     "size_bytes" (fressian/count-bytes (:blob/bytes blob))
                     "confirmed_replicas" confirmed
-                    "burn" 0
+                    "burn" burn-amt
                     "blob" blob
                     "pointer" pointer}
          :cache-effects [{:effect :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
@@ -8542,6 +8548,8 @@
            :stdout-events []}))
       (let [ptr (or explicit-ptr
                     (get-in state [:capabilities [subnet path]])
+                    (when (and resolved-auth cap-id)
+                      (get-in state [:capabilities [subnet (str "capability/" resolved-auth "/" cap-id)]]))
                     (when (and cap-id (nil? raw-auth))
                       (some (fn [[[s p] p-ptr]]
                               (when (and (= s subnet)
@@ -8733,14 +8741,17 @@
             resolved-auth (when raw-auth
                             (let [r (resolve-counterparty state raw-auth)]
                               (if (:ok? r) (:pubkey r) raw-auth)))
-            provider (or resolved-auth (:pubkey state))
-            canonical-path (when (and cap-id provider)
+            explicit-path (or (get m "path") (:path m))
+            canonical-path (when (and cap-id resolved-auth)
                              (if (and subnet (not= subnet "global"))
-                               (str "subnet/" subnet "/capability/" provider "/" cap-id)
-                               (str "capability/" provider "/" cap-id)))
-            path (or (get m "path") (:path m) canonical-path)
+                               (str "subnet/" subnet "/capability/" resolved-auth "/" cap-id)
+                               (str "capability/" resolved-auth "/" cap-id)))
+            transport-path (when (and cap-id resolved-auth)
+                             (str "capability/" resolved-auth "/" cap-id))
+            path (or explicit-path canonical-path)
             ptr (or (get m "pointer") (:pointer m)
                     (when path (get-in state [:capabilities [subnet (str path)]]))
+                    (when transport-path (get-in state [:capabilities [subnet transport-path]]))
                     (when (and cap-id (nil? raw-auth))
                       (some (fn [[[s p] p-ptr]]
                               (when (and (= s subnet)
@@ -8750,26 +8761,87 @@
                             (:capabilities state))))
             cid (when (map? ptr) (:pointer/target ptr))
             blob (or (get m "blob") (:blob m)
-                     (when cid (get-in state [:capability-blobs cid])))]
-        (if (or (and ptr blob) (str/blank? (str path)))
+                     (when cid (get-in state [:capability-blobs cid])))
+            cap-prefixes (vec (distinct (remove nil? ["capability/"
+                                                      (when (not= subnet "global")
+                                                        (str "subnet/" subnet "/capability/"))])))]
+        (cond
+          (and ptr blob)
           {:needed? false}
+
+          (and (nil? explicit-path) (nil? raw-auth) (not (str/blank? (str cap-id))))
+          {:needed? true
+           :kind :capability-resolve
+           :subnet subnet
+           :subnets [subnet]
+           :prefixes cap-prefixes
+           :capability-id cap-id
+           :provider nil
+           :local-cid cid}
+
+          (and (nil? explicit-path) (= cap-id "transport") resolved-auth)
+          {:needed? true
+           :kind :capability-resolve
+           :subnet subnet
+           :subnets [subnet]
+           :prefixes cap-prefixes
+           :capability-id cap-id
+           :provider resolved-auth
+           :local-cid cid}
+
+          (str/blank? (str path))
+          {:needed? false}
+
+          :else
           {:needed? true
            :kind :capability
            :subnet subnet
            :path (str path)
+           :fallback-path (when (and (nil? explicit-path) transport-path (not= transport-path (str path)))
+                            transport-path)
            :local-cid cid}))
 
       "capability-list"
-      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+      (let [explicit-sub (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m))
+            subnet (str (or explicit-sub sub-id "global"))
+            subs (if explicit-sub
+                   [(str explicit-sub)]
+                   (vec (distinct (remove str/blank?
+                                          (concat (when sub-id [(str sub-id)])
+                                                  (sort (map str (or (:subscribed-subnets state) []))))))))
             prefix (if (= subnet "global")
                      "capability/"
-                     (str "subnet/" subnet "/capability/"))]
+                     (str "subnet/" subnet "/capability/"))
+            prefixes (vec (distinct (mapcat (fn [s]
+                                              (remove nil? ["capability/"
+                                                            (when (not= s "global")
+                                                              (str "subnet/" s "/capability/"))]))
+                                            subs)))]
         {:needed? true
          :kind :capability-list
          :subnet subnet
-         :prefix prefix})
+         :subnets subs
+         :prefix prefix
+         :prefixes prefixes})
 
       {:needed? false})))
+
+(defn matching-capability-entry?
+  "Pure predicate for `:capability-resolve` HTTP list hydration: matches normalized
+   pointer path by exact `cap-id` or `/<cap-id>` suffix and optional provider pubkey."
+  [norm-ptr cap-id provider]
+  (let [p-path (some-> (:pointer/path norm-ptr) str str/trim (str/replace #"^/+" ""))
+        cap-s (some-> cap-id str str/trim not-empty)
+        prov-s (some-> provider normalize-pubkey-hex not-empty)
+        auth-s (some-> (:pointer/authority norm-ptr) normalize-pubkey-hex not-empty)]
+    (boolean
+     (and (map? norm-ptr)
+          cap-s
+          p-path
+          (or (= p-path cap-s)
+              (str/ends-with? p-path (str "/" cap-s)))
+          (or (nil? prov-s)
+              (= auth-s prov-s))))))
 
 (defn hydrate-fetched-pointer-and-blob
   "D2 (Pure Sans-IO, fail-closed): Verifies an HTTP-fetched pointer (Ed25519 signature,
@@ -8850,12 +8922,13 @@
                                          :blob/media-type "application/fressian"}))
 
                           :capability
-                          (-> state
-                              (assoc-in [:capabilities [p-sub p-path]] ptr)
-                              (assoc-in [:capability-blobs cid]
-                                        {:blob/cid cid
-                                         :blob/bytes blob-bytes
-                                         :blob/media-type "application/x-bitecho-capability"}))
+                          (let [blob-map {:blob/cid cid
+                                          :blob/bytes blob-bytes
+                                          :blob/media-type "application/x-bitecho-capability"}]
+                            (-> state
+                                (assoc-in [:capabilities [p-sub p-path]] ptr)
+                                (assoc-in [:capability-blobs cid] blob-map)
+                                (sync-read-index-capability state p-sub p-path ptr blob-map)))
 
                           :bip
                           (-> state
