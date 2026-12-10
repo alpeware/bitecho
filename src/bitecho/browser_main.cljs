@@ -2917,25 +2917,31 @@
              (clj->js {:ok false :sent false :error "no-open-session"})
              (let [seq-num (inc (or (:seq session) 0))
                    plaintext (fressian/utf8->bytes (str text))
-                   sealed-frame (sealed/seal-message session-keys seq-num plaintext "suite-v1-aes256gcm")
-                   env {:type :sealed-message
-                        :protocol-version 1
-                        :wire-format "fressian-v1"
-                        :sender (fressian/bytes->hex (:public-key (:keypair node)))
-                        :recipient eff-peer
-                        :sealed-frame sealed-frame}
-                   route-res (route-browser-envelope! na env)
-                   delivered? (boolean (or (:mesh-submitted? route-res) (:p2p-direct? route-res)))]
-               (swap! na (fn [st]
-                           (-> st
-                               (assoc-in [:sessions eff-peer :seq] seq-num)
-                               (update :outbox conj env))))
-               (clj->js {:ok (and (some? sealed-frame) delivered?)
-                         :sent (and (some? sealed-frame) delivered?)
-                         :meshSubmitted (boolean (:mesh-submitted? route-res))
-                         :p2pDirect (boolean (:p2p-direct? route-res))
-                         :error (when-not delivered? (:error route-res))
-                         :seq seq-num})))))))))
+                   require-pqc? (boolean (:require-pqc? node))
+                   suite (or (:suite session) sealed/suite-v2-x25519-mlkem768-aes256gcm)]
+               (if (and require-pqc? (not (sealed/hybrid-suite? suite)))
+                 (do
+                   (swap! na update-in [:diagnostics :pqc-suite-required-rejected] (fnil inc 0))
+                   (clj->js {:ok false :sent false :error "pqc-suite-required" :suite suite}))
+                 (let [sealed-frame (sealed/seal-message session-keys seq-num plaintext nil suite {:require-pqc? require-pqc?})
+                       env {:type :sealed-message
+                            :protocol-version 1
+                            :wire-format "fressian-v1"
+                            :sender (fressian/bytes->hex (:public-key (:keypair node)))
+                            :recipient eff-peer
+                            :sealed-frame sealed-frame}
+                       route-res (route-browser-envelope! na env)
+                       delivered? (boolean (or (:mesh-submitted? route-res) (:p2p-direct? route-res)))]
+                   (swap! na (fn [st]
+                               (-> st
+                                   (assoc-in [:sessions eff-peer :seq] seq-num)
+                                   (update :outbox conj env))))
+                   (clj->js {:ok (and (some? sealed-frame) delivered?)
+                             :sent (and (some? sealed-frame) delivered?)
+                             :meshSubmitted (boolean (:mesh-submitted? route-res))
+                             :p2pDirect (boolean (:p2p-direct? route-res))
+                             :error (when-not delivered? (:error route-res))
+                             :seq seq-num})))))))))))
 
 (defn run-subnet-demo
   "Runs the browser-only subnet demo and returns a JavaScript summary object."

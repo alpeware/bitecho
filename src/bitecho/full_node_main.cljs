@@ -7713,6 +7713,27 @@
         (println (str "Ed25519 Pubkey: " pub-hex))
         (println "Pass an output file path (e.g. bitecho gen-keypair <path>) to persist private key securely with 0600 permissions.")))))
 
+(defn parse-window1-pqc-cli-flags
+  "Pure helper extracting Step 3 Ceremony Window 1 PQC flags (`--principal-id`,
+   `--sig-alg`, `--require-pqc-identity`, `--require-pqc`) from full-node CLI `argv`
+   so both `run` and `infra-node` populate `cfg` -> `/statusz` JSON `security_flags`
+   (Axiom `seq 1983` M1)."
+  [argv]
+  (let [v (vec (or argv []))
+        flag-val (fn [flag]
+                   (let [idx (.indexOf v flag)]
+                     (when (and (>= idx 0) (< (inc idx) (count v)))
+                       (nth v (inc idx)))))
+        principal-id (flag-val "--principal-id")
+        sig-alg (flag-val "--sig-alg")
+        require-pqc-identity? (boolean (some #{"--require-pqc-identity"} v))
+        require-pqc? (boolean (some #{"--require-pqc"} v))]
+    (cond-> {}
+      principal-id (assoc :principal-id principal-id)
+      sig-alg (assoc :sig-alg sig-alg)
+      require-pqc-identity? (assoc :require-pqc-identity? true)
+      require-pqc? (assoc :require-pqc? true))))
+
 (defn- parse-infra-cli-config
   [argv]
   (let [second-arg (second argv)
@@ -7730,8 +7751,9 @@
         dns-port (flag-val "--dns-port")
         smtp-port (flag-val "--smtp-port")
         seed-genesis-policy-path (flag-val "--seed-genesis-policy")
-        strict-policy-boot? (boolean (some #{"--strict-policy-boot"} argv))]
-    (cond-> base-cfg
+        strict-policy-boot? (boolean (some #{"--strict-policy-boot"} argv))
+        pqc-flags (parse-window1-pqc-cli-flags argv)]
+    (cond-> (merge base-cfg pqc-flags)
       strict-policy-boot? (assoc :strict-policy-boot? true)
       seed-genesis-policy-path (assoc :seed-genesis-policy-path seed-genesis-policy-path)
       node-id (assoc :node/id (keyword node-id))
@@ -7837,7 +7859,9 @@
                      :commands #js ["run" "infra-node" "print-identity" "print-fingerprint" "validate-config" "gen-keypair" "--check-pointer" "--attest-root" "--self-test" "--version" "--help"]}))
 
       (= first-arg "run")
-      (cmd-run! (second argv) (when cold-rec-cid {:cold-root-recovery-cid cold-rec-cid}))
+      (let [extra (cond-> (parse-window1-pqc-cli-flags argv)
+                    cold-rec-cid (assoc :cold-root-recovery-cid cold-rec-cid))]
+        (cmd-run! (second argv) (when (seq extra) extra)))
 
       (= first-arg "infra-node")
       (let [cfg (cond-> (parse-infra-cli-config argv)

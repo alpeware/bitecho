@@ -156,6 +156,7 @@
          view-size (:basalt-max-view-size cfg)]
      {:node-pubkey node-pubkey
       :config cfg
+      :validator-keys (or (:validator-keys cfg) {})
       :epoch 0
       :epoch-entropy epoch-entropy
       :epoch-burns {}

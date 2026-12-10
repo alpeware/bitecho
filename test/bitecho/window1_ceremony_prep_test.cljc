@@ -12,6 +12,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
+            #?(:cljs [bitecho.full-node-main :as full-node-main])
             [bitecho.light-node.args :as args]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
@@ -156,7 +157,14 @@
           st (sm/init-state pid {:validators [pid]})
           st2 (sm/merge-validator-keys st {pid kdesc})]
       (is (= kdesc (get-in st2 [:validator-keys pid])))
-      (is (= kdesc (get-in st2 [:config :validator-keys pid]))))))
+      (is (= kdesc (get-in st2 [:config :validator-keys pid]))))
+    (testing "sm/init-state seeds top-level :validator-keys from startup :config"
+      (let [prov (pqc/default-mldsa65-provider)
+            dsa (pqc/mldsa65-keygen prov)
+            kdesc {:alg :mldsa65 :pk-bytes (:public-key dsa)}
+            pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa)))
+            st-init (sm/init-state [pid] pid {:basalt-max-view-size 4 :validator-keys {pid kdesc}})]
+        (is (= kdesc (get-in st-init [:validator-keys pid])))))))
 
 ;; =============================================================================
 ;; 5. Phase 4 Prep: Light Node Core :require-pqc? on Sealed DM Paths
@@ -314,3 +322,17 @@
       (is (empty? (get-in recv-res [:state :pending-offers])))
       (is (= 1 (get-in recv-res [:state :diagnostics :pqc-suite-required-rejected])))
       (is (some #(= :pqc-suite-required (:reason %)) (:effects recv-res))))))
+
+#?(:cljs
+   (deftest test-full-node-parse-window1-pqc-cli-flags-m1
+     (testing "Axiom seq 1983 M1: full_node_main/parse-window1-pqc-cli-flags parses all 4 Window 1 flags for run & infra-node"
+       (let [parsed (full-node-main/parse-window1-pqc-cli-flags
+                     ["infra-node" "cfg.edn"
+                      "--principal-id" "echp1validator"
+                      "--sig-alg" "mldsa65"
+                      "--require-pqc-identity"
+                      "--require-pqc"])]
+         (is (= "echp1validator" (:principal-id parsed)))
+         (is (= "mldsa65" (:sig-alg parsed)))
+         (is (true? (:require-pqc-identity? parsed)))
+         (is (true? (:require-pqc? parsed)))))))
