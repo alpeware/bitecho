@@ -4500,12 +4500,12 @@
                         {:trusted-mldsa65-pubkeys tp}))
          hybrid-qc-count (count (filter #(= :hybrid-ed25519-mldsa65 (:sig-alg %)) qc))
          hybrid-proof-count (count (filter #(= :hybrid-ed25519-mldsa65 (:sig-alg %)) proofs))
-         max-hybrid-count (max hybrid-qc-count hybrid-proof-count)
-         budget-ok? (if (pos? max-hybrid-count)
+         total-hybrid-count (+ hybrid-qc-count hybrid-proof-count)
+         budget-ok? (if (pos? total-hybrid-count)
                       (boolean
                        (:ok? (defense/check-hybrid-bft-frame-budget
                               (:defense-policy state)
-                              {:quorum-sigs max-hybrid-count
+                              {:quorum-sigs total-hybrid-count
                                :include-pubkeys? true
                                :transport-class :authenticated
                                :max-message-size (or (:hybrid-bft-max-message-size state)

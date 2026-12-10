@@ -462,13 +462,19 @@
   [n]
   (int #?(:clj (Math/ceil (/ (* 2.0 n) 3)) :cljs (js/Math.ceil (/ (* 2.0 n) 3)))))
 
+(defn- state-pqc-opts
+  "Extracts optional BIP-047 Phase 2C PQC pinning options from Streamlet state."
+  [state]
+  (when-let [tp (:trusted-mldsa65-pubkeys state)]
+    {:trusted-mldsa65-pubkeys tp}))
+
 (defn accumulate-vote
   "Validates a vote and accumulates it into the block's vote set.
    Rejects Byzantine vote equivocations where a validator votes for two distinct blocks in the same epoch.
    If the accumulated valid votes reach the 2n/3 threshold, adds the block to the :notarized-blocks set."
   [state vote voter-pubkey-bytes n]
   (let [b-hash (when (map? vote) (:block-hash vote))]
-    (if (and b-hash (verify-vote-signature vote voter-pubkey-bytes))
+    (if (and b-hash (verify-vote-signature vote voter-pubkey-bytes (state-pqc-opts state)))
       (let [pubkey-hex (bytes->hex voter-pubkey-bytes)
             v-epoch (or (:epoch vote) (get-in state [:blocks b-hash :epoch]))
             prev-b-hash (when v-epoch (get-in state [:epoch-voters v-epoch pubkey-hex]))]
@@ -938,7 +944,7 @@
                (and expected-leader
                     (same-validator-key? proposer expected-leader)
                     proposer-pk
-                    (verify-block-signature block proposer-pk))))))))))
+                    (verify-block-signature block proposer-pk (state-pqc-opts state)))))))))))
 
 (defn- extract-targets
   "Determines target destinations for outgoing network commands.
@@ -1092,7 +1098,7 @@
                                          (map? vote)
                                          (= (:block-hash vote) b-hash))
                                 (when-let [voter-pk (resolve-peer-pubkey-bytes state voter-hex)]
-                                  (verify-vote-signature vote voter-pk))))
+                                  (verify-vote-signature vote voter-pk (state-pqc-opts state)))))
                             votes-map))]
           {:valid? (>= (count verified-votes) threshold)
            :b-hash b-hash
@@ -1360,8 +1366,10 @@
                                              (= b-hash (:block-hash v))
                                              (= ep (:epoch v))
                                              (valid-hex-string? (:voter-signature v))
-                                             (verify-vote-signature v (or (resolve-peer-pubkey-bytes state vhex)
-                                                                          (hex->bytes vhex))))
+                                             (verify-vote-signature v
+                                                                    (or (resolve-peer-pubkey-bytes state vhex)
+                                                                        (hex->bytes vhex))
+                                                                    (state-pqc-opts state)))
                                       (conj acc norm-vhex)
                                       acc)))
                                 #{}
@@ -1545,7 +1553,7 @@
             (not (valid-hex-string? sig))
             (not (integer? epoch))
             (not (pos? epoch))
-            (not (verify-vote-signature vote sender-pk)))
+            (not (verify-vote-signature vote sender-pk (state-pqc-opts state))))
       {:state state :commands []}
       (if (> (long epoch) (+ (long curr-epoch) (long max-delta)))
         (let [{:keys [jump-to-epoch state diagnose]}

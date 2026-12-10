@@ -206,6 +206,69 @@
       (is (false? (sm/verify-checkpoint-qc? state tampered-att-cp)))
       (is (false? (sm/verify-checkpoint-qc? state tampered-vote-cp)))
       ;; Exceeding SCTP frame budget on hybrid QC fails closed via defense/check-hybrid-bft-frame-budget
+      ;; M1 regression: 2 QC attestations + 2 vote proofs = 4 hybrid entries (~21,428 B > 16,000 B cap),
+      ;; whereas max(2,2) = 2 (~10,714 B) would have wrongly passed!
+      (is (false? (sm/verify-checkpoint-qc?
+                   (assoc state :hybrid-bft-max-message-size 16000)
+                   hyb-cp)))
       (is (false? (sm/verify-checkpoint-qc?
                    (assoc state :hybrid-bft-max-message-size 1024)
                    hyb-cp))))))
+
+(deftest pinned-streamlet-live-handlers-anti-downgrade-test
+  (testing "Lumen seq 379 H1: Live Streamlet handlers enforce (:trusted-mldsa65-pubkeys state) against v1 downgrade and CRQC substitution"
+    (let [v1 (make-hybrid-validator)
+          eve (make-hybrid-validator)
+          vals-vec [(:pub-hex v1)]
+          raw-block (streamlet/->Block 1 "genesis" ["tx"] (:pub-hex v1))
+          v1-block (streamlet/sign-block raw-block (get-in v1 [:ed :private]))
+          hyb-block (streamlet/sign-block-hybrid raw-block (:provider v1))
+          b-hash-v1 (streamlet/hash-block v1-block)
+          b-hash-hyb (streamlet/hash-block hyb-block)
+          ;; CRQC substitution on block & vote (valid Ed25519 binding sig for Eve's ML-DSA-65 key)
+          crqc-bind-sig (kp/sign (:provider v1) (pqc/mldsa65-pk-binding-bytes (:raw-pub-hex v1) (:dsa-pk-hex eve)))
+          eve-blk-sig (:mldsa65-sig (kp/sign-hybrid (:provider eve) (streamlet/block-signing-bytes raw-block)))
+          crqc-block (assoc v1-block
+                            :sig-alg :hybrid-ed25519-mldsa65
+                            :mldsa65-pk (:dsa-pk-hex eve)
+                            :mldsa65-sig (basalt/bytes->hex eve-blk-sig)
+                            :mldsa65-pk-sig (basalt/bytes->hex crqc-bind-sig))
+          vote-base {:notarized-blocks #{} :voted-epochs #{} :blocks {}}
+          v1-vote (streamlet/cast-vote (assoc vote-base :keypair (:ed v1)) hyb-block)
+          hyb-vote (streamlet/cast-vote-hybrid vote-base hyb-block (:provider v1))
+          eve-vote-sig (:mldsa65-sig (kp/sign-hybrid (:provider eve) (fressian/utf8->bytes b-hash-hyb)))
+          crqc-vote (assoc v1-vote
+                           :sig-alg :hybrid-ed25519-mldsa65
+                           :mldsa65-pk (:dsa-pk-hex eve)
+                           :mldsa65-sig (basalt/bytes->hex eve-vote-sig)
+                           :mldsa65-pk-sig (basalt/bytes->hex crqc-bind-sig))
+          pinned-state {:epoch 1
+                        :validators vals-vec
+                        :peers-map {(:pub-hex v1) (:pub-bytes v1)}
+                        :blocks {b-hash-hyb hyb-block b-hash-v1 v1-block}
+                        :notarized-blocks #{}
+                        :block-votes {}
+                        :voted-epochs #{}
+                        :trusted-mldsa65-pubkeys {(:pub-hex v1) (:dsa-pk-hex v1)}}]
+      ;; 1. valid-block-proposal? rejects v1 downgrade & CRQC substitution, accepts genuine hybrid
+      (is (false? (streamlet/valid-block-proposal? pinned-state {:block v1-block :sender (:pub-hex v1)})))
+      (is (false? (streamlet/valid-block-proposal? pinned-state {:block crqc-block :sender (:pub-hex v1)})))
+      (is (true? (streamlet/valid-block-proposal? pinned-state {:block hyb-block :sender (:pub-hex v1)})))
+      ;; 2. accumulate-vote rejects v1 downgrade & CRQC substitution, accepts genuine hybrid
+      (let [s-v1 (streamlet/accumulate-vote pinned-state v1-vote (:pub-bytes v1) 1)
+            s-crqc (streamlet/accumulate-vote pinned-state crqc-vote (:pub-bytes v1) 1)
+            s-hyb (streamlet/accumulate-vote pinned-state hyb-vote (:pub-bytes v1) 1)]
+        (is (empty? (get-in s-v1 [:block-votes b-hash-hyb])))
+        (is (empty? (get-in s-crqc [:block-votes b-hash-hyb])))
+        (is (contains? (:notarized-blocks s-hyb) b-hash-hyb)))
+      ;; 3. verify-ancestor-quorum rejects v1 downgrade & CRQC substitution, accepts genuine hybrid
+      (is (false? (:valid? (streamlet/verify-ancestor-quorum pinned-state {:block hyb-block :votes {(:pub-hex v1) v1-vote}}))))
+      (is (false? (:valid? (streamlet/verify-ancestor-quorum pinned-state {:block hyb-block :votes {(:pub-hex v1) crqc-vote}}))))
+      (is (true? (:valid? (streamlet/verify-ancestor-quorum pinned-state {:block hyb-block :votes {(:pub-hex v1) hyb-vote}}))))
+      ;; 4. handle-streamlet-event (:receive-vote) rejects v1 downgrade & CRQC substitution, accepts genuine hybrid
+      (let [ev-v1 (streamlet/handle-streamlet-event pinned-state {:type :receive-vote :sender (:pub-hex v1) :vote v1-vote})
+            ev-crqc (streamlet/handle-streamlet-event pinned-state {:type :receive-vote :sender (:pub-hex v1) :vote crqc-vote})
+            ev-hyb (streamlet/handle-streamlet-event pinned-state {:type :receive-vote :sender (:pub-hex v1) :vote hyb-vote})]
+        (is (empty? (get-in (:state ev-v1) [:block-votes b-hash-hyb])))
+        (is (empty? (get-in (:state ev-crqc) [:block-votes b-hash-hyb])))
+        (is (contains? (get-in (:state ev-hyb) [:notarized-blocks]) b-hash-hyb))))))
