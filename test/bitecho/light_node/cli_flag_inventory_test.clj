@@ -678,4 +678,20 @@
           (is (= 200 (:state-save-warn-ms parsed)))
           (is (= 150 (:ctl-warn-ms parsed)))
           (is (= 400 (:event-loop-lag-warn-ms parsed)))
-          (is (= 220 (:snapshot-encode-warn-ms parsed))))))))
+          (is (= 220 (:snapshot-encode-warn-ms parsed)))))
+
+      (testing "Step 3 Ceremony Window 1 PQC identity & CNDL purge flags"
+        (let [flags (set cli/known-command-flags)
+              parsed (shell/parse-light-node-args
+                      ["serve"
+                       "--principal-id" "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
+                       "--sig-alg" "mldsa65"
+                       "--require-pqc-identity"
+                       "--require-pqc"])]
+          (doseq [f ["--principal-id" "--sig-alg" "--require-pqc-identity" "--require-pqc"]]
+            (is (contains? flags f)))
+          (is (= "echp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m6k5"
+                 (:principal-id parsed)))
+          (is (= "mldsa65" (:sig-alg parsed)))
+          (is (true? (:require-pqc-identity? parsed)))
+          (is (true? (:require-pqc? parsed))))))))

@@ -147,7 +147,31 @@
     :type :string
     :default nil
     :shells light-cli-shells
-    :security-relevant? false}])
+    :security-relevant? false}
+   {:flag "--principal-id"
+    :config-key :principal-id
+    :type :string
+    :default nil
+    :shells all-shells
+    :security-relevant? true}
+   {:flag "--sig-alg"
+    :config-key :sig-alg
+    :type :string
+    :default nil
+    :shells all-shells
+    :security-relevant? true}
+   {:flag "--require-pqc-identity"
+    :config-key :require-pqc-identity?
+    :type :boolean
+    :default false
+    :shells all-shells
+    :security-relevant? true}
+   {:flag "--require-pqc"
+    :config-key :require-pqc?
+    :type :boolean
+    :default false
+    :shells all-shells
+    :security-relevant? true}])
 
 (def security-relevant-flags
   "Filtered vector of all `:security-relevant? true` flag specs."
@@ -314,9 +338,10 @@
 
 (defn build-security-flags-echo
   "Constructs the canonical EDN `:security-flags` echo map required at startup and in
-   `ctl/status` / `/statusz` (BIP-022 §4.1 A.1)."
+   `ctl/status` / `/statusz` (BIP-022 §4.1 A.1 + Step 3 Ceremony Window 1)."
   [{:keys [subnet-id subnet-id-overridden? trusted-dac-anchors trusted-dac-anchors-provenance
-           trusted-deploy-authorities pin-version auto-update-pointer keystore-security-tier]}]
+           trusted-deploy-authorities pin-version auto-update-pointer keystore-security-tier
+           principal-id sig-alg require-pqc-identity? require-pqc?]}]
   (let [dac-set (parse-anchor-list trusted-dac-anchors)
         dep-set (parse-anchor-list trusted-deploy-authorities)
         prov (or trusted-dac-anchors-provenance
@@ -328,7 +353,11 @@
      :trusted-deploy-authorities (if (seq dep-set) (vec (sort dep-set)) :none)
      :pin-version (when (and (string? pin-version) (not (str/blank? pin-version))) pin-version)
      :auto-update-pointer (when (and (string? auto-update-pointer) (not (str/blank? auto-update-pointer))) auto-update-pointer)
-     :keystore-security-tier (or keystore-security-tier :legacy-file-0600)}))
+     :keystore-security-tier (or keystore-security-tier :legacy-file-0600)
+     :principal-id (when (and (string? principal-id) (not (str/blank? principal-id))) principal-id)
+     :sig-alg (when (and (string? sig-alg) (not (str/blank? sig-alg))) sig-alg)
+     :require-pqc-identity? (boolean require-pqc-identity?)
+     :require-pqc? (boolean require-pqc?)}))
 
 (defn security-flags->wire
   "Serializes a `:security-flags` echo map to canonical snake_case JSON/wire keys."
@@ -343,7 +372,11 @@
      "trusted_deploy_authorities" (if (= dep :none) "none" (vec dep))
      "pin_version" (:pin-version echo)
      "auto_update_pointer" (:auto-update-pointer echo)
-     "keystore_security_tier" (name (or (:keystore-security-tier echo) :legacy-file-0600))}))
+     "keystore_security_tier" (name (or (:keystore-security-tier echo) :legacy-file-0600))
+     "principal_id" (:principal-id echo)
+     "sig_alg" (:sig-alg echo)
+     "require_pqc_identity" (boolean (:require-pqc-identity? echo))
+     "require_pqc" (boolean (:require-pqc? echo))}))
 
 (defn format-artifact-get-out-receipt
   "Formats the compact JSON metadata receipt for `artifact-get --out <file>` (BIP-022 §4.1 A.1),

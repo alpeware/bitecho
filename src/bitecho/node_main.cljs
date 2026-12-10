@@ -6772,7 +6772,11 @@
                          (or (:state hyd)
                              loaded-state
                              (light-core/init-light-state identity (cond-> {:bootstrap bootstrap}
-                                                                     (:subnet-id opts) (assoc :subnet-id (:subnet-id opts)))))
+                                                                     (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
+                                                                     (:principal-id opts) (assoc :principal-id (:principal-id opts))
+                                                                     (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
+                                                                     (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+                                                                     (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts))))))
                          identity)
              runtime-atom (make-runtime-atom {:core base-state})
              state-atom (cursor runtime-atom [:core])

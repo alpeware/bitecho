@@ -74,6 +74,9 @@
                                                          {:context :tx
                                                           :allow-v0? (boolean (:allow-v0? opts))})]
                (true? (:ok? ver)))
+             ;; Wave 1D H1 / L4: fail closed on legacy :signature branch when :allow-v0? is false.
+             ;; `apply-transfer` delegates all authorization to `validate-transfer`, so this gate
+             ;; also protects every ledger mutation path under `:require-pqc-identity?`.
              (if (= false (:allow-v0? opts))
                false
                (let [sender-bytes (if (string? sender)

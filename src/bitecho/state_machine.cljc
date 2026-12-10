@@ -252,16 +252,37 @@
       (:rotation-registry state)
       (assoc :rotation-registry (:rotation-registry state)))))
 
+(defn merge-validator-keys
+  "Pure helper merging epoch `:validator-keys` descriptors (`{principal-id -> kdesc}`)
+   into both `[:validator-keys]` and `[:config :validator-keys]` for Streamlet ML-DSA-65
+   vote & checkpoint QC verification (Phase 1 / Wave 1D follow-up)."
+  [state validator-keys]
+  (if (and (map? validator-keys) (seq validator-keys))
+    (let [merged (merge (or (:validator-keys state) {})
+                        (or (get-in state [:config :validator-keys]) {})
+                        validator-keys)]
+      (-> state
+          (assoc :validator-keys merged)
+          (assoc-in [:config :validator-keys] merged)))
+    state))
+
 (defn apply-principal-rotation
   "Pure transition applying a §2.4 rotation-continuity record into `(:rotation-registry state)`.
-   Once bound, the retired v0/prior ID is rejected on writes by `account/validate-transfer`."
+   Once bound, the retired v0/prior ID is rejected on writes by `account/validate-transfer`.
+   On failure, increments `[:diagnostics :principal-rotation-rejected]` and guarantees a
+   non-nil counted `:diagnose` command map (Axiom Wave 1D L3)."
   ([state record]
    (apply-principal-rotation state record (pqc/default-mldsa65-provider)))
   ([state record dsa-provider]
    (let [reg (or (:rotation-registry state) (principal/init-rotation-registry))
          res (principal/apply-rotation-binding reg record dsa-provider)]
      (if-not (:ok? res)
-       (assoc res :state state)
+       (let [reason (or (:error res) :principal-rotation-rejected)
+             diag (merge {:type :diagnose :effect :diagnose :reason reason}
+                         (when (map? (:diagnose res)) (:diagnose res)))]
+         (assoc res
+                :diagnose diag
+                :state (update-in state [:diagnostics :principal-rotation-rejected] (fnil inc 0))))
        {:ok? true
         :prev-principal-id (:prev-principal-id res)
         :new-principal-id (:new-principal-id res)
@@ -2898,6 +2919,7 @@
                                                (assoc-in [:config :validators] new-vals)
                                                (assoc-in [:config :mesh-nodes] new-mesh)
                                                (assoc-in [:config :peers-map] next-peers-map)
+                                               (merge-validator-keys (:validator-keys r))
                                                (update-in [:diagnostics :membership-reconfigured] (fnil inc 0))))
                                          (update s :failed-receipts-count (fnil inc 0)))
 
@@ -4552,6 +4574,8 @@
                   (fn [acc att]
                     (let [v-hex (:validator att)
                           sig (:signature att)
+                          kdesc (or (get-in state [:validator-keys v-hex])
+                                    (get-in state [:config :validator-keys v-hex]))
                           pub-raw (or (get-in state [:peers-map v-hex])
                                       (when (and (string? v-hex)
                                                  (or (= 64 (count v-hex)) (= 88 (count v-hex)))
@@ -4560,16 +4584,21 @@
                       (if (and (string? v-hex)
                                (contains? auth-vals v-hex)
                                (not (contains? acc v-hex))
-                               pub-raw
-                               sig
+                               (or (and kdesc (:principal-proof att))
+                                   (and pub-raw sig))
                                (try
-                                 (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))
-                                       sig-bytes (cond
-                                                   (fressian/bytes? sig) sig
-                                                   (string? sig) (fressian/hex->bytes sig)
-                                                   :else (to-byte-array sig))]
-                                   (and (crypto/verify pub-bytes msg-bytes sig-bytes)
-                                        (streamlet/verify-hybrid-signature-fields att pub-bytes msg-bytes pin-opts)))
+                                 (if (and kdesc (:principal-proof att))
+                                   (true? (:ok? (principal/verify-principal-proof
+                                                 v-hex msg-bytes (:principal-proof att)
+                                                 (or (:dsa-provider pin-opts) (pqc/default-mldsa65-provider))
+                                                 {:context :vote :allow-v0? (not (boolean (:require-pqc-identity? state)))})))
+                                   (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))
+                                         sig-bytes (cond
+                                                     (fressian/bytes? sig) sig
+                                                     (string? sig) (fressian/hex->bytes sig)
+                                                     :else (to-byte-array sig))]
+                                     (and (crypto/verify pub-bytes msg-bytes sig-bytes)
+                                          (streamlet/verify-hybrid-signature-fields att pub-bytes msg-bytes pin-opts))))
                                  (catch #?(:clj Exception :cljs :default) _
                                    false)))
                         (conj acc v-hex)

@@ -4308,7 +4308,12 @@
             base-state (apply-jvm-startup-diagnostics!
                         (or (:state hyd)
                             loaded-state
-                            (light-core/init-light-state identity (cond-> {:bootstrap bootstrap} (:subnet-id opts) (assoc :subnet-id (:subnet-id opts)))))
+                            (light-core/init-light-state identity (cond-> {:bootstrap bootstrap}
+                                                                    (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
+                                                                    (:principal-id opts) (assoc :principal-id (:principal-id opts))
+                                                                    (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
+                                                                    (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+                                                                    (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts))))))
                         identity [])
             state-atom (atom base-state)
             effective-relay-url (light-rt/resolve-effective-relay-url opts bootstrap nil)

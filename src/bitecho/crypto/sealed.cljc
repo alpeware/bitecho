@@ -58,24 +58,44 @@
   "Negotiates a mutual crypto-suite between caller and callee.
    Caller suites are ordered by preference (highest to lowest).
    Selects caller's highest-priority mutually supported suite.
+   When `{:require-pqc? true}` is supplied (Step 3 Ceremony Phase 4 / Q5 §4),
+   only hybrid PQC (`suite-v2-*`) suites are permitted; classical-only matches
+   fail closed with `:error \"pqc-suite-required\"` and a counted `:diagnose` map.
    Returns {:ok? true :selected-suite suite-str} on success,
-   or {:ok? false :error \"no-mutually-supported-crypto-suite\" ...} on failure."
-  [caller-suites callee-suites]
-  (let [callee-set (set (map #(if (keyword? %) (name %) (str %)) (or callee-suites [])))
-        caller-list (map #(if (keyword? %) (name %) (str %)) (or caller-suites []))
-        mutually-supported (filterv (fn [s]
-                                      (and (contains? supported-crypto-suites s)
-                                           (contains? callee-set s)))
-                                    caller-list)]
-    (if-let [selected (first mutually-supported)]
-      {:ok? true
-       :selected-suite selected
-       :mutual-suites mutually-supported}
-      {:ok? false
-       :error "no-mutually-supported-crypto-suite"
-       :caller-suites (vec caller-list)
-       :callee-suites (vec callee-set)
-       :supported-suites (vec supported-crypto-suites)})))
+   or {:ok? false :error ...} on failure."
+  ([caller-suites callee-suites]
+   (negotiate-crypto-suite caller-suites callee-suites nil))
+  ([caller-suites callee-suites opts]
+   (let [require-pqc? (boolean (:require-pqc? opts))
+         callee-set (set (map #(if (keyword? %) (name %) (str %)) (or callee-suites [])))
+         caller-list (map #(if (keyword? %) (name %) (str %)) (or caller-suites []))
+         allowed-suites (if require-pqc?
+                          (into #{} (filter hybrid-suite? supported-crypto-suites))
+                          supported-crypto-suites)
+         mutually-supported (filterv (fn [s]
+                                       (and (contains? allowed-suites s)
+                                            (contains? callee-set s)))
+                                     caller-list)]
+     (if-let [selected (first mutually-supported)]
+       {:ok? true
+        :selected-suite selected
+        :mutual-suites mutually-supported}
+       (if require-pqc?
+         {:ok? false
+          :error "pqc-suite-required"
+          :diagnose {:type :diagnose
+                     :effect :diagnose
+                     :reason :pqc-suite-required
+                     :caller-suites (vec caller-list)
+                     :callee-suites (vec callee-set)}
+          :caller-suites (vec caller-list)
+          :callee-suites (vec callee-set)
+          :supported-suites (vec allowed-suites)}
+         {:ok? false
+          :error "no-mutually-supported-crypto-suite"
+          :caller-suites (vec caller-list)
+          :callee-suites (vec callee-set)
+          :supported-suites (vec supported-crypto-suites)})))))
 
 ;; -----------------------------------------------------------------------------
 ;; Browser Pure-CLJS Fallback Primitives & Helpers (Step 10A)
@@ -973,12 +993,20 @@
 
 (defn seal-message
   "Encrypts and authenticates plaintext using AEAD.
-   Accepts [tx-key seq-num plaintext aad] (defaults to suite-v1-aes256gcm)
-   or [tx-key seq-num plaintext aad suite].
+   Accepts [tx-key seq-num plaintext aad] (defaults to suite-v1-aes256gcm),
+   [tx-key seq-num plaintext aad suite], or
+   [tx-key seq-num plaintext aad suite opts] where `{:require-pqc? true}`
+   fails closed on nil or classical `suite-v1-*` suites (Phase 4 / Q5 §4).
    Returns a map with :seq, :nonce (12 bytes), :ciphertext (including 16-byte tag), and :suite."
-  ([tx-key seq-num plaintext aad suite]
-   (let [k (if (map? tx-key) (or (:tx-key tx-key) tx-key) tx-key)
-         suite-norm (if (keyword? suite) (name suite) (or suite suite-v1-aes256gcm))
+  ([tx-key seq-num plaintext aad suite opts]
+   (let [require-pqc? (boolean (:require-pqc? opts))
+         k (if (map? tx-key) (or (:tx-key tx-key) tx-key) tx-key)
+         raw-suite (when (some? suite) (if (keyword? suite) (name suite) (str suite)))
+         _ (when (and require-pqc? (or (nil? raw-suite) (not (hybrid-suite? raw-suite))))
+             (throw (ex-info (str "PQC hybrid crypto-suite required for sealing: " (or raw-suite "nil"))
+                             {:reason :pqc-suite-required
+                              :suite raw-suite})))
+         suite-norm (or raw-suite suite-v1-aes256gcm)
          nonce (seq->nonce seq-num)
          ct (case suite-norm
               ("suite-v1-aes256gcm" "suite-v2-x25519-mlkem768-aes256gcm") (aes-gcm-seal k nonce plaintext aad)
@@ -988,6 +1016,8 @@
       :nonce nonce
       :ciphertext ct
       :suite suite-norm}))
+  ([tx-key seq-num plaintext aad suite]
+   (seal-message tx-key seq-num plaintext aad suite nil))
   ([tx-key seq-num plaintext aad]
    (if (contains? #{suite-v1-aes256gcm
                     suite-v1-chacha20poly1305
@@ -998,29 +1028,37 @@
                     :suite-v2-x25519-mlkem768-aes256gcm
                     :suite-v2-x25519-mlkem768-chacha20poly1305}
                   aad)
-     (seal-message tx-key seq-num plaintext nil aad)
-     (seal-message tx-key seq-num plaintext aad suite-v1-aes256gcm))))
+     (seal-message tx-key seq-num plaintext nil aad nil)
+     (seal-message tx-key seq-num plaintext aad suite-v1-aes256gcm nil))))
 
 (defn open-message
   "Decrypts and verifies ciphertext using AEAD.
    Supports 4-arity [rx-key seq-num ciphertext aad],
    5-arity [rx-key seq-num ciphertext aad suite-or-opts],
-   and 6-arity [rx-key seq-num ciphertext aad session-suite frame-suite].
+   6-arity [rx-key seq-num ciphertext aad session-suite frame-suite], and
+   7-arity [rx-key seq-num ciphertext aad session-suite frame-suite opts].
+   When `{:require-pqc? true}` is supplied (Phase 4 / Q5 §4), rejects nil or
+   classical `suite-v1-*` suites fail-closed (never falls back to v1).
    Rejects frame if session-suite and frame-suite mismatch (anti-downgrade).
    Returns the decrypted plaintext byte array on success, or nil on failure/tampering."
-  ([rx-key seq-num ciphertext aad session-suite frame-suite]
-   (let [k (if (map? rx-key) (or (:rx-key rx-key) rx-key) rx-key)
+  ([rx-key seq-num ciphertext aad session-suite frame-suite opts]
+   (let [require-pqc? (boolean (:require-pqc? opts))
+         k (if (map? rx-key) (or (:rx-key rx-key) rx-key) rx-key)
          ct (if (map? ciphertext) (or (:ciphertext ciphertext) ciphertext) ciphertext)
          s-norm (when session-suite (if (keyword? session-suite) (name session-suite) (str session-suite)))
-         f-norm (when frame-suite (if (keyword? frame-suite) (name frame-suite) (str frame-suite)))]
+         f-norm (when frame-suite (if (keyword? frame-suite) (name frame-suite) (str frame-suite)))
+         target-suite (or f-norm s-norm)]
      (cond
        ;; Mid-session downgrade / suite mismatch rejection
        (and s-norm f-norm (not= s-norm f-norm))
        nil
 
+       ;; Phase 4 CNDL purge: fail closed when :require-pqc? is enabled
+       (and require-pqc? (or (nil? target-suite) (not (hybrid-suite? target-suite))))
+       nil
+
        :else
-       (let [target-suite (or f-norm s-norm)
-             nonce (seq->nonce seq-num)]
+       (let [nonce (seq->nonce seq-num)]
          (case target-suite
            ("suite-v1-aes256gcm" "suite-v2-x25519-mlkem768-aes256gcm")
            (aes-gcm-open k nonce ct aad)
@@ -1029,19 +1067,22 @@
            (chacha-poly-open k nonce ct aad)
 
            nil
-           ;; No suite specified: try suite-v1-aes256gcm first, fallback to suite-v1-chacha20poly1305
+           ;; No suite specified (only when :require-pqc? is false): try suite-v1-aes256gcm, then chacha20poly1305
            (or (aes-gcm-open k nonce ct aad)
                (chacha-poly-open k nonce ct aad))
 
            nil)))))
+  ([rx-key seq-num ciphertext aad session-suite frame-suite]
+   (open-message rx-key seq-num ciphertext aad session-suite frame-suite nil))
   ([rx-key seq-num ciphertext aad suite-or-opts]
    (if (map? suite-or-opts)
      (open-message rx-key seq-num ciphertext aad
                    (or (:session-suite suite-or-opts) (:expected-suite suite-or-opts))
-                   (or (:frame-suite suite-or-opts) (:suite suite-or-opts)))
-     (open-message rx-key seq-num ciphertext aad suite-or-opts suite-or-opts)))
+                   (or (:frame-suite suite-or-opts) (:suite suite-or-opts))
+                   (select-keys suite-or-opts [:require-pqc?]))
+     (open-message rx-key seq-num ciphertext aad suite-or-opts suite-or-opts nil)))
   ([rx-key seq-num ciphertext aad]
-   (open-message rx-key seq-num ciphertext aad nil nil)))
+   (open-message rx-key seq-num ciphertext aad nil nil nil)))
 
 ;; -----------------------------------------------------------------------------
 ;; Offer Hash Binding & DAC Integrity (SPEC §4)
