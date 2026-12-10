@@ -2843,7 +2843,13 @@
                                                             :revoked-dac-ids (:revoked-dacs state)
                                                             :required-scope "offer"}))
                                    d))
-                    suites (or (:crypto-suites state) sealed/default-crypto-suites)
+                    raw-suites (or (seq (:crypto-suites state)) sealed/default-crypto-suites)
+                    suites (if (true? (:require-pqc? state))
+                             (let [hyb (filterv sealed/hybrid-suite? raw-suites)]
+                               (if (seq hyb)
+                                 hyb
+                                 (filterv sealed/hybrid-suite? sealed/default-crypto-suites)))
+                             (vec raw-suites))
                     hybrid-offered? (boolean (some sealed/hybrid-suite? suites))
                     kem-kp (when hybrid-offered?
                              (if (and offer-nonce privkey-bytes)
@@ -10901,6 +10907,12 @@
                  burn-floor (effective-signaling-burn-floor state)
                  actual-burn (long (or (:burn msg) 0))]
              (cond
+               (and (true? (:require-pqc? state)) (not valid-suite?))
+               {:state (update-in state [:diagnostics :pqc-suite-required-rejected] (fnil inc 0))
+                :effects [{:type :diagnose :effect :diagnose :reason :pqc-suite-required :session-id (:session-id msg)}]
+                :net-envelopes []
+                :stdout-events []}
+
                (and hybrid-selected? (not valid-hybrid-kem?))
                {:state (update-in state [:diagnostics :pqc-offer-kem-invalid] (fnil inc 0))
                 :net-envelopes []

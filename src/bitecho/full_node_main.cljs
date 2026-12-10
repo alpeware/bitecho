@@ -1784,7 +1784,11 @@
                                    :trusted-deploy-authorities deploy-auths
                                    :pin-version pin-ver
                                    :auto-update-pointer auto-upd
-                                   :keystore-security-tier (or (:keystore-security-tier rt) :legacy-file-0600)})))
+                                   :keystore-security-tier (or (:keystore-security-tier rt) :legacy-file-0600)
+                                   :principal-id (or (:principal-id cfg) (:principal-id rt))
+                                   :sig-alg (or (:sig-alg cfg) (:sig-alg rt))
+                                   :require-pqc-identity? (boolean (or (:require-pqc-identity? cfg) (:require-pqc-identity? rt)))
+                                   :require-pqc? (boolean (or (:require-pqc? cfg) (:require-pqc? rt)))})))
               :diagnostics {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
                             :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
                             :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))

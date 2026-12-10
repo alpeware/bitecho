@@ -16,7 +16,7 @@ The remaining four domain modules that still accept classical signatures only ar
 
 | Module Path | Functions / Surfaces | Target Window | Owner | Disposition |
 | --- | --- | --- | --- | --- |
-| `src/bitecho/circles/core.cljc` | Circle membership / governance write verification | Window 2 (Phase 2 prep) | Vector + Lumen | Deferred to Window 2; Window 1 freeze prohibits new DACs/circles. |
+| `src/bitecho/core/circle.cljc` | Circle membership / governance write verification | Window 2 (Phase 2 prep) | Vector + Lumen | Deferred to Window 2; Window 1 freeze prohibits new DACs/circles. |
 | `src/bitecho/circles/vault.cljc` | `0x04` `:multisig-mldsa65` vault custody spends & cold-root recovery | Window 2 (Phase 2) | Vector + Nexus | Deferred to Window 2 Phase 2 custody cutover (`0x04` live `k-of-n` spend out-and-back -> offline seal -> witnessed deletion). |
 | `src/bitecho/core/protocol/faucet.cljc` | Faucet claim authorization & voucher signing | Window 2 (Phase 2 prep) | Vector | Deferred to Window 2; devnet faucet stays on classical/hybrid during Window 1. |
 | `src/bitecho/core/data.cljc` | Data/pointer publication `:principal-proof` signature verification | Window 2 (Phase 2/3 prep) | Vector + Lumen | Deferred to Window 2; `echp1...` identifier acceptance already landed in Wave 1C. |

@@ -253,3 +253,64 @@
         (is (= "mldsa65" (get sf-status "sig_alg")))
         (is (true? (get sf-status "require_pqc_identity")))
         (is (true? (get sf-status "require_pqc")))))))
+
+(defspec ^{:doc "Phase 4 Invariant: hydrate-startup-state refreshes stale persisted classical-only :crypto-suites to sealed/default-crypto-suites."}
+  prop-hydrate-refreshes-stale-persisted-crypto-suites 20
+  (prop/for-all [stale-suites (gen/elements [[sealed/suite-v1-aes256gcm]
+                                             [sealed/suite-v1-chacha20poly1305]
+                                             [sealed/suite-v1-aes256gcm sealed/suite-v1-chacha20poly1305]
+                                             []
+                                             nil])]
+                (let [kp (crypto/generate-keypair)
+                      ident {:pubkey-hex (fressian/bytes->hex (:public kp))}
+                      prior (assoc (light-core/init-light-state ident {:subnet-id "devnet.bitecho.org"})
+                                   :crypto-suites stale-suites)
+                      hyd (light-rt/hydrate-startup-state prior ident {} {:require-pqc? true})
+                      suites (get-in hyd [:state :crypto-suites])]
+                  (and (= sealed/default-crypto-suites suites)
+                       (boolean (some sealed/hybrid-suite? suites))))))
+
+(deftest test-stale-persisted-suites-live-hybrid-offer-and-fail-closed-wire-offer
+  (testing "Hydrated strict node sends hybrid-only offer that roundtrips through handle-wire-payload"
+    (let [kp-a (crypto/generate-keypair)
+          kp-b (crypto/generate-keypair)
+          pub-a (fressian/bytes->hex (:public kp-a))
+          pub-b (fressian/bytes->hex (:public kp-b))
+          stale-a (assoc (light-core/init-light-state {:pubkey-hex pub-a} {:subnet-id "devnet.bitecho.org"})
+                         :crypto-suites [sealed/suite-v1-aes256gcm sealed/suite-v1-chacha20poly1305]
+                         :epoch 240100 :epoch-initialized? true :balance 100000)
+          stale-b (assoc (light-core/init-light-state {:pubkey-hex pub-b} {:subnet-id "devnet.bitecho.org"})
+                         :crypto-suites [sealed/suite-v1-aes256gcm sealed/suite-v1-chacha20poly1305]
+                         :epoch 240100 :epoch-initialized? true :balance 100000)
+          st-a (:state (light-rt/hydrate-startup-state stale-a {:pubkey-hex pub-a} {} {:require-pqc? true}))
+          st-b (:state (light-rt/hydrate-startup-state stale-b {:pubkey-hex pub-b} {} {:require-pqc? true}))
+          offer-res (light-core/handle-command st-a {"cmd" "offer" "to" pub-b} (:private kp-a))
+          gossip-env (second (:net-envelopes offer-res))
+          inner-msg (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
+          wire-bytes (fressian/encode-wire {:type :receive-gossip
+                                            :subnet-id (get-in gossip-env [:event :subnet-id])
+                                            :message (get-in gossip-env [:event :message])})
+          recv-res (light-core/handle-wire-payload st-b wire-bytes (:private kp-b))
+          sid (get-in offer-res [:response "session_id"])]
+      (is (true? (get-in offer-res [:response "ok"])))
+      (is (every? sealed/hybrid-suite? (:crypto-suites inner-msg)))
+      (is (string? (:caller-mlkem-ek inner-msg)))
+      (is (contains? (get-in recv-res [:state :pending-offers]) sid))))
+
+  (testing "Rule 5: handle-wire-offer with :require-pqc? true counts & diagnoses rejected classical-only offer"
+    (let [kp-a (crypto/generate-keypair)
+          kp-b (crypto/generate-keypair)
+          pub-a (fressian/bytes->hex (:public kp-a))
+          pub-b (fressian/bytes->hex (:public kp-b))
+          st-cls (assoc (light-core/init-light-state {:pubkey-hex pub-a} {:subnet-id "devnet.bitecho.org"})
+                        :crypto-suites [sealed/suite-v1-aes256gcm]
+                        :epoch 240100 :epoch-initialized? true :balance 100000)
+          st-strict (assoc (light-core/init-light-state {:pubkey-hex pub-b} {:subnet-id "devnet.bitecho.org" :require-pqc? true})
+                           :epoch 240100 :epoch-initialized? true :balance 100000)
+          offer-res (light-core/handle-command st-cls {"cmd" "offer" "to" pub-b} (:private kp-a))
+          gossip-env (second (:net-envelopes offer-res))
+          inner-msg (fressian/decode-wire (get-in gossip-env [:event :message :payload]))
+          recv-res (light-core/handle-wire-offer st-strict inner-msg (:private kp-b))]
+      (is (empty? (get-in recv-res [:state :pending-offers])))
+      (is (= 1 (get-in recv-res [:state :diagnostics :pqc-suite-required-rejected])))
+      (is (some #(= :pqc-suite-required (:reason %)) (:effects recv-res))))))

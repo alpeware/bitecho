@@ -7,6 +7,7 @@
    `run-auto-sync-tick!`."
   (:require [bitecho.config.flags :as flags]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.crypto.sealed :as sealed]
             [bitecho.errors.core :as errors]
             [bitecho.light-node.core :as light-core]
             [bitecho.sync.core :as sync-core]
@@ -64,7 +65,10 @@
                                 (:principal-id opts) (assoc :principal-id (:principal-id opts))
                                 (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
                                 (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
-                                (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts)))))
+                                (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts)))
+                                true (assoc :crypto-suites (if (seq (:crypto-suites opts))
+                                                             (vec (:crypto-suites opts))
+                                                             sealed/default-crypto-suites))))
                             (light-core/init-light-state
                              identity
                              (cond-> {:bootstrap bootstrap
