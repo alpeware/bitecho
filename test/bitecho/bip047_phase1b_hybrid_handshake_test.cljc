@@ -334,9 +334,24 @@
       (is (= (:caller-mlkem-sig offer-msg)
              (get-in sanitized-bob [:pending-offers sid :caller-mlkem-sig])))
       (is (nil? (get-in sanitized-alice [:sessions sid :ephemeral-kem-dk]))
-          "Secret ML-KEM-768 decapsulation key must NEVER be persisted")
-      ;; Accepting after simulated page refresh succeeds cleanly
-      (let [bob-acc (ln/handle-command sanitized-bob {"cmd" "accept" "session_id" sid} (:priv bob))]
+          "Secret ML-KEM-768 decapsulation key must NEVER be persisted in browser state")
+      (let [[core-sanitized-alice _] (ln/sanitize-core-state-for-persistence (:state offer-res))]
+        (is (nil? (get-in core-sanitized-alice [:sessions sid :ephemeral-kem-dk]))
+            "Secret ML-KEM-768 decapsulation key must NEVER be persisted in core state.fressian / export-state"))
+      ;; Accepting after simulated callee+caller page refresh completes suite-v2 cleanly on BOTH sides
+      (let [bob-acc (ln/handle-command sanitized-bob {"cmd" "accept" "session_id" sid} (:priv bob))
+            accept-msg (extract-gossip-payload (:net-envelopes bob-acc))
+            alice-open (ln/handle-wire-accept sanitized-alice accept-msg (:priv alice))
+            send-res (ln/handle-command (:state alice-open)
+                                        {"cmd" "send" "session_id" sid "text" "post-reload-pqc-ok"}
+                                        (:priv alice))
+            bob-msg (ln/handle-wire-payload (:state bob-acc)
+                                            (extract-gossip-payload (:net-envelopes send-res))
+                                            (:priv bob))]
         (is (true? (get-in bob-acc [:response "ok"])))
         (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm
-               (get-in bob-acc [:state :sessions sid :suite])))))))
+               (get-in bob-acc [:state :sessions sid :suite])))
+        (is (= "open" (get-in alice-open [:state :sessions sid :state])))
+        (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm
+               (get-in alice-open [:state :sessions sid :suite])))
+        (is (= "post-reload-pqc-ok" (get (first (:stdout-events bob-msg)) "text")))))))

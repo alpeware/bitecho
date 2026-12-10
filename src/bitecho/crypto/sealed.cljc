@@ -772,6 +772,20 @@
         seed (hkdf-sha256 subkey salt info 32)]
     (x25519-keypair-from-seed seed)))
 
+(defn derive-offer-mlkem768-keypair
+  "Derives an ML-KEM-768 keypair deterministically for an offer using domain-separated HKDF
+   (mirroring `derive-offer-x25519-keypair` so caller page reloads and state exports never
+   persist `:ephemeral-kem-dk` yet recover it cleanly on `handle-wire-accept`)."
+  [privkey-bytes offer-nonce-hex caller-hex callee-hex]
+  (let [priv-bytes (if (string? privkey-bytes) (fressian/hex->bytes privkey-bytes) privkey-bytes)
+        subkey (hkdf-sha256 priv-bytes nil (fressian/utf8->bytes "bitecho-ed25519-offer-mlkem768-subkey-v2") 32)
+        salt (if (string? offer-nonce-hex) (fressian/hex->bytes offer-nonce-hex) offer-nonce-hex)
+        info (fressian/utf8->bytes (str "bitecho-offer-mlkem768-v2|"
+                                        (str/lower-case (str caller-hex)) "|"
+                                        (str/lower-case (str callee-hex))))
+        seed-64 (hkdf-sha256 subkey salt info 64)]
+    (pqc/mlkem768-keygen-deterministic seed-64)))
+
 ;; -----------------------------------------------------------------------------
 ;; Directional Channel Keys & Nonce Derivation
 ;; -----------------------------------------------------------------------------

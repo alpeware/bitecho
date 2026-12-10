@@ -115,7 +115,7 @@
   [state]
   (let [invalidated (invalidate-stale-p2p-sessions state)
         clean-sessions (into {} (for [[sid s] (:sessions invalidated)]
-                                  (let [cleaned (cond-> (dissoc s :ephemeral-priv :ratchet :pq-secret-key :handshake-state)
+                                  (let [cleaned (cond-> (dissoc s :ephemeral-priv :ephemeral-kem-dk :ratchet :pq-secret-key :handshake-state)
                                                   (not= "offered" (:state s)) (dissoc :offer-nonce))]
                                     [sid cleaned])))
         had-inline? (boolean (or (some #(seq (get invalidated %)) inline-blob-state-keys)
@@ -2823,7 +2823,9 @@
                     suites (or (:crypto-suites state) sealed/default-crypto-suites)
                     hybrid-offered? (boolean (some sealed/hybrid-suite? suites))
                     kem-kp (when hybrid-offered?
-                             (pqc/mlkem768-keygen (pqc/default-mlkem768-provider)))
+                             (if (and offer-nonce privkey-bytes)
+                               (sealed/derive-offer-mlkem768-keypair privkey-bytes offer-nonce caller callee)
+                               (pqc/mlkem768-keygen (pqc/default-mlkem768-provider))))
                     sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) config/default-network-uri))
                     net-uri (resolve-offer-network-uri state)
                     offer-hash (compute-offer-hash (cond-> {:session-id session-id
@@ -10976,7 +10978,12 @@
                                         (:private (sealed/derive-offer-x25519-keypair privkey-bytes (:offer-nonce session) (:caller msg) (:callee msg)))))
                          keys-res (if hybrid-effective?
                                     (let [ct-bytes (try (basalt/hex->bytes callee-mlkem-ct) (catch #?(:clj Exception :cljs :default) _ nil))
-                                          kem-dk (:ephemeral-kem-dk session)
+                                          kem-dk (or (:ephemeral-kem-dk session)
+                                                     (when (and (:offer-nonce session) privkey-bytes)
+                                                       (:private-key (sealed/derive-offer-mlkem768-keypair privkey-bytes
+                                                                                                           (:offer-nonce session)
+                                                                                                           (:caller msg)
+                                                                                                           (:callee msg)))))
                                           dec-res (when (and ct-bytes kem-dk)
                                                     (pqc/mlkem768-decapsulate (pqc/default-mlkem768-provider) kem-dk ct-bytes))]
                                       (if (and callee-eph eph-priv (:ok? dec-res))

@@ -709,11 +709,21 @@
 
 (defn default-mlkem768-provider
   "Returns the active runtime's default `IPqcKem` provider:
-   - JVM (`:clj`): native JDK 25+ JCA when available, else BouncyCastle JDK 21 fallback.
+   - JVM (`:clj`): native JDK 25+ JCA when available (with automatic BouncyCastle dispatch
+     for raw 2,400-byte deterministic decapsulation keys), else BouncyCastle JDK 21 fallback.
    - CLJS (`:cljs`): vendored `@noble/post-quantum` ML-KEM-768."
   []
   #?(:clj (if (jdk-mlkem768-available?)
-            (make-jdk-mlkem768-provider)
+            (let [jdk (make-jdk-mlkem768-provider)
+                  bc (make-bc-mlkem768-provider)]
+              (reify IPqcKem
+                (mlkem768-keygen [_] (mlkem768-keygen jdk))
+                (mlkem768-encapsulate [_ ek-bytes] (mlkem768-encapsulate jdk ek-bytes))
+                (mlkem768-decapsulate [_ dk-key ct-bytes]
+                  (if (and (fressian/bytes? dk-key)
+                           (= mlkem768-dk-bytes (fressian/count-bytes dk-key)))
+                    (mlkem768-decapsulate bc dk-key ct-bytes)
+                    (mlkem768-decapsulate jdk dk-key ct-bytes)))))
             (make-bc-mlkem768-provider))
      :cljs (make-noble-mlkem768-provider)))
 
