@@ -25,23 +25,23 @@
 (def ^{:doc "ChaCha20-Poly1305 AEAD crypto suite identifier."}
   suite-v1-chacha20poly1305 "suite-v1-chacha20poly1305")
 
-(def ^{:doc "BIP-047 Phase 1 hybrid X25519 + ML-KEM-768 + AES-256-GCM crypto suite identifier."}
+(def ^{:doc "BIP-047 Phase 1A/1B hybrid X25519 + ML-KEM-768 + AES-256-GCM crypto suite identifier."}
   suite-v2-x25519-mlkem768-aes256gcm "suite-v2-x25519-mlkem768-aes256gcm")
 
-(def ^{:doc "BIP-047 Phase 1 hybrid X25519 + ML-KEM-768 + ChaCha20-Poly1305 crypto suite identifier."}
+(def ^{:doc "BIP-047 Phase 1A/1B hybrid X25519 + ML-KEM-768 + ChaCha20-Poly1305 crypto suite identifier."}
   suite-v2-x25519-mlkem768-chacha20poly1305 "suite-v2-x25519-mlkem768-chacha20poly1305")
 
-(def ^{:doc "Default list of advertised classical crypto-suites in priority order (N+1 compatible)."}
-  default-crypto-suites [suite-v1-aes256gcm suite-v1-chacha20poly1305])
-
-(def ^{:doc "BIP-047 Phase 1 hybrid-preferred suite list (hybrid v2 ahead of classical v1 fallback)."}
+(def ^{:doc "BIP-047 Phase 1B hybrid-preferred suite list (hybrid v2 ahead of classical v1 fallback)."}
   hybrid-default-crypto-suites
   [suite-v2-x25519-mlkem768-aes256gcm
    suite-v2-x25519-mlkem768-chacha20poly1305
    suite-v1-aes256gcm
    suite-v1-chacha20poly1305])
 
-(def ^{:doc "Set of supported crypto-suite identifiers (classical v1 + BIP-047 Phase 1 hybrid v2)."}
+(def ^{:doc "Default list of advertised crypto-suites in priority order (BIP-047 Phase 1B: hybrid v2 preferred, classical v1 N+1 fallback)."}
+  default-crypto-suites hybrid-default-crypto-suites)
+
+(def ^{:doc "Set of supported crypto-suite identifiers (classical v1 + BIP-047 Phase 1A/1B hybrid v2)."}
   supported-crypto-suites
   #{suite-v1-aes256gcm
     suite-v1-chacha20poly1305

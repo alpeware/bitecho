@@ -165,7 +165,7 @@
       (is (= 3 (:nodes-count res)))
       (is (= "browser-subnet-v1" (:demo res)))
       (is (= "fressian-v1" (:wire-format res)))
-      (is (= "suite-v1-aes256gcm" (:crypto-suite res)))
+      (is (= "suite-v2-x25519-mlkem768-aes256gcm" (:crypto-suite res)))
       (is (true? (:autonomous-off? res)))
       (is (= 2 (:messages-exchanged res)))
       (is (= 2000 (:total-burned-ech res)))

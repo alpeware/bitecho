@@ -63,8 +63,10 @@
 (defn- extract-gossip-payload
   [envelopes]
   (some (fn [env]
-          (when (= :receive-gossip (:type env))
-            (fressian/decode (:payload env))))
+          (when-let [raw (or (get-in env [:event :message :payload])
+                             (get-in env [:message :payload])
+                             (:payload env))]
+            (fressian/decode-wire raw)))
         envelopes))
 
 ;; =============================================================================
@@ -157,7 +159,7 @@
   prop-live-hybrid-v2-offer-accept-roundtrip
   10
   (prop/for-all
-   [msg-text gen/string-ascii]
+   [msg-text (gen/not-empty gen/string-ascii)]
    (let [alice (make-test-node {})
          bob (make-test-node {})
          ;; Alice sends offer (hybrid default suites)
@@ -180,7 +182,7 @@
                                      {"cmd" "send" "session_id" sid "text" msg-text}
                                      (:priv alice))
          sealed-msg (extract-gossip-payload (:net-envelopes send-res))
-         bob-msg (ln/handle-wire-message (:state bob-acc) sealed-msg)]
+         bob-msg (ln/handle-wire-payload (:state bob-acc) sealed-msg (:priv bob))]
      (and (true? (get-in offer-res [:response "ok"]))
           (string? (:caller-mlkem-ek offer-msg))
           (= (* 2 pqc/mlkem768-ek-bytes) (count (:caller-mlkem-ek offer-msg)))
@@ -217,7 +219,7 @@
           send-res (ln/handle-command (:state alice-open)
                                       {"cmd" "send" "session_id" sid "text" "hello-v1-peer"}
                                       (:priv alice))
-          bob-msg (ln/handle-wire-message (:state bob-acc) (extract-gossip-payload (:net-envelopes send-res)))]
+          bob-msg (ln/handle-wire-payload (:state bob-acc) (extract-gossip-payload (:net-envelopes send-res)) (:priv bob-v1))]
       (is (= sealed/suite-v1-aes256gcm (get-in alice-open [:state :sessions sid :suite])))
       (is (= sealed/suite-v1-aes256gcm (get-in bob-acc [:state :sessions sid :suite])))
       (is (nil? (:callee-mlkem-ct accept-msg)))
@@ -240,7 +242,7 @@
           send-res (ln/handle-command (:state alice-open)
                                       {"cmd" "send" "session_id" sid "text" "hello-v2-peer"}
                                       (:priv alice-v1))
-          bob-msg (ln/handle-wire-message (:state bob-acc) (extract-gossip-payload (:net-envelopes send-res)))]
+          bob-msg (ln/handle-wire-payload (:state bob-acc) (extract-gossip-payload (:net-envelopes send-res)) (:priv bob-v2))]
       (is (nil? (:caller-mlkem-ek offer-msg)))
       (is (nil? (:callee-mlkem-ct accept-msg)))
       (is (= sealed/suite-v1-aes256gcm (get-in alice-open [:state :sessions sid :suite])))

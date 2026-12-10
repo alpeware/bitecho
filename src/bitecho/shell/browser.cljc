@@ -1830,7 +1830,7 @@
    bitecho.light-node.core state machines across 3 browser nodes (Alice, Bob, Carol):
    - 3 browser nodes (browser-alice, browser-bob, browser-carol) with real Ed25519 identities
    - fressian-v1 wire format (encode-wire / decode-wire)
-   - suite-v1-aes256gcm negotiated encryption on all sessions
+   - suite-v2-x25519-mlkem768-aes256gcm negotiated hybrid PQC encryption on all sessions
    - Autonomous OFF (:autonomous? false) requiring explicit human-anchor/callee approval
    - E2E AES-256-GCM sealed messages with signed SACK acknowledgments
    - Local burn accounting (:burned-ech) computed by light-node.core
@@ -1923,7 +1923,7 @@
         total-burned (+ alice-burned bob-burned carol-burned)]
 
     {:ok? (and held-pending?
-               (= selected-suite "suite-v1-aes256gcm")
+               (= selected-suite "suite-v2-x25519-mlkem768-aes256gcm")
                (= 2 (count bob-inbox))
                (= msg1-text (:text (first bob-inbox)))
                (= msg2-text (:text (second bob-inbox)))

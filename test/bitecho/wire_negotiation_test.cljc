@@ -354,7 +354,7 @@
       ;; Legitimate offer is accepted into pending-offers
       (let [ok-res (light-node/handle-wire-payload callee-state msg (:private kp-callee))]
         (is (contains? (:pending-offers (:state ok-res)) sid))
-        (is (= "suite-v1-aes256gcm" (get-in (:state ok-res) [:pending-offers sid :selected-suite]))))
+        (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm (get-in (:state ok-res) [:pending-offers sid :selected-suite]))))
 
       ;; Downgrade 1: Attacker strips :crypto-suites from wire message
       (let [stripped-msg (dissoc msg :crypto-suites)
@@ -375,10 +375,10 @@
             accept-msg (or (fressian/decode-wire (get-in accept-env [:event :message :payload]))
                            (fressian/decode-wire (get-in accept-env [:message :payload])))
             caller-offered-state (:state offer-res)]
-        ;; Legitimate accept opens caller session with suite-v1-aes256gcm
+        ;; Legitimate accept opens caller session with default hybrid suite-v2-x25519-mlkem768-aes256gcm
         (let [caller-open (light-node/handle-wire-payload caller-offered-state accept-msg (:private kp-caller))]
           (is (= "open" (get-in (:state caller-open) [:sessions sid :state])))
-          (is (= "suite-v1-aes256gcm" (get-in (:state caller-open) [:sessions sid :suite]))))
+          (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm (get-in (:state caller-open) [:sessions sid :suite]))))
         ;; Stripping :selected-suite from channel-accept is rejected
         (let [stripped-accept (dissoc accept-msg :selected-suite)
               bad-open-1 (light-node/handle-wire-payload caller-offered-state stripped-accept (:private kp-caller))]
@@ -429,11 +429,11 @@
             ack-msg (or (fressian/decode-wire (get-in ack-env [:event :message :payload]))
                         (fressian/decode-wire (get-in ack-env [:message :payload])))
             caller-outbound-state (:state rend-res)]
-        ;; Legitimate ack establishes caller session with suite-v1-aes256gcm
+        ;; Legitimate ack establishes caller session with default hybrid suite-v2-x25519-mlkem768-aes256gcm
         (let [caller-est (light-node/handle-wire-payload caller-outbound-state ack-msg (:private kp-caller))
               sid (get-in caller-outbound-state [:outbound-rendezvous oh :session-id])]
           (is (= "open" (get-in (:state caller-est) [:sessions sid :state])))
-          (is (= "suite-v1-aes256gcm" (get-in (:state caller-est) [:sessions sid :suite]))))
+          (is (= sealed/suite-v2-x25519-mlkem768-aes256gcm (get-in (:state caller-est) [:sessions sid :suite]))))
         ;; Stripping :selected-suite from rendezvous-ack-voucher is rejected
         (let [stripped-ack (dissoc ack-msg :selected-suite)
               bad-est-1 (light-node/handle-wire-payload caller-outbound-state stripped-ack (:private kp-caller))]

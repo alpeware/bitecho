@@ -1,12 +1,19 @@
 (ns bitecho.crypto.pqc
-  "BIP-047 Phase 1: Pure Sans-IO Post-Quantum Cryptography (PQC) protocol seam,
+  "BIP-047 Phase 1A/1B: Pure Sans-IO Post-Quantum Cryptography (PQC) protocol seam,
    crypto-suite registry, hybrid X25519 + ML-KEM-768 HKDF-SHA256 combiner,
-   additive envelope `:suite-id` plumbing, and native JDK 25+ FIPS 203 ML-KEM-768 provider
+   additive envelope `:suite-id` plumbing, and cross-runtime FIPS 203 ML-KEM-768 providers
+   (JDK 25+ native JCA, BouncyCastle JDK 21 fallback, and @noble/post-quantum CLJS bridge)
    (Rules 1, 2, 5)."
   (:require [bitecho.fressian :as fressian]
-            [clojure.string :as str])
-  #?(:clj (:import [java.security KeyFactory KeyPairGenerator PublicKey PrivateKey]
-                   [java.security.spec X509EncodedKeySpec])))
+            [clojure.string :as str]
+            #?(:cljs [bitecho.crypto.noble-mlkem768]))
+  #?(:clj (:import [java.security KeyFactory KeyPairGenerator PrivateKey PublicKey SecureRandom]
+                   [java.security.spec PKCS8EncodedKeySpec X509EncodedKeySpec]
+                   [java.util Arrays]
+                   [org.bouncycastle.crypto.generators MLKEMKeyPairGenerator]
+                   [org.bouncycastle.crypto.kems MLKEMExtractor MLKEMGenerator]
+                   [org.bouncycastle.crypto.params MLKEMKeyGenerationParameters MLKEMParameters MLKEMPrivateKeyParameters MLKEMPublicKeyParameters]
+                   [org.bouncycastle.util.test FixedSecureRandom])))
 
 ;; =============================================================================
 ;; 1. FIPS 203 (ML-KEM-768) & FIPS 204 (ML-DSA-65) Size Constants
@@ -14,6 +21,9 @@
 
 (def ^{:doc "FIPS 203 ML-KEM-768 raw encapsulation key length in bytes."}
   mlkem768-ek-bytes 1184)
+
+(def ^{:doc "FIPS 203 ML-KEM-768 raw decapsulation key length in bytes."}
+  mlkem768-dk-bytes 2400)
 
 (def ^{:doc "X.509 SPKI-encoded ML-KEM-768 public key length in bytes (22-byte header + 1184-byte raw key)."}
   mlkem768-spki-ek-bytes 1206)
@@ -33,11 +43,11 @@
 (def ^{:doc "FIPS 204 ML-DSA-65 signature length in bytes (Phase 2)."}
   mldsa65-sig-bytes 3309)
 
-(def ^{:doc "HKDF-SHA256 domain separation info string for BIP-047 Phase 1 hybrid combiner."}
+(def ^{:doc "HKDF-SHA256 domain separation info string for BIP-047 Phase 1A/1B hybrid combiner."}
   hybrid-v2-hkdf-info "bitecho-hybrid-x25519-mlkem768-v2")
 
 #?(:clj
-   (def ^:private ^bytes mlkem768-spki-header
+   (def ^:private mlkem768-spki-header
      "Standard 22-byte X.509 SubjectPublicKeyInfo ASN.1 DER prefix for OID 2.16.840.1.101.3.4.4.2 (id-alg-ml-kem-768)."
      (fressian/hex->bytes "308204b2300b0609608648016503040402038204a100")))
 
@@ -100,7 +110,7 @@
     :version 2}})
 
 (def signature-suite-registry
-  "Canonical registry of identity & envelope signature suites (BIP-047 Phase 1–2)."
+  "Canonical registry of identity & envelope signature suites (BIP-047 Phase 1A/1B–2)."
   {:ed25519
    {:id :ed25519
     :pqc? false
@@ -207,7 +217,7 @@
            :defaulted? false})))))
 
 ;; =============================================================================
-;; 5. Pure Hybrid X25519 + ML-KEM-768 Combiner (BIP-047 §4 Phase 1)
+;; 5. Pure Hybrid X25519 + ML-KEM-768 Combiner (BIP-047 §4 Phase 1A/1B)
 ;; =============================================================================
 
 (defn- all-zero-bytes?
@@ -302,6 +312,22 @@
      :cljs false))
 
 #?(:clj
+   (defn spki->raw-mlkem768-ek
+     "Extracts the raw 1,184-byte FIPS 203 ML-KEM-768 encapsulation key from either
+      a raw 1,184-byte key or a 1,206-byte X.509 SPKI-wrapped key. Returns nil if invalid."
+     [^bytes ek-bytes]
+     (when (fressian/bytes? ek-bytes)
+       (let [n (alength ek-bytes)
+             ^bytes hdr mlkem768-spki-header
+             hdr-len (alength hdr)]
+         (cond
+           (= n mlkem768-ek-bytes) ek-bytes
+           (and (= n mlkem768-spki-ek-bytes)
+                (Arrays/equals (Arrays/copyOfRange ek-bytes (int 0) (int hdr-len)) hdr))
+           (Arrays/copyOfRange ek-bytes (int hdr-len) (int n))
+           :else nil)))))
+
+#?(:clj
    (defn- decode-mlkem768-public-key
      ^PublicKey [^bytes ek-bytes]
      (let [n (alength ek-bytes)
@@ -312,6 +338,16 @@
        (when spki-bytes
          (let [kf (KeyFactory/getInstance "ML-KEM-768")]
            (.generatePublic kf (X509EncodedKeySpec. spki-bytes)))))))
+
+#?(:clj
+   (defn- decode-mlkem768-private-key
+     ^PrivateKey [dk-key]
+     (cond
+       (instance? PrivateKey dk-key) dk-key
+       (fressian/bytes? dk-key)
+       (let [kf (KeyFactory/getInstance "ML-KEM-768")]
+         (.generatePrivate kf (PKCS8EncodedKeySpec. ^bytes dk-key)))
+       :else nil)))
 
 #?(:clj
    (defn- invoke-jca-kem-encapsulate
@@ -359,10 +395,15 @@
              (let [kpg (KeyPairGenerator/getInstance "ML-KEM-768")
                    kp (.generateKeyPair kpg)
                    pub (.getPublic kp)
-                   priv (.getPrivate kp)]
-               {:ok? true
-                :public-key (.getEncoded pub)
-                :private-key priv})
+                   priv (.getPrivate kp)
+                   raw-ek (spki->raw-mlkem768-ek (.getEncoded pub))]
+               (if raw-ek
+                 {:ok? true
+                  :public-key raw-ek
+                  :private-key (.getEncoded priv)}
+                 {:ok? false
+                  :error :pqc-kem-keygen-failed
+                  :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}}))
              (catch Throwable t
                {:ok? false
                 :error :pqc-kem-keygen-failed
@@ -419,14 +460,15 @@
                        :actual-bytes (when (fressian/bytes? ct-bytes)
                                        (fressian/count-bytes ct-bytes))}}
 
-           (not (instance? PrivateKey dk-key))
+           (not (or (instance? PrivateKey dk-key) (fressian/bytes? dk-key)))
            {:ok? false
             :error :pqc-kem-invalid-key
             :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}
 
            :else
            (try
-             (let [{:keys [shared-secret]} (invoke-jca-kem-decapsulate dk-key ct-bytes)]
+             (let [priv-obj (decode-mlkem768-private-key dk-key)
+                   {:keys [shared-secret]} (invoke-jca-kem-decapsulate priv-obj ct-bytes)]
                {:ok? true
                 :shared-secret shared-secret})
              (catch Throwable t
@@ -448,3 +490,313 @@
          {:ok? false
           :error :pqc-provider-unavailable
           :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+;; =============================================================================
+;; 7. Cross-Runtime BIP-047 Phase 1B Providers (BouncyCastle JDK 21 & @noble/post-quantum CLJS)
+;; =============================================================================
+
+(defn bc-mlkem768-available?
+  "Returns true iff BouncyCastle FIPS 203 ML-KEM-768 is available on the JVM classpath."
+  []
+  #?(:clj (try
+            (some? MLKEMParameters/ml_kem_768)
+            (catch Throwable _ false))
+     :cljs false))
+
+(defn make-bc-mlkem768-provider
+  "Returns an `IPqcKem` provider backed by BouncyCastle (`bcprov-jdk18on >= 1.79`) FIPS 203 ML-KEM-768.
+   Serves as the JDK 21 fallback on JVM runtimes lacking native JDK 25+ `javax.crypto.KEM`."
+  []
+  #?(:clj
+     (reify IPqcKem
+       (mlkem768-keygen [_]
+         (try
+           (let [kpg (doto (MLKEMKeyPairGenerator.)
+                       (.init (MLKEMKeyGenerationParameters. (SecureRandom.) MLKEMParameters/ml_kem_768)))
+                 kp (.generateKeyPair kpg)
+                 pub ^MLKEMPublicKeyParameters (.getPublic kp)
+                 priv ^MLKEMPrivateKeyParameters (.getPrivate kp)]
+             {:ok? true
+              :public-key (.getEncoded pub)
+              :private-key (.getEncoded priv)})
+           (catch Throwable t
+             {:ok? false
+              :error :pqc-kem-keygen-failed
+              :message (.getMessage t)
+              :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}})))
+
+       (mlkem768-encapsulate [_ ek-bytes]
+         (let [raw-ek (when (fressian/bytes? ek-bytes) (spki->raw-mlkem768-ek ek-bytes))]
+           (if-not raw-ek
+             {:ok? false
+              :error :pqc-kem-invalid-key
+              :diagnose {:effect :diagnose
+                         :reason :pqc-kem-invalid-key
+                         :actual-bytes (when (fressian/bytes? ek-bytes)
+                                         (fressian/count-bytes ek-bytes))}}
+             (try
+               (let [pub (MLKEMPublicKeyParameters. MLKEMParameters/ml_kem_768 raw-ek)
+                     gen (MLKEMGenerator. (SecureRandom.))
+                     enc (.generateEncapsulated gen pub)]
+                 {:ok? true
+                  :ciphertext (.getEncapsulation enc)
+                  :shared-secret (.getSecret enc)})
+               (catch Throwable t
+                 {:ok? false
+                  :error :pqc-kem-invalid-key
+                  :message (.getMessage t)
+                  :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}})))))
+
+       (mlkem768-decapsulate [_ dk-bytes ct-bytes]
+         (cond
+           (or (not (fressian/bytes? ct-bytes))
+               (not= mlkem768-ct-bytes (fressian/count-bytes ct-bytes)))
+           {:ok? false
+            :error :pqc-kem-invalid-ciphertext
+            :diagnose {:effect :diagnose
+                       :reason :pqc-kem-invalid-ciphertext
+                       :actual-bytes (when (fressian/bytes? ct-bytes)
+                                       (fressian/count-bytes ct-bytes))}}
+
+           (or (not (fressian/bytes? dk-bytes))
+               (not= mlkem768-dk-bytes (fressian/count-bytes dk-bytes)))
+           {:ok? false
+            :error :pqc-kem-invalid-key
+            :diagnose {:effect :diagnose
+                       :reason :pqc-kem-invalid-key
+                       :actual-bytes (when (fressian/bytes? dk-bytes)
+                                       (fressian/count-bytes dk-bytes))}}
+
+           :else
+           (try
+             (let [priv (MLKEMPrivateKeyParameters. MLKEMParameters/ml_kem_768 ^bytes dk-bytes)
+                   ext (MLKEMExtractor. priv)
+                   ss (.extractSecret ext ^bytes ct-bytes)]
+               {:ok? true
+                :shared-secret ss})
+             (catch Throwable t
+               {:ok? false
+                :error :pqc-kem-decaps-failed
+                :message (.getMessage t)
+                :diagnose {:effect :diagnose :reason :pqc-kem-decaps-failed}})))))
+     :cljs
+     (reify IPqcKem
+       (mlkem768-keygen [_]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mlkem768-encapsulate [_ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mlkem768-decapsulate [_ _ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+#?(:cljs
+   (defn- get-noble-mlkem768-api []
+     (when (and (exists? js/globalThis) (some? (.-__BITECHO_NOBLE_MLKEM768__ js/globalThis)))
+       (.-__BITECHO_NOBLE_MLKEM768__ js/globalThis))))
+
+(defn noble-mlkem768-available?
+  "Returns true iff the vendored @noble/post-quantum ML-KEM-768 bundle is loaded in CLJS."
+  []
+  #?(:clj false
+     :cljs (boolean (get-noble-mlkem768-api))))
+
+(defn make-noble-mlkem768-provider
+  "Returns an `IPqcKem` provider backed by Cure53-audited @noble/post-quantum ML-KEM-768
+   for Node.js and Browser CLJS runtimes."
+  []
+  #?(:cljs
+     (reify IPqcKem
+       (mlkem768-keygen [_]
+         (if-let [api (get-noble-mlkem768-api)]
+           (try
+             (let [kp (.keygen api)]
+               {:ok? true
+                :public-key (.-publicKey kp)
+                :private-key (.-secretKey kp)})
+             (catch :default e
+               {:ok? false
+                :error :pqc-kem-keygen-failed
+                :message (str e)
+                :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}}))
+           {:ok? false
+            :error :pqc-provider-unavailable
+            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))
+
+       (mlkem768-encapsulate [_ ek-bytes]
+         (cond
+           (not (get-noble-mlkem768-api))
+           {:ok? false
+            :error :pqc-provider-unavailable
+            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+
+           (or (not (fressian/bytes? ek-bytes))
+               (not= mlkem768-ek-bytes (fressian/count-bytes ek-bytes)))
+           {:ok? false
+            :error :pqc-kem-invalid-key
+            :diagnose {:effect :diagnose
+                       :reason :pqc-kem-invalid-key
+                       :actual-bytes (when (fressian/bytes? ek-bytes)
+                                       (fressian/count-bytes ek-bytes))}}
+
+           :else
+           (try
+             (let [api (get-noble-mlkem768-api)
+                   enc (.encapsulate api ek-bytes)]
+               {:ok? true
+                :ciphertext (.-cipherText enc)
+                :shared-secret (.-sharedSecret enc)})
+             (catch :default e
+               {:ok? false
+                :error :pqc-kem-invalid-key
+                :message (str e)
+                :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}))))
+
+       (mlkem768-decapsulate [_ dk-bytes ct-bytes]
+         (cond
+           (not (get-noble-mlkem768-api))
+           {:ok? false
+            :error :pqc-provider-unavailable
+            :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}
+
+           (or (not (fressian/bytes? ct-bytes))
+               (not= mlkem768-ct-bytes (fressian/count-bytes ct-bytes)))
+           {:ok? false
+            :error :pqc-kem-invalid-ciphertext
+            :diagnose {:effect :diagnose
+                       :reason :pqc-kem-invalid-ciphertext
+                       :actual-bytes (when (fressian/bytes? ct-bytes)
+                                       (fressian/count-bytes ct-bytes))}}
+
+           (or (not (fressian/bytes? dk-bytes))
+               (not= mlkem768-dk-bytes (fressian/count-bytes dk-bytes)))
+           {:ok? false
+            :error :pqc-kem-invalid-key
+            :diagnose {:effect :diagnose
+                       :reason :pqc-kem-invalid-key
+                       :actual-bytes (when (fressian/bytes? dk-bytes)
+                                       (fressian/count-bytes dk-bytes))}}
+
+           :else
+           (try
+             (let [api (get-noble-mlkem768-api)
+                   ss (.decapsulate api ct-bytes dk-bytes)]
+               {:ok? true
+                :shared-secret ss})
+             (catch :default e
+               {:ok? false
+                :error :pqc-kem-decaps-failed
+                :message (str e)
+                :diagnose {:effect :diagnose :reason :pqc-kem-decaps-failed}})))))
+     :clj
+     (reify IPqcKem
+       (mlkem768-keygen [_]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mlkem768-encapsulate [_ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}})
+       (mlkem768-decapsulate [_ _ _]
+         {:ok? false
+          :error :pqc-provider-unavailable
+          :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+(defn default-mlkem768-provider
+  "Returns the active runtime's default `IPqcKem` provider:
+   - JVM (`:clj`): native JDK 25+ JCA when available, else BouncyCastle JDK 21 fallback.
+   - CLJS (`:cljs`): vendored `@noble/post-quantum` ML-KEM-768."
+  []
+  #?(:clj (if (jdk-mlkem768-available?)
+            (make-jdk-mlkem768-provider)
+            (make-bc-mlkem768-provider))
+     :cljs (make-noble-mlkem768-provider)))
+
+(defn mlkem768-keygen-deterministic
+  "Deterministic FIPS 203 ML-KEM.KeyGen_internal(d || z) for NIST KAT verification.
+   `seed-64` must be a 64-byte buffer (`d` 32B || `z` 32B)."
+  [seed-64]
+  (if (or (not (fressian/bytes? seed-64))
+          (not= 64 (fressian/count-bytes seed-64)))
+    {:ok? false
+     :error :pqc-kem-invalid-seed
+     :diagnose {:effect :diagnose :reason :pqc-kem-invalid-seed}}
+    #?(:clj (try
+              (let [kpg (doto (MLKEMKeyPairGenerator.)
+                          (.init (MLKEMKeyGenerationParameters. (FixedSecureRandom. ^bytes seed-64)
+                                                                MLKEMParameters/ml_kem_768)))
+                    kp (.generateKeyPair kpg)
+                    pub ^MLKEMPublicKeyParameters (.getPublic kp)
+                    priv ^MLKEMPrivateKeyParameters (.getPrivate kp)]
+                {:ok? true
+                 :public-key (.getEncoded pub)
+                 :private-key (.getEncoded priv)})
+              (catch Throwable t
+                {:ok? false
+                 :error :pqc-kem-keygen-failed
+                 :message (.getMessage t)
+                 :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}}))
+       :cljs (if-let [api (get-noble-mlkem768-api)]
+               (try
+                 (let [kp (.keygen api seed-64)]
+                   {:ok? true
+                    :public-key (.-publicKey kp)
+                    :private-key (.-secretKey kp)})
+                 (catch :default e
+                   {:ok? false
+                    :error :pqc-kem-keygen-failed
+                    :message (str e)
+                    :diagnose {:effect :diagnose :reason :pqc-kem-keygen-failed}}))
+               {:ok? false
+                :error :pqc-provider-unavailable
+                :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
+
+(defn mlkem768-encapsulate-deterministic
+  "Deterministic FIPS 203 ML-KEM.Encaps_internal(ek, m) for NIST KAT verification.
+   `ek-bytes` must be 1,184 bytes and `msg-32` must be 32 bytes."
+  [ek-bytes msg-32]
+  (cond
+    (or (not (fressian/bytes? ek-bytes))
+        (not= mlkem768-ek-bytes (fressian/count-bytes ek-bytes)))
+    {:ok? false
+     :error :pqc-kem-invalid-key
+     :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}
+
+    (or (not (fressian/bytes? msg-32))
+        (not= 32 (fressian/count-bytes msg-32)))
+    {:ok? false
+     :error :pqc-kem-invalid-seed
+     :diagnose {:effect :diagnose :reason :pqc-kem-invalid-seed}}
+
+    :else
+    #?(:clj (try
+              (let [pub (MLKEMPublicKeyParameters. MLKEMParameters/ml_kem_768 ^bytes ek-bytes)
+                    gen (MLKEMGenerator. (FixedSecureRandom. ^bytes msg-32))
+                    enc (.generateEncapsulated gen pub)]
+                {:ok? true
+                 :ciphertext (.getEncapsulation enc)
+                 :shared-secret (.getSecret enc)})
+              (catch Throwable t
+                {:ok? false
+                 :error :pqc-kem-invalid-key
+                 :message (.getMessage t)
+                 :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}))
+       :cljs (if-let [api (get-noble-mlkem768-api)]
+               (try
+                 (let [enc (.encapsulate api ek-bytes msg-32)]
+                   {:ok? true
+                    :ciphertext (.-cipherText enc)
+                    :shared-secret (.-sharedSecret enc)})
+                 (catch :default e
+                   {:ok? false
+                    :error :pqc-kem-invalid-key
+                    :message (str e)
+                    :diagnose {:effect :diagnose :reason :pqc-kem-invalid-key}}))
+               {:ok? false
+                :error :pqc-provider-unavailable
+                :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))

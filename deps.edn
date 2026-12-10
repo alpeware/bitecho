@@ -8,7 +8,8 @@
                                   :git/sha "747aec2ef3dda819dd6665599624d2eb43c3e5de"}
         alpeware/clj-datalog {:git/url "https://github.com/alpeware/clj-datalog.git"
                               :git/sha "18886c3f72f2140aa3d2f23a073efac28036cfef"}
-        org.babashka/sci {:mvn/version "0.8.41"}}
+        org.babashka/sci {:mvn/version "0.8.41"}
+        org.bouncycastle/bcprov-jdk18on {:mvn/version "1.87"}}
  :aliases {:local {:override-deps {alpeware/clj-datachannel {:local/root "../clj-datachannel"}}}
            :run {:jvm-opts ["--enable-native-access=ALL-UNNAMED"
                             "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"

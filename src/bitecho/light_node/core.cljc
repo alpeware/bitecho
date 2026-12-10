@@ -18,6 +18,7 @@
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.defense.core :as defense]
             [bitecho.economy.account :as account]
@@ -2809,6 +2810,9 @@
                                                             :required-scope "offer"}))
                                    d))
                     suites (or (:crypto-suites state) sealed/default-crypto-suites)
+                    hybrid-offered? (boolean (some sealed/hybrid-suite? suites))
+                    kem-kp (when hybrid-offered?
+                             (pqc/mlkem768-keygen (pqc/default-mlkem768-provider)))
                     sub-id (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map) (:subnet-id state) config/default-network-uri))
                     net-uri (resolve-offer-network-uri state)
                     offer-hash (compute-offer-hash (cond-> {:session-id session-id
@@ -2823,64 +2827,78 @@
                                                             :subnet-id sub-id}
                                                      net-uri (assoc :network-uri net-uri)))
                     sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes offer-hash)))
-                    offer-payload (cond-> {:protocol-version current-wire-version
-                                           :wire-format current-wire-format
-                                           :subnet-id sub-id
-                                           :bitecho/type :channel-offer
-                                           :session-id session-id
-                                           :caller caller
-                                           :callee callee
-                                           :caller-ephemeral-pub eph-pub-hex
-                                           :epoch epoch
-                                           :price price
-                                           :home-node home-node
-                                           :crypto-suites suites
-                                           :offer-hash offer-hash
-                                           :burn burn-amt
-                                           :signature sig-hex}
-                                    net-uri (assoc :network-uri net-uri)
-                                    active-dac (assoc :dac active-dac))
-                    outer-sub (if (and (pos? (long burn-amt)) (config/root-subnet-id? sub-id)) "*" sub-id)
-                    gossip-env (build-gossip-envelope caller privkey-bytes (freeze-payload offer-payload) burn-amt outer-sub)
-                    header-event {:type :receive-offer-header
-                                  :subnet-id sub-id
-                                  :caller caller
-                                  :callee callee
-                                  :home-node home-node
-                                  :epoch epoch
-                                  :price price
-                                  :offer-hash offer-hash
-                                  :session-id session-id}
-                    header-env (wrap-agent-event header-event caller privkey-bytes)
-                    session-entry {:session-id session-id
-                                   :subnet-id sub-id
-                                   :peer callee
-                                   :role :initiator
-                                   :state "offered"
-                                   :tx-seq 0
-                                   :epoch epoch
-                                   :crypto-suites suites
-                                   :ephemeral-pub (:public kp-eph)
-                                   :ephemeral-priv (:private kp-eph)
-                                   :offer-nonce offer-nonce
-                                   :price price
-                                   :home-node home-node
-                                   :offer-hash offer-hash}
-                    new-state (cond-> (-> state
-                                          (assoc-in [:sessions session-id] session-entry)
-                                          (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
-                                (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
-                                (update-in [:account :spendable] - burn-amt))]
-                {:state new-state
-                 :response (cond-> {"ok" true
-                                    "session_id" session-id
-                                    "state" "offered"
-                                    "callee" callee
-                                    "price" price
-                                    "burn" burn-amt}
-                             pname (assoc "callee_petname" pname "peer_petname" pname))
-                 :net-envelopes [header-env gossip-env]
-                 :stdout-events []}))))))))
+                    caller-mlkem-ek (when (and hybrid-offered? (:ok? kem-kp))
+                                      (basalt/bytes->hex (:public-key kem-kp)))
+                    caller-mlkem-sig (when caller-mlkem-ek
+                                       (basalt/bytes->hex (crypto/sign privkey-bytes
+                                                                       (fressian/utf8->bytes (str offer-hash "|" caller-mlkem-ek)))))]
+                (if (and hybrid-offered? (not (:ok? kem-kp)))
+                  {:state (update-in state [:diagnostics :pqc-offer-kem-invalid] (fnil inc 0))
+                   :response {"ok" false "error" "pqc-kem-keygen-failed"}
+                   :net-envelopes []
+                   :stdout-events []}
+                  (let [offer-payload (cond-> {:protocol-version current-wire-version
+                                               :wire-format current-wire-format
+                                               :subnet-id sub-id
+                                               :bitecho/type :channel-offer
+                                               :session-id session-id
+                                               :caller caller
+                                               :callee callee
+                                               :caller-ephemeral-pub eph-pub-hex
+                                               :epoch epoch
+                                               :price price
+                                               :home-node home-node
+                                               :crypto-suites suites
+                                               :offer-hash offer-hash
+                                               :burn burn-amt
+                                               :signature sig-hex}
+                                        net-uri (assoc :network-uri net-uri)
+                                        active-dac (assoc :dac active-dac)
+                                        caller-mlkem-ek (assoc :caller-mlkem-ek caller-mlkem-ek
+                                                               :caller-mlkem-sig caller-mlkem-sig))
+                        outer-sub (if (and (pos? (long burn-amt)) (config/root-subnet-id? sub-id)) "*" sub-id)
+                        gossip-env (build-gossip-envelope caller privkey-bytes (freeze-payload offer-payload) burn-amt outer-sub)
+                        header-event {:type :receive-offer-header
+                                      :subnet-id sub-id
+                                      :caller caller
+                                      :callee callee
+                                      :home-node home-node
+                                      :epoch epoch
+                                      :price price
+                                      :offer-hash offer-hash
+                                      :session-id session-id}
+                        header-env (wrap-agent-event header-event caller privkey-bytes)
+                        session-entry (cond-> {:session-id session-id
+                                               :subnet-id sub-id
+                                               :peer callee
+                                               :role :initiator
+                                               :state "offered"
+                                               :tx-seq 0
+                                               :epoch epoch
+                                               :crypto-suites suites
+                                               :ephemeral-pub (:public kp-eph)
+                                               :ephemeral-priv (:private kp-eph)
+                                               :offer-nonce offer-nonce
+                                               :price price
+                                               :home-node home-node
+                                               :offer-hash offer-hash}
+                                        (and hybrid-offered? (:ok? kem-kp))
+                                        (assoc :ephemeral-kem-dk (:private-key kem-kp)))
+                        new-state (cond-> (-> state
+                                              (assoc-in [:sessions session-id] session-entry)
+                                              (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt))
+                                    (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
+                                    (update-in [:account :spendable] - burn-amt))]
+                    {:state new-state
+                     :response (cond-> {"ok" true
+                                        "session_id" session-id
+                                        "state" "offered"
+                                        "callee" callee
+                                        "price" price
+                                        "burn" burn-amt}
+                                 pname (assoc "callee_petname" pname "peer_petname" pname))
+                     :net-envelopes [header-env gossip-env]
+                     :stdout-events []}))))))))))
 
 (defn- exec-accept [state cmd-map privkey-bytes]
   (let [session-id (resolve-accept-session-id state cmd-map)]
@@ -2898,29 +2916,6 @@
       (let [offer (get-in state [:pending-offers session-id])
             caller (:caller offer)
             caller-pname (pubkey->petname state caller)
-            kp-resp (sealed/generate-x25519-keypair)
-            caller-eph (basalt/hex->bytes (:caller-ephemeral-pub offer))
-            shared-sec (sealed/x25519-shared-secret (:private kp-resp) caller-eph)
-            keys (sealed/derive-channel-keys shared-sec session-id :responder)
-            eph-pub-hex (basalt/bytes->hex (:public kp-resp))
-            epoch (long (or (:epoch offer) (:epoch state) 0))
-            burn-val (or (:burn offer) 500)
-            ack-res (rendezvous/process-offer-header
-                     {:caller caller
-                      :callee (:pubkey state)
-                      :callee-privkey privkey-bytes
-                      :offer {:epoch (:epoch offer)
-                              :home-node (:home-node offer)
-                              :offer-hash (:offer-hash offer)
-                              :price (:price offer)}
-                      :home-node (:home-node offer)
-                      :epoch (:epoch offer)
-                      :offer-hash (:offer-hash offer)
-                      :price (:price offer)
-                      :burn burn-val
-                      :seq 1
-                      :min-burn (effective-signaling-burn-floor state)})
-            delivery-ack (into {} (:delivery-ack ack-res))
             has-caller-suites? (boolean (seq (:crypto-suites offer)))
             selected-suite (if has-caller-suites?
                              (or (:selected-suite offer)
@@ -2929,55 +2924,105 @@
                                                    (or (:crypto-suites state) sealed/default-crypto-suites)))
                                  sealed/suite-v1-aes256gcm)
                              sealed/suite-v1-chacha20poly1305)
-            sig-input (if has-caller-suites?
-                        (str session-id "-" eph-pub-hex "|" selected-suite)
-                        (str session-id "-" eph-pub-hex))
-            sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes sig-input)))
-            sub-id (str (or (:subnet-id offer) (:subnet-id state) "global"))
-            burn-amt (if (get state :economy-enabled? true) 500 0)
-            accept-payload (cond-> {:protocol-version current-wire-version
-                                    :wire-format current-wire-format
-                                    :subnet-id sub-id
-                                    :bitecho/type :channel-accept
-                                    :session-id session-id
-                                    :caller caller
-                                    :callee (:pubkey state)
-                                    :callee-ephemeral-pub eph-pub-hex
-                                    :epoch epoch
-                                    :delivery-ack delivery-ack
-                                    :signature sig-hex}
-                             has-caller-suites? (assoc :selected-suite selected-suite))
-            outer-sub (if (and (pos? (long burn-amt)) (config/root-subnet-id? sub-id)) "*" sub-id)
-            gossip-env (build-gossip-envelope (:pubkey state) privkey-bytes (freeze-payload accept-payload) burn-amt outer-sub)
-            session-entry {:session-id session-id
-                           :subnet-id sub-id
-                           :peer caller
-                           :role :responder
-                           :state "open"
-                           :tx-seq 0
-                           :acked-seq 0
-                           :rx-high-seq 0
-                           :contiguous-rx-seq 0
-                           :replays-deduped 0
-                           :outbox-evicted 0
-                           :outbox {}
-                           :outbox-order []
-                           :epoch epoch
-                           :suite selected-suite
-                           :tx-key (:tx-key keys)
-                           :rx-key (:rx-key keys)
-                           :replay-window (sealed/init-replay-window)}
-            new-state (-> state
-                          (update :pending-offers dissoc session-id)
-                          (assoc-in [:sessions session-id] session-entry))
-            event (cond-> {"event" "channel-opened" "session_id" session-id "peer" caller}
-                    caller-pname (assoc "peer_petname" caller-pname))]
-        {:state new-state
-         :response (cond-> {"ok" true "session_id" session-id "state" "open" "peer" caller
-                            "selected_suite" selected-suite}
-                     caller-pname (assoc "peer_petname" caller-pname))
-         :net-envelopes [gossip-env]
-         :stdout-events [event]}))))
+            hybrid-selected? (sealed/hybrid-suite? selected-suite)
+            kp-resp (sealed/generate-x25519-keypair)
+            caller-eph (basalt/hex->bytes (:caller-ephemeral-pub offer))
+            kem-enc (when hybrid-selected?
+                      (let [ek-hex (:caller-mlkem-ek offer)
+                            ek-bytes (when (and (string? ek-hex) (= (* 2 pqc/mlkem768-ek-bytes) (count ek-hex)))
+                                       (try (basalt/hex->bytes ek-hex) (catch #?(:clj Exception :cljs :default) _ nil)))]
+                        (if ek-bytes
+                          (pqc/mlkem768-encapsulate (pqc/default-mlkem768-provider) ek-bytes)
+                          {:ok? false :error :pqc-kem-invalid-key})))
+            keys-res (if hybrid-selected?
+                       (if (:ok? kem-enc)
+                         (sealed/derive-hybrid-session-keys (:private kp-resp) caller-eph (:shared-secret kem-enc) session-id :responder)
+                         {:ok? false :error (:error kem-enc)})
+                       (let [shared-sec (sealed/x25519-shared-secret (:private kp-resp) caller-eph)]
+                         (assoc (sealed/derive-channel-keys shared-sec session-id :responder) :ok? true)))]
+        (if-not (:ok? keys-res)
+          {:state (update-in state [:diagnostics :pqc-accept-kem-failed] (fnil inc 0))
+           :response {"ok" false "error" "pqc-accept-kem-failed"}
+           :net-envelopes []
+           :stdout-events []}
+          (let [keys keys-res
+                callee-mlkem-ct (when hybrid-selected?
+                                  (basalt/bytes->hex (:ciphertext kem-enc)))
+                eph-pub-hex (basalt/bytes->hex (:public kp-resp))
+                epoch (long (or (:epoch offer) (:epoch state) 0))
+                burn-val (or (:burn offer) 500)
+                ack-res (rendezvous/process-offer-header
+                         {:caller caller
+                          :callee (:pubkey state)
+                          :callee-privkey privkey-bytes
+                          :offer {:epoch (:epoch offer)
+                                  :home-node (:home-node offer)
+                                  :offer-hash (:offer-hash offer)
+                                  :price (:price offer)}
+                          :home-node (:home-node offer)
+                          :epoch (:epoch offer)
+                          :offer-hash (:offer-hash offer)
+                          :price (:price offer)
+                          :burn burn-val
+                          :seq 1
+                          :min-burn (effective-signaling-burn-floor state)})
+                delivery-ack (into {} (:delivery-ack ack-res))
+                sig-input (cond
+                            (and has-caller-suites? callee-mlkem-ct)
+                            (str session-id "-" eph-pub-hex "|" selected-suite "|" callee-mlkem-ct)
+
+                            has-caller-suites?
+                            (str session-id "-" eph-pub-hex "|" selected-suite)
+
+                            :else
+                            (str session-id "-" eph-pub-hex))
+                sig-hex (basalt/bytes->hex (crypto/sign privkey-bytes (fressian/utf8->bytes sig-input)))
+                sub-id (str (or (:subnet-id offer) (:subnet-id state) "global"))
+                burn-amt (if (get state :economy-enabled? true) 500 0)
+                accept-payload (cond-> {:protocol-version current-wire-version
+                                        :wire-format current-wire-format
+                                        :subnet-id sub-id
+                                        :bitecho/type :channel-accept
+                                        :session-id session-id
+                                        :caller caller
+                                        :callee (:pubkey state)
+                                        :callee-ephemeral-pub eph-pub-hex
+                                        :epoch epoch
+                                        :delivery-ack delivery-ack
+                                        :signature sig-hex}
+                                 has-caller-suites? (assoc :selected-suite selected-suite)
+                                 callee-mlkem-ct (assoc :callee-mlkem-ct callee-mlkem-ct))
+                outer-sub (if (and (pos? (long burn-amt)) (config/root-subnet-id? sub-id)) "*" sub-id)
+                gossip-env (build-gossip-envelope (:pubkey state) privkey-bytes (freeze-payload accept-payload) burn-amt outer-sub)
+                session-entry {:session-id session-id
+                               :subnet-id sub-id
+                               :peer caller
+                               :role :responder
+                               :state "open"
+                               :tx-seq 0
+                               :acked-seq 0
+                               :rx-high-seq 0
+                               :contiguous-rx-seq 0
+                               :replays-deduped 0
+                               :outbox-evicted 0
+                               :outbox {}
+                               :outbox-order []
+                               :epoch epoch
+                               :suite selected-suite
+                               :tx-key (:tx-key keys)
+                               :rx-key (:rx-key keys)
+                               :replay-window (sealed/init-replay-window)}
+                new-state (-> state
+                              (update :pending-offers dissoc session-id)
+                              (assoc-in [:sessions session-id] session-entry))
+                event (cond-> {"event" "channel-opened" "session_id" session-id "peer" caller}
+                        caller-pname (assoc "peer_petname" caller-pname))]
+            {:state new-state
+             :response (cond-> {"ok" true "session_id" session-id "state" "open" "peer" caller
+                                "selected_suite" selected-suite}
+                         caller-pname (assoc "peer_petname" caller-pname))
+             :net-envelopes [gossip-env]
+             :stdout-events [event]}))))))
 
 (defn parse-p2p-candidate
   "Parses a candidate URI string or SDP candidate line into
@@ -10761,6 +10806,22 @@
                  suite-negotiation (sealed/negotiate-crypto-suite (or caller-suites [sealed/suite-v1-chacha20poly1305]) callee-suites)
                  valid-suite? (:ok? suite-negotiation)
                  selected-suite (:selected-suite suite-negotiation)
+                 hybrid-selected? (and valid-suite? (sealed/hybrid-suite? selected-suite))
+                 caller-mlkem-ek (or (:caller-mlkem-ek msg) (get msg "caller_mlkem_ek"))
+                 caller-mlkem-sig (or (:caller-mlkem-sig msg) (get msg "caller_mlkem_sig"))
+                 valid-hybrid-kem? (if-not hybrid-selected?
+                                     true
+                                     (let [ek-bytes (when (and (string? caller-mlkem-ek)
+                                                               (= (* 2 pqc/mlkem768-ek-bytes) (count caller-mlkem-ek)))
+                                                      (try (basalt/hex->bytes caller-mlkem-ek)
+                                                           (catch #?(:clj Exception :cljs :default) _ nil)))
+                                           kem-sig-bytes (when (string? caller-mlkem-sig)
+                                                           (try (basalt/hex->bytes caller-mlkem-sig)
+                                                                (catch #?(:clj Exception :cljs :default) _ nil)))]
+                                       (boolean (and ek-bytes kem-sig-bytes caller-pub
+                                                     (crypto/verify caller-pub
+                                                                    (fressian/utf8->bytes (str (:offer-hash msg) "|" caller-mlkem-ek))
+                                                                    kem-sig-bytes)))))
                  valid-sig? (and valid-hashes?
                                  valid-suite?
                                  caller-pub sig-bytes
@@ -10775,13 +10836,21 @@
                  economy-enabled? (get state :economy-enabled? true)
                  burn-floor (effective-signaling-burn-floor state)
                  actual-burn (long (or (:burn msg) 0))]
-             (if (or (not valid-sig?)
-                     (not valid-suite?)
-                     (and economy-enabled? (< actual-burn burn-floor))
-                     (and wire-dac (not (:ok? dac-check))))
+             (cond
+               (and hybrid-selected? (not valid-hybrid-kem?))
+               {:state (update-in state [:diagnostics :pqc-offer-kem-invalid] (fnil inc 0))
+                :net-envelopes []
+                :stdout-events []}
+
+               (or (not valid-sig?)
+                   (not valid-suite?)
+                   (and economy-enabled? (< actual-burn burn-floor))
+                   (and wire-dac (not (:ok? dac-check))))
                {:state state :net-envelopes [] :stdout-events []}
+
+               :else
                (let [sid (:session-id msg)
-                     clean-offer (cond-> (select-keys msg [:bitecho/type :session-id :subnet-id :caller :callee :caller-ephemeral-pub :epoch :price :home-node :offer-hash :burn :signature :crypto-suites :network-uri])
+                     clean-offer (cond-> (select-keys msg [:bitecho/type :session-id :subnet-id :caller :callee :caller-ephemeral-pub :epoch :price :home-node :offer-hash :burn :signature :crypto-suites :network-uri :caller-mlkem-ek :caller-mlkem-sig])
                                    selected-suite (assoc :selected-suite selected-suite)
                                    (and wire-dac (:ok? dac-check)) (assoc :dac (:dac dac-check)))]
                  (cond
@@ -10858,25 +10927,61 @@
                                          (contains? sealed/supported-crypto-suites sel-str))
                                     (contains? offered-suites sealed/suite-v1-chacha20poly1305))
                      effective-suite (or sel-str sealed/suite-v1-chacha20poly1305)
-                     sig-input (if sel-str
+                     hybrid-effective? (sealed/hybrid-suite? effective-suite)
+                     callee-mlkem-ct (when hybrid-effective?
+                                       (or (:callee-mlkem-ct msg) (get msg "callee_mlkem_ct")))
+                     valid-ct-shape? (or (not hybrid-effective?)
+                                         (and (string? callee-mlkem-ct)
+                                              (= (* 2 pqc/mlkem768-ct-bytes) (count callee-mlkem-ct))))
+                     sig-input (cond
+                                 (and sel-str hybrid-effective? callee-mlkem-ct)
+                                 (str session-id "-" (:callee-ephemeral-pub msg) "|" sel-str "|" callee-mlkem-ct)
+
+                                 sel-str
                                  (str session-id "-" (:callee-ephemeral-pub msg) "|" sel-str)
+
+                                 :else
                                  (str session-id "-" (:callee-ephemeral-pub msg)))
                      valid-ack? (rendezvous/verify-delivery-ack (:delivery-ack msg) (:callee msg))
                      valid-sig? (and suite-valid?
+                                     valid-ct-shape?
                                      callee-pub sig-bytes
                                      (crypto/verify callee-pub
                                                     (fressian/utf8->bytes sig-input)
                                                     sig-bytes))]
-                 (if-not (and valid-ack? valid-sig?)
+                 (cond
+                   (and hybrid-effective? (not (and valid-ct-shape? valid-sig?)))
+                   {:state (update-in state [:diagnostics :pqc-accept-kem-failed] (fnil inc 0))
+                    :net-envelopes []
+                    :stdout-events []}
+
+                   (not (and valid-ack? valid-sig?))
                    {:state state :net-envelopes [] :stdout-events []}
+
+                   :else
                    (let [callee-eph (try (basalt/hex->bytes (:callee-ephemeral-pub msg)) (catch #?(:clj Exception :cljs :default) _ nil))
                          eph-priv (or (:ephemeral-priv session)
                                       (when (and (:offer-nonce session) privkey-bytes)
                                         (:private (sealed/derive-offer-x25519-keypair privkey-bytes (:offer-nonce session) (:caller msg) (:callee msg)))))
-                         shared-sec (when (and callee-eph eph-priv) (sealed/x25519-shared-secret eph-priv callee-eph))]
-                     (if-not shared-sec
-                       {:state state :net-envelopes [] :stdout-events []}
-                       (let [keys (sealed/derive-channel-keys shared-sec session-id :initiator)
+                         keys-res (if hybrid-effective?
+                                    (let [ct-bytes (try (basalt/hex->bytes callee-mlkem-ct) (catch #?(:clj Exception :cljs :default) _ nil))
+                                          kem-dk (:ephemeral-kem-dk session)
+                                          dec-res (when (and ct-bytes kem-dk)
+                                                    (pqc/mlkem768-decapsulate (pqc/default-mlkem768-provider) kem-dk ct-bytes))]
+                                      (if (and callee-eph eph-priv (:ok? dec-res))
+                                        (sealed/derive-hybrid-session-keys eph-priv callee-eph (:shared-secret dec-res) session-id :initiator)
+                                        {:ok? false :error :pqc-accept-kem-failed}))
+                                    (let [shared-sec (when (and callee-eph eph-priv) (sealed/x25519-shared-secret eph-priv callee-eph))]
+                                      (if shared-sec
+                                        (assoc (sealed/derive-channel-keys shared-sec session-id :initiator) :ok? true)
+                                        {:ok? false :error :x25519-failed})))]
+                     (if-not (:ok? keys-res)
+                       {:state (if hybrid-effective?
+                                 (update-in state [:diagnostics :pqc-accept-kem-failed] (fnil inc 0))
+                                 state)
+                        :net-envelopes []
+                        :stdout-events []}
+                       (let [keys keys-res
                              updated-sess (-> session
                                               (assoc :state "open"
                                                      :suite effective-suite
@@ -10891,7 +10996,7 @@
                                                      :tx-key (:tx-key keys)
                                                      :rx-key (:rx-key keys)
                                                      :replay-window (sealed/init-replay-window))
-                                              (dissoc :ephemeral-priv :offer-nonce))
+                                              (dissoc :ephemeral-priv :offer-nonce :ephemeral-kem-dk))
                              new-state (-> state
                                            (assoc-in [:sessions session-id] updated-sess)
                                            (update :vouchers (fnil conj []) (:delivery-ack msg)))
