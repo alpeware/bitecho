@@ -1371,7 +1371,26 @@
             sig (or (:pointer/sig p) (get p "pointer/sig") (:sig p) (get p "sig")
                     (:pointer/signature p) (get p "signature"))
             proof (normalize-artifact-proof
-                   (or (:pointer/proof p) (get p "pointer/proof") (:proof p) (get p "proof")))]
+                   (or (:pointer/proof p) (get p "pointer/proof") (:proof p) (get p "proof")))
+            sig-alg-raw (or (:pointer/sig-alg p) (get p "pointer/sig-alg")
+                            (:sig-alg p) (get p "sig_alg") (get p "sig-alg"))
+            sig-alg (when (some? sig-alg-raw)
+                      (let [s (str/lower-case (str/trim (if (keyword? sig-alg-raw)
+                                                          (name sig-alg-raw)
+                                                          (str/replace (str sig-alg-raw) #"^:+" ""))))]
+                        (when-not (str/blank? s) (keyword s))))
+            dsa-pk-raw (or (:pointer/mldsa65-pk p) (get p "pointer/mldsa65-pk")
+                           (:mldsa65-pk p) (get p "mldsa65_pk") (get p "mldsa65-pk"))
+            dsa-pk (when (and (some? dsa-pk-raw) (not (str/blank? (str dsa-pk-raw))))
+                     (str/lower-case (str/trim (str dsa-pk-raw))))
+            dsa-sig-raw (or (:pointer/mldsa65-sig p) (get p "pointer/mldsa65-sig")
+                            (:mldsa65-sig p) (get p "mldsa65_sig") (get p "mldsa65-sig"))
+            dsa-sig (when (and (some? dsa-sig-raw) (not (str/blank? (str dsa-sig-raw))))
+                      (str/lower-case (str/trim (str dsa-sig-raw))))
+            dsa-pk-sig-raw (or (:pointer/mldsa65-pk-sig p) (get p "pointer/mldsa65-pk-sig")
+                               (:mldsa65-pk-sig p) (get p "mldsa65_pk_sig") (get p "mldsa65-pk-sig"))
+            dsa-pk-sig (when (and (some? dsa-pk-sig-raw) (not (str/blank? (str dsa-pk-sig-raw))))
+                         (str/lower-case (str/trim (str dsa-pk-sig-raw))))]
         (cond-> {:pointer/authority (when auth (str/lower-case (str/trim (str auth))))
                  :pointer/subnet (str sub)
                  :pointer/path (when path (str/replace (str/trim (str path)) #"^/+" ""))
@@ -1379,6 +1398,10 @@
                  :pointer/target target
                  :pointer/proof proof
                  :pointer/sig (when sig (str/lower-case (str/trim (str sig))))}
+          (some? sig-alg) (assoc :pointer/sig-alg sig-alg)
+          (some? dsa-pk) (assoc :pointer/mldsa65-pk dsa-pk)
+          (some? dsa-sig) (assoc :pointer/mldsa65-sig dsa-sig)
+          (some? dsa-pk-sig) (assoc :pointer/mldsa65-pk-sig dsa-pk-sig)
           (and has-term? (some? term-raw))
           (assoc :pointer/leader-term (long (try (Long/parseLong (str term-raw)) (catch Exception _ 1))))
           (and has-exp? (some? exp-raw))
@@ -2924,14 +2947,18 @@
                                         p (if (vector? k) (str (second k)) (str k))]
                                     (when (and (some? (:pointer/target ptr))
                                                (or (str/blank? prefix) (str/starts-with? p prefix)))
-                                      {"path" p
-                                       "subnet" (or (:pointer/subnet ptr) psub)
-                                       "cid" (:pointer/target ptr)
-                                       "seq" (:pointer/seq ptr)
-                                       "leader_term" (:pointer/leader-term ptr)
-                                       "authority" (:pointer/authority ptr)
-                                       "sig" (:pointer/sig ptr)
-                                       "timestamp" (:pointer/timestamp ptr)}))))
+                                      (cond-> {"path" p
+                                               "subnet" (or (:pointer/subnet ptr) psub)
+                                               "cid" (:pointer/target ptr)
+                                               "seq" (:pointer/seq ptr)
+                                               "leader_term" (:pointer/leader-term ptr)
+                                               "authority" (:pointer/authority ptr)
+                                               "sig" (:pointer/sig ptr)
+                                               "timestamp" (:pointer/timestamp ptr)}
+                                        (:pointer/sig-alg ptr) (assoc "sig_alg" (name (:pointer/sig-alg ptr)))
+                                        (:pointer/mldsa65-pk ptr) (assoc "mldsa65_pk" (:pointer/mldsa65-pk ptr))
+                                        (:pointer/mldsa65-sig ptr) (assoc "mldsa65_sig" (:pointer/mldsa65-sig ptr))
+                                        (:pointer/mldsa65-pk-sig ptr) (assoc "mldsa65_pk_sig" (:pointer/mldsa65-pk-sig ptr)))))))
                           (sort-by #(get % "path"))
                           vec)
                 ptr-tombs (->> raw-ptrs

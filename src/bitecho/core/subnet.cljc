@@ -625,6 +625,11 @@
        (assoc :allowed-dac-capabilities (get-in policy [:subnet/gate :gate/allowed-dac-capabilities]))
        (seq (:subnet/hosted-subnets policy))
        (assoc :hosted-subnets (into #{} (map str) (:subnet/hosted-subnets policy)))
+       (seq (or (:trusted-mldsa65-pubkeys instance)
+                (get-in policy [:subnet/gate :gate/trusted-mldsa65-pubkeys])))
+       (assoc :trusted-mldsa65-pubkeys
+              (or (:trusted-mldsa65-pubkeys instance)
+                  (get-in policy [:subnet/gate :gate/trusted-mldsa65-pubkeys])))
        dac (assoc :dac dac)
        (some? cur-ep) (assoc :current-epoch cur-ep)
        (set? revoked) (assoc :revoked-dac-ids revoked)))))

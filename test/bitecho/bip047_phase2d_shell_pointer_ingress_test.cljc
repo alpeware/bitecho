@@ -133,7 +133,8 @@
                     :pointer/timestamp 1796880000000
                     :pointer/proof {:proof/type :self}}
           hyb-ptr (data/sign-pointer-hybrid base-ptr (:provider alice))
-          st0 (light/init-light-state {:subnet-id "devnet.bitecho.org"
+          st0 (light/init-light-state (:spki-pub alice)
+                                      {:subnet-id "devnet.bitecho.org"
                                        :subscribed-subnets #{"bitecho.org/dev"}})
           res (light/handle-wire-payload st0
                                          {:type :storage-replicate

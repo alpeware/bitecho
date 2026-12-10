@@ -12664,7 +12664,16 @@
                  (keyword (str/lower-case (str/trim (if (keyword? mode-raw) (name mode-raw) (str mode-raw))))))
           prev-cid (or (:pointer/prev-cid p) (get p "pointer/prev-cid") (:prev-cid p) (get p "prev-cid"))
           anchor-cid (or (:pointer/anchor-cid p) (get p "pointer/anchor-cid") (:anchor-cid p) (get p "anchor-cid"))
-          depth-raw (or (:pointer/chain-depth p) (get p "pointer/chain-depth") (:chain-depth p) (get p "chain-depth"))]
+          depth-raw (or (:pointer/chain-depth p) (get p "pointer/chain-depth") (:chain-depth p) (get p "chain-depth"))
+          sig-alg-raw (or (:pointer/sig-alg p) (get p "pointer/sig-alg") (:sig-alg p) (get p "sig_alg") (get p "sig-alg"))
+          sig-alg (when (some? sig-alg-raw)
+                    (let [s (str/lower-case (str/trim (if (keyword? sig-alg-raw)
+                                                        (name sig-alg-raw)
+                                                        (str/replace (str sig-alg-raw) #"^:+" ""))))]
+                      (when-not (str/blank? s) (keyword s))))
+          dsa-pk (or (:pointer/mldsa65-pk p) (get p "pointer/mldsa65-pk") (:mldsa65-pk p) (get p "mldsa65_pk") (get p "mldsa65-pk"))
+          dsa-sig (or (:pointer/mldsa65-sig p) (get p "pointer/mldsa65-sig") (:mldsa65-sig p) (get p "mldsa65_sig") (get p "mldsa65-sig"))
+          dsa-pk-sig (or (:pointer/mldsa65-pk-sig p) (get p "pointer/mldsa65-pk-sig") (:mldsa65-pk-sig p) (get p "mldsa65_pk_sig") (get p "mldsa65-pk-sig"))]
       (cond-> {:pointer/subnet sub
                :pointer/path path
                :pointer/authority auth
@@ -12676,7 +12685,11 @@
         (some? mode) (assoc :pointer/mode mode)
         (and (some? prev-cid) (not (str/blank? (str prev-cid)))) (assoc :pointer/prev-cid (str/lower-case (str/trim (str prev-cid))))
         (and (some? anchor-cid) (not (str/blank? (str anchor-cid)))) (assoc :pointer/anchor-cid (str/lower-case (str/trim (str anchor-cid))))
-        (some? depth-raw) (assoc :pointer/chain-depth (or (parse-long-safe depth-raw nil) depth-raw))))))
+        (some? depth-raw) (assoc :pointer/chain-depth (or (parse-long-safe depth-raw nil) depth-raw))
+        (some? sig-alg) (assoc :pointer/sig-alg sig-alg)
+        (and (some? dsa-pk) (not (str/blank? (str dsa-pk)))) (assoc :pointer/mldsa65-pk (str/lower-case (str/trim (str dsa-pk))))
+        (and (some? dsa-sig) (not (str/blank? (str dsa-sig)))) (assoc :pointer/mldsa65-sig (str/lower-case (str/trim (str dsa-sig))))
+        (and (some? dsa-pk-sig) (not (str/blank? (str dsa-pk-sig)))) (assoc :pointer/mldsa65-pk-sig (str/lower-case (str/trim (str dsa-pk-sig))))))))
 
 (defn- handle-wire-storage-replicate [state msg]
   (let [blob (normalize-wire-blob (or (:blob msg) (get msg "blob")))

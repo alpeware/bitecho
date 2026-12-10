@@ -2460,14 +2460,18 @@
                                   (when (and (some? (:pointer/target ptr))
                                              (or (str/blank? subnet-filter) (= psub subnet-filter))
                                              (or (str/blank? prefix) (str/starts-with? p prefix)))
-                                    {"path" p
-                                     "subnet" (or (:pointer/subnet ptr) psub)
-                                     "cid" (:pointer/target ptr)
-                                     "seq" (:pointer/seq ptr)
-                                     "leader_term" (:pointer/leader-term ptr)
-                                     "authority" (:pointer/authority ptr)
-                                     "sig" (:pointer/sig ptr)
-                                     "timestamp" (:pointer/timestamp ptr)}))))
+                                    (cond-> {"path" p
+                                             "subnet" (or (:pointer/subnet ptr) psub)
+                                             "cid" (:pointer/target ptr)
+                                             "seq" (:pointer/seq ptr)
+                                             "leader_term" (:pointer/leader-term ptr)
+                                             "authority" (:pointer/authority ptr)
+                                             "sig" (:pointer/sig ptr)
+                                             "timestamp" (:pointer/timestamp ptr)}
+                                      (:pointer/sig-alg ptr) (assoc "sig_alg" (name (:pointer/sig-alg ptr)))
+                                      (:pointer/mldsa65-pk ptr) (assoc "mldsa65_pk" (:pointer/mldsa65-pk ptr))
+                                      (:pointer/mldsa65-sig ptr) (assoc "mldsa65_sig" (:pointer/mldsa65-sig ptr))
+                                      (:pointer/mldsa65-pk-sig ptr) (assoc "mldsa65_pk_sig" (:pointer/mldsa65-pk-sig ptr)))))))
                         (sort-by #(get % "path"))
                         vec)
               tombs (->> raw-ptrs
