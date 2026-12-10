@@ -7,7 +7,8 @@
    - Zero plaintext leakage to Nexus / storage subnets
    - Fractal capability advertising for UOp kernels, GPU access, relay, and weights."
   (:refer-clojure :exclude [bytes?])
-  (:require [bitecho.core.data :as data]
+  (:require [bitecho.bech32m :as bech32m]
+            [bitecho.core.data :as data]
             [bitecho.core.delta :as delta]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -491,15 +492,21 @@
 
 (def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
 
-(defn- normalize-cap-spki-hex
+(defn normalize-capability-id
+  "Normalizes a capability provider/path identity: validates full Bech32m checksum for v1 `echp1...`
+   (failing closed to nil on bad checksum) and normalizes legacy v0 64/88-hex Ed25519 SPKI."
   [s]
   (when (and (string? s) (not (str/blank? s)))
     (let [h (str/lower-case (str/trim s))]
       (cond
-        (and (str/starts-with? h "echp1") (= 63 (count h))) h
+        (str/starts-with? h "echp1") (when (:ok? (bech32m/bech32m->principal h)) h)
         (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) h
         (= 64 (count h)) (str ed25519-spki-prefix-hex h)
         :else h))))
+
+(defn- normalize-cap-spki-hex
+  [s]
+  (normalize-capability-id s))
 
 (defn- extract-capability-path-pk
   "Extracts `<node-pk>` from `capability/<node-pk>/<cap-id>` or `subnet/<sid>/capability/<node-pk>/<cap-id>`.

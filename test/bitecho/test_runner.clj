@@ -31,6 +31,7 @@
             [bitecho.cors-header-inventory-test]
             [bitecho.crypto-test]
             [bitecho.crypto.principal-test]
+            [bitecho.crypto.principal-wave1c-test]
             [bitecho.crypto.sealed-test]
             [bitecho.ctl-statusz-cli-test]
             [bitecho.d24-remediation-scenarios-test]

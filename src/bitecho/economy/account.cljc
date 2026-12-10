@@ -4,6 +4,8 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
@@ -52,21 +54,37 @@
 
                                 :else true)
            sender (:sender transfer)
-           sender-bytes (if (string? sender)
-                          (basalt/hex->bytes sender)
-                          sender)
+           rot-reg (:rotation-registry opts)
+           not-retired? (if rot-reg
+                          (true? (:ok? (principal/check-dual-identity-write rot-reg sender)))
+                          true)
            valid-seq? (= (:seq transfer) (inc (:seq current-state)))
            valid-deps? (= (:deps transfer) (:deps current-state))
            valid-balance? (>= (:balance current-state) (:amount transfer))
 
-           unsigned-transfer (into (sorted-map) (fressian/strip-untrusted-crypto-tags (dissoc transfer :signature)))
-           sig-bytes (if (coll? (:signature transfer))
-                       #?(:clj (byte-array (map byte (:signature transfer)))
-                          :cljs (js/Uint8Array. (clj->js (:signature transfer))))
-                       (:signature transfer))
-           valid-signature? (crypto/verify-canonical sender-bytes unsigned-transfer sig-bytes)]
+           principal-proof (:principal-proof transfer)
+           valid-signature?
+           (if principal-proof
+             (let [unsigned-tx (into (sorted-map)
+                                     (fressian/strip-untrusted-crypto-tags
+                                      (dissoc transfer :signature :principal-proof)))
+                   tx-bytes (fressian/encode-canonical unsigned-tx)
+                   dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+                   ver (principal/verify-principal-proof sender tx-bytes principal-proof dsa-prov
+                                                         {:context :tx
+                                                          :allow-v0? (boolean (:allow-v0? opts))})]
+               (true? (:ok? ver)))
+             (let [sender-bytes (if (string? sender)
+                                  (basalt/hex->bytes sender)
+                                  sender)
+                   unsigned-transfer (into (sorted-map) (fressian/strip-untrusted-crypto-tags (dissoc transfer :signature)))
+                   sig-bytes (if (coll? (:signature transfer))
+                               #?(:clj (byte-array (map byte (:signature transfer)))
+                                  :cljs (js/Uint8Array. (clj->js (:signature transfer))))
+                               (:signature transfer))]
+               (crypto/verify-canonical sender-bytes unsigned-transfer sig-bytes)))]
 
-       (and valid-network-uri? valid-seq? valid-deps? valid-balance? (boolean valid-signature?)))
+       (and valid-network-uri? not-retired? valid-seq? valid-deps? valid-balance? (boolean valid-signature?)))
      (catch #?(:clj Exception :cljs :default) _
        false))))
 

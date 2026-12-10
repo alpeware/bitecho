@@ -6,7 +6,8 @@
    - BIP-016 grow-only deletion tombstones (`:petname-tombstones`, `:artifact-tombstones`)
    - Lumen `seq 7` per-session auto-quarantine on stale `tx-seq` rollback (never blocks healthy sessions/startup)
    - Rule 4 purity: strips all derived runtime liveness and raw private-key fields."
-  (:require [bitecho.core.data :as data]
+  (:require [bitecho.bech32m :as bech32m]
+            [bitecho.core.data :as data]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -47,17 +48,21 @@
      not-found)))
 
 (defn backup-pointer-path
-  "Returns canonical self-owned storage path: `\"storage/<id>/<slot>\"` (supports v1 `echp1...` and v0 hex)."
+  "Returns canonical self-owned storage path: `\"storage/<id>/<slot>\"` (supports checksum-verified v1 `echp1...` and v0 hex).
+   Returns nil if an `echp1...` input fails Bech32m checksum validation."
   ([pubkey-hex] (backup-pointer-path pubkey-hex default-backup-slot))
   ([pubkey-hex slot]
    (let [s (when (string? pubkey-hex) (str/trim pubkey-hex))
-         norm-pk (if (and s (str/starts-with? (str/lower-case s) "echp1"))
-                   (str/lower-case s)
+         is-echp? (and s (str/starts-with? (str/lower-case s) "echp1"))
+         norm-pk (if is-echp?
+                   (let [r (bech32m/bech32m->principal (str/lower-case s))]
+                     (when (:ok? r) (:principal-id r)))
                    (or (kp/normalize-pubkey-hex pubkey-hex) (str pubkey-hex)))
          slot-str (if (and (string? slot) (not (str/blank? slot)))
                     (str/trim slot)
                     default-backup-slot)]
-     (str "storage/" norm-pk "/" slot-str))))
+     (when norm-pk
+       (str "storage/" norm-pk "/" slot-str)))))
 
 (defn- sanitize-petname-map
   [m]

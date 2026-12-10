@@ -3,9 +3,11 @@
    Portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [clojure.set :as set]
             [clojure.string :as str]))
@@ -821,6 +823,9 @@
     (let [s (if (keyword? pk) (name pk) (str pk))
           low (str/lower-case s)]
       (cond
+        (str/starts-with? low "echp1")
+        (if (:ok? (bech32m/bech32m->principal low)) low s)
+
         (and (= 64 (count low)) (re-matches #"[0-9a-f]{64}" low))
         (str spki-ed25519-prefix low)
 
@@ -828,6 +833,59 @@
         low
 
         :else s))))
+
+(defn resolve-validator-key
+  "Resolves a validator's epoch signing key descriptor `{:alg :pk-bytes}` strictly from
+   `:validator-keys` in `state` (never `hex->bytes(id)` for v1 `echp1...` Principal IDs)."
+  [state validator-id]
+  (when (and (map? (:validator-keys state)) (string? validator-id))
+    (let [norm (normalize-validator-hex validator-id)]
+      (or (get-in state [:validator-keys validator-id])
+          (when norm (get-in state [:validator-keys norm]))))))
+
+(defn sign-vote-principal
+  "Signs a Streamlet vote payload under context `:vote` using a validator's ML-DSA-65 key
+   (avoiding repeating 1,952 B pubkeys per vote; verifiers resolve via epoch `:validator-keys`)."
+  ([validator-id key-desc vote-payload-bytes]
+   (sign-vote-principal validator-id key-desc vote-payload-bytes (pqc/default-mldsa65-provider)))
+  ([validator-id {:keys [alg sk-bytes]} vote-payload-bytes dsa-provider]
+   (let [ctx-res (principal/wrap-context-bytes :vote vote-payload-bytes)]
+     (cond
+       (not (:ok? ctx-res)) ctx-res
+       (not= :mldsa65 alg) {:ok? false :error :unsupported-validator-alg
+                            :diagnose {:effect :diagnose :reason :unsupported-validator-alg :alg alg}}
+       :else
+       (let [sres (pqc/mldsa65-sign dsa-provider sk-bytes (:bytes ctx-res))]
+         (if-not (:ok? sres)
+           sres
+           {:ok? true
+            :validator-id (normalize-validator-hex validator-id)
+            :alg :mldsa65
+            :sig (:signature sres)}))))))
+
+(defn verify-vote-principal
+  "Verifies a compact ML-DSA-65 Streamlet vote under context `:vote` against epoch `:validator-keys`
+   in `state`, checking both key-to-Principal-ID binding and FIPS 204 ML-DSA-65 signature."
+  ([state validator-id vote-payload-bytes sig-bytes]
+   (verify-vote-principal state validator-id vote-payload-bytes sig-bytes (pqc/default-mldsa65-provider)))
+  ([state validator-id vote-payload-bytes sig-bytes dsa-provider]
+   (let [kdesc (resolve-validator-key state validator-id)
+         ctx-res (principal/wrap-context-bytes :vote vote-payload-bytes)]
+     (cond
+       (not (:ok? ctx-res)) ctx-res
+       (nil? kdesc) {:ok? false :error :unknown-validator-key
+                     :diagnose {:effect :diagnose :reason :unknown-validator-key :validator-id validator-id}}
+       (not= :mldsa65 (:alg kdesc)) {:ok? false :error :unsupported-validator-alg
+                                     :diagnose {:effect :diagnose :reason :unsupported-validator-alg :alg (:alg kdesc)}}
+       :else
+       (let [derived (principal/derive-principal-id :mldsa65 (:pk-bytes kdesc))]
+         (cond
+           (not (:ok? derived)) derived
+           (not= (:principal-id derived) (normalize-validator-hex validator-id))
+           {:ok? false :error :principal-id-binding-mismatch
+            :diagnose {:effect :diagnose :reason :principal-id-binding-mismatch :validator-id validator-id}}
+           :else
+           (pqc/mldsa65-verify dsa-provider (:pk-bytes kdesc) (:bytes ctx-res) sig-bytes)))))))
 
 (defn same-validator-key?
   "Returns true iff `a` and `b` denote the same validator public key under canonical 64/88-hex normalization."

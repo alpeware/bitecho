@@ -424,7 +424,7 @@
    (verify-principal-proof expected-principal-id msg-bytes proof (pqc/default-mldsa65-provider) {}))
   ([expected-principal-id msg-bytes proof dsa-provider]
    (verify-principal-proof expected-principal-id msg-bytes proof dsa-provider {}))
-  ([expected-principal-id msg-bytes proof dsa-provider {:keys [context allow-v0?] :or {allow-v0? true}}]
+  ([expected-principal-id msg-bytes proof dsa-provider {:keys [context allow-v0?] :or {allow-v0? false}}]
    (let [ctx-res (wrap-context-bytes context msg-bytes)
          norm-exp (when (:ok? ctx-res) (normalize-id expected-principal-id {:allow-v0? allow-v0?}))]
      (cond
@@ -624,8 +624,8 @@
          (= (:principal-id norm-prev) (:principal-id norm-new)) (fail-diag :self-rotation-forbidden)
          :else
          (let [msg (rotation-signing-bytes (:principal-id norm-prev) (:principal-id norm-new) epoch)
-               v-prev (verify-principal-proof (:principal-id norm-prev) msg prev-proof dsa-provider)
-               v-new (verify-principal-proof (:principal-id norm-new) msg new-proof dsa-provider)]
+               v-prev (verify-principal-proof (:principal-id norm-prev) msg prev-proof dsa-provider {:allow-v0? true})
+               v-new (verify-principal-proof (:principal-id norm-new) msg new-proof dsa-provider {:allow-v0? false})]
            (cond
              (not (:ok? v-prev)) (fail-diag :rotation-prev-proof-invalid {:cause (:error v-prev)})
              (not (:ok? v-new)) (fail-diag :rotation-new-proof-invalid {:cause (:error v-new)})

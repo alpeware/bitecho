@@ -10,6 +10,7 @@
    100% pure `.cljc` portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
             [bitecho.core.delta :as delta]
             [bitecho.core.protocol.acme :as acme]
             [bitecho.crypto :as crypto]
@@ -554,12 +555,23 @@
        (assoc :prev-pubkey norm-prev
               :rotation-sig (str/lower-case rot-sig))))))
 
+(defn valid-principal-or-spki?
+  "Returns true iff `s` is a checksum-verified v1 `echp1...` Principal ID or a legacy v0 64/88-hex Ed25519 key."
+  [s]
+  (boolean
+   (when-let [h (normalize-hex s)]
+     (cond
+       (str/starts-with? h "echp1") (:ok? (bech32m/bech32m->principal h))
+       (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) (re-matches #"[0-9a-f]{88}" h)
+       (= 64 (count h)) (re-matches #"[0-9a-f]{64}" h)
+       :else false))))
+
 (defn- normalize-spki-hex
-  "Canonicalizes v1 `echp1...` Principal IDs, 64-char raw, or 88-char SPKI DER Ed25519 hex."
+  "Canonicalizes checksum-verified v1 `echp1...` Principal IDs, 64-char raw, or 88-char SPKI DER Ed25519 hex."
   [s]
   (when-let [h (normalize-hex s)]
     (cond
-      (and (str/starts-with? h "echp1") (= 63 (count h))) h
+      (str/starts-with? h "echp1") (when (:ok? (bech32m/bech32m->principal h)) h)
       (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) h
       (= 64 (count h)) (str ed25519-spki-prefix-hex h)
       :else h)))

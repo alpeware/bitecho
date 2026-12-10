@@ -4,6 +4,7 @@
 
    Strictly adheres to AGENTS.md Rule 2 (Pure Functions / Sans-IO) and Rule 5 (Zero Silent Failures)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -28,6 +29,9 @@
                 :else nil)]
     (when (string? raw-s)
       (cond
+        (str/starts-with? raw-s "echp1")
+        (when (:ok? (bech32m/bech32m->principal raw-s)) raw-s)
+
         (and (= 88 (count raw-s))
              (str/starts-with? raw-s spki-ed25519-prefix)
              (re-matches #"[0-9a-f]{88}" raw-s))

@@ -12,6 +12,7 @@
      `206 Partial Content`, gzip compression, and zero-heap `FileChannel` streaming via `bitecho.shell.blob-fs` (Gap G6).
    - Hot-reloadable X.509 TLS manager integrated with `\"tls/current-cert\"` follower replication."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
@@ -2131,7 +2132,9 @@
                                                             ""))))
             valid-pk? (or (nil? pubkey)
                           (and (string? pubkey)
-                               (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$|^echp1[02-9ac-hj-np-z]{58}$" (str/trim pubkey))))]
+                               (let [s (str/trim pubkey)]
+                                 (or (boolean (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" s))
+                                     (:ok? (bech32m/bech32m->principal s))))))]
         (if-not valid-pk?
           (send-response exchange
                          {:response/status 400
@@ -2151,7 +2154,10 @@
 
                             (and local-only? subnet-runtime (:validator-node subnet-runtime))
                             (let [effective-pk (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                              (if (and effective-pk (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$|^echp1[02-9ac-hj-np-z]{58}$" (str/trim (str effective-pk))))
+                              (if (and effective-pk
+                                       (let [s (str/trim (str effective-pk))]
+                                         (or (boolean (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" s))
+                                             (:ok? (bech32m/bech32m->principal s)))))
                                 (infra/fetch-validator-chain-state-snapshots!
                                  subnet-runtime
                                  nil
@@ -2170,7 +2176,10 @@
                                                     (:validator-bootstrap config)
                                                     (:validator-bootstrap subnet-runtime)))
                             (let [effective-pk (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                              (if (and effective-pk (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$|^echp1[02-9ac-hj-np-z]{58}$" (str/trim (str effective-pk))))
+                              (if (and effective-pk
+                                       (let [s (str/trim (str effective-pk))]
+                                         (or (boolean (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" s))
+                                             (:ok? (bech32m/bech32m->principal s)))))
                                 (let [v-snaps (try
                                                 (infra/fetch-validator-chain-state-snapshots!
                                                  subnet-runtime

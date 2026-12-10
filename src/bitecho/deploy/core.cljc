@@ -15,6 +15,8 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
@@ -129,6 +131,18 @@
 
                   (= sig (sha256-hex ["system-audit-sig" expected-hash]))
                   true
+
+                  (and (string? signer)
+                       (str/starts-with? (str/lower-case (str/trim signer)) "echp1")
+                       (map? (:principal-proof record)))
+                  (try
+                    (true? (:ok? (principal/verify-principal-proof
+                                  signer
+                                  (fressian/encode-canonical canon-vec)
+                                  (:principal-proof record)
+                                  (pqc/default-mldsa65-provider)
+                                  {:context :pointer :allow-v0? false})))
+                    (catch #?(:clj Exception :cljs :default) _ false))
 
                   (and (string? signer)
                        (or (= 64 (count signer)) (= 88 (count signer)))

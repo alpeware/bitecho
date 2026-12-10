@@ -10,6 +10,7 @@
    - Async WebCrypto boundary implementing ICryptoBoundary.
    - Deterministic multi-peer browser subnet simulation."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
             [bitecho.cache.core :as cache]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -1026,8 +1027,7 @@
     (and (string? k)
          (or (boolean (re-matches #"^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{88})$" k))
              (and (str/starts-with? k "echp1")
-                  (= 63 (count k))
-                  (boolean (re-matches #"^echp1[02-9ac-hj-np-z]{58}$" k))))) true
+                  (:ok? (bech32m/bech32m->principal k))))) true
     (and (string? k)
          (or (str/starts-with? k "vault:")
              (boolean (re-matches #"^[a-z0-9.-]+\.[a-z]{2,}/[a-zA-Z0-9._/-]+$" k)))) true

@@ -12,6 +12,7 @@
    100% pure `.cljc` portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.wave-c :as wave-c]
@@ -30,14 +31,19 @@
   (when (and (string? s) (not (str/blank? s)))
     (str/lower-case (str/trim s))))
 
-(defn- normalize-pubkey-hex
-  "Normalizes v1 `echp1...` Principal IDs, 88-char X.509 SPKI-DER Ed25519 hex, and 64-char raw Ed25519 hex."
+(defn normalize-principal-or-pubkey
+  "Normalizes checksum-verified v1 `echp1...` Principal IDs (failing closed to nil on bad checksum),
+   88-char X.509 SPKI-DER Ed25519 hex, and 64-char raw Ed25519 hex."
   [s]
   (when-let [h (normalize-hex s)]
     (cond
-      (and (str/starts-with? h "echp1") (= 63 (count h))) h
+      (str/starts-with? h "echp1") (when (:ok? (bech32m/bech32m->principal h)) h)
       (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) (subs h 24)
       :else h)))
+
+(defn- normalize-pubkey-hex
+  [s]
+  (normalize-principal-or-pubkey s))
 
 ;; =============================================================================
 ;; 1. Subnet Policy Hashing & Constrained-Axis Validation (Gaps G5 & G10)
