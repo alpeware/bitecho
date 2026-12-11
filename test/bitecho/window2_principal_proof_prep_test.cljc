@@ -11,12 +11,15 @@
             [bitecho.circles.vault :as vault]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            #?(:clj [bitecho.shell.mesh :as shell-mesh])
             [bitecho.state-machine :as sm]
             [bitecho.storage.app-release :as app-release]
             [clojure.string :as str]
@@ -819,4 +822,150 @@
         (is (false? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig nil)))
         (is (true? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig {:allow-v0? true})))
         (is (true? (#'circle/verify-circle-sig (:principal-id s1) tuple pqc-proof {})))))))
+
+;; =============================================================================
+;; 6. `0x04` `:multisig-mldsa65` `:on-deliver` Unwrap `:sender` Propagation
+;; =============================================================================
+
+(defn- make-0x04-on-deliver-envelope
+  "Builds an `:on-deliver` agent envelope carrying a `0x04` `:multisig-mldsa65` `:transfer`
+   signed by `signers`, carried over the wire by an unrelated Ed25519 `carrier` key."
+  [ms04 signers claimed-sender receiver-pid amount carrier]
+  (let [unsigned-tx (reduce-kv assoc (sorted-map)
+                               {:sender claimed-sender
+                                :receiver receiver-pid
+                                :amount amount
+                                :seq 1
+                                :deps []})
+        tx-bytes (fressian/encode-canonical unsigned-tx)
+        proof (sign-0x04-multisig ms04 signers :tx tx-bytes)
+        transfer-map (assoc unsigned-tx :principal-proof proof)
+        payload-bytes (fressian/encode-canonical {:transfer transfer-map})]
+    (core-mesh/wrap-agent-event
+     {:type :on-deliver
+      :message-id (str "msg-0x04-" amount)
+      :payload payload-bytes}
+     (:pub-hex carrier)
+     (:priv carrier))))
+
+(defn- make-0x04-consensus-sm-state
+  "Builds a minimal consensus-mode state_machine state with an empty `:rotation-registry`
+   (carrier Ed25519 key is NOT bound to the `0x04` principal)."
+  [ms04-pid receiver-pid carrier-pub-hex initial-balance]
+  {:epoch 120
+   :dsa-provider (pqc/default-mldsa65-provider)
+   :rotation-registry (principal/init-rotation-registry)
+   :config {:require-pqc-identity? true}
+   :peers-map {carrier-pub-hex {:pubkey carrier-pub-hex}}
+   :pending-receipts []
+   :known-receipt-ids #{}
+   :ledger {ms04-pid (account/map->AccountState {:balance initial-balance :seq 0 :deps []})
+            receiver-pid (account/map->AccountState {:balance 0 :seq 0 :deps []})}
+   :diagnostics {}})
+
+(deftest test-0x04-multisig-on-deliver-preserves-authenticated-sender-and-stages-consensus-receipt
+  (let [m1 (make-mldsa65-signer "od04-m1")
+        m2 (make-mldsa65-signer "od04-m2")
+        m3 (make-mldsa65-signer "od04-m3")
+        receiver (make-mldsa65-signer "od04-rx")
+        other-m (make-mldsa65-signer "od04-other")
+        ms04 (make-0x04-multisig 2 [m1 m2 m3])
+        ms04-pid (:principal-id ms04)
+        rx-pid (:principal-id receiver)
+        carrier (make-ed25519-signer "od04-unrelated-carrier")
+        dsa-prov (pqc/default-mldsa65-provider)
+        unwrap-opts {:current-epoch 120 :dsa-provider dsa-prov}]
+
+    (testing "2-of-3 0x04 :on-deliver carried by unrelated Ed25519 key unwraps with :sender = 0x04 principal and stages :transfer receipt in consensus mode"
+      (let [env (make-0x04-on-deliver-envelope ms04 [m1 m2] ms04-pid rx-pid 2500 carrier)
+            u-core (core-mesh/unwrap-authenticated-agent-event env unwrap-opts)
+            sm0 (make-0x04-consensus-sm-state ms04-pid rx-pid (:pub-hex carrier) 100000)
+            sm1-core (:state (sm/handle-event sm0 u-core))]
+        (is (some? u-core))
+        (is (= ms04-pid (:sender u-core)))
+        (is (= 1 (count (:pending-receipts sm1-core))))
+        (is (= :transfer (:type (first (:pending-receipts sm1-core)))))
+        (is (= ms04-pid (:sender (first (:pending-receipts sm1-core)))))
+        (is (= 2500 (:amount (first (:pending-receipts sm1-core)))))
+        #?(:clj
+           (let [u-shell (shell-mesh/unwrap-authenticated-agent-event env unwrap-opts)
+                 sm1-shell (:state (sm/handle-event sm0 u-shell))]
+             (is (some? u-shell))
+             (is (= ms04-pid (:sender u-shell)))
+             (is (= 1 (count (:pending-receipts sm1-shell))))
+             (is (= :transfer (:type (first (:pending-receipts sm1-shell)))))
+             (is (= ms04-pid (:sender (first (:pending-receipts sm1-shell)))))
+             (is (= 2500 (:amount (first (:pending-receipts sm1-shell)))))))))
+
+    (testing "Negative: 1-of-3 (< threshold) 0x04 :on-deliver is rejected fail-closed"
+      (let [env-1of3 (make-0x04-on-deliver-envelope ms04 [m1] ms04-pid rx-pid 2500 carrier)]
+        (is (nil? (core-mesh/unwrap-authenticated-agent-event env-1of3 unwrap-opts)))
+        #?(:clj
+           (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-1of3 unwrap-opts))))))
+
+    (testing "Negative: forged :sender mismatch on 0x04 :on-deliver is rejected fail-closed"
+      (let [;; Proof is for ms04, but transfer claims :sender = other-m (mismatch against descriptor)
+            env-forged-sender (make-0x04-on-deliver-envelope ms04 [m1 m2] (:principal-id other-m) rx-pid 2500 carrier)
+            ;; Proof signed over ms04, then :sender mutated after signing
+            unsigned-tx (reduce-kv assoc (sorted-map)
+                                   {:sender ms04-pid
+                                    :receiver rx-pid
+                                    :amount 2500
+                                    :seq 1
+                                    :deps []})
+            proof (sign-0x04-multisig ms04 [m1 m2] :tx (fressian/encode-canonical unsigned-tx))
+            tampered-tx (assoc unsigned-tx :sender (:principal-id other-m) :principal-proof proof)
+            env-mutated-sender (core-mesh/wrap-agent-event
+                                {:type :on-deliver
+                                 :message-id "msg-0x04-mutated"
+                                 :payload (fressian/encode-canonical {:transfer tampered-tx})}
+                                (:pub-hex carrier)
+                                (:priv carrier))]
+        (is (nil? (core-mesh/unwrap-authenticated-agent-event env-forged-sender unwrap-opts)))
+        (is (nil? (core-mesh/unwrap-authenticated-agent-event env-mutated-sender unwrap-opts)))
+        #?(:clj
+           (do
+             (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-forged-sender unwrap-opts)))
+             (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-mutated-sender unwrap-opts)))))))))
+
+(defspec ^{:doc "Property: any valid 2-of-3 quorum subset for a 0x04 :multisig-mldsa65 :on-deliver transfer carried by an unrelated Ed25519 key unwraps with :sender = 0x04 principal and stages a consensus :transfer receipt, while 1-of-3 is always rejected."}
+  prop-0x04-multisig-on-deliver-sender-and-quorum-invariants 6
+  (let [m1 (make-mldsa65-signer "prop-od04-m1")
+        m2 (make-mldsa65-signer "prop-od04-m2")
+        m3 (make-mldsa65-signer "prop-od04-m3")
+        members [m1 m2 m3]
+        receiver (make-mldsa65-signer "prop-od04-rx")
+        ms04 (make-0x04-multisig 2 members)
+        ms04-pid (:principal-id ms04)
+        rx-pid (:principal-id receiver)
+        carrier (make-ed25519-signer "prop-od04-carrier")
+        dsa-prov (pqc/default-mldsa65-provider)
+        unwrap-opts {:current-epoch 120 :dsa-provider dsa-prov}]
+    (prop/for-all
+     [amount (gen/choose 1 50000)
+      [i j] (gen/elements [[0 1] [0 2] [1 2]])]
+     (let [env-ok (make-0x04-on-deliver-envelope ms04 [(nth members i) (nth members j)] ms04-pid rx-pid amount carrier)
+           env-low (make-0x04-on-deliver-envelope ms04 [(nth members i)] ms04-pid rx-pid amount carrier)
+           u-core (core-mesh/unwrap-authenticated-agent-event env-ok unwrap-opts)
+           sm0 (make-0x04-consensus-sm-state ms04-pid rx-pid (:pub-hex carrier) 100000)
+           sm1-core (:state (sm/handle-event sm0 u-core))
+           core-ok? (and (some? u-core)
+                         (= ms04-pid (:sender u-core))
+                         (= 1 (count (:pending-receipts sm1-core)))
+                         (= :transfer (:type (first (:pending-receipts sm1-core))))
+                         (= ms04-pid (:sender (first (:pending-receipts sm1-core))))
+                         (= amount (:amount (first (:pending-receipts sm1-core))))
+                         (nil? (core-mesh/unwrap-authenticated-agent-event env-low unwrap-opts)))
+           shell-ok? #?(:clj
+                        (let [u-shell (shell-mesh/unwrap-authenticated-agent-event env-ok unwrap-opts)
+                              sm1-shell (:state (sm/handle-event sm0 u-shell))]
+                          (and (some? u-shell)
+                               (= ms04-pid (:sender u-shell))
+                               (= 1 (count (:pending-receipts sm1-shell)))
+                               (= :transfer (:type (first (:pending-receipts sm1-shell))))
+                               (= ms04-pid (:sender (first (:pending-receipts sm1-shell))))
+                               (= amount (:amount (first (:pending-receipts sm1-shell))))
+                               (nil? (shell-mesh/unwrap-authenticated-agent-event env-low unwrap-opts))))
+                        :cljs true)]
+       (and core-ok? shell-ok?)))))
 
