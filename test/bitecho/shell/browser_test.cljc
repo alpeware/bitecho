@@ -541,7 +541,9 @@
             "keystore-security-tier" "backup-seq" "backup-last-cid" "backup-path"
             "petname-tombstones" "artifact-tombstones" "session-high-water"
             "quarantined?" "quarantine-reason"
-            "session-rollback-quarantined" "session-quarantined" "backup-publish-failed"}
+            "session-rollback-quarantined" "session-quarantined" "backup-publish-failed"
+            ;; BIP-047 PQC identity & enforcement policy keys
+            "principal-id" "sig-alg" "require-pqc?" "require-pqc-identity?" "pqc-suite-required-rejected"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)
@@ -687,9 +689,9 @@
                                 :session-id :channel :transport :last-error :metadata
                                 :ice-disconnects :ice-reconnects :last-ice-state :last-connection-state
                                 :close-count :dial-failures :event-seq :recent-events}
-            real-code-keys (disj (into #{} (concat (collect-keys base-light)
-                                                   (collect-keys populated-light)
-                                                   (collect-keys base-anchor)
+            real-code-keys (disj (into #{} (concat (collect-keys (dissoc base-light :read-index))
+                                                   (collect-keys (dissoc populated-light :read-index))
+                                                   (collect-keys (dissoc base-anchor :read-index))
                                                    (collect-keys base-conn)
                                                    (collect-keys (:escrows sm5))))
                                  :privkey-bytes :caller-x25519-priv :callee-x25519-priv :ephemeral-priv
@@ -697,23 +699,41 @@
                                  :session-id :channel :transport :last-error :metadata
                                  :ice-disconnects :ice-reconnects :last-ice-state :last-connection-state
                                  :close-count :dial-failures :event-seq :recent-events)
-            loaded-light (atom nil)]
+            loaded-light (atom nil)
+            pqc-pid "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8q"
+            pqc-light (-> (light-core/init-light-state {:pubkey-hex pub1 :principal-id pqc-pid :sig-alg :mldsa65}
+                                                       {:economy-enabled? true
+                                                        :require-pqc? true
+                                                        :require-pqc-identity? true})
+                          (assoc :privkey-bytes "SECRET-ED"
+                                 :diagnostics {:pqc-suite-required-rejected 2}))
+            pqc-sanitized (browser/sanitize-state-for-persistence pqc-light)]
         (browser/persist-state! populated-light nil)
         (browser/load-persisted-state (fn [_err st] (reset! loaded-light st)))
-        ;; R9-L3: Every non-secret key produced by real state constructors and reducers is allowed
+        ;; R9-L3: Every non-secret persistent key produced by real state constructors and reducers is allowed
         (is (every? browser/allowed-persistence-key? real-code-keys)
             (str "Disallowed real-code keys: " (pr-str (remove browser/allowed-persistence-key? real-code-keys))))
         (is (every? intentional-drops
                     (remove browser/allowed-persistence-key?
-                            (concat (collect-keys base-light)
-                                    (collect-keys populated-light)
-                                    (collect-keys base-anchor)
+                            (concat (collect-keys (dissoc base-light :read-index))
+                                    (collect-keys (dissoc populated-light :read-index))
+                                    (collect-keys (dissoc base-anchor :read-index))
                                     (collect-keys base-conn)))))
-        ;; All 51 top-level init-light-state keys and all non-secret init-anchor-state / initial-conn-state keys survive intact
-        (is (= 51 (count (keys base-light))))
-        (is (= (set (keys base-light)) (set (keys sanitized-light))))
-        (is (= (set (keys base-light)) (set (keys @loaded-light))))
-        (is (= (disj (set (keys base-anchor)) :privkey-bytes)
+        ;; BIP-034 §2: derived :read-index is stripped by state-root on persistence
+        (is (not (contains? sanitized-light :read-index)))
+        (is (not (contains? @loaded-light :read-index)))
+        ;; BIP-047: PQC identity & policy keys survive persistence while secrets strip cleanly
+        (is (= pqc-pid (:principal-id pqc-sanitized)))
+        (is (= :mldsa65 (:sig-alg pqc-sanitized)))
+        (is (true? (:require-pqc? pqc-sanitized)))
+        (is (true? (:require-pqc-identity? pqc-sanitized)))
+        (is (= 2 (get-in pqc-sanitized [:diagnostics :pqc-suite-required-rejected])))
+        (is (not (contains? pqc-sanitized :privkey-bytes)))
+        ;; All 58 top-level init-light-state keys (57 persistent + stripped :read-index) and all non-secret anchor/conn keys survive
+        (is (= 58 (count (keys base-light))))
+        (is (= (disj (set (keys base-light)) :read-index) (set (keys sanitized-light))))
+        (is (= (disj (set (keys base-light)) :read-index) (set (keys @loaded-light))))
+        (is (= (disj (set (keys base-anchor)) :privkey-bytes :read-index)
                (set (keys sanitized-anchor))))
         (is (= (disj (set (keys base-conn)) :channel :transport)
                (set (keys sanitized-conn))))
