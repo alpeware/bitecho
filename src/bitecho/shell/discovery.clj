@@ -2,6 +2,8 @@
   "Bootstrap peer and WebRTC connection descriptor discovery and parsing.
    Supports both canonical EDN (devnet/bootstrap.edn) and text (devnet/bootstrap.txt) formats."
   (:require [bitecho.core.protocol.relay :as relay]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-node]
             [bitecho.shell.identity :as identity]
             [clojure.edn :as edn]
@@ -14,15 +16,28 @@
   #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$")
 
 (defn- validate-pubkey!
-  "Validates a public key hex string, returning its lowercase string or throwing on failure."
+  "Validates a public key hex string or v1 `echp1...` Principal ID, returning its
+   canonical lowercase string or throwing on failure."
   [pubkey-str context-label]
   (let [cleaned (when (string? pubkey-str) (str/trim pubkey-str))]
-    (when-not (and cleaned (re-matches valid-pubkey-regex cleaned))
+    (cond
+      (and cleaned (re-matches valid-pubkey-regex cleaned))
+      (str/lower-case cleaned)
+
+      (and cleaned (str/starts-with? (str/lower-case cleaned) "echp1"))
+      (let [r (principal/normalize-id cleaned {:allow-v0? false})]
+        (if (:ok? r)
+          (:principal-id r)
+          (throw (ex-info (str "Invalid descriptor: " context-label " principal ID is invalid")
+                          {:error :invalid-descriptor
+                           :field context-label
+                           :pubkey pubkey-str}))))
+
+      :else
       (throw (ex-info (str "Invalid descriptor: " context-label " public key hex string is invalid")
                       {:error :invalid-descriptor
                        :field context-label
-                       :pubkey pubkey-str})))
-    (str/lower-case cleaned)))
+                       :pubkey pubkey-str})))))
 
 (defn- normalize-node-entry
   "Validates and normalizes a single validator node entry map."
@@ -79,6 +94,7 @@
         issued-ep (when-let [ie (:issued-epoch data)] (long ie))
         expires-ep (when-let [ee (:expires-epoch data)] (long ee))
         sig (when-let [s (:signature data)] (str/trim (str s)))
+        pproof (when (map? (:principal-proof data)) (:principal-proof data))
         relay-url (when-let [ru (:relay-url data)] (relay/normalize-relay-base-url ru))
         nodes-map (or (:nodes data) {})
         _ (when (empty? nodes-map)
@@ -105,6 +121,7 @@
       issued-ep (assoc :issued-epoch issued-ep)
       expires-ep (assoc :expires-epoch expires-ep)
       sig (assoc :signature sig)
+      (map? pproof) (assoc :principal-proof pproof)
       (seq relay-url) (assoc :relay-url relay-url)
       (contains? data :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? data)))
       (some? (:burn-floor data)) (assoc :burn-floor (long (:burn-floor data)))
@@ -156,13 +173,18 @@
                                       {:line trimmed :error :invalid-validator-entry}))))))))
         net-match (re-find #"(?im)^Network:\s*([a-zA-Z0-9_\-]+)" txt-str)
         dom-match (re-find #"(?im)^Domain:\s*([^\s]+)" txt-str)
-        auth-match (re-find #"(?im)^Authority Pubkey:\s*([0-9a-fA-F]+)" txt-str)
+        auth-match (re-find #"(?im)^Authority Pubkey:\s*([^\s]+)" txt-str)
         issued-match (re-find #"(?im)^Issued Epoch:\s*([0-9]+)" txt-str)
         expires-match (re-find #"(?im)^Expires Epoch:\s*([0-9]+)" txt-str)
         sig-match (re-find #"(?im)^Authority Signature:\s*([0-9a-fA-F]+)" txt-str)
-        treasury-match (re-find #"(?im)^Treasury Public Key:\s*([0-9a-fA-F]+)" txt-str)
-        custody-match (re-find #"(?im)^Custody Public Key:\s*([0-9a-fA-F]+)" txt-str)
-        dir-match (re-find #"(?im)^Directory Authority Public Key:\s*([0-9a-fA-F]+)" txt-str)
+        pp-match (re-find #"(?im)^Authority Principal Proof:\s*([^\s]+)$" txt-str)
+        pproof (when pp-match
+                 (let [parsed-pp (try (fressian/decode-wire (fressian/hex->bytes (str/trim (second pp-match))))
+                                      (catch Exception _ nil))]
+                   (when (map? parsed-pp) parsed-pp)))
+        treasury-match (re-find #"(?im)^Treasury Public Key:\s*([^\s]+)" txt-str)
+        custody-match (re-find #"(?im)^Custody Public Key:\s*([^\s]+)" txt-str)
+        dir-match (re-find #"(?im)^Directory Authority Public Key:\s*([^\s]+)" txt-str)
         econ-match (re-find #"(?im)^Economy Enabled:\s*([^\s]+)" txt-str)
         burn-floor-match (re-find #"(?im)^Burn Floor:\s*([0-9]+)" txt-str)
         min-burn-match (re-find #"(?im)^Min Signaling Burn:\s*([0-9]+)" txt-str)
@@ -209,6 +231,7 @@
       issued-ep (assoc :issued-epoch issued-ep)
       expires-ep (assoc :expires-epoch expires-ep)
       sig (assoc :signature sig)
+      (map? pproof) (assoc :principal-proof pproof)
       (seq relay-url) (assoc :relay-url relay-url)
       (some? econ-enabled) (assoc :economy-enabled? econ-enabled)
       burn-floor (assoc :burn-floor burn-floor)
@@ -229,6 +252,10 @@
       (.append sb (str "Expires Epoch: " ee "\n")))
     (when-let [sig (:signature desc)]
       (.append sb (str "Authority Signature: " sig "\n")))
+    (when-let [pproof (:principal-proof desc)]
+      (when (map? pproof)
+        (.append sb (str "Authority Principal Proof: "
+                         (fressian/bytes->hex (fressian/encode-wire pproof)) "\n"))))
     (.append sb (str "Treasury Public Key: " (:treasury-pubkey desc) "\n"))
     (.append sb (str "Custody Public Key: " (:custody-pubkey desc) "\n"))
     (when-let [dp (:directory-pubkey desc)]
@@ -288,6 +315,7 @@
    #"(?i)^Issued Epoch:"
    #"(?i)^Expires Epoch:"
    #"(?i)^Authority Signature:"
+   #"(?i)^Authority Principal Proof:"
    #"(?i)^Treasury Public Key:"
    #"(?i)^Custody Public Key:"
    #"(?i)^Directory Authority Public Key:"
@@ -326,7 +354,7 @@
                     ;; EDN string diagnostics
                     (let [data (try (edn/read-string trimmed-input) (catch Exception _ {}))
                           known-keys #{:network :domain :authority-pubkey :issued-epoch :expires-epoch
-                                       :signature :treasury-pubkey :custody-pubkey :directory-pubkey
+                                       :signature :principal-proof :treasury-pubkey :custody-pubkey :directory-pubkey
                                        :economy-enabled? :burn-floor :min-signaling-burn :relay-url
                                        :nodes :dropped-entries :diagnostics :dropped}
                           extra (remove known-keys (keys data))]
@@ -406,16 +434,23 @@
          expected-pk (:expected-authority-pubkey opts)
          verify-sig? (:verify-signature? opts)
          current-epoch (:current-epoch opts)
+         req-pqc-id? (boolean (:require-pqc-identity? opts))
+         missing-expected? (if (coll? expected-pk)
+                             (empty? expected-pk)
+                             (str/blank? (str expected-pk)))
          must-verify? (or (true? verify-sig?)
                           (some? expected-pk)
                           (and (not (false? verify-sig?))
-                               (or remote-url? (some? (:signature desc)))))]
+                               (or remote-url? (some? (:signature desc)) (map? (:principal-proof desc)))))]
      (when must-verify?
-       (if (and (true? verify-sig?) (str/blank? (str expected-pk)))
+       (if (and (true? verify-sig?) missing-expected?)
          (throw (ex-info "Missing required expected-authority-pubkey for bootstrap verification"
                          {:type :UntrustedBootstrapDescriptor :error :missing-expected-authority-pubkey :descriptor desc}))
          (let [auth-pk (or expected-pk default-devnet-authority-pubkey)
-               v-res (light-node/verify-bootstrap-descriptor auth-pk desc current-epoch)]
+               v-res (light-node/verify-bootstrap-descriptor
+                      auth-pk desc current-epoch
+                      (cond-> {}
+                        (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? req-pqc-id?)))]
            (when-not (:ok? v-res)
              (throw (ex-info (str "Bootstrap descriptor verification failed: " (:error v-res))
                              {:type :UntrustedBootstrapDescriptor :error (:error v-res) :descriptor desc}))))))

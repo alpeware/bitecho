@@ -538,6 +538,7 @@
       :genesis-anchor-cid (some-> (:genesis-anchor-cid opts) str str/trim str/lower-case)
       :trusted-signers (set (map #(str/lower-case (str/trim (str %))) (:trusted-signers opts)))
       :threshold (long (or (:threshold opts) 2))
+      :require-pqc-identity? (boolean (:require-pqc-identity? opts))
       :max-bytes (:max-bytes opts)
       :current-seq (long (or (:current-seq opts) 0))
       :active-release nil
@@ -614,6 +615,7 @@
                          {:genesis-anchor-cid pinned-genesis
                           :trusted-signers (:trusted-signers st)
                           :threshold (:threshold st)
+                          :require-pqc-identity? (boolean (:require-pqc-identity? st))
                           :max-bytes (:max-bytes st)
                           :lkg-release-cid (:lkg-release-cid st)})]
             (if-not (:ok? val-res)

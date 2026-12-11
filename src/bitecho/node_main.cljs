@@ -18,6 +18,7 @@
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
@@ -339,12 +340,24 @@
 (defn- validate-pubkey!
   [pubkey-str context-label]
   (let [cleaned (when (string? pubkey-str) (str/trim pubkey-str))]
-    (when-not (and cleaned (re-matches valid-pubkey-regex cleaned))
+    (cond
+      (and cleaned (re-matches valid-pubkey-regex cleaned))
+      (str/lower-case cleaned)
+
+      (and cleaned (str/starts-with? (str/lower-case cleaned) "echp1"))
+      (let [r (principal/normalize-id cleaned {:allow-v0? false})]
+        (if (:ok? r)
+          (:principal-id r)
+          (throw (ex-info (str "Invalid descriptor: " context-label " principal ID is invalid")
+                          {:error :invalid-descriptor
+                           :field context-label
+                           :pubkey pubkey-str}))))
+
+      :else
       (throw (ex-info (str "Invalid descriptor: " context-label " public key hex string is invalid")
                       {:error :invalid-descriptor
                        :field context-label
-                       :pubkey pubkey-str})))
-    (str/lower-case cleaned)))
+                       :pubkey pubkey-str})))))
 
 (defn- parse-long-safe
   [v default-val]
@@ -397,6 +410,7 @@
         issued-ep (when-let [ie (:issued-epoch data)] (parse-long-safe ie nil))
         expires-ep (when-let [ee (:expires-epoch data)] (parse-long-safe ee nil))
         sig (when-let [s (:signature data)] (str/trim (str s)))
+        pproof (when (map? (:principal-proof data)) (:principal-proof data))
         relay-url (or (when-let [ru (:relay-url data)] (relay/normalize-relay-base-url ru))
                       (when (= dom "bitecho.org") "https://ns1.bitecho.org"))
         nodes-map (or (:nodes data) {})
@@ -424,6 +438,7 @@
       issued-ep (assoc :issued-epoch issued-ep)
       expires-ep (assoc :expires-epoch expires-ep)
       sig (assoc :signature sig)
+      (map? pproof) (assoc :principal-proof pproof)
       (seq relay-url) (assoc :relay-url relay-url)
       (contains? data :economy-enabled?) (assoc :economy-enabled? (boolean (:economy-enabled? data)))
       (some? (:burn-floor data)) (assoc :burn-floor (long (:burn-floor data)))
@@ -479,13 +494,18 @@
                             lines))
         net-str (find-header #"(?i)^Network:\s*([a-zA-Z0-9_\-]+)")
         dom (find-header #"(?i)^Domain:\s*([^\s]+)")
-        auth-raw (find-header #"(?i)^Authority Pubkey:\s*([0-9a-fA-F]+)")
+        auth-raw (find-header #"(?i)^Authority Pubkey:\s*([^\s]+)")
         issued-raw (find-header #"(?i)^Issued Epoch:\s*([0-9]+)")
         expires-raw (find-header #"(?i)^Expires Epoch:\s*([0-9]+)")
         sig (find-header #"(?i)^Authority Signature:\s*([0-9a-fA-F]+)")
-        treasury-raw (find-header #"(?i)^Treasury Public Key:\s*([0-9a-fA-F]+)")
-        custody-raw (find-header #"(?i)^Custody Public Key:\s*([0-9a-fA-F]+)")
-        dir-raw (find-header #"(?i)^Directory Authority Public Key:\s*([0-9a-fA-F]+)")
+        pp-raw (find-header #"(?i)^Authority Principal Proof:\s*([^\s]+)")
+        pproof (when pp-raw
+                 (let [parsed-pp (try (fressian/decode-wire (fressian/hex->bytes (str/trim pp-raw)))
+                                      (catch :default _ nil))]
+                   (when (map? parsed-pp) parsed-pp)))
+        treasury-raw (find-header #"(?i)^Treasury Public Key:\s*([^\s]+)")
+        custody-raw (find-header #"(?i)^Custody Public Key:\s*([^\s]+)")
+        dir-raw (find-header #"(?i)^Directory Authority Public Key:\s*([^\s]+)")
         econ-raw (find-header #"(?i)^Economy Enabled:\s*([^\s]+)")
         burn-floor-raw (find-header #"(?i)^Burn Floor:\s*([0-9]+)")
         min-burn-raw (find-header #"(?i)^Min Signaling Burn:\s*([0-9]+)")
@@ -539,6 +559,7 @@
       issued-ep (assoc :issued-epoch issued-ep)
       expires-ep (assoc :expires-epoch expires-ep)
       sig (assoc :signature sig)
+      (map? pproof) (assoc :principal-proof pproof)
       (seq relay-url) (assoc :relay-url relay-url)
       (some? econ-enabled) (assoc :economy-enabled? econ-enabled)
       burn-floor (assoc :burn-floor burn-floor)
@@ -576,6 +597,7 @@
    #"(?i)^Issued Epoch:"
    #"(?i)^Expires Epoch:"
    #"(?i)^Authority Signature:"
+   #"(?i)^Authority Principal Proof:"
    #"(?i)^Treasury Public Key:"
    #"(?i)^Custody Public Key:"
    #"(?i)^Directory Authority Public Key:"
@@ -614,7 +636,7 @@
                     ;; EDN string diagnostics
                     (let [data (try (edn/read-string trimmed-input) (catch :default _ {}))
                           known-keys #{:network :domain :authority-pubkey :issued-epoch :expires-epoch
-                                       :signature :treasury-pubkey :custody-pubkey :directory-pubkey
+                                       :signature :principal-proof :treasury-pubkey :custody-pubkey :directory-pubkey
                                        :economy-enabled? :burn-floor :min-signaling-burn :relay-url
                                        :nodes :dropped-entries :diagnostics :dropped}
                           extra (remove known-keys (keys data))]
@@ -1346,13 +1368,17 @@
                                expected-pk (:expected-authority-pubkey opts)
                                verify-sig? (:verify-signature? opts)
                                current-epoch (:current-epoch opts)
+                               req-pqc-id? (boolean (:require-pqc-identity? opts))
                                must-verify? (or (true? verify-sig?)
                                                 (some? expected-pk)
                                                 (and (not (false? verify-sig?))
-                                                     (or remote-url? (some? (:signature desc)))))]
+                                                     (or remote-url? (some? (:signature desc)) (map? (:principal-proof desc)))))]
                            (when must-verify?
                              (let [auth-pk (or expected-pk default-devnet-authority-pubkey)
-                                   v-res (light-core/verify-bootstrap-descriptor auth-pk desc current-epoch)]
+                                   v-res (light-core/verify-bootstrap-descriptor
+                                          auth-pk desc current-epoch
+                                          (cond-> {}
+                                            (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? req-pqc-id?)))]
                                (when-not (:ok? v-res)
                                  (throw (ex-info (str "Bootstrap descriptor verification failed: " (:error v-res))
                                                  {:type :UntrustedBootstrapDescriptor :error (:error v-res)})))))

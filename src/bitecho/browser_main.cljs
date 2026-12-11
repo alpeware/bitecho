@@ -666,6 +666,11 @@
          pubkey-hex (fressian/bytes->hex (:public-key keypair))
          subscribe-subnets (or (:subscribe-subnets opts-map) (:subscribeSubnets opts-map)
                                (:subscribed-subnets opts-map) (:subscribedSubnets opts-map))
+         require-pqc? (boolean (or (:require-pqc? opts-map) (:requirePqc opts-map)))
+         require-pqc-id? (boolean (or (:require-pqc-identity? opts-map) (:requirePqcIdentity opts-map)))
+         principal-id (or (:principal-id opts-map) (:principalId opts-map))
+         sig-alg (or (:sig-alg opts-map) (:sigAlg opts-map))
+         trusted-auths (or (:trusted-authority-pubkeys opts-map) (:trustedAuthorityPubkeys opts-map))
          init-light (light-core/init-light-state {:pubkey-hex pubkey-hex}
                                                  (cond-> {:subnet-id raw-subnet-id
                                                           :network-uri active-net
@@ -673,65 +678,73 @@
                                                           :economy-enabled? true
                                                           :burn-floor 100
                                                           :autonomous? false}
-                                                   (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)))
+                                                   (some? subscribe-subnets) (assoc :subscribe-subnets subscribe-subnets)
+                                                   require-pqc? (assoc :require-pqc? true)
+                                                   require-pqc-id? (assoc :require-pqc-identity? true)
+                                                   principal-id (assoc :principal-id principal-id)
+                                                   sig-alg (assoc :sig-alg sig-alg)))
          subnet-id (:subnet-id init-light)
          light-st (cond-> (assoc init-light :petnames default-petnames :petname-meta {} :max-epoch-skew 15)
-                    relay-url (assoc :relay-url relay-url))
+                    relay-url (assoc :relay-url relay-url)
+                    (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths)))
          conn-state (browser/initial-conn-state {:peer-id node-id :subnet-id subnet-id})
          mesh-conns (browser/initial-mesh-conns-state)
-         node-atom (atom {:peer-id node-id
-                          :subnet-id subnet-id
-                          :explicit-subnet-id explicit-subnet-id
-                          :default-subnet-id default-subnet-id
-                          :reset-network-state? reset-network-state?
-                          :relay-url relay-url
-                          :sync-interval-ms sync-interval-ms
-                          :stall-threshold-ms stall-threshold-ms
-                          :keypair keypair
-                          :x25519 x25519
-                          :conn conn-state
-                          :mesh-conns mesh-conns
-                          :auto-sync (sync-core/init-sync-state
-                                      (cond-> {:generation 1}
-                                        sync-interval-ms (assoc :interval-ms sync-interval-ms)
-                                        stall-threshold-ms (assoc :stall-threshold-ms stall-threshold-ms)))
-                          :instance-lock (lock-core/init-lock-state
-                                          {:mode :web-lock
-                                           :lock-id (str "bitecho-node-"
-                                                         (or (:subnet-id light-st) (:subnet-id opts-map) config/default-network-uri)
-                                                         "-"
-                                                         (or (:pubkey light-st) "anon"))
-                                           :self-id (str "tab-" (.now js/Date))
-                                           :runtime "browser"
-                                           :generation 1})
-                          :light-state light-st
-                          :petnames default-petnames
-                          :petname-meta {}
-                          :chat-history []
-                          :active-channels {}
-                          :p2p-channels {}
-                          :state-root
-                          (reduce (fn [r spec]
-                                    (first (state-root/register-resource-registry r spec)))
-                                  (state-root/register-persistence-sanitizer
-                                   (state-root/init-state-root {:node-id (or (:pubkey light-st) "browser") :runtime :browser})
-                                   browser/sanitize-state-for-persistence)
-                                  [{:registry/name :shell/p2p-channels
-                                    :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :oldest}
-                                    :registry/reaper {:on-close true :on-overwrite true}
-                                    :registry/destroy! (fn [entry]
-                                                         (when-let [^js ch (:channel entry)]
-                                                           (try (.close ch) (catch :default _ nil))))}
-                                   {:registry/name :shell/active-channels
-                                    :registry/bound {:max-entries 32 :max-bytes nil :eviction :reconnect-reset}
-                                    :registry/reaper {:on-reconnect true}
-                                    :registry/destroy! (fn [^js ch]
-                                                         (when ch (try (.close ch) (catch :default _ nil))))}])
-                          :sessions {}
-                          :inbox []
-                          :outbox []
-                          :burned-ech 0
-                          :autonomous? false})]
+         node-atom (atom (cond-> {:peer-id node-id
+                                  :subnet-id subnet-id
+                                  :explicit-subnet-id explicit-subnet-id
+                                  :default-subnet-id default-subnet-id
+                                  :reset-network-state? reset-network-state?
+                                  :relay-url relay-url
+                                  :sync-interval-ms sync-interval-ms
+                                  :stall-threshold-ms stall-threshold-ms
+                                  :keypair keypair
+                                  :x25519 x25519
+                                  :conn conn-state
+                                  :mesh-conns mesh-conns
+                                  :auto-sync (sync-core/init-sync-state
+                                              (cond-> {:generation 1}
+                                                sync-interval-ms (assoc :interval-ms sync-interval-ms)
+                                                stall-threshold-ms (assoc :stall-threshold-ms stall-threshold-ms)))
+                                  :instance-lock (lock-core/init-lock-state
+                                                  {:mode :web-lock
+                                                   :lock-id (str "bitecho-node-"
+                                                                 (or (:subnet-id light-st) (:subnet-id opts-map) config/default-network-uri)
+                                                                 "-"
+                                                                 (or (:pubkey light-st) "anon"))
+                                                   :self-id (str "tab-" (.now js/Date))
+                                                   :runtime "browser"
+                                                   :generation 1})
+                                  :light-state light-st
+                                  :petnames default-petnames
+                                  :petname-meta {}
+                                  :chat-history []
+                                  :active-channels {}
+                                  :p2p-channels {}
+                                  :state-root
+                                  (reduce (fn [r spec]
+                                            (first (state-root/register-resource-registry r spec)))
+                                          (state-root/register-persistence-sanitizer
+                                           (state-root/init-state-root {:node-id (or (:pubkey light-st) "browser") :runtime :browser})
+                                           browser/sanitize-state-for-persistence)
+                                          [{:registry/name :shell/p2p-channels
+                                            :registry/bound {:max-entries state-root/default-max-p2p-peers :max-bytes nil :eviction :oldest}
+                                            :registry/reaper {:on-close true :on-overwrite true}
+                                            :registry/destroy! (fn [entry]
+                                                                 (when-let [^js ch (:channel entry)]
+                                                                   (try (.close ch) (catch :default _ nil))))}
+                                           {:registry/name :shell/active-channels
+                                            :registry/bound {:max-entries 32 :max-bytes nil :eviction :reconnect-reset}
+                                            :registry/reaper {:on-reconnect true}
+                                            :registry/destroy! (fn [^js ch]
+                                                                 (when ch (try (.close ch) (catch :default _ nil))))}])
+                                  :sessions {}
+                                  :inbox []
+                                  :outbox []
+                                  :burned-ech 0
+                                  :autonomous? false}
+                           require-pqc? (assoc :require-pqc? true)
+                           require-pqc-id? (assoc :require-pqc-identity? true)
+                           (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths))))]
      (reset! active-node-atom node-atom)
      ;; BIP-025 (V-RT5): Trigger v1->v2 IDB blob migration before any persist-state overwrite can occur.
      (when-not (false? (:restore-persisted? opts-map))
@@ -1880,99 +1893,110 @@
    so every ICE disconnect, failure, error, or close is tracked with zero silent losses (Rules 4 & 5)."
   ([] (connect-mesh nil))
   ([opts]
-   (if-not (:ok? (light-core/verify-bootstrap-descriptor default-authority-pubkey default-bootstrap-descriptor 0))
-     (clj->js {:ok false :error "untrusted-bootstrap-descriptor"})
-     (let [node-atom (or @active-node-atom (init-node nil))
-           _opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
-           _ (doseq [[_nid tid] @keepalive-timers-atom]
-               (try (js/clearInterval tid) (catch :default _ nil)))
-           _ (reset! keepalive-timers-atom {})
-           _ (doseq [[_nid old-dc] (:active-channels @node-atom)]
-               (when old-dc
-                 (try (.close old-dc) (catch :default _ nil))))
-           _ (when-let [old-rt @redial-timer-atom]
-               (try (js/clearInterval old-rt) (catch :default _ nil))
-               (reset! redial-timer-atom nil))
-           _ (swap! node-atom assoc
-                    :active-channels {}
-                    :redial-state (browser/initial-redial-state {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}))
-           node1 (get default-bootstrap-nodes :node1)
-           dial-validator!
-           (fn dial-validator! [nid-str ncfg]
-             (let [sdp (browser/format-validator-sdp-answer ncfg)
-                   target-url (str "rtc://" (:ip ncfg) ":" (:agent-port ncfg))]
-               (browser/connect-webrtc!
-                nil
-                {:peer-id nid-str
-                 :target-url target-url
-                 :answer-sdp sdp
-                 :channel-label "bitecho"
-                 :dispatch! (fn [ev eff-handler]
-                              (dispatch-mesh-peer-event! node-atom nid-str ev eff-handler))
-                 :on-open (fn [open-info]
-                            (dispatch-redial-event!
-                             node-atom
-                             {:type :peer-open :peer-id nid-str :generation (:generation open-info) :now-ms (.now js/Date)}
-                             dial-validator!)
-                            (on-validator-channel-open! node-atom nid-str (:channel open-info) (:generation open-info)))
-                 :on-close (fn [_close-info]
-                             (when-let [tid (get @keepalive-timers-atom nid-str)]
-                               (try (js/clearInterval tid) (catch :default _ nil))
-                               (swap! keepalive-timers-atom dissoc nid-str))
-                             (dispatch-redial-event!
-                              node-atom
-                              {:type :peer-down :peer-id nid-str :now-ms (.now js/Date)}
-                              dial-validator!)
-                             (notify-ui-listeners!))
-                 :on-diagnose (fn [diag-eff]
-                                (when (contains? #{:ice-disconnected :ice-failed :ice-closed :dial-failed} (:kind diag-eff))
-                                  (dispatch-redial-event!
-                                   node-atom
-                                   {:type (if (= :dial-failed (:kind diag-eff)) :dial-failed :peer-down)
-                                    :peer-id nid-str
-                                    :generation (:generation diag-eff)
-                                    :now-ms (.now js/Date)}
-                                   dial-validator!))
-                                (notify-ui-listeners!))
-                 :on-deliver-message (fn [env]
-                                       (handle-inbound-wire-envelope! node-atom env))})))
-           relay-origin (or (when (and (exists? js/window) (.-location js/window) (.-origin (.-location js/window)))
-                              (let [o (str (.-origin (.-location js/window)))]
-                                (if (str/starts-with? o "http") o "https://ns1.bitecho.org")))
-                            "https://ns1.bitecho.org")]
+   (let [opts-map (when opts (if (map? opts) opts (js->clj opts :keywordize-keys true)))
+         cur-node (when-let [na @active-node-atom] @na)
+         target-desc (or (:bootstrap opts-map)
+                         (get-in cur-node [:light-state :bootstrap])
+                         default-bootstrap-descriptor)
+         v-opts (browser/resolve-browser-bootstrap-verify-opts cur-node opts-map default-authority-pubkey)]
+     (if-not (:ok? (light-core/verify-bootstrap-descriptor
+                    (:authority v-opts)
+                    target-desc
+                    0
+                    (select-keys v-opts [:require-pqc-identity?])))
+       (clj->js {:ok false :error "untrusted-bootstrap-descriptor"})
+       (let [node-atom (or @active-node-atom (init-node nil))
+             _opts-map opts-map
+             _ (doseq [[_nid tid] @keepalive-timers-atom]
+                 (try (js/clearInterval tid) (catch :default _ nil)))
+             _ (reset! keepalive-timers-atom {})
+             _ (doseq [[_nid old-dc] (:active-channels @node-atom)]
+                 (when old-dc
+                   (try (.close old-dc) (catch :default _ nil))))
+             _ (when-let [old-rt @redial-timer-atom]
+                 (try (js/clearInterval old-rt) (catch :default _ nil))
+                 (reset! redial-timer-atom nil))
+             _ (swap! node-atom assoc
+                      :active-channels {}
+                      :redial-state (browser/initial-redial-state {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}))
+             node1 (get default-bootstrap-nodes :node1)
+             dial-validator!
+             (fn dial-validator! [nid-str ncfg]
+               (let [sdp (browser/format-validator-sdp-answer ncfg)
+                     target-url (str "rtc://" (:ip ncfg) ":" (:agent-port ncfg))]
+                 (browser/connect-webrtc!
+                  nil
+                  {:peer-id nid-str
+                   :target-url target-url
+                   :answer-sdp sdp
+                   :channel-label "bitecho"
+                   :dispatch! (fn [ev eff-handler]
+                                (dispatch-mesh-peer-event! node-atom nid-str ev eff-handler))
+                   :on-open (fn [open-info]
+                              (dispatch-redial-event!
+                               node-atom
+                               {:type :peer-open :peer-id nid-str :generation (:generation open-info) :now-ms (.now js/Date)}
+                               dial-validator!)
+                              (on-validator-channel-open! node-atom nid-str (:channel open-info) (:generation open-info)))
+                   :on-close (fn [_close-info]
+                               (when-let [tid (get @keepalive-timers-atom nid-str)]
+                                 (try (js/clearInterval tid) (catch :default _ nil))
+                                 (swap! keepalive-timers-atom dissoc nid-str))
+                               (dispatch-redial-event!
+                                node-atom
+                                {:type :peer-down :peer-id nid-str :now-ms (.now js/Date)}
+                                dial-validator!)
+                               (notify-ui-listeners!))
+                   :on-diagnose (fn [diag-eff]
+                                  (when (contains? #{:ice-disconnected :ice-failed :ice-closed :dial-failed} (:kind diag-eff))
+                                    (dispatch-redial-event!
+                                     node-atom
+                                     {:type (if (= :dial-failed (:kind diag-eff)) :dial-failed :peer-down)
+                                      :peer-id nid-str
+                                      :generation (:generation diag-eff)
+                                      :now-ms (.now js/Date)}
+                                     dial-validator!))
+                                  (notify-ui-listeners!))
+                   :on-deliver-message (fn [env]
+                                         (handle-inbound-wire-envelope! node-atom env))})))
+             relay-origin (or (when (and (exists? js/window) (.-location js/window) (.-origin (.-location js/window)))
+                                (let [o (str (.-origin (.-location js/window)))]
+                                  (if (str/starts-with? o "http") o "https://ns1.bitecho.org")))
+                              "https://ns1.bitecho.org")]
        ;; Dial all 6 validators (node1..ns3) through single-authority mesh-conns for 4-of-6 BFT quorum
-       (doseq [nid [:node1 :node2 :node3 :ns1 :ns2 :ns3]]
-         (when-let [ncfg (get default-bootstrap-nodes nid)]
-           (dial-validator! (name nid) ncfg)))
+         (let [eff-nodes (or (:nodes target-desc) default-bootstrap-nodes)]
+           (doseq [nid [:node1 :node2 :node3 :ns1 :ns2 :ns3]]
+             (when-let [ncfg (get eff-nodes nid)]
+               (dial-validator! (name nid) ncfg))))
        ;; Bounded auto-redial tick + HTTPS relay fallback when 0/6 mesh peers are open (BIP-020 Catch 2 & 3)
-       (reset! redial-timer-atom
-               (js/setInterval
-                (fn []
-                  (when-let [st @node-atom]
-                    (let [now-ms (.now js/Date)
-                          mesh-summary (browser/summarize-mesh-diagnostics (:mesh-conns st))
-                          zero-open? (empty? (:open-peers mesh-summary))]
-                      (dispatch-redial-event! node-atom {:type :tick :now-ms now-ms} dial-validator!)
-                      (swap! node-atom assoc :relay-fallback-active? zero-open?)
-                      (when zero-open?
-                        (try
-                          (fetch-relay-chain-state! relay-origin {:node-atom node-atom})
-                          (catch :default err
-                            (swap! node-atom update-in [:light-state :diagnostics :relay-fallback-error] (fnil inc 0))
-                            (emit-browser-event! node-atom {:type "diagnose"
-                                                            :kind :relay-fallback-error
-                                                            :reason (str err)
-                                                            :timestamp-ms now-ms})))))))
-                2000))
-       (notify-ui-listeners!)
-       (clj->js {:ok true
-                 :connected false
-                 :dialing true
-                 :status "connecting"
-                 :targetNode "node1"
-                 :targetNodes ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
-                 :ip (:ip node1)
-                 :port (:agent-port node1)})))))
+         (reset! redial-timer-atom
+                 (js/setInterval
+                  (fn []
+                    (when-let [st @node-atom]
+                      (let [now-ms (.now js/Date)
+                            mesh-summary (browser/summarize-mesh-diagnostics (:mesh-conns st))
+                            zero-open? (empty? (:open-peers mesh-summary))]
+                        (dispatch-redial-event! node-atom {:type :tick :now-ms now-ms} dial-validator!)
+                        (swap! node-atom assoc :relay-fallback-active? zero-open?)
+                        (when zero-open?
+                          (try
+                            (fetch-relay-chain-state! relay-origin {:node-atom node-atom})
+                            (catch :default err
+                              (swap! node-atom update-in [:light-state :diagnostics :relay-fallback-error] (fnil inc 0))
+                              (emit-browser-event! node-atom {:type "diagnose"
+                                                              :kind :relay-fallback-error
+                                                              :reason (str err)
+                                                              :timestamp-ms now-ms})))))))
+                  2000))
+         (notify-ui-listeners!)
+         (clj->js {:ok true
+                   :connected false
+                   :dialing true
+                   :status "connecting"
+                   :targetNode "node1"
+                   :targetNodes ["node1" "node2" "node3" "ns1" "ns2" "ns3"]
+                   :ip (:ip node1)
+                   :port (:agent-port node1)}))))))
 
 (defn- resolve-peer-target
   "Resolves peer identifier or petname against :petnames, default-petnames,
@@ -2743,7 +2767,7 @@
                                (or (:subnet-id node) (get-in node [:light-state :subnet-id]))
                                (or (:network-uri node) (get-in node [:light-state :network-uri]) config/default-network-uri)))
            net-uri (light-core/resolve-offer-network-uri (merge (:light-state node) node))
-           suites (or (:crypto-suites opts-map) ["suite-v1-aes256gcm"])
+           suites (browser/resolve-browser-default-offer-suites opts-map)
            sid (light-core/compute-session-id caller-pub callee-pub caller-eph)
            offer-hash (light-core/compute-offer-hash (cond-> {:session-id sid
                                                               :caller caller-pub
@@ -2900,7 +2924,7 @@
              (clj->js {:ok false :sent false :error "no-open-session"})
              (let [seq-num (inc (or (:seq session) 0))
                    plaintext (fressian/utf8->bytes (str text))
-                   require-pqc? (boolean (:require-pqc? node))
+                   require-pqc? (browser/resolve-browser-require-pqc? node)
                    suite (or (:suite session) sealed/suite-v2-x25519-mlkem768-aes256gcm)]
                (if (and require-pqc? (not (sealed/hybrid-suite? suite)))
                  (do

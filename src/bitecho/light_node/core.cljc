@@ -13922,61 +13922,163 @@
    (long (or (:issued-epoch descriptor) 0))
    (long (or (:expires-epoch descriptor) 0))])
 
+(defn- bootstrap-valid-long?
+  [x]
+  (and (integer? x)
+       #?(:clj (<= Long/MIN_VALUE x Long/MAX_VALUE)
+          :cljs (and (>= x -9007199254740991) (<= x 9007199254740991)))))
+
+(defn- normalize-bootstrap-authority
+  "Normalizes classical hex authority pubkeys to lowercase, and strictly validates
+   v1 `echp1...` Principal IDs (failing closed on uppercase or bad checksum)."
+  [s]
+  (when (string? s)
+    (let [tr (str/trim s)]
+      (when-not (str/blank? tr)
+        (if (str/starts-with? (str/lower-case tr) "echp1")
+          (let [r (principal/normalize-id tr {:allow-v0? false})]
+            (when (:ok? r) (:principal-id r)))
+          (str/lower-case tr))))))
+
 (defn sign-bootstrap-descriptor
-  "Signs a bootstrap descriptor map using authority-privkey and canonical payload bytes."
-  [authority-privkey descriptor]
-  (let [payload (canonical-bootstrap-payload descriptor)
-        sig (crypto/sign-canonical authority-privkey payload)
-        sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
-    (assoc descriptor :signature sig-hex)))
+  "Signs a bootstrap descriptor map using either:
+   - a classical Ed25519 private key (bytes/hex), returning `:signature`, OR
+   - a PQC signer-ctx map (`{:signer-alg :mldsa65|:multisig-mldsa65 ...}`),
+     returning `:principal-proof` (`:context :pointer`)."
+  [authority-signer descriptor]
+  (if (map? authority-signer)
+    (let [canon-bytes (crypto/canonical-signing-bytes (canonical-bootstrap-payload descriptor))
+          proof (if (= :multisig-mldsa65 (:signer-alg authority-signer))
+                  (let [ms-desc (or (:multisig-descriptor authority-signer) (:descriptor authority-signer))
+                        ms-id-res (principal/derive-principal-id :multisig-mldsa65 ms-desc)
+                        member-proofs (mapv (fn [s]
+                                              (let [r (principal/sign-principal-proof
+                                                       {:signer-alg :mldsa65
+                                                        :signer-pk (:signer-pk s)
+                                                        :signer-sk (:signer-sk s)
+                                                        :context :pointer}
+                                                       canon-bytes
+                                                       (pqc/default-mldsa65-provider))]
+                                                (when-not (:ok? r)
+                                                  (throw (ex-info (str "Failed to sign multisig bootstrap member proof: " (:error r))
+                                                                  {:error (:error r)})))
+                                                (:proof r)))
+                                            (:signers authority-signer))]
+                    (when-not (:ok? ms-id-res)
+                      (throw (ex-info (str "Failed to derive multisig bootstrap principal ID: " (:error ms-id-res))
+                                      {:error (:error ms-id-res)})))
+                    {:principal-id (:principal-id ms-id-res)
+                     :signer-alg :multisig-mldsa65
+                     :multisig-descriptor ms-desc
+                     :member-proofs member-proofs
+                     :context :pointer})
+                  (let [proof-res (principal/sign-principal-proof
+                                   (assoc authority-signer :context :pointer)
+                                   canon-bytes
+                                   (pqc/default-mldsa65-provider))]
+                    (when-not (:ok? proof-res)
+                      (throw (ex-info (str "Failed to sign bootstrap descriptor principal-proof: " (:error proof-res))
+                                      {:error (:error proof-res)})))
+                    (:proof proof-res)))]
+      (assoc descriptor :principal-proof proof))
+    (let [payload (canonical-bootstrap-payload descriptor)
+          sig (crypto/sign-canonical authority-signer payload)
+          sig-hex (if (string? sig) sig (basalt/bytes->hex sig))]
+      (assoc descriptor :signature sig-hex))))
 
 (defn verify-bootstrap-descriptor
-  "Cryptographically verifies an authority-signed bootstrap descriptor against expected-authority-pubkey.
-   Requires expected-authority-pubkey to be a non-blank valid pubkey hex string (fails closed if missing).
-   Validates epoch expiration against current-epoch when provided.
-   Returns {:ok? boolean :valid? boolean :descriptor desc :error err}."
-  [expected-authority-pubkey descriptor current-epoch]
-  (let [[expected-pk desc epoch]
-        (if (and (map? expected-authority-pubkey) (string? descriptor))
-          [descriptor expected-authority-pubkey current-epoch]
-          [expected-authority-pubkey descriptor current-epoch])]
-    (try
-      (cond
-        (or (nil? expected-pk) (not (string? expected-pk)) (str/blank? (str/trim (str expected-pk))))
-        {:ok? false :valid? false :error :missing-expected-authority-pubkey}
+  "Cryptographically verifies an authority-signed bootstrap descriptor against
+   `expected-authority-pubkey` (single authority string or non-empty collection of
+   trusted authorities — Ed25519 SPKI/raw hex or `echp1...` Principal ID) and `current-epoch`.
+   Supports optional 4th `opts` `{:require-pqc-identity? <bool>}`.
+   Fails closed on classical Ed25519 when `:require-pqc-identity?` is true or authority is `echp1...`."
+  ([expected-authority-pubkey descriptor current-epoch]
+   (verify-bootstrap-descriptor expected-authority-pubkey descriptor current-epoch nil))
+  ([expected-authority-pubkey descriptor current-epoch opts]
+   (let [[expected-auths desc epoch]
+         (if (and (map? expected-authority-pubkey)
+                  (or (string? descriptor) (set? descriptor) (sequential? descriptor)))
+           [descriptor expected-authority-pubkey current-epoch]
+           [expected-authority-pubkey descriptor current-epoch])]
+     (try
+       (let [raw-auth-seq (cond
+                            (string? expected-auths) [expected-auths]
+                            (or (set? expected-auths) (sequential? expected-auths)) (seq expected-auths)
+                            :else nil)
+             valid-expected? (when raw-auth-seq
+                               (every? #(some? (normalize-bootstrap-authority %)) raw-auth-seq))
+             trusted-auths (when (and raw-auth-seq valid-expected?)
+                             (into #{} (keep normalize-bootstrap-authority) raw-auth-seq))]
+         (cond
+           (or (nil? raw-auth-seq) (not valid-expected?) (empty? trusted-auths))
+           {:ok? false :valid? false :error :missing-expected-authority-pubkey}
 
-        (not (map? desc))
-        {:ok? false :valid? false :error "invalid-descriptor-map"}
+           (not (map? desc))
+           {:ok? false :valid? false :error "invalid-descriptor-map"}
 
-        :else
-        (let [auth-pub (when-let [p (:authority-pubkey desc)] (str/lower-case (str/trim (str p))))
-              expected-pub (str/lower-case (str/trim (str expected-pk)))
-              sig (:signature desc)]
-          (cond
-            (str/blank? (str sig))
-            {:ok? false :valid? false :error "missing-signature"}
+           :else
+           (let [raw-auth-pub (:authority-pubkey desc)
+                 auth-pub (when (some? raw-auth-pub)
+                            (normalize-bootstrap-authority (str raw-auth-pub)))
+                 sig (:signature desc)
+                 pproof (or (:principal-proof desc) (get desc "principal_proof"))
+                 single-trusted (when (= 1 (count trusted-auths)) (first trusted-auths))
+                 eff-auth (or auth-pub single-trusted)]
+             (cond
+               (and (not (map? pproof)) (str/blank? (str sig)))
+               {:ok? false :valid? false :error "missing-signature"}
 
-            (and (some? auth-pub) (not= auth-pub expected-pub))
-            {:ok? false :valid? false :error :authority-pubkey-mismatch}
+               (and (some? raw-auth-pub) (nil? auth-pub))
+               {:ok? false :valid? false :error :authority-pubkey-mismatch}
 
-            (and (some? epoch) (integer? epoch)
-                 (integer? (:expires-epoch desc))
-                 (> (long epoch) (long (:expires-epoch desc))))
-            {:ok? false :valid? false :error "descriptor-expired"}
+               (and (some? auth-pub) (not (contains? trusted-auths auth-pub)))
+               {:ok? false :valid? false :error :authority-pubkey-mismatch}
 
-            (and (some? epoch) (integer? epoch)
-                 (integer? (:issued-epoch desc))
-                 (< (long epoch) (long (:issued-epoch desc))))
-            {:ok? false :valid? false :error "descriptor-not-yet-valid"}
+               (and (nil? auth-pub) (nil? single-trusted))
+               {:ok? false :valid? false :error :authority-pubkey-mismatch}
 
-            :else
-            (let [payload (canonical-bootstrap-payload desc)
-                  valid? (crypto/verify-canonical expected-pub payload sig)]
-              (if valid?
-                {:ok? true :valid? true :descriptor desc}
-                {:ok? false :valid? false :error "invalid-authority-signature"})))))
-      (catch #?(:clj Exception :cljs :default) e
-        {:ok? false :valid? false :error (str "verification-failed: " #?(:clj (.getMessage e) :cljs (.-message e)))}))))
+               (and (some? epoch) (not (bootstrap-valid-long? epoch)))
+               {:ok? false :valid? false :error "verification-failed: invalid-current-epoch"}
+
+               (and (some? (:expires-epoch desc)) (not (bootstrap-valid-long? (:expires-epoch desc))))
+               {:ok? false :valid? false :error "verification-failed: invalid-expires-epoch"}
+
+               (and (some? (:issued-epoch desc)) (not (bootstrap-valid-long? (:issued-epoch desc))))
+               {:ok? false :valid? false :error "verification-failed: invalid-issued-epoch"}
+
+               (and (some? epoch) (integer? (:expires-epoch desc))
+                    (> (long epoch) (long (:expires-epoch desc))))
+               {:ok? false :valid? false :error "descriptor-expired"}
+
+               (and (some? epoch) (integer? (:issued-epoch desc))
+                    (< (long epoch) (long (:issued-epoch desc))))
+               {:ok? false :valid? false :error "descriptor-not-yet-valid"}
+
+               :else
+               (let [req-pqc? (boolean (:require-pqc-identity? opts))
+                     pqc-auth? (boolean (and (string? eff-auth) (str/starts-with? eff-auth "echp1")))
+                     allow-v0? (and (not req-pqc?) (not pqc-auth?))
+                     payload (canonical-bootstrap-payload desc)
+                     valid? (cond
+                              (map? pproof)
+                              (let [canon-bytes (crypto/canonical-signing-bytes payload)
+                                    ver (principal/verify-principal-proof
+                                         eff-auth canon-bytes pproof
+                                         (pqc/default-mldsa65-provider)
+                                         {:context :pointer :allow-v0? allow-v0?})]
+                                (and (true? (:ok? ver))
+                                     (or allow-v0?
+                                         (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+                              (and allow-v0? (string? sig) (not (str/blank? sig)))
+                              (crypto/verify-canonical eff-auth payload sig)
+
+                              :else false)]
+                 (if valid?
+                   {:ok? true :valid? true :descriptor desc}
+                   {:ok? false :valid? false :error "invalid-authority-signature"}))))))
+       (catch #?(:clj Exception :cljs :default) e
+         {:ok? false :valid? false :error (str "verification-failed: " #?(:clj (.getMessage e) :cljs (.-message e)))})))))
 
 (defn- parse-single-node-txt-block-pure
   "Extracts a validator node map from a text block starting with 'Node: <id>' in pure .cljc."
@@ -14013,6 +14115,9 @@
                        (:issued-epoch desc) (conj (str "Issued Epoch: " (:issued-epoch desc)))
                        (:expires-epoch desc) (conj (str "Expires Epoch: " (:expires-epoch desc)))
                        (:signature desc) (conj (str "Authority Signature: " (:signature desc)))
+                       (map? (:principal-proof desc))
+                       (conj (str "Authority Principal Proof: "
+                                  (fressian/bytes->hex (fressian/encode-wire (:principal-proof desc)))))
                        (:treasury-pubkey desc) (conj (str "Treasury Public Key: " (:treasury-pubkey desc)))
                        (:custody-pubkey desc) (conj (str "Custody Public Key: " (:custody-pubkey desc)))
                        (:directory-pubkey desc) (conj (str "Directory Authority Public Key: " (:directory-pubkey desc)))
@@ -14053,6 +14158,8 @@
                 (reduce (fn [acc line]
                           (let [t (str/trim line)]
                             (cond
+                              (re-find #"^Network:\s*(.+)$" t)
+                              (assoc acc :network (keyword (str/lower-case (str/trim (second (re-find #"^Network:\s*(.+)$" t))))))
                               (re-find #"^Domain:\s*(.+)$" t)
                               (assoc acc :domain (str/trim (second (re-find #"^Domain:\s*(.+)$" t))))
                               (re-find #"^Authority Pubkey:\s*(.+)$" t)
@@ -14063,10 +14170,19 @@
                               (assoc acc :expires-epoch (parse-long-safe (second (re-find #"^Expires Epoch:\s*(\d+)$" t)) 0))
                               (re-find #"^Authority Signature:\s*(.+)$" t)
                               (assoc acc :signature (str/trim (second (re-find #"^Authority Signature:\s*(.+)$" t))))
+                              (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)
+                              (let [raw-pp (str/trim (second (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)))
+                                    parsed-pp (try (fressian/decode-wire (fressian/hex->bytes raw-pp))
+                                                   (catch #?(:clj Exception :cljs :default) _ nil))]
+                                (if (map? parsed-pp)
+                                  (assoc acc :principal-proof parsed-pp)
+                                  acc))
                               (re-find #"^Treasury Public Key:\s*(.+)$" t)
                               (assoc acc :treasury-pubkey (str/trim (second (re-find #"^Treasury Public Key:\s*(.+)$" t))))
                               (re-find #"^Custody Public Key:\s*(.+)$" t)
                               (assoc acc :custody-pubkey (str/trim (second (re-find #"^Custody Public Key:\s*(.+)$" t))))
+                              (re-find #"^Directory Authority Public Key:\s*(.+)$" t)
+                              (assoc acc :directory-pubkey (str/trim (second (re-find #"^Directory Authority Public Key:\s*(.+)$" t))))
                               (re-find #"(?i)^Economy Enabled:\s*(.+)$" t)
                               (assoc acc :economy-enabled? (= "true" (str/lower-case (str/trim (second (re-find #"(?i)^Economy Enabled:\s*(.+)$" t))))))
                               (re-find #"(?i)^Burn Floor:\s*(\d+)$" t)
@@ -14086,25 +14202,27 @@
         (assoc :relay-url "https://ns1.bitecho.org")))))
 
 (defn verify-federated-domain-bootstrap
-  "Validates that a domain descriptor (EDN or text) was signed by expected authority pubkey and has not expired."
+  "Validates that a domain descriptor (EDN or text) was signed by expected authority pubkey
+   (or `echp1...` Principal ID / collection) and has not expired."
   ([domain _doh-or-edn-txt _current-epoch]
    {:ok? false :valid? false :error :missing-expected-authority-pubkey :domain domain})
   ([domain doh-or-edn-txt current-epoch expected-authority-pubkey]
-   (if (or (nil? expected-authority-pubkey)
-           (not (string? expected-authority-pubkey))
-           (str/blank? (str/trim (str expected-authority-pubkey))))
-     {:ok? false :valid? false :error :missing-expected-authority-pubkey :domain domain}
-     (let [desc (parse-bootstrap-descriptor-pure doh-or-edn-txt)]
-       (cond
-         (nil? desc)
-         {:ok? false :valid? false :error "malformed-descriptor" :domain domain}
+   (verify-federated-domain-bootstrap domain doh-or-edn-txt current-epoch expected-authority-pubkey nil))
+  ([domain doh-or-edn-txt current-epoch expected-authority-pubkey opts]
+   (let [trusted-check (verify-bootstrap-descriptor expected-authority-pubkey {} current-epoch opts)]
+     (if (= :missing-expected-authority-pubkey (:error trusted-check))
+       {:ok? false :valid? false :error :missing-expected-authority-pubkey :domain domain}
+       (let [desc (parse-bootstrap-descriptor-pure doh-or-edn-txt)]
+         (cond
+           (nil? desc)
+           {:ok? false :valid? false :error "malformed-descriptor" :domain domain}
 
-         (and domain (not= (str (:domain desc)) (str domain)))
-         {:ok? false :valid? false :error "domain-mismatch" :domain domain :descriptor-domain (:domain desc)}
+           (and domain (not= (str (:domain desc)) (str domain)))
+           {:ok? false :valid? false :error "domain-mismatch" :domain domain :descriptor-domain (:domain desc)}
 
-         :else
-         (let [res (verify-bootstrap-descriptor expected-authority-pubkey desc current-epoch)]
-           (assoc res :domain domain)))))))
+           :else
+           (let [res (verify-bootstrap-descriptor expected-authority-pubkey desc current-epoch opts)]
+             (assoc res :domain domain))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Rendezvous Subnet Advertisements

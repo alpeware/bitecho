@@ -7280,6 +7280,7 @@
                                           :trusted-signers (or (:release-signers config)
                                                                (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
                                           :threshold (or (:release-threshold config) 2)
+                                          :require-pqc-identity? (boolean (:require-pqc-identity? config))
                                           :max-bytes (:app-release-max-bytes config)}))
                 :epoch-atom (atom 1)
                 :peer-identity ident

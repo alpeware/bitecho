@@ -1355,6 +1355,7 @@
                                          :trusted-signers (or (:release-signers opts)
                                                               (get-in inst0 [:policy :subnet/gate :gate/trust-anchors]))
                                          :threshold (or (:release-threshold opts) 2)
+                                         :require-pqc-identity? (boolean (:require-pqc-identity? opts))
                                          :max-bytes (:app-release-max-bytes opts)}))
                 rt {:shell-atom shell-atom
                     :subnet-atom subnet-atom

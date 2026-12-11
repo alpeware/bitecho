@@ -17,7 +17,7 @@
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
-               :cljs [cljs.test.check.clojure-test :refer-macros [defspec]])
+               :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
@@ -61,16 +61,6 @@
            payload-bytes
            (pqc/default-mldsa65-provider))))
 
-(defn- sign-0x04
-  [ms signers payload-bytes]
-  (:proof (principal/sign-principal-proof
-           {:signer-alg :multisig-mldsa65
-            :descriptor (:descriptor ms)
-            :signers (mapv (fn [s] {:signer-pk (:pk s) :signer-sk (:sk s)}) signers)
-            :context :pointer}
-           payload-bytes
-           (pqc/default-mldsa65-provider))))
-
 (defn- sample-nodes-map
   []
   (let [kp1 (make-ed25519-signer "val1")
@@ -93,8 +83,8 @@
              :ice-pwd "password33334444"}}))
 
 (defn- make-release-bundle-fixture
-  [{:keys [seq genesis assets-content pqc-signers ed-signers]
-    :or {seq 1}}]
+  [{rel-seq :seq :keys [genesis assets-content pqc-signers ed-signers]
+    :or {rel-seq 1}}]
   (let [hdr-cfg (app-release/default-app-headers-config)
         hdr-bytes (cc/jcs-canonical-bytes hdr-cfg)
         hdr-cid (crypto/sha256-hex hdr-bytes)
@@ -118,7 +108,7 @@
                               "content_type" "text/html; charset=utf-8"}}
         total-bytes (+ js-sz html-sz)
         release {"version" 1
-                 "seq" (long seq)
+                 "seq" (long rel-seq)
                  "genesis_anchor_cid" genesis
                  "headers_config_cid" hdr-cid
                  "bytes_at_rest" total-bytes
@@ -170,7 +160,7 @@
                            :directory-pubkey (:principal-id ms))
             signed-04 (light-core/sign-bootstrap-descriptor
                        {:signer-alg :multisig-mldsa65
-                        :descriptor (:descriptor ms)
+                        :multisig-descriptor (:descriptor ms)
                         :signers [{:signer-pk (:pk s1) :signer-sk (:sk s1)}
                                   {:signer-pk (:pk s2) :signer-sk (:sk s2)}]}
                        base-04)]
@@ -238,10 +228,11 @@
                        base)
                txt (light-core/format-bootstrap-txt-pure signed)
                diag-res (discovery/parse-bootstrap-descriptor-with-diagnostics txt)
-               parsed-edn (discovery/parse-bootstrap-edn (pr-str signed))
+               parsed-edn (discovery/parse-bootstrap-edn signed)
                parsed-txt (discovery/parse-bootstrap-txt txt)]
            (is (= 0 (:dropped diag-res)))
-           (is (= parsed-edn parsed-txt))
+           (is (= (vec (fressian/encode-wire parsed-edn))
+                  (vec (fressian/encode-wire parsed-txt))))
            (is (= (:principal-id s1) (:authority-pubkey parsed-txt)))
            (is (= (:principal-id cust-s) (:custody-pubkey parsed-txt)))
            (is (= (:principal-id tr-s) (:treasury-pubkey parsed-txt)))
@@ -303,10 +294,10 @@
                      :threshold 2
                      :require-pqc-identity? true})
             [st-rej effs-rej] (app-release/transition st-pqc {:type :apply-release
-                                                             :generation 0
-                                                             :release (:release ed-bundle)
-                                                             :envelope (:envelope ed-bundle)
-                                                             :blobs (:blobs ed-bundle)})
+                                                              :generation 0
+                                                              :release (:release ed-bundle)
+                                                              :envelope (:envelope ed-bundle)
+                                                              :blobs (:blobs ed-bundle)})
             [st-ok _] (app-release/transition st-rej {:type :apply-release
                                                       :generation 0
                                                       :release (:release pqc-bundle)
@@ -361,14 +352,16 @@
                            (assoc-in [:sessions peer-hex] {:suite "suite-v1-aes256gcm"
                                                            :seq 0
                                                            :session-keys {:tx-key (crypto/sha256 (fressian/utf8->bytes "k"))}}))))
-           (let [send-res (js->clj (browser-main/send na peer-hex "hello"))]
+           (let [send-res (js->clj (browser-main/send-sealed-message na peer-hex "hello"))]
              (is (false? (get send-res "ok")))
              (is (= "pqc-suite-required" (get send-res "error"))))
            (let [offer-res (js->clj (browser-main/create-offer na peer-hex {:burn 100 :price 100}))
-                 suites (get-in offer-res ["offer" "crypto_suites"])]
+                 suites (or (get offer-res "crypto-suites")
+                            (get-in offer-res ["offer" "crypto_suites"]))]
              (is (true? (some #(= sealed/suite-v2-x25519-mlkem768-aes256gcm %) suites)))))))))
 
-(defspec prop-window2-bootstrap-and-release-pqc-invariants 15
+(defspec ^{:doc "Property: verify-bootstrap-descriptor and app-release/transition enforce PQC fail-closed across classical vs PQC inputs."}
+  prop-window2-bootstrap-and-release-pqc-invariants 15
   (prop/for-all [use-pqc? gen/boolean
                  enforce-pqc? gen/boolean
                  seq-n (gen/choose 1 50)]

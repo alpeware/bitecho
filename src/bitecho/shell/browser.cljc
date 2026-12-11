@@ -14,6 +14,7 @@
             [bitecho.cache.core :as cache]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-node]
@@ -2131,6 +2132,53 @@
            "error" "ephemeral-key-lost-readonly"
            "keystore_security_tier" (name keystore-tier))
     resp))
+
+(defn resolve-browser-require-pqc?
+  "Resolves effective `:require-pqc?` policy across top-level browser `node`
+   and nested `[:light-state :require-pqc?]` (closing persistence/init split)."
+  [node]
+  (boolean (or (:require-pqc? node)
+               (get-in node [:light-state :require-pqc?]))))
+
+(defn resolve-browser-default-offer-suites
+  "Returns explicit `:crypto-suites` from `opts-map` when non-empty, otherwise
+   defaults to `sealed/default-crypto-suites` (hybrid X25519 + ML-KEM-768 preferred)."
+  [opts-map]
+  (if-let [suites (or (:crypto-suites opts-map) (:cryptoSuites opts-map))]
+    (if (seq suites) (vec suites) sealed/default-crypto-suites)
+    sealed/default-crypto-suites))
+
+(defn resolve-browser-bootstrap-verify-opts
+  "Resolves trusted bootstrap authority (single key or collection) and `:require-pqc-identity?`
+   for browser bootstrap verification across explicit call `opts`, `node`, `[:light-state]`,
+   and `default-authority-pubkey`."
+  [node opts default-authority-pubkey]
+  (let [explicit-auths (or (:trusted-authority-pubkeys opts)
+                           (:trustedAuthorityPubkeys opts)
+                           (:trusted-authority-pubkeys node)
+                           (get-in node [:light-state :trusted-authority-pubkeys]))
+        single-auth (or (:authority-pubkey opts)
+                        (:authorityPubkey opts)
+                        (:trusted-directory-pubkey node)
+                        (get-in node [:light-state :trusted-directory-pubkey])
+                        default-authority-pubkey)
+        auth (cond
+               (and (coll? explicit-auths) (seq explicit-auths))
+               (into #{} (keep (fn [x] (when (string? x) (str/trim x)))) explicit-auths)
+
+               (string? single-auth)
+               (str/trim single-auth)
+
+               :else default-authority-pubkey)
+        req-pqc-id? (boolean
+                     (if (contains? opts :require-pqc-identity?)
+                       (:require-pqc-identity? opts)
+                       (if (contains? opts :requirePqcIdentity)
+                         (:requirePqcIdentity opts)
+                         (or (:require-pqc-identity? node)
+                             (get-in node [:light-state :require-pqc-identity?])))))]
+    {:authority auth
+     :require-pqc-identity? req-pqc-id?}))
 
 ;; =============================================================================
 ;; 11. Pure Browser CLI Execution Interface (Priority 4 / Rules 1, 2, 5, 6)
