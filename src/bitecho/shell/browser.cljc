@@ -998,7 +998,9 @@
     "session-rollback-quarantined" "session-quarantined" "backup-publish-failed"
     ;; Wire-first RPC fallback diagnostics (preserved in getState() & getStatus())
     "statusz-http-fallback" "chain-state-http-fallback"
-    "last-statusz-fallback" "target-peer-id" "cause"})
+    "last-statusz-fallback" "target-peer-id" "cause"
+    ;; BIP-047 PQC identity & enforcement policy keys
+    "principal-id" "sig-alg" "require-pqc?" "require-pqc-identity?" "pqc-suite-required-rejected"})
 
 (def ^:private allowed-persistence-keys-compact
   (into #{} (map #(str/replace % #"[-?]" "") allowed-persistence-keys)))
