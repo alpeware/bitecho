@@ -6,6 +6,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.sieve.core :as sieve]
+            [clojure.string :as str]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             #?(:clj [clojure.test.check.clojure-test :refer [defspec]]
@@ -454,5 +455,24 @@
             r-accepted (relay/reduce-relay st-with-val {:type :relay-submit :envelope signed-snap :from-validator? true :now-ms 1300})]
         (is (true? (:ok? r-accepted)) "Snapshot signed by authorized validator in allowlist must be accepted")
         (is (= 1 (count (get-in (:state r-accepted) [:inboxes user-pub]))))))))
+
+(deftest test-valid-chain-state-pubkey-and-echp1-parity
+  (testing "Fold 39 Residual: HTTP /relay/v1/chain-state pubkey validator accepts nil, 64/88-hex, and checksum-verified echp1 principals while rejecting malformed echp1"
+    (let [echp-lower "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8q"
+          echp-upper (str/upper-case echp-lower)
+          echp-bad-checksum "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8r"
+          hex64 (apply str (repeat 64 "a"))
+          hex88 (str "302a300506032b6570032100" hex64)]
+      (is (true? (relay/valid-chain-state-pubkey? nil)))
+      (is (true? (relay/valid-chain-state-pubkey? hex64)))
+      (is (true? (relay/valid-chain-state-pubkey? hex88)))
+      (is (true? (relay/valid-chain-state-pubkey? echp-lower)))
+      (is (true? (relay/valid-chain-state-pubkey? (str "  " echp-upper "  "))))
+      (is (false? (relay/valid-chain-state-pubkey? echp-bad-checksum)))
+      (is (false? (relay/valid-chain-state-pubkey? "")))
+      (is (false? (relay/valid-chain-state-pubkey? "not-a-pubkey")))
+      (is (= echp-lower (relay/normalize-chain-state-pubkey (str "  " echp-upper "  "))))
+      (is (= hex64 (relay/normalize-chain-state-pubkey (str " " hex64 " ")))))))
+
 
 
