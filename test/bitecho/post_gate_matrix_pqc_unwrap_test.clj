@@ -15,9 +15,12 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
+            [bitecho.fressian :as fressian]
+            [bitecho.governance.core :as gov]
             [bitecho.light-node.core :as light-core]
             [bitecho.shell.mesh :as shell-mesh]
             [bitecho.state-machine :as sm]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -403,3 +406,592 @@
             res (sm/handle-event sm-c u-core)]
         (is (empty? (get-in res [:state :pending-receipts])))
         (is (pos? (long (get-in res [:state :diagnostics :non-proof-preserving-pqc-receipt] 0))))))))
+
+(deftest fold39-residuals-prestaging-bounty-events-and-sequential-credit
+  (testing "Fold 39 Residual 1: v1 :release-intent and :refund-intent with extra signed :memo rejected BEFORE stage-receipt with counted :non-proof-preserving-pqc-receipt"
+    (let [payer (make-rotated-identity 100)
+          receiver (make-rotated-identity 100)
+          opts (make-mldsa-opts payer)
+          recv-opts (make-mldsa-opts receiver)
+          eid "escrow-prestage-1"
+          sm-c (assoc (make-sm-state payer receiver 120 10000 1000)
+                      :peers-map {(:ed-pub-hex payer) {:pubkey (:ed-pub-hex payer)}}
+                      :pending-receipts []
+                      :known-receipt-ids #{}
+                      :escrows {eid {:escrow-id eid
+                                     :payer (:principal-id payer)
+                                     :receiver (:principal-id receiver)
+                                     :amount 500
+                                     :deliverable-hash (apply str (repeat 64 "a"))
+                                     :created-epoch 110
+                                     :expires-epoch 130
+                                     :status :locked}})
+          extra-rel (#'light-core/attach-event-principal-proof
+                     {:type :release-intent
+                      :escrow-id eid
+                      :epoch 120
+                      :memo "unexpected-release-memo"
+                      :receipt-id (str "release:" eid)}
+                     opts)
+          rel-env (#'light-core/wrap-agent-event extra-rel (:ed-pub-hex payer) (:private (:ed-kp payer)))
+          u-rel (core-mesh/unwrap-authenticated-agent-event rel-env {:current-epoch 120 :dsa-provider dsa-prov})
+          res-rel (sm/handle-event sm-c u-rel)
+          extra-ref (#'light-core/attach-event-principal-proof
+                     {:type :refund-intent
+                      :escrow-id eid
+                      :epoch 120
+                      :memo "unexpected-refund-memo"
+                      :receipt-id (str "refund:" eid)}
+                     recv-opts)
+          ref-env (#'light-core/wrap-agent-event extra-ref (:ed-pub-hex receiver) (:private (:ed-kp receiver)))
+          u-ref (core-mesh/unwrap-authenticated-agent-event ref-env {:current-epoch 120 :dsa-provider dsa-prov})
+          res-ref (sm/handle-event sm-c u-ref)]
+      (is (empty? (get-in res-rel [:state :pending-receipts])))
+      (is (= 1 (long (get-in res-rel [:state :diagnostics :non-proof-preserving-pqc-receipt] 0))))
+      (is (empty? (get-in res-ref [:state :pending-receipts])))
+      (is (= 1 (long (get-in res-ref [:state :diagnostics :non-proof-preserving-pqc-receipt] 0))))))
+
+  (testing "Fold 39 Residual 2: light_node exec-bounty-create & exec-bounty-settle emit signed :bounty-create/:bounty-settle agent envelopes accepted by core/mesh, shell/mesh, and state_machine consensus staging -> execution"
+    (let [maint (make-rotated-identity 100)
+          builder (make-rotated-identity 100)
+          auditor (make-rotated-identity 100)
+          opts (make-mldsa-opts maint)
+          ln-st (make-light-state maint 120 10000)
+          bc-res (light-core/handle-command
+                  ln-st
+                  {"cmd" "bounty-create"
+                   "bounty_id" "b-fold39-1"
+                   "gross_amount" 2000
+                   "target_bip_cid" "bip-fold39"}
+                  (:private (:ed-kp maint))
+                  opts)
+          bc-env (some #(when (= :bounty-create (get-in % [:event :type])) %) (:net-envelopes bc-res))
+          u-bc-core (core-mesh/unwrap-authenticated-agent-event bc-env {:current-epoch 120 :dsa-provider dsa-prov})
+          u-bc-shell (shell-mesh/unwrap-authenticated-agent-event bc-env {:current-epoch 120 :dsa-provider dsa-prov})
+          reg (-> (principal/init-rotation-registry)
+                  (principal/apply-rotation-binding (:rotation-record maint) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record builder) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record auditor) dsa-prov)
+                  :registry)
+          sm-c {:epoch 120
+                :dsa-provider dsa-prov
+                :rotation-registry reg
+                :peers-map {(:ed-pub-hex maint) {:pubkey (:ed-pub-hex maint)}}
+                :ledger {(:principal-id maint) (account/map->AccountState {:balance 10000 :seq 0 :deps []})}
+                :bounty-escrows {}
+                :pending-receipts []
+                :known-receipt-ids #{}
+                :epoch-settlement-takes {}
+                :diagnostics {}}
+          sm-staged-bc (sm/handle-event sm-c u-bc-core)
+          bc-staged-rcpt (first (get-in sm-staged-bc [:state :pending-receipts]))
+          sm-after-bc (-> (:state sm-staged-bc)
+                          (assoc :blocks {"blk-1" {:epoch 121 :hash "blk-1" :parent-hash "genesis" :payload [bc-staged-rcpt]}}
+                                 :finalized-blocks #{"blk-1"}
+                                 :executed-finalized-blocks #{}
+                                 :last-executed-finalized-epoch 120
+                                 :latest-finalized-block-hash "blk-1"
+                                 :epoch 121
+                                 :pending-receipts [])
+                          (sm/execute-finalized-blocks))
+          bs-res (light-core/handle-command
+                  (:state bc-res)
+                  {"cmd" "bounty-settle"
+                   "bounty_id" "b-fold39-1"
+                   "patch_cid" (apply str (repeat 64 "e"))
+                   "builder" (:principal-id builder)
+                   "auditor" (:principal-id auditor)}
+                  (:private (:ed-kp maint))
+                  opts)
+          bs-env (some #(when (= :bounty-settle (get-in % [:event :type])) %) (:net-envelopes bs-res))
+          u-bs-core (core-mesh/unwrap-authenticated-agent-event bs-env {:current-epoch 121 :dsa-provider dsa-prov})
+          u-bs-shell (shell-mesh/unwrap-authenticated-agent-event bs-env {:current-epoch 121 :dsa-provider dsa-prov})
+          sm-staged-bs (sm/handle-event sm-after-bc u-bs-core)
+          bs-staged-rcpt (first (get-in sm-staged-bs [:state :pending-receipts]))
+          sm-final (-> (:state sm-staged-bs)
+                       (assoc-in [:blocks "blk-2"] {:epoch 122 :hash "blk-2" :parent-hash "blk-1" :payload [bs-staged-rcpt]})
+                       (update :finalized-blocks conj "blk-2")
+                       (assoc :latest-finalized-block-hash "blk-2"
+                              :epoch 122
+                              :pending-receipts [])
+                       (sm/execute-finalized-blocks))]
+      (is (some? bc-env) "exec-bounty-create must emit signed :bounty-create agent envelope")
+      (is (= (:principal-id maint) (:maintainer-pubkey u-bc-core)))
+      (is (= (:principal-id maint) (:maintainer-pubkey u-bc-shell)))
+      (is (some? bc-staged-rcpt))
+      (is (true? (#'sm/validate-gossiped-receipt? sm-c bc-staged-rcpt)))
+      (is (= 8000 (get-in sm-after-bc [:ledger (:principal-id maint) :balance])))
+      (is (some? bs-env) "exec-bounty-settle must emit signed :bounty-settle agent envelope")
+      (is (= (:principal-id maint) (:maintainer-pubkey u-bs-core)))
+      (is (= (:principal-id maint) (:maintainer-pubkey u-bs-shell)))
+      (is (some? bs-staged-rcpt))
+      (is (true? (#'sm/validate-gossiped-receipt? sm-after-bc bs-staged-rcpt)))
+      (is (= :settled (get-in sm-final [:bounty-escrows "b-fold39-1" :status])))
+      (is (pos? (long (get-in sm-final [:ledger (:principal-id builder) :balance] 0))))
+      (is (pos? (long (get-in sm-final [:ledger (:principal-id auditor) :balance] 0))))))
+
+  (testing "Fold 39 Residual 3: :bounty-settle rejects resolved-alias Sybil builder==auditor in validate-gossiped-receipt? and updates ledger sequentially without losing builder_net"
+    (let [maint (make-rotated-identity 100)
+          same-party (make-rotated-identity 100)
+          reg (-> (principal/init-rotation-registry)
+                  (principal/apply-rotation-binding (:rotation-record maint) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record same-party) dsa-prov)
+                  :registry)
+          base-st {:epoch 120
+                   :dsa-provider dsa-prov
+                   :rotation-registry reg
+                   :ledger {(:principal-id maint) (account/map->AccountState {:balance 10000 :seq 0 :deps []})
+                            (:principal-id same-party) (account/map->AccountState {:balance 100 :seq 0 :deps []})}
+                   :bounty-escrows {"b-seq-1" {:bounty-id "b-seq-1"
+                                               :maintainer-pubkey (:principal-id maint)
+                                               :subnet-id "devnet.bitecho.org"
+                                               :gross-amount 1000
+                                               :take-bps 50
+                                               :builder-bps 8450
+                                               :protocol-take 5
+                                               :builder-net 845
+                                               :auditor-net 150
+                                               :created-epoch 119
+                                               :status :locked}}
+                   :blocks {"blk-s" {:epoch 121
+                                     :hash "blk-s"
+                                     :parent-hash "genesis"
+                                     :payload [{:receipt-id "bs-alias-1"
+                                                :type :bounty-settle
+                                                :bounty-id "b-seq-1"
+                                                :maintainer-pubkey (:principal-id maint)
+                                                :builder-pubkey (:principal-id same-party)
+                                                :auditor-pubkey (:ed-pub-hex same-party)
+                                                :epoch 120}]}}
+                   :finalized-blocks #{"blk-s"}
+                   :executed-finalized-blocks #{}
+                   :last-executed-finalized-epoch 120
+                   :latest-finalized-block-hash "blk-s"
+                   :epoch-settlement-takes {}}
+          signed-sybil (#'light-core/attach-event-principal-proof
+                        {:receipt-id "bs-alias-2"
+                         :type :bounty-settle
+                         :bounty-id "b-seq-1"
+                         :maintainer-pubkey (:principal-id maint)
+                         :builder-pubkey (:principal-id same-party)
+                         :auditor-pubkey (:ed-pub-hex same-party)
+                         :claim {:bounty-id "b-seq-1"
+                                 :patch-bundle-cid (apply str (repeat 64 "c"))
+                                 :reproducible-sha256 (apply str (repeat 64 "d"))
+                                 :maintainer-direct-settle? true
+                                 :builder {:pubkey (:principal-id same-party)}
+                                 :auditor {:pubkey (:ed-pub-hex same-party)
+                                           :tests-passed? true
+                                           :lint-clean? true
+                                           :reproducible-sha256 (apply str (repeat 64 "d"))}
+                                 :maintainer {:pubkey (:principal-id maint)
+                                              :signature "00"}}
+                         :epoch 120}
+                        (make-mldsa-opts maint))
+          exec-st (sm/execute-finalized-blocks base-st)]
+      (is (false? (#'sm/validate-gossiped-receipt? base-st signed-sybil))
+          "validate-gossiped-receipt? must reject builder/auditor that resolve to the same principal")
+      (is (= (+ 100 845 150) (get-in exec-st [:ledger (:principal-id same-party) :balance]))
+          "execute-finalized-blocks :bounty-settle sequential ledger update must never overwrite builder payout with auditor payout")))
+
+  (testing "Vector r1 HIGH-1: unauthorized attacker cannot settle another maintainer's locked bounty (consensus & non-consensus)"
+    (let [maint (make-rotated-identity 100)
+          attacker (make-rotated-identity 100)
+          builder (make-rotated-identity 100)
+          auditor (make-rotated-identity 100)
+          reg (-> (principal/init-rotation-registry)
+                  (principal/apply-rotation-binding (:rotation-record maint) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record attacker) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record builder) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record auditor) dsa-prov)
+                  :registry)
+          locked-bounty {"b-owned-1" {:bounty-id "b-owned-1"
+                                      :maintainer-pubkey (:principal-id maint)
+                                      :subnet-id "devnet.bitecho.org"
+                                      :gross-amount 1000
+                                      :take-bps 50
+                                      :builder-bps 8450
+                                      :protocol-take 5
+                                      :builder-net 845
+                                      :auditor-net 150
+                                      :created-epoch 119
+                                      :status :locked}}
+          attacker-ev (#'light-core/attach-event-principal-proof
+                       {:type :bounty-settle
+                        :receipt-id "bs-hijack-1"
+                        :bounty-id "b-owned-1"
+                        :maintainer-pubkey (:principal-id attacker)
+                        :builder-pubkey (:principal-id builder)
+                        :auditor-pubkey (:principal-id auditor)
+                        :claim {:bounty-id "b-owned-1"
+                                :patch-bundle-cid (apply str (repeat 64 "a"))
+                                :reproducible-sha256 (apply str (repeat 64 "b"))
+                                :maintainer-direct-settle? true
+                                :builder {:pubkey (:principal-id builder)}
+                                :auditor {:pubkey (:principal-id auditor)
+                                          :tests-passed? true
+                                          :lint-clean? true
+                                          :reproducible-sha256 (apply str (repeat 64 "b"))}
+                                :maintainer {:pubkey (:principal-id attacker)
+                                             :signature "00"}}
+                        :epoch 120}
+                       (make-mldsa-opts attacker))
+          st-noncons {:epoch 120
+                      :dsa-provider dsa-prov
+                      :rotation-registry reg
+                      :ledger {(:principal-id maint) (account/map->AccountState {:balance 9000 :seq 0 :deps []})
+                               (:principal-id attacker) (account/map->AccountState {:balance 5000 :seq 0 :deps []})}
+                      :bounty-escrows locked-bounty
+                      :diagnostics {}}
+          st-cons (assoc st-noncons
+                         :peers-map {(:ed-pub-hex maint) {:pubkey (:ed-pub-hex maint)}}
+                         :pending-receipts []
+                         :known-receipt-ids #{})
+          res-noncons (sm/handle-event st-noncons attacker-ev)
+          res-cons (sm/handle-event st-cons attacker-ev)]
+      (is (false? (#'sm/validate-gossiped-receipt? st-noncons attacker-ev)))
+      (is (= :locked (get-in res-noncons [:state :bounty-escrows "b-owned-1" :status])))
+      (is (= 0 (long (get-in res-noncons [:state :ledger (:principal-id builder) :balance] 0))))
+      (is (empty? (get-in res-cons [:state :pending-receipts])))
+      (is (= 1 (long (get-in res-cons [:state :diagnostics :invalid-bounty-settle] 0))))))
+
+  (testing "Axiom r2 1M: ech1 vs SPKI unrotated alias & uppercase ECHP1 vs echp1 canonicalized before compare and credit across all paths"
+    (let [maint (make-rotated-identity 100)
+          same-party (make-rotated-identity 100)
+          other-party (make-rotated-identity 100)
+          ed-alias-kp (crypto/generate-keypair)
+          ed-alias-spki (basalt/bytes->hex (:public ed-alias-kp))
+          ed-alias-ech1 (:bech32m (principal/normalize-id ed-alias-spki {:allow-v0? true}))
+          ed-maint-kp (crypto/generate-keypair)
+          ed-maint-spki (basalt/bytes->hex (:public ed-maint-kp))
+          reg (-> (principal/init-rotation-registry)
+                  (principal/apply-rotation-binding (:rotation-record maint) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record same-party) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record other-party) dsa-prov)
+                  :registry)
+          locked-v0 {"b-alias-v0" {:bounty-id "b-alias-v0"
+                                   :maintainer-pubkey ed-maint-spki
+                                   :subnet-id "devnet.bitecho.org"
+                                   :gross-amount 1000
+                                   :take-bps 50
+                                   :builder-bps 8450
+                                   :protocol-take 5
+                                   :builder-net 845
+                                   :auditor-net 150
+                                   :created-epoch 119
+                                   :status :locked}}
+          locked-v1 {"b-alias-v1" {:bounty-id "b-alias-v1"
+                                   :maintainer-pubkey (:principal-id maint)
+                                   :subnet-id "devnet.bitecho.org"
+                                   :gross-amount 1000
+                                   :take-bps 50
+                                   :builder-bps 8450
+                                   :protocol-take 5
+                                   :builder-net 845
+                                   :auditor-net 150
+                                   :created-epoch 119
+                                   :status :locked}}
+          mk-claim (fn [bid b a m]
+                     {:bounty-id bid
+                      :patch-bundle-cid (apply str (repeat 64 "a"))
+                      :reproducible-sha256 (apply str (repeat 64 "b"))
+                      :maintainer-direct-settle? true
+                      :builder {:pubkey b}
+                      :auditor {:pubkey a :tests-passed? true :lint-clean? true :reproducible-sha256 (apply str (repeat 64 "b"))}
+                      :maintainer {:pubkey m :signature (basalt/bytes->hex (crypto/sign-canonical (:private ed-maint-kp) (gov/canonical-bounty-claim-payload bid (apply str (repeat 64 "a")) (apply str (repeat 64 "b")))))}})
+          ;; 1. Unrotated ech1 vs 88-hex SPKI same key
+          ev-ech1-spki-raw {:type :bounty-settle
+                            :receipt-id "bs-ech1-spki"
+                            :bounty-id "b-alias-v0"
+                            :maintainer-pubkey ed-maint-spki
+                            :builder-pubkey ed-alias-ech1
+                            :auditor-pubkey ed-alias-spki
+                            :claim (mk-claim "b-alias-v0" ed-alias-ech1 ed-alias-spki ed-maint-spki)
+                            :epoch 120}
+          ev-ech1-spki (assoc ev-ech1-spki-raw
+                              :signature (basalt/bytes->hex (crypto/sign (:private ed-maint-kp) (fressian/encode-canonical ev-ech1-spki-raw))))
+          env-ech1-spki (#'light-core/wrap-agent-event ev-ech1-spki ed-maint-spki (:private ed-maint-kp))
+          st-v0 {:epoch 120
+                 :dsa-provider dsa-prov
+                 :rotation-registry reg
+                 :ledger {ed-maint-spki (account/map->AccountState {:balance 9000 :seq 0 :deps []})}
+                 :bounty-escrows locked-v0
+                 :diagnostics {}}
+          st-v0-cons (assoc st-v0
+                            :peers-map {ed-maint-spki {:pubkey ed-maint-spki}}
+                            :pending-receipts []
+                            :known-receipt-ids #{})
+          res-v0-noncons (sm/handle-event st-v0 ev-ech1-spki)
+          res-v0-cons (sm/handle-event st-v0-cons ev-ech1-spki)
+          gov-v0 (assoc (gov/init-governance-state) :bounties {["devnet.bitecho.org" "b-alias-v0"] (assoc (get locked-v0 "b-alias-v0") :status :locked)
+                                                               "b-alias-v0" (assoc (get locked-v0 "b-alias-v0") :status :locked)})
+          gov-res-v0 (gov/settle-bounty-escrow gov-v0 "devnet.bitecho.org" "b-alias-v0" (:claim ev-ech1-spki))
+          ;; 2. Uppercase ECHP1 vs lowercase echp1 same key
+          upper-pid (str/upper-case (:principal-id same-party))
+          ev-upper-v1 (#'light-core/attach-event-principal-proof
+                       {:type :bounty-settle
+                        :receipt-id "bs-upper-v1"
+                        :bounty-id "b-alias-v1"
+                        :maintainer-pubkey (:principal-id maint)
+                        :builder-pubkey upper-pid
+                        :auditor-pubkey (:principal-id same-party)
+                        :claim (mk-claim "b-alias-v1" upper-pid (:principal-id same-party) (:principal-id maint))
+                        :epoch 120}
+                       (make-mldsa-opts maint))
+          env-upper-v1 (#'light-core/wrap-agent-event ev-upper-v1 (:ed-pub-hex maint) (:private (:ed-kp maint)))
+          st-v1 {:epoch 120
+                 :dsa-provider dsa-prov
+                 :rotation-registry reg
+                 :ledger {(:principal-id maint) (account/map->AccountState {:balance 9000 :seq 0 :deps []})}
+                 :bounty-escrows locked-v1
+                 :diagnostics {}}
+          st-v1-cons (assoc st-v1
+                            :peers-map {(:ed-pub-hex maint) {:pubkey (:ed-pub-hex maint)}}
+                            :pending-receipts []
+                            :known-receipt-ids #{})
+          res-v1-noncons (sm/handle-event st-v1 ev-upper-v1)
+          res-v1-cons (sm/handle-event st-v1-cons ev-upper-v1)
+          gov-v1 (assoc (gov/init-governance-state)
+                        :bounties {["devnet.bitecho.org" "b-alias-v1"] {:bounty-id "b-alias-v1" :maintainer-pubkey (:principal-id maint) :status :locked :builder-net 845 :auditor-net 150 :protocol-take 5}
+                                   "b-alias-v1" {:bounty-id "b-alias-v1" :maintainer-pubkey (:principal-id maint) :status :locked :builder-net 845 :auditor-net 150 :protocol-take 5}})
+          gov-res-v1 (gov/settle-bounty-escrow gov-v1 "devnet.bitecho.org" "b-alias-v1"
+                                               (assoc (:claim ev-upper-v1) :maintainer {:pubkey ed-maint-spki :signature (get-in (:claim ev-ech1-spki) [:maintainer :signature])}))
+          ;; 3. Unsigned :bounty-settle with uppercase ECHP1 maintainer must NEVER bypass PQC check
+          ev-upper-unsigned {:type :bounty-settle
+                             :receipt-id "bs-upper-unsigned"
+                             :bounty-id "b-alias-v1"
+                             :maintainer-pubkey (str/upper-case (:principal-id maint))
+                             :builder-pubkey (:principal-id same-party)
+                             :auditor-pubkey (:principal-id other-party)
+                             :claim (mk-claim "b-alias-v1" (:principal-id same-party) (:principal-id other-party) (:principal-id maint))
+                             :epoch 120}
+          ;; 4. Finalized execution: uppercase non-canonical ECHP1 fails closed; canonical maintainer + ech1 builder credits canonical SPKI ledger key
+          exec-upper-reject-st (-> st-v1
+                                   (assoc :ledger {(:principal-id maint) (account/map->AccountState {:balance 9000 :seq 0 :deps []})}
+                                          :blocks {"blk-u" {:epoch 121
+                                                            :hash "blk-u"
+                                                            :parent-hash "genesis"
+                                                            :payload [{:receipt-id "bs-upper-reject"
+                                                                       :type :bounty-settle
+                                                                       :bounty-id "b-alias-v1"
+                                                                       :maintainer-pubkey (str/upper-case (:principal-id maint))
+                                                                       :builder-pubkey ed-alias-ech1
+                                                                       :auditor-pubkey (:principal-id other-party)
+                                                                       :epoch 121}]}}
+                                          :finalized-blocks #{"blk-u"}
+                                          :executed-finalized-blocks #{}
+                                          :last-executed-finalized-epoch 120
+                                          :latest-finalized-block-hash "blk-u"
+                                          :epoch 121
+                                          :epoch-settlement-takes {})
+                                   (sm/execute-finalized-blocks))
+          exec-canon-st (-> st-v1
+                            (assoc :ledger {(:principal-id maint) (account/map->AccountState {:balance 9000 :seq 0 :deps []})}
+                                   :blocks {"blk-c" {:epoch 121
+                                                     :hash "blk-c"
+                                                     :parent-hash "genesis"
+                                                     :payload [{:receipt-id "bs-canon-credit"
+                                                                :type :bounty-settle
+                                                                :bounty-id "b-alias-v1"
+                                                                :maintainer-pubkey (:principal-id maint)
+                                                                :builder-pubkey ed-alias-ech1
+                                                                :auditor-pubkey (:principal-id other-party)
+                                                                :epoch 121}]}}
+                                   :finalized-blocks #{"blk-c"}
+                                   :executed-finalized-blocks #{}
+                                   :last-executed-finalized-epoch 120
+                                   :latest-finalized-block-hash "blk-c"
+                                   :epoch 121
+                                   :epoch-settlement-takes {})
+                            (sm/execute-finalized-blocks))]
+      ;; Check ech1 vs SPKI rejection across ALL paths
+      (is (nil? (core-mesh/unwrap-authenticated-agent-event env-ech1-spki {:current-epoch 120 :dsa-provider dsa-prov})))
+      (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-ech1-spki {:current-epoch 120 :dsa-provider dsa-prov})))
+      (is (false? (#'sm/validate-gossiped-receipt? st-v0 ev-ech1-spki)))
+      (is (= :locked (get-in res-v0-noncons [:state :bounty-escrows "b-alias-v0" :status])))
+      (is (nil? (get-in res-v0-noncons [:state :ledger ed-alias-ech1])))
+      (is (nil? (get-in res-v0-noncons [:state :ledger ed-alias-spki])))
+      (is (empty? (get-in res-v0-cons [:state :pending-receipts])))
+      (is (= :sybil-bounty-claim-rejected (:error gov-res-v0)))
+      ;; Check uppercase ECHP1 vs lowercase echp1 rejection across ALL paths
+      (is (nil? (core-mesh/unwrap-authenticated-agent-event env-upper-v1 {:current-epoch 120 :dsa-provider dsa-prov})))
+      (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-upper-v1 {:current-epoch 120 :dsa-provider dsa-prov})))
+      (is (false? (#'sm/validate-gossiped-receipt? st-v1 ev-upper-v1)))
+      (is (= :locked (get-in res-v1-noncons [:state :bounty-escrows "b-alias-v1" :status])))
+      (is (nil? (get-in res-v1-noncons [:state :ledger upper-pid])))
+      (is (nil? (get-in res-v1-noncons [:state :ledger (:principal-id same-party)])))
+      (is (empty? (get-in res-v1-cons [:state :pending-receipts])))
+      (is (= :sybil-bounty-claim-rejected (:error gov-res-v1)))
+      ;; Uppercase ECHP1 unsigned NEVER exempt from PQC check
+      (is (false? (#'sm/validate-gossiped-receipt? st-v1 ev-upper-unsigned)))
+      ;; Uppercase ECHP1 fails closed in finalized execution too
+      (is (= :locked (get-in exec-upper-reject-st [:bounty-escrows "b-alias-v1" :status])))
+      (is (nil? (get-in exec-upper-reject-st [:ledger ed-alias-spki])))
+      ;; Finalized block execution canonicalizes ech1 -> SPKI before credit
+      (is (= :settled (get-in exec-canon-st [:bounty-escrows "b-alias-v1" :status])))
+      (is (nil? (get-in exec-canon-st [:ledger ed-alias-ech1])))
+      (is (= 845 (get-in exec-canon-st [:ledger ed-alias-spki :balance])))))
+
+  (testing "Axiom r3 1M: SPKI + ed-derived echp1 alias collusion and maintainer self-deal rejected via alias-set distinctness across all paths"
+    (let [maint (make-rotated-identity 100)
+          other-a (make-rotated-identity 100)
+          other-b (make-rotated-identity 100)
+          ed-alias-kp (crypto/generate-keypair)
+          ed-alias-spki (basalt/bytes->hex (:public ed-alias-kp))
+          ed-alias-pid (:principal-id (principal/derive-principal-id :ed25519 ed-alias-spki))
+          ed-maint-kp (crypto/generate-keypair)
+          ed-maint-spki (basalt/bytes->hex (:public ed-maint-kp))
+          ed-maint-pid (:principal-id (principal/derive-principal-id :ed25519 ed-maint-spki))
+          maint-pre-ed-pid (:principal-id (principal/derive-principal-id :ed25519 (:ed-pub-hex maint)))
+          reg (-> (principal/init-rotation-registry)
+                  (principal/apply-rotation-binding (:rotation-record maint) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record other-a) dsa-prov)
+                  :registry
+                  (principal/apply-rotation-binding (:rotation-record other-b) dsa-prov)
+                  :registry)
+          locked-v0 {"b-edpid-v0" {:bounty-id "b-edpid-v0"
+                                   :maintainer-pubkey ed-maint-spki
+                                   :subnet-id "devnet.bitecho.org"
+                                   :gross-amount 1000
+                                   :take-bps 50
+                                   :builder-bps 8450
+                                   :protocol-take 5
+                                   :builder-net 845
+                                   :auditor-net 150
+                                   :created-epoch 119
+                                   :status :locked}}
+          locked-v1 {"b-edpid-v1" {:bounty-id "b-edpid-v1"
+                                   :maintainer-pubkey (:principal-id maint)
+                                   :subnet-id "devnet.bitecho.org"
+                                   :gross-amount 1000
+                                   :take-bps 50
+                                   :builder-bps 8450
+                                   :protocol-take 5
+                                   :builder-net 845
+                                   :auditor-net 150
+                                   :created-epoch 119
+                                   :status :locked}}
+          mk-ed-claim (fn [bid b a m]
+                        {:bounty-id bid
+                         :patch-bundle-cid (apply str (repeat 64 "a"))
+                         :reproducible-sha256 (apply str (repeat 64 "b"))
+                         :maintainer-direct-settle? true
+                         :builder {:pubkey b}
+                         :auditor {:pubkey a :tests-passed? true :lint-clean? true :reproducible-sha256 (apply str (repeat 64 "b"))}
+                         :maintainer {:pubkey m :signature (basalt/bytes->hex (crypto/sign-canonical (:private ed-maint-kp) (gov/canonical-bounty-claim-payload bid (apply str (repeat 64 "a")) (apply str (repeat 64 "b")))))}})
+          ;; 1. Unrotated SPKI builder + ed-derived echp1 auditor
+          ev-spki-edpid-raw {:type :bounty-settle
+                             :receipt-id "bs-spki-edpid"
+                             :bounty-id "b-edpid-v0"
+                             :maintainer-pubkey ed-maint-spki
+                             :builder-pubkey ed-alias-spki
+                             :auditor-pubkey ed-alias-pid
+                             :claim (mk-ed-claim "b-edpid-v0" ed-alias-spki ed-alias-pid ed-maint-spki)
+                             :epoch 120}
+          ev-spki-edpid (assoc ev-spki-edpid-raw
+                               :signature (basalt/bytes->hex (crypto/sign (:private ed-maint-kp) (fressian/encode-canonical ev-spki-edpid-raw))))
+          env-spki-edpid (#'light-core/wrap-agent-event ev-spki-edpid ed-maint-spki (:private ed-maint-kp))
+          st-v0 {:epoch 120
+                 :dsa-provider dsa-prov
+                 :rotation-registry reg
+                 :ledger {ed-maint-spki (account/map->AccountState {:balance 9000 :seq 0 :deps []})}
+                 :bounty-escrows locked-v0
+                 :diagnostics {}}
+          st-v0-cons (assoc st-v0
+                            :peers-map {ed-maint-spki {:pubkey ed-maint-spki}}
+                            :pending-receipts []
+                            :known-receipt-ids #{})
+          res-ba-noncons (sm/handle-event st-v0 ev-spki-edpid)
+          res-ba-cons (sm/handle-event st-v0-cons ev-spki-edpid)
+          res-ba-exec (-> st-v0
+                          (assoc :blocks {"blk-ba" {:epoch 121
+                                                    :hash "blk-ba"
+                                                    :parent-hash "genesis"
+                                                    :payload [ev-spki-edpid]}}
+                                 :finalized-blocks #{"blk-ba"}
+                                 :executed-finalized-blocks #{}
+                                 :last-executed-finalized-epoch 120
+                                 :latest-finalized-block-hash "blk-ba"
+                                 :epoch 121
+                                 :epoch-settlement-takes {})
+                          (sm/execute-finalized-blocks))
+          gov-v0 (assoc (gov/init-governance-state)
+                        :bounties {["devnet.bitecho.org" "b-edpid-v0"] (assoc (get locked-v0 "b-edpid-v0") :status :locked)
+                                   "b-edpid-v0" (assoc (get locked-v0 "b-edpid-v0") :status :locked)})
+          gov-res-ba (gov/settle-bounty-escrow gov-v0 "devnet.bitecho.org" "b-edpid-v0" (:claim ev-spki-edpid))
+          ;; 2. Maintainer self-deal: SPKI maintainer + ed-derived echp1 builder (+ distinct auditor)
+          ev-maint-self-raw {:type :bounty-settle
+                             :receipt-id "bs-maint-self"
+                             :bounty-id "b-edpid-v0"
+                             :maintainer-pubkey ed-maint-spki
+                             :builder-pubkey ed-maint-pid
+                             :auditor-pubkey (:principal-id other-a)
+                             :claim (mk-ed-claim "b-edpid-v0" ed-maint-pid (:principal-id other-a) ed-maint-spki)
+                             :epoch 120}
+          ev-maint-self (assoc ev-maint-self-raw
+                               :signature (basalt/bytes->hex (crypto/sign (:private ed-maint-kp) (fressian/encode-canonical ev-maint-self-raw))))
+          env-maint-self (#'light-core/wrap-agent-event ev-maint-self ed-maint-spki (:private ed-maint-kp))
+          res-ms-noncons (sm/handle-event st-v0 ev-maint-self)
+          res-ms-cons (sm/handle-event st-v0-cons ev-maint-self)
+          res-ms-exec (-> st-v0
+                          (assoc :blocks {"blk-ms" {:epoch 121
+                                                    :hash "blk-ms"
+                                                    :parent-hash "genesis"
+                                                    :payload [ev-maint-self]}}
+                                 :finalized-blocks #{"blk-ms"}
+                                 :executed-finalized-blocks #{}
+                                 :last-executed-finalized-epoch 120
+                                 :latest-finalized-block-hash "blk-ms"
+                                 :epoch 121
+                                 :epoch-settlement-takes {})
+                          (sm/execute-finalized-blocks))
+          gov-res-ms (gov/settle-bounty-escrow gov-v0 "devnet.bitecho.org" "b-edpid-v0" (:claim ev-maint-self))
+          ;; 3. Reverse rotation closure: rotated v1 maintainer self-dealing with pre-rotation key's ed-derived echp1
+          ev-rot-self (#'light-core/attach-event-principal-proof
+                       {:type :bounty-settle
+                        :receipt-id "bs-rot-self"
+                        :bounty-id "b-edpid-v1"
+                        :maintainer-pubkey (:principal-id maint)
+                        :builder-pubkey maint-pre-ed-pid
+                        :auditor-pubkey (:principal-id other-b)
+                        :claim (mk-ed-claim "b-edpid-v1" maint-pre-ed-pid (:principal-id other-b) (:principal-id maint))
+                        :epoch 120}
+                       (make-mldsa-opts maint))
+          st-v1 {:epoch 120
+                 :dsa-provider dsa-prov
+                 :rotation-registry reg
+                 :ledger {(:principal-id maint) (account/map->AccountState {:balance 9000 :seq 0 :deps []})}
+                 :bounty-escrows locked-v1
+                 :diagnostics {}}
+          res-rot-self (sm/handle-event st-v1 ev-rot-self)]
+      ;; 1. SPKI + ed-derived echp1 builder/auditor rejected everywhere
+      (is (nil? (core-mesh/unwrap-authenticated-agent-event env-spki-edpid {:current-epoch 120 :dsa-provider dsa-prov})))
+      (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-spki-edpid {:current-epoch 120 :dsa-provider dsa-prov})))
+      (is (false? (#'sm/validate-gossiped-receipt? st-v0 ev-spki-edpid)))
+      (is (= :locked (get-in res-ba-noncons [:state :bounty-escrows "b-edpid-v0" :status])))
+      (is (nil? (get-in res-ba-noncons [:state :ledger ed-alias-spki])))
+      (is (nil? (get-in res-ba-noncons [:state :ledger ed-alias-pid])))
+      (is (empty? (get-in res-ba-cons [:state :pending-receipts])))
+      (is (= :locked (get-in res-ba-exec [:bounty-escrows "b-edpid-v0" :status])))
+      (is (= :sybil-bounty-claim-rejected (:error gov-res-ba)))
+      ;; 2. Maintainer self-deal rejected everywhere
+      (is (nil? (core-mesh/unwrap-authenticated-agent-event env-maint-self {:current-epoch 120 :dsa-provider dsa-prov})))
+      (is (nil? (shell-mesh/unwrap-authenticated-agent-event env-maint-self {:current-epoch 120 :dsa-provider dsa-prov})))
+      (is (false? (#'sm/validate-gossiped-receipt? st-v0 ev-maint-self)))
+      (is (= :locked (get-in res-ms-noncons [:state :bounty-escrows "b-edpid-v0" :status])))
+      (is (nil? (get-in res-ms-noncons [:state :ledger ed-maint-pid])))
+      (is (empty? (get-in res-ms-cons [:state :pending-receipts])))
+      (is (= :locked (get-in res-ms-exec [:bounty-escrows "b-edpid-v0" :status])))
+      (is (= :sybil-bounty-claim-rejected (:error gov-res-ms)))
+      ;; 3. Rotated maintainer cannot self-deal via pre-rotation key's ed-derived echp1
+      (is (false? (#'sm/validate-gossiped-receipt? st-v1 ev-rot-self)))
+      (is (= :locked (get-in res-rot-self [:state :bounty-escrows "b-edpid-v1" :status]))))))

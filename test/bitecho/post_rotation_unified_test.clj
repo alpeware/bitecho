@@ -512,7 +512,7 @@
                     "target_bip_cid" "bip-test"}
                    (:private (:ed-kp alice))
                    pqc-opts)
-            bc-rcpt (some #(when (= :receive-receipt (:type %)) (:receipt %)) (:net-envelopes ln-bc))
+            bc-rcpt (some #(when (= :bounty-create (get-in % [:event :type])) (:event %)) (:net-envelopes ln-bc))
             auditor-kp (crypto/generate-keypair)
             auditor-pk (basalt/bytes->hex (:public auditor-kp))
             ln-bs (light-core/handle-command
@@ -524,7 +524,7 @@
                     "auditor" auditor-pk}
                    (:private (:ed-kp alice))
                    pqc-opts)
-            bs-rcpt (some #(when (= :receive-receipt (:type %)) (:receipt %)) (:net-envelopes ln-bs))
+            bs-rcpt (some #(when (= :bounty-settle (get-in % [:event :type])) (:event %)) (:net-envelopes ln-bs))
             cons-with-bounty (assoc-in cons-st [:bounty-escrows "b-pqc-1"]
                                        {:bounty-id "b-pqc-1"
                                         :maintainer-pubkey (:principal-id alice)
