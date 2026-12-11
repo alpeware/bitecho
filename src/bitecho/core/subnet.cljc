@@ -1135,7 +1135,8 @@
 
 (defn- verify-directory-pop-payload
   "Cryptographically verifies the agent Proof-of-Possession signature (or ML-DSA-65 `:principal-proof`
-   under `:context :pointer`) and optional rotation signature on a directory descriptor/PoP map."
+   under `:context :pointer`) and optional rotation signature (classical `:rotation-signature` or
+   PQC `:rotation-principal-proof` under `:context :pointer`) on a directory descriptor/PoP map."
   ([pop-m]
    (verify-directory-pop-payload pop-m nil))
   ([pop-m opts]
@@ -1150,8 +1151,13 @@
            agent-pub (or v1-pk (normalize-hex raw-pk))
            hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-m)))))
            ep (long (or (:epoch pop-m) 0))
-           prev-pub (normalize-hex (:prev-pubkey pop-m))
+           raw-prev (:prev-pubkey pop-m)
+           prev-v1 (when (and (string? raw-prev) (str/starts-with? (str/lower-case (str/trim raw-prev)) "echp1"))
+                     (let [r (principal/normalize-id raw-prev {:allow-v0? false})]
+                       (when (:ok? r) (:principal-id r))))
+           prev-pub (or prev-v1 (normalize-hex raw-prev))
            rot-sig (:rotation-signature pop-m)
+           rot-pproof (or (:rotation-principal-proof pop-m) (get pop-m "rotation_principal_proof"))
            suites (:crypto-suites pop-m)
            suites-str (when (seq suites)
                         (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
@@ -1180,12 +1186,23 @@
                      :else false)]
        (if-not pop-ok?
          false
-         (if (or prev-pub rot-sig)
-           (let [prev-bytes (when prev-pub (basalt/hex->bytes prev-pub))
-                 rot-bytes (when (string? rot-sig) (basalt/hex->bytes rot-sig))]
-             (boolean (and allow-v0? prev-bytes rot-bytes
-                           (not= prev-pub agent-pub)
-                           (crypto/verify prev-bytes canon-bytes rot-bytes))))
+         (if (or raw-prev rot-sig rot-pproof)
+           (cond
+             (and (string? prev-pub) (map? rot-pproof) (not= prev-pub agent-pub))
+             (let [ver (principal/verify-principal-proof
+                        prev-pub canon-bytes rot-pproof
+                        (pqc/default-mldsa65-provider)
+                        {:context :pointer :allow-v0? allow-v0?})]
+               (and (true? (:ok? ver))
+                    (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+             (and allow-v0? (nil? prev-v1) prev-pub (string? rot-sig) (not= prev-pub agent-pub))
+             (let [prev-bytes (basalt/hex->bytes prev-pub)
+                   rot-bytes (basalt/hex->bytes rot-sig)]
+               (boolean (and prev-bytes rot-bytes
+                             (crypto/verify prev-bytes canon-bytes rot-bytes))))
+
+             :else false)
            true)))
      (catch #?(:clj Exception :cljs :default) _ false))))
 
@@ -1224,9 +1241,11 @@
                         :pop-signature (:pop-signature pop-map)
                         :directory-pubkey norm-dir}
                  mailbox (assoc :mailbox mailbox)
+                 (:principal-proof pop-map) (assoc :principal-proof (:principal-proof pop-map))
                  (seq (:crypto-suites pop-map)) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) (:crypto-suites pop-map))))
                  (:prev-pubkey pop-map) (assoc :prev-pubkey (normalize-hex (:prev-pubkey pop-map)))
-                 (:rotation-signature pop-map) (assoc :rotation-signature (:rotation-signature pop-map)))
+                 (:rotation-signature pop-map) (assoc :rotation-signature (:rotation-signature pop-map))
+                 (:rotation-principal-proof pop-map) (assoc :rotation-principal-proof (:rotation-principal-proof pop-map)))
           blob (data/make-blob (fressian/encode-canonical desc) "application/fressian")
           sub-id (str (or subnet "global"))
           path (str "dir/" nick)

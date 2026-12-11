@@ -140,7 +140,7 @@
 (defn verify-release-quorum-envelope
   "Verifies a detached `{:release-cid ... :sigs [{:owner-pubkey ... :sig ... | :principal-proof ...}]}`
    quorum envelope against `release` with `threshold` (default 2) distinct signers from `:trusted-signers`.
-   Supports ML-DSA-65 (`0x03`) / `0x04` `:multisig-mldsa65` `:principal-proof` (`:context :release`)
+   Supports ML-DSA-65 (`0x03`) / `0x04` `:multisig-mldsa65` `:principal-proof` (`:context :pointer`)
    and rejects classical Ed25519 signatures fail-closed when `:require-pqc-identity?` is true."
   [release envelope {:keys [trusted-signers threshold require-pqc-identity?] :or {threshold 2}}]
   (let [thresh (long (or threshold 2))

@@ -2308,11 +2308,22 @@
   "Verifies a :reconfigure-membership receipt.
    BIP-024 §2.5 (F5): When `:root-owner-multisig` is configured in state/config (or
    `:require-root-quorum-reconfigure? true`), single-key `:treasury-pubkey` authorization
-   is rejected and `>= threshold` distinct Root Association signatures (`:root-signatures`)
-   are required (excluding `:advisory-twin-pubkeys`)."
+   is rejected and `>= threshold` distinct Root Association signatures (`:root-signatures`
+   or `0x04` `:multisig-mldsa65` `:principal-proof` with `:context :tx`) are required
+   (excluding `:advisory-twin-pubkeys`). When `:require-pqc-identity?` is true, classical
+   Ed25519 signatures are rejected fail-closed."
   [state receipt]
   (let [root-ms (or (:root-owner-multisig state) (get-in state [:config :root-owner-multisig]))
+        root-pid-raw (or (:root-principal-id state) (get-in state [:config :root-principal-id]))
+        root-pid (when (and (string? root-pid-raw)
+                            (string/starts-with? (string/lower-case (string/trim root-pid-raw)) "echp1"))
+                   (let [r (principal/normalize-id root-pid-raw {:allow-v0? false})]
+                     (when (:ok? r) (:principal-id r))))
+        require-pqc? (boolean (or (:require-pqc-identity? state)
+                                  (get-in state [:config :require-pqc-identity?])))
+        allow-v0? (not require-pqc?)
         require-root? (or (map? root-ms)
+                          (boolean root-pid)
                           (boolean (:require-root-quorum-reconfigure? state))
                           (boolean (get-in state [:config :require-root-quorum-reconfigure?])))
         t-pub (or (:treasury-pubkey state) (get-in state [:config :treasury-pubkey]))
@@ -2321,6 +2332,7 @@
         vals-coll (:validators receipt)
         mesh-coll (:mesh-nodes receipt)
         sig (:signature receipt)
+        pproof (or (:principal-proof receipt) (get receipt "principal_proof"))
         base-ok? (and (string? rid)
                       (not (string/blank? rid))
                       (integer? eff-ep)
@@ -2331,37 +2343,85 @@
                       (seq (canonical-membership-mesh mesh-coll)))]
     (boolean
      (when base-ok?
-       (let [msg-bytes (reconfigure-membership-signing-bytes rid eff-ep vals-coll mesh-coll)]
+       (let [msg-bytes (reconfigure-membership-signing-bytes rid eff-ep vals-coll mesh-coll)
+             twins (or (:advisory-twin-pubkeys state) #{})]
          (if require-root?
-           (let [allowed (set (circle/dedup-spki-pubkeys (:pubkeys root-ms)))
-                 th (long (or (:threshold root-ms) 2))
-                 twins (or (:advisory-twin-pubkeys state) #{})
-                 root-sigs (:root-signatures receipt)
-                 valid-signers (when (and (map? root-sigs) (seq allowed) (>= th 1))
-                                 (keep (fn [[pk s]]
-                                         (let [spki (circle/normalize-spki-pubkey pk)]
-                                           (when (and spki
-                                                      (contains? allowed spki)
-                                                      (not (circle/advisory-twin? twins spki))
-                                                      (string? s)
-                                                      (try
-                                                        (crypto/verify spki msg-bytes (fressian/hex->bytes s))
-                                                        (catch #?(:clj Exception :cljs :default) _ false)))
-                                             spki)))
-                                       root-sigs))]
-             (and (seq allowed) (>= (count (distinct valid-signers)) th)))
-           (and (string? t-pub)
-                (not (string/blank? t-pub))
-                (some? sig)
-                (try
-                  (let [pub-bytes (if (string? t-pub) (fressian/hex->bytes t-pub) (to-byte-array t-pub))
-                        sig-bytes (cond
-                                    (fressian/bytes? sig) sig
-                                    (string? sig) (fressian/hex->bytes sig)
-                                    :else (to-byte-array sig))]
-                    (crypto/verify pub-bytes msg-bytes sig-bytes))
-                  (catch #?(:clj Exception :cljs :default) _
-                    false)))))))))
+           (let [root-sigs (:root-signatures receipt)
+                 min-root-th (max 2 (long (or (:threshold root-ms) 2)))
+                 pproof-ok? (and (map? pproof)
+                                 (string? root-pid)
+                                 (not (circle/advisory-twin? twins root-pid))
+                                 (let [ver (principal/verify-principal-proof
+                                            root-pid msg-bytes pproof
+                                            (pqc/default-mldsa65-provider)
+                                            {:context :tx :allow-v0? allow-v0?})
+                                       ms-thresh (long (or (get-in pproof [:multisig-descriptor :threshold]) 0))]
+                                   (and (true? (:ok? ver))
+                                        (= :multisig-mldsa65 (:signer-alg ver))
+                                        (>= ms-thresh min-root-th))))
+                 sigs-ok? (when (map? root-sigs)
+                            (let [allowed (set (circle/dedup-spki-pubkeys (:pubkeys root-ms)))
+                                  th (long (or (:threshold root-ms) 2))
+                                  valid-signers
+                                  (when (and (seq allowed) (>= th 1))
+                                    (keep (fn [[pk s]]
+                                            (let [spki (circle/normalize-spki-pubkey pk)]
+                                              (when (and spki
+                                                         (contains? allowed spki)
+                                                         (not (circle/advisory-twin? twins spki))
+                                                         (cond
+                                                           (map? s)
+                                                           (let [ver (principal/verify-principal-proof
+                                                                      spki msg-bytes s
+                                                                      (pqc/default-mldsa65-provider)
+                                                                      {:context :tx :allow-v0? allow-v0?})]
+                                                             (and (true? (:ok? ver))
+                                                                  (or allow-v0?
+                                                                      (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+                                                           (and allow-v0?
+                                                                (string? s)
+                                                                (not (string/starts-with? spki "echp1")))
+                                                           (try
+                                                             (crypto/verify spki msg-bytes (fressian/hex->bytes s))
+                                                             (catch #?(:clj Exception :cljs :default) _ false))
+
+                                                           :else false))
+                                                spki)))
+                                          root-sigs))]
+                              (and (seq allowed) (>= (count (distinct valid-signers)) th))))]
+             (or pproof-ok? (boolean sigs-ok?)))
+           (let [t-pid (when (and (string? t-pub)
+                                  (string/starts-with? (string/lower-case (string/trim t-pub)) "echp1"))
+                         (let [r (principal/normalize-id t-pub {:allow-v0? false})]
+                           (when (:ok? r) (:principal-id r))))]
+             (cond
+               (and (map? pproof) (string? t-pub) (not (string/blank? t-pub)))
+               (let [signer-id (or t-pid (circle/normalize-spki-pubkey t-pub))
+                     ver (when signer-id
+                           (principal/verify-principal-proof
+                            signer-id msg-bytes pproof
+                            (pqc/default-mldsa65-provider)
+                            {:context :tx :allow-v0? allow-v0?}))]
+                 (and (true? (:ok? ver))
+                      (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+               (and allow-v0?
+                    (nil? t-pid)
+                    (string? t-pub)
+                    (not (string/blank? t-pub))
+                    (some? sig))
+               (try
+                 (let [pub-bytes (if (string? t-pub) (fressian/hex->bytes t-pub) (to-byte-array t-pub))
+                       sig-bytes (cond
+                                   (fressian/bytes? sig) sig
+                                   (string? sig) (fressian/hex->bytes sig)
+                                   :else (to-byte-array sig))]
+                   (crypto/verify pub-bytes msg-bytes sig-bytes))
+                 (catch #?(:clj Exception :cljs :default) _
+                   false))
+
+               :else false))))))))
 
 (defn- escrow-conditions-valid?
   "Returns true iff every condition for a one-shot escrow is permitted:

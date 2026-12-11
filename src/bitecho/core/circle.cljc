@@ -246,9 +246,9 @@
 (defn- verify-circle-sig
   "Verifies a single Circle signer signature: either a ML-DSA-65 / 0x04 `:principal-proof` map
    (verified under `:context :dac`) or a classical Ed25519 hex string (when `allow-v0?` is true).
-   When `allow-v0?` is false (`:require-pqc-identity? true`), classical `:ed25519` proofs
-   (including v1 `0x01`) are rejected."
-  [signer-id tuple sig {:keys [allow-v0? context] :or {allow-v0? true context :dac}}]
+   Defaults to `:allow-v0? false` (fail-closed): callers must explicitly opt into classical
+   verification when `:require-pqc-identity?` is false."
+  [signer-id tuple sig {:keys [allow-v0? context] :or {allow-v0? false context :dac}}]
   (cond
     (map? sig)
     (let [ver (principal/verify-principal-proof
@@ -271,7 +271,7 @@
 
 (defn- count-valid-multisig-signatures
   ([sigs allowed-pubkeys tuple twin-set]
-   (count-valid-multisig-signatures sigs allowed-pubkeys tuple twin-set {}))
+   (count-valid-multisig-signatures sigs allowed-pubkeys tuple twin-set {:allow-v0? false}))
   ([sigs allowed-pubkeys tuple twin-set opts]
    (let [allowed-set (set (dedup-spki-pubkeys allowed-pubkeys))
          valid (keep (fn [[pk sig]]

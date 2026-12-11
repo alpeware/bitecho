@@ -227,7 +227,7 @@
 
 (defn- count-valid-multisig-sigs
   ([sigs allowed-pubkeys tuple twin-set]
-   (count-valid-multisig-sigs sigs allowed-pubkeys tuple twin-set true))
+   (count-valid-multisig-sigs sigs allowed-pubkeys tuple twin-set false))
   ([sigs allowed-pubkeys tuple twin-set allow-v0?]
    (let [allowed-set (set (circle/dedup-spki-pubkeys allowed-pubkeys))
          valid (keep (fn [[pk sig]]
@@ -252,13 +252,18 @@
       (:root-owner-multisig state)
       (get-in state [:config :root-owner-multisig])))
 
+(defn- normalize-principal-id-lower
+  [s]
+  (when (string? s)
+    (let [tl (str/lower-case (str/trim s))]
+      (when (str/starts-with? tl "echp1")
+        tl))))
+
 (defn- vault-authority-principal-ids
   "Resolves ordered candidate v1 `echp1...` principal IDs (`0x03` or `0x04` `:multisig-mldsa65`)
    authorized for a vault: vault-level `:owner-principal-id`, payer if `echp1...`, and `:root-principal-id`."
   [state v]
-  (vec (distinct (keep (fn [id]
-                         (when (and (string? id) (str/starts-with? (str/lower-case id) "echp1"))
-                           id))
+  (vec (distinct (keep normalize-principal-id-lower
                        [(:owner-principal-id v)
                         (:payer v)
                         (:root-principal-id state)
@@ -279,13 +284,14 @@
     (cond
       (and (map? principal-proof)
            (seq owner-pids)
-           (let [root-pid (or (:root-principal-id state) (get-in state [:config :root-principal-id]))
-                 payer-funded-v1? (and (string? (:payer v))
-                                       (str/starts-with? (str/lower-case (:payer v)) "echp1"))]
+           (let [root-pid (normalize-principal-id-lower
+                           (or (:root-principal-id state) (get-in state [:config :root-principal-id])))
+                 payer-pid (normalize-principal-id-lower (:payer v))
+                 payer-funded-v1? (some? payer-pid)]
              (some (fn [pid]
-                     (let [is-root-slot? (and (string? root-pid)
+                     (let [is-root-slot? (and (some? root-pid)
                                               (= pid root-pid)
-                                              (not (and payer-funded-v1? (= pid (:payer v)))))]
+                                              (not (and payer-funded-v1? (= pid payer-pid))))]
                        (and (not (circle/advisory-twin? twin-set pid))
                             (verify-vault-sig pid tuple principal-proof allow-v0?
                                               (when (and is-root-slot? (not allow-v0?))
@@ -362,7 +368,8 @@
       (let [allow-v0? (not (boolean (or (:require-pqc-identity? state)
                                         (get-in state [:config :require-pqc-identity?]))))
             root-ms (or (:root-owner-multisig state) (get-in state [:config :root-owner-multisig]))
-            root-pid (or (:root-principal-id state) (get-in state [:config :root-principal-id]))
+            raw-root-pid (or (:root-principal-id state) (get-in state [:config :root-principal-id]))
+            root-pid (or (normalize-principal-id-lower raw-root-pid) raw-root-pid)
             sigs (or root-signatures signatures owner-signatures)
             th (long (or (:threshold root-ms) 1))
             proof-ok? (and (map? principal-proof)
