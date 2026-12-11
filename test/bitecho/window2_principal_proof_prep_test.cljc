@@ -704,3 +704,119 @@
                           rel ed-env {:trusted-signers [(:pub-hex ed1) (:pub-hex ed2)]
                                       :threshold 2
                                       :require-pqc-identity? false}))))))))
+
+(deftest test-window2-r3-lows-closure
+  (let [s1 (make-mldsa65-signer "r3low-1")
+        s2 (make-mldsa65-signer "r3low-2")
+        s3 (make-mldsa65-signer "r3low-3")
+        root-ms-0x04 (make-0x04-multisig 2 [s1 s2 s3])
+        ed1 (make-ed25519-signer "r3low-ed1")
+        ed2 (make-ed25519-signer "r3low-ed2")]
+    (testing "LOW-1: verify-reconfigure-membership? supports :principal-proof / PQC :root-signatures and rejects Ed25519 under :require-pqc-identity?"
+      (let [vals [(:principal-id s1) (:principal-id s2)]
+            mesh {(:principal-id s1) "127.0.0.1:5000"}
+            msg-bs (sm/reconfigure-membership-signing-bytes "rc-pqc-1" 42 vals mesh)
+            single-rcpt {:receipt-id "rc-pqc-1"
+                         :effective-epoch 42
+                         :validators vals
+                         :mesh-nodes mesh
+                         :principal-proof (sign-mldsa65 s1 :tx msg-bs)}
+            root-rcpt-0x04 {:receipt-id "rc-pqc-1"
+                            :effective-epoch 42
+                            :validators vals
+                            :mesh-nodes mesh
+                            :principal-proof (sign-0x04-multisig root-ms-0x04 [s1 s2] :tx msg-bs)}
+            root-sigs-rcpt {:receipt-id "rc-pqc-1"
+                            :effective-epoch 42
+                            :validators vals
+                            :mesh-nodes mesh
+                            :root-signatures {(:principal-id s1) (sign-mldsa65 s1 :tx msg-bs)
+                                              (:principal-id s2) (sign-mldsa65 s2 :tx msg-bs)}}
+            ed-sig (sm/sign-reconfigure-membership (:priv ed1) "rc-pqc-1" 42 vals mesh)
+            ed-rcpt {:receipt-id "rc-pqc-1"
+                     :effective-epoch 42
+                     :validators vals
+                     :mesh-nodes mesh
+                     :signature ed-sig}
+            st-single-pqc {:treasury-pubkey (:principal-id s1)
+                           :require-pqc-identity? true}
+            st-single-ed-req {:treasury-pubkey (:pub-hex ed1)
+                              :require-pqc-identity? true}
+            st-root-pqc {:root-principal-id (:principal-id root-ms-0x04)
+                         :root-owner-multisig {:threshold 2
+                                               :pubkeys [(:principal-id s1) (:principal-id s2) (:principal-id s3)]}
+                         :require-pqc-identity? true}]
+        (is (true? (sm/verify-reconfigure-membership? st-single-pqc single-rcpt)))
+        (is (false? (sm/verify-reconfigure-membership? st-single-ed-req ed-rcpt)))
+        (is (true? (sm/verify-reconfigure-membership? st-root-pqc root-rcpt-0x04)))
+        (is (false? (sm/verify-reconfigure-membership? st-root-pqc single-rcpt)))
+        (is (true? (sm/verify-reconfigure-membership? st-root-pqc root-sigs-rcpt)))))
+
+    (testing "LOW-2a: vault root-pid / owner case-normalization prevents uppercase ECHP1 root bypass"
+      (let [root-1of1 (make-0x04-multisig 1 [s1])
+            root-1of1-upper (str/upper-case (:principal-id root-1of1))
+            root-upper (str/upper-case (:principal-id root-ms-0x04))
+            tuple ["bitecho-vault-create-v2" "v-case" "devnet.bitecho.org/root" :cold-storage
+                   (str/lower-case (basalt/bytes->hex (det-bytes-32 "puzzle-case"))) 100]
+            bypass-1of1-proof (sign-0x04-multisig root-1of1 [s1] :tx (crypto/canonical-signing-bytes tuple))
+            root-0x04-proof (sign-0x04-multisig root-ms-0x04 [s1 s2] :tx (crypto/canonical-signing-bytes tuple))
+            st-1of1 {:root-principal-id root-1of1-upper
+                     :root-unallocated 1000
+                     :config {:require-pqc-identity? true}}
+            v-1of1-lower {:vault-id "v-case-1of1"
+                          :entity-uri "devnet.bitecho.org/root"
+                          :custody-bucket :cold-storage
+                          :puzzle-hash (str/lower-case (basalt/bytes->hex (det-bytes-32 "puzzle-case")))
+                          :balance 100
+                          :vault-seq 1
+                          :status :active
+                          :owner-principal-id (:principal-id root-1of1)}
+            st-2of3 {:root-principal-id root-upper
+                     :root-unallocated 1000
+                     :config {:require-pqc-identity? true}}
+            v-2of3-lower (assoc v-1of1-lower :vault-id "v-case" :owner-principal-id (:principal-id root-ms-0x04))]
+        (is (false? (#'vault/authorized-vault-action?
+                     st-1of1 v-1of1-lower tuple {:principal-proof bypass-1of1-proof})))
+        (is (true? (#'vault/authorized-vault-action?
+                    st-2of3 v-2of3-lower tuple {:principal-proof root-0x04-proof})))))
+
+    (testing "LOW-2b: subnet directory PoP supports echp1 :rotation-principal-proof and rejects classical :rotation-signature under :require-pqc-identity?"
+      (let [pop-base {:domain "bitecho.org"
+                      :nickname "rot-pqc"
+                      :pubkey (:principal-id s2)
+                      :prev-pubkey (:principal-id s1)
+                      :home-set ["node1.bitecho.org"]
+                      :epoch 200
+                      :expires-epoch 300}
+            canon-bytes (fressian/utf8->bytes
+                         (str "bitecho-directory-pop-v1|bitecho.org|rot-pqc|"
+                              (:principal-id s2) "|node1.bitecho.org|200|" (:principal-id s1)))
+            pop-pqc (assoc pop-base
+                           :principal-proof (sign-mldsa65 s2 :pointer canon-bytes)
+                           :rotation-principal-proof (sign-mldsa65 s1 :pointer canon-bytes))
+            pop-missing-rot (dissoc pop-pqc :rotation-principal-proof)
+            ed-canon (fressian/utf8->bytes
+                      (str "bitecho-directory-pop-v1|bitecho.org|rot-ed|"
+                           (:pub-hex ed2) "|node1.bitecho.org|200|" (:pub-hex ed1)))
+            pop-ed {:domain "bitecho.org"
+                    :nickname "rot-ed"
+                    :pubkey (:pub-hex ed2)
+                    :prev-pubkey (:pub-hex ed1)
+                    :home-set ["node1.bitecho.org"]
+                    :epoch 200
+                    :pop-signature (basalt/bytes->hex (crypto/sign (:priv ed2) ed-canon))
+                    :rotation-signature (basalt/bytes->hex (crypto/sign (:priv ed1) ed-canon))}]
+        (is (true? (#'subnet/verify-directory-pop-payload pop-pqc {:require-pqc-identity? true})))
+        (is (false? (#'subnet/verify-directory-pop-payload pop-missing-rot {:require-pqc-identity? true})))
+        (is (true? (#'subnet/verify-directory-pop-payload pop-ed {:require-pqc-identity? false})))
+        (is (false? (#'subnet/verify-directory-pop-payload pop-ed {:require-pqc-identity? true})))))
+
+    (testing "Axiom LOW-2: verify-circle-sig defaults to fail-closed (:allow-v0? false) when opts omitted"
+      (let [tuple ["bitecho-circle-low2-test" "msg"]
+            ed-sig (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (:priv ed1) tuple)))
+            pqc-proof (sign-mldsa65 s1 :dac (crypto/canonical-signing-bytes tuple))]
+        (is (false? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig {})))
+        (is (false? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig nil)))
+        (is (true? (#'circle/verify-circle-sig (:pub-hex ed1) tuple ed-sig {:allow-v0? true})))
+        (is (true? (#'circle/verify-circle-sig (:principal-id s1) tuple pqc-proof {})))))))
+
