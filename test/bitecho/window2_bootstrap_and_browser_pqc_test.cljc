@@ -409,3 +409,147 @@
                       expected-ok? (or (not enforce-pqc?) use-pqc?)]
                   (and (= expected-ok? (true? (:ok? v-desc)))
                        (= expected-ok? (= :active (:phase st1)))))))
+
+(deftest test-r2-bootstrap-pqc-strictness-crlf-and-bounds
+  (let [ed-kp (crypto/generate-keypair)
+        ed-pub (:public ed-kp)
+        ed-priv (:private ed-kp)
+        ed-pub-hex (basalt/bytes->hex ed-pub)
+        ed-pid (:principal-id (principal/derive-principal-id :ed25519 ed-pub))
+        _ (is (clojure.string/starts-with? ed-pid "echp1"))
+        pqc-seed (crypto/sha256 #?(:clj (.getBytes "w2-r2-mldsa65-bootstrap" "UTF-8")
+                                   :cljs (.encode (js/TextEncoder.) "w2-r2-mldsa65-bootstrap")))
+        pqc-kp (pqc/mldsa65-keygen-deterministic
+                #?(:clj pqc-seed
+                   :cljs (let [arr (js/Uint8Array. 32)]
+                           (dotimes [i 32] (aset arr i (aget pqc-seed i)))
+                           arr)))
+        pqc-pub (:public-key pqc-kp)
+        pqc-priv (:private-key pqc-kp)
+        pqc-pid (:principal-id (principal/derive-principal-id :mldsa65 pqc-pub))
+        fp (clojure.string/join ":" (repeat 32 "AA"))
+        base-desc {:network :devnet
+                   :domain "devnet.bitecho.org"
+                   :authority-pubkey ed-pid
+                   :directory-pubkey pqc-pid
+                   :custody-pubkey pqc-pid
+                   :treasury-pubkey pqc-pid
+                   :issued-epoch 10
+                   :expires-epoch 100
+                   :nodes {:node1 {:node-id :node1
+                                   :ip "127.0.0.1"
+                                   :port 5000
+                                   :agent-port 9001
+                                   :pubkey ed-pub-hex
+                                   :fingerprint fp
+                                   :ice-ufrag "ufrag123"
+                                   :ice-pwd "pwd123456789012345678901"}}}
+        pqc-desc (assoc base-desc :authority-pubkey pqc-pid)
+        pqc-signed (light-core/sign-bootstrap-descriptor
+                    {:signer-alg :mldsa65 :signer-pk pqc-pub :signer-sk pqc-priv}
+                    pqc-desc)
+        ed-proof (:proof (principal/sign-principal-proof
+                          {:signer-alg :ed25519 :signer-pk ed-pub :signer-sk ed-priv :context :pointer}
+                          (crypto/canonical-signing-bytes (light-core/canonical-bootstrap-payload base-desc))))
+        ed-signed-desc (assoc base-desc :principal-proof ed-proof)
+        pqc-txt (light-core/format-bootstrap-txt-pure pqc-signed)
+        crlf-txt (str (clojure.string/join "\r\n" (clojure.string/split (str pqc-txt) #"\n")) "\r\n")
+        raw-pp-match (second (re-find #"Authority Principal Proof:\s*([^\r\n]+)" pqc-txt))
+        oversized-hex (apply str (repeat 262146 "a"))
+        oversized-txt (clojure.string/replace (str pqc-txt) raw-pp-match oversized-hex)
+        malformed-txt (clojure.string/replace (str pqc-txt) raw-pp-match "not-valid-hex!!")]
+    (testing "LOW-2a: 0x01 Ed25519 echp1... bootstrap descriptor rejected when :require-pqc-identity? true"
+      (let [v-req (light-core/verify-bootstrap-descriptor ed-pid ed-signed-desc 20 {:require-pqc-identity? true})]
+        (is (false? (:ok? v-req)))
+        (is (= "invalid-authority-signature" (:error v-req)))))
+    (testing "MED-1a: CRLF bootstrap.txt preserves :principal-proof and verifies cleanly"
+      (let [parsed (light-core/parse-bootstrap-descriptor-pure crlf-txt)]
+        (is (map? (:principal-proof parsed)))
+        (is (true? (:ok? (light-core/verify-bootstrap-descriptor pqc-pid parsed 20 {:require-pqc-identity? true}))))))
+    (testing "MED-1b: oversized (>262144 hex chars) or malformed Authority Principal Proof fails cleanly without throwing"
+      (is (nil? (:principal-proof (light-core/parse-bootstrap-descriptor-pure oversized-txt))))
+      (is (nil? (:principal-proof (light-core/parse-bootstrap-descriptor-pure malformed-txt)))))
+    #?(:clj
+       (let [unsigned-file (java.io.File/createTempFile "w2-unsigned-" ".txt")
+             crlf-file (java.io.File/createTempFile "w2-crlf-" ".txt")
+             ed-file (java.io.File/createTempFile "w2-ed01-" ".txt")
+             oversized-file (java.io.File/createTempFile "w2-oversized-" ".txt")]
+         (try
+           (spit unsigned-file (str (clojure.string/join "\r\n" (remove #(clojure.string/starts-with? % "Authority Principal Proof:")
+                                                                       (clojure.string/split (str pqc-txt) #"\n")))
+                                    "\r\n"))
+           (spit crlf-file (clojure.string/replace crlf-txt (str raw-pp-match "\r\n") (str raw-pp-match "  \r\n")))
+           (spit ed-file (light-core/format-bootstrap-txt-pure ed-signed-desc))
+           (spit oversized-file oversized-txt)
+           (testing "MED-1 JVM discovery parser preserves CRLF :principal-proof and rejects oversized proof"
+             (let [parsed-crlf (discovery/load-bootstrap-descriptor!
+                                (.getAbsolutePath crlf-file)
+                                {:expected-authority-pubkey pqc-pid :verify-signature? true :current-epoch 20 :require-pqc-identity? true})]
+               (is (map? (:principal-proof parsed-crlf))))
+             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Bootstrap descriptor verification failed"
+                                   (discovery/load-bootstrap-descriptor!
+                                    (.getAbsolutePath oversized-file)
+                                    {:expected-authority-pubkey pqc-pid :verify-signature? true :current-epoch 20 :require-pqc-identity? true}))))
+           (testing "HIGH-1 must-verify? includes :require-pqc-identity? on local unsigned/oversized descriptors"
+             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Bootstrap descriptor verification failed"
+                                   (discovery/load-bootstrap-descriptor!
+                                    (.getAbsolutePath unsigned-file)
+                                    {:require-pqc-identity? true :current-epoch 20})))
+             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Bootstrap descriptor verification failed"
+                                   (discovery/load-bootstrap-descriptor!
+                                    (.getAbsolutePath oversized-file)
+                                    {:require-pqc-identity? true :current-epoch 20}))))
+           (testing "LOW-1 4-arity load-verified-bootstrap-descriptor! forwards opts (:require-pqc-identity? true)"
+             (is (map? (discovery/load-verified-bootstrap-descriptor!
+                        (.getAbsolutePath crlf-file) pqc-pid 20 {:require-pqc-identity? true})))
+             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Bootstrap descriptor verification failed"
+                                   (discovery/load-verified-bootstrap-descriptor!
+                                    (.getAbsolutePath ed-file) ed-pid 20 {:require-pqc-identity? true}))))
+           (testing "HIGH-1 shell/light_node runtime callers forward :require-pqc-identity?"
+             (let [run-one-shot! (requiring-resolve 'bitecho.shell.light-node/run-one-shot!)
+                   run-mcp! (requiring-resolve 'bitecho.shell.light-node/run-mcp!)
+                   captured-opts (atom nil)
+                   tmp-dir (doto (java.io.File/createTempFile "w2-ln-state-" "") (.delete) (.mkdirs))]
+               (try
+                 (with-redefs [discovery/load-bootstrap-descriptor!
+                               (fn [_src opts]
+                                 (reset! captured-opts opts)
+                                 (throw (ex-info "mock-untrusted" {:type :UntrustedBootstrapDescriptor :error :pqc-identity-required})))]
+                   (let [res (run-one-shot! {:state-dir (.getAbsolutePath tmp-dir)
+                                             :bootstrap (.getAbsolutePath unsigned-file)
+                                             :require-pqc-identity? true
+                                             :verb :status})]
+                     (is (= {:require-pqc-identity? true} @captured-opts))
+                     (is (false? (get res "ok")))
+                     (is (= :pqc-identity-required (get res "error"))))
+                   (reset! captured-opts nil)
+                   (is (thrown? clojure.lang.ExceptionInfo
+                                (run-mcp! {:state-dir (.getAbsolutePath tmp-dir)
+                                           :bootstrap (.getAbsolutePath unsigned-file)
+                                           :require-pqc-identity? true})))
+                   (is (= {:require-pqc-identity? true} @captured-opts)))
+                 (finally
+                   (doseq [f (reverse (file-seq tmp-dir))] (.delete f))))))
+           (finally
+             (.delete unsigned-file)
+             (.delete crlf-file)
+             (.delete ed-file)
+             (.delete oversized-file)))))))
+
+#?(:cljs
+   (deftest test-r2-browser-connect-mesh-untrusted-bootstrap-diagnostic
+     (reset! browser-main/active-node-atom nil)
+     (let [na (browser-main/init-node #js {:requirePqcIdentity true :passphrase "test-pass"})
+           before-count (get-in @na [:light-state :diagnostics :untrusted-bootstrap-descriptor] 0)
+           res (browser-main/connect-mesh #js {:bootstrap {:network :devnet
+                                                           :authority_pubkey "deadbeef"
+                                                           :nodes {:node1 {:ip "127.0.0.1" :agent_port 9001}}}
+                                               :expectedAuthorityPubkey "echp1deadbeef"})
+           after-count (get-in @na [:light-state :diagnostics :untrusted-bootstrap-descriptor] 0)
+           last-err (get-in @na [:light-state :diagnostics :last-error])]
+       (is (false? (aget res "ok")))
+       (is (= "untrusted-bootstrap-descriptor" (aget res "error")))
+       (is (string? (aget res "cause")))
+       (is (= (inc before-count) after-count))
+       (is (string? last-err))
+       (is (clojure.string/includes? last-err "untrusted-bootstrap-descriptor:")))))
