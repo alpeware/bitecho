@@ -14,6 +14,8 @@
             [bitecho.core.data :as data]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.treasury :as treasury]
@@ -827,7 +829,22 @@
                                transfer-map (when raw-transfer
                                               (if (tagged-literal? raw-transfer)
                                                 (:form raw-transfer)
-                                                (into {} raw-transfer)))
+                                                (reduce-kv assoc {} raw-transfer)))
+                               pproof (when (map? transfer-map) (:principal-proof transfer-map))
+                               pqc-ok? (when (and (map? transfer-map)
+                                                  (map? pproof)
+                                                  (string? (:sender transfer-map)))
+                                         (let [unsigned-pqc (reduce-kv assoc (sorted-map)
+                                                                       (fressian/strip-untrusted-crypto-tags
+                                                                        (dissoc transfer-map :signature :principal-proof)))
+                                               tx-bytes (fressian/encode-canonical unsigned-pqc)
+                                               dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))]
+                                           (true? (:ok? (principal/verify-principal-proof
+                                                         (:sender transfer-map)
+                                                         tx-bytes
+                                                         pproof
+                                                         dsa-prov
+                                                         {:context :tx :allow-v0? false})))))
                                sig (:signature transfer-map)
                                tx-sig-bytes (cond
                                               (bytes? sig) sig
@@ -838,12 +855,14 @@
                                                 (fressian/utf8->bytes sig))
                                               :else nil)
                                unsigned-tx (when (map? transfer-map)
-                                             (into (sorted-map) (dissoc transfer-map :signature)))]
+                                             (reduce-kv assoc (sorted-map) (dissoc transfer-map :signature)))]
                            (when (and (map? transfer-map)
-                                      (= (:sender transfer-map) agent-pub-hex)
-                                      (some? tx-sig-bytes)
-                                      (some? unsigned-tx)
-                                      (crypto/verify-canonical agent-pub-bytes unsigned-tx tx-sig-bytes))
+                                      (if (map? pproof)
+                                        (boolean pqc-ok?)
+                                        (and (= (:sender transfer-map) agent-pub-hex)
+                                             (some? tx-sig-bytes)
+                                             (some? unsigned-tx)
+                                             (crypto/verify-canonical agent-pub-bytes unsigned-tx tx-sig-bytes))))
                              (-> base-event
                                  (dissoc :sender :sender-pubkey-bytes :rng)
                                  (assoc :sender agent-pub-hex

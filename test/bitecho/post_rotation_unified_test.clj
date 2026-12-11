@@ -610,4 +610,21 @@
         (is (some? deliver-env))
         (is (= (:principal-id alice) (get-in decoded [:transfer :sender])))
         (is (= :mldsa65 (get-in decoded [:transfer :principal-proof :signer-alg])))
-        (is (fressian/bytes? (get-in decoded [:transfer :principal-proof :sig])))))))
+        (is (fressian/bytes? (get-in decoded [:transfer :principal-proof :sig])))
+        (let [unwrapped (core-mesh/unwrap-authenticated-agent-event
+                         (fressian/encode deliver-env)
+                         {:dsa-provider stub-dsa})
+              tampered-bytes (fressian/encode-canonical
+                              {:transfer (assoc (:transfer decoded) :amount 99999)})
+              tampered-env (core-mesh/wrap-agent-event
+                            {:type :on-deliver
+                             :payload (mapv long tampered-bytes)
+                             :message-id "tampered-pqc-tx"}
+                            (:ed-pub-hex alice)
+                            (:private (:ed-kp alice)))
+              unwrapped-tampered (core-mesh/unwrap-authenticated-agent-event
+                                  (fressian/encode tampered-env)
+                                  {:dsa-provider stub-dsa})]
+          (is (some? unwrapped) "core-mesh/unwrap-authenticated-agent-event must accept valid ML-DSA-65 :on-deliver transfer")
+          (is (= :on-deliver (:type unwrapped)))
+          (is (nil? unwrapped-tampered) "tampered ML-DSA-65 :on-deliver transfer must be rejected fail-closed"))))))
