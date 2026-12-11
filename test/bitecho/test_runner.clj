@@ -170,6 +170,7 @@
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]
             [bitecho.window1-step2b-fleet-mldsa65-test]
+            [bitecho.window2-bootstrap-and-browser-pqc-test]
             [bitecho.window2-deploy-crl-shell-wiring-test]
             [bitecho.window2-deploy-quorum-crl-floor-test]
             [bitecho.window2-principal-proof-prep-test]
