@@ -617,6 +617,26 @@
                (aset u8 i (bit-and (int (nth v i)) 0xff)))
              u8)))
 
+(defn- verify-v1-event-principal-proof?
+  "Verifies an ML-DSA-65 `:principal-proof` (`:context :tx`, `:allow-v0? false`) attached
+   to a rotated v1 `echp1...` payer event (`:settle-intent`, `:lock-intent`)."
+  [event payer opts]
+  (let [pproof (or (:principal-proof event) (get event "principal_proof"))]
+    (boolean
+     (and (string? payer)
+          (str/starts-with? (str/lower-case payer) "echp1")
+          (map? pproof)
+          (let [unsigned-ev (reduce-kv assoc (sorted-map)
+                                       (fressian/strip-untrusted-crypto-tags
+                                        (dissoc event :sender :sender-pubkey-bytes :rng
+                                                :signature :principal-proof "principal_proof"
+                                                :protocol-version :dac)))
+                ev-bytes (fressian/encode-canonical unsigned-ev)
+                dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))]
+            (true? (:ok? (principal/verify-principal-proof
+                          payer ev-bytes pproof dsa-prov
+                          {:context :tx :allow-v0? false}))))))))
+
 (defn unwrap-authenticated-agent-event
   "Unwraps and verifies an authenticated agent envelope.
    Returns sanitized event with bound :sender and :sender-pubkey-bytes if valid, or nil.
@@ -656,17 +676,24 @@
                    (case ev-type
                      :settle-intent
                      (let [payer (:payer base-event)
+                           v1-payer? (and (string? payer) (str/starts-with? (str/lower-case payer) "echp1"))
+                           payer-ok? (if v1-payer?
+                                       (verify-v1-event-principal-proof? base-event payer opts)
+                                       (or (nil? payer) (= payer agent-pub-hex)))
+                           effective-payer (if v1-payer? payer agent-pub-hex)
                            receiver (:receiver base-event)
                            amount (:amount base-event)]
-                       (when (and (or (nil? payer) (= payer agent-pub-hex))
+                       (when (and payer-ok?
                                   (string? receiver)
                                   (not (str/blank? receiver))
+                                  (not= agent-pub-hex receiver)
+                                  (not= effective-payer receiver)
                                   (integer? amount)
                                   (pos? amount))
                          (-> base-event
                              (dissoc :sender :sender-pubkey-bytes :rng)
                              (assoc :sender agent-pub-hex
-                                    :payer agent-pub-hex
+                                    :payer effective-payer
                                     :sender-pubkey-bytes agent-pub-bytes
                                     :rng (make-event-rng)))))
 
@@ -712,30 +739,37 @@
 
                      :lock-intent
                      (let [payer (:payer base-event)
+                           v1-payer? (and (string? payer) (str/starts-with? (str/lower-case payer) "echp1"))
+                           payer-ok? (if v1-payer?
+                                       (verify-v1-event-principal-proof? base-event payer opts)
+                                       (or (nil? payer) (= payer agent-pub-hex)))
+                           effective-payer (if v1-payer? payer agent-pub-hex)
                            receiver (:receiver base-event)
                            amount (:amount base-event)
                            deliverable-hash (or (:deliverable-hash base-event) (:puzzle-hash base-event))
                            expires-epoch (:expires-epoch base-event)
                            created-epoch (or (:created-epoch base-event) (:epoch base-event))]
-                       (when (and (or (nil? payer) (= payer agent-pub-hex))
+                       (when (and payer-ok?
                                   (string? receiver)
                                   (not (str/blank? receiver))
                                   (not= agent-pub-hex receiver)
+                                  (not= effective-payer receiver)
                                   (integer? amount)
                                   (pos? amount)
                                   (string? deliverable-hash)
                                   (escrow/valid-deliverable-hash? deliverable-hash)
                                   (integer? expires-epoch)
+                                  (or (not v1-payer?) (integer? (:created-epoch base-event)))
                                   (if (some? created-epoch)
                                     (and (integer? created-epoch) (> expires-epoch created-epoch))
                                     (pos? expires-epoch)))
                          (cond-> (-> base-event
                                      (dissoc :sender :sender-pubkey-bytes :rng)
                                      (assoc :sender agent-pub-hex
-                                            :payer agent-pub-hex
+                                            :payer effective-payer
                                             :sender-pubkey-bytes agent-pub-bytes
                                             :rng (make-event-rng)))
-                           (some? created-epoch)
+                           (and (not v1-payer?) (nil? (:created-epoch base-event)) (some? created-epoch))
                            (assoc :created-epoch created-epoch))))
 
                      :release-intent
@@ -763,13 +797,18 @@
                                     :rng (make-event-rng)))))
 
                      :query-chain-state
-                     (let [q-pk (or (:pubkey base-event) agent-pub-hex)]
-                       (when (and (string? q-pk)
-                                  (re-matches #"^(?:302a300506032b6570032100)?[0-9a-fA-F]{64}$" (str/trim q-pk)))
+                     (let [q-pk (or (:pubkey base-event) agent-pub-hex)
+                           trimmed (when (string? q-pk) (str/trim q-pk))
+                           valid-ed? (and (string? trimmed)
+                                          (boolean (re-matches #"^(?:302a300506032b6570032100)?[0-9a-fA-F]{64}$" trimmed)))
+                           valid-v1? (and (string? trimmed)
+                                          (str/starts-with? (str/lower-case trimmed) "echp1")
+                                          (true? (:ok? (principal/normalize-id trimmed {:allow-v0? false}))))]
+                       (when (or valid-ed? valid-v1?)
                          (-> base-event
                              (dissoc :sender :sender-pubkey-bytes :rng)
                              (assoc :sender agent-pub-hex
-                                    :pubkey (str/lower-case (str/trim q-pk))
+                                    :pubkey (str/lower-case trimmed)
                                     :sender-pubkey-bytes agent-pub-bytes
                                     :rng (make-event-rng)))))
 

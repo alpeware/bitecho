@@ -99,9 +99,10 @@
    matching `light-node.core/attach-event-principal-proof` byte-for-byte."
   [receipt]
   (fressian/encode-canonical
-   (into (sorted-map)
-         (fressian/strip-untrusted-crypto-tags
-          (dissoc receipt :sender :sender-pubkey-bytes :rng :signature "signature" :principal-proof "principal_proof")))))
+   (reduce-kv assoc (sorted-map)
+              (fressian/strip-untrusted-crypto-tags
+               (dissoc receipt :sender :sender-pubkey-bytes :rng :signature "signature"
+                       :principal-proof "principal_proof" :protocol-version :dac)))))
 
 (defn- receipt-sig-valid-or-exempt?
   "Returns true if the receipt signature (or ML-DSA-65 `:principal-proof`) is valid for
@@ -2139,17 +2140,17 @@
                receiver-hex (resolve-ledger-id state (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver))))
                payer-acct (when payer-hex (get ledger payer-hex))
                payer-bal (or (:balance payer-acct) 0)]
-           (if (and payer-hex receiver-hex (integer? amount) (pos? amount) payer-acct (>= payer-bal amount))
+           (if (and payer-hex receiver-hex (not= payer-hex receiver-hex) (integer? amount) (pos? amount) payer-acct (>= payer-bal amount))
              (let [configured-bps (or (:settlement-take-bps state)
                                       (get-in state [:config :settlement-take-bps])
                                       burn/default-settlement-take-bps)
                    take-bps (max 1 configured-bps)
                    take-amt (burn/calculate-settlement-take amount take-bps)
                    net-amt (- amount take-amt)
-                   receiver-acct (get ledger receiver-hex (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                   new-payer (assoc payer-acct :balance (- payer-bal amount))
+                   ledger-after-debit (assoc ledger payer-hex (assoc payer-acct :balance (- payer-bal amount)))
+                   receiver-acct (get ledger-after-debit receiver-hex (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                    new-receiver (assoc receiver-acct :balance (+ (or (:balance receiver-acct) 0) net-amt))]
-               (assoc ledger payer-hex new-payer receiver-hex new-receiver))
+               (assoc ledger-after-debit receiver-hex new-receiver))
              ledger))
 
          :transfer
@@ -2544,24 +2545,22 @@
                                        (let [payer (:payer r)
                                              receiver (:receiver r)
                                              amount (:amount r)
-                                             payer-hex (when payer (if (string? payer) payer (basalt/bytes->hex payer)))
+                                             payer-hex (resolve-ledger-id s (when payer (if (string? payer) payer (basalt/bytes->hex payer))))
                                              receiver-hex (resolve-ledger-id s (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver))))
                                              payer-acct (when payer-hex (get-in s [:ledger payer-hex]))
                                              payer-bal (or (:balance payer-acct) 0)]
-                                         (if (and payer-hex receiver-hex (integer? amount) (pos? amount) payer-acct (>= payer-bal amount))
+                                         (if (and payer-hex receiver-hex (not= payer-hex receiver-hex) (integer? amount) (pos? amount) payer-acct (>= payer-bal amount))
                                            (let [configured-bps (or (:settlement-take-bps s)
                                                                     (get-in s [:config :settlement-take-bps])
                                                                     burn/default-settlement-take-bps)
                                                  take-bps (max 1 configured-bps)
                                                  take-amt (burn/calculate-settlement-take amount take-bps)
                                                  net-amt (- amount take-amt)
-                                                 receiver-acct (get-in s [:ledger receiver-hex]
-                                                                       (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                                                 new-payer (assoc payer-acct :balance (- payer-bal amount))
+                                                 ledger-after-debit (assoc (:ledger s) payer-hex (assoc payer-acct :balance (- payer-bal amount)))
+                                                 receiver-acct (get ledger-after-debit receiver-hex
+                                                                    (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                                                  new-receiver (assoc receiver-acct :balance (+ (or (:balance receiver-acct) 0) net-amt))
-                                                 new-ledger (assoc (:ledger s)
-                                                                   payer-hex new-payer
-                                                                   receiver-hex new-receiver)]
+                                                 new-ledger (assoc ledger-after-debit receiver-hex new-receiver)]
                                              (-> s
                                                  (assoc :ledger new-ledger)
                                                  (update :total-burned (fnil + 0) take-amt)
@@ -3803,9 +3802,11 @@
                                           (= payer-hex sender-hex)
                                           (= payer-hex (resolve-ledger-id state sender-hex)))]
                   (if (and sender-matches? (map? pproof))
-                    (let [unsigned-ev (into (sorted-map)
-                                            (fressian/strip-untrusted-crypto-tags
-                                             (dissoc event :sender :sender-pubkey-bytes :rng :signature :principal-proof "principal_proof")))
+                    (let [unsigned-ev (reduce-kv assoc (sorted-map)
+                                                 (fressian/strip-untrusted-crypto-tags
+                                                  (dissoc event :sender :sender-pubkey-bytes :rng
+                                                          :signature :principal-proof "principal_proof"
+                                                          :protocol-version :dac)))
                           ev-bytes (fressian/encode-canonical unsigned-ev)
                           dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
                           ver (principal/verify-principal-proof payer-hex ev-bytes pproof dsa-prov
@@ -3839,9 +3840,12 @@
            :commands [{:type :diagnose :effect :diagnose :reason :retired-principal-write-rejected :verb :settle-intent :payer payer-hex}]}
           {:state state :commands []}))
       (if (consensus-mode? state)
-        (let [payer-acct (when payer-hex (get-in state [:ledger payer-hex]))]
+        (let [payer-id (resolve-ledger-id state payer-hex)
+              payer-acct (when payer-hex (get-in state [:ledger payer-hex]))]
           (if (and payer-hex
                    receiver-hex
+                   (not= payer-hex receiver-hex)
+                   (not= payer-id receiver-hex)
                    (integer? amount)
                    (pos? amount)
                    payer-acct
@@ -3855,16 +3859,22 @@
                                 :receiver (if pproof raw-receiver-hex receiver-hex)
                                 :amount amount}
                          (some? (:epoch event)) (assoc :epoch (:epoch event))
-                         (map? pproof) (assoc :principal-proof pproof))
-                  staged (stage-receipt state rcpt)]
-              (if (:ok? staged)
-                {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                {:state state :commands []}))
+                         (map? pproof) (assoc :principal-proof pproof))]
+              (if (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt payer-hex)))
+                {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+                 :commands [{:type :diagnose :effect :diagnose :reason :non-proof-preserving-pqc-receipt :verb :settle-intent :payer payer-hex}]}
+                (let [staged (stage-receipt state rcpt)]
+                  (if (:ok? staged)
+                    {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                    {:state state :commands []}))))
             {:state state :commands []}))
-        (let [payer-acct (when payer-hex (get-in state [:ledger payer-hex]))
+        (let [payer-id (resolve-ledger-id state payer-hex)
+              payer-acct (when payer-hex (get-in state [:ledger payer-hex]))
               payer-bal (or (:balance payer-acct) 0)]
           (if (and payer-hex
                    receiver-hex
+                   (not= payer-hex receiver-hex)
+                   (not= payer-id receiver-hex)
                    (integer? amount)
                    (pos? amount)
                    payer-acct
@@ -3876,13 +3886,11 @@
                   take-amt (burn/calculate-settlement-take amount take-bps)
                   net-amt (- amount take-amt)
                   current-epoch (or (:epoch event) (:epoch state) 0)
-                  receiver-acct (get-in state [:ledger receiver-hex]
-                                        (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                  new-payer (assoc payer-acct :balance (- payer-bal amount))
+                  ledger-after-debit (assoc (:ledger state) payer-hex (assoc payer-acct :balance (- payer-bal amount)))
+                  receiver-acct (get ledger-after-debit receiver-hex
+                                     (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                   new-receiver (assoc receiver-acct :balance (+ (or (:balance receiver-acct) 0) net-amt))
-                  new-ledger (assoc (:ledger state)
-                                    payer-hex new-payer
-                                    receiver-hex new-receiver)]
+                  new-ledger (assoc ledger-after-debit receiver-hex new-receiver)]
               {:state (-> state
                           (assoc :ledger new-ledger)
                           (update-in [:epoch-settlement-takes current-epoch] (fnil + 0) take-amt))
@@ -3956,11 +3964,14 @@
                              deliverable-hash (assoc :deliverable-hash (escrow/normalize-hex deliverable-hash))
                              puzzle-hash (assoc :puzzle-hash (escrow/normalize-hex puzzle-hash))
                              (some? (:epoch event)) (assoc :epoch (:epoch event))
-                             (map? pproof) (assoc :principal-proof pproof))
-                      staged (stage-receipt state rcpt)]
-                  (if (:ok? staged)
-                    {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                    {:state state :commands []}))
+                             (map? pproof) (assoc :principal-proof pproof))]
+                  (if (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt payer-hex)))
+                    {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+                     :commands [{:type :diagnose :effect :diagnose :reason :non-proof-preserving-pqc-receipt :verb :lock-intent :payer payer-hex}]}
+                    (let [staged (stage-receipt state rcpt)]
+                      (if (:ok? staged)
+                        {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                        {:state state :commands []}))))
                 {:state state :commands []}))
             (let [payer-acct (get-in state [:ledger payer-hex])
                   payer-bal (or (:balance payer-acct) 0)]
@@ -4328,10 +4339,14 @@
            :settle-intent
            (let [payer (:payer receipt)
                  receiver (:receiver receipt)
+                 payer-id (resolve-ledger-id state payer)
+                 receiver-id (resolve-ledger-id state receiver)
                  amt (:amount receipt)]
              (and (string? payer)
                   (receipt-sig-valid-or-exempt? state receipt payer)
                   (string? receiver)
+                  (not= payer receiver)
+                  (not= payer-id receiver-id)
                   (integer? amt)
                   (pos? (long amt))
                   (some? (get-in state [:ledger payer]))
@@ -4341,6 +4356,8 @@
            (let [escrow-id (:escrow-id receipt)
                  payer (:payer receipt)
                  receiver (:receiver receipt)
+                 payer-id (resolve-ledger-id state payer)
+                 receiver-id (resolve-ledger-id state receiver)
                  amt (:amount receipt)
                  d-hash (or (:deliverable-hash receipt) (:puzzle-hash receipt))
                  created-ep (:created-epoch receipt)
@@ -4354,6 +4371,7 @@
                   (receipt-sig-valid-or-exempt? state receipt payer)
                   (string? receiver)
                   (not= payer receiver)
+                  (not= payer-id receiver-id)
                   (integer? amt)
                   (pos? (long amt))
                   (escrow/valid-deliverable-hash? d-hash)

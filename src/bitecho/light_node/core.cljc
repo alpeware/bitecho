@@ -5163,9 +5163,11 @@
         pk-bytes (if (string? pk-raw) (basalt/hex->bytes pk-raw) pk-raw)
         sk-bytes (:mldsa65-privkey-bytes opts)
         dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-        unsigned-ev (into (sorted-map)
-                          (fressian/strip-untrusted-crypto-tags
-                           (dissoc event-map :sender :sender-pubkey-bytes :rng :signature :principal-proof "principal_proof")))
+        unsigned-ev (reduce-kv assoc (sorted-map)
+                               (fressian/strip-untrusted-crypto-tags
+                                (dissoc event-map :sender :sender-pubkey-bytes :rng
+                                        :signature :principal-proof "principal_proof"
+                                        :protocol-version :dac)))
         ev-bytes (fressian/encode-canonical unsigned-ev)
         proof-res (principal/sign-principal-proof
                    {:signer-alg :mldsa65
@@ -5218,45 +5220,51 @@
                        pname (:petname resolved)
                        acct (:account state)
                        spendable (when acct (parse-long-safe (or (:spendable acct) (:balance acct)) 0))]
-                   (if (and acct (< spendable amount))
+                   (if (or (= (:pubkey state) receiver)
+                           (= payer-id receiver))
                      {:state state
-                      :response {"ok" false "error" "insufficient-balance"}
+                      :response {"ok" false "error" "cannot-settle-self"}
                       :net-envelopes []
                       :stdout-events []}
-                     (let [next-intent-seq (inc (long (:intent-seq state 0)))
-                           curr-ep (effective-chain-epoch state)
-                           rid (or (get cmd-map "receipt_id")
-                                   (:receipt_id cmd-map)
-                                   (str "intent:" payer-id ":" receiver ":" amount ":" curr-ep ":" next-intent-seq))
-                           take-amt (burn/calculate-settlement-take amount burn/default-settlement-take-bps)
-                           net-amt (- amount take-amt)
-                           base-ev {:type :settle-intent
-                                    :payer payer-id
-                                    :receiver receiver
-                                    :amount amount
-                                    :epoch curr-ep
-                                    :receipt-id rid}
-                           signed-ev (if rotated?
-                                       (attach-event-principal-proof base-ev opts)
-                                       base-ev)
-                           intent-env (wrap-agent-event
-                                       signed-ev
-                                       (:pubkey state)
-                                       privkey-bytes)
-                           new-state (cond-> (assoc state :intent-seq next-intent-seq
-                                                    :dac-spend (:new-dac-spend dac-auth))
-                                       acct (update-in [:account :spendable] - amount))]
-                       {:state new-state
-                        :response (cond-> {"ok" true
-                                           "receipt_id" rid
-                                           "payer" payer-id
-                                           "receiver" receiver
-                                           "amount" amount
-                                           "take" take-amt
-                                           "net_amount" net-amt}
-                                    pname (assoc "receiver_petname" pname))
-                        :net-envelopes [intent-env]
-                        :stdout-events []}))))))))))))
+                     (if (and acct (< spendable amount))
+                       {:state state
+                        :response {"ok" false "error" "insufficient-balance"}
+                        :net-envelopes []
+                        :stdout-events []}
+                       (let [next-intent-seq (inc (long (:intent-seq state 0)))
+                             curr-ep (effective-chain-epoch state)
+                             rid (or (get cmd-map "receipt_id")
+                                     (:receipt_id cmd-map)
+                                     (str "intent:" payer-id ":" receiver ":" amount ":" curr-ep ":" next-intent-seq))
+                             take-amt (burn/calculate-settlement-take amount burn/default-settlement-take-bps)
+                             net-amt (- amount take-amt)
+                             base-ev {:type :settle-intent
+                                      :payer payer-id
+                                      :receiver receiver
+                                      :amount amount
+                                      :epoch curr-ep
+                                      :receipt-id rid}
+                             signed-ev (if rotated?
+                                         (attach-event-principal-proof base-ev opts)
+                                         base-ev)
+                             intent-env (wrap-agent-event
+                                         signed-ev
+                                         (:pubkey state)
+                                         privkey-bytes)
+                             new-state (cond-> (assoc state :intent-seq next-intent-seq
+                                                      :dac-spend (:new-dac-spend dac-auth))
+                                         acct (update-in [:account :spendable] - amount))]
+                         {:state new-state
+                          :response (cond-> {"ok" true
+                                             "receipt_id" rid
+                                             "payer" payer-id
+                                             "receiver" receiver
+                                             "amount" amount
+                                             "take" take-amt
+                                             "net_amount" net-amt}
+                                      pname (assoc "receiver_petname" pname))
+                          :net-envelopes [intent-env]
+                          :stdout-events []})))))))))))))
 
 (defn- keywordize-structured-arg
   "Recursively converts string map keys to keywords into fresh hash-maps
@@ -5367,7 +5375,8 @@
                    {:state state :response {"ok" false "error" (:error resolved)} :net-envelopes [] :stdout-events []}
                    (let [receiver-pub (:pubkey resolved)
                          pname (:petname resolved)]
-                     (if (= (:pubkey state) receiver-pub)
+                     (if (or (= (:pubkey state) receiver-pub)
+                             (= payer-id receiver-pub))
                        {:state state :response {"ok" false "error" "cannot-escrow-self"} :net-envelopes [] :stdout-events []}
                        (let [dac-auth (check-dac-spend-authorization state amount ["lock-intent" "settle" "settle-intent"])]
                          (if-not (:ok? dac-auth)
