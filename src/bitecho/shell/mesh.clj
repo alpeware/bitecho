@@ -255,7 +255,9 @@
     :reconfigure-membership
     :principal-rotate
     :query-chain-state
-    :artifact-blob-chunk-req})
+    :artifact-blob-chunk-req
+    :bounty-create
+    :bounty-settle})
 
 (defn canonicalize-for-signing
   "Recursively converts a data structure into a content-deterministic
@@ -547,6 +549,83 @@
                          (-> base-event
                              (dissoc :sender :sender-pubkey-bytes :rng)
                              (assoc :sender agent-pub-hex
+                                    :sender-pubkey-bytes agent-pub-bytes
+                                    :rng (java.util.Random.)))))
+
+                     :bounty-create
+                     (let [canon-id (fn [s]
+                                      (when (and (string? s) (not (str/blank? s)))
+                                        (let [t (str/trim s)
+                                              n (if (re-matches #"[0-9a-fA-F]{64}" t)
+                                                  (str "302a300506032b6570032100" (str/lower-case t))
+                                                  t)
+                                              r (principal/normalize-id n {:allow-v0? true})]
+                                          (when (:ok? r) (:principal-id r)))))
+                           bounty-id (:bounty-id base-event)
+                           m-pub (or (:maintainer-pubkey base-event) (:payer base-event) agent-pub-hex)
+                           m-canon (canon-id m-pub)
+                           agent-canon (or (canon-id agent-pub-hex) agent-pub-hex)
+                           gross (long (or (:gross-amount base-event) (:amount base-event) 0))
+                           v1-m? (and (string? m-canon) (str/starts-with? m-canon "echp1"))
+                           m-ok? (if v1-m?
+                                   (verify-v1-event-principal-proof? base-event m-canon opts)
+                                   (and (some? m-canon) (= m-canon agent-canon)))]
+                       (when (and m-ok?
+                                  (string? bounty-id)
+                                  (not (str/blank? bounty-id))
+                                  (pos? gross))
+                         (-> base-event
+                             (dissoc :sender :sender-pubkey-bytes :rng)
+                             (assoc :sender agent-pub-hex
+                                    :maintainer-pubkey m-pub
+                                    :sender-pubkey-bytes agent-pub-bytes
+                                    :rng (java.util.Random.)))))
+
+                     :bounty-settle
+                     (let [canon-id (fn [s]
+                                      (when (and (string? s) (not (str/blank? s)))
+                                        (let [t (str/trim s)
+                                              n (if (re-matches #"[0-9a-fA-F]{64}" t)
+                                                  (str "302a300506032b6570032100" (str/lower-case t))
+                                                  t)
+                                              r (principal/normalize-id n {:allow-v0? true})]
+                                          (when (:ok? r) (:principal-id r)))))
+                           reg (:rotation-registry opts)
+                           bounty-id (:bounty-id base-event)
+                           m-pub (or (:maintainer-pubkey base-event) agent-pub-hex)
+                           m-canon (canon-id m-pub)
+                           agent-canon (or (canon-id agent-pub-hex) agent-pub-hex)
+                           b-pub (:builder-pubkey base-event)
+                           a-pub (:auditor-pubkey base-event)
+                           claim (:claim base-event)
+                           role-aliases (fn [& ids]
+                                          (reduce (fn [acc id]
+                                                    (if-let [als (principal/identity-alias-set id reg)]
+                                                      (into acc als)
+                                                      acc))
+                                                  #{}
+                                                  ids))
+                           m-als (when m-canon
+                                   (role-aliases m-canon agent-canon (get-in claim [:maintainer :pubkey])))
+                           b-als (when (principal/identity-alias-set b-pub reg)
+                                   (role-aliases b-pub (get-in claim [:builder :pubkey])))
+                           a-als (when (principal/identity-alias-set a-pub reg)
+                                   (role-aliases a-pub (get-in claim [:auditor :pubkey])))
+                           v1-m? (and (string? m-canon) (str/starts-with? m-canon "echp1"))
+                           m-ok? (if v1-m?
+                                   (verify-v1-event-principal-proof? base-event m-canon opts)
+                                   (and (some? m-canon) (= m-canon agent-canon)))]
+                       (when (and m-ok?
+                                  (string? bounty-id)
+                                  (not (str/blank? bounty-id))
+                                  (principal/identity-aliases-disjoint? b-als a-als)
+                                  (principal/identity-aliases-disjoint? m-als b-als)
+                                  (principal/identity-aliases-disjoint? m-als a-als)
+                                  (map? claim))
+                         (-> base-event
+                             (dissoc :sender :sender-pubkey-bytes :rng)
+                             (assoc :sender agent-pub-hex
+                                    :maintainer-pubkey m-pub
                                     :sender-pubkey-bytes agent-pub-bytes
                                     :rng (java.util.Random.)))))
 
@@ -2702,7 +2781,9 @@
     :submit-transcript
     :receive-transcript-sig
     :receive-ledger-sync-request
-    :receive-ledger-sync-response})
+    :receive-ledger-sync-response
+    :bounty-create
+    :bounty-settle})
 
 (defn- valid-network-event?
   "Validates if an incoming event map from the external network is in the whitelist."

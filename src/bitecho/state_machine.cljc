@@ -123,12 +123,16 @@
         rot-reg (:rotation-registry state)
         pk-str (when expected-pubkey
                  (if (string? expected-pubkey) expected-pubkey (basalt/bytes->hex expected-pubkey)))
-        v1-principal? (and (string? pk-str) (string/starts-with? pk-str "echp1"))
+        norm-pk (when (string? pk-str) (principal/normalize-id pk-str {:allow-v0? true}))
+        canon-pk (if (:ok? norm-pk)
+                   (:principal-id norm-pk)
+                   (when (string? pk-str) (string/lower-case (string/trim pk-str))))
+        v1-principal? (and (string? canon-pk) (string/starts-with? canon-pk "echp1"))
         retired? (boolean (and (not gossip-burn?)
                                (not non-debiting-rendezvous?)
                                rot-reg
-                               (string? pk-str)
-                               (not (:ok? (principal/check-dual-identity-write rot-reg pk-str)))))
+                               (string? canon-pk)
+                               (not (:ok? (principal/check-dual-identity-write rot-reg canon-pk)))))
         exempt? (or (true? (:allow-unsigned-legacy-receipts? state))
                     gossip-burn?
                     (and (not v1-principal?)
@@ -140,12 +144,12 @@
       (and v1-principal? (not gossip-burn?))
       (if (map? pproof)
         (let [dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
-              ver (principal/verify-principal-proof pk-str (pqc-receipt-signing-bytes receipt) pproof dsa-prov
+              ver (principal/verify-principal-proof canon-pk (pqc-receipt-signing-bytes receipt) pproof dsa-prov
                                                     {:context :tx :allow-v0? false})]
           (true? (:ok? ver)))
         false)
       (map? pproof) (let [dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
-                          ver (principal/verify-principal-proof pk-str (pqc-receipt-signing-bytes receipt) pproof dsa-prov
+                          ver (principal/verify-principal-proof canon-pk (pqc-receipt-signing-bytes receipt) pproof dsa-prov
                                                                 {:context :tx :allow-v0? false})]
                       (true? (:ok? ver)))
       (and (nil? sig) exempt?) true
@@ -357,6 +361,44 @@
           (principal/resolve-authoritative-id reg start-id)
           id))
       id)))
+
+(defn- canonical-bounty-party-id
+  "Canonicalizes an identity across `ech1`/`ECH1`, 88-hex Ed25519 SPKI, 64-hex raw key,
+   and `echp1`/`ECHP1` via `principal/normalize-id`, then resolves any rotation binding
+   via `resolve-ledger-id`. Returns nil on blank or malformed/bad-checksum inputs."
+  [state id]
+  (let [raw (cond
+              (string? id) (string/trim id)
+              (some? id) (basalt/bytes->hex id)
+              :else nil)]
+    (when (and (string? raw) (not (string/blank? raw)))
+      (let [norm-in (if (re-matches #"[0-9a-fA-F]{64}" raw)
+                      (str "302a300506032b6570032100" (string/lower-case raw))
+                      raw)
+            norm (principal/normalize-id norm-in {:allow-v0? true})
+            canon (when (:ok? norm) (:principal-id norm))]
+        (when canon
+          (let [resolved (resolve-ledger-id state canon)]
+            (if (string? resolved)
+              (let [rn (principal/normalize-id resolved {:allow-v0? true})]
+                (if (:ok? rn) (:principal-id rn) resolved))
+              resolved)))))))
+
+(defn- bounty-role-aliases
+  "Computes the union of `principal/identity-alias-set` across one or more role identifiers
+   using `(:rotation-registry state)`."
+  [state & ids]
+  (let [reg (:rotation-registry state)]
+    (reduce (fn [acc id]
+              (let [s (cond
+                        (string? id) id
+                        (some? id) (basalt/bytes->hex id)
+                        :else nil)]
+                (if-let [als (when s (principal/identity-alias-set s reg))]
+                  (into acc als)
+                  acc)))
+            #{}
+            ids)))
 
 (defn migrate-rotated-ledger-accounts
   "Pure, idempotent ledger migration folding every rotated `prev-id` entry in
@@ -1441,7 +1483,9 @@
                                                 :transfer 2
                                                 :settle-intent 3
                                                 :lock-intent 4
+                                                :bounty-create 4
                                                 :release-intent 5
+                                                :bounty-settle 5
                                                 :refund-intent 6
                                                 :voucher 7
                                                 :transcript 8
@@ -2534,7 +2578,7 @@
                                        :bounty-create
                                        (let [bounty-id (:bounty-id r)
                                              m-pub (or (:maintainer-pubkey r) (:payer r))
-                                             m-pub-hex (resolve-ledger-id s (when m-pub (if (string? m-pub) m-pub (basalt/bytes->hex m-pub))))
+                                             m-pub-hex (canonical-bounty-party-id s m-pub)
                                              gross (long (or (:gross-amount r) (:amount r) 0))
                                              m-acct (when m-pub-hex (get-in s [:ledger m-pub-hex]))
                                              m-bal (long (or (:balance m-acct) 0))
@@ -2571,27 +2615,34 @@
                                        :bounty-settle
                                        (let [bounty-id (:bounty-id r)
                                              b-escrow (get-in s [:bounty-escrows bounty-id])
-                                             m-pub (:maintainer-pubkey r)
-                                             m-pub-hex (when m-pub (if (string? m-pub) m-pub (basalt/bytes->hex m-pub)))
-                                             builder (:builder-pubkey r)
-                                             builder-hex (resolve-ledger-id s (when builder (if (string? builder) builder (basalt/bytes->hex builder))))
-                                             auditor (:auditor-pubkey r)
-                                             auditor-hex (resolve-ledger-id s (when auditor (if (string? auditor) auditor (basalt/bytes->hex auditor))))]
+                                             m-id (canonical-bounty-party-id s (:maintainer-pubkey r))
+                                             builder-hex (canonical-bounty-party-id s (:builder-pubkey r))
+                                             auditor-hex (canonical-bounty-party-id s (:auditor-pubkey r))
+                                             escrow-m-id (when b-escrow (canonical-bounty-party-id s (:maintainer-pubkey b-escrow)))
+                                             claim (:claim r)
+                                             m-als (bounty-role-aliases s (:maintainer-pubkey r) (:maintainer-pubkey b-escrow) (get-in claim [:maintainer :pubkey]))
+                                             b-als (bounty-role-aliases s (:builder-pubkey r) (get-in claim [:builder :pubkey]))
+                                             a-als (bounty-role-aliases s (:auditor-pubkey r) (get-in claim [:auditor :pubkey]))]
                                          (if (and b-escrow (= :locked (:status b-escrow))
-                                                  builder-hex auditor-hex
-                                                  (or (nil? m-pub-hex)
-                                                      (= (resolve-ledger-id s m-pub-hex)
-                                                         (resolve-ledger-id s (:maintainer-pubkey b-escrow)))))
+                                                  m-id builder-hex auditor-hex escrow-m-id
+                                                  (= m-id escrow-m-id)
+                                                  (principal/identity-aliases-disjoint? m-als b-als)
+                                                  (principal/identity-aliases-disjoint? m-als a-als)
+                                                  (or (= builder-hex auditor-hex)
+                                                      (principal/identity-aliases-disjoint? b-als a-als)))
                                            (let [b-net (long (or (:builder-net b-escrow) 0))
                                                  a-net (long (or (:auditor-net b-escrow) 0))
                                                  proto-take (long (or (:protocol-take b-escrow) 0))
                                                  created-ep (or (:created-epoch b-escrow) closing-ep)
-                                                 b-acct (get-in s [:ledger builder-hex]
-                                                                (account/map->AccountState {:balance 0 :seq 0 :deps []}))
-                                                 a-acct (get-in s [:ledger auditor-hex]
-                                                                (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                                                 ledger-0 (:ledger s)
+                                                 b-acct (get ledger-0 builder-hex
+                                                             (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                                                  new-b (assoc b-acct :balance (+ (or (:balance b-acct) 0) b-net))
+                                                 ledger-1 (assoc ledger-0 builder-hex new-b)
+                                                 a-acct (get ledger-1 auditor-hex
+                                                             (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                                                  new-a (assoc a-acct :balance (+ (or (:balance a-acct) 0) a-net))
+                                                 ledger-2 (assoc ledger-1 auditor-hex new-a)
                                                  updated-escrow (assoc b-escrow
                                                                        :status :settled
                                                                        :builder-pubkey builder-hex
@@ -2599,8 +2650,7 @@
                                                                        :settled-epoch closing-ep
                                                                        :claim (:claim r))]
                                              (-> s
-                                                 (assoc-in [:ledger builder-hex] new-b)
-                                                 (assoc-in [:ledger auditor-hex] new-a)
+                                                 (assoc :ledger ledger-2)
                                                  (assoc-in [:bounty-escrows bounty-id] updated-escrow)
                                                  (update :total-burned (fnil + 0) proto-take)
                                                  (update-in [:epoch-settlement-takes created-ep] (fnil + 0) proto-take)))
@@ -4194,11 +4244,19 @@
                                (some? puzzle-src) (assoc :puzzle-source puzzle-src)
                                (some? solution) (assoc :solution solution)
                                (some? (:epoch event)) (assoc :epoch (:epoch event))
-                               (map? pproof) (assoc :principal-proof pproof))
-                        staged (stage-receipt state rcpt)]
-                    (if (:ok? staged)
-                      {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                      {:state state :commands []}))))
+                               (map? pproof) (assoc :principal-proof pproof))]
+                    (if (and (map? pproof)
+                             (not (receipt-sig-valid-or-exempt? state rcpt (:sender rcpt))))
+                      {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+                       :commands [{:type :diagnose
+                                   :effect :diagnose
+                                   :reason :non-proof-preserving-pqc-receipt
+                                   :verb :release-intent
+                                   :sender (:sender rcpt)}]}
+                      (let [staged (stage-receipt state rcpt)]
+                        (if (:ok? staged)
+                          {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                          {:state state :commands []}))))))
               (let [configured-bps (or (:settlement-take-bps state)
                                        (get-in state [:config :settlement-take-bps])
                                        burn/default-settlement-take-bps)]
@@ -4307,11 +4365,19 @@
                                       :escrow-id escrow-id
                                       :sender (if (map? pproof) sender-id sender-hex)}
                                (some? (:epoch event)) (assoc :epoch (:epoch event))
-                               (map? pproof) (assoc :principal-proof pproof))
-                        staged (stage-receipt state rcpt)]
-                    (if (:ok? staged)
-                      {:state (:state staged) :commands (receipt-gossip-commands state staged)}
-                      {:state state :commands []}))))
+                               (map? pproof) (assoc :principal-proof pproof))]
+                    (if (and (map? pproof)
+                             (not (receipt-sig-valid-or-exempt? state rcpt (:sender rcpt))))
+                      {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+                       :commands [{:type :diagnose
+                                   :effect :diagnose
+                                   :reason :non-proof-preserving-pqc-receipt
+                                   :verb :refund-intent
+                                   :sender (:sender rcpt)}]}
+                      (let [staged (stage-receipt state rcpt)]
+                        (if (:ok? staged)
+                          {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                          {:state state :commands []}))))))
               (let [payer-id (resolve-ledger-id state payer)
                     payer-acct (get-in state [:ledger payer-id]
                                        (account/map->AccountState {:balance 0 :seq 0 :deps []}))
@@ -4598,32 +4664,55 @@
            :bounty-create
            (let [bounty-id (:bounty-id receipt)
                  m-pub (or (:maintainer-pubkey receipt) (:payer receipt))
+                 m-id (canonical-bounty-party-id state m-pub)
                  gross (long (or (:gross-amount receipt) (:amount receipt) 0))
                  take-bps (long (or (:take-bps receipt) 50))
                  builder-bps (long (or (:builder-bps receipt) 8450))]
              (and (string? bounty-id)
                   (not (string/blank? bounty-id))
                   (string? m-pub)
+                  (some? m-id)
                   (pos? gross)
                   (>= take-bps 0)
                   (>= builder-bps 0)
                   (<= (+ take-bps builder-bps) 10000)
-                  (receipt-sig-valid-or-exempt? state receipt m-pub)
-                  (some? (get-in state [:ledger m-pub]))
-                  (>= (spendable-balance state m-pub) gross)))
+                  (receipt-sig-valid-or-exempt? state receipt m-id)
+                  (some? (get-in state [:ledger m-id]))
+                  (>= (spendable-balance state m-id) gross)))
 
            :bounty-settle
            (let [bounty-id (:bounty-id receipt)
                  m-pub (:maintainer-pubkey receipt)
                  builder (:builder-pubkey receipt)
                  auditor (:auditor-pubkey receipt)
-                 claim (:claim receipt)]
+                 claim (:claim receipt)
+                 m-id (canonical-bounty-party-id state m-pub)
+                 b-id (canonical-bounty-party-id state builder)
+                 a-id (canonical-bounty-party-id state auditor)
+                 b-escrow (when (string? bounty-id) (get-in state [:bounty-escrows bounty-id]))
+                 escrow-m-id (when b-escrow (canonical-bounty-party-id state (:maintainer-pubkey b-escrow)))
+                 m-als (when m-id (bounty-role-aliases state m-pub (:maintainer-pubkey b-escrow) (get-in claim [:maintainer :pubkey])))
+                 b-als (when b-id (bounty-role-aliases state builder (get-in claim [:builder :pubkey])))
+                 a-als (when a-id (bounty-role-aliases state auditor (get-in claim [:auditor :pubkey])))]
              (and (string? bounty-id)
+                  (not (string/blank? bounty-id))
                   (string? m-pub)
                   (string? builder)
                   (string? auditor)
+                  (not (string/blank? builder))
+                  (not (string/blank? auditor))
+                  (some? m-id)
+                  (some? b-id)
+                  (some? a-id)
+                  (principal/identity-aliases-disjoint? b-als a-als)
+                  (principal/identity-aliases-disjoint? m-als b-als)
+                  (principal/identity-aliases-disjoint? m-als a-als)
+                  (or (nil? b-escrow)
+                      (and (= :locked (:status b-escrow))
+                           (some? escrow-m-id)
+                           (= m-id escrow-m-id)))
                   (map? claim)
-                  (receipt-sig-valid-or-exempt? state receipt m-pub)))
+                  (receipt-sig-valid-or-exempt? state receipt m-id)))
 
            :vault-create
            (boolean (:ok? (vault/create-vault (with-state-network-uri state) receipt)))
@@ -5573,6 +5662,7 @@
         net-uri (state-network-uri state)]
     (cond
       (and (some? event-subnet)
+           (not (contains? #{:bounty-create :bounty-settle} (:type event)))
            (not= (str event-subnet) "*")
            (not= (str state-subnet) "*")
            (not (config/equivalent-subnet-id? event-subnet state-subnet net-uri)))
@@ -5630,6 +5720,135 @@
         :lock-intent (handle-lock-intent state event)
         :release-intent (handle-release-intent state event)
         :refund-intent (handle-refund-intent state event)
+        :bounty-create
+        (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
+                     (nil? (:receipt-id event)) (assoc :receipt-id (str "bounty-rcpt-" (:bounty-id event))))
+              m-pub (or (:maintainer-pubkey rcpt) (:payer rcpt))
+              m-id (canonical-bounty-party-id state m-pub)
+              pproof (or (:principal-proof rcpt) (get rcpt "principal_proof"))]
+          (cond
+            (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt (or m-id m-pub))))
+            {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+             :commands [{:type :diagnose
+                         :effect :diagnose
+                         :reason :non-proof-preserving-pqc-receipt
+                         :verb :bounty-create
+                         :sender m-pub}]}
+
+            (not (validate-gossiped-receipt? state rcpt))
+            {:state (update-in state [:diagnostics :invalid-bounty-create] (fnil inc 0))
+             :commands [{:type :diagnose
+                         :effect :diagnose
+                         :reason :invalid-bounty-create
+                         :bounty-id (:bounty-id rcpt)}]}
+
+            (consensus-mode? state)
+            (let [staged (stage-receipt state rcpt)]
+              (if (:ok? staged)
+                {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                {:state state :commands []}))
+
+            :else
+            (let [bounty-id (:bounty-id rcpt)
+                  gross (long (or (:gross-amount rcpt) (:amount rcpt) 0))
+                  take-bps (long (or (:take-bps rcpt) 50))
+                  builder-bps (long (or (:builder-bps rcpt) 8450))
+                  proto-take (quot (* gross take-bps) 10000)
+                  b-net (quot (* gross builder-bps) 10000)
+                  a-net (- gross (+ proto-take b-net))
+                  existing (get-in state [:bounty-escrows bounty-id])]
+              (if (or (nil? m-id) (some? existing))
+                {:state (update-in state [:diagnostics :invalid-bounty-create] (fnil inc 0))
+                 :commands []}
+                (let [m-acct (get-in state [:ledger m-id])
+                      new-m (assoc m-acct :balance (- (long (or (:balance m-acct) 0)) gross))
+                      escrow-entry {:bounty-id bounty-id
+                                    :maintainer-pubkey m-id
+                                    :subnet-id (or (:subnet-id rcpt) "global")
+                                    :target-bip-cid (or (:target-bip-cid rcpt) (:bip-cid rcpt))
+                                    :gross-amount gross
+                                    :take-bps take-bps
+                                    :builder-bps builder-bps
+                                    :protocol-take proto-take
+                                    :builder-net b-net
+                                    :auditor-net a-net
+                                    :created-epoch (or (:epoch rcpt) (:epoch state 0))
+                                    :status :locked}]
+                  {:state (-> state
+                              (assoc-in [:ledger m-id] new-m)
+                              (assoc-in [:bounty-escrows bounty-id] escrow-entry))
+                   :commands []})))))
+        :bounty-settle
+        (let [rcpt (cond-> (dissoc event :sender :sender-pubkey-bytes :rng :protocol-version :dac)
+                     (nil? (:receipt-id event)) (assoc :receipt-id (str "bounty-settle-rcpt-" (:bounty-id event))))
+              m-pub (:maintainer-pubkey rcpt)
+              m-id (canonical-bounty-party-id state m-pub)
+              pproof (or (:principal-proof rcpt) (get rcpt "principal_proof"))]
+          (cond
+            (and (map? pproof) (not (receipt-sig-valid-or-exempt? state rcpt (or m-id m-pub))))
+            {:state (update-in state [:diagnostics :non-proof-preserving-pqc-receipt] (fnil inc 0))
+             :commands [{:type :diagnose
+                         :effect :diagnose
+                         :reason :non-proof-preserving-pqc-receipt
+                         :verb :bounty-settle
+                         :sender m-pub}]}
+
+            (not (validate-gossiped-receipt? state rcpt))
+            {:state (update-in state [:diagnostics :invalid-bounty-settle] (fnil inc 0))
+             :commands [{:type :diagnose
+                         :effect :diagnose
+                         :reason :invalid-bounty-settle
+                         :bounty-id (:bounty-id rcpt)}]}
+
+            (consensus-mode? state)
+            (let [staged (stage-receipt state rcpt)]
+              (if (:ok? staged)
+                {:state (:state staged) :commands (receipt-gossip-commands state staged)}
+                {:state state :commands []}))
+
+            :else
+            (let [bounty-id (:bounty-id rcpt)
+                  b-escrow (get-in state [:bounty-escrows bounty-id])
+                  builder-hex (canonical-bounty-party-id state (:builder-pubkey rcpt))
+                  auditor-hex (canonical-bounty-party-id state (:auditor-pubkey rcpt))
+                  escrow-m-id (when b-escrow (canonical-bounty-party-id state (:maintainer-pubkey b-escrow)))
+                  claim (:claim rcpt)
+                  m-als (when m-id (bounty-role-aliases state m-pub (:maintainer-pubkey b-escrow) (get-in claim [:maintainer :pubkey])))
+                  b-als (when builder-hex (bounty-role-aliases state (:builder-pubkey rcpt) (get-in claim [:builder :pubkey])))
+                  a-als (when auditor-hex (bounty-role-aliases state (:auditor-pubkey rcpt) (get-in claim [:auditor :pubkey])))]
+              (if-not (and b-escrow (= :locked (:status b-escrow))
+                           m-id builder-hex auditor-hex escrow-m-id
+                           (= m-id escrow-m-id)
+                           (principal/identity-aliases-disjoint? b-als a-als)
+                           (principal/identity-aliases-disjoint? m-als b-als)
+                           (principal/identity-aliases-disjoint? m-als a-als))
+                {:state (update-in state [:diagnostics :invalid-bounty-settle] (fnil inc 0))
+                 :commands []}
+                (let [b-net (long (or (:builder-net b-escrow) 0))
+                      a-net (long (or (:auditor-net b-escrow) 0))
+                      proto-take (long (or (:protocol-take b-escrow) 0))
+                      created-ep (or (:created-epoch b-escrow) (:epoch state 0))
+                      ledger-0 (:ledger state)
+                      b-acct (get ledger-0 builder-hex
+                                  (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                      new-b (assoc b-acct :balance (+ (or (:balance b-acct) 0) b-net))
+                      ledger-1 (assoc ledger-0 builder-hex new-b)
+                      a-acct (get ledger-1 auditor-hex
+                                  (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+                      new-a (assoc a-acct :balance (+ (or (:balance a-acct) 0) a-net))
+                      ledger-2 (assoc ledger-1 auditor-hex new-a)
+                      updated-escrow (assoc b-escrow
+                                            :status :settled
+                                            :builder-pubkey builder-hex
+                                            :auditor-pubkey auditor-hex
+                                            :settled-epoch (:epoch state 0)
+                                            :claim (:claim rcpt))]
+                  {:state (-> state
+                              (assoc :ledger ledger-2)
+                              (assoc-in [:bounty-escrows bounty-id] updated-escrow)
+                              (update :total-burned (fnil + 0) proto-take)
+                              (update-in [:epoch-settlement-takes created-ep] (fnil + 0) proto-take))
+                   :commands []})))))
         :vault-create (let [cur-ep (long (or (:epoch state) 0))
                             signed-ep (long (or (:created-epoch event) cur-ep))]
                         (if (> (abs (- cur-ep signed-ep)) 5)

@@ -11,6 +11,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.attestation :as attestation]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
@@ -357,9 +358,32 @@
           (basalt/hex->bytes sig-hex)))
     (catch #?(:clj Exception :cljs :default) _ false)))
 
+(defn- canon-bounty-party
+  [id]
+  (when (and (string? id) (not (str/blank? id)))
+    (let [t (str/trim id)
+          n (if (re-matches #"[0-9a-fA-F]{64}" t)
+              (str "302a300506032b6570032100" (str/lower-case t))
+              t)
+          r (principal/normalize-id n {:allow-v0? true})]
+      (if (:ok? r)
+        (:principal-id r)
+        (str/lower-case t)))))
+
+(defn- canon-bounty-alias-set
+  [& ids]
+  (reduce (fn [acc id]
+            (if-let [als (principal/identity-alias-set id)]
+              (into acc als)
+              (if-let [c (canon-bounty-party id)]
+                (conj acc c)
+                acc)))
+          #{}
+          ids))
+
 (defn settle-bounty-escrow
   "Settles a locked bilateral bounty escrow iff:
-   1. `builder-pubkey`, `auditor-pubkey`, and `maintainer-pubkey` are pairwise distinct (`A-CARB-D20-1`).
+   1. `builder-pubkey`, `auditor-pubkey`, and `maintainer-pubkey` have pairwise disjoint alias sets (`A-CARB-D20-1`).
    2. The auditor attests `:tests-passed? true`, `:lint-clean? true`, and matching `:reproducible-sha256`.
    3. All 3 Ed25519 signatures verify over `canonical-bounty-claim-payload`."
   ([state bounty-id claim]
@@ -367,10 +391,20 @@
   ([state subnet-id bounty-id claim]
    (let [sub-id (str (or subnet-id dev-subnet-id))
          bounty (get-bounty state sub-id bounty-id)
-         b-pub (get-in claim [:builder :pubkey])
-         a-pub (get-in claim [:auditor :pubkey])
-         m-pub (get-in claim [:maintainer :pubkey])
-         distinct-signers? (= 3 (count (distinct (keep identity [b-pub a-pub m-pub]))))
+         b-pub-raw (get-in claim [:builder :pubkey])
+         a-pub-raw (get-in claim [:auditor :pubkey])
+         m-pub-raw (get-in claim [:maintainer :pubkey])
+         b-pub (canon-bounty-party b-pub-raw)
+         a-pub (canon-bounty-party a-pub-raw)
+         m-pub (canon-bounty-party m-pub-raw)
+         expected-m-pub (canon-bounty-party (:maintainer-pubkey bounty))
+         expected-m-ed25519 (canon-bounty-party (:maintainer-ed25519-pubkey bounty))
+         b-als (canon-bounty-alias-set b-pub-raw)
+         a-als (canon-bounty-alias-set a-pub-raw)
+         m-als (canon-bounty-alias-set m-pub-raw (:maintainer-pubkey bounty) (:maintainer-ed25519-pubkey bounty))
+         distinct-signers? (and (principal/identity-aliases-disjoint? b-als a-als)
+                                (principal/identity-aliases-disjoint? m-als b-als)
+                                (principal/identity-aliases-disjoint? m-als a-als))
          payload (canonical-bounty-claim-payload
                   bounty-id
                   (:patch-bundle-cid claim)
@@ -380,8 +414,6 @@
                               (string? (:reproducible-sha256 claim))
                               (= (:reproducible-sha256 claim)
                                  (get-in claim [:auditor :reproducible-sha256])))
-         expected-m-pub (:maintainer-pubkey bounty)
-         expected-m-ed25519 (:maintainer-ed25519-pubkey bounty)
          sigs-valid? (and (or (nil? expected-m-pub)
                               (= expected-m-pub m-pub)
                               (and (some? expected-m-ed25519) (= expected-m-ed25519 m-pub)))

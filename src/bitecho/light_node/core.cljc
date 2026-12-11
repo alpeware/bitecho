@@ -10261,7 +10261,8 @@
                                                      sig (basalt/bytes->hex (crypto/sign privkey-bytes c-bytes))]
                                                  (assoc b-rcpt :signature sig))
                                  :else b-rcpt)
-                 rcpt-env {:type :receive-receipt :receipt b-rcpt-signed}
+                 rcpt-env (when privkey-bytes
+                            (wrap-agent-event b-rcpt-signed (:pubkey state) privkey-bytes))
                  rep-env (build-governance-replicate-envelope
                           st-after-deduct
                           privkey-bytes
@@ -10342,10 +10343,15 @@
                  raw-auditor (or (get effective-map "auditor") (:auditor effective-map))
                  patch-cid (str raw-patch-cid)
                  sha256 (str (or (get effective-map "sha256") (:sha256 effective-map) "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
-                 builder-pub (when raw-builder
-                               (normalize-pubkey-hex (or (:pubkey (resolve-counterparty state raw-builder)) (str raw-builder))))
-                 auditor-pub (when raw-auditor
-                               (normalize-pubkey-hex (or (:pubkey (resolve-counterparty state raw-auditor)) (str raw-auditor))))
+                 canon-party (fn [raw]
+                               (when raw
+                                 (let [s (str (or (:pubkey (resolve-counterparty state raw)) raw))
+                                       r (principal/normalize-id s {:allow-v0? true})]
+                                   (if (:ok? r)
+                                     (:principal-id r)
+                                     (normalize-pubkey-hex s)))))
+                 builder-pub (canon-party raw-builder)
+                 auditor-pub (canon-party raw-auditor)
                  my-pub (normalize-pubkey-hex (:pubkey state))
                  fallback-kp (when-not privkey-bytes
                                (crypto/generate-keypair (str "bounty-maintainer-" my-pub)))
@@ -10394,7 +10400,8 @@
                                                          sig (basalt/bytes->hex (crypto/sign eff-priv c-bytes))]
                                                      (assoc settle-rcpt :signature sig))
                                           :else settle-rcpt)
-                     rcpt-env {:type :receive-receipt :receipt settle-rcpt-signed}
+                     rcpt-env (when privkey-bytes
+                                (wrap-agent-event settle-rcpt-signed (:pubkey state) privkey-bytes))
                      rep-env (build-governance-replicate-envelope
                               st-after-burn
                               privkey-bytes

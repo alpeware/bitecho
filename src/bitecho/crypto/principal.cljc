@@ -708,3 +708,53 @@
                                           :authoritative-id (:v1-id binding)
                                           :epoch (:epoch binding)})
       {:ok? true :authoritative-id canon-id})))
+
+(defn identity-alias-set
+  "Returns the set of canonical alias identifiers for `id` across:
+   - normalized v0 (`88-hex` SPKI from `ech1`/`ECH1`/`64-hex`/`88-hex`) and lowercase v1 (`echp1`)
+   - forward (`:prev->new`) and reverse (`:new->prev`) rotation-registry bindings (depth <= 16)
+   - deterministic `:ed25519`-derived `echp1...` Principal ID whenever any alias in the closure is an Ed25519 SPKI key
+     (and its rotation resolution target).
+   Returns `nil` when `id` is blank or fails `normalize-id {:allow-v0? true}`."
+  ([id]
+   (identity-alias-set id nil))
+  ([id registry]
+   (let [raw (when (string? id) (str/trim id))]
+     (when (and (string? raw) (not (str/blank? raw)))
+       (let [norm-in (if (re-matches #"[0-9a-fA-F]{64}" raw)
+                       (str ed25519-spki-prefix-hex (str/lower-case raw))
+                       raw)
+             res (normalize-id norm-in {:allow-v0? true})]
+         (when (:ok? res)
+           (let [pid (:principal-id res)
+                 fwd (if (seq (:prev->new registry))
+                       (resolve-authoritative-id registry pid)
+                       pid)
+                 rev-chain (loop [cur fwd
+                                  hops 0
+                                  acc (hash-set pid fwd)]
+                             (if (>= hops 16)
+                               acc
+                               (if-let [prev-id (get-in registry [:new->prev cur :prev-id])]
+                                 (recur prev-id (inc hops) (conj acc prev-id))
+                                 acc)))]
+             (reduce
+              (fn [s x]
+                (let [nx (normalize-id x {:allow-v0? true})]
+                  (if (and (:ok? nx) (= :v0 (:version nx)))
+                    (let [d (derive-principal-id :ed25519 (:principal-id nx))]
+                      (if (:ok? d)
+                        (let [dp (:principal-id d)
+                              d-res (if (seq (:prev->new registry))
+                                      (resolve-authoritative-id registry dp)
+                                      dp)]
+                          (-> s (conj dp) (conj d-res)))
+                        s))
+                    s)))
+              rev-chain
+              rev-chain))))))))
+
+(defn identity-aliases-disjoint?
+  "Returns true iff alias sets `a-set` and `b-set` are both non-empty and share no common identifier."
+  [a-set b-set]
+  (boolean (and (seq a-set) (seq b-set) (not-any? a-set b-set))))
