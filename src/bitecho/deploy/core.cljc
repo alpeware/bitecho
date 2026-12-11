@@ -351,32 +351,74 @@
       (str/replace #"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//[^/?#]*" "")
       (str/replace #"[?#].*$" "")))
 
+(def ^:const default-max-config-seq-floor-jump
+  "Default maximum single-CRL monotonic `:min-config-seq` floor jump above
+   `(max active-config-seq last-applied-seq min-config-seq-floor)` (H2 brick guard)."
+  1000000)
+
+(defn- normalize-deploy-channel
+  [ch]
+  (let [k (cond
+            (keyword? ch) ch
+            (and (string? ch) (not (str/blank? ch))) (keyword (str/lower-case (str/trim ch)))
+            :else nil)]
+    (when (contains? #{:canary :active :root} k) k)))
+
 (defn deploy-channel-for-state
   "Infers deploy channel (`:canary` vs `:active`) from explicit `:deploy-channel` or exact case-sensitive
    `:pointer-url` path segment (`canary` or `canary.edn`)."
   [state]
-  (let [explicit (:deploy-channel state)
+  (let [explicit (normalize-deploy-channel (or (:deploy-channel state)
+                                               (get-in state [:config :deploy-channel])))
         path (url-path-only (:pointer-url state))]
     (cond
-      (contains? #{:canary :active :root} explicit) explicit
+      explicit explicit
       (boolean (re-find #"/canary(?:\.edn)?(?:/|$)" path)) :canary
       :else :active)))
+
+(defn- raw-grace-until-epoch
+  [state]
+  (let [top (:deploy-grace-until-epoch state)]
+    (if (some? top)
+      top
+      (get-in state [:config :deploy-grace-until-epoch]))))
+
+(defn deploy-allow-v0?
+  "M3 fail-closed v0 policy for deploy pointers:
+   Returns false whenever ANY of:
+   - `:require-pqc-identity?` is true,
+   - `:enforce-deploy-quorum?` is true (prevents classical Ed25519 2-of-3),
+   - `:deploy-grace-until-epoch` is configured AND either malformed/invalid, `cur-ep` is missing/non-positive,
+     or `cur-ep > grace-until`."
+  ([state]
+   (deploy-allow-v0? state (or (:current-epoch state) (:epoch state))))
+  ([state cur-ep]
+   (let [req-pqc? (boolean (or (:require-pqc-identity? state)
+                               (get-in state [:config :require-pqc-identity?])))
+         enf-quorum? (boolean (or (:enforce-deploy-quorum? state)
+                                  (get-in state [:config :enforce-deploy-quorum?])))
+         raw-grace (raw-grace-until-epoch state)
+         grace-blocks? (when (some? raw-grace)
+                         (or (not (valid-long? raw-grace))
+                             (not (valid-long? cur-ep))
+                             (not (pos? (long cur-ep)))
+                             (> (long cur-ep) (long raw-grace))))]
+     (not (or req-pqc? enf-quorum? grace-blocks?)))))
 
 (defn required-deploy-threshold
   "Returns required distinct deploy-authority signer threshold:
    - `:canary` -> 1 (`1-of-N`, still subject to strict CRL + monotonic floor)
    - `:active` / `:root` -> `:active-quorum-threshold` (default 2, i.e. `2-of-3`) when
-     `:require-pqc-identity?` or `:enforce-deploy-quorum?` is true, else 1 during legacy grace."
-  [state]
-  (let [ch (deploy-channel-for-state state)
-        strict-quorum? (boolean (or (:require-pqc-identity? state)
-                                    (get-in state [:config :require-pqc-identity?])
-                                    (:enforce-deploy-quorum? state)
-                                    (get-in state [:config :enforce-deploy-quorum?])))]
-    (cond
-      (= :canary ch) (max 1 (safe-long (:canary-quorum-threshold state) 1))
-      strict-quorum? (max 2 (safe-long (:active-quorum-threshold state) 2))
-      :else (max 1 (safe-long (:active-quorum-threshold state) 1)))))
+     PQC/quorum is enforced (`(not (deploy-allow-v0? state cur-ep))`), else 1 during bounded legacy grace."
+  ([state]
+   (required-deploy-threshold state (or (:current-epoch state) (:epoch state))))
+  ([state cur-ep]
+   (let [ch (deploy-channel-for-state state)
+         strict-quorum? (not (deploy-allow-v0? state cur-ep))]
+     (cond
+       (= :canary ch) (max 1 (safe-long (:canary-quorum-threshold state) 1))
+       strict-quorum? (max 2 (safe-long (:active-quorum-threshold state) 2))
+       :else (max 1 (safe-long (:active-quorum-threshold state) 1))))))
 
 (defn canonical-crl-signing-payload
   "Canonical signing tuple for a deploy-authority CRL + monotonic floor update."
@@ -570,9 +612,9 @@
            ptr-seq (safe-long (:seq canon) 0)
            seq-ok? (or (not check-seq?) (> ptr-seq cur-seq))
            floor-ok? (>= ptr-seq floor-seq)
-           allow-v0? (not (boolean (or (:require-pqc-identity? state)
-                                       (get-in state [:config :require-pqc-identity?]))))
-           req-thresh (required-deploy-threshold state)
+           cur-ep (or (:current-epoch opts) (:current-epoch state) (:epoch state))
+           allow-v0? (deploy-allow-v0? state cur-ep)
+           req-thresh (required-deploy-threshold state cur-ep)
            payload-obj (canonical-config-pointer-signing-payload canon)
            payload-bytes (crypto/canonical-signing-bytes payload-obj)
            auth-res (verify-deploy-proof-or-sig
@@ -648,7 +690,7 @@
          (<= next-crl-seq cur-crl-seq)
          {:ok? false :error :stale-crl-seq}
 
-         (and (valid-long? eff-ep) (pos? (long eff-ep)) (not (valid-long? cur-ep)))
+         (and (valid-long? eff-ep) (pos? (long eff-ep)) (not (and (valid-long? cur-ep) (pos? (long cur-ep)))))
          {:ok? false :error :missing-current-epoch :effective-epoch (long eff-ep)}
 
          (and (valid-long? eff-ep) (valid-long? cur-ep) (> (long eff-ep) (long cur-ep)))
@@ -659,14 +701,128 @@
 
          :else
          (let [new-revoked (into revoked (keep normalize-hex (or (:revoked crl) #{})))
+               remaining-trusted (remove #(contains? new-revoked %) trusted)
+               raw-algs (merge (when (map? (get-in state [:config :trusted-deploy-authority-algs]))
+                                 (get-in state [:config :trusted-deploy-authority-algs]))
+                               (when (map? (:trusted-deploy-authority-algs state))
+                                 (:trusted-deploy-authority-algs state)))
+               auth-algs (into {} (keep (fn [[k v]]
+                                          (when-let [nk (normalize-hex k)]
+                                            [nk (if (keyword? v) v (when (string? v) (keyword (str/lower-case (str/trim v)))))])))
+                               raw-algs)
+               ms-desc (when (and (map? (:principal-proof crl))
+                                  (= :multisig-mldsa65 (:signer-alg (:principal-proof crl))))
+                         (:multisig-descriptor (:principal-proof crl)))
+               verified-ms-members (when (and (some? ms-desc)
+                                              (sequential? (:member-proofs (:principal-proof crl))))
+                                     (into #{}
+                                           (keep #(when (map? %) (normalize-hex (:principal-id %))))
+                                           (:member-proofs (:principal-proof crl))))
+               verified-pqc (into #{}
+                                  (keep normalize-hex)
+                                  (concat (safe-seq-or-set (:verified-pqc-deploy-authorities state))
+                                          (safe-seq-or-set (:signers auth-res))
+                                          verified-ms-members))
+               declared-pqc (into #{} (keep (fn [[k alg]] (when (contains? pqc-deploy-algs alg) k))) auth-algs)
+               known-pqc (into verified-pqc declared-pqc)
+               surviving-pqc-trusted (filter (fn [id]
+                                               (and (contains? known-pqc id)
+                                                    (not= :ed25519 (get auth-algs id))))
+                                             remaining-trusted)
+               ms-members (when (map? ms-desc) (:members ms-desc))
+               ms-thresh (when (map? ms-desc) (safe-long (:threshold ms-desc) 1))
+               surviving-ms-members (when (sequential? ms-members)
+                                      (count (filter (fn [m]
+                                                       (let [mid (normalize-hex (if (map? m) (:principal-id m) m))]
+                                                         (and mid
+                                                              (not (contains? new-revoked mid))
+                                                              (contains? known-pqc mid)
+                                                              (not= :ed25519 (get auth-algs mid)))))
+                                                     ms-members)))
+               has-surviving-0x04? (boolean
+                                    (and (some? ms-desc)
+                                         (some? author)
+                                         (contains? (set remaining-trusted) author)
+                                         (some? surviving-ms-members)
+                                         (some? ms-thresh)
+                                         (>= surviving-ms-members ms-thresh)))
+               bricks-quorum? (or (empty? remaining-trusted)
+                                  (and (some? surviving-ms-members)
+                                       (some? ms-thresh)
+                                       (< surviving-ms-members ms-thresh))
+                                  (and (not has-surviving-0x04?)
+                                       (< (count surviving-pqc-trusted) req-thresh)))
                cur-floor (effective-min-config-seq-floor state)
                req-floor (safe-long (:min-config-seq crl) 0)
+               base-seq (max 0
+                             (safe-long (:active-config-seq state) 0)
+                             (safe-long (:last-applied-seq state) 0)
+                             cur-floor)
+               raw-max-jump (or (:max-config-seq-floor-jump state)
+                                (get-in state [:config :max-config-seq-floor-jump]))
+               max-jump (if (and (valid-long? raw-max-jump) (pos? (long raw-max-jump)))
+                          (long raw-max-jump)
+                          default-max-config-seq-floor-jump)
+               exceeds-floor-cap? (and (valid-long? (:min-config-seq crl))
+                                       (> req-floor base-seq)
+                                       (> (- req-floor base-seq) max-jump))
                next-floor (max cur-floor req-floor)]
-           {:ok? true
-            :state (assoc state
-                          :crl-seq next-crl-seq
-                          :revoked-deploy-authorities new-revoked
-                          :min-config-seq-floor next-floor)}))))))
+           (cond
+             bricks-quorum?
+             {:ok? false :error :crl-would-brick-quorum}
+
+             exceeds-floor-cap?
+             {:ok? false
+              :error :crl-floor-jump-exceeds-cap
+              :base-seq base-seq
+              :requested-floor req-floor
+              :max-jump max-jump}
+
+             :else
+             {:ok? true
+              :state (assoc state
+                            :crl-seq next-crl-seq
+                            :revoked-deploy-authorities new-revoked
+                            :verified-pqc-deploy-authorities verified-pqc
+                            :min-config-seq-floor next-floor)})))))))
+
+(defn extract-persisted-updater-policy
+  "Pure Sans-IO projection of irreversible updater CRL/floor state for atomic persistence across restarts."
+  [state]
+  {:schema "bitecho.updater-policy/v1"
+   :crl-seq (safe-long (:crl-seq state) 0)
+   :min-config-seq-floor (effective-min-config-seq-floor state)
+   :revoked-deploy-authorities (vec (sort (effective-revoked-authorities state)))})
+
+(defn parse-persisted-updater-policy
+  "Pure fail-closed parser for persisted `updater-policy.edn` maps.
+   Validates `:schema` (`\"bitecho.updater-policy/v1\"` when present), salvages valid fields when
+   another field is partially corrupted (recording `:corrupt-fields`), and returns nil when non-map,
+   wrong schema, or zero valid fields exist."
+  [m]
+  (when (and (map? m)
+             (or (not (contains? m :schema))
+                 (= "bitecho.updater-policy/v1" (:schema m))))
+    (let [has-crl-seq? (contains? m :crl-seq)
+          valid-crl-seq? (and has-crl-seq? (valid-long? (:crl-seq m)))
+          has-floor? (contains? m :min-config-seq-floor)
+          valid-floor? (and has-floor? (valid-long? (:min-config-seq-floor m)))
+          has-revoked? (contains? m :revoked-deploy-authorities)
+          valid-revoked? (and has-revoked?
+                              (or (set? (:revoked-deploy-authorities m))
+                                  (sequential? (:revoked-deploy-authorities m))))
+          corrupt (cond-> []
+                    (and has-crl-seq? (some? (:crl-seq m)) (not valid-crl-seq?)) (conj :crl-seq)
+                    (and has-floor? (some? (:min-config-seq-floor m)) (not valid-floor?)) (conj :min-config-seq-floor)
+                    (and has-revoked? (some? (:revoked-deploy-authorities m)) (not valid-revoked?)) (conj :revoked-deploy-authorities))
+          any-valid? (or valid-crl-seq? valid-floor? valid-revoked?)]
+      (when (or any-valid? (empty? corrupt))
+        (cond-> {:crl-seq (if valid-crl-seq? (max 0 (long (:crl-seq m))) 0)
+                 :min-config-seq-floor (if valid-floor? (max 0 (long (:min-config-seq-floor m))) 0)
+                 :revoked-deploy-authorities (if valid-revoked?
+                                               (into #{} (keep normalize-hex (:revoked-deploy-authorities m)))
+                                               #{})}
+          (seq corrupt) (assoc :corrupt-fields corrupt))))))
 
 (defn stage-config-pointer
   "Pure function (`P-DEPLOY-1`): validates authority/signature and stages pending config for
@@ -2183,51 +2339,77 @@
   "Initializes single-authority generation-tagged P-UPD-1 / BIP-022 Stage D.1 pointer auto-update
    state (`Rule 4`) shared across Node.js, JVM, and Browser light & full nodes."
   [{:keys [node-id artifact-role current-version current-cid trusted-deploy-authorities
-           pinned-version proxy-url pointer-url relay-origins force-http?
+           trusted-deploy-authority-algs pinned-version proxy-url pointer-url crl-url relay-origins force-http?
            max-retries-per-relay backoff-base-ms backoff-max-ms range-chunk-bytes
            poll-interval-ms last-applied-seq active-config-seq quarantined-cids
            require-pqc-identity? enforce-deploy-quorum? deploy-channel
-           revoked-deploy-authorities min-config-seq-floor crl-seq]}]
-  (let [init-seq (long (or last-applied-seq active-config-seq 0))]
-    {:node-id (str (or node-id "light-node"))
-     :artifact-role (keyword (or artifact-role :light-node))
-     :phase :watching
-     :generation 1
-     :current-version (str (or current-version config/version))
-     :current-cid (normalize-hex current-cid)
-     :lkg-version (str (or current-version config/version))
-     :lkg-cid (normalize-hex current-cid)
-     :pinned-version (when (and (string? pinned-version) (not (str/blank? pinned-version)))
-                       (str/trim pinned-version))
-     :proxy-url (when (and (string? proxy-url) (not (str/blank? proxy-url)))
-                  (str/trim proxy-url))
-     :pointer-url (when (and (string? pointer-url) (not (str/blank? pointer-url)))
-                    (str/trim pointer-url))
-     :deploy-channel deploy-channel
-     :require-pqc-identity? (boolean require-pqc-identity?)
-     :enforce-deploy-quorum? (boolean enforce-deploy-quorum?)
-     :relay-origins (if (some? relay-origins)
-                      (vec relay-origins)
-                      default-update-relay-origins)
-     :force-http? (boolean force-http?)
-     :http-fallback (init-http-fallback-state {:max-retries-per-relay max-retries-per-relay
-                                               :backoff-base-ms backoff-base-ms
-                                               :backoff-max-ms backoff-max-ms
-                                               :range-chunk-bytes range-chunk-bytes
-                                               :urls []})
-     :poll-interval-ms (max 5000 (long (or poll-interval-ms 60000)))
-     :active-config-seq init-seq
-     :last-applied-seq init-seq
-     :min-config-seq-floor (long (or min-config-seq-floor 0))
-     :crl-seq (long (or crl-seq 0))
-     :revoked-deploy-authorities (set (keep normalize-hex (or revoked-deploy-authorities #{})))
-     :pending-update nil
-     :quarantined-cids (set (keep normalize-hex (or quarantined-cids #{})))
-     :trusted-deploy-authorities (set (keep normalize-hex (or trusted-deploy-authorities #{})))
-     :next-obs-seq 1
-     :dropped 0
-     :last-error nil
-     :diagnostics {:causes {} :dropped 0}}))
+           deploy-grace-until-epoch max-config-seq-floor-jump
+           active-quorum-threshold canary-quorum-threshold
+           revoked-deploy-authorities min-config-seq-floor crl-seq persisted-policy]}]
+  (let [init-seq (safe-long (or last-applied-seq active-config-seq) 0)
+        pol (parse-persisted-updater-policy persisted-policy)
+        pol-corrupt? (boolean (or (seq (:corrupt-fields persisted-policy))
+                                  (seq (:corrupt-fields pol))
+                                  (and (some? persisted-policy) (nil? pol))))
+        eff-crl-seq (max (safe-long crl-seq 0) (safe-long (:crl-seq pol) 0))
+        eff-floor (max (safe-long min-config-seq-floor 0) (safe-long (:min-config-seq-floor pol) 0))
+        eff-revoked (into #{}
+                          (keep normalize-hex
+                                (concat (safe-seq-or-set revoked-deploy-authorities)
+                                        (safe-seq-or-set (:revoked-deploy-authorities pol)))))]
+    (cond-> {:node-id (str (or node-id "light-node"))
+             :artifact-role (keyword (or artifact-role :light-node))
+             :phase :watching
+             :generation 1
+             :current-version (str (or current-version config/version))
+             :current-cid (normalize-hex current-cid)
+             :lkg-version (str (or current-version config/version))
+             :lkg-cid (normalize-hex current-cid)
+             :pinned-version (when (and (string? pinned-version) (not (str/blank? pinned-version)))
+                               (str/trim pinned-version))
+             :proxy-url (when (and (string? proxy-url) (not (str/blank? proxy-url)))
+                          (str/trim proxy-url))
+             :pointer-url (when (and (string? pointer-url) (not (str/blank? pointer-url)))
+                            (str/trim pointer-url))
+             :crl-url (when (and (string? crl-url) (not (str/blank? crl-url)))
+                        (str/trim crl-url))
+             :deploy-channel (normalize-deploy-channel deploy-channel)
+             :require-pqc-identity? (boolean require-pqc-identity?)
+             :enforce-deploy-quorum? (boolean enforce-deploy-quorum?)
+             :relay-origins (if (some? relay-origins)
+                              (vec relay-origins)
+                              default-update-relay-origins)
+             :force-http? (boolean force-http?)
+             :http-fallback (init-http-fallback-state {:max-retries-per-relay max-retries-per-relay
+                                                       :backoff-base-ms backoff-base-ms
+                                                       :backoff-max-ms backoff-max-ms
+                                                       :range-chunk-bytes range-chunk-bytes
+                                                       :urls []})
+             :poll-interval-ms (max 5000 (safe-long poll-interval-ms 60000))
+             :active-config-seq init-seq
+             :last-applied-seq init-seq
+             :min-config-seq-floor eff-floor
+             :crl-seq eff-crl-seq
+             :revoked-deploy-authorities eff-revoked
+             :pending-update nil
+             :quarantined-cids (set (keep normalize-hex (or quarantined-cids #{})))
+             :trusted-deploy-authorities (set (keep normalize-hex (or trusted-deploy-authorities #{})))
+             :next-obs-seq 1
+             :dropped 0
+             :last-error (when pol-corrupt? :persisted-updater-policy-corrupt)
+             :diagnostics {:causes (if pol-corrupt? {:persisted-updater-policy-corrupt 1} {}) :dropped 0}}
+      (map? trusted-deploy-authority-algs)
+      (assoc :trusted-deploy-authority-algs trusted-deploy-authority-algs)
+      (some? deploy-grace-until-epoch)
+      (assoc :deploy-grace-until-epoch (if (valid-long? deploy-grace-until-epoch)
+                                         (long deploy-grace-until-epoch)
+                                         :invalid-grace-deadline))
+      (and (valid-long? max-config-seq-floor-jump) (pos? (long max-config-seq-floor-jump)))
+      (assoc :max-config-seq-floor-jump (long max-config-seq-floor-jump))
+      (and (valid-long? active-quorum-threshold) (pos? (long active-quorum-threshold)))
+      (assoc :active-quorum-threshold (long active-quorum-threshold))
+      (and (valid-long? canary-quorum-threshold) (pos? (long canary-quorum-threshold)))
+      (assoc :canary-quorum-threshold (long canary-quorum-threshold)))))
 
 (defn- light-update-obs-record
   [st epoch transition data]
@@ -2358,15 +2540,22 @@
         [st' [diag]])
       (case (:type event)
         :apply-crl
-        (let [crl-opts (when (valid-long? (:epoch event)) {:current-epoch ep})
-              res (apply-deploy-authority-crl state (:crl event) crl-opts)]
+        (let [crl-opts (when (and (valid-long? (:epoch event)) (pos? ep)) {:current-epoch ep})
+              res (apply-deploy-authority-crl state (:crl event) crl-opts)
+              next-ptr-eff (when (and (true? (:from-poll? event)) (= :watching (:phase state)))
+                             {:effect :fetch-pointer
+                              :proxy-url (:proxy-url state)
+                              :generation cur-gen})]
           (if (:ok? res)
             (let [[st1 obs-eff] (light-update-obs-record
                                  (:state res) ep :crl-applied
                                  {:crl-seq (:crl-seq (:state res))
                                   :min-config-seq-floor (:min-config-seq-floor (:state res))
-                                  :revoked-count (count (:revoked-deploy-authorities (:state res)))})]
-              [st1 [obs-eff]])
+                                  :revoked-count (count (:revoked-deploy-authorities (:state res)))})
+                  persist-eff {:effect :persist-updater-policy
+                               :policy (extract-persisted-updater-policy st1)}]
+              [st1 (cond-> [persist-eff obs-eff]
+                     next-ptr-eff (conj next-ptr-eff))])
             (let [diag {:effect :diagnose
                         :type :diagnose
                         :reason :light-update-crl-rejected
@@ -2375,7 +2564,26 @@
                           (assoc :last-error (:error res))
                           (record-light-diag :light-update-crl-rejected))
                   [st2 obs-eff] (light-update-obs-record st1 ep :refused {:cause (:error res)})]
-              [st2 [diag obs-eff]])))
+              [st2 (cond-> [diag obs-eff]
+                     next-ptr-eff (conj next-ptr-eff))])))
+
+        :crl-fetch-failed
+        (let [cause (or (:reason event) :fetch-crl-failed)
+              diag {:effect :diagnose
+                    :type :diagnose
+                    :reason :light-update-crl-fetch-failed
+                    :cause cause
+                    :url (:url event)}
+              st1 (-> state
+                      (assoc :last-error cause)
+                      (record-light-diag :light-update-crl-fetch-failed))
+              [st2 obs-eff] (light-update-obs-record st1 ep :refused {:cause cause :url (:url event)})
+              next-ptr-eff (when (and (true? (:from-poll? event)) (= :watching (:phase st2)))
+                             {:effect :fetch-pointer
+                              :proxy-url (:proxy-url st2)
+                              :generation cur-gen})]
+          [st2 (cond-> [diag obs-eff]
+                 next-ptr-eff (conj next-ptr-eff))])
 
         :poll-tick
         (if (not= :watching (:phase state))
@@ -2386,10 +2594,16 @@
                       :generation cur-gen}
                 st' (record-light-diag state :update-poll-suppressed)]
             [st' [diag]])
-          (let [eff {:effect :fetch-pointer
-                     :proxy-url (:proxy-url state)
-                     :generation cur-gen}]
-            [state [eff]]))
+          (let [crl-url (:crl-url state)]
+            (if (and (string? crl-url) (not (str/blank? crl-url)))
+              [state [{:effect :fetch-crl
+                       :crl-url crl-url
+                       :proxy-url (:proxy-url state)
+                       :generation cur-gen
+                       :from-poll? true}]]
+              [state [{:effect :fetch-pointer
+                       :proxy-url (:proxy-url state)
+                       :generation cur-gen}]])))
 
         :pointer-seen
         (if (not= :watching (:phase state))
@@ -2424,7 +2638,9 @@
                 [st2 [diag obs-eff]])
 
               :else
-              (let [v (verify-config-pointer state ptr {:check-seq? false})]
+              (let [verify-opts (cond-> {:check-seq? false}
+                                  (and (valid-long? (:epoch event)) (pos? ep)) (assoc :current-epoch ep))
+                    v (verify-config-pointer state ptr verify-opts)]
                 (if-not (:ok? v)
                   (let [diag {:effect :diagnose
                               :type :diagnose

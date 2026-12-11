@@ -3767,17 +3767,41 @@
   [js-opts]
   (let [opts (js->clj js-opts :keywordize-keys true)
         pointer-url (:pointerUrl opts)
+        crl-url (:crlUrl opts)
         poll-ms (max 5000 (long (or (:pollIntervalMs opts) 60000)))
         on-ready (when (and js-opts (fn? (.-onUpdateReady js-opts))) (.-onUpdateReady js-opts))
         auto-reload? (boolean (:autoReload opts))
+        policy-storage-key "bitecho:updater-policy:v1"
+        persisted-pol (when (and (exists? js/localStorage) js/localStorage)
+                        (when-let [raw (try (.getItem js/localStorage policy-storage-key) (catch :default _ nil))]
+                          (try
+                            (or (deploy/parse-persisted-updater-policy (edn/read-string raw))
+                                {:corrupt-fields [:unparseable]})
+                            (catch :default _ {:corrupt-fields [:read-error]}))))
+        get-epoch-fn (when (and js-opts (fn? (.-getCurrentEpoch js-opts))) (.-getCurrentEpoch js-opts))
+        read-cur-epoch (fn []
+                         (let [ep (if get-epoch-fn
+                                    (try (get-epoch-fn) (catch :default _ nil))
+                                    (:currentEpoch opts))]
+                           (when (and (integer? ep) (pos? ep)) ep)))
         st0 (deploy/init-light-updater-state
-             {:node-id "browser"
-              :artifact-role :browser
-              :current-version config/version
-              :current-cid (:currentCid opts)
-              :pinned-version (:pinVersion opts)
-              :trusted-deploy-authorities (:trustedAuthorities opts)
-              :poll-interval-ms poll-ms})
+             (cond-> {:node-id "browser"
+                      :artifact-role :browser
+                      :current-version config/version
+                      :current-cid (:currentCid opts)
+                      :pointer-url pointer-url
+                      :pinned-version (:pinVersion opts)
+                      :trusted-deploy-authorities (:trustedAuthorities opts)
+                      :poll-interval-ms poll-ms}
+               (and (string? crl-url) (not (str/blank? crl-url))) (assoc :crl-url crl-url)
+               (some? (:requirePqcIdentity opts)) (assoc :require-pqc-identity? (boolean (:requirePqcIdentity opts)))
+               (some? (:enforceDeployQuorum opts)) (assoc :enforce-deploy-quorum? (boolean (:enforceDeployQuorum opts)))
+               (some? (:deployChannel opts)) (assoc :deploy-channel (:deployChannel opts))
+               (some? (:deployGraceUntilEpoch opts)) (assoc :deploy-grace-until-epoch (:deployGraceUntilEpoch opts))
+               (some? (:maxConfigSeqFloorJump opts)) (assoc :max-config-seq-floor-jump (:maxConfigSeqFloorJump opts))
+               (seq (:revokedAuthorities opts)) (assoc :revoked-deploy-authorities (set (:revokedAuthorities opts)))
+               (some? (:minConfigSeqFloor opts)) (assoc :min-config-seq-floor (:minConfigSeqFloor opts))
+               (some? persisted-pol) (assoc :persisted-policy persisted-pol)))
         _ (reset! browser-updater-atom st0)
         dispatch!
         (fn dispatch! [ev]
@@ -3796,10 +3820,64 @@
                         (.then (fn [resp] (when (.-ok resp) (.text resp))))
                         (.then (fn [txt]
                                  (when txt
-                                   (let [ptr (try (edn/read-string txt) (catch :default _ nil))]
+                                   (let [ptr (try (edn/read-string txt) (catch :default _ nil))
+                                         cur-ep (read-cur-epoch)]
                                      (when (map? ptr)
-                                       (dispatch! {:type :pointer-seen :pointer ptr :generation gen}))))))
+                                       (dispatch! (cond-> {:type :pointer-seen :pointer ptr :generation gen}
+                                                    (integer? cur-ep) (assoc :epoch cur-ep))))))))
                         (.catch (fn [_] nil)))))
+
+                :fetch-crl
+                (let [gen (:generation eff)
+                      from-poll? (boolean (:from-poll? eff))
+                      fetch-url (:crl-url eff)
+                      fail-crl! (fn [reason]
+                                  (let [cur-ep (read-cur-epoch)]
+                                    (dispatch! (cond-> {:type :crl-fetch-failed
+                                                        :reason reason
+                                                        :url fetch-url
+                                                        :from-poll? from-poll?
+                                                        :generation gen}
+                                                 (some? cur-ep) (assoc :epoch cur-ep)))))]
+                  (if (and (string? fetch-url) (not (str/blank? fetch-url)) (exists? js/fetch))
+                    (-> (js/fetch fetch-url #js {:cache "no-store"})
+                        (.then (fn [resp]
+                                 (if (.-ok resp)
+                                   (.text resp)
+                                   (do
+                                     (fail-crl! (keyword (str "fetch-crl-http-" (.-status resp))))
+                                     nil))))
+                        (.then (fn [txt]
+                                 (when (some? txt)
+                                   (let [crl (try (edn/read-string txt) (catch :default _ nil))
+                                         cur-ep (read-cur-epoch)]
+                                     (if (map? crl)
+                                       (dispatch! (cond-> {:type :apply-crl
+                                                           :crl crl
+                                                           :from-poll? from-poll?
+                                                           :generation gen}
+                                                    (some? cur-ep) (assoc :epoch cur-ep)))
+                                       (fail-crl! :malformed-crl-edn))))))
+                        (.catch (fn [_]
+                                  (fail-crl! :fetch-crl-network-error))))
+                    (fail-crl! :fetch-crl-unavailable)))
+
+                :persist-updater-policy
+                (when (map? (:policy eff))
+                  (if (and (exists? js/localStorage) js/localStorage)
+                    (try
+                      (.setItem js/localStorage policy-storage-key (pr-str (:policy eff)))
+                      (catch :default _
+                        (swap! browser-updater-atom
+                               (fn [st]
+                                 (-> st
+                                     (assoc :last-error :persist-updater-policy-failed)
+                                     (update-in [:diagnostics :causes :persist-updater-policy-failed] (fnil inc 0)))))))
+                    (swap! browser-updater-atom
+                           (fn [st]
+                             (-> st
+                                 (assoc :last-error :persist-updater-policy-unavailable)
+                                 (update-in [:diagnostics :causes :persist-updater-policy-unavailable] (fnil inc 0)))))))
 
                 :fetch-bundle-blob
                 (let [gen (:generation eff)

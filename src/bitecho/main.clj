@@ -230,9 +230,17 @@
                        :pinned-version (:pin-version cfg)
                        :force-http? (boolean (:auto-update-force-http? cfg))
                        :trusted-deploy-authorities (:trusted-deploy-authorities cfg)
+                       :crl-url (:deploy-crl-url cfg)
+                       :state-dir (or (:state-dir cfg) (:data-dir cfg))
                        :require-pqc-identity? (:require-pqc-identity? cfg)
+                       :enforce-deploy-quorum? (:enforce-deploy-quorum? cfg)
+                       :deploy-channel (:deploy-channel cfg)
+                       :deploy-grace-until-epoch (:deploy-grace-until-epoch cfg)
+                       :max-config-seq-floor-jump (:max-config-seq-floor-jump cfg)
                        :revoked-deploy-authorities (:revoked-deploy-authorities cfg)
                        :min-config-seq-floor (:min-config-seq-floor cfg)
+                       :current-epoch-fn (fn [] (when-let [sa (and val-node (:state-atom val-node))]
+                                                  (:epoch @sa)))
                        :mesh-connected-fn (fn [] (boolean (and val-node (mesh/has-open-mesh-peers? val-node))))
                        :mesh-chunk-fetch-fn (fn [cid eff]
                                               (let [r (infra/resolve-cid-blob! runtime cid)]
@@ -312,9 +320,17 @@
                                      :pinned-version (:pin-version cfg)
                                      :force-http? (boolean (:auto-update-force-http? cfg))
                                      :trusted-deploy-authorities (:trusted-deploy-authorities cfg)
+                                     :crl-url (:deploy-crl-url cfg)
+                                     :state-dir (or (:state-dir cfg) (:data-dir cfg))
                                      :require-pqc-identity? (:require-pqc-identity? cfg)
+                                     :enforce-deploy-quorum? (:enforce-deploy-quorum? cfg)
+                                     :deploy-channel (:deploy-channel cfg)
+                                     :deploy-grace-until-epoch (:deploy-grace-until-epoch cfg)
+                                     :max-config-seq-floor-jump (:max-config-seq-floor-jump cfg)
                                      :revoked-deploy-authorities (:revoked-deploy-authorities cfg)
                                      :min-config-seq-floor (:min-config-seq-floor cfg)
+                                     :current-epoch-fn (fn [] (when-let [sa (:state-atom node)]
+                                                                (:epoch @sa)))
                                      :mesh-connected-fn (fn [] (mesh/has-open-mesh-peers? node))
                                      :mesh-chunk-fetch-fn (fn [cid eff]
                                                             (let [bs (when-let [sa (:state-atom node)]

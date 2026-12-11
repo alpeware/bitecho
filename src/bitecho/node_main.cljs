@@ -5825,6 +5825,18 @@
            trusted-auths (if (contains? opts :trusted-deploy-authorities)
                            (:trusted-deploy-authorities opts)
                            config/default-trusted-deploy-authorities)
+           state-dir (:state-dir opts)
+           policy-path (when (and (string? state-dir) (not (str/blank? state-dir)))
+                         (.join node-path state-dir "updater-policy.edn"))
+           persisted-pol (when (and policy-path (.existsSync node-fs policy-path))
+                           (try
+                             (let [raw (edn/read-string (.readFileSync node-fs policy-path "utf8"))]
+                               (or (deploy/parse-persisted-updater-policy raw)
+                                   {:corrupt-fields [:unparseable]}))
+                             (catch :default _ {:corrupt-fields [:read-error]})))
+           read-cur-epoch (fn []
+                            (let [ep (get-in @light-runtime-telemetry-atom [:sync :finalized-epoch])]
+                              (when (and (integer? ep) (pos? ep)) ep)))
            _ (swap! light-runtime-telemetry-atom assoc :auto-update
                     {:enabled? true
                      :pointer pointer-url
@@ -5844,10 +5856,16 @@
                                       :pinned-version (:pin-version opts)
                                       :proxy-url proxy-url
                                       :poll-interval-ms poll-ms}
-                               (some? (:last-applied-seq opts)) (assoc :last-applied-seq (long (:last-applied-seq opts)))
+                               (some? (:deploy-crl-url opts)) (assoc :crl-url (:deploy-crl-url opts))
+                               (some? (:last-applied-seq opts)) (assoc :last-applied-seq (:last-applied-seq opts))
                                (some? (:require-pqc-identity? opts)) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+                               (some? (:enforce-deploy-quorum? opts)) (assoc :enforce-deploy-quorum? (boolean (:enforce-deploy-quorum? opts)))
+                               (some? (:deploy-channel opts)) (assoc :deploy-channel (:deploy-channel opts))
+                               (some? (:deploy-grace-until-epoch opts)) (assoc :deploy-grace-until-epoch (:deploy-grace-until-epoch opts))
+                               (some? (:max-config-seq-floor-jump opts)) (assoc :max-config-seq-floor-jump (:max-config-seq-floor-jump opts))
                                (seq (:revoked-deploy-authorities opts)) (assoc :revoked-deploy-authorities (set (:revoked-deploy-authorities opts)))
-                               (some? (:min-config-seq-floor opts)) (assoc :min-config-seq-floor (long (:min-config-seq-floor opts)))))
+                               (some? (:min-config-seq-floor opts)) (assoc :min-config-seq-floor (:min-config-seq-floor opts))
+                               (some? persisted-pol) (assoc :persisted-policy persisted-pol)))
                      :staged-bytes nil
                      :staged-path nil
                      :stage-write-promise nil
@@ -5871,14 +5889,16 @@
                                       (let [txt (fressian/bytes->utf8 (:bytes res))
                                             ptr (try (edn/read-string txt) (catch :default _ nil))]
                                         (if (map? ptr)
-                                          (let [mesh-ok? (boolean (and conn-atom (fn? (:send-fn @conn-atom))))]
+                                          (let [mesh-ok? (boolean (and conn-atom (fn? (:send-fn @conn-atom))))
+                                                cur-ep (read-cur-epoch)]
                                             (swap! light-runtime-telemetry-atom update :auto-update
                                                    status-core/record-auto-update-check now-ms nil)
-                                            (dispatch! {:type :pointer-seen
-                                                        :pointer ptr
-                                                        :pointer-url pointer-url
-                                                        :mesh-connected? mesh-ok?
-                                                        :generation gen}))
+                                            (dispatch! (cond-> {:type :pointer-seen
+                                                                :pointer ptr
+                                                                :pointer-url pointer-url
+                                                                :mesh-connected? mesh-ok?
+                                                                :generation gen}
+                                                         (integer? cur-ep) (assoc :epoch cur-ep))))
                                           (do
                                             (swap! light-runtime-telemetry-atom update :auto-update
                                                    status-core/record-auto-update-check now-ms "malformed-pointer-edn")
@@ -5894,6 +5914,62 @@
                                                           "status" (:status res)
                                                           "error" (:error res)}
                                                          events-out)))))))
+
+                             :fetch-crl
+                             (let [gen (:generation eff)
+                                   from-poll? (boolean (:from-poll? eff))
+                                   crl-url (:crl-url eff)]
+                               (when (and (string? crl-url) (not (str/blank? crl-url)))
+                                 (http-get-bytes!
+                                  crl-url (:proxy-url eff) 15000
+                                  (fn [res]
+                                    (let [cur-ep (read-cur-epoch)]
+                                      (if (:ok? res)
+                                        (let [txt (fressian/bytes->utf8 (:bytes res))
+                                              crl (try (edn/read-string txt) (catch :default _ nil))]
+                                          (if (map? crl)
+                                            (dispatch! (cond-> {:type :apply-crl
+                                                                :crl crl
+                                                                :from-poll? from-poll?
+                                                                :generation gen}
+                                                         (some? cur-ep) (assoc :epoch cur-ep)))
+                                            (do
+                                              (emit-json-line! {"event" "auto-update-diagnose"
+                                                                "reason" "malformed-crl-edn"
+                                                                "url" crl-url}
+                                                               events-out)
+                                              (dispatch! (cond-> {:type :crl-fetch-failed
+                                                                  :reason :malformed-crl-edn
+                                                                  :url crl-url
+                                                                  :from-poll? from-poll?
+                                                                  :generation gen}
+                                                           (some? cur-ep) (assoc :epoch cur-ep))))))
+                                        (do
+                                          (emit-json-line! {"event" "auto-update-diagnose"
+                                                            "reason" "fetch-crl-failed"
+                                                            "url" crl-url
+                                                            "status" (:status res)
+                                                            "error" (:error res)}
+                                                           events-out)
+                                          (dispatch! (cond-> {:type :crl-fetch-failed
+                                                              :reason (or (:error res) :fetch-crl-failed)
+                                                              :url crl-url
+                                                              :from-poll? from-poll?
+                                                              :generation gen}
+                                                       (some? cur-ep) (assoc :epoch cur-ep))))))))))
+
+                             :persist-updater-policy
+                             (when (and policy-path (map? (:policy eff)))
+                               (try
+                                 (let [tmp-path (str policy-path ".tmp")]
+                                   (.mkdirSync node-fs state-dir #js {:recursive true})
+                                   (.writeFileSync node-fs tmp-path (pr-str (:policy eff)) #js {:encoding "utf8" :mode 0600})
+                                   (.renameSync node-fs tmp-path policy-path))
+                                 (catch :default e
+                                   (emit-json-line! {"event" "auto-update-diagnose"
+                                                     "reason" "persist-updater-policy-failed"
+                                                     "error" (str e)}
+                                                    events-out))))
 
                              :fetch-bundle-mesh-chunks
                              (let [gen (:generation eff)

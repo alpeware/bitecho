@@ -7,12 +7,13 @@
   (:require [bitecho.config :as config]
             [bitecho.deploy.core :as deploy]
             [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.io ByteArrayOutputStream InputStream]
            [java.net URI]
            [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers]
            [java.nio.charset StandardCharsets]
-           [java.nio.file Files Path StandardCopyOption]
+           [java.nio.file CopyOption Files Path StandardCopyOption]
            [java.time Duration]
            [java.util.concurrent Executors ScheduledExecutorService TimeUnit]))
 
@@ -122,13 +123,46 @@
           false)))
     (catch Exception _ false)))
 
+(defn- load-persisted-updater-policy-jvm
+  [state-dir]
+  (when (and (string? state-dir) (not (str/blank? state-dir)))
+    (let [f (io/file state-dir "updater-policy.edn")]
+      (when (.exists f)
+        (try
+          (let [raw (edn/read-string (slurp f))]
+            (or (deploy/parse-persisted-updater-policy raw)
+                {:corrupt-fields [:unparseable]}))
+          (catch Exception _
+            {:corrupt-fields [:read-error]}))))))
+
+(defn- persist-updater-policy-jvm!
+  [state-dir policy]
+  (when (and (string? state-dir) (not (str/blank? state-dir)) (map? policy))
+    (try
+      (let [dir (io/file state-dir)
+            _ (.mkdirs dir)
+            target (io/file dir "updater-policy.edn")
+            tmp (io/file dir "updater-policy.edn.tmp")]
+        (spit tmp (pr-str policy))
+        (try
+          (Files/move (.toPath tmp) (.toPath target)
+                      (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING StandardCopyOption/ATOMIC_MOVE]))
+          (catch Exception _
+            (Files/move (.toPath tmp) (.toPath target)
+                        (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
+        true)
+      (catch Exception _ false))))
+
 (defn start-jvm-auto-updater!
-  "Starts a background daemon `ScheduledExecutorService` polling `pointer-url` via
-   `deploy/reduce-light-update-tick` (`:artifact-role :jvm-jar`).
+  "Starts a background daemon `ScheduledExecutorService` polling `pointer-url` (and optional `crl-url`)
+   via `deploy/reduce-light-update-tick` (`:artifact-role :jvm-jar`).
+   Persists applied CRL/floor policy atomically to `<state-dir>/updater-policy.edn` across restarts.
    Returns a zero-arg stop function, or nil when `pointer-url` is blank."
-  [{:keys [node-id pointer-url poll-interval-ms current-version pinned-version
+  [{:keys [node-id pointer-url crl-url state-dir poll-interval-ms current-version pinned-version
            trusted-deploy-authorities last-applied-seq force-http? relay-origins
-           require-pqc-identity? revoked-deploy-authorities min-config-seq-floor
+           require-pqc-identity? enforce-deploy-quorum? deploy-channel
+           deploy-grace-until-epoch max-config-seq-floor-jump
+           revoked-deploy-authorities min-config-seq-floor current-epoch-fn
            on-event stop-node-fn! mesh-connected-fn mesh-chunk-fetch-fn]}]
   (when (and (string? pointer-url) (not (str/blank? pointer-url)))
     (let [jar-path (current-jar-path)
@@ -140,6 +174,12 @@
           eff-trusted (if (some? trusted-deploy-authorities)
                         (set trusted-deploy-authorities)
                         config/default-trusted-deploy-authorities)
+          persisted-pol (load-persisted-updater-policy-jvm state-dir)
+          read-epoch (fn [] (when (fn? current-epoch-fn)
+                              (try
+                                (let [ep (current-epoch-fn)]
+                                  (when (and (integer? ep) (pos? ep)) ep))
+                                (catch Exception _ nil))))
           updater-atom (atom (deploy/init-light-updater-state
                               (cond-> {:node-id (or node-id "jvm-node")
                                        :artifact-role :jvm-jar
@@ -150,11 +190,17 @@
                                        :trusted-deploy-authorities eff-trusted
                                        :pinned-version pinned-version
                                        :poll-interval-ms poll-ms}
+                                (and (string? crl-url) (not (str/blank? crl-url))) (assoc :crl-url crl-url)
                                 (some? relay-origins) (assoc :relay-origins relay-origins)
-                                (some? last-applied-seq) (assoc :last-applied-seq (long last-applied-seq))
+                                (some? last-applied-seq) (assoc :last-applied-seq last-applied-seq)
                                 (some? require-pqc-identity?) (assoc :require-pqc-identity? (boolean require-pqc-identity?))
+                                (some? enforce-deploy-quorum?) (assoc :enforce-deploy-quorum? (boolean enforce-deploy-quorum?))
+                                (some? deploy-channel) (assoc :deploy-channel deploy-channel)
+                                (some? deploy-grace-until-epoch) (assoc :deploy-grace-until-epoch deploy-grace-until-epoch)
+                                (some? max-config-seq-floor-jump) (assoc :max-config-seq-floor-jump max-config-seq-floor-jump)
                                 (seq revoked-deploy-authorities) (assoc :revoked-deploy-authorities (set revoked-deploy-authorities))
-                                (some? min-config-seq-floor) (assoc :min-config-seq-floor (long min-config-seq-floor)))))
+                                (some? min-config-seq-floor) (assoc :min-config-seq-floor min-config-seq-floor)
+                                (some? persisted-pol) (assoc :persisted-policy persisted-pol))))
           staged-bytes-atom (atom nil)
           staged-path-atom (atom nil)
           emit! (fn [m] (when on-event (try (on-event m) (catch Exception _ nil))))
@@ -181,13 +227,57 @@
                       (let [txt (String. ^bytes (:bytes res) StandardCharsets/UTF_8)
                             ptr (try (edn/read-string txt) (catch Exception _ nil))]
                         (if (map? ptr)
-                          (dispatch! {:type :pointer-seen
-                                      :pointer ptr
-                                      :pointer-url pointer-url
-                                      :mesh-connected? (boolean (and mesh-connected-fn (mesh-connected-fn)))
-                                      :generation gen})
+                          (dispatch! (cond-> {:type :pointer-seen
+                                              :pointer ptr
+                                              :pointer-url pointer-url
+                                              :mesh-connected? (boolean (and mesh-connected-fn (mesh-connected-fn)))
+                                              :generation gen}
+                                       (integer? (read-epoch)) (assoc :epoch (read-epoch))))
                           (emit! {"event" "auto-update-diagnose" "reason" "malformed-pointer-edn"})))
                       (emit! {"event" "auto-update-diagnose" "reason" "fetch-pointer-failed" "error" (:error res)})))
+
+                  :fetch-crl
+                  (let [gen (:generation eff)
+                        from-poll? (boolean (:from-poll? eff))
+                        fetch-url (:crl-url eff)
+                        cur-ep (read-epoch)
+                        res (when (and (string? fetch-url) (not (str/blank? fetch-url)))
+                              (fetch-bytes! client fetch-url 15000))]
+                    (cond
+                      (and (:ok? res) (bytes? (:bytes res)))
+                      (let [txt (String. ^bytes (:bytes res) StandardCharsets/UTF_8)
+                            crl (try (edn/read-string txt) (catch Exception _ nil))]
+                        (if (map? crl)
+                          (dispatch! (cond-> {:type :apply-crl
+                                              :crl crl
+                                              :from-poll? from-poll?
+                                              :generation gen}
+                                       (some? cur-ep) (assoc :epoch cur-ep)))
+                          (do
+                            (emit! {"event" "auto-update-diagnose" "reason" "malformed-crl-edn" "url" fetch-url})
+                            (dispatch! (cond-> {:type :crl-fetch-failed
+                                                :reason :malformed-crl-edn
+                                                :url fetch-url
+                                                :from-poll? from-poll?
+                                                :generation gen}
+                                         (some? cur-ep) (assoc :epoch cur-ep))))))
+
+                      :else
+                      (do
+                        (emit! {"event" "auto-update-diagnose"
+                                "reason" "fetch-crl-failed"
+                                "url" fetch-url
+                                "error" (:error res)})
+                        (dispatch! (cond-> {:type :crl-fetch-failed
+                                            :reason (or (:error res) :fetch-crl-failed)
+                                            :url fetch-url
+                                            :from-poll? from-poll?
+                                            :generation gen}
+                                     (some? cur-ep) (assoc :epoch cur-ep))))))
+
+                  :persist-updater-policy
+                  (when-not (persist-updater-policy-jvm! state-dir (:policy eff))
+                    (emit! {"event" "auto-update-diagnose" "reason" "persist-updater-policy-failed"}))
 
                   :fetch-bundle-mesh-chunks
                   (let [gen (:generation eff)

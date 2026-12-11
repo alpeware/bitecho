@@ -275,6 +275,8 @@
    "--path" "--cid" "--file" "--out" "--local-only" "--hex" "--seq" "--authority" "--prefix" "--endpoint" "--candidates"
    "--nickname" "--name" "--domain"
    "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms" "--auto-update-force-http" "--trusted-deploy-authorities"
+   "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"
+   "--deploy-channel" "--deploy-grace-until-epoch" "--max-config-seq-floor-jump"
    "--cold-root-recovery-cid"
    "--node-role" "--retention-max-entries" "--retention-max-bytes" "--rotate-every"
    "--grace-epochs" "--lkg-cid" "--walk-depth-cap" "--owner-pubkey" "--cache-incentive"
@@ -509,6 +511,8 @@
     "--allowed-ops" "--ttl-epochs" "--expiry-epoch" "--expires-epoch" "--op" "--nonce"
     "--holder-privkey-hex"
     "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms"
+    "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor"
+    "--deploy-channel" "--deploy-grace-until-epoch" "--max-config-seq-floor-jump"
     "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
     "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
     "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"})

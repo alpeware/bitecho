@@ -6158,16 +6158,38 @@
            poll-ms (max 5000 (long (or (:auto-update-interval-ms config) 60000)))
            trusted-auths (or (not-empty (:trusted-deploy-authorities config))
                              config/default-trusted-deploy-authorities)
+           state-dir (or (:state-dir config) (:data-dir config))
+           policy-path (when (and (string? state-dir) (not (str/blank? state-dir)))
+                         (.join node-path state-dir "updater-policy.edn"))
+           persisted-pol (when (and policy-path (.existsSync node-fs policy-path))
+                           (try
+                             (let [raw (edn/read-string (.readFileSync node-fs policy-path "utf8"))]
+                               (or (deploy/parse-persisted-updater-policy raw)
+                                   {:corrupt-fields [:unparseable]}))
+                             (catch :default _ {:corrupt-fields [:read-error]})))
+           state-atom (:state-atom mesh-ctx)
+           read-cur-epoch (fn []
+                            (let [ep (when state-atom (:epoch @state-atom))]
+                              (when (and (integer? ep) (pos? ep)) ep)))
            updater-atom (atom (deploy/init-light-updater-state
-                               {:node-id nid
-                                :artifact-role :full-node
-                                :current-version full-node-version
-                                :current-cid (running-bundle-sha256)
-                                :pointer-url pointer-url
-                                :force-http? (boolean (:auto-update-force-http? config))
-                                :trusted-deploy-authorities trusted-auths
-                                :pinned-version (:pin-version config)
-                                :poll-interval-ms poll-ms}))
+                               (cond-> {:node-id nid
+                                        :artifact-role :full-node
+                                        :current-version full-node-version
+                                        :current-cid (running-bundle-sha256)
+                                        :pointer-url pointer-url
+                                        :force-http? (boolean (:auto-update-force-http? config))
+                                        :trusted-deploy-authorities trusted-auths
+                                        :pinned-version (:pin-version config)
+                                        :poll-interval-ms poll-ms}
+                                 (some? (:deploy-crl-url config)) (assoc :crl-url (:deploy-crl-url config))
+                                 (some? (:require-pqc-identity? config)) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? config)))
+                                 (some? (:enforce-deploy-quorum? config)) (assoc :enforce-deploy-quorum? (boolean (:enforce-deploy-quorum? config)))
+                                 (some? (:deploy-channel config)) (assoc :deploy-channel (:deploy-channel config))
+                                 (some? (:deploy-grace-until-epoch config)) (assoc :deploy-grace-until-epoch (:deploy-grace-until-epoch config))
+                                 (some? (:max-config-seq-floor-jump config)) (assoc :max-config-seq-floor-jump (:max-config-seq-floor-jump config))
+                                 (seq (:revoked-deploy-authorities config)) (assoc :revoked-deploy-authorities (set (:revoked-deploy-authorities config)))
+                                 (some? (:min-config-seq-floor config)) (assoc :min-config-seq-floor (:min-config-seq-floor config))
+                                 (some? persisted-pol) (assoc :persisted-policy persisted-pol))))
            staged-bytes-atom (atom nil)
            staged-path-atom (atom nil)
            stage-write-promise-atom (atom nil)
@@ -6175,7 +6197,6 @@
            fsp (.-promises node-fs)
            peer-conns (:peer-conns mesh-ctx)
            rt (:rt mesh-ctx)
-           state-atom (:state-atom mesh-ctx)
            mesh-available? (fn []
                              (pos? (count (list-open-peer-conns peer-conns))))
            dispatch! (fn dispatch! [ev]
@@ -6196,13 +6217,60 @@
                                     (let [txt (fressian/bytes->utf8 (:bytes res))
                                           ptr (try (edn/read-string txt) (catch :default _ nil))]
                                       (if (map? ptr)
-                                        (dispatch! {:type :pointer-seen
-                                                    :pointer ptr
-                                                    :pointer-url pointer-url
-                                                    :mesh-connected? (mesh-available?)
-                                                    :generation gen})
+                                        (let [cur-ep (read-cur-epoch)]
+                                          (dispatch! (cond-> {:type :pointer-seen
+                                                              :pointer ptr
+                                                              :pointer-url pointer-url
+                                                              :mesh-connected? (mesh-available?)
+                                                              :generation gen}
+                                                       (integer? cur-ep) (assoc :epoch cur-ep))))
                                         (log-diagnostic! {:effect :diagnose :reason :full-update-malformed-pointer :node-id nid})))
                                     (log-diagnostic! {:effect :diagnose :reason :full-update-fetch-pointer-failed :node-id nid :error (:error res)})))))
+
+                             :fetch-crl
+                             (let [gen (:generation eff)
+                                   from-poll? (boolean (:from-poll? eff))
+                                   crl-url (:crl-url eff)]
+                               (when (and (string? crl-url) (not (str/blank? crl-url)))
+                                 (fetch-url-bytes-async!
+                                  crl-url 15000
+                                  (fn [res]
+                                    (let [cur-ep (read-cur-epoch)]
+                                      (if (:ok? res)
+                                        (let [txt (fressian/bytes->utf8 (:bytes res))
+                                              crl (try (edn/read-string txt) (catch :default _ nil))]
+                                          (if (map? crl)
+                                            (dispatch! (cond-> {:type :apply-crl
+                                                                :crl crl
+                                                                :from-poll? from-poll?
+                                                                :generation gen}
+                                                         (some? cur-ep) (assoc :epoch cur-ep)))
+                                            (do
+                                              (log-diagnostic! {:effect :diagnose :reason :full-update-malformed-crl :node-id nid :url crl-url})
+                                              (dispatch! (cond-> {:type :crl-fetch-failed
+                                                                  :reason :malformed-crl-edn
+                                                                  :url crl-url
+                                                                  :from-poll? from-poll?
+                                                                  :generation gen}
+                                                           (some? cur-ep) (assoc :epoch cur-ep))))))
+                                        (do
+                                          (log-diagnostic! {:effect :diagnose :reason :full-update-fetch-crl-failed :node-id nid :url crl-url :error (:error res)})
+                                          (dispatch! (cond-> {:type :crl-fetch-failed
+                                                              :reason (or (:error res) :fetch-crl-failed)
+                                                              :url crl-url
+                                                              :from-poll? from-poll?
+                                                              :generation gen}
+                                                       (some? cur-ep) (assoc :epoch cur-ep))))))))))
+
+                             :persist-updater-policy
+                             (when (and policy-path (map? (:policy eff)))
+                               (try
+                                 (let [tmp-path (str policy-path ".tmp")]
+                                   (.mkdirSync node-fs state-dir #js {:recursive true})
+                                   (.writeFileSync node-fs tmp-path (pr-str (:policy eff)) #js {:encoding "utf8" :mode 0600})
+                                   (.renameSync node-fs tmp-path policy-path))
+                                 (catch :default e
+                                   (log-diagnostic! {:effect :diagnose :reason :full-update-persist-policy-failed :node-id nid :error (str e)}))))
 
                              :fetch-bundle-mesh-chunks
                              (let [gen (:generation eff)
