@@ -16,7 +16,7 @@
 (defn create-transfer
   "Creates and signs a transfer using canonical Fressian signing bytes."
   [privkey unsigned-transfer]
-  (let [signature-bytes (crypto/sign-canonical privkey (into {} unsigned-transfer))]
+  (let [signature-bytes (crypto/sign-canonical privkey (reduce-kv assoc {} unsigned-transfer))]
     (map->Transfer (assoc unsigned-transfer :signature (vec signature-bytes)))))
 
 (defn create-pqc-transfer
@@ -56,7 +56,7 @@
                                          sig-col
                                          #?(:clj (byte-array (map byte sig-col))
                                             :cljs (js/Uint8Array. (clj->js sig-col)))))))
-        safe-transfer (assoc (fressian/strip-untrusted-crypto-tags (into {} transfer)) :signature sig-hex)]
+        safe-transfer (assoc (fressian/strip-untrusted-crypto-tags (reduce-kv assoc {} transfer)) :signature sig-hex)]
     (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical safe-transfer)))))
 
 (defn validate-transfer
@@ -92,9 +92,9 @@
            principal-proof (:principal-proof transfer)
            valid-signature?
            (if principal-proof
-             (let [unsigned-tx (into (sorted-map)
-                                     (fressian/strip-untrusted-crypto-tags
-                                      (dissoc transfer :signature :principal-proof)))
+             (let [unsigned-tx (reduce-kv assoc (sorted-map)
+                                          (fressian/strip-untrusted-crypto-tags
+                                           (dissoc (reduce-kv assoc {} transfer) :signature :principal-proof)))
                    tx-bytes (fressian/encode-canonical unsigned-tx)
                    dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
                    ver (principal/verify-principal-proof sender tx-bytes principal-proof dsa-prov
@@ -109,7 +109,9 @@
                (let [sender-bytes (if (string? sender)
                                     (basalt/hex->bytes sender)
                                     sender)
-                     unsigned-transfer (into (sorted-map) (fressian/strip-untrusted-crypto-tags (dissoc transfer :signature)))
+                     unsigned-transfer (reduce-kv assoc (sorted-map)
+                                                  (fressian/strip-untrusted-crypto-tags
+                                                   (dissoc (reduce-kv assoc {} transfer) :signature)))
                      sig-bytes (if (coll? (:signature transfer))
                                  #?(:clj (byte-array (map byte (:signature transfer)))
                                     :cljs (js/Uint8Array. (clj->js (:signature transfer))))

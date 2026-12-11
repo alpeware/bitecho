@@ -567,7 +567,7 @@
                               (:mldsa65-pk-hex pqc-opts)
                               (:mldsa65-privkey-bytes pqc-opts)
                               transfer-opts))
-           transfer-map (into {} signed-transfer)
+           transfer-map (reduce-kv assoc {} signed-transfer)
            payload-bytes (fressian/encode-canonical {:transfer transfer-map})
            envelope (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount)
            thash (account/transfer-hash signed-transfer)]
@@ -577,7 +577,7 @@
      #?(:clj (agent-sim/build-transfer-gossip-envelope sender-pub-hex sender-priv-bytes transfer-opts burn-amount)
         :cljs (let [unsigned (assoc transfer-opts :sender sender-pub-hex)
                     signed-transfer (account/create-transfer sender-priv-bytes unsigned)
-                    transfer-map (into {} signed-transfer)
+                    transfer-map (reduce-kv assoc {} signed-transfer)
                     payload-bytes (fressian/encode-canonical {:transfer transfer-map})
                     envelope (build-gossip-envelope sender-pub-hex sender-priv-bytes payload-bytes burn-amount)
                     thash (account/transfer-hash signed-transfer)]
@@ -2754,7 +2754,7 @@
                              :offer-hash offer-hash
                              :callee-x25519 callee-x25519-pub
                              :epoch epoch
-                             :delivery-ack (into {} signed-ack)
+                             :delivery-ack (reduce-kv assoc {} signed-ack)
                              :signature sig-hex}
                       has-caller-suites? (assoc :selected-suite selected-suite))
         gossip-env (build-gossip-envelope callee privkey-bytes (freeze-payload ack-payload) 500 sub-id)
@@ -2764,7 +2764,7 @@
                       :callee callee
                       :epoch epoch
                       :selected-suite selected-suite
-                      :delivery-ack (into {} signed-ack)
+                      :delivery-ack (reduce-kv assoc {} signed-ack)
                       :header pending-header}
         new-state (-> state
                       (update :pending-rendezvous dissoc offer-hash)
@@ -3052,7 +3052,7 @@
                               :burn burn-val
                               :seq 1
                               :min-burn (effective-signaling-burn-floor state)})
-                    delivery-ack (into {} (:delivery-ack ack-res))
+                    delivery-ack (reduce-kv assoc {} (:delivery-ack ack-res))
                     sig-input (cond
                                 (and has-caller-suites? callee-mlkem-ct)
                                 (str session-id "-" eph-pub-hex "|" selected-suite "|" callee-mlkem-ct)
@@ -5126,7 +5126,7 @@
                                   (assoc :network-uri net-uri))
                                 burn-amt
                                 pqc-opts)
-                           deliver-payload (mapv long (fressian/utf8->bytes (pr-str {:transfer (into {} (:transfer res))})))
+                           deliver-payload (mapv long (fressian/encode-canonical {:transfer (reduce-kv assoc {} (:transfer res))}))
                            deliver-env (wrap-agent-event
                                         {:type :on-deliver
                                          :payload deliver-payload
@@ -5655,7 +5655,7 @@
         compacted (->> raw-vouchers
                        (keep (fn [raw]
                                (let [ack-map (if (record? raw)
-                                               (into {} raw)
+                                               (reduce-kv assoc {} raw)
                                                {:callee (or (get raw "callee") (:callee raw))
                                                 :home-node (or (get raw "home_node") (get raw "home-node") (:home-node raw))
                                                 :epoch (long (or (get raw "epoch") (:epoch raw) 0))
@@ -5674,7 +5674,7 @@
        :stdout-events []}
       (let [voucher-env (wrap-agent-event
                          {:type :submit-vouchers
-                          :vouchers (mapv #(into {} %) compacted)
+                          :vouchers (mapv #(reduce-kv assoc {} %) compacted)
                           :epoch (effective-chain-epoch state)}
                          (:pubkey state)
                          privkey-bytes)
@@ -11892,7 +11892,7 @@
                             new-state (-> state
                                           (update :outbound-rendezvous dissoc offer-hash)
                                           (assoc-in [:sessions session-id] session-with-tx)
-                                          (update :vouchers (fnil conj []) (into {} ack)))
+                                          (update :vouchers (fnil conj []) (reduce-kv assoc {} ack)))
                             callee-pname (pubkey->petname state (:callee outbound))
                             est-evt (cond-> {"event" "rendezvous-session-established"
                                              "session_id" session-id

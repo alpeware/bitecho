@@ -586,4 +586,28 @@
         (is (empty? (:pending-receipts (:state res-nonval))) "non-validator sender must be rejected")
         (is (= 1 (get-in res-nonval [:state :diagnostics :unverified-gossip-receipt-rejected])))
         (is (empty? (:pending-receipts (:state res-nil-sender))) "nil sender on gossip-burn must be rejected")
-        (is (= 1 (count (:pending-receipts (:state res-val-small)))) "valid validator small gossip-burn succeeds")))))
+        (is (= 1 (count (:pending-receipts (:state res-val-small)))) "valid validator small gossip-burn succeeds")))
+
+    (testing "CLJS Transfer record serialization: exec-transfer :on-deliver payload round-trips via canonical Fressian with :principal-proof bytes intact"
+      (let [ln-st (-> (light-core/init-light-state
+                       {:pubkey (:ed-pub-hex alice)
+                        :principal-id (:principal-id alice)
+                        :sig-alg :mldsa65}
+                       {:network-uri "devnet.bitecho.org"})
+                      (assoc :account {:balance 50000 :spendable 50000 :seq 0 :deps []}))
+            ln-res (light-core/handle-command
+                    ln-st
+                    {"cmd" "transfer" "receiver" (:ed-pub-hex bob) "amount" 10 "burn" 100}
+                    (:private (:ed-kp alice))
+                    {:principal-id (:principal-id alice)
+                     :mldsa65-pk-hex (:mldsa-pk-hex alice)
+                     :mldsa65-privkey-bytes (:private-key (:mldsa-kp alice))
+                     :dsa-provider stub-dsa})
+            deliver-env (first (filter #(= :on-deliver (get-in % [:event :type])) (:net-envelopes ln-res)))
+            decoded (when deliver-env
+                      (fressian/decode (byte-array (map unchecked-byte (get-in deliver-env [:event :payload])))))]
+        (is (true? (get-in ln-res [:response "ok"])))
+        (is (some? deliver-env))
+        (is (= (:principal-id alice) (get-in decoded [:transfer :sender])))
+        (is (= :mldsa65 (get-in decoded [:transfer :principal-proof :signer-alg])))
+        (is (fressian/bytes? (get-in decoded [:transfer :principal-proof :sig])))))))
