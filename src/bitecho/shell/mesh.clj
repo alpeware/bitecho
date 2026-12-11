@@ -719,7 +719,7 @@
                                              (crypto/verify-canonical agent-pub-bytes unsigned-tx tx-sig-bytes))))
                              (-> base-event
                                  (dissoc :sender :sender-pubkey-bytes :rng)
-                                 (assoc :sender agent-pub-hex
+                                 (assoc :sender (if (map? pproof) (:sender transfer-map) agent-pub-hex)
                                         :payload p-bytes
                                         :sender-pubkey-bytes agent-pub-bytes
                                         :rng (java.util.Random.)))))))
