@@ -238,6 +238,11 @@
         "js_methods" methods
         "flags" cli/known-command-flags}))))
 
+(defn help-flag-truthy?
+  "Returns true iff `v` represents a truthy `--help` flag value (`true`, `\"true\"`, or `\"1\"`, case-insensitive)."
+  [v]
+  (cli/help-flag-truthy? v))
+
 (defn dispatch-browser-cli
   "Pure Sans-IO dispatcher for browser light-node CLI invocations.
    Accepts:
@@ -260,6 +265,16 @@
       (let [verb (:verb norm)
             cmd-map (:cmd-map norm)]
         (cond
+          (or (cli/help-requested? cmd-map)
+              (cli/help-requested? params))
+          {:ok? true
+           :verb verb
+           :state state
+           :response (build-browser-help verb)
+           :net-envelopes []
+           :stdout-events []
+           :effects []}
+
           (= verb "help")
           (let [target-verb (or (get cmd-map "verb") (get cmd-map "topic"))]
             {:ok? true

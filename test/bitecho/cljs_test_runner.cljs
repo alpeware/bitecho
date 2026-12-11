@@ -10,6 +10,7 @@
             [bitecho.bip047-phase3c-test]
             [bitecho.bip047-pqc-crypto-agility-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
+            [bitecho.browser-keystore-locked-and-cli-hygiene-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
             [bitecho.core.bip043-test]
@@ -110,6 +111,7 @@
              'bitecho.bip047-phase3c-test
              'bitecho.bip047-pqc-crypto-agility-test
              'bitecho.browser-cli-and-webrtc-diagnostics-test
+             'bitecho.browser-keystore-locked-and-cli-hygiene-test
              'bitecho.fressian-test
              'bitecho.memento-golden-vectors-test
              'bitecho.basalt.core-test

@@ -449,13 +449,19 @@
     (if (empty? rem-tokens)
       {:opts opts :args args}
       (let [tok (first rem-tokens)]
-        (if (str/starts-with? tok "--")
+        (cond
+          (or (= tok "-h") (= tok "--help"))
+          (recur (rest rem-tokens) (assoc opts "help" true) args)
+
+          (str/starts-with? tok "--")
           (let [flag-name (subs tok 2)
                 has-val? (and (seq (rest rem-tokens))
                               (not (str/starts-with? (second rem-tokens) "--")))
                 val (if has-val? (second rem-tokens) true)
                 next-rem (if has-val? (drop 2 rem-tokens) (rest rem-tokens))]
             (recur next-rem (assoc opts flag-name val) args))
+
+          :else
           (recur (rest rem-tokens) opts (conj args tok)))))))
 
 (defn- extract-relay-urls
@@ -2361,6 +2367,27 @@
       {:deprecated? false
        :diagnostics []})))
 
+(defn help-flag-truthy?
+  "Returns true iff `v` represents a truthy `--help` / `-h` flag value (`true`, `\"true\"`, or `\"1\"`, case-insensitive)."
+  [v]
+  (or (true? v)
+      (and (string? v)
+           (contains? #{"true" "1"} (str/lower-case (str/trim v))))))
+
+(def ^:private help-flag-keys
+  ["help" :help "--help" :--help "-h" :-h "h" :h])
+
+(defn help-requested?
+  "Returns true iff map `m` (or its nested `\"args\"` / `:args` map) contains a truthy help flag
+   under any of `\"help\"`, `:help`, `\"--help\"`, `:--help`, `\"-h\"`, `:-h`, `\"h\"`, `:h`."
+  [m]
+  (when (map? m)
+    (let [nested-args (or (get m "args") (:args m))]
+      (boolean
+       (or (some #(help-flag-truthy? (get m %)) help-flag-keys)
+           (and (map? nested-args)
+                (some #(help-flag-truthy? (get nested-args %)) help-flag-keys)))))))
+
 (defn parse-cli-command
   "Parses a CLI command from string, vector of token strings, or map.
    Returns {:ok? true :verb ... :cmd ... :args [...] :opts {...} :cmd-map {...} :deprecated? ... :diagnostics [...]}
@@ -2372,13 +2399,17 @@
           verb (if (str/blank? verb) "status" (str/lower-case (str/trim verb)))]
       (if (all-recognized-cli-verbs-set verb)
         (let [str-map (into {} (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) input))
-              cmd-map (desugar-cli-cmd-map (assoc str-map "cmd" verb))
+              help? (or (help-requested? input) (help-requested? str-map))
+              norm-map (cond-> (assoc str-map "cmd" verb)
+                         help? (assoc "help" true))
+              cmd-map (desugar-cli-cmd-map norm-map)
               {:keys [deprecated? diagnostics]} (legacy-verb-diagnostics verb)]
           {:ok? true
            :verb verb
            :cmd verb
            :args []
-           :opts (dissoc str-map "cmd")
+           :opts (cond-> (dissoc str-map "cmd")
+                   help? (assoc "help" true))
            :cmd-map cmd-map
            :deprecated? deprecated?
            :diagnostics diagnostics})
@@ -2409,13 +2440,17 @@
           (if (all-recognized-cli-verbs-set verb)
             (let [subargs (if (= first-tok verb) (vec (rest tokens)) tokens)
                   {:keys [opts args]} (parse-tokens-into-opts-and-args subargs)
-                  cmd-map (desugar-cli-cmd-map (build-cmd-map verb tokens))
+                  help? (or (some #{"-h" "--help"} tokens) (help-requested? opts))
+                  opts' (cond-> opts help? (assoc "help" true))
+                  raw-cmd-map (cond-> (build-cmd-map verb tokens)
+                                help? (assoc "help" true))
+                  cmd-map (desugar-cli-cmd-map raw-cmd-map)
                   {:keys [deprecated? diagnostics]} (legacy-verb-diagnostics verb)]
               {:ok? true
                :verb verb
                :cmd verb
                :args args
-               :opts opts
+               :opts opts'
                :cmd-map cmd-map
                :deprecated? deprecated?
                :diagnostics diagnostics})

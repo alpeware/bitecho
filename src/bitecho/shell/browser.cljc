@@ -13,6 +13,7 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.cache.core :as cache]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-node]
@@ -2074,6 +2075,64 @@
         [st []]))))
 
 ;; =============================================================================
+;; =============================================================================
+;; 10b. Honest Browser Keystore Tier Classification (Pure Sans-IO, Rule 2 & Rule 5)
+;; =============================================================================
+
+(defn classify-browser-keystore-tier
+  "Determines accurate, truthful `keystore_security_tier` for Browser runtime:
+   - Uses `:key-provider` or valid explicit `:keystore-security-tier` when present.
+   - When private key material `(get-in node [:keypair :private-key])` is nil:
+     - Returns `:webauthn-locked` ONLY when WebAuthn is actually enrolled
+       (`(some? (get-in node [:webauthn :credential-id]))`).
+     - Otherwise returns `:ephemeral-readonly-orphaned` so UI/status never falsely
+       claims `:webauthn-locked` for an orphaned ephemeral session.
+   - When private key material is present:
+     - Returns `:webauthn-prf-non-extractable` if PRF is active + enrolled + available.
+     - Returns `:webcrypto-non-extractable` if non-extractable WebCrypto key is active + available.
+     - Otherwise returns `:ephemeral-memory`."
+  ([node]
+   (classify-browser-keystore-tier node {}))
+  ([node {:keys [webauthn-available? webcrypto-available?]}]
+   (cond
+     (nil? (get-in node [:keypair :private-key]))
+     (if (some? (get-in node [:webauthn :credential-id]))
+       :webauthn-locked
+       :ephemeral-readonly-orphaned)
+
+     (:key-provider node)
+     (kp/security-tier (:key-provider node))
+
+     (and (:keystore-security-tier node)
+          (contains? kp/security-tiers (:keystore-security-tier node)))
+     (:keystore-security-tier node)
+
+     (and (true? (get-in node [:webauthn :prf-active?]))
+          (some? (get-in node [:webauthn :credential-id]))
+          (true? webauthn-available?))
+     :webauthn-prf-non-extractable
+
+     (and (or (true? (:webcrypto-non-extractable? node))
+              (some? (:webcrypto-key node)))
+          (true? webcrypto-available?))
+     :webcrypto-non-extractable
+
+     :else
+     :ephemeral-memory)))
+
+(defn annotate-browser-keystore-error
+  "Refines a fail-closed `\"keystore-locked\"` response to `\"ephemeral-key-lost-readonly\"`
+   when the browser node's keystore tier is `:ephemeral-readonly-orphaned`."
+  [resp keystore-tier]
+  (if (and (map? resp)
+           (= "keystore-locked" (get resp "error"))
+           (= :ephemeral-readonly-orphaned keystore-tier))
+    (assoc resp
+           "error" "ephemeral-key-lost-readonly"
+           "keystore_security_tier" (name keystore-tier))
+    resp))
+
+;; =============================================================================
 ;; 11. Pure Browser CLI Execution Interface (Priority 4 / Rules 1, 2, 5, 6)
 ;; =============================================================================
 
@@ -2091,42 +2150,54 @@
        :response {"ok" false "error" (name (or (:error parse-res) :invalid-verb))}
        :net-envelopes []
        :stdout-events []}
-      (let [has-light-state? (map? (:light-state state))
-            base-target (if has-light-state? (:light-state state) state)
-            liveness-target (if (and has-light-state? (= "status" (:verb parse-res)))
-                              (let [mc (:mesh-conns state)
-                                    peer-entries (if (map? (:peers mc)) (:peers mc) mc)
-                                    open-from-mc (count (filter (fn [[_ v]] (and (map? v) (= :open (:phase v)))) peer-entries))
-                                    open-peers (long (or (:mesh-open-peers state)
-                                                         (when (pos? open-from-mc) open-from-mc)
-                                                         (when (= :open (get-in state [:conn :phase])) 1)
-                                                         0))
-                                    conn-err (or (get-in state [:conn :last-error]) (:connection-error state))
-                                    relay-active? (boolean (or (:relay-fallback-healthy? state)
-                                                               (:relay-fallback-active? state)))]
-                                (project-light-state-liveness base-target
-                                                              {:mesh-open-peers open-peers
-                                                               :relay-fallback-active? relay-active?
-                                                               :connection-error conn-err}))
-                              base-target)
-            res (light-node/handle-command liveness-target (:cmd-map parse-res) privkey-bytes)
+      (let [opts (:opts parse-res)
+            cmd-map (:cmd-map parse-res)
+            help-requested? (or (cli/help-requested? opts)
+                                (cli/help-requested? cmd-map))]
+        (if help-requested?
+          {:ok? true
+           :state state
+           :verb (:verb parse-res)
+           :response (assoc (cli/public-help-payload) "verb" (:verb parse-res))
+           :net-envelopes []
+           :stdout-events []
+           :cache-effects []}
+          (let [has-light-state? (map? (:light-state state))
+                base-target (if has-light-state? (:light-state state) state)
+                liveness-target (if (and has-light-state? (= "status" (:verb parse-res)))
+                                  (let [mc (:mesh-conns state)
+                                        peer-entries (if (map? (:peers mc)) (:peers mc) mc)
+                                        open-from-mc (count (filter (fn [[_ v]] (and (map? v) (= :open (:phase v)))) peer-entries))
+                                        open-peers (long (or (:mesh-open-peers state)
+                                                             (when (pos? open-from-mc) open-from-mc)
+                                                             (when (= :open (get-in state [:conn :phase])) 1)
+                                                             0))
+                                        conn-err (or (get-in state [:conn :last-error]) (:connection-error state))
+                                        relay-active? (boolean (or (:relay-fallback-healthy? state)
+                                                                   (:relay-fallback-active? state)))]
+                                    (project-light-state-liveness base-target
+                                                                  {:mesh-open-peers open-peers
+                                                                   :relay-fallback-active? relay-active?
+                                                                   :connection-error conn-err}))
+                                  base-target)
+                res (light-node/handle-command liveness-target (:cmd-map parse-res) privkey-bytes)
             ;; Rule 4: never write projected liveness back into persisted :light-state,
             ;; but preserve counted :legacy-verb-used diagnostics (BIP-039 Wave B M4).
-            legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
-            next-light (if (= "status" (:verb parse-res))
-                         (cond-> base-target
-                           (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
-                         (:state res))
-            updated-state (if has-light-state?
-                            (assoc state :light-state next-light)
-                            next-light)]
-        {:ok? (boolean (get-in res [:response "ok"] true))
-         :state updated-state
-         :verb (:verb parse-res)
-         :response (:response res)
-         :net-envelopes (or (:net-envelopes res) [])
-         :stdout-events (or (:stdout-events res) [])
-         :cache-effects (or (:cache-effects res) [])}))))
+                legacy-cnt (get-in res [:state :diagnostics :legacy-verb-used])
+                next-light (if (= "status" (:verb parse-res))
+                             (cond-> base-target
+                               (some? legacy-cnt) (assoc-in [:diagnostics :legacy-verb-used] legacy-cnt))
+                             (:state res))
+                updated-state (if has-light-state?
+                                (assoc state :light-state next-light)
+                                next-light)]
+            {:ok? (boolean (get-in res [:response "ok"] true))
+             :state updated-state
+             :verb (:verb parse-res)
+             :response (:response res)
+             :net-envelopes (or (:net-envelopes res) [])
+             :stdout-events (or (:stdout-events res) [])
+             :cache-effects (or (:cache-effects res) [])}))))))
 
 (defn- parse-semver-tuple
   [v]

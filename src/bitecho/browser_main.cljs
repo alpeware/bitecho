@@ -935,31 +935,14 @@
   "Determines accurate, truthful Row 11 Phase 1 `keystore_security_tier` for Browser runtime (F6):
    - Only reports `:webauthn-prf-non-extractable` when an enrolled WebAuthn PRF credential is actively backing the key.
    - Only reports `:webcrypto-non-extractable` when a non-extractable WebCrypto CryptoKey is actively backing the key.
-   - Reports `:webauthn-locked` when private key material is locked/absent.
+   - Reports `:webauthn-locked` ONLY when private key material is absent AND WebAuthn is actually enrolled.
+   - Reports `:ephemeral-readonly-orphaned` when private key material is absent with no WebAuthn credential.
    - Reports `:ephemeral-memory` when an in-memory keypair is active."
   [node]
-  (cond
-    (:key-provider node)
-    (kp/security-tier (:key-provider node))
-
-    (and (:keystore-security-tier node) (contains? kp/security-tiers (:keystore-security-tier node)))
-    (:keystore-security-tier node)
-
-    (nil? (get-in node [:keypair :private-key]))
-    :webauthn-locked
-
-    (and (true? (get-in node [:webauthn :prf-active?]))
-         (some? (get-in node [:webauthn :credential-id]))
-         (browser-webauthn-available?))
-    :webauthn-prf-non-extractable
-
-    (and (or (true? (:webcrypto-non-extractable? node))
-             (some? (:webcrypto-key node)))
-         (browser-webcrypto-available?))
-    :webcrypto-non-extractable
-
-    :else
-    :ephemeral-memory))
+  (browser/classify-browser-keystore-tier
+   node
+   {:webauthn-available? (browser-webauthn-available?)
+    :webcrypto-available? (browser-webcrypto-available?)}))
 
 (defn- make-browser-webcrypto-key-provider
   "Constructs a Closure `:advanced`-safe non-extractable WebCrypto / WebAuthn PRF `IKeyProvider` +
@@ -3554,7 +3537,9 @@
                    finish-exec!
                    (fn [node-snap hydrated-from-cache?]
                      (let [exec-res (browser/exec-browser-cli node-snap input-clj priv)
-                           resp (:response exec-res)]
+                           resp (browser/annotate-browser-keystore-error
+                                 (:response exec-res)
+                                 (detect-browser-keystore-tier node-snap))]
                        (when (:state exec-res)
                          (let [next-node (if hydrated-from-cache?
                                            (update (:state exec-res) :light-state #(cache/prune-inline-hot-blobs % 0))
@@ -3968,6 +3953,9 @@
                           (:topic params-clj))]
             (resolve (clj->js (browser-cli/build-browser-help topic))))
 
+          (cli/help-requested? params-clj)
+          (resolve (clj->js (browser-cli/build-browser-help norm-verb)))
+
           (contains? browser-cli/browser-unsupported-verbs norm-verb)
           (let [norm (browser-cli/normalize-cli-invocation norm-verb params-clj)]
             (when (and node-atom @node-atom)
@@ -3988,10 +3976,13 @@
           (resolve (get-status node-atom))
 
           :else
-          (let [priv (or (get-in @node-atom [:keypair :private-key])
+          (let [node-snap @node-atom
+                priv (or (get-in node-snap [:keypair :private-key])
                          (:privkey-bytes @anchor-state-atom))
-                exec-res (browser-cli/dispatch-browser-cli @node-atom norm-verb params-clj priv)
-                resp (:response exec-res)]
+                exec-res (browser-cli/dispatch-browser-cli node-snap norm-verb params-clj priv)
+                resp (browser/annotate-browser-keystore-error
+                      (:response exec-res)
+                      (detect-browser-keystore-tier node-snap))]
             (when (:state exec-res)
               (reset! node-atom (:state exec-res))
               (when (seq (:net-envelopes exec-res))
@@ -4022,6 +4013,11 @@
 
        (and (:ok? parsed) (= "help" (:verb parsed)))
        (exec-light-node-verb "help" (first (:args parsed)) opts)
+
+       (and (:ok? parsed)
+            (or (cli/help-requested? (:opts parsed))
+                (cli/help-requested? (:cmd-map parsed))))
+       (exec-light-node-verb (:verb parsed) {"help" true} opts)
 
        :else
        (ctl input-clj opts)))))

@@ -25,6 +25,7 @@
     :encrypted-keystore-0600
     :legacy-file-0600
     :webauthn-locked
+    :ephemeral-readonly-orphaned
     :ephemeral-memory})
 
 (def keystore-schema-version

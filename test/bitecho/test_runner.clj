@@ -18,6 +18,7 @@
             [bitecho.bip047-phase3c-test]
             [bitecho.bip047-pqc-crypto-agility-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
+            [bitecho.browser-keystore-locked-and-cli-hygiene-test]
             [bitecho.browser-single-transport-test]
             [bitecho.bug-webrtc-asymmetric-p2p-failover-test]
             [bitecho.contagion.core-test]
