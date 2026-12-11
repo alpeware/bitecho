@@ -326,54 +326,347 @@
       (:browser-cid pointer-map) (assoc :browser-cid (:browser-cid pointer-map))
       (:artifact-size-bytes pointer-map) (assoc :artifact-size-bytes (:artifact-size-bytes pointer-map)))))
 
+(def ^:private min-safe-long #?(:clj Long/MIN_VALUE :cljs -9007199254740991))
+(def ^:private max-safe-long #?(:clj Long/MAX_VALUE :cljs 9007199254740991))
+
+(defn- valid-long?
+  [x]
+  (and (integer? x)
+       (<= min-safe-long x max-safe-long)))
+
+(defn- valid-int-or-nil?
+  [x]
+  (or (nil? x) (valid-long? x)))
+
+(defn- safe-long
+  [x default]
+  (if (valid-long? x) (long x) (long default)))
+
+(defn- url-path-only
+  "Extracts only the case-sensitive URL path component (stripping scheme/authority, protocol-relative
+   `//host` authority, query `?.*`, and fragment `#.*`) so hosts, queries, or fragments like
+   `//canary/active.edn`, `?next=/canary`, or `#/canary/` cannot spoof channel selection."
+  [url]
+  (-> (str (or url ""))
+      (str/replace #"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//[^/?#]*" "")
+      (str/replace #"[?#].*$" "")))
+
+(defn deploy-channel-for-state
+  "Infers deploy channel (`:canary` vs `:active`) from explicit `:deploy-channel` or exact case-sensitive
+   `:pointer-url` path segment (`canary` or `canary.edn`)."
+  [state]
+  (let [explicit (:deploy-channel state)
+        path (url-path-only (:pointer-url state))]
+    (cond
+      (contains? #{:canary :active :root} explicit) explicit
+      (boolean (re-find #"/canary(?:\.edn)?(?:/|$)" path)) :canary
+      :else :active)))
+
+(defn required-deploy-threshold
+  "Returns required distinct deploy-authority signer threshold:
+   - `:canary` -> 1 (`1-of-N`, still subject to strict CRL + monotonic floor)
+   - `:active` / `:root` -> `:active-quorum-threshold` (default 2, i.e. `2-of-3`) when
+     `:require-pqc-identity?` or `:enforce-deploy-quorum?` is true, else 1 during legacy grace."
+  [state]
+  (let [ch (deploy-channel-for-state state)
+        strict-quorum? (boolean (or (:require-pqc-identity? state)
+                                    (get-in state [:config :require-pqc-identity?])
+                                    (:enforce-deploy-quorum? state)
+                                    (get-in state [:config :enforce-deploy-quorum?])))]
+    (cond
+      (= :canary ch) (max 1 (safe-long (:canary-quorum-threshold state) 1))
+      strict-quorum? (max 2 (safe-long (:active-quorum-threshold state) 2))
+      :else (max 1 (safe-long (:active-quorum-threshold state) 1)))))
+
+(defn canonical-crl-signing-payload
+  "Canonical signing tuple for a deploy-authority CRL + monotonic floor update."
+  [crl]
+  ["bitecho-deploy-crl-v1"
+   (safe-long (:crl-seq crl) 0)
+   (normalize-hex (:author-pubkey crl))
+   (vec (sort (keep normalize-hex (or (:revoked crl) #{}))))
+   (safe-long (:min-config-seq crl) 0)
+   (safe-long (:effective-epoch crl) 0)])
+
+(def ^:private pqc-deploy-algs
+  #{:mldsa65 :multisig-mldsa65 :hybrid-ed25519-mldsa65})
+
+(def ^:private single-signer-pqc-algs
+  #{:mldsa65 :hybrid-ed25519-mldsa65})
+
+(defn- multisig-proof-shape?
+  [pf]
+  (and (map? pf)
+       (or (= :multisig-mldsa65 (:signer-alg pf))
+           (contains? pf :multisig-descriptor)
+           (contains? pf :member-proofs))))
+
+(defn- verify-deploy-proof-or-sig
+  "Verifies a deploy pointer or CRL against `trusted` and `revoked` sets, enforcing:
+   - Strict CRL: rejects revoked `author` AND any revoked member inside a `0x04` `:multisig-mldsa65`
+     proof or `k-of-n` `:principal-proofs` map.
+   - Channel threshold (`required-thresh`):
+     - `0x04` `:multisig-mldsa65` `:principal-proof` satisfies `threshold >= required-thresh` iff
+       no signing member in `(:member-proofs proof)` is in `revoked`.
+     - `:principal-proofs` map `{signer-id -> proof}` satisfies iff `>= required-thresh` distinct
+       trusted, non-revoked PQC signers verify cleanly (rejecting any nested multisig shape).
+     - Single `0x03` `:mldsa65` `:principal-proof` satisfies iff `required-thresh <= 1`.
+     - Classical Ed25519 `:signature` satisfies ONLY when `allow-v0?` is true AND `required-thresh <= 1`
+       AND `author` is not `echp1...` and not revoked."
+  [trusted revoked author payload-obj payload-bytes {:keys [signature principal-proof principal-proofs]}
+   {:keys [allow-v0? required-thresh]}]
+  (let [dsa-prov (pqc/default-mldsa65-provider)
+        pqc-only? (not allow-v0?)]
+    (cond
+      (empty? trusted)
+      {:ok? false :error :no-trusted-deploy-authorities}
+
+      (and author (contains? revoked author))
+      {:ok? false :error :revoked-deploy-authority}
+
+      (map? principal-proofs)
+      (let [revoked-present? (some (fn [[k _]] (contains? revoked (normalize-hex k))) principal-proofs)
+            nested-multisig? (some (fn [[_ pf]] (multisig-proof-shape? pf)) principal-proofs)
+            valid-signers (keep (fn [[pk pf]]
+                                  (let [npk (normalize-hex pk)]
+                                    (when (and npk
+                                               (contains? trusted npk)
+                                               (not (contains? revoked npk))
+                                               (map? pf)
+                                               (not (multisig-proof-shape? pf)))
+                                      (let [ver (principal/verify-principal-proof
+                                                 npk payload-bytes pf dsa-prov
+                                                 {:context :pointer :allow-v0? (boolean allow-v0?)})]
+                                        (when (and (true? (:ok? ver))
+                                                   (not= :multisig-mldsa65 (:signer-alg ver))
+                                                   (or (not pqc-only?)
+                                                       (contains? single-signer-pqc-algs (:signer-alg ver))))
+                                          npk)))))
+                                principal-proofs)
+            cnt (count (distinct valid-signers))]
+        (cond
+          revoked-present? {:ok? false :error :revoked-deploy-authority}
+          nested-multisig? {:ok? false :error :nested-multisig-not-allowed}
+          (< cnt required-thresh) {:ok? false :error :insufficient-deploy-quorum}
+          :else {:ok? true :signers (vec (distinct valid-signers))}))
+
+      (map? principal-proof)
+      (let [raw-ms-thresh (get-in principal-proof [:multisig-descriptor :threshold])]
+        (cond
+          (not (valid-int-or-nil? raw-ms-thresh))
+          {:ok? false :error :malformed-config-pointer}
+
+          (not (and author (contains? trusted author)))
+          {:ok? false :error :unauthorized-config-authority}
+
+          :else
+          (let [member-proofs (when (multisig-proof-shape? principal-proof)
+                                (:member-proofs principal-proof))
+                revoked-member? (boolean (and (sequential? member-proofs)
+                                              (some #(and (map? %)
+                                                          (contains? revoked (normalize-hex (:principal-id %))))
+                                                    member-proofs)))]
+            (if revoked-member?
+              {:ok? false :error :revoked-deploy-authority}
+              (let [ver (principal/verify-principal-proof
+                         author payload-bytes principal-proof dsa-prov
+                         {:context :pointer :allow-v0? (boolean allow-v0?)})
+                    alg (:signer-alg ver)
+                    ms-thresh (safe-long raw-ms-thresh 1)
+                    effective-thresh (if (= :multisig-mldsa65 alg) ms-thresh 1)]
+                (cond
+                  (not (true? (:ok? ver)))
+                  {:ok? false :error :invalid-config-pointer-signature}
+
+                  (and pqc-only? (not (contains? pqc-deploy-algs alg)))
+                  {:ok? false :error :invalid-config-pointer-signature}
+
+                  (< effective-thresh required-thresh)
+                  {:ok? false :error :insufficient-deploy-quorum}
+
+                  :else
+                  {:ok? true :signers [author]}))))))
+
+      :else
+      (cond
+        (not (and author (contains? trusted author)))
+        {:ok? false :error :unauthorized-config-authority}
+
+        (or pqc-only? (str/starts-with? author "echp1"))
+        {:ok? false :error :invalid-config-pointer-signature}
+
+        (> required-thresh 1)
+        {:ok? false :error :insufficient-deploy-quorum}
+
+        :else
+        (let [sig-ok? (boolean
+                       (when (and (string? signature) (not (str/blank? signature)))
+                         (try
+                           (crypto/verify-canonical
+                            (basalt/hex->bytes author)
+                            payload-obj
+                            (basalt/hex->bytes signature))
+                           (catch #?(:clj Exception :cljs :default) _ false))))]
+          (if sig-ok?
+            {:ok? true :signers [author]}
+            {:ok? false :error :invalid-config-pointer-signature}))))))
+
+(defn- safe-seq-or-set
+  [x]
+  (when (or (set? x) (sequential? x)) x))
+
+(defn- effective-revoked-authorities
+  [state]
+  (into #{}
+        (keep normalize-hex
+              (concat (safe-seq-or-set (:revoked-deploy-authorities state))
+                      (safe-seq-or-set (get-in state [:config :revoked-deploy-authorities]))))))
+
+(defn- effective-min-config-seq-floor
+  [state]
+  (max (safe-long (:min-config-seq-floor state) 0)
+       (safe-long (get-in state [:config :min-config-seq-floor]) 0)))
+
+(defn- uniform-sortable-map-or-nil?
+  [m]
+  (or (nil? m)
+      (and (map? m)
+           (or (empty? m)
+               (every? keyword? (keys m))
+               (every? string? (keys m))))))
+
+(defn- valid-config-pointer-shape?
+  [pointer-map]
+  (and (map? pointer-map)
+       (valid-int-or-nil? (:seq pointer-map))
+       (valid-int-or-nil? (:activate-at-epoch pointer-map))
+       (uniform-sortable-map-or-nil? (:domains pointer-map))
+       (uniform-sortable-map-or-nil? (:policy-theta pointer-map))
+       (uniform-sortable-map-or-nil? (:node-runtimes pointer-map))
+       (uniform-sortable-map-or-nil? (:artifacts pointer-map))
+       (uniform-sortable-map-or-nil? (:host-target pointer-map))))
+
 (defn verify-config-pointer
-  "Verifies authority membership and Ed25519 signature on `pointer-map`.
+  "Verifies authority membership, strict CRL, monotonic `:min-config-seq-floor`, channel-aware
+   `k-of-n` quorum (`active` `2-of-3`, `canary` `1-of-N`), and ML-DSA-65 / `0x04` `:principal-proof`
+   (or Ed25519 signature during dual-anchor grace) on `pointer-map`.
    BIP-021 §2.6.2: fails CLOSED when `:trusted-deploy-authorities` is empty.
-   Optional `opts` supports `:check-seq?` (default true); when false, callers enforce monotonic `:seq` gating directly."
+   Optional `opts` supports `:check-seq?` (default true); monotonic `:min-config-seq-floor` is
+   ALWAYS enforced even when `:check-seq?` is false."
   ([state pointer-map]
    (verify-config-pointer state pointer-map nil))
   ([state pointer-map opts]
-   (if-not (map? pointer-map)
+   (if-not (valid-config-pointer-shape? pointer-map)
      {:ok? false :error :malformed-config-pointer}
      (let [canon (canonical-config-pointer-map pointer-map)
            author (:author-pubkey canon)
-           sig (:signature pointer-map)
-           trusted (set (map normalize-hex (or (:trusted-deploy-authorities state)
-                                               (get-in state [:config :trusted-deploy-authorities])
-                                               [])))
-           has-trusted? (boolean (seq trusted))
-           auth-allowed? (and has-trusted? (contains? trusted author))
+           trusted (set (keep normalize-hex (or (:trusted-deploy-authorities state)
+                                                (get-in state [:config :trusted-deploy-authorities])
+                                                [])))
+           revoked (effective-revoked-authorities state)
            check-seq? (not (false? (:check-seq? opts)))
-           cur-seq (long (or (:active-config-seq state) 0))
-           seq-ok? (or (not check-seq?) (> (long (:seq canon 0)) cur-seq))
-           sig-ok? (boolean
-                    (when (and (not (str/blank? author))
-                               (string? sig)
-                               (not (str/blank? sig)))
-                      (try
-                        (crypto/verify-canonical
-                         (basalt/hex->bytes author)
-                         (canonical-config-pointer-signing-payload canon)
-                         (basalt/hex->bytes sig))
-                        (catch #?(:clj Exception :cljs :default) _ false))))]
+           cur-seq (safe-long (:active-config-seq state) 0)
+           floor-seq (effective-min-config-seq-floor state)
+           ptr-seq (safe-long (:seq canon) 0)
+           seq-ok? (or (not check-seq?) (> ptr-seq cur-seq))
+           floor-ok? (>= ptr-seq floor-seq)
+           allow-v0? (not (boolean (or (:require-pqc-identity? state)
+                                       (get-in state [:config :require-pqc-identity?]))))
+           req-thresh (required-deploy-threshold state)
+           payload-obj (canonical-config-pointer-signing-payload canon)
+           payload-bytes (crypto/canonical-signing-bytes payload-obj)
+           auth-res (verify-deploy-proof-or-sig
+                     trusted revoked author payload-obj payload-bytes
+                     {:signature (:signature pointer-map)
+                      :principal-proof (:principal-proof pointer-map)
+                      :principal-proofs (:principal-proofs pointer-map)}
+                     {:allow-v0? allow-v0?
+                      :required-thresh req-thresh})]
        (cond
-         (not has-trusted?)
-         {:ok? false :error :no-trusted-deploy-authorities}
+         (not (:ok? auth-res))
+         auth-res
 
-         (not auth-allowed?)
-         {:ok? false :error :unauthorized-config-authority}
+         (not floor-ok?)
+         {:ok? false :error :below-config-seq-floor :floor floor-seq :actual ptr-seq}
 
          (not seq-ok?)
          {:ok? false :error :stale-config-pointer-seq}
 
-         (not sig-ok?)
-         {:ok? false :error :invalid-config-pointer-signature}
-
          :else
          {:ok? true
-          :pointer (assoc canon
-                          :config-hash (or (:config-hash pointer-map) (sha256-hex canon))
-                          :signature (normalize-hex sig))})))))
+          :signers (:signers auth-res)
+          :pointer (cond-> (assoc canon
+                                  :config-hash (or (:config-hash pointer-map) (sha256-hex canon)))
+                     (:signature pointer-map) (assoc :signature (normalize-hex (:signature pointer-map)))
+                     (:principal-proof pointer-map) (assoc :principal-proof (:principal-proof pointer-map))
+                     (:principal-proofs pointer-map) (assoc :principal-proofs (:principal-proofs pointer-map)))})))))
+
+(defn- valid-crl-shape?
+  [crl]
+  (and (map? crl)
+       (valid-long? (:crl-seq crl))
+       (valid-int-or-nil? (:min-config-seq crl))
+       (valid-int-or-nil? (:effective-epoch crl))
+       (or (nil? (:revoked crl))
+           (set? (:revoked crl))
+           (sequential? (:revoked crl)))))
+
+(defn apply-deploy-authority-crl
+  "Pure fail-closed reducer applying a signed deploy-authority CRL & monotonic `:min-config-seq` floor.
+   - Fails closed with `:malformed-crl` on non-long / out-of-range `:crl-seq`/`:min-config-seq`/`:effective-epoch`
+     or non-set/sequential `:revoked`.
+   - Fails closed with `:crl-not-yet-effective` when `:effective-epoch` exceeds known current epoch.
+   - Requires monotonic `:crl-seq` (`> (:crl-seq state 0)`).
+   - Verifies CRL signature/proof against non-revoked `:trusted-deploy-authorities` using PQC-only active quorum (>= 2).
+   - Irreversibly unions `:revoked` into `:revoked-deploy-authorities` and monotonically ratchets
+     `:min-config-seq-floor` upward (`max`)."
+  ([state crl]
+   (apply-deploy-authority-crl state crl nil))
+  ([state crl opts]
+   (if-not (valid-crl-shape? crl)
+     {:ok? false :error :malformed-crl}
+     (let [cur-crl-seq (safe-long (:crl-seq state) 0)
+           next-crl-seq (long (:crl-seq crl))
+           eff-ep (:effective-epoch crl)
+           cur-ep (or (:current-epoch opts) (:current-epoch state) (:epoch state))
+           trusted (set (keep normalize-hex (or (:trusted-deploy-authorities state)
+                                                (get-in state [:config :trusted-deploy-authorities])
+                                                [])))
+           revoked (effective-revoked-authorities state)
+           author (normalize-hex (:author-pubkey crl))
+           req-thresh (max 2 (required-deploy-threshold (assoc state :deploy-channel :active)))
+           payload-obj (canonical-crl-signing-payload crl)
+           payload-bytes (crypto/canonical-signing-bytes payload-obj)
+           auth-res (verify-deploy-proof-or-sig
+                     trusted revoked author payload-obj payload-bytes
+                     {:signature (:signature crl)
+                      :principal-proof (:principal-proof crl)
+                      :principal-proofs (:principal-proofs crl)}
+                     {:allow-v0? false
+                      :required-thresh req-thresh})]
+       (cond
+         (<= next-crl-seq cur-crl-seq)
+         {:ok? false :error :stale-crl-seq}
+
+         (and (valid-long? eff-ep) (pos? (long eff-ep)) (not (valid-long? cur-ep)))
+         {:ok? false :error :missing-current-epoch :effective-epoch (long eff-ep)}
+
+         (and (valid-long? eff-ep) (valid-long? cur-ep) (> (long eff-ep) (long cur-ep)))
+         {:ok? false :error :crl-not-yet-effective :effective-epoch (long eff-ep) :current-epoch (long cur-ep)}
+
+         (not (:ok? auth-res))
+         auth-res
+
+         :else
+         (let [new-revoked (into revoked (keep normalize-hex (or (:revoked crl) #{})))
+               cur-floor (effective-min-config-seq-floor state)
+               req-floor (safe-long (:min-config-seq crl) 0)
+               next-floor (max cur-floor req-floor)]
+           {:ok? true
+            :state (assoc state
+                          :crl-seq next-crl-seq
+                          :revoked-deploy-authorities new-revoked
+                          :min-config-seq-floor next-floor)}))))))
 
 (defn stage-config-pointer
   "Pure function (`P-DEPLOY-1`): validates authority/signature and stages pending config for
@@ -1892,7 +2185,9 @@
   [{:keys [node-id artifact-role current-version current-cid trusted-deploy-authorities
            pinned-version proxy-url pointer-url relay-origins force-http?
            max-retries-per-relay backoff-base-ms backoff-max-ms range-chunk-bytes
-           poll-interval-ms last-applied-seq active-config-seq quarantined-cids]}]
+           poll-interval-ms last-applied-seq active-config-seq quarantined-cids
+           require-pqc-identity? enforce-deploy-quorum? deploy-channel
+           revoked-deploy-authorities min-config-seq-floor crl-seq]}]
   (let [init-seq (long (or last-applied-seq active-config-seq 0))]
     {:node-id (str (or node-id "light-node"))
      :artifact-role (keyword (or artifact-role :light-node))
@@ -1908,6 +2203,9 @@
                   (str/trim proxy-url))
      :pointer-url (when (and (string? pointer-url) (not (str/blank? pointer-url)))
                     (str/trim pointer-url))
+     :deploy-channel deploy-channel
+     :require-pqc-identity? (boolean require-pqc-identity?)
+     :enforce-deploy-quorum? (boolean enforce-deploy-quorum?)
      :relay-origins (if (some? relay-origins)
                       (vec relay-origins)
                       default-update-relay-origins)
@@ -1920,9 +2218,12 @@
      :poll-interval-ms (max 5000 (long (or poll-interval-ms 60000)))
      :active-config-seq init-seq
      :last-applied-seq init-seq
+     :min-config-seq-floor (long (or min-config-seq-floor 0))
+     :crl-seq (long (or crl-seq 0))
+     :revoked-deploy-authorities (set (keep normalize-hex (or revoked-deploy-authorities #{})))
      :pending-update nil
      :quarantined-cids (set (keep normalize-hex (or quarantined-cids #{})))
-     :trusted-deploy-authorities (set (map normalize-hex (or trusted-deploy-authorities #{})))
+     :trusted-deploy-authorities (set (keep normalize-hex (or trusted-deploy-authorities #{})))
      :next-obs-seq 1
      :dropped 0
      :last-error nil
@@ -2046,8 +2347,8 @@
   [state event]
   (let [cur-gen (long (:generation state 1))
         ev-gen (:generation event)
-        ep (long (or (:epoch event) 0))]
-    (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
+        ep (safe-long (:epoch event) 0)]
+    (if (and (valid-long? ev-gen) (< (long ev-gen) cur-gen))
       (let [diag {:effect :diagnose
                   :type :diagnose
                   :reason :stale-generation-callback
@@ -2056,6 +2357,26 @@
             st' (record-light-diag state :stale-generation-callback)]
         [st' [diag]])
       (case (:type event)
+        :apply-crl
+        (let [crl-opts (when (valid-long? (:epoch event)) {:current-epoch ep})
+              res (apply-deploy-authority-crl state (:crl event) crl-opts)]
+          (if (:ok? res)
+            (let [[st1 obs-eff] (light-update-obs-record
+                                 (:state res) ep :crl-applied
+                                 {:crl-seq (:crl-seq (:state res))
+                                  :min-config-seq-floor (:min-config-seq-floor (:state res))
+                                  :revoked-count (count (:revoked-deploy-authorities (:state res)))})]
+              [st1 [obs-eff]])
+            (let [diag {:effect :diagnose
+                        :type :diagnose
+                        :reason :light-update-crl-rejected
+                        :cause (:error res)}
+                  st1 (-> state
+                          (assoc :last-error (:error res))
+                          (record-light-diag :light-update-crl-rejected))
+                  [st2 obs-eff] (light-update-obs-record st1 ep :refused {:cause (:error res)})]
+              [st2 [diag obs-eff]])))
+
         :poll-tick
         (if (not= :watching (:phase state))
           (let [diag {:effect :diagnose

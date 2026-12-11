@@ -5844,7 +5844,10 @@
                                       :pinned-version (:pin-version opts)
                                       :proxy-url proxy-url
                                       :poll-interval-ms poll-ms}
-                               (some? (:last-applied-seq opts)) (assoc :last-applied-seq (long (:last-applied-seq opts)))))
+                               (some? (:last-applied-seq opts)) (assoc :last-applied-seq (long (:last-applied-seq opts)))
+                               (some? (:require-pqc-identity? opts)) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+                               (seq (:revoked-deploy-authorities opts)) (assoc :revoked-deploy-authorities (set (:revoked-deploy-authorities opts)))
+                               (some? (:min-config-seq-floor opts)) (assoc :min-config-seq-floor (long (:min-config-seq-floor opts)))))
                      :staged-bytes nil
                      :staged-path nil
                      :stage-write-promise nil

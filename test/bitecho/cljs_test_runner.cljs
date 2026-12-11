@@ -78,6 +78,7 @@
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]
             [bitecho.window1-step2b-fleet-mldsa65-test]
+            [bitecho.window2-deploy-quorum-crl-floor-test]
             [bitecho.window2-principal-proof-prep-test]
             [bitecho.wire-negotiation-test]
             [cljs.test :as test :refer-macros [run-tests]]))
@@ -138,6 +139,7 @@
              'bitecho.window1-ceremony-prep-test
              'bitecho.window1-step2-mldsa65-shell-test
              'bitecho.window1-step2b-fleet-mldsa65-test
+             'bitecho.window2-deploy-quorum-crl-floor-test
              'bitecho.window2-principal-proof-prep-test
              'bitecho.d45-bip018-hardening-and-failover-test
              'bitecho.d46-bip019-fepoch1-test

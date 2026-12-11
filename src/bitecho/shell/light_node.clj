@@ -3984,7 +3984,13 @@
                                       :on-event event-out
                                       :stop-node-fn! (fn [] (try (save-light-state! state-file @state-atom) (catch Exception _ nil)))}
                                (contains? opts :trusted-deploy-authorities)
-                               (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts)))))
+                               (assoc :trusted-deploy-authorities (:trusted-deploy-authorities opts))
+                               (some? (:require-pqc-identity? opts))
+                               (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+                               (seq (:revoked-deploy-authorities opts))
+                               (assoc :revoked-deploy-authorities (set (:revoked-deploy-authorities opts)))
+                               (some? (:min-config-seq-floor opts))
+                               (assoc :min-config-seq-floor (long (:min-config-seq-floor opts))))))
             _ (when stop-updater! (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable stop-updater!)))
             mdns-atom (or mdns-svc (atom (mdns/init-mdns-table)))
             p2p-peers-atom (atom {})

@@ -128,6 +128,7 @@
    Returns a zero-arg stop function, or nil when `pointer-url` is blank."
   [{:keys [node-id pointer-url poll-interval-ms current-version pinned-version
            trusted-deploy-authorities last-applied-seq force-http? relay-origins
+           require-pqc-identity? revoked-deploy-authorities min-config-seq-floor
            on-event stop-node-fn! mesh-connected-fn mesh-chunk-fetch-fn]}]
   (when (and (string? pointer-url) (not (str/blank? pointer-url)))
     (let [jar-path (current-jar-path)
@@ -150,7 +151,10 @@
                                        :pinned-version pinned-version
                                        :poll-interval-ms poll-ms}
                                 (some? relay-origins) (assoc :relay-origins relay-origins)
-                                (some? last-applied-seq) (assoc :last-applied-seq (long last-applied-seq)))))
+                                (some? last-applied-seq) (assoc :last-applied-seq (long last-applied-seq))
+                                (some? require-pqc-identity?) (assoc :require-pqc-identity? (boolean require-pqc-identity?))
+                                (seq revoked-deploy-authorities) (assoc :revoked-deploy-authorities (set revoked-deploy-authorities))
+                                (some? min-config-seq-floor) (assoc :min-config-seq-floor (long min-config-seq-floor)))))
           staged-bytes-atom (atom nil)
           staged-path-atom (atom nil)
           emit! (fn [m] (when on-event (try (on-event m) (catch Exception _ nil))))

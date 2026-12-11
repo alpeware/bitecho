@@ -230,6 +230,9 @@
                        :pinned-version (:pin-version cfg)
                        :force-http? (boolean (:auto-update-force-http? cfg))
                        :trusted-deploy-authorities (:trusted-deploy-authorities cfg)
+                       :require-pqc-identity? (:require-pqc-identity? cfg)
+                       :revoked-deploy-authorities (:revoked-deploy-authorities cfg)
+                       :min-config-seq-floor (:min-config-seq-floor cfg)
                        :mesh-connected-fn (fn [] (boolean (and val-node (mesh/has-open-mesh-peers? val-node))))
                        :mesh-chunk-fetch-fn (fn [cid eff]
                                               (let [r (infra/resolve-cid-blob! runtime cid)]
@@ -309,6 +312,9 @@
                                      :pinned-version (:pin-version cfg)
                                      :force-http? (boolean (:auto-update-force-http? cfg))
                                      :trusted-deploy-authorities (:trusted-deploy-authorities cfg)
+                                     :require-pqc-identity? (:require-pqc-identity? cfg)
+                                     :revoked-deploy-authorities (:revoked-deploy-authorities cfg)
+                                     :min-config-seq-floor (:min-config-seq-floor cfg)
                                      :mesh-connected-fn (fn [] (mesh/has-open-mesh-peers? node))
                                      :mesh-chunk-fetch-fn (fn [cid eff]
                                                             (let [bs (when-let [sa (:state-atom node)]
