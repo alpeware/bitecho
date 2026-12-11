@@ -853,12 +853,15 @@
         upgrade-devnet-6? (and (= explicit-network :devnet)
                                (>= configured-validator-count 6)
                                (= 2 (:echo-sample-size (:config loaded-state))))
+        legacy-wire-budget? (= 32768 (get-in loaded-state [:config :max-propose-wire-bytes]))
         base-loaded-config (cond-> (or (:config loaded-state) {})
                              upgrade-devnet-6?
                              (merge (select-keys (config/devnet-6-config)
                                                  [:murmur-k :echo-sample-size :echo-threshold
                                                   :ready-sample-size :ready-threshold
-                                                  :delivery-sample-size :delivery-threshold])))
+                                                  :delivery-sample-size :delivery-threshold]))
+                             legacy-wire-budget?
+                             (assoc :max-propose-wire-bytes streamlet/default-max-propose-wire-bytes))
         merged-config (cond-> (merge base-loaded-config
                                      (get config :protocol {})
                                      (get cluster-cfg :protocol {})

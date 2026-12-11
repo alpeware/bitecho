@@ -439,3 +439,164 @@
       (is (true? (:validator-pqc-qc-ready? echo)))
       (is (true? (get wire "require_pqc_validator_qc")))
       (is (true? (get wire "validator_pqc_qc_ready"))))))
+
+;; =============================================================================
+;; 5. Step 2b-Hotfix: Compact Proof + Quorum-Capped Ancestors + 224 KiB Budget
+;; =============================================================================
+
+(deftest test-step2b-hotfix-compact-proof-wire-budget-and-lag6-catchup
+  (let [vals6 (mapv make-test-validator (range 6))
+        val-pks (vec (sort (mapv :pubkey-hex vals6)))
+        val-by-pk (into {} (map (fn [v] [(:pubkey-hex v) v]) vals6))
+        peers-map (into {} (map (fn [v] [(:pubkey-hex v) (:pubkey-bytes v)]) vals6))
+        hex-vks (into {}
+                      (map (fn [v]
+                             [(:pubkey-hex v)
+                              {:alg :mldsa65
+                               :principal-id (:principal-id v)
+                               :pk-hex (get-in v [:mldsa65-keypair :pk-hex])}]))
+                      vals6)
+        norm-vks (sm/normalize-validator-keys hex-vks)
+        leader-for (fn [ep] (get val-by-pk (nth val-pks (mod ep (count val-pks)))))]
+
+    (testing "Compact validator proof omits 1,952 B :signer-pk at signing time; verifier accepts both compact and full proofs"
+      (let [v0 (leader-for 1)
+            st0 {:node-pubkey (:pubkey-hex v0)
+                 :head-hash "genesis"
+                 :mempool []
+                 :keypair {:public (:pubkey-bytes v0) :private (:privkey-bytes v0)}
+                 :mldsa65-keypair (:mldsa65-keypair v0)
+                 :notarized-blocks #{}
+                 :blocks {}
+                 :block-depths {"genesis" 0}
+                 :voted-epochs #{}}
+            blk (streamlet/propose-block st0 1)
+            vt (streamlet/cast-vote st0 blk)
+            full-proof-blk (assoc-in blk [:principal-proof :signer-pk] (get-in v0 [:mldsa65-keypair :public-key]))
+            wrong-pk-blk (assoc-in blk [:principal-proof :signer-pk] (get-in (leader-for 2) [:mldsa65-keypair :public-key]))
+            strict-opts {:validator-keys norm-vks :require-pqc-validator-qc? true}]
+        (is (nil? (get-in blk [:principal-proof :signer-pk]))
+            "propose-block must emit compact :principal-proof omitting 1,952 B :signer-pk")
+        (is (nil? (get-in vt [:principal-proof :signer-pk]))
+            "cast-vote must emit compact :principal-proof omitting 1,952 B :signer-pk")
+        (is (true? (streamlet/verify-block-signature blk (:pubkey-bytes v0) strict-opts)))
+        (is (true? (streamlet/verify-vote-signature vt (:pubkey-bytes v0) strict-opts)))
+        (is (true? (streamlet/verify-block-signature full-proof-blk (:pubkey-bytes v0) strict-opts))
+            "Backward-compat: verifier must also accept full :principal-proof carrying matching :signer-pk")
+        (is (false? (streamlet/verify-block-signature wrong-pk-blk (:pubkey-bytes v0) strict-opts))
+            "Mismatched :signer-pk in full :principal-proof must fail closed")))
+
+    (testing "6-node rolling restart lag-6 catchup: bundles >=6 compact ML-DSA-65 ancestors within 224 KiB budget (< 256 KiB SCTP)"
+      (let [;; Build a 6-epoch notarized chain (epochs 1..6) where ALL 6 validators voted with ML-DSA-65
+            built (reduce
+                   (fn [{:keys [parent-hash blocks notarized depths vote-proofs]} ep]
+                     (let [ldr (leader-for ep)
+                           pst {:node-pubkey (:pubkey-hex ldr)
+                                :head-hash parent-hash
+                                :mempool []
+                                :keypair {:public (:pubkey-bytes ldr) :private (:privkey-bytes ldr)}
+                                :mldsa65-keypair (:mldsa65-keypair ldr)}
+                           b (streamlet/propose-block pst ep)
+                           bh (streamlet/hash-block b)
+                           votes-map (into {}
+                                           (map (fn [v]
+                                                  (let [vst {:node-pubkey (:pubkey-hex v)
+                                                             :head-hash parent-hash
+                                                             :keypair {:public (:pubkey-bytes v) :private (:privkey-bytes v)}
+                                                             :mldsa65-keypair (:mldsa65-keypair v)
+                                                             :notarized-blocks notarized
+                                                             :blocks blocks
+                                                             :block-depths depths
+                                                             :voted-epochs #{}}
+                                                        vt (streamlet/cast-vote vst b)]
+                                                    [(:pubkey-hex v) (assoc vt :voter (:pubkey-hex v))])))
+                                           vals6)]
+                       {:parent-hash bh
+                        :blocks (assoc blocks bh b)
+                        :notarized (conj notarized bh)
+                        :depths (assoc depths bh ep)
+                        :vote-proofs (assoc vote-proofs bh votes-map)}))
+                   {:parent-hash "genesis"
+                    :blocks {}
+                    :notarized #{}
+                    :depths {"genesis" 0}
+                    :vote-proofs {}}
+                   (range 1 7))
+            ldr7 (leader-for 7)
+            ldr7-state (-> (sm/init-state [] (:pubkey-hex ldr7)
+                                          (merge config/default-config
+                                                 {:validators val-pks
+                                                  :validator-keys hex-vks
+                                                  :require-pqc-validator-qc? true}))
+                           (assoc :validators val-pks
+                                  :peers-map peers-map
+                                  :node-private-key (:privkey-bytes ldr7)
+                                  :keypair {:public (:pubkey-bytes ldr7) :private (:privkey-bytes ldr7)}
+                                  :mldsa65-keypair (:mldsa65-keypair ldr7)
+                                  :epoch 6
+                                  :head-hash (:parent-hash built)
+                                  :blocks (:blocks built)
+                                  :notarized-blocks (:notarized built)
+                                  :block-depths (:depths built)
+                                  :block-vote-proofs (:vote-proofs built)))
+            ;; Tick leader 7 -> proposes epoch 7 with bundled ancestors 6..1
+            tick-res (streamlet/handle-streamlet-event ldr7-state {:type :tick :now-ms 100000})
+            propose-cmd (first (filter #(= :send-propose (:type %)) (:commands tick-res)))
+            ancestors (:ancestors propose-cmd)
+            wire-bytes (fressian/count-bytes (fressian/encode-canonical propose-cmd))
+            ;; Lagging validator at epoch 1 (strict PQC mode, zero blocks yet) receives epoch 7 proposal + ancestors
+            lag-v (leader-for 2)
+            lag-state (-> (sm/init-state [] (:pubkey-hex lag-v)
+                                         (merge config/default-config
+                                                {:validators val-pks
+                                                 :validator-keys hex-vks
+                                                 :require-pqc-validator-qc? true}))
+                          (assoc :validators val-pks
+                                 :peers-map peers-map
+                                 :node-private-key (:privkey-bytes lag-v)
+                                 :keypair {:public (:pubkey-bytes lag-v) :private (:privkey-bytes lag-v)}
+                                 :mldsa65-keypair (:mldsa65-keypair lag-v)
+                                 :epoch 1))
+            catchup-res (streamlet/handle-streamlet-event
+                         lag-state
+                         {:type :receive-propose
+                          :sender (:pubkey-hex ldr7)
+                          :block (:block propose-cmd)
+                          :ancestors ancestors
+                          :now-ms 100000})
+            vote-cmd (first (filter #(= :send-vote (:type %)) (:commands catchup-res)))]
+        (is (= 229376 streamlet/default-max-propose-wire-bytes))
+        (is (= 229376 (:max-propose-wire-bytes config/default-config)))
+        (is (= 6 (count ancestors))
+            "All 6 compact ML-DSA-65 ancestors must fit within 224 KiB default-max-propose-wire-bytes")
+        (is (every? #(= 4 (count (:votes %))) ancestors)
+            "Each bundled ancestor must cap votes to quorum-threshold (4 of 6)")
+        (is (<= wire-bytes streamlet/default-max-propose-wire-bytes)
+            "Encoded :send-propose must stay <= 224 KiB default budget")
+        (is (< wire-bytes pqc/default-sctp-max-message-size)
+            "Encoded :send-propose must preserve headroom below 256 KiB SCTP max-message-size")
+        (is (= 7 (get-in catchup-res [:state :epoch]))
+            "Lagging validator at epoch 1 must catch up to epoch 7 via bundled ML-DSA-65 ancestors")
+        (is (some? vote-cmd)
+            "Lagging validator must cast a valid ML-DSA-65 vote after catching up")))
+
+    (testing "rebind-restored-state upgrades stale persisted 32768 wire budget to 229376 unless explicitly overridden"
+      (let [v0 (leader-for 0)
+            base-cfg {:node/id :node1
+                      :network :devnet
+                      :cluster {:nodes {:node1 {:pubkey (:pubkey-hex v0) :ip "127.0.0.1" :port 9001}}}}
+            ident {:node-id :node1
+                   :pubkey-hex (:pubkey-hex v0)
+                   :pubkey-bytes (:pubkey-bytes v0)
+                   :privkey-bytes (:privkey-bytes v0)
+                   :keypair {:public (:pubkey-bytes v0) :private (:privkey-bytes v0)}}
+            stale-snap {:config {:max-propose-wire-bytes 32768}
+                        :epoch 241624
+                        :validators [(:pubkey-hex v0)]}
+            rebound-upgraded (core-mesh/rebind-restored-state stale-snap base-cfg ident)
+            explicit-cfg (assoc-in base-cfg [:cluster :protocol :max-propose-wire-bytes] 32768)
+            rebound-explicit (core-mesh/rebind-restored-state stale-snap explicit-cfg ident)]
+        (is (= 229376 (get-in rebound-upgraded [:config :max-propose-wire-bytes]))
+            "Stale persisted 32768 budget must upgrade to 229376 on snapshot restore")
+        (is (= 32768 (get-in rebound-explicit [:config :max-propose-wire-bytes]))
+            "Explicit config override 32768 must still be respected")))))

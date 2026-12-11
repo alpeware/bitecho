@@ -149,29 +149,38 @@
 (defn verify-validator-principal-proof
   "Purely verifies an ML-DSA-65 `:principal-proof` attached to a Streamlet block or vote
    against the epoch `:validator-keys` descriptor `kdesc` under context `:vote`.
-   Supports both v1 `echp1...` validator IDs and rolling-upgrade v0 Ed25519 validator IDs
-   whose `kdesc` binds their authorized ML-DSA-65 public key."
+   Supports both compact validator proofs (omitting redundant 1,952 B `:signer-pk`, resolved from
+   `(:pk-bytes kdesc)`) and full proofs (carrying `:signer-pk`, verified for exact equality with
+   `(:pk-bytes kdesc)`), as well as both v1 `echp1...` and rolling-upgrade v0 Ed25519 validator IDs."
   [validator-id kdesc msg-bytes proof opts]
   (boolean
    (when (and (map? kdesc)
               (= :mldsa65 (:alg kdesc))
               (bytes? (:pk-bytes kdesc))
               (map? proof)
-              (= :mldsa65 (:signer-alg proof))
-              (bytes? (:signer-pk proof)))
-     (let [derived (principal/derive-principal-id :mldsa65 (:pk-bytes kdesc))
+              (= :mldsa65 (:signer-alg proof)))
+     (let [pk-bytes (:pk-bytes kdesc)
+           supplied-pk (:signer-pk proof)
+           pk-match? (if (some? supplied-pk)
+                       (and (bytes? supplied-pk)
+                            (= (bytes->hex pk-bytes) (bytes->hex supplied-pk)))
+                       true)
+           eff-proof (if (some? supplied-pk)
+                       proof
+                       (assoc proof :signer-pk pk-bytes))
+           derived (principal/derive-principal-id :mldsa65 pk-bytes)
            expected-pid (when (:ok? derived) (:principal-id derived))
            pinned-pid (:principal-id kdesc)
            vid-low (when (string? validator-id) (str/lower-case (str/trim validator-id)))
            dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))]
-       (and expected-pid
+       (and pk-match?
+            expected-pid
             (or (nil? pinned-pid) (= (str/lower-case (str pinned-pid)) expected-pid))
             (or (nil? vid-low)
                 (not (str/starts-with? vid-low "echp1"))
                 (= vid-low expected-pid))
-            (= (bytes->hex (:pk-bytes kdesc)) (bytes->hex (:signer-pk proof)))
             (true? (:ok? (principal/verify-principal-proof
-                          expected-pid msg-bytes proof dsa-prov
+                          expected-pid msg-bytes eff-proof dsa-prov
                           {:context :vote :allow-v0? false}))))))))
 
 (defn verify-block-signature
@@ -296,7 +305,7 @@
                    :context :vote}
                   msg-bytes)]
         (if (:ok? pres)
-          (cond-> (assoc entry :principal-proof (:proof pres))
+          (cond-> (assoc entry :principal-proof (dissoc (:proof pres) :signer-pk))
             (:principal-id dsa-kp) (assoc :principal-id (:principal-id dsa-kp)))
           entry))
       entry)))
@@ -727,8 +736,10 @@
   16)
 
 (def default-max-propose-wire-bytes
-  "Default maximum encoded wire byte budget (32 KiB) for a :send-propose command."
-  32768)
+  "Default maximum encoded wire byte budget (224 KiB) for a :send-propose command,
+   preserving 32 KiB headroom under the 256 KiB SCTP max-message-size ceiling while
+   fitting >= 12 compact ML-DSA-65 notarized ancestors."
+  229376)
 
 (defn protected-ancestor-chain-hashes
   "When state tracks :executed-finalized-blocks or :last-executed-finalized-epoch,
@@ -1253,8 +1264,14 @@
                             (let [vhex (extract-validator-hexes state)]
                               (quorum-threshold (total-node-count state vhex))))
                 vote-proofs (get-in state [:block-vote-proofs curr-hash] {})
-                bundled-entry (when (>= (count vote-proofs) threshold)
-                                {:block block :votes vote-proofs})
+                bundled-votes (when (>= (count vote-proofs) threshold)
+                                (->> vote-proofs
+                                     (sort-by (fn [[voter v]]
+                                                [(if (map? (:principal-proof v)) 0 1) (str voter)]))
+                                     (take threshold)
+                                     (into {})))
+                bundled-entry (when bundled-votes
+                                {:block block :votes bundled-votes})
                 next-acc (if bundled-entry (conj acc bundled-entry) acc)]
             (if (contains? visited p-hash)
               next-acc
