@@ -396,19 +396,32 @@
                                         :fingerprint (normalize-fingerprint (:fingerprint meta-m))})))
                    cert-data (or restored-cert (dtls/generate-cert))
                    fp (or (:fingerprint meta-m) (normalize-fingerprint (:fingerprint cert-data)))
-                   ice-creds (or (:ice-creds meta-m) (generate-random-ice-creds node-id fp))]
-               {:ok? true
-                :node-id node-id
-                :key-provider provider
-                :keystore-security-tier :encrypted-keystore-0600
-                :raw-pubkey-hex (kp/public-key provider)
-                :pubkey-hex spki-hex
-                :privkey-hex pkcs8-hex
-                :keypair kp-map
-                :fingerprint fp
-                :ice-creds ice-creds
-                :cert-data cert-data
-                :diagnostics (vec diagnostics)}))))
+                   ice-creds (or (:ice-creds meta-m) (generate-random-ice-creds node-id fp))
+                   mldsa-res (kp/open-keystore-mldsa65 opened)]
+               (if-not (:ok? mldsa-res)
+                 {:ok? false
+                  :error :keystore-unlock-failed
+                  :diagnostics (conj (vec diagnostics)
+                                     {:effect :diagnose
+                                      :reason :keystore-unlock-failed
+                                      :detail (:error mldsa-res)})}
+                 (cond-> {:ok? true
+                          :node-id node-id
+                          :key-provider provider
+                          :keystore-security-tier :encrypted-keystore-0600
+                          :raw-pubkey-hex (kp/public-key provider)
+                          :pubkey-hex spki-hex
+                          :privkey-hex pkcs8-hex
+                          :keypair kp-map
+                          :fingerprint fp
+                          :ice-creds ice-creds
+                          :cert-data cert-data
+                          :diagnostics (vec diagnostics)}
+                   (:present? mldsa-res)
+                   (assoc :principal-id (:principal-id mldsa-res)
+                          :sig-alg (:sig-alg mldsa-res)
+                          :mldsa65-pk-hex (:pk-hex mldsa-res)
+                          :mldsa65-privkey-bytes (:private-key mldsa-res))))))))
 
        ;; Case 2: Legacy node-identity.edn exists -> migrate if passphrase supplied, else loud advisory
        (.exists legacy-file)

@@ -2825,6 +2825,11 @@
                       :cert-data {:cert cert-pem
                                   :key key-pem
                                   :fingerprint fp}
+                      :live-mldsa65-atom (atom (when (:present? mldsa-res)
+                                                 {:principal-id (:principal-id mldsa-res)
+                                                  :sig-alg (:sig-alg mldsa-res)
+                                                  :mldsa65-pk-hex (:pk-hex mldsa-res)
+                                                  :mldsa65-privkey-bytes (:private-key mldsa-res)}))
                       :diagnostics (vec diagnostics)}
                (:present? mldsa-res)
                (assoc :principal-id (:principal-id mldsa-res)
@@ -2878,6 +2883,7 @@
                         :key-provider provider
                         :keystore-security-tier :encrypted-keystore-0600
                         :raw-pubkey-hex (kp/public-key provider)
+                        :live-mldsa65-atom (atom nil)
                         :diagnostics (conj (vec diagnostics)
                                            {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file}))))
              (let [provider (kp/make-memory-key-provider seed :legacy-file-0600)]
@@ -2885,6 +2891,7 @@
                       :key-provider provider
                       :keystore-security-tier :legacy-file-0600
                       :raw-pubkey-hex (kp/public-key provider)
+                      :live-mldsa65-atom (atom nil)
                       :diagnostics (conj (vec diagnostics)
                                          {:effect :diagnose
                                           :reason :legacy-plaintext-keystore-in-use
@@ -2924,6 +2931,7 @@
               :fingerprint fp
               :ice-creds ice-creds
               :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
+              :live-mldsa65-atom (atom nil)
               :diagnostics (vec diagnostics)})
            (let [data-to-save {:pubkey-hex pub-hex
                                :privkey-hex priv-hex
@@ -3249,6 +3257,11 @@
                                (or (:subnet-id st) "devnet.bitecho.org")
                                (:record rebuilt))
                       finish-resubmit! (fn [submitted?]
+                                         (when-let [la (:live-mldsa65-atom identity)]
+                                           (reset! la {:principal-id (:principal-id existing-mldsa)
+                                                       :sig-alg (:sig-alg existing-mldsa)
+                                                       :mldsa65-pk-hex (:pk-hex existing-mldsa)
+                                                       :mldsa65-privkey-bytes (:private-key existing-mldsa)}))
                                          (cb {:ok? true
                                               :state st
                                               :response {"ok" true
@@ -3306,6 +3319,11 @@
                                    (or (:subnet-id st') "devnet.bitecho.org")
                                    (:record bundle))
                           finish! (fn [submitted?]
+                                    (when-let [la (:live-mldsa65-atom identity)]
+                                      (reset! la {:principal-id (:principal-id verify-mldsa)
+                                                  :sig-alg (:sig-alg verify-mldsa)
+                                                  :mldsa65-pk-hex (:pk-hex verify-mldsa)
+                                                  :mldsa65-privkey-bytes (:private-key verify-mldsa)}))
                                     (emit-stderr-diagnose! {:reason :principal-rotated
                                                             :principal-id (:principal-id bundle)
                                                             :path enc-file})

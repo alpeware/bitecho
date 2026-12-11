@@ -512,9 +512,11 @@
   (if (:ok? conn-res)
     {"event" "ready"
      "connected" true
-     "transport" (if (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
-                   "http-relay"
-                   (name (or (:transport opts) :udp)))}
+     "transport" (name (or (:transport conn-res)
+                           (when (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
+                             :http-relay)
+                           (:transport opts)
+                           :udp))}
     {"event" "connection-failed"
      "connected" false
      "error" (:error conn-res)}))

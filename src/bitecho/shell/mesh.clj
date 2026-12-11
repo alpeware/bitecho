@@ -780,7 +780,8 @@
         has-existing-custody? (and custody-pk (contains? loaded-ledger custody-pk))
         merged-ledger (if (map? genesis-ledger)
                         (reduce-kv (fn [m pk acct]
-                                     (if (contains? m pk)
+                                     (if (or (contains? m pk)
+                                             (contains? m (sm/resolve-ledger-id loaded-state pk)))
                                        m
                                        (let [acct-rec (if (instance? bitecho.economy.account.AccountState acct)
                                                         acct
@@ -887,6 +888,7 @@
                          (seq effective-mesh-nodes) (assoc :mesh-nodes effective-mesh-nodes)
                          (seq effective-peers-map) (assoc :peers-map effective-peers-map)))]
     (-> rebound
+        sm/migrate-rotated-ledger-accounts
         streamlet/repair-corrupt-block-depths
         (streamlet/record-executed-root-depths
          (into (or (:executed-finalized-blocks rebound) #{})
@@ -2315,16 +2317,21 @@
 (defn build-validator-chain-state-snapshot
   "Pure helper. Builds and signs a :chain-state-snapshot from validator state."
   [st validator-identity pubkey nonce]
-  (let [acc (get (:ledger st) pubkey)
+  (let [auth-pk (sm/resolve-ledger-id st pubkey)
+        acc (or (get (:ledger st) auth-pk) (get (:ledger st) pubkey))
         balance (long (or (:balance acc) 0))
-        spendable (long (or (:spendable acc) (sm/spendable-balance st pubkey) balance))
+        spendable (long (or (:spendable acc) (sm/spendable-balance st auth-pk) balance))
         seq-num (long (or (:seq acc) 0))
         deps (vec (or (:deps acc) []))
         fin-epoch (long (or (:last-executed-finalized-epoch st) 0))
         matching-escrows (vec (sort-by :escrow-id
                                        (filter (fn [esc]
-                                                 (or (= (:payer esc) pubkey)
-                                                     (= (:receiver esc) pubkey)))
+                                                 (let [ep (sm/resolve-ledger-id st (:payer esc))
+                                                       er (sm/resolve-ledger-id st (:receiver esc))]
+                                                   (or (= ep auth-pk)
+                                                       (= er auth-pk)
+                                                       (= (:payer esc) pubkey)
+                                                       (= (:receiver esc) pubkey))))
                                                (vals (or (:escrows st) {})))))
         val-pub (or (:node-pubkey st)
                     (:pubkey-hex validator-identity)

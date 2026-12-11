@@ -132,6 +132,7 @@
             [bitecho.memento-lumen-wakeup-sim-test]
             [bitecho.murmur.core-test]
             [bitecho.node-bundle-test]
+            [bitecho.post-rotation-unified-test]
             [bitecho.rendezvous.core-test]
             [bitecho.shell.agent-sim-test]
             [bitecho.shell.browser-test]

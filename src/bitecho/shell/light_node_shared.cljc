@@ -24,6 +24,17 @@
   #?(:clj (instance? clojure.lang.IAtom x)
      :cljs (instance? cljs.core/Atom x)))
 
+(defn identity->pqc-cmd-opts
+  "Extracts transient ML-DSA-65 signing credentials from `identity` (including live
+   in-memory updates from `:live-mldsa65-atom` after `ctl rotate-principal`) without
+   persisting secrets into light-node state."
+  [identity]
+  (let [live (when-let [la (:live-mldsa65-atom identity)]
+               @la)]
+    (merge (select-keys identity [:mldsa65-pk-hex :mldsa65-privkey-bytes :principal-id])
+           (when (map? live)
+             (select-keys live [:mldsa65-pk-hex :mldsa65-privkey-bytes :principal-id])))))
+
 ;; =============================================================================
 ;; 1. Shared Envelope Routing (`route-net-envelope!`, `send-routed-envelopes!`)
 ;; =============================================================================
@@ -552,7 +563,9 @@
                                                                          (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb effective-map-with-now)))))
                                   run-handle!
                                   (fn [st-for-cmd]
-                                    (let [cmd-res (light-core/handle-command st-for-cmd effective-map-with-now (:privkey-bytes identity))]
+                                    (let [cmd-res (light-core/handle-command
+                                                   st-for-cmd effective-map-with-now (:privkey-bytes identity)
+                                                   (identity->pqc-cmd-opts identity))]
                                       (after-cmd! (if hydrated-from-cache?
                                                     (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))
                                                     cmd-res))))]
@@ -939,7 +952,9 @@
                                                                                   (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb cmd-map)))))
                                                       run-handle!
                                                       (fn [st-for-cmd]
-                                                        (let [cmd-res (light-core/handle-command st-for-cmd cmd-map (:privkey-bytes identity))]
+                                                        (let [cmd-res (light-core/handle-command
+                                                                       st-for-cmd cmd-map (:privkey-bytes identity)
+                                                                       (identity->pqc-cmd-opts identity))]
                                                           (after-cmd! (if hyd-read?
                                                                         (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))
                                                                         cmd-res))))]
@@ -1641,9 +1656,11 @@
                            (try-next! (rest rem-cands)
                                       (conj failed-nodes {:validator-id (:node-id node)
                                                           :error (or (:error res) "listener-disabled")})))))
-                      (let [fallback-url (when (or (:auto-relay-fallback? opts)
-                                                   (:relay-url bootstrap-descriptor)
-                                                   (get-in bootstrap-descriptor [:relay :url]))
+                      (let [bad-fp? (boolean (some #(= (:error %) "bad-fingerprint") failed-nodes))
+                            fallback-url (when (and (not bad-fp?)
+                                                    (or (:auto-relay-fallback? opts)
+                                                        (:relay-url bootstrap-descriptor)
+                                                        (get-in bootstrap-descriptor [:relay :url])))
                                            (or (:relay-url opts)
                                                (:relay-url bootstrap-descriptor)
                                                (get-in bootstrap-descriptor [:relay :url])
@@ -1651,7 +1668,7 @@
                         (if fallback-url
                           (connect-validators! identity bootstrap-descriptor (assoc opts :relay-url fallback-url) io on-done)
                           (on-done {:ok? false
-                                    :error (if (some #(= (:error %) "bad-fingerprint") failed-nodes)
+                                    :error (if bad-fp?
                                              "bad-fingerprint"
                                              "listener-disabled")
                                     :failed-nodes failed-nodes})))))]
@@ -2194,7 +2211,9 @@
                            run-handle!
                            (fn [_hydrated-state]
                              (let [prev-state @state-atom
-                                   res (light-core/handle-command prev-state enriched (:privkey-bytes identity))
+                                   res (light-core/handle-command
+                                        prev-state enriched (:privkey-bytes identity)
+                                        (identity->pqc-cmd-opts identity))
                                    _ (when (:state res) (reset! state-atom (:state res)))
                                    _ (when (and state-file (seq (:cache-effects res)) (:execute-cache-effects! io))
                                        ((:execute-cache-effects! io) state-file (:cache-effects res) state-atom))

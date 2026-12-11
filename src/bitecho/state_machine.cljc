@@ -73,7 +73,7 @@
   "Returns the canonical Fressian bytes of a receipt for signing/verification
    with :signature / \"signature\" omitted."
   [receipt]
-  (fressian/encode-canonical (dissoc receipt :signature "signature")))
+  (fressian/encode-canonical (dissoc receipt :signature "signature" :principal-proof "principal_proof")))
 
 (defn verify-receipt-sig?
   "Verifies that :signature on receipt is a valid Ed25519 signature over
@@ -94,15 +94,59 @@
         false))
     (catch #?(:clj Exception :cljs :default) _ false)))
 
+(defn- pqc-receipt-signing-bytes
+  "Canonical Fressian bytes for ML-DSA-65 `:principal-proof` verification on receipts/events,
+   matching `light-node.core/attach-event-principal-proof` byte-for-byte."
+  [receipt]
+  (fressian/encode-canonical
+   (into (sorted-map)
+         (fressian/strip-untrusted-crypto-tags
+          (dissoc receipt :sender :sender-pubkey-bytes :rng :signature "signature" :principal-proof "principal_proof")))))
+
 (defn- receipt-sig-valid-or-exempt?
-  "Returns true if the receipt signature is valid for expected-pubkey,
-   or if unsigned receipts are permitted by state config / gossip-burn exemption."
+  "Returns true if the receipt signature (or ML-DSA-65 `:principal-proof`) is valid for
+   `expected-pubkey`, or if unsigned receipts are permitted by state config / gossip-burn exemption.
+   Enforces `principal/check-dual-identity-write` for value-moving receipts so retired Ed25519 keys
+   cannot drain migrated `echp1...` balances via `:settle-intent`, `:lock-intent`, `:bounty-create`,
+   `:bounty-settle`, or non-gossip `:burn`.
+   For rotated `echp1...` principals, unsigned non-`gossip-burn` receipts are NEVER exempt.
+   Documented Window 1 -> Window 2 transition residuals:
+   - `gossip-burn:` (`:type :burn` with `gossip-burn:` prefix): transport-layer signaling burn.
+   - `:register-home-set`: zero-value rendezvous candidate advertisement keyed by Ed25519 peer ID."
   [state receipt expected-pubkey]
   (let [sig (or (:signature receipt) (get receipt "signature"))
+        pproof (or (:principal-proof receipt) (get receipt "principal_proof"))
+        gossip-burn? (and (= (:type receipt) :burn)
+                          (string/starts-with? (str (:receipt-id receipt)) "gossip-burn:"))
+        non-debiting-rendezvous? (= (:type receipt) :register-home-set)
+        rot-reg (:rotation-registry state)
+        pk-str (when expected-pubkey
+                 (if (string? expected-pubkey) expected-pubkey (basalt/bytes->hex expected-pubkey)))
+        v1-principal? (and (string? pk-str) (string/starts-with? pk-str "echp1"))
+        retired? (boolean (and (not gossip-burn?)
+                               (not non-debiting-rendezvous?)
+                               rot-reg
+                               (string? pk-str)
+                               (not (:ok? (principal/check-dual-identity-write rot-reg pk-str)))))
         exempt? (or (true? (:allow-unsigned-legacy-receipts? state))
-                    (string/starts-with? (str (:receipt-id receipt)) "gossip-burn:")
-                    (and (not (true? (:require-signed-receipts? state))) (nil? sig)))]
+                    gossip-burn?
+                    (and (not v1-principal?)
+                         (not (true? (:require-signed-receipts? state)))
+                         (nil? sig)
+                         (nil? pproof)))]
     (cond
+      retired? false
+      (and v1-principal? (not gossip-burn?))
+      (if (map? pproof)
+        (let [dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
+              ver (principal/verify-principal-proof pk-str (pqc-receipt-signing-bytes receipt) pproof dsa-prov
+                                                    {:context :tx :allow-v0? false})]
+          (true? (:ok? ver)))
+        false)
+      (map? pproof) (let [dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
+                          ver (principal/verify-principal-proof pk-str (pqc-receipt-signing-bytes receipt) pproof dsa-prov
+                                                                {:context :tx :allow-v0? false})]
+                      (true? (:ok? ver)))
       (and (nil? sig) exempt?) true
       (nil? sig) false
       :else (verify-receipt-sig? receipt expected-pubkey))))
@@ -293,8 +337,70 @@
             (assoc-in [:config :validator-keys] merged)))
       state)))
 
+(defn resolve-ledger-id
+  "Resolves `id` through `(:rotation-registry state)` to its sole authoritative
+   principal ID ONLY when `id` has an active rotation binding; otherwise returns
+   `id` unchanged (preserving 88-char DER vs 64-char hex ledger key format)."
+  [state id]
+  (let [reg (:rotation-registry state)
+        prev->new (:prev->new reg)]
+    (if (and (string? id) (seq prev->new))
+      (let [norm (principal/normalize-id id {:allow-v0? true})
+            start-id (if (:ok? norm) (:principal-id norm) id)]
+        (if (contains? prev->new start-id)
+          (principal/resolve-authoritative-id reg start-id)
+          id))
+      id)))
+
+(defn migrate-rotated-ledger-accounts
+  "Pure, idempotent ledger migration folding every rotated `prev-id` entry in
+   `(:ledger state)` into its sole authoritative `v1-id` from `(:rotation-registry state)`.
+   Preserves 7-bucket INV-C1 supply conservation (Δ = 0):
+     balance = sum, seq = max, deps = winning seq's deps, dissoc prev-id."
+  [state]
+  (let [reg (:rotation-registry state)
+        prev->new (:prev->new reg)
+        ledger (:ledger state)]
+    (if (and (map? ledger) (seq prev->new))
+      (let [migrated
+            (reduce-kv
+             (fn [acc id acct-raw]
+               (let [auth-id (resolve-ledger-id state id)]
+                 (if (= auth-id id)
+                   acc
+                   (let [prev-acct (if (record? acct-raw) acct-raw (account/map->AccountState acct-raw))
+                         cur-raw (get acc auth-id)
+                         cur-acct (when cur-raw
+                                    (if (record? cur-raw) cur-raw (account/map->AccountState cur-raw)))
+                         merged (if cur-acct
+                                  (let [prev-seq (long (or (:seq prev-acct) 0))
+                                        cur-seq (long (or (:seq cur-acct) 0))
+                                        prev-deps (vec (or (:deps prev-acct) []))
+                                        cur-deps (vec (or (:deps cur-acct) []))
+                                        win-deps (cond
+                                                   (> prev-seq cur-seq) prev-deps
+                                                   (> cur-seq prev-seq) cur-deps
+                                                   (seq cur-deps) cur-deps
+                                                   :else prev-deps)]
+                                    (account/map->AccountState
+                                     {:balance (+ (long (or (:balance cur-acct) 0))
+                                                  (long (or (:balance prev-acct) 0)))
+                                      :seq (max cur-seq prev-seq)
+                                      :deps win-deps}))
+                                  prev-acct)]
+                     (-> acc
+                         (dissoc id)
+                         (assoc auth-id merged))))))
+             ledger
+             ledger)]
+        (if (= migrated ledger)
+          state
+          (assoc state :ledger migrated)))
+      state)))
+
 (defn apply-principal-rotation
-  "Pure transition applying a §2.4 rotation-continuity record into `(:rotation-registry state)`.
+  "Pure transition applying a §2.4 rotation-continuity record into `(:rotation-registry state)`
+   and atomically migrating any ledger balance from `prev-id` into `new-id` (INV-C1 Δ=0).
    Once bound, the retired v0/prior ID is rejected on writes by `account/validate-transfer`.
    On failure, increments `[:diagnostics :principal-rotation-rejected]` and guarantees a
    non-nil counted `:diagnose` command map (Axiom Wave 1D L3)."
@@ -310,11 +416,14 @@
          (assoc res
                 :diagnose diag
                 :state (update-in state [:diagnostics :principal-rotation-rejected] (fnil inc 0))))
-       {:ok? true
-        :prev-principal-id (:prev-principal-id res)
-        :new-principal-id (:new-principal-id res)
-        :epoch (:epoch res)
-        :state (assoc state :rotation-registry (:registry res))}))))
+       (let [next-state (-> state
+                            (assoc :rotation-registry (:registry res))
+                            (migrate-rotated-ledger-accounts))]
+         {:ok? true
+          :prev-principal-id (:prev-principal-id res)
+          :new-principal-id (:new-principal-id res)
+          :epoch (:epoch res)
+          :state next-state})))))
 
 (defn foreign-network-replay?
   "Returns true if `item` (an event, message, payload map, or Transfer) carries an explicit
@@ -368,31 +477,34 @@
 (defn spendable-balance
   "Computes spendable balance for pubkey in consensus mode by subtracting unfinalized pending debits."
   [state pubkey]
-  (let [pk (if (string? pubkey) pubkey (when pubkey (basalt/bytes->hex pubkey)))
-        auth-bal (long (or (get-in state [:ledger pk :balance]) 0))
+  (let [raw-pk (if (string? pubkey) pubkey (when pubkey (basalt/bytes->hex pubkey)))
+        pk (resolve-ledger-id state raw-pk)
+        auth-bal (long (or (get-in state [:ledger pk :balance])
+                           (when (not= pk raw-pk) (get-in state [:ledger raw-pk :balance]))
+                           0))
         pending (or (:pending-receipts state) [])
         burn-debit (reduce (fn [acc r]
-                             (if (and (= (:type r) :burn) (= (:sender r) pk))
+                             (if (and (= (:type r) :burn) (= (resolve-ledger-id state (:sender r)) pk))
                                (+ acc (long (or (:amount r) 0)))
                                acc))
                            0 pending)
         transfer-debit (reduce (fn [acc r]
-                                 (if (and (= (:type r) :transfer) (= (:sender r) pk))
+                                 (if (and (= (:type r) :transfer) (= (resolve-ledger-id state (:sender r)) pk))
                                    (+ acc (long (or (:amount r) 0)))
                                    acc))
                                0 pending)
         intent-debit (reduce (fn [acc r]
-                               (if (and (= (:type r) :settle-intent) (= (:payer r) pk))
+                               (if (and (= (:type r) :settle-intent) (= (resolve-ledger-id state (:payer r)) pk))
                                  (+ acc (long (or (:amount r) 0)))
                                  acc))
                              0 pending)
         lock-debit (reduce (fn [acc r]
-                             (if (and (= (:type r) :lock-intent) (= (:payer r) pk))
+                             (if (and (= (:type r) :lock-intent) (= (resolve-ledger-id state (:payer r)) pk))
                                (+ acc (long (or (:amount r) 0)) (long (or (:burn-amount r) 0)))
                                acc))
                            0 pending)
         voucher-tuples (reduce (fn [acc v]
-                                 (let [c (let [c' (:callee v)] (if (string? c') c' (when c' (basalt/bytes->hex c'))))]
+                                 (let [c (resolve-ledger-id state (let [c' (:callee v)] (if (string? c') c' (when c' (basalt/bytes->hex c')))))]
                                    (if (= c pk)
                                      (let [caller (or (:caller v) (when-let [hn (:home-node v)] (rendezvous/normalize-home-node hn)) (:sender v))
                                            s-id (or (:session-id v) (:session_id v) (:offer-hash v) (:epoch v))
@@ -1774,6 +1886,8 @@
               (fressian/strip-untrusted-crypto-tags edn-val)))
           (catch #?(:clj Exception :cljs :default) _ nil)))))
 
+(declare apply-transfer-payload-to-ledger projected-ledger)
+
 (defn- handle-receive-gossip
   "Handles an incoming Murmur gossip message.
    Validates Sieve signature and burn-amount before accepting into the cache.
@@ -1800,7 +1914,14 @@
         expired-gossip? (and (some? msg-id)
                              (contains? (or (:expired-gossip-ids state) #{}) msg-id))
         valid-signature? (when (and (not replay?) (not expired-gossip?) valid-burn? message)
-                           (sieve/validate-message message))]
+                           (sieve/validate-message message))
+        invalid-transfer-gossip? (boolean
+                                  (and (some? inner-transfer)
+                                       valid-signature?
+                                       (nil? (apply-transfer-payload-to-ledger
+                                              (projected-ledger state)
+                                              payload
+                                              (transfer-validation-opts state)))))]
     (if replay?
       {:state (update-in state [:diagnostics :network-replay-rejected] (fnil inc 0))
        :commands [{:type :diagnose
@@ -1810,68 +1931,76 @@
       (if expired-gossip?
         {:state (update-in state [:diagnostics :expired-gossip-dropped] (fnil inc 0))
          :commands []}
-        (if (and (some? msg-id) valid-burn? valid-signature?)
-          (let [non-self-peers (exclude-self-peers state (basalt/extract-peers (:basalt-view state)))
-                hop-sender-hex (peer-pubkey-hex (:sender event))
-                non-sender-peers (if hop-sender-hex
-                                   (filterv #(not= (peer-pubkey-hex %) hop-sender-hex) non-self-peers)
-                                   non-self-peers)
-                extracted-peers non-sender-peers
-                gossip-result (murmur/receive-gossip (:murmur-cache state) message rng extracted-peers murmur-k murmur-max-cache-size)
-                new-message? (some? (:message gossip-result))
-                sender (when-let [s (:sender message)] (if (string? s) s (basalt/bytes->hex s)))
-                node-pk (when-let [np (:node-pubkey state)] (if (string? np) np (basalt/bytes->hex np)))
-                current-epoch (or (:epoch state) 0)]
-            (if (or (not econ-enabled?) (zero? (long (or burn-amt 0))))
-              (record-accepted-gossip state message gossip-result new-message? current-epoch)
-              (if (consensus-mode? state)
-                (if new-message?
-                  (let [burn-rid (str "gossip-burn:" msg-id)
-                        already-burned? (or (contains? (or (:known-receipt-ids state) #{}) burn-rid)
-                                            (contains? (or (:executed-receipt-ids state) #{}) burn-rid))]
-                    (if already-burned?
-                      (record-accepted-gossip state message gossip-result new-message? current-epoch)
-                      (if (and (not= sender node-pk) sender)
-                        (if (and (get-in state [:ledger sender])
-                                 (>= (spendable-balance state sender) burn-amt))
+        (if invalid-transfer-gossip?
+          {:state (update-in state [:diagnostics :invalid-transfer-gossip-rejected] (fnil inc 0))
+           :commands [{:type :diagnose
+                       :effect :diagnose
+                       :reason :invalid-transfer-gossip-rejected
+                       :message-id msg-id}]}
+          (if (and (some? msg-id) valid-burn? valid-signature?)
+            (let [non-self-peers (exclude-self-peers state (basalt/extract-peers (:basalt-view state)))
+                  hop-sender-hex (peer-pubkey-hex (:sender event))
+                  non-sender-peers (if hop-sender-hex
+                                     (filterv #(not= (peer-pubkey-hex %) hop-sender-hex) non-self-peers)
+                                     non-self-peers)
+                  extracted-peers non-sender-peers
+                  gossip-result (murmur/receive-gossip (:murmur-cache state) message rng extracted-peers murmur-k murmur-max-cache-size)
+                  new-message? (some? (:message gossip-result))
+                  raw-sender (when-let [s (:sender message)] (if (string? s) s (basalt/bytes->hex s)))
+                  sender (resolve-ledger-id state raw-sender)
+                  node-pk (when-let [np (:node-pubkey state)] (if (string? np) np (basalt/bytes->hex np)))
+                  node-auth-pk (resolve-ledger-id state node-pk)
+                  current-epoch (or (:epoch state) 0)]
+              (if (or (not econ-enabled?) (zero? (long (or burn-amt 0))))
+                (record-accepted-gossip state message gossip-result new-message? current-epoch)
+                (if (consensus-mode? state)
+                  (if new-message?
+                    (let [burn-rid (str "gossip-burn:" msg-id)
+                          already-burned? (or (contains? (or (:known-receipt-ids state) #{}) burn-rid)
+                                              (contains? (or (:executed-receipt-ids state) #{}) burn-rid))]
+                      (if already-burned?
+                        (record-accepted-gossip state message gossip-result new-message? current-epoch)
+                        (if (and (not= sender node-auth-pk) sender)
+                          (if (and (get-in state [:ledger sender])
+                                   (>= (spendable-balance state sender) burn-amt))
+                            (let [staged (stage-receipt state {:receipt-id burn-rid
+                                                               :type :burn
+                                                               :sender sender
+                                                               :amount burn-amt})]
+                              (if (:ok? staged)
+                                (record-accepted-gossip (:state staged) message gossip-result new-message? current-epoch)
+                                {:state state :commands []}))
+                            {:state state :commands []})
                           (let [staged (stage-receipt state {:receipt-id burn-rid
                                                              :type :burn
                                                              :sender sender
                                                              :amount burn-amt})]
                             (if (:ok? staged)
                               (record-accepted-gossip (:state staged) message gossip-result new-message? current-epoch)
-                              {:state state :commands []}))
-                          {:state state :commands []})
-                        (let [staged (stage-receipt state {:receipt-id burn-rid
-                                                           :type :burn
-                                                           :sender sender
-                                                           :amount burn-amt})]
-                          (if (:ok? staged)
-                            (record-accepted-gossip (:state staged) message gossip-result new-message? current-epoch)
-                            {:state state :commands []})))))
-                  (record-accepted-gossip state message gossip-result new-message? current-epoch))
-              ;; Standalone non-consensus mode
-                (let [burn-rid (str "gossip-burn:" msg-id)
-                      already-burned? (or (contains? (or (:known-receipt-ids state) #{}) burn-rid)
-                                          (contains? (or (:executed-receipt-ids state) #{}) burn-rid))
-                      burn-deduction (when (and new-message? (not already-burned?) (not= sender node-pk) sender)
-                                       (burn/deduct-signaling-burn (:ledger state) sender burn-amt))]
-                  (if (and new-message? (not already-burned?) (not= sender node-pk) (nil? burn-deduction))
-                    {:state state :commands []}
-                    (let [state-with-burn (if (and burn-deduction (not already-burned?))
-                                            (let [[next-known next-known-ord] (fifo-track (:known-receipt-ids state)
-                                                                                          (:known-receipt-order state)
-                                                                                          burn-rid
-                                                                                          (long (or (get-in state [:config :max-tracked-receipts]) 10000)))]
-                                              (-> state
-                                                  (assoc :ledger (:ledger burn-deduction))
-                                                  (assoc :known-receipt-ids next-known
-                                                         :known-receipt-order next-known-ord)
-                                                  (assoc-in [:receipt-epochs burn-rid] (long (or current-epoch 0)))
-                                                  (update-in [:epoch-burns current-epoch] (fnil + 0) burn-amt)))
-                                            state)]
-                      (record-accepted-gossip state-with-burn message gossip-result new-message? current-epoch)))))))
-          {:state state :commands []})))))
+                              {:state state :commands []})))))
+                    (record-accepted-gossip state message gossip-result new-message? current-epoch))
+                ;; Standalone non-consensus mode
+                  (let [burn-rid (str "gossip-burn:" msg-id)
+                        already-burned? (or (contains? (or (:known-receipt-ids state) #{}) burn-rid)
+                                            (contains? (or (:executed-receipt-ids state) #{}) burn-rid))
+                        burn-deduction (when (and new-message? (not already-burned?) (not= sender node-auth-pk) sender)
+                                         (burn/deduct-signaling-burn (:ledger state) sender burn-amt))]
+                    (if (and new-message? (not already-burned?) (not= sender node-auth-pk) (nil? burn-deduction))
+                      {:state state :commands []}
+                      (let [state-with-burn (if (and burn-deduction (not already-burned?))
+                                              (let [[next-known next-known-ord] (fifo-track (:known-receipt-ids state)
+                                                                                            (:known-receipt-order state)
+                                                                                            burn-rid
+                                                                                            (long (or (get-in state [:config :max-tracked-receipts]) 10000)))]
+                                                (-> state
+                                                    (assoc :ledger (:ledger burn-deduction))
+                                                    (assoc :known-receipt-ids next-known
+                                                           :known-receipt-order next-known-ord)
+                                                    (assoc-in [:receipt-epochs burn-rid] (long (or current-epoch 0)))
+                                                    (update-in [:epoch-burns current-epoch] (fnil + 0) burn-amt)))
+                                              state)]
+                        (record-accepted-gossip state-with-burn message gossip-result new-message? current-epoch)))))))
+            {:state state :commands []}))))))
 
 (defn- transition-to-ready
   "Transitions node to Ready for message-id and emits signed :send-contagion-ready."
@@ -1956,10 +2085,20 @@
                transfer-map (assoc transfer-map :signature sig)
                transfer (account/map->Transfer transfer-map)
                sender (:sender transfer)
-               sender-state (get ledger sender)]
+               sender-state (get ledger sender)
+               rot-reg (when (map? opts) (:rotation-registry opts))
+               prev->new (:prev->new rot-reg)
+               raw-receiver (:receiver transfer)
+               receiver (if (and (seq prev->new) (string? raw-receiver))
+                          (let [norm (principal/normalize-id raw-receiver {:allow-v0? true})
+                                start-id (if (:ok? norm) (:principal-id norm) raw-receiver)]
+                            (if (contains? prev->new start-id)
+                              (principal/resolve-authoritative-id rot-reg start-id)
+                              raw-receiver))
+                          raw-receiver)]
            (if (and sender-state (account/validate-transfer sender-state transfer opts))
-             (let [ledger-with-receiver (if (and (:receiver transfer) (not (contains? ledger (:receiver transfer))))
-                                          (assoc ledger (:receiver transfer) (account/map->AccountState {:balance 0 :seq 0 :deps []}))
+             (let [ledger-with-receiver (if (and receiver (not (contains? ledger receiver)))
+                                          (assoc ledger receiver (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                                           ledger)]
                (account/apply-transfer ledger-with-receiver transfer opts))
              nil))
@@ -1987,7 +2126,7 @@
          :burn
          (let [sender (:sender r)
                amt (:amount r)
-               sender-hex (when sender (if (string? sender) sender (basalt/bytes->hex sender)))]
+               sender-hex (resolve-ledger-id state (when sender (if (string? sender) sender (basalt/bytes->hex sender))))]
            (if-let [res (when (and sender-hex amt) (burn/deduct-signaling-burn ledger sender-hex amt))]
              (:ledger res)
              ledger))
@@ -1996,8 +2135,8 @@
          (let [payer (:payer r)
                receiver (:receiver r)
                amount (:amount r)
-               payer-hex (when payer (if (string? payer) payer (basalt/bytes->hex payer)))
-               receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))
+               payer-hex (resolve-ledger-id state (when payer (if (string? payer) payer (basalt/bytes->hex payer))))
+               receiver-hex (resolve-ledger-id state (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver))))
                payer-acct (when payer-hex (get ledger payer-hex))
                payer-bal (or (:balance payer-acct) 0)]
            (if (and payer-hex receiver-hex (integer? amount) (pos? amount) payer-acct (>= payer-bal amount))
@@ -2025,7 +2164,7 @@
                amount (long (or (:amount r) 0))
                burn-amt (long (or (:burn-amount r) 0))
                total-deduct (+ amount burn-amt)
-               payer-hex (when payer (if (string? payer) payer (basalt/bytes->hex payer)))
+               payer-hex (resolve-ledger-id state (when payer (if (string? payer) payer (basalt/bytes->hex payer))))
                payer-acct (when payer-hex (get ledger payer-hex))
                payer-bal (or (:balance payer-acct) 0)]
            (if (and payer-hex (pos? total-deduct) payer-acct (>= payer-bal total-deduct))
@@ -2311,7 +2450,7 @@
                                        :burn
                                        (let [sender (:sender r)
                                              amt (:amount r)
-                                             sender-hex (when sender (if (string? sender) sender (basalt/bytes->hex sender)))]
+                                             sender-hex (resolve-ledger-id s (when sender (if (string? sender) sender (basalt/bytes->hex sender))))]
                                          (if-let [res (when (and sender-hex amt) (burn/deduct-signaling-burn (:ledger s) sender-hex amt))]
                                            (-> s
                                                (assoc :ledger (:ledger res))
@@ -2329,7 +2468,7 @@
                                        :bounty-create
                                        (let [bounty-id (:bounty-id r)
                                              m-pub (or (:maintainer-pubkey r) (:payer r))
-                                             m-pub-hex (when m-pub (if (string? m-pub) m-pub (basalt/bytes->hex m-pub)))
+                                             m-pub-hex (resolve-ledger-id s (when m-pub (if (string? m-pub) m-pub (basalt/bytes->hex m-pub))))
                                              gross (long (or (:gross-amount r) (:amount r) 0))
                                              m-acct (when m-pub-hex (get-in s [:ledger m-pub-hex]))
                                              m-bal (long (or (:balance m-acct) 0))
@@ -2369,12 +2508,14 @@
                                              m-pub (:maintainer-pubkey r)
                                              m-pub-hex (when m-pub (if (string? m-pub) m-pub (basalt/bytes->hex m-pub)))
                                              builder (:builder-pubkey r)
-                                             builder-hex (when builder (if (string? builder) builder (basalt/bytes->hex builder)))
+                                             builder-hex (resolve-ledger-id s (when builder (if (string? builder) builder (basalt/bytes->hex builder))))
                                              auditor (:auditor-pubkey r)
-                                             auditor-hex (when auditor (if (string? auditor) auditor (basalt/bytes->hex auditor)))]
+                                             auditor-hex (resolve-ledger-id s (when auditor (if (string? auditor) auditor (basalt/bytes->hex auditor))))]
                                          (if (and b-escrow (= :locked (:status b-escrow))
                                                   builder-hex auditor-hex
-                                                  (or (nil? m-pub-hex) (= m-pub-hex (:maintainer-pubkey b-escrow))))
+                                                  (or (nil? m-pub-hex)
+                                                      (= (resolve-ledger-id s m-pub-hex)
+                                                         (resolve-ledger-id s (:maintainer-pubkey b-escrow)))))
                                            (let [b-net (long (or (:builder-net b-escrow) 0))
                                                  a-net (long (or (:auditor-net b-escrow) 0))
                                                  proto-take (long (or (:protocol-take b-escrow) 0))
@@ -2404,7 +2545,7 @@
                                              receiver (:receiver r)
                                              amount (:amount r)
                                              payer-hex (when payer (if (string? payer) payer (basalt/bytes->hex payer)))
-                                             receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))
+                                             receiver-hex (resolve-ledger-id s (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver))))
                                              payer-acct (when payer-hex (get-in s [:ledger payer-hex]))
                                              payer-bal (or (:balance payer-acct) 0)]
                                          (if (and payer-hex receiver-hex (integer? amount) (pos? amount) payer-acct (>= payer-bal amount))
@@ -2507,14 +2648,17 @@
                                                  puzzle-res (when (and p-hash eff-puzzle-src (some? norm-solution) (<= closing-ep expires-epoch))
                                                               (puzzle/eval-puzzle eff-puzzle-src norm-solution env-ctx))
                                                  puzzle-auth? (boolean (and puzzle-res (:valid? puzzle-res)))
+                                                 payer-id (resolve-ledger-id s payer)
+                                                 receiver-id (resolve-ledger-id s receiver)
+                                                 sender-id (resolve-ledger-id s sender-hex)
                                                  payer-sig-valid? (and (not custom-puzzle?)
-                                                                       (or (= sender-hex payer)
+                                                                       (or (= sender-id payer-id)
                                                                            (and (string? payer-sig)
                                                                                 (escrow/verify-escrow-release-sig payer escrow-id d-hash payer-sig))))
                                                  preimage-sig-valid? (and (not custom-puzzle?)
                                                                           (string? preimage)
                                                                           (<= closing-ep expires-epoch)
-                                                                          (or (nil? sender-hex) (= sender-hex receiver) (= sender-hex payer)))
+                                                                          (or (nil? sender-hex) (= sender-id receiver-id) (= sender-id payer-id)))
                                                  payer-auth? (and payer-sig-valid?
                                                                   (not puzzle-auth?)
                                                                   (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :payer-authorized} env-ctx)))
@@ -2553,7 +2697,8 @@
                                                            (update-in [:epoch-settlement-takes closing-ep] (fnil + 0) total-take)))))
                                                  (let [take-amt (escrow/calculate-escrow-settlement-take amount configured-bps)
                                                        net-amt (- amount take-amt)
-                                                       receiver-acct (get-in s [:ledger receiver]
+                                                       receiver-id (resolve-ledger-id s receiver)
+                                                       receiver-acct (get-in s [:ledger receiver-id]
                                                                              (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                                                        new-receiver (assoc receiver-acct :balance (+ (or (:balance receiver-acct) 0) net-amt))
                                                        updated-escrow (assoc escrow
@@ -2567,7 +2712,7 @@
                                                                                                        escrow-id
                                                                                                        max-tracked)]
                                                    (-> s
-                                                       (assoc-in [:ledger receiver] new-receiver)
+                                                       (assoc-in [:ledger receiver-id] new-receiver)
                                                        (assoc-in [:escrows escrow-id] updated-escrow)
                                                        (assoc :settled-escrow-ids next-settled-ids
                                                               :settled-escrow-order next-settled-ord)
@@ -2592,13 +2737,17 @@
                                            (if (and escrow (= :locked (:status escrow)))
                                              (let [payer (:payer escrow)
                                                    receiver (:receiver escrow)
+                                                   payer-id (resolve-ledger-id s payer)
+                                                   receiver-id (resolve-ledger-id s receiver)
+                                                   sender-id (resolve-ledger-id s sender-hex)
                                                    expires-epoch (long (or (:expires-epoch escrow) 0))
                                                    amount (long (:amount escrow))
                                                    timeout? (and (> closing-ep expires-epoch)
-                                                                 (or (nil? sender-hex) (contains? #{payer receiver} sender-hex)))
-                                                   receiver-voluntary? (= sender-hex receiver)]
+                                                                 (or (nil? sender-hex) (contains? #{payer-id receiver-id} sender-id)))
+                                                   receiver-voluntary? (and (some? sender-hex) (= sender-id receiver-id))]
                                                (if (or timeout? receiver-voluntary?)
-                                                 (let [payer-acct (get-in s [:ledger payer]
+                                                 (let [payer-id (resolve-ledger-id s payer)
+                                                       payer-acct (get-in s [:ledger payer-id]
                                                                           (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                                                        new-payer (assoc payer-acct :balance (+ (or (:balance payer-acct) 0) amount))
                                                        updated-escrow (assoc escrow
@@ -2611,7 +2760,7 @@
                                                                                                        escrow-id
                                                                                                        max-tracked)]
                                                    (-> s
-                                                       (assoc-in [:ledger payer] new-payer)
+                                                       (assoc-in [:ledger payer-id] new-payer)
                                                        (assoc-in [:escrows escrow-id] updated-escrow)
                                                        (assoc :settled-escrow-ids next-settled-ids
                                                               :settled-escrow-order next-settled-ord)))
@@ -3114,7 +3263,9 @@
     (if (consensus-mode? state)
       (let [transfer (when (and (not replay?) transfer-map) (account/map->Transfer transfer-map))
             sender (when transfer (:sender transfer))
-            sender-authorized? (or (nil? event-sender) (= sender event-sender))
+            sender-authorized? (or (nil? event-sender)
+                                   (= sender event-sender)
+                                   (= sender (resolve-ledger-id state event-sender)))
             proj-ledger (projected-ledger state)
             sender-state (when (and sender proj-ledger) (get proj-ledger sender))
             valid-transfer? (and transfer
@@ -3631,6 +3782,38 @@
          compacted)]
     {:state final-state :commands gossip-cmds}))
 
+(defn- payer-write-authorized?
+  "Enforces BIP-032 §2.4 single-authoritative-account write semantics on non-transfer
+   ledger-debiting events (`:settle-intent`, `:lock-intent`).
+   - Rejects any retired `prev-id` in `(:rotation-registry state)`.
+   - When `payer-hex` is a rotated v1 Principal ID (`echp1...`), requires a valid
+     ML-DSA-65 `:principal-proof` over the canonical unsigned event bytes (`:context :tx`)
+     and verifies `sender-hex` (if present) resolves to `payer-hex`.
+   - For unrotated Ed25519 accounts, preserves `(or (nil? sender-hex) (= payer-hex sender-hex))`."
+  [state event payer-hex sender-hex]
+  (let [rot-reg (:rotation-registry state)
+        retired? (boolean (and rot-reg
+                               (string? payer-hex)
+                               (not (:ok? (principal/check-dual-identity-write rot-reg payer-hex)))))
+        v1-payer? (and (string? payer-hex) (string/starts-with? payer-hex "echp1"))]
+    (cond
+      retired? false
+      v1-payer? (let [pproof (or (:principal-proof event) (get event "principal_proof"))
+                      sender-matches? (or (nil? sender-hex)
+                                          (= payer-hex sender-hex)
+                                          (= payer-hex (resolve-ledger-id state sender-hex)))]
+                  (if (and sender-matches? (map? pproof))
+                    (let [unsigned-ev (into (sorted-map)
+                                            (fressian/strip-untrusted-crypto-tags
+                                             (dissoc event :sender :sender-pubkey-bytes :rng :signature :principal-proof "principal_proof")))
+                          ev-bytes (fressian/encode-canonical unsigned-ev)
+                          dsa-prov (or (:dsa-provider state) (pqc/default-mldsa65-provider))
+                          ver (principal/verify-principal-proof payer-hex ev-bytes pproof dsa-prov
+                                                                {:context :tx :allow-v0? false})]
+                      (true? (:ok? ver)))
+                    false))
+      :else (or (nil? sender-hex) (= payer-hex sender-hex)))))
+
 (defn- handle-settle-intent
   "Handles an internal or external request to settle a payment intent with protocol take.
    Accepts {:type :settle-intent :payer payer :receiver receiver :amount amount}.
@@ -3644,9 +3827,17 @@
         event-sender (:sender event)
         sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
         payer-hex (when payer (if (string? payer) payer (basalt/bytes->hex payer)))
-        receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))]
-    (if-not (or (nil? sender-hex) (= payer-hex sender-hex))
-      {:state state :commands []}
+        raw-receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))
+        receiver-hex (resolve-ledger-id state raw-receiver-hex)]
+    (if-not (payer-write-authorized? state event payer-hex sender-hex)
+      (let [rot-reg (:rotation-registry state)
+            pqc-or-retired? (or (and (string? payer-hex) (string/starts-with? payer-hex "echp1"))
+                                (boolean (and rot-reg (string? payer-hex)
+                                              (not (:ok? (principal/check-dual-identity-write rot-reg payer-hex))))))]
+        (if pqc-or-retired?
+          {:state (update-in state [:diagnostics :retired-principal-write-rejected] (fnil inc 0))
+           :commands [{:type :diagnose :effect :diagnose :reason :retired-principal-write-rejected :verb :settle-intent :payer payer-hex}]}
+          {:state state :commands []}))
       (if (consensus-mode? state)
         (let [payer-acct (when payer-hex (get-in state [:ledger payer-hex]))]
           (if (and payer-hex
@@ -3657,11 +3848,15 @@
                    (>= (spendable-balance state payer-hex) amount))
             (let [rid (or (:receipt-id event)
                           (str "intent:" payer-hex ":" receiver-hex ":" amount ":" (or (:epoch state) 0) ":" (:receipt-seq state 0)))
-                  staged (stage-receipt state {:receipt-id rid
-                                               :type :settle-intent
-                                               :payer payer-hex
-                                               :receiver receiver-hex
-                                               :amount amount})]
+                  pproof (or (:principal-proof event) (get event "principal_proof"))
+                  rcpt (cond-> {:receipt-id rid
+                                :type :settle-intent
+                                :payer payer-hex
+                                :receiver (if pproof raw-receiver-hex receiver-hex)
+                                :amount amount}
+                         (some? (:epoch event)) (assoc :epoch (:epoch event))
+                         (map? pproof) (assoc :principal-proof pproof))
+                  staged (stage-receipt state rcpt)]
               (if (:ok? staged)
                 {:state (:state staged) :commands (receipt-gossip-commands state staged)}
                 {:state state :commands []}))
@@ -3718,7 +3913,8 @@
           event-sender (:sender event)
           sender-hex (when event-sender (if (string? event-sender) event-sender (basalt/bytes->hex event-sender)))
           payer-hex (when payer (if (string? payer) payer (basalt/bytes->hex payer)))
-          receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))
+          raw-receiver-hex (when receiver (if (string? receiver) receiver (basalt/bytes->hex receiver)))
+          receiver-hex (resolve-ledger-id state raw-receiver-hex)
           escrow-id (or (:escrow-id event)
                         (when (and payer-hex receiver-hex (integer? amount) (pos? amount)
                                    effective-d-hash (escrow/valid-deliverable-hash? effective-d-hash)
@@ -3726,8 +3922,15 @@
                           (escrow/compute-escrow-id payer-hex receiver-hex amount effective-d-hash created-epoch expires-epoch nonce)))
           already-exists? (or (contains? (or (:escrows state) #{}) escrow-id)
                               (contains? (or (:settled-escrow-ids state) #{}) escrow-id))]
-      (if-not (or (nil? sender-hex) (= payer-hex sender-hex))
-        {:state state :commands []}
+      (if-not (payer-write-authorized? state event payer-hex sender-hex)
+        (let [rot-reg (:rotation-registry state)
+              pqc-or-retired? (or (and (string? payer-hex) (string/starts-with? payer-hex "echp1"))
+                                  (boolean (and rot-reg (string? payer-hex)
+                                                (not (:ok? (principal/check-dual-identity-write rot-reg payer-hex))))))]
+          (if pqc-or-retired?
+            {:state (update-in state [:diagnostics :retired-principal-write-rejected] (fnil inc 0))
+             :commands [{:type :diagnose :effect :diagnose :reason :retired-principal-write-rejected :verb :lock-intent :payer payer-hex}]}
+            {:state state :commands []}))
         (if (or (nil? payer-hex) (nil? receiver-hex) (= payer-hex receiver-hex)
                 (not (integer? amount)) (not (pos? amount))
                 (not (escrow/valid-deliverable-hash? effective-d-hash))
@@ -3741,16 +3944,20 @@
             (let [payer-acct (get-in state [:ledger payer-hex])]
               (if (and payer-acct (>= (spendable-balance state payer-hex) amount))
                 (let [rid (or (:receipt-id event) (str "lock:" escrow-id))
-                      staged (stage-receipt state {:receipt-id rid
-                                                   :type :lock-intent
-                                                   :escrow-id escrow-id
-                                                   :payer payer-hex
-                                                   :receiver receiver-hex
-                                                   :amount amount
-                                                   :deliverable-hash (when deliverable-hash (escrow/normalize-hex deliverable-hash))
-                                                   :puzzle-hash (when puzzle-hash (escrow/normalize-hex puzzle-hash))
-                                                   :created-epoch created-epoch
-                                                   :expires-epoch expires-epoch})]
+                      pproof (or (:principal-proof event) (get event "principal_proof"))
+                      rcpt (cond-> {:receipt-id rid
+                                    :type :lock-intent
+                                    :escrow-id escrow-id
+                                    :payer payer-hex
+                                    :receiver (if pproof raw-receiver-hex receiver-hex)
+                                    :amount amount
+                                    :created-epoch created-epoch
+                                    :expires-epoch expires-epoch}
+                             deliverable-hash (assoc :deliverable-hash (escrow/normalize-hex deliverable-hash))
+                             puzzle-hash (assoc :puzzle-hash (escrow/normalize-hex puzzle-hash))
+                             (some? (:epoch event)) (assoc :epoch (:epoch event))
+                             (map? pproof) (assoc :principal-proof pproof))
+                      staged (stage-receipt state rcpt)]
                   (if (:ok? staged)
                     {:state (:state staged) :commands (receipt-gossip-commands state staged)}
                     {:state state :commands []}))
@@ -3830,14 +4037,21 @@
               puzzle-res (when (and p-hash eff-puzzle-src (some? solution) (<= current-epoch expires-epoch))
                            (puzzle/eval-puzzle eff-puzzle-src solution env-ctx))
               puzzle-auth? (boolean (and puzzle-res (:valid? puzzle-res)))
+              payer-id (resolve-ledger-id state payer)
+              receiver-id (resolve-ledger-id state receiver)
+              sender-id (resolve-ledger-id state sender-hex)
+              payer-v1? (and (string? payer-id) (string/starts-with? payer-id "echp1"))
               payer-sig-valid? (and (not custom-puzzle?)
-                                    (or (= sender-hex payer)
-                                        (and (string? payer-sig)
-                                             (escrow/verify-escrow-release-sig payer escrow-id d-hash payer-sig))))
+                                    (if payer-v1?
+                                      (and (= sender-id payer-id)
+                                           (payer-write-authorized? state event payer-id sender-hex))
+                                      (or (= sender-hex payer)
+                                          (and (string? payer-sig)
+                                               (escrow/verify-escrow-release-sig payer escrow-id d-hash payer-sig)))))
               preimage-sig-valid? (and (not custom-puzzle?)
                                        (string? preimage)
                                        (<= current-epoch expires-epoch)
-                                       (or (nil? sender-hex) (= sender-hex receiver) (= sender-hex payer)))
+                                       (or (nil? sender-hex) (= sender-id receiver-id) (= sender-id payer-id)))
               payer-auth? (and payer-sig-valid?
                                (not puzzle-auth?)
                                (:valid? (puzzle/eval-puzzle puzzle/standard-htlc-puzzle-source {:mode :payer-authorized} env-ctx)))
@@ -3859,14 +4073,18 @@
                   {:state (update-in state [:diagnostics :conflicting-escrow-intent] (fnil inc 0))
                    :commands []}
                   (let [rid (or (:receipt-id event) (str "release:" escrow-id))
-                        staged (stage-receipt state {:receipt-id rid
-                                                     :type :release-intent
-                                                     :escrow-id escrow-id
-                                                     :preimage preimage
-                                                     :payer-signature payer-sig
-                                                     :puzzle-source puzzle-src
-                                                     :solution solution
-                                                     :sender sender-hex})]
+                        pproof (or (:principal-proof event) (get event "principal_proof"))
+                        rcpt (cond-> {:receipt-id rid
+                                      :type :release-intent
+                                      :escrow-id escrow-id
+                                      :sender (if (map? pproof) (resolve-ledger-id state sender-hex) sender-hex)}
+                               (some? preimage) (assoc :preimage preimage)
+                               (some? payer-sig) (assoc :payer-signature payer-sig)
+                               (some? puzzle-src) (assoc :puzzle-source puzzle-src)
+                               (some? solution) (assoc :solution solution)
+                               (some? (:epoch event)) (assoc :epoch (:epoch event))
+                               (map? pproof) (assoc :principal-proof pproof))
+                        staged (stage-receipt state rcpt)]
                     (if (:ok? staged)
                       {:state (:state staged) :commands (receipt-gossip-commands state staged)}
                       {:state state :commands []}))))
@@ -3909,7 +4127,8 @@
                          :commands []})))
                   (let [take-amt (escrow/calculate-escrow-settlement-take amount configured-bps)
                         net-amt (- amount take-amt)
-                        receiver-acct (get-in state [:ledger receiver]
+                        receiver-id (resolve-ledger-id state receiver)
+                        receiver-acct (get-in state [:ledger receiver-id]
                                               (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                         new-receiver (assoc receiver-acct :balance (+ (or (:balance receiver-acct) 0) net-amt))
                         updated-escrow (assoc escrow
@@ -3924,7 +4143,7 @@
                                                                         escrow-id
                                                                         max-tracked)]
                     {:state (-> state
-                                (assoc-in [:ledger receiver] new-receiver)
+                                (assoc-in [:ledger receiver-id] new-receiver)
                                 (assoc-in [:escrows escrow-id] updated-escrow)
                                 (assoc :settled-escrow-ids next-settled-ids
                                        :settled-escrow-order next-settled-ord)
@@ -3948,11 +4167,19 @@
         {:state state :commands []}
         (let [payer (:payer escrow)
               receiver (:receiver escrow)
+              payer-id (resolve-ledger-id state payer)
+              receiver-id (resolve-ledger-id state receiver)
+              sender-id (resolve-ledger-id state sender-hex)
               expires-epoch (long (or (:expires-epoch escrow) 0))
               amount (long (:amount escrow))
+              sender-v1? (and (string? sender-id) (string/starts-with? sender-id "echp1"))
+              sender-auth-ok? (if (and sender-v1? (some? sender-hex))
+                                (payer-write-authorized? state event sender-id sender-hex)
+                                true)
               timeout? (and (> current-epoch expires-epoch)
-                            (or (nil? sender-hex) (contains? #{payer receiver} sender-hex)))
-              receiver-voluntary? (= sender-hex receiver)]
+                            (or (nil? sender-hex)
+                                (and (contains? #{payer-id receiver-id} sender-id) sender-auth-ok?)))
+              receiver-voluntary? (and (some? sender-hex) (= sender-id receiver-id) sender-auth-ok?)]
           (if-not (or timeout? receiver-voluntary?)
             {:state state :commands []}
             (if (consensus-mode? state)
@@ -3963,14 +4190,19 @@
                   {:state (update-in state [:diagnostics :conflicting-escrow-intent] (fnil inc 0))
                    :commands []}
                   (let [rid (or (:receipt-id event) (str "refund:" escrow-id))
-                        staged (stage-receipt state {:receipt-id rid
-                                                     :type :refund-intent
-                                                     :escrow-id escrow-id
-                                                     :sender sender-hex})]
+                        pproof (or (:principal-proof event) (get event "principal_proof"))
+                        rcpt (cond-> {:receipt-id rid
+                                      :type :refund-intent
+                                      :escrow-id escrow-id
+                                      :sender (if (map? pproof) sender-id sender-hex)}
+                               (some? (:epoch event)) (assoc :epoch (:epoch event))
+                               (map? pproof) (assoc :principal-proof pproof))
+                        staged (stage-receipt state rcpt)]
                     (if (:ok? staged)
                       {:state (:state staged) :commands (receipt-gossip-commands state staged)}
                       {:state state :commands []}))))
-              (let [payer-acct (get-in state [:ledger payer]
+              (let [payer-id (resolve-ledger-id state payer)
+                    payer-acct (get-in state [:ledger payer-id]
                                        (account/map->AccountState {:balance 0 :seq 0 :deps []}))
                     new-payer (assoc payer-acct :balance (+ (or (:balance payer-acct) 0) amount))
                     updated-escrow (assoc escrow
@@ -3984,7 +4216,7 @@
                                                                     escrow-id
                                                                     max-tracked)]
                 {:state (-> state
-                            (assoc-in [:ledger payer] new-payer)
+                            (assoc-in [:ledger payer-id] new-payer)
                             (assoc-in [:escrows escrow-id] updated-escrow)
                             (assoc :settled-escrow-ids next-settled-ids
                                    :settled-escrow-order next-settled-ord))
@@ -4075,13 +4307,18 @@
            :burn
            (let [sender (:sender receipt)
                  amt (:amount receipt)
-                 floor (burn/effective-signaling-burn-floor state)]
+                 floor (burn/effective-signaling-burn-floor state)
+                 gossip-burn? (string/starts-with? (str (:receipt-id receipt)) "gossip-burn:")
+                 max-gossip-burn (long (or (get-in state [:config :max-gossip-signaling-burn])
+                                           (max (* 10 floor) 1000)))
+                 ledger-id (resolve-ledger-id state sender)]
              (and (string? sender)
                   (receipt-sig-valid-or-exempt? state receipt sender)
                   (integer? amt)
                   (>= (long amt) floor)
-                  (some? (get-in state [:ledger sender]))
-                  (>= (spendable-balance state sender) (long amt))))
+                  (or (not gossip-burn?) (<= (long amt) max-gossip-burn))
+                  (some? (get-in state [:ledger ledger-id]))
+                  (>= (spendable-balance state ledger-id) (long amt))))
 
            :transfer
            (if-let [pb (:payload-bytes receipt)]
@@ -4177,10 +4414,16 @@
                      puzzle-auth? (boolean (and puzzle-res
                                                 (:valid? puzzle-res)
                                                 (escrow-conditions-valid? (:conditions puzzle-res))))
+                     payer-id (resolve-ledger-id state payer)
+                     sender-id (resolve-ledger-id state sender)
+                     payer-v1? (and (string? payer-id) (string/starts-with? payer-id "echp1"))
                      payer-sig-valid? (and (not custom-puzzle?)
-                                           (or (= sender payer)
-                                               (and (string? payer-sig)
-                                                    (escrow/verify-escrow-release-sig payer escrow-id d-hash payer-sig))))
+                                           (if payer-v1?
+                                             (and (= sender-id payer-id)
+                                                  (receipt-sig-valid-or-exempt? state receipt payer-id))
+                                             (or (= sender payer)
+                                                 (and (string? payer-sig)
+                                                      (escrow/verify-escrow-release-sig payer escrow-id d-hash payer-sig)))))
                      preimage-sig-valid? (and (not custom-puzzle?)
                                               (string? preimage)
                                               (<= current-ep expires-ep))
@@ -4212,10 +4455,18 @@
                false
                (let [payer (:payer escrow)
                      receiver (:receiver escrow)
+                     payer-id (resolve-ledger-id state payer)
+                     receiver-id (resolve-ledger-id state receiver)
+                     sender-id (resolve-ledger-id state sender)
+                     sender-v1? (and (string? sender-id) (string/starts-with? sender-id "echp1"))
+                     sender-auth-ok? (if (and sender-v1? (some? sender))
+                                       (receipt-sig-valid-or-exempt? state receipt sender-id)
+                                       true)
                      expires-ep (long (or (:expires-epoch escrow) 0))]
                  (boolean (or (and (> current-ep expires-ep)
-                                   (or (nil? sender) (contains? #{payer receiver} sender)))
-                              (= sender receiver))))))
+                                   (or (nil? sender)
+                                       (and (contains? #{payer-id receiver-id} sender-id) sender-auth-ok?)))
+                              (and (some? sender) (= sender-id receiver-id) sender-auth-ok?))))))
 
            :voucher
            (let [raw (:ack receipt)
@@ -4357,9 +4608,18 @@
         known-peers (set/union (set (keep streamlet/normalize-validator-hex (keys (:peers-map state))))
                                (set (keep streamlet/normalize-validator-hex active-vals)))
         norm-sender (streamlet/normalize-validator-hex sender-hex)
-        sender-ok? (or (nil? norm-sender)
-                       (empty? known-peers)
-                       (contains? known-peers norm-sender))
+        gossip-burn? (and (map? receipt)
+                          (= (:type receipt) :burn)
+                          (string/starts-with? (str rid) "gossip-burn:"))
+        sender-ok? (if gossip-burn?
+                     (and (some? norm-sender)
+                          (seq known-peers)
+                          (contains? known-peers norm-sender))
+                     (if (some? sender-hex)
+                       (and (some? norm-sender)
+                            (or (empty? known-peers)
+                                (contains? known-peers norm-sender)))
+                       true))
         already-known? (and (string? rid)
                             (or (contains? (or (:known-receipt-ids state) #{}) rid)
                                 (contains? (or (:executed-receipt-ids state) #{}) rid)))

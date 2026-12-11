@@ -19,6 +19,33 @@
   (let [signature-bytes (crypto/sign-canonical privkey (into {} unsigned-transfer))]
     (map->Transfer (assoc unsigned-transfer :signature (vec signature-bytes)))))
 
+(defn create-pqc-transfer
+  "Creates and signs a transfer with an ML-DSA-65 `:principal-proof` (BIP-032 §2.3)
+   using canonical Fressian signing bytes and `:context :tx`."
+  ([principal-id mldsa65-pk mldsa65-privkey-bytes unsigned-transfer]
+   (create-pqc-transfer principal-id mldsa65-pk mldsa65-privkey-bytes unsigned-transfer
+                        (pqc/default-mldsa65-provider)))
+  ([principal-id mldsa65-pk mldsa65-privkey-bytes unsigned-transfer dsa-provider]
+   (let [pk-bytes (if (string? mldsa65-pk) (basalt/hex->bytes mldsa65-pk) mldsa65-pk)
+         base-tx (into (sorted-map)
+                       (fressian/strip-untrusted-crypto-tags
+                        (assoc (dissoc unsigned-transfer :signature :principal-proof)
+                               :sender principal-id)))
+         tx-bytes (fressian/encode-canonical base-tx)
+         proof-res (principal/sign-principal-proof
+                    {:signer-alg :mldsa65
+                     :signer-pk pk-bytes
+                     :signer-sk mldsa65-privkey-bytes
+                     :context :tx}
+                    tx-bytes
+                    dsa-provider)]
+     (when-not (:ok? proof-res)
+       (throw (ex-info (str "Failed to sign PQC transfer: " (or (:error proof-res) :sign-failed))
+                       {:error (:error proof-res)})))
+     (map->Transfer (assoc base-tx
+                           :signature []
+                           :principal-proof (:proof proof-res))))))
+
 (defn transfer-hash
   "Calculates the SHA-256 hash of a transfer using canonical Fressian encoding."
   [transfer]
@@ -103,7 +130,16 @@
    (apply-transfer ledger transfer nil))
   ([ledger transfer opts]
    (let [sender (:sender transfer)
-         receiver (:receiver transfer)
+         rot-reg (when (map? opts) (:rotation-registry opts))
+         prev->new (:prev->new rot-reg)
+         raw-receiver (:receiver transfer)
+         receiver (if (and (seq prev->new) (string? raw-receiver))
+                    (let [norm (principal/normalize-id raw-receiver {:allow-v0? true})
+                          start-id (if (:ok? norm) (:principal-id norm) raw-receiver)]
+                      (if (contains? prev->new start-id)
+                        (principal/resolve-authoritative-id rot-reg start-id)
+                        raw-receiver))
+                    raw-receiver)
          sender-state (get ledger sender)
          amount (:amount transfer)]
      (if (and sender-state (validate-transfer sender-state transfer opts))
