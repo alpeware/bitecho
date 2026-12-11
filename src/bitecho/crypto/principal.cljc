@@ -33,6 +33,15 @@
    :mldsa65 0x03
    :multisig-mldsa65 0x04})
 
+(def ^{:doc "Post-quantum signer algorithms satisfying `:require-pqc-identity? true` (excludes classical-only `:ed25519`)."}
+  pqc-signer-algs
+  #{:mldsa65 :multisig-mldsa65 :hybrid-ed25519-mldsa65})
+
+(defn pqc-signer-alg?
+  "Returns true iff `alg` is a post-quantum signer algorithm (rejecting classical `:ed25519`)."
+  [alg]
+  (contains? pqc-signer-algs alg))
+
 (def ^{:doc "Maximum members permitted in a `0x04` `:multisig-mldsa65` descriptor."}
   max-multisig-members 64)
 

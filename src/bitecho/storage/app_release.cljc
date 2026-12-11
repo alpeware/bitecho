@@ -6,6 +6,8 @@
    generation-tagged release lifecycle reducer (Rules 1, 2, 4, 5)."
   (:require [bitecho.core.protocol.acme :as acme]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.storage.chunk-constants :as cc]
             #?(:clj [clojure.data.json :as json])
@@ -121,18 +123,28 @@
 (defn- normalize-sig-entry
   [entry]
   (when (map? entry)
-    {:owner-pubkey (some-> (get-field entry :owner-pubkey "owner_pubkey" "owner-pubkey")
-                           str str/trim str/lower-case)
-     :sig (some-> (get-field entry :sig "sig")
-                  str str/trim str/lower-case)}))
+    (let [pproof (get-field entry :principal-proof "principal_proof" "principal-proof")]
+      (cond-> {:owner-pubkey (some-> (get-field entry :owner-pubkey "owner_pubkey" "owner-pubkey")
+                                     str str/trim str/lower-case)
+               :sig (some-> (get-field entry :sig "sig")
+                            str str/trim str/lower-case)}
+        (map? pproof) (assoc :principal-proof pproof)))))
+
+(defn- valid-signer-id?
+  [s]
+  (and (string? s)
+       (or (hex-string? s)
+           (and (str/starts-with? s "echp1")
+                (true? (:ok? (principal/normalize-id s {:allow-v0? false})))))))
 
 (defn verify-release-quorum-envelope
-  "Verifies a detached `{:release-cid ... :sigs [{:owner-pubkey ... :sig ...}]}` quorum envelope
-   against `release` with `threshold` (default 2) distinct signers from `:trusted-signers`.
-   Rejects `< threshold`, duplicate signer keys, unknown signers, or tampered bytes fail-closed
-   with counted `:diagnose` `:release-sig-invalid`."
-  [release envelope {:keys [trusted-signers threshold] :or {threshold 2}}]
+  "Verifies a detached `{:release-cid ... :sigs [{:owner-pubkey ... :sig ... | :principal-proof ...}]}`
+   quorum envelope against `release` with `threshold` (default 2) distinct signers from `:trusted-signers`.
+   Supports ML-DSA-65 (`0x03`) / `0x04` `:multisig-mldsa65` `:principal-proof` (`:context :release`)
+   and rejects classical Ed25519 signatures fail-closed when `:require-pqc-identity?` is true."
+  [release envelope {:keys [trusted-signers threshold require-pqc-identity?] :or {threshold 2}}]
   (let [thresh (long (or threshold 2))
+        allow-v0? (not (boolean require-pqc-identity?))
         trusted (set (map #(str/lower-case (str/trim (str %))) trusted-signers))]
     (cond
       (not (map? release))
@@ -159,7 +171,11 @@
           (empty? sigs)
           (fail-result :release-sig-invalid "no-quorum-signatures")
 
-          (some #(not (and (map? %) (hex-string? (:owner-pubkey %)) (hex-string? (:sig %)))) sigs)
+          (some #(not (and (map? %)
+                           (valid-signer-id? (:owner-pubkey %))
+                           (or (map? (:principal-proof %))
+                               (hex-string? (:sig %)))))
+                sigs)
           (fail-result :release-sig-invalid "malformed-signature-entry")
 
           (not= (count sigs) (count (distinct (map :owner-pubkey sigs))))
@@ -173,8 +189,24 @@
                        {:required thresh :provided (count sigs)})
 
           :else
-          (let [all-valid? (every? (fn [{:keys [owner-pubkey sig]}]
-                                     (boolean (crypto/verify owner-pubkey payload sig)))
+          (let [all-valid? (every? (fn [{:keys [owner-pubkey sig principal-proof]}]
+                                     (cond
+                                       (map? principal-proof)
+                                       (let [payload-bytes (if (string? payload) (fressian/utf8->bytes payload) payload)
+                                             ver (principal/verify-principal-proof
+                                                  owner-pubkey payload-bytes principal-proof
+                                                  (pqc/default-mldsa65-provider)
+                                                  {:context :pointer :allow-v0? allow-v0?})]
+                                         (and (true? (:ok? ver))
+                                              (or allow-v0?
+                                                  (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+                                       (and allow-v0?
+                                            (hex-string? sig)
+                                            (not (str/starts-with? owner-pubkey "echp1")))
+                                       (boolean (crypto/verify owner-pubkey payload sig))
+
+                                       :else false))
                                    sigs)]
             (if-not all-valid?
               (fail-result :release-sig-invalid "signature-verification-failed")

@@ -275,14 +275,19 @@
       "devnet.bitecho.org"))
 
 (defn- with-state-network-uri
-  "Ensures `:network-uri` is populated from `state-network-uri` before delegating
-   to `vault/*`, aligning persisted legacy snapshots (`:subnet-id \"global\"`,
-   no `:network-uri`/`:config`) with light-node signing tuples (Axiom L4)."
+  "Ensures `:network-uri` and `:require-pqc-identity?` are populated from `state` / `:config`
+   before delegating to `vault/*` and `faucet/*`, aligning persisted legacy snapshots with
+   light-node signing tuples (Axiom L4 / Window 2 Prep H3)."
   [state]
-  (if (and (string? (:network-uri state))
-           (not (string/blank? (:network-uri state))))
-    state
-    (assoc state :network-uri (state-network-uri state))))
+  (let [with-uri (if (and (string? (:network-uri state))
+                          (not (string/blank? (:network-uri state))))
+                   state
+                   (assoc state :network-uri (state-network-uri state)))
+        req-pqc-id? (boolean (or (:require-pqc-identity? with-uri)
+                                 (get-in with-uri [:config :require-pqc-identity?])))]
+    (if (and req-pqc-id? (not (true? (:require-pqc-identity? with-uri))))
+      (assoc with-uri :require-pqc-identity? true)
+      with-uri)))
 
 (defn transfer-validation-opts
   "Builds transfer validation options from `state`, plumbing `:network-uri`, `:strict-network-uri?`,
@@ -2934,12 +2939,17 @@
                                          (if (= :directory/encrypted-entity-envelope (:bitecho/type desc))
                                            (let [b-path (:blinded-path desc)
                                                  prev-desc (when b-path (get-in s [:entity-descriptors b-path]))
+                                                 req-pqc? (boolean (or (:require-pqc-identity? s)
+                                                                       (get-in s [:config :require-pqc-identity?])
+                                                                       (:require-pqc-identity? state)
+                                                                       (get-in state [:config :require-pqc-identity?])))
                                                  v-res (circle/verify-encrypted-entity-envelope
                                                         desc
                                                         {:network-uri net-u
                                                          :network-genesis-cid gen-c
                                                          :prev-descriptor prev-desc
-                                                         :advisory-twin-pubkeys twins})]
+                                                         :advisory-twin-pubkeys twins
+                                                         :require-pqc-identity? req-pqc?})]
                                              (if (:ok? v-res)
                                                (assoc-in s [:entity-descriptors b-path] (assoc desc :cid (:cid v-res)))
                                                (-> s
@@ -2947,12 +2957,17 @@
                                                    (update-in [:diagnostics (or (:error v-res) :invalid-encrypted-entity-envelope)] (fnil inc 0)))))
                                            (let [path (:path desc)
                                                  prev-desc (when path (get-in s [:entity-descriptors path]))
+                                                 req-pqc? (boolean (or (:require-pqc-identity? s)
+                                                                       (get-in s [:config :require-pqc-identity?])
+                                                                       (:require-pqc-identity? state)
+                                                                       (get-in state [:config :require-pqc-identity?])))
                                                  v-res (circle/verify-entity-descriptor
                                                         desc
                                                         {:network-uri net-u
                                                          :network-genesis-cid gen-c
                                                          :prev-descriptor prev-desc
-                                                         :advisory-twin-pubkeys twins})]
+                                                         :advisory-twin-pubkeys twins
+                                                         :require-pqc-identity? req-pqc?})]
                                              (if (:ok? v-res)
                                                (assoc-in s [:entity-descriptors path] (assoc desc :cid (:cid v-res)))
                                                (-> s
@@ -2960,10 +2975,15 @@
                                                    (update-in [:diagnostics (or (:error v-res) :invalid-entity-descriptor)] (fnil inc 0)))))))
 
                                        :dissolve-circle
-                                       (let [d-res (circle/dissolve-circle
+                                       (let [req-pqc? (boolean (or (:require-pqc-identity? s)
+                                                                   (get-in s [:config :require-pqc-identity?])
+                                                                   (:require-pqc-identity? state)
+                                                                   (get-in state [:config :require-pqc-identity?])))
+                                             d-res (circle/dissolve-circle
                                                     s
                                                     r
-                                                    {:advisory-twin-pubkeys (or (:advisory-twin-pubkeys s) (:advisory-twin-pubkeys state))})]
+                                                    {:advisory-twin-pubkeys (or (:advisory-twin-pubkeys s) (:advisory-twin-pubkeys state))
+                                                     :require-pqc-identity? req-pqc?})]
                                          (if (:ok? d-res)
                                            (:state d-res)
                                            (-> s
@@ -2973,8 +2993,13 @@
                                        :initiate-recovery
                                        (let [path (:path r)
                                              desc (get-in s [:entity-descriptors path])
+                                             req-pqc? (boolean (or (:require-pqc-identity? s)
+                                                                   (get-in s [:config :require-pqc-identity?])
+                                                                   (:require-pqc-identity? state)
+                                                                   (get-in state [:config :require-pqc-identity?])))
                                              i-res (when desc
-                                                     (circle/initiate-recovery desc (assoc r :current-epoch b-epoch)))]
+                                                     (circle/initiate-recovery desc (assoc r :current-epoch b-epoch
+                                                                                           :require-pqc-identity? req-pqc?)))]
                                          (if (and i-res (:ok? i-res))
                                            (assoc-in s [:pending-recoveries path] (:pending-recovery i-res))
                                            (-> s
@@ -2985,12 +3010,17 @@
                                        (let [path (:path r)
                                              desc (get-in s [:entity-descriptors path])
                                              pending (get-in s [:pending-recoveries path])
+                                             req-pqc? (boolean (or (:require-pqc-identity? s)
+                                                                   (get-in s [:config :require-pqc-identity?])
+                                                                   (:require-pqc-identity? state)
+                                                                   (get-in state [:config :require-pqc-identity?])))
                                              c-res (when (and desc pending)
                                                      (circle/cancel-recovery
                                                       desc
                                                       pending
                                                       {:owner-signatures (:owner-signatures r)
-                                                       :advisory-twin-pubkeys (or (:advisory-twin-pubkeys s) (:advisory-twin-pubkeys state))}))]
+                                                       :advisory-twin-pubkeys (or (:advisory-twin-pubkeys s) (:advisory-twin-pubkeys state))
+                                                       :require-pqc-identity? req-pqc?}))]
                                          (if (and c-res (:ok? c-res))
                                            (assoc-in s [:pending-recoveries path] (:pending-recovery c-res))
                                            (-> s
@@ -3014,13 +3044,18 @@
                                                             (get-in state [:config :validator-activation-lead-epochs])
                                                             6))
                                              net-u (or (:network-uri s) (get-in s [:config :network-uri]) (get-in state [:config :network-uri]) "devnet.bitecho.org")
+                                             req-pqc? (boolean (or (:require-pqc-identity? s)
+                                                                   (get-in s [:config :require-pqc-identity?])
+                                                                   (:require-pqc-identity? state)
+                                                                   (get-in state [:config :require-pqc-identity?])))
                                              v-res (circle/verify-validator-set-descriptor
                                                     desc
                                                     {:root-owner-multisig root-ms
                                                      :network-uri net-u
                                                      :network-genesis-cid (or (:network-genesis-cid s) (get-in s [:config :network-genesis-cid]) (get-in state [:config :network-genesis-cid]))
                                                      :advisory-twin-pubkeys (or (:advisory-twin-pubkeys s) (:advisory-twin-pubkeys state))
-                                                     :lead-epochs lead})]
+                                                     :lead-epochs lead
+                                                     :require-pqc-identity? req-pqc?})]
                                          (if (:ok? v-res)
                                            (let [ep-eff (:epoch-effective v-res)
                                                  comm (:committee v-res)
@@ -3049,13 +3084,18 @@
                                              root-ms (or (:root-owner-multisig s)
                                                          (get-in s [:config :root-owner-multisig])
                                                          (get-in state [:config :root-owner-multisig]))
+                                             req-pqc? (boolean (or (:require-pqc-identity? s)
+                                                                   (get-in s [:config :require-pqc-identity?])
+                                                                   (:require-pqc-identity? state)
+                                                                   (get-in state [:config :require-pqc-identity?])))
                                              rec-res (circle/apply-cold-root-recovery
                                                       s
                                                       bundle
                                                       {:root-owner-multisig root-ms
                                                        :network-uri (or (:network-uri s) (get-in s [:config :network-uri]) (get-in state [:config :network-uri]))
                                                        :network-genesis-cid (or (:network-genesis-cid s) (get-in s [:config :network-genesis-cid]) (get-in state [:config :network-genesis-cid]))
-                                                       :advisory-twin-pubkeys (or (:advisory-twin-pubkeys s) (:advisory-twin-pubkeys state))})]
+                                                       :advisory-twin-pubkeys (or (:advisory-twin-pubkeys s) (:advisory-twin-pubkeys state))
+                                                       :require-pqc-identity? req-pqc?})]
                                          (if (:ok? rec-res)
                                            (:state rec-res)
                                            (-> s
@@ -4544,7 +4584,9 @@
            (let [desc (:descriptor receipt)
                  net-u (or (:network-uri state) (get-in state [:config :network-uri]))
                  gen-c (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]))
-                 twins (:advisory-twin-pubkeys state)]
+                 twins (:advisory-twin-pubkeys state)
+                 req-pqc? (boolean (or (:require-pqc-identity? state)
+                                       (get-in state [:config :require-pqc-identity?])))]
              (if (= :directory/encrypted-entity-envelope (:bitecho/type desc))
                (boolean (:ok? (circle/verify-encrypted-entity-envelope
                                desc
@@ -4552,28 +4594,39 @@
                                 :network-genesis-cid gen-c
                                 :prev-descriptor (when-let [bp (:blinded-path desc)]
                                                    (get-in state [:entity-descriptors bp]))
-                                :advisory-twin-pubkeys twins})))
+                                :advisory-twin-pubkeys twins
+                                :require-pqc-identity? req-pqc?})))
                (boolean (:ok? (circle/verify-entity-descriptor
                                desc
                                {:network-uri net-u
                                 :network-genesis-cid gen-c
                                 :prev-descriptor (when-let [p (:path desc)]
                                                    (get-in state [:entity-descriptors p]))
-                                :advisory-twin-pubkeys twins})))))
+                                :advisory-twin-pubkeys twins
+                                :require-pqc-identity? req-pqc?})))))
 
            :dissolve-circle
-           (boolean (:ok? (circle/dissolve-circle state receipt {:advisory-twin-pubkeys (:advisory-twin-pubkeys state)})))
+           (let [req-pqc? (boolean (or (:require-pqc-identity? state)
+                                       (get-in state [:config :require-pqc-identity?])))]
+             (boolean (:ok? (circle/dissolve-circle state receipt {:advisory-twin-pubkeys (:advisory-twin-pubkeys state)
+                                                                   :require-pqc-identity? req-pqc?}))))
 
            :initiate-recovery
-           (let [desc (get-in state [:entity-descriptors (:path receipt)])]
-             (boolean (and desc (:ok? (circle/initiate-recovery desc (assoc receipt :current-epoch cur-ep))))))
+           (let [desc (get-in state [:entity-descriptors (:path receipt)])
+                 req-pqc? (boolean (or (:require-pqc-identity? state)
+                                       (get-in state [:config :require-pqc-identity?])))]
+             (boolean (and desc (:ok? (circle/initiate-recovery desc (assoc receipt :current-epoch cur-ep
+                                                                            :require-pqc-identity? req-pqc?))))))
 
            :cancel-recovery
            (let [desc (get-in state [:entity-descriptors (:path receipt)])
-                 pending (get-in state [:pending-recoveries (:path receipt)])]
+                 pending (get-in state [:pending-recoveries (:path receipt)])
+                 req-pqc? (boolean (or (:require-pqc-identity? state)
+                                       (get-in state [:config :require-pqc-identity?])))]
              (boolean (and desc pending
                            (:ok? (circle/cancel-recovery desc pending {:owner-signatures (:owner-signatures receipt)
-                                                                       :advisory-twin-pubkeys (:advisory-twin-pubkeys state)})))))
+                                                                       :advisory-twin-pubkeys (:advisory-twin-pubkeys state)
+                                                                       :require-pqc-identity? req-pqc?})))))
 
            :register-advisory-twin
            (let [pk (circle/normalize-spki-pubkey (:pubkey receipt))]
@@ -4583,25 +4636,31 @@
            (let [desc (:descriptor receipt)
                  root-ms (or (:root-owner-multisig state) (get-in state [:config :root-owner-multisig]))
                  lead (long (or (get-in state [:config :validator-activation-lead-epochs]) 6))
-                 net-u (or (:network-uri state) (get-in state [:config :network-uri]) "devnet.bitecho.org")]
+                 net-u (or (:network-uri state) (get-in state [:config :network-uri]) "devnet.bitecho.org")
+                 req-pqc? (boolean (or (:require-pqc-identity? state)
+                                       (get-in state [:config :require-pqc-identity?])))]
              (boolean (:ok? (circle/verify-validator-set-descriptor
                              desc
                              {:root-owner-multisig root-ms
                               :network-uri net-u
                               :network-genesis-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]))
                               :advisory-twin-pubkeys (:advisory-twin-pubkeys state)
-                              :lead-epochs lead}))))
+                              :lead-epochs lead
+                              :require-pqc-identity? req-pqc?}))))
 
            :cold-root-recovery
            (let [bundle (:bundle receipt)
-                 root-ms (or (:root-owner-multisig state) (get-in state [:config :root-owner-multisig]))]
+                 root-ms (or (:root-owner-multisig state) (get-in state [:config :root-owner-multisig]))
+                 req-pqc? (boolean (or (:require-pqc-identity? state)
+                                       (get-in state [:config :require-pqc-identity?])))]
              (boolean (:ok? (circle/apply-cold-root-recovery
                              state
                              bundle
                              {:root-owner-multisig root-ms
                               :network-uri (or (:network-uri state) (get-in state [:config :network-uri]))
                               :network-genesis-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]))
-                              :advisory-twin-pubkeys (:advisory-twin-pubkeys state)}))))
+                              :advisory-twin-pubkeys (:advisory-twin-pubkeys state)
+                              :require-pqc-identity? req-pqc?}))))
 
            :reconfigure-membership
            (verify-reconfigure-membership? state receipt)

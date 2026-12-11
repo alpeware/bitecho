@@ -7,6 +7,8 @@
             [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
@@ -186,19 +188,57 @@
    (long (or amount 0))
    (long (or epoch 0))])
 
+(defn- verify-vault-sig
+  "Verifies either a ML-DSA-65 (`0x03`) / `0x04` `:multisig-mldsa65` `:principal-proof` map
+   under `:context :tx`, or a classical Ed25519 hex signature when `allow-v0?` is true.
+   When `allow-v0?` is false (`:require-pqc-identity? true`), classical `:ed25519` proofs
+   (including v1 `0x01`) are rejected.
+   When `(:require-multisig-0x04? opts)` is true, requires a `0x04` `:multisig-mldsa65`
+   proof with `:threshold >= 2` (blocking single-key `0x03` root proofs)."
+  ([signer-id tuple sig-or-proof allow-v0?]
+   (verify-vault-sig signer-id tuple sig-or-proof allow-v0? nil))
+  ([signer-id tuple sig-or-proof allow-v0? opts]
+   (cond
+     (map? sig-or-proof)
+     (let [ver (principal/verify-principal-proof
+                signer-id
+                (crypto/canonical-signing-bytes tuple)
+                sig-or-proof
+                (pqc/default-mldsa65-provider)
+                {:context :tx :allow-v0? (boolean allow-v0?)})
+           req-0x04? (boolean (:require-multisig-0x04? opts))
+           ms-thresh (long (or (get-in sig-or-proof [:multisig-descriptor :threshold]) 0))]
+       (and (true? (:ok? ver))
+            (or (boolean allow-v0?)
+                (principal/pqc-signer-alg? (:signer-alg ver)))
+            (or (not req-0x04?)
+                (and (= :multisig-mldsa65 (:signer-alg ver))
+                     (>= ms-thresh 2)))))
+
+     (and allow-v0?
+          (not (:require-multisig-0x04? opts))
+          (string? sig-or-proof)
+          (not (str/blank? sig-or-proof))
+          (string? signer-id)
+          (not (str/starts-with? signer-id "echp1")))
+     (crypto/verify-canonical signer-id tuple sig-or-proof)
+
+     :else false)))
+
 (defn- count-valid-multisig-sigs
-  [sigs allowed-pubkeys tuple twin-set]
-  (let [allowed-set (set (circle/dedup-spki-pubkeys allowed-pubkeys))
-        valid (keep (fn [[pk sig]]
-                      (let [spki (circle/normalize-spki-pubkey pk)]
-                        (when (and spki
-                                   (contains? allowed-set spki)
-                                   (not (circle/advisory-twin? twin-set spki))
-                                   (string? sig)
-                                   (crypto/verify-canonical spki tuple sig))
-                          spki)))
-                    (or sigs {}))]
-    (count (distinct valid))))
+  ([sigs allowed-pubkeys tuple twin-set]
+   (count-valid-multisig-sigs sigs allowed-pubkeys tuple twin-set true))
+  ([sigs allowed-pubkeys tuple twin-set allow-v0?]
+   (let [allowed-set (set (circle/dedup-spki-pubkeys allowed-pubkeys))
+         valid (keep (fn [[pk sig]]
+                       (let [spki (circle/normalize-spki-pubkey pk)]
+                         (when (and spki
+                                    (contains? allowed-set spki)
+                                    (not (circle/advisory-twin? twin-set spki))
+                                    (verify-vault-sig spki tuple sig allow-v0?))
+                           spki)))
+                     (or sigs {}))]
+     (count (distinct valid)))))
 
 (defn- vault-authority-multisig
   "Resolves the authorizing `:owner-multisig` for a vault (vault-level, entity-descriptor, or root-owner-multisig)."
@@ -212,26 +252,58 @@
       (:root-owner-multisig state)
       (get-in state [:config :root-owner-multisig])))
 
+(defn- vault-authority-principal-ids
+  "Resolves ordered candidate v1 `echp1...` principal IDs (`0x03` or `0x04` `:multisig-mldsa65`)
+   authorized for a vault: vault-level `:owner-principal-id`, payer if `echp1...`, and `:root-principal-id`."
+  [state v]
+  (vec (distinct (keep (fn [id]
+                         (when (and (string? id) (str/starts-with? (str/lower-case id) "echp1"))
+                           id))
+                       [(:owner-principal-id v)
+                        (:payer v)
+                        (:root-principal-id state)
+                        (get-in state [:config :root-principal-id])]))))
+
 (defn- authorized-vault-action?
-  "Verifies authority over a vault action via multisig signatures or authorized single-signer Ed25519 signature."
-  [state v tuple {:keys [owner-signatures root-signatures signatures signer-pubkey issuer-pubkey revoker-pubkey signature]}]
+  "Verifies authority over a vault action via `0x04` `:multisig-mldsa65` / `0x03` `:principal-proof`,
+   multisig signature map, or authorized single-signer Ed25519 signature (when `:require-pqc-identity?` is false)."
+  [state v tuple {:keys [owner-signatures root-signatures signatures signer-pubkey issuer-pubkey revoker-pubkey signature principal-proof]}]
   (let [twin-set (or (:advisory-twin-pubkeys state) #{})
+        allow-v0? (not (boolean (or (:require-pqc-identity? state)
+                                    (get-in state [:config :require-pqc-identity?]))))
         ms (vault-authority-multisig state v)
+        owner-pids (vault-authority-principal-ids state v)
         sig-map (or owner-signatures root-signatures signatures)
         single-pk (circle/normalize-spki-pubkey (or signer-pubkey issuer-pubkey revoker-pubkey))
         vault-payer (circle/normalize-spki-pubkey (:payer v))]
     (cond
+      (and (map? principal-proof)
+           (seq owner-pids)
+           (let [root-pid (or (:root-principal-id state) (get-in state [:config :root-principal-id]))
+                 payer-funded-v1? (and (string? (:payer v))
+                                       (str/starts-with? (str/lower-case (:payer v)) "echp1"))]
+             (some (fn [pid]
+                     (let [is-root-slot? (and (string? root-pid)
+                                              (= pid root-pid)
+                                              (not (and payer-funded-v1? (= pid (:payer v)))))]
+                       (and (not (circle/advisory-twin? twin-set pid))
+                            (verify-vault-sig pid tuple principal-proof allow-v0?
+                                              (when (and is-root-slot? (not allow-v0?))
+                                                {:require-multisig-0x04? true})))))
+                   owner-pids)))
+      true
+
       (and (map? ms) (seq (:pubkeys ms)) (map? sig-map))
       (let [th (long (or (:threshold ms) 1))]
         (and (>= th 1)
-             (>= (count-valid-multisig-sigs sig-map (:pubkeys ms) tuple twin-set) th)))
+             (>= (count-valid-multisig-sigs sig-map (:pubkeys ms) tuple twin-set allow-v0?) th)))
 
-      (and single-pk (string? signature) (not (circle/advisory-twin? twin-set single-pk)))
+      (and single-pk (or (map? principal-proof) (string? signature)) (not (circle/advisory-twin? twin-set single-pk)))
       (let [allowed? (or (and vault-payer (= single-pk vault-payer))
                          (and (map? ms)
                               (= 1 (long (or (:threshold ms) 1)))
                               (contains? (set (circle/dedup-spki-pubkeys (:pubkeys ms))) single-pk)))]
-        (boolean (and allowed? (crypto/verify-canonical single-pk tuple signature))))
+        (boolean (and allowed? (verify-vault-sig single-pk tuple (or principal-proof signature) allow-v0?))))
 
       :else false)))
 
@@ -248,7 +320,7 @@
    multisig authorization, and atomic funding debit from `[:ledger payer]` or `:root-unallocated`
    (BIP-026 §1.1 P1.4, B1)."
   [state {:keys [vault-id entity-uri custody-bucket puzzle-hash balance created-epoch
-                 payer signature funding-source root-signatures signatures owner-signatures]}]
+                 payer signature principal-proof funding-source root-signatures signatures owner-signatures]}]
   (let [bal (long (or balance 0))
         max-v (long (or (:max-vaults state) default-max-vaults))
         min-bal (long (or (:min-vault-balance-ech state) default-min-vault-balance-ech))
@@ -256,7 +328,7 @@
         twin-set (or (:advisory-twin-pubkeys state) #{})
         norm-payer (circle/normalize-spki-pubkey payer)
         root-funding? (or (= :root-unallocated funding-source)
-                          (and (nil? payer) (or (seq root-signatures) (seq signatures) (seq owner-signatures))))
+                          (and (nil? payer) (or (map? principal-proof) (seq root-signatures) (seq signatures) (seq owner-signatures))))
         tuple (vault-create-signing-tuple
                {:network-uri (resolve-vault-network-uri state)
                 :network-genesis-cid (or (:network-genesis-cid state) (get-in state [:config :network-genesis-cid]) "")
@@ -287,15 +359,25 @@
       (diag-fail state :invalid-custody-bucket)
 
       root-funding?
-      (let [root-ms (or (:root-owner-multisig state) (get-in state [:config :root-owner-multisig]))
+      (let [allow-v0? (not (boolean (or (:require-pqc-identity? state)
+                                        (get-in state [:config :require-pqc-identity?]))))
+            root-ms (or (:root-owner-multisig state) (get-in state [:config :root-owner-multisig]))
+            root-pid (or (:root-principal-id state) (get-in state [:config :root-principal-id]))
             sigs (or root-signatures signatures owner-signatures)
             th (long (or (:threshold root-ms) 1))
+            proof-ok? (and (map? principal-proof)
+                           (string? root-pid)
+                           (not (circle/advisory-twin? twin-set root-pid))
+                           (verify-vault-sig root-pid tuple principal-proof allow-v0?
+                                             (when (not allow-v0?)
+                                               {:require-multisig-0x04? true})))
             valid-cnt (if (and (map? root-ms) (seq (:pubkeys root-ms)))
-                        (count-valid-multisig-sigs sigs (:pubkeys root-ms) tuple twin-set)
+                        (count-valid-multisig-sigs sigs (:pubkeys root-ms) tuple twin-set allow-v0?)
                         0)
+            ms-ok? (and (map? root-ms) (>= th 1) (>= valid-cnt th))
             unalloc (long (or (:root-unallocated state) 0))]
         (cond
-          (or (not (map? root-ms)) (< th 1) (< valid-cnt th))
+          (not (or proof-ok? ms-ok?))
           (diag-fail state :unauthorized-vault-create {:vault-id vault-id})
 
           (< unalloc bal)
@@ -310,7 +392,8 @@
                                :vault-seq 1
                                :created-epoch (long (or created-epoch 0))
                                :status :active}
-                        (map? root-ms) (assoc :owner-multisig root-ms))]
+                        (map? root-ms) (assoc :owner-multisig root-ms)
+                        (string? root-pid) (assoc :owner-principal-id root-pid))]
             {:ok? true
              :vault entry
              :state (-> state
@@ -319,11 +402,11 @@
              :effects []})))
 
       :else
-      (let [sig-ok? (and norm-payer
+      (let [allow-v0? (not (boolean (or (:require-pqc-identity? state)
+                                        (get-in state [:config :require-pqc-identity?]))))
+            sig-ok? (and norm-payer
                          (not (circle/advisory-twin? twin-set norm-payer))
-                         (string? signature)
-                         (not (str/blank? signature))
-                         (crypto/verify-canonical norm-payer tuple signature))
+                         (verify-vault-sig norm-payer tuple (or principal-proof signature) allow-v0?))
             ledger-k (lookup-ledger-key (:ledger state) payer norm-payer)
             payer-bal (if ledger-k (long (or (get-in state [:ledger ledger-k :balance]) 0)) 0)]
         (cond
@@ -334,15 +417,17 @@
           (diag-fail state :insufficient-funds {:vault-id vault-id :payer norm-payer :available payer-bal :required bal})
 
           :else
-          (let [entry {:vault-id vault-id
-                       :entity-uri (str entity-uri)
-                       :custody-bucket custody-bucket
-                       :puzzle-hash (str/lower-case (str/trim puzzle-hash))
-                       :payer norm-payer
-                       :balance bal
-                       :vault-seq 1
-                       :created-epoch (long (or created-epoch 0))
-                       :status :active}]
+          (let [entry (cond-> {:vault-id vault-id
+                               :entity-uri (str entity-uri)
+                               :custody-bucket custody-bucket
+                               :puzzle-hash (str/lower-case (str/trim puzzle-hash))
+                               :payer norm-payer
+                               :balance bal
+                               :vault-seq 1
+                               :created-epoch (long (or created-epoch 0))
+                               :status :active}
+                        (and (string? norm-payer) (str/starts-with? (str/lower-case norm-payer) "echp1"))
+                        (assoc :owner-principal-id norm-payer))]
             {:ok? true
              :vault entry
              :state (-> state
@@ -687,7 +772,7 @@
   "Debits a vault via a non-revoked, non-expired `:vault-spend-dac` within its per-epoch bps cap.
    Requires valid Ed25519 signature from the delegated `:holder-pubkey` (BIP-026 B1) and
    isolates custody vault burns from `:epoch-settlement-takes` (BIP-026 B2)."
-  [state {:keys [dac-id receiver amount epoch signature]}]
+  [state {:keys [dac-id receiver amount epoch signature principal-proof]}]
   (let [dac (get-in state [:vault-spend-dacs dac-id])
         v (when dac (get-in state [:vaults (:vault-id dac)]))
         ep (long (or epoch 0))
@@ -712,9 +797,9 @@
       (<= amt 0) (diag-fail state :invalid-dac-spend-amount)
       (or (nil? holder-pk)
           (circle/advisory-twin? twin-set holder-pk)
-          (not (string? signature))
-          (str/blank? signature)
-          (not (crypto/verify-canonical holder-pk tuple signature)))
+          (not (verify-vault-sig holder-pk tuple (or principal-proof signature)
+                                 (not (boolean (or (:require-pqc-identity? state)
+                                                   (get-in state [:config :require-pqc-identity?])))))))
       (diag-fail state :unauthorized-dac-spend {:dac-id dac-id :vault-id (:vault-id dac)})
       :else
       (let [already-spent (long (get-in dac [:epoch-spent ep] 0))

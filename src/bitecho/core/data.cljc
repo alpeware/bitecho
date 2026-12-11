@@ -16,6 +16,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
@@ -953,11 +954,17 @@
                   {:ok? false :error :unauthorized-pointer-authority}))
 
               :quorum
-              (let [circle-entry (when-let [spath (:signers-path principal)]
+              (let [norm-id (fn [pk]
+                              (cond
+                                (and (string? pk) (str/starts-with? (str/lower-case (str/trim pk)) "echp1"))
+                                (let [r (principal/normalize-id pk {:allow-v0? false})]
+                                  (when (:ok? r) (:principal-id r)))
+                                :else (normalize-spki-hex pk)))
+                    circle-entry (when-let [spath (:signers-path principal)]
                                    (get (:circle-signers ctx) spath))
                     raw-signers (or (:signers circle-entry) (:signers principal) #{})
-                    signers (set (keep normalize-spki-hex raw-signers))
-                    norm-auth (normalize-spki-hex auth)
+                    signers (set (keep norm-id raw-signers))
+                    norm-auth (norm-id auth)
                     threshold (long (or (:threshold circle-entry) (:threshold principal) 2))]
                 (cond
                   (empty? signers)
@@ -975,11 +982,17 @@
                    :diagnose {:effect :diagnose :reason :quorum-proof-required :path path}}))
 
               :directory-entity
-              (let [expected-auth (when (:authority principal) (normalize-spki-hex (:authority principal)))
-                    norm-auth (normalize-spki-hex auth)
+              (let [norm-id (fn [pk]
+                              (cond
+                                (and (string? pk) (str/starts-with? (str/lower-case (str/trim pk)) "echp1"))
+                                (let [r (principal/normalize-id pk {:allow-v0? false})]
+                                  (when (:ok? r) (:principal-id r)))
+                                :else (normalize-spki-hex pk)))
+                    expected-auth (when (:authority principal) (norm-id (:authority principal)))
+                    norm-auth (norm-id auth)
                     ;; F7: NEVER fall back to untrusted proof-claimed owners; require prior :owner-multisig from principal or ctx
                     ms (or (:owner-multisig principal) (:owner-multisig ctx))
-                    owners (when (map? ms) (set (keep normalize-spki-hex (:pubkeys ms))))
+                    owners (when (map? ms) (set (keep norm-id (:pubkeys ms))))
                     threshold (when (map? ms) (long (or (:threshold ms) 0)))]
                 (cond
                   (and expected-auth (not= norm-auth expected-auth))
@@ -999,7 +1012,7 @@
                    :principal-type :directory-entity
                    :signers owners
                    :threshold threshold
-                   :incoming-pubkeys (set (keep normalize-spki-hex (or (:incoming-pubkeys ctx) [])))}))
+                   :incoming-pubkeys (set (keep norm-id (or (:incoming-pubkeys ctx) [])))}))
 
               :governance
               (let [gov (or (:governance principal) (:governance ctx) {})
@@ -1077,8 +1090,27 @@
 
         :directory-entity
         (let [sigs (:signatures proof)
+              allow-v0? (not (boolean (:require-pqc-identity? ctx)))
+              norm-signer (fn [pk]
+                            (cond
+                              (and (string? pk) (str/starts-with? (str/lower-case (str/trim pk)) "echp1"))
+                              (let [r (principal/normalize-id pk {:allow-v0? false})]
+                                (when (:ok? r) (:principal-id r)))
+                              :else (normalize-spki-hex pk)))
+              verify-entry (fn [sid t s]
+                             (cond
+                               (map? s)
+                               (let [ver (principal/verify-principal-proof
+                                          sid (crypto/canonical-signing-bytes t) s
+                                          (pqc/default-mldsa65-provider)
+                                          {:context :pointer :allow-v0? allow-v0?})]
+                                 (and (true? (:ok? ver))
+                                      (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
+                               (and allow-v0? (string? s) (not (str/starts-with? sid "echp1")))
+                               (boolean (crypto/verify-canonical sid t s))
+                               :else false))
               ;; F7: Strictly use ACL-verified prior owners & threshold, never untrusted proof-claimed owners
-              allowed (set (keep normalize-spki-hex (:signers acl-res)))
+              allowed (set (keep norm-signer (:signers acl-res)))
               threshold (long (or (:threshold acl-res) 0))
               tuple ["bitecho-pointer-directory-entity-v2"
                      (str (:pointer/subnet pointer))
@@ -1086,24 +1118,23 @@
                      (long (:pointer/seq pointer 0))
                      (or target "tombstone")]
               valid-signers (keep (fn [[pk sig]]
-                                    (let [spki (normalize-spki-hex pk)]
-                                      (when (and spki
-                                                 (contains? allowed spki)
-                                                 (string? sig)
-                                                 (crypto/verify-canonical spki tuple sig))
-                                        spki)))
+                                    (let [sid (norm-signer pk)]
+                                      (when (and sid
+                                                 (contains? allowed sid)
+                                                 (verify-entry sid tuple sig))
+                                        sid)))
                                   sigs)
               incoming-pks (or (:incoming-pubkeys acl-res) #{})
               pop-sigs (or (:incoming-pop-signatures proof) {})
               incoming-ok? (every? (fn [pk]
-                                     (let [spki (normalize-spki-hex pk)
-                                           sig (or (get pop-sigs spki) (get pop-sigs pk))
+                                     (let [sid (norm-signer pk)
+                                           sig (or (get pop-sigs sid) (get pop-sigs pk))
                                            pt ["bitecho-pointer-incoming-pop-v2"
                                                (str (:pointer/subnet pointer))
                                                path
                                                (long (:pointer/seq pointer 0))
-                                               spki]]
-                                       (and spki (string? sig) (crypto/verify-canonical spki pt sig))))
+                                               sid]]
+                                       (and sid (verify-entry sid pt sig))))
                                    incoming-pks)]
           (cond
             (< threshold 1)
@@ -1146,7 +1177,14 @@
 
         :quorum
         (let [sigs (:signatures proof)
-              allowed (set (keep normalize-spki-hex (or (:signers acl-res) #{})))
+              allow-v0? (not (boolean (:require-pqc-identity? ctx)))
+              norm-signer (fn [pk]
+                            (cond
+                              (and (string? pk) (str/starts-with? (str/lower-case (str/trim pk)) "echp1"))
+                              (let [r (principal/normalize-id pk {:allow-v0? false})]
+                                (when (:ok? r) (:principal-id r)))
+                              :else (normalize-spki-hex pk)))
+              allowed (set (keep norm-signer (or (:signers acl-res) #{})))
               threshold (long (or (:threshold acl-res) 2))
               tuple ["bitecho-pointer-quorum-v1"
                      (str (:pointer/subnet pointer))
@@ -1154,12 +1192,20 @@
                      (long (:pointer/seq pointer 0))
                      (or target "tombstone")]
               valid-signers (keep (fn [[pk sig]]
-                                    (let [npk (normalize-spki-hex pk)]
-                                      (when (and npk
-                                                 (contains? allowed npk)
-                                                 (string? sig)
-                                                 (crypto/verify-canonical npk tuple sig))
-                                        npk)))
+                                    (let [sid (norm-signer pk)
+                                          ok? (when (and sid (contains? allowed sid))
+                                                (cond
+                                                  (map? sig)
+                                                  (let [ver (principal/verify-principal-proof
+                                                             sid (crypto/canonical-signing-bytes tuple) sig
+                                                             (pqc/default-mldsa65-provider)
+                                                             {:context :pointer :allow-v0? allow-v0?})]
+                                                    (and (true? (:ok? ver))
+                                                         (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
+                                                  (and allow-v0? (string? sig) (not (str/starts-with? sid "echp1")))
+                                                  (boolean (crypto/verify-canonical sid tuple sig))
+                                                  :else false))]
+                                      (when ok? sid)))
                                   sigs)]
           (if (>= (count (distinct valid-signers)) threshold)
             {:ok? true}
@@ -1354,8 +1400,10 @@
                  (not (str/blank? (:pointer/path pointer)))
                  (integer? (:pointer/seq pointer))
                  (pos? (long (:pointer/seq pointer)))
-                 (string? (:pointer/sig pointer))
-                 (not (str/blank? (:pointer/sig pointer)))))
+                 (or (and (string? (:pointer/sig pointer))
+                          (not (str/blank? (:pointer/sig pointer))))
+                     (map? (:pointer/principal-proof pointer))
+                     (map? (:principal-proof pointer)))))
        {:ok? false :error :malformed-pointer}
 
        (and delta?
@@ -1420,17 +1468,66 @@
                          norm-auth64 (kp/normalize-pubkey-hex auth)
                          sig (:pointer/sig pointer)
                          sig-alg (:pointer/sig-alg pointer)
-                         pinned-dsa (some (fn [[k v]]
-                                            (when (and (= norm-auth64 (kp/normalize-pubkey-hex k))
-                                                       (string? v) (not (str/blank? v)))
-                                              (str/lower-case (str/trim v))))
-                                          (:trusted-mldsa65-pubkeys ctx))]
+                         pinned-dsa (when (some? norm-auth64)
+                                      (some (fn [[k v]]
+                                              (when (and (= norm-auth64 (kp/normalize-pubkey-hex k))
+                                                         (string? v) (not (str/blank? v)))
+                                                (str/lower-case (str/trim v))))
+                                            (:trusted-mldsa65-pubkeys ctx)))
+                         principal-proof (or (:pointer/principal-proof pointer) (:principal-proof pointer))
+                         require-pqc-id? (boolean (:require-pqc-identity? ctx))
+                         pqc-sig-alg? (or (= :mldsa65 sig-alg) (= :multisig-mldsa65 sig-alg))]
                      (cond
-                       (not (or (nil? sig-alg) (= :ed25519 sig-alg) (= :hybrid-ed25519-mldsa65 sig-alg)))
+                       (not (or (nil? sig-alg) (= :ed25519 sig-alg) (= :hybrid-ed25519-mldsa65 sig-alg) pqc-sig-alg?))
                        {:ok? false
                         :error :unsupported-pointer-sig-alg
                         :sig-alg sig-alg
                         :diagnose {:effect :diagnose :reason :unsupported-pointer-sig-alg :sig-alg sig-alg}}
+
+                       (and pqc-sig-alg? (map? principal-proof))
+                       (let [ver (principal/verify-principal-proof
+                                  auth
+                                  (crypto/canonical-signing-bytes payload)
+                                  principal-proof
+                                  (or (:dsa-provider ctx) (pqc/default-mldsa65-provider))
+                                  {:context :pointer :allow-v0? false})
+                             alg-matches? (and (:ok? ver)
+                                               (= sig-alg (:signer-alg ver))
+                                               (principal/pqc-signer-alg? (:signer-alg ver)))
+                             proof-pk-hex (when (and (= :mldsa65 sig-alg) (some? (:signer-pk principal-proof)))
+                                            (let [pk (:signer-pk principal-proof)]
+                                              (str/lower-case (if (string? pk) (str/trim pk) (basalt/bytes->hex pk)))))
+                             pin-mismatch? (and pinned-dsa (= :mldsa65 sig-alg) (not= pinned-dsa proof-pk-hex))]
+                         (cond
+                           pin-mismatch?
+                           {:ok? false
+                            :error :pqc-downgrade-rejected
+                            :diagnose {:effect :diagnose :reason :pqc-downgrade-rejected}}
+
+                           (not alg-matches?)
+                           {:ok? false
+                            :error :invalid-pointer-pqc-signature
+                            :detail (or (:error ver) :sig-alg-mismatch)
+                            :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
+
+                           :else
+                           (let [proof-res (verify-pointer-proof canon acl-res ctx)]
+                             (if-not (:ok? proof-res)
+                               proof-res
+                               {:ok? true
+                                :pointer (assoc canon
+                                                :pointer/sig-alg sig-alg
+                                                :pointer/principal-proof principal-proof)}))))
+
+                       pqc-sig-alg?
+                       {:ok? false
+                        :error :invalid-pointer-pqc-signature
+                        :diagnose {:effect :diagnose :reason :invalid-pointer-pqc-signature}}
+
+                       (and require-pqc-id? (not= :hybrid-ed25519-mldsa65 sig-alg))
+                       {:ok? false
+                        :error :pqc-identity-required
+                        :diagnose {:effect :diagnose :reason :pqc-identity-required}}
 
                        (and pinned-dsa (not= :hybrid-ed25519-mldsa65 sig-alg))
                        {:ok? false

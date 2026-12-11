@@ -17,6 +17,8 @@
             [bitecho.core.data :as data]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
             [clojure.set :as set]
@@ -636,6 +638,9 @@
        (assoc :trusted-mldsa65-pubkeys
               (or (:trusted-mldsa65-pubkeys instance)
                   (get-in policy [:subnet/gate :gate/trusted-mldsa65-pubkeys])))
+       (boolean (or (:require-pqc-identity? instance)
+                    (get-in policy [:subnet/gate :gate/require-pqc-identity?])))
+       (assoc :require-pqc-identity? true)
        dac (assoc :dac dac)
        (some? cur-ep) (assoc :current-epoch cur-ep)
        (set? revoked) (assoc :revoked-dac-ids revoked)))))
@@ -1129,39 +1134,60 @@
 ;; =============================================================================
 
 (defn- verify-directory-pop-payload
-  "Cryptographically verifies the agent Proof-of-Possession signature (and optional rotation signature)
-   on a directory descriptor/PoP map."
-  [pop-m]
-  (try
-    (let [domain (str/lower-case (str/trim (str (or (:domain pop-m) "bitecho.org"))))
-          nick (str/lower-case (str/trim (str (:nickname pop-m))))
-          agent-pub (normalize-hex (:pubkey pop-m))
-          hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-m)))))
-          ep (long (or (:epoch pop-m) 0))
-          prev-pub (normalize-hex (:prev-pubkey pop-m))
-          rot-sig (:rotation-signature pop-m)
-          suites (:crypto-suites pop-m)
-          suites-str (when (seq suites)
-                       (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
-          base-canonical (str "bitecho-directory-pop-v1|" domain "|" nick "|" agent-pub "|"
-                              (str/join "," hs) "|" ep "|" (or prev-pub ""))
-          canonical-str (if (seq suites-str)
-                          (str base-canonical "|" suites-str)
-                          base-canonical)
-          pub-bytes (when agent-pub (basalt/hex->bytes agent-pub))
-          sig-bytes (when (string? (:pop-signature pop-m)) (basalt/hex->bytes (:pop-signature pop-m)))
-          pop-ok? (boolean (and pub-bytes sig-bytes
-                                (crypto/verify pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes)))]
-      (if-not pop-ok?
-        false
-        (if (or prev-pub rot-sig)
-          (let [prev-bytes (when prev-pub (basalt/hex->bytes prev-pub))
-                rot-bytes (when (string? rot-sig) (basalt/hex->bytes rot-sig))]
-            (boolean (and prev-bytes rot-bytes
-                          (not= prev-pub agent-pub)
-                          (crypto/verify prev-bytes (fressian/utf8->bytes canonical-str) rot-bytes))))
-          true)))
-    (catch #?(:clj Exception :cljs :default) _ false)))
+  "Cryptographically verifies the agent Proof-of-Possession signature (or ML-DSA-65 `:principal-proof`
+   under `:context :pointer`) and optional rotation signature on a directory descriptor/PoP map."
+  ([pop-m]
+   (verify-directory-pop-payload pop-m nil))
+  ([pop-m opts]
+   (try
+     (let [allow-v0? (not (boolean (:require-pqc-identity? opts)))
+           domain (str/lower-case (str/trim (str (or (:domain pop-m) "bitecho.org"))))
+           nick (str/lower-case (str/trim (str (:nickname pop-m))))
+           raw-pk (:pubkey pop-m)
+           v1-pk (when (and (string? raw-pk) (str/starts-with? (str/lower-case (str/trim raw-pk)) "echp1"))
+                   (let [r (principal/normalize-id raw-pk {:allow-v0? false})]
+                     (when (:ok? r) (:principal-id r))))
+           agent-pub (or v1-pk (normalize-hex raw-pk))
+           hs (vec (sort (distinct (keep rendezvous/normalize-home-node (:home-set pop-m)))))
+           ep (long (or (:epoch pop-m) 0))
+           prev-pub (normalize-hex (:prev-pubkey pop-m))
+           rot-sig (:rotation-signature pop-m)
+           suites (:crypto-suites pop-m)
+           suites-str (when (seq suites)
+                        (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
+           base-canonical (str "bitecho-directory-pop-v1|" domain "|" nick "|" agent-pub "|"
+                               (str/join "," hs) "|" ep "|" (or prev-pub ""))
+           canonical-str (if (seq suites-str)
+                           (str base-canonical "|" suites-str)
+                           base-canonical)
+           canon-bytes (fressian/utf8->bytes canonical-str)
+           pproof (or (:principal-proof pop-m) (get pop-m "principal_proof"))
+           pop-ok? (cond
+                     (and (string? agent-pub) (map? pproof))
+                     (let [ver (principal/verify-principal-proof
+                                agent-pub canon-bytes pproof
+                                (pqc/default-mldsa65-provider)
+                                {:context :pointer :allow-v0? allow-v0?})]
+                       (and (true? (:ok? ver))
+                            (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+                     (and allow-v0? (nil? v1-pk) agent-pub (string? (:pop-signature pop-m)))
+                     (let [pub-bytes (basalt/hex->bytes agent-pub)
+                           sig-bytes (basalt/hex->bytes (:pop-signature pop-m))]
+                       (boolean (and pub-bytes sig-bytes
+                                     (crypto/verify pub-bytes canon-bytes sig-bytes))))
+
+                     :else false)]
+       (if-not pop-ok?
+         false
+         (if (or prev-pub rot-sig)
+           (let [prev-bytes (when prev-pub (basalt/hex->bytes prev-pub))
+                 rot-bytes (when (string? rot-sig) (basalt/hex->bytes rot-sig))]
+             (boolean (and allow-v0? prev-bytes rot-bytes
+                           (not= prev-pub agent-pub)
+                           (crypto/verify prev-bytes canon-bytes rot-bytes))))
+           true)))
+     (catch #?(:clj Exception :cljs :default) _ false))))
 
 (defn- normalize-spki-hex
   "Canonicalizes checksum-verified v1 `echp1...` Principal IDs, 64-char raw, or 88-char SPKI DER Ed25519 hex."
@@ -1219,42 +1245,51 @@
       {:blob blob :pointer ptr :descriptor desc})))
 
 (defn verify-directory-pointer
-  "Verifies a directory `Pointer` + target `Blob` (including agent PoP signature) against `trusted-directory-pubkey` and `current-epoch`."
-  [pointer blob trusted-directory-pubkey current-epoch]
-  (let [norm-dir (normalize-spki-hex trusted-directory-pubkey)
-        put-res (data/put-blob (data/init-blob-store) blob)
-        ctx (cond-> {:subnet (:pointer/subnet pointer)
-                     :path-acl [{:pattern "dir/*"
-                                 :principal {:type :directory-entity
-                                             :authority norm-dir
-                                             :owner-multisig {:threshold 1 :pubkeys [norm-dir]}}}]}
-              (integer? current-epoch) (assoc :current-epoch (long current-epoch)))]
-    (cond
-      (not (:ok? put-res))
-      {:ok? false :error :blob-cid-mismatch}
+  "Verifies a directory `Pointer` + target `Blob` (including agent PoP signature or ML-DSA-65
+   `:principal-proof`) against `trusted-directory-pubkey` (`echp1...` or Ed25519 SPKI) and `current-epoch`."
+  ([pointer blob trusted-directory-pubkey current-epoch]
+   (verify-directory-pointer pointer blob trusted-directory-pubkey current-epoch nil))
+  ([pointer blob trusted-directory-pubkey current-epoch opts]
+   (let [norm-dir (cond
+                    (and (string? trusted-directory-pubkey)
+                         (str/starts-with? (str/lower-case (str/trim trusted-directory-pubkey)) "echp1"))
+                    (let [r (principal/normalize-id trusted-directory-pubkey {:allow-v0? false})]
+                      (when (:ok? r) (:principal-id r)))
+                    :else (normalize-spki-hex trusted-directory-pubkey))
+         put-res (data/put-blob (data/init-blob-store) blob)
+         ctx (cond-> {:subnet (:pointer/subnet pointer)
+                      :path-acl [{:pattern "dir/*"
+                                  :principal {:type :directory-entity
+                                              :authority norm-dir
+                                              :owner-multisig {:threshold 1 :pubkeys [norm-dir]}}}]}
+               (integer? current-epoch) (assoc :current-epoch (long current-epoch))
+               (some? (:require-pqc-identity? opts)) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts))))]
+     (cond
+       (not (:ok? put-res))
+       {:ok? false :error :blob-cid-mismatch}
 
-      (not= (:blob/cid blob) (:pointer/target pointer))
-      {:ok? false :error :pointer-target-mismatch}
+       (not= (:blob/cid blob) (:pointer/target pointer))
+       {:ok? false :error :pointer-target-mismatch}
 
-      :else
-      (let [v-ptr (data/verify-pointer pointer ctx)]
-        (if-not (:ok? v-ptr)
-          v-ptr
-          (let [desc (try (fressian/decode-wire (:blob/bytes blob))
-                          (catch #?(:clj Exception :cljs :default) _ nil))]
-            (cond
-              (not (map? desc))
-              {:ok? false :error :malformed-descriptor}
+       :else
+       (let [v-ptr (data/verify-pointer pointer ctx)]
+         (if-not (:ok? v-ptr)
+           v-ptr
+           (let [desc (try (fressian/decode-wire (:blob/bytes blob))
+                           (catch #?(:clj Exception :cljs :default) _ nil))]
+             (cond
+               (not (map? desc))
+               {:ok? false :error :malformed-descriptor}
 
-              (not (verify-directory-pop-payload desc))
-              {:ok? false :error :invalid-pop-signature}
+               (not (verify-directory-pop-payload desc opts))
+               {:ok? false :error :invalid-pop-signature}
 
-              (and (integer? current-epoch)
-                   (< (long (:expires-epoch desc 0)) (long current-epoch)))
-              {:ok? false :error :descriptor-expired}
+               (and (integer? current-epoch)
+                    (< (long (:expires-epoch desc 0)) (long current-epoch)))
+               {:ok? false :error :descriptor-expired}
 
-              :else
-              {:ok? true :valid? true :descriptor desc :pointer (:pointer v-ptr)})))))))
+               :else
+               {:ok? true :valid? true :descriptor desc :pointer (:pointer v-ptr)}))))))))
 
 (defn sign-bootstrap-pointer
   "Wraps a bootstrap descriptor map into a Canonical Fressian `Blob` + signed `Pointer` at `\"bootstrap\"`."

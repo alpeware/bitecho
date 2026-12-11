@@ -19,6 +19,8 @@
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
@@ -789,6 +791,34 @@
                            :assertion-sig assertion-sig}
                     pop-sig (assoc :claimant-pop-sig pop-sig))}))
 
+(defn verify-claimant-pop
+  "Verifies direct-claim claimant Proof-of-Possession over `pop-tuple`:
+   - Accepts ML-DSA-65 (`0x03`) / `0x04` `:multisig-mldsa65` `:principal-proof` map (`:context :tx`).
+   - Accepts classical Ed25519 hex signature ONLY when `:require-pqc-identity?` is false."
+  [claimant-id pop-tuple sig-or-proof opts]
+  (let [allow-v0? (not (boolean (or (:require-pqc-identity? opts)
+                                    (get-in opts [:config :require-pqc-identity?]))))]
+    (cond
+      (and (map? sig-or-proof) (string? claimant-id))
+      (let [ver (principal/verify-principal-proof
+                 claimant-id
+                 (crypto/canonical-signing-bytes pop-tuple)
+                 sig-or-proof
+                 (pqc/default-mldsa65-provider)
+                 {:context :tx :allow-v0? allow-v0?})]
+        (and (true? (:ok? ver))
+             (or allow-v0?
+                 (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+      (and allow-v0?
+           (string? sig-or-proof)
+           (not (str/blank? sig-or-proof))
+           (string? claimant-id)
+           (not (str/starts-with? (str/lower-case claimant-id) "echp1")))
+      (boolean (crypto/verify-canonical claimant-id pop-tuple sig-or-proof))
+
+      :else false)))
+
 (defn verify-hardware-attestation
   "Fail-closed server-side WebAuthn/FIDO2 hardware attestation verifier (BIP-024 §2.9, F1 / F1-R).
    NEVER trusts any client-supplied boolean or unattested key; verifies:
@@ -802,7 +832,8 @@
    5. Real X.509 `x5c` certificate-chain verification against pinned `trusted-root-fingerprints`.
    6. FIDO2 hardware assertion signature (verified with attested COSE key) + Claimant PoP
       (in direct mode; omitted in blinded voucher mode where `voucher-commitment` is bound)."
-  [attestation-roots trusted-root-fps {:keys [attestation network-uri nonce claimant-pubkey voucher-commitment cred-hash]}]
+  [attestation-roots trusted-root-fps {:keys [attestation network-uri nonce claimant-pubkey voucher-commitment cred-hash
+                                              claimant-pop-proof principal-proof require-pqc-identity?]}]
   (let [roots-cfg (or attestation-roots spend-dac/default-faucet-attestation-roots)
         reject-none? (not (false? (:reject-fmt-none? roots-cfg)))
         pinned-fps (set (or trusted-root-fps (:trusted-root-fingerprints roots-cfg) #{}))
@@ -896,8 +927,14 @@
               {:ok? false :error :faucet-assertion-invalid :reason "invalid-fido2-assertion-signature"}
 
               (and (not blinded?)
-                   (or (nil? cl-spki) (not (string? pop-sig))
-                       (not (crypto/verify-canonical cl-spki pop-tuple pop-sig))))
+                   (let [claimant-id (or (when (and (string? claimant-pubkey)
+                                                    (str/starts-with? (str/lower-case (str/trim claimant-pubkey)) "echp1"))
+                                           (str/lower-case (str/trim claimant-pubkey)))
+                                         cl-spki)
+                         pop-proof (or claimant-pop-proof principal-proof
+                                       (:claimant-pop-proof attestation) (:principal-proof attestation)
+                                       pop-sig)]
+                     (not (verify-claimant-pop claimant-id pop-tuple pop-proof {:require-pqc-identity? require-pqc-identity?}))))
               {:ok? false :error :faucet-claimant-pop-invalid :reason "invalid-claimant-pop-signature"}
 
               :else
@@ -977,7 +1014,11 @@
                        :nonce nonce
                        :claimant-pubkey claimant-pk
                        :voucher-commitment voucher-comm
-                       :cred-hash supplied-cred-hash})]
+                       :cred-hash supplied-cred-hash
+                       :claimant-pop-proof (:claimant-pop-proof claim-req)
+                       :principal-proof (:principal-proof claim-req)
+                       :require-pqc-identity? (boolean (or (:require-pqc-identity? state)
+                                                           (get-in state [:config :require-pqc-identity?])))})]
          (cond
            (not (:ok? att-res))
            (fail! (update state :challenges dissoc nonce) (:error att-res) (:reason att-res))
@@ -1198,7 +1239,27 @@
 
       (or (nil? issuer)
           (and expected-issuer (not= issuer expected-issuer))
-          (not (crypto/verify-canonical issuer tuple (:issuer-sig voucher))))
+          (let [allow-v0? (not (boolean (or (:require-pqc-identity? state)
+                                            (get-in state [:config :require-pqc-identity?]))))
+                proof (:issuer-principal-proof voucher)]
+            (not (cond
+                   (map? proof)
+                   (let [ver (principal/verify-principal-proof
+                              issuer
+                              (crypto/canonical-signing-bytes tuple)
+                              proof
+                              (pqc/default-mldsa65-provider)
+                              {:context :tx :allow-v0? allow-v0?})]
+                     (and (true? (:ok? ver))
+                          (or allow-v0?
+                              (principal/pqc-signer-alg? (:signer-alg ver)))))
+
+                   (and allow-v0?
+                        (string? (:issuer-sig voucher))
+                        (not (str/starts-with? issuer "echp1")))
+                   (crypto/verify-canonical issuer tuple (:issuer-sig voucher))
+
+                   :else false))))
       {:ok? false :error :invalid-voucher-signature :state (update-in state [:diagnostics :invalid-voucher-signature] (fnil inc 0))
        :effects [{:effect :diagnose :reason :invalid-voucher-signature}]}
 
