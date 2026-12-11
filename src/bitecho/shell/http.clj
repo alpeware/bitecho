@@ -12,7 +12,6 @@
      `206 Partial Content`, gzip compression, and zero-heap `FileChannel` streaming via `bitecho.shell.blob-fs` (Gap G6).
    - Hot-reloadable X.509 TLS manager integrated with `\"tls/current-cert\"` follower replication."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
@@ -2108,10 +2107,8 @@
    v1 `echp1...` Principal ID (case-insensitive input normalized to lowercase before Bech32m check)."
   [s]
   (boolean
-   (when (string? s)
-     (let [t (str/trim s)]
-       (or (boolean (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" t))
-           (true? (:ok? (bech32m/bech32m->principal (str/lower-case t)))))))))
+   (and (string? s)
+        (relay/valid-chain-state-pubkey? s))))
 
 (defn- handle-relay-chain-state
   [^HttpExchange exchange req config subnet-runtime]
@@ -2160,7 +2157,7 @@
                               (catch Exception _ []))
 
                             (and local-only? subnet-runtime (:validator-node subnet-runtime))
-                            (let [effective-pk (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
+                            (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
                               (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
                                 (infra/fetch-validator-chain-state-snapshots!
                                  subnet-runtime
@@ -2179,7 +2176,7 @@
                             (and subnet-runtime (or (:validator-node subnet-runtime)
                                                     (:validator-bootstrap config)
                                                     (:validator-bootstrap subnet-runtime)))
-                            (let [effective-pk (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
+                            (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
                               (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
                                 (let [v-snaps (try
                                                 (infra/fetch-validator-chain-state-snapshots!

@@ -9,6 +9,7 @@
    - Rule 1 (Strict TDD & Generative Invariants), Rule 2 (Pure Sans-IO), Rule 5 (Zero Silent Failures)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -24,6 +25,21 @@
     (let [t (str/lower-case (str/trim s))]
       (when (re-matches #"(?:302a300506032b6570032100)?[0-9a-f]{64}" t)
         t))))
+
+(defn normalize-chain-state-pubkey
+  "Returns canonical lowercase trimmed pubkey string (64/88 hex chars or checksum-verified `echp1...` principal), else nil."
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    (let [t (str/lower-case (str/trim s))]
+      (or (normalize-pubkey-hex t)
+          (when (true? (:ok? (bech32m/bech32m->principal t)))
+            t)))))
+
+(defn valid-chain-state-pubkey?
+  "Returns true iff `s` is nil (omitted query parameter) or a valid 64/88-hex pubkey or checksum-verified `echp1...` principal."
+  [s]
+  (or (nil? s)
+      (some? (normalize-chain-state-pubkey s))))
 
 (defn normalize-relay-base-url
   "Normalizes a relay URL by trimming whitespace, stripping trailing slashes,

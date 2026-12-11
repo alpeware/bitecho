@@ -2908,12 +2908,10 @@
                                                                     (get qparams "local_only")
                                                                     (get qparams "local-only")
                                                                     ""))))
-                    valid-pk? (or (nil? pubkey)
-                                  (and (string? pubkey)
-                                       (re-matches #"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{88}$" (str/trim pubkey))))]
+                    valid-pk? (relay/valid-chain-state-pubkey? pubkey)]
                 (if-not valid-pk?
                   (send-json! res 400 {:ok false :error "invalid-pubkey"})
-                  (let [effective-pk (or pubkey (:default-sender rt))
+                  (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender rt))
                         eff-nonce (or nonce (str (.now js/Date)))
                         burn-fl (long (or (get-in (:config rt) [:burn-floor])
                                           (get-in (:config rt) [:min-signaling-burn])
