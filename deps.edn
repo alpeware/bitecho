@@ -5,7 +5,7 @@
         alpeware/clj-fressian {:git/url "https://bitecho.org/git/clj-fressian.git"
                                :git/sha "64caf46ed1e6957b9d3e7488f7acedeaa93c9878"}
         alpeware/clj-datachannel {:git/url "https://bitecho.org/git/clj-datachannel.git"
-                                  :git/sha "159f8e4b25c3c399a652b5fb74c8d838170aa631"}
+                                  :git/sha "31f8bb2b5730c878fa53451d5096683634578942"}
         alpeware/clj-datalog {:git/url "https://github.com/alpeware/clj-datalog.git"
                               :git/sha "18886c3f72f2140aa3d2f23a073efac28036cfef"}
         org.babashka/sci {:mvn/version "0.8.41"}
