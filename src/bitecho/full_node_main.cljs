@@ -6512,6 +6512,11 @@
                              (boolean (get-in config [:cluster :listen-agents?] false)))
          agent-port (int (get-in config [:cluster :agent-port] 5010))
          agent-tcp-port (int (or (get-in config [:cluster :agent-tcp-port]) agent-port 5010))
+         ingress-tcp-port-raw (get-in config [:cluster :ingress-tcp-port])
+         ingress-tcp-port (when (and (number? ingress-tcp-port-raw)
+                                     (pos? (int ingress-tcp-port-raw))
+                                     (not= (int ingress-tcp-port-raw) agent-tcp-port))
+                            (int ingress-tcp-port-raw))
          peer-ice-pwds (atom {})
          agent-listener (when listen-agents?
                           (api/listen! {:port agent-port
@@ -6525,6 +6530,12 @@
                                                 :ice-creds (:ice-creds identity)
                                                 :peer-ice-pwds peer-ice-pwds}
                                                {:on-connection (make-agent-connection-handler ctx peer-ice-pwds)}))
+         ingress-tcp-listener (when (and listen-agents? ingress-tcp-port)
+                                (api/listen-tcp! {:port ingress-tcp-port
+                                                  :cert-data (:cert-data identity)
+                                                  :ice-creds (:ice-creds identity)
+                                                  :peer-ice-pwds peer-ice-pwds}
+                                                 {:on-connection (make-agent-connection-handler ctx peer-ice-pwds)}))
          val-stun-port (long (or (get-in config [:stun :port])
                                  (get-in config [:cluster :stun-port])
                                  (:stun-port config)
@@ -6562,6 +6573,7 @@
                  (when-let [srv @http-srv-atom] (try (.close srv) (catch :default _ nil)))
                  (when agent-listener (try (api/close! agent-listener) (catch :default _ nil)))
                  (when agent-tcp-listener (try (api/close! agent-tcp-listener) (catch :default _ nil)))
+                 (when ingress-tcp-listener (try (api/close! ingress-tcp-listener) (catch :default _ nil)))
                  (when-let [sf (:stop-fn @val-stun-handle-atom)] (try (sf) (catch :default _ nil)))
                  (doseq [[peer-hex _] @peer-conns]
                    (apply-mesh-conn-event! peer-conns peer-hex {:type :shutdown}))
@@ -6588,6 +6600,7 @@
       :peer-snapshot-waiters peer-snapshot-waiters
       :agent-listener agent-listener
       :agent-tcp-listener agent-tcp-listener
+      :ingress-tcp-listener ingress-tcp-listener
       :http-server-atom http-srv-atom
       :config config
       :stop! stop!})))

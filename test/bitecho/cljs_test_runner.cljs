@@ -15,6 +15,7 @@
             [bitecho.core.bip043-test]
             [bitecho.core.data-test]
             [bitecho.core.protocol-test]
+            [bitecho.core.protocol.dns-test]
             [bitecho.core.protocol.relay-test]
             [bitecho.core.subnet-test]
             [bitecho.crypto.principal-test]
@@ -128,6 +129,7 @@
              'bitecho.core.bip043-test
              'bitecho.core.data-test
              'bitecho.core.protocol-test
+             'bitecho.core.protocol.dns-test
              'bitecho.core.protocol.relay-test
              'bitecho.core.subnet-test
              'bitecho.crypto.principal-test

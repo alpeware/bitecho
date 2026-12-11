@@ -730,15 +730,50 @@
          :authority []}))))
 
 (def ^:private node-ingress-map
-  {"node1.ingress" :ns1
-   "node2.ingress" :ns2
-   "node3.ingress" :ns3})
+  {"node1.ingress" {:node :node1 :fallback :ns1}
+   "node2.ingress" {:node :node2 :fallback :ns2}
+   "node3.ingress" {:node :node3 :fallback :ns3}})
+
+(defn- valid-ipv4-str
+  [s]
+  (when (and (string? s) (parse-ipv4 s))
+    (str/trim s)))
+
+(defn- valid-ipv6-str
+  [s]
+  (when (and (string? s) (parse-ipv6 s))
+    (str/trim s)))
+
+(defn- node-cfg-ipv4
+  [node-cfg]
+  (when (map? node-cfg)
+    (or (valid-ipv4-str (:ip4 node-cfg))
+        (valid-ipv4-str (:ip node-cfg)))))
+
+(defn- resolve-node-ingress-cfg
+  "Ingress DNS Option A: resolves validator ingress aliases (`node1.ingress`..`node3.ingress`)
+   using:
+   1. `[:cluster :nodes :nodeN]` (`:ip4` or `:ip`, validated IPv4),
+   2. `[:http :connect-routes \"<relative>.<matched-domain>:443\" :host]` (validated IPv4),
+   3. fallback to `[:cluster :nodes :nsN]` ONLY when neither validator IP nor connect-route host is present."
+  [config relative matched-domain]
+  (when-let [{:keys [node fallback]} (get node-ingress-map relative)]
+    (let [val-cfg (get-in config [:cluster :nodes node])
+          val-ip4 (node-cfg-ipv4 val-cfg)
+          val-ip6 (when (map? val-cfg) (valid-ipv6-str (:ip6 val-cfg)))
+          route-key (str relative "." matched-domain ":443")
+          route-ip4 (valid-ipv4-str (get-in config [:http :connect-routes route-key :host]))]
+      (cond
+        val-ip4 (cond-> {:ip4 val-ip4} val-ip6 (assoc :ip6 val-ip6))
+        route-ip4 (cond-> {:ip4 route-ip4} val-ip6 (assoc :ip6 val-ip6))
+        val-ip6 {:ip6 val-ip6}
+        :else (get-in config [:cluster :nodes fallback])))))
 
 (defn- resolve-static-node-query
   [base-response qname qtype node-cfg ttl config now-ms]
   (case qtype
     (:A :ANY)
-    (if-let [ip4 (:ip4 node-cfg)]
+    (if-let [ip4 (node-cfg-ipv4 node-cfg)]
       (assoc base-response
              :rcode :noerror
              :answers [{:name qname :type :A :class :IN :ttl ttl :rdata ip4}]
@@ -749,7 +784,7 @@
              :authority [(make-soa-record config now-ms)]))
 
     :AAAA
-    (if-let [ip6 (:ip6 node-cfg)]
+    (if-let [ip6 (when (map? node-cfg) (valid-ipv6-str (:ip6 node-cfg)))]
       (assoc base-response
              :rcode :noerror
              :answers [{:name qname :type :AAAA :class :IN :ttl ttl :rdata ip6}]
@@ -1018,8 +1053,7 @@
 
                ;; 2b. Static node ingress aliases (node1.ingress..node3.ingress)
                (contains? node-ingress-map relative)
-               (let [node-kw (get node-ingress-map relative)
-                     node-cfg (get-in config [:cluster :nodes node-kw])]
+               (let [node-cfg (resolve-node-ingress-cfg config relative matched-domain)]
                  (resolve-static-node-query base-response qname qtype node-cfg default-ttl config now-ms))
 
                :else
