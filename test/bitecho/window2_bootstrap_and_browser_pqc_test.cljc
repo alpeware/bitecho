@@ -466,9 +466,15 @@
       (let [parsed (light-core/parse-bootstrap-descriptor-pure crlf-txt)]
         (is (map? (:principal-proof parsed)))
         (is (true? (:ok? (light-core/verify-bootstrap-descriptor pqc-pid parsed 20 {:require-pqc-identity? true}))))))
-    (testing "MED-1b: oversized (>262144 hex chars) or malformed Authority Principal Proof fails cleanly without throwing"
-      (is (nil? (:principal-proof (light-core/parse-bootstrap-descriptor-pure oversized-txt))))
-      (is (nil? (:principal-proof (light-core/parse-bootstrap-descriptor-pure malformed-txt)))))
+    (testing "MED-1b: oversized (>262144 hex chars) or malformed Authority Principal Proof flags explicit error"
+      (let [ov-parsed (light-core/parse-bootstrap-descriptor-pure oversized-txt)
+            mf-parsed (light-core/parse-bootstrap-descriptor-pure malformed-txt)]
+        (is (nil? (:principal-proof ov-parsed)))
+        (is (= :invalid-principal-proof (:principal-proof-error ov-parsed)))
+        (is (false? (:ok? (light-core/verify-bootstrap-descriptor pqc-pid ov-parsed 20))))
+        (is (nil? (:principal-proof mf-parsed)))
+        (is (= :invalid-principal-proof (:principal-proof-error mf-parsed)))
+        (is (false? (:ok? (light-core/verify-bootstrap-descriptor pqc-pid mf-parsed 20))))))
     #?(:clj
        (let [unsigned-file (java.io.File/createTempFile "w2-unsigned-" ".txt")
              crlf-file (java.io.File/createTempFile "w2-crlf-" ".txt")
@@ -476,17 +482,17 @@
              oversized-file (java.io.File/createTempFile "w2-oversized-" ".txt")]
          (try
            (spit unsigned-file (str (clojure.string/join "\r\n" (remove #(clojure.string/starts-with? % "Authority Principal Proof:")
-                                                                       (clojure.string/split (str pqc-txt) #"\n")))
+                                                                        (clojure.string/split (str pqc-txt) #"\n")))
                                     "\r\n"))
            (spit crlf-file (clojure.string/replace crlf-txt (str raw-pp-match "\r\n") (str raw-pp-match "  \r\n")))
            (spit ed-file (light-core/format-bootstrap-txt-pure ed-signed-desc))
            (spit oversized-file oversized-txt)
-           (testing "MED-1 JVM discovery parser preserves CRLF :principal-proof and rejects oversized proof"
+           (testing "MED-1 JVM discovery parser preserves CRLF/trailing-space :principal-proof and rejects oversized proof with explicit error"
              (let [parsed-crlf (discovery/load-bootstrap-descriptor!
                                 (.getAbsolutePath crlf-file)
                                 {:expected-authority-pubkey pqc-pid :verify-signature? true :current-epoch 20 :require-pqc-identity? true})]
                (is (map? (:principal-proof parsed-crlf))))
-             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Bootstrap descriptor verification failed"
+             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid descriptor: Authority Principal Proof hex is invalid or oversized"
                                    (discovery/load-bootstrap-descriptor!
                                     (.getAbsolutePath oversized-file)
                                     {:expected-authority-pubkey pqc-pid :verify-signature? true :current-epoch 20 :require-pqc-identity? true}))))
@@ -495,7 +501,7 @@
                                    (discovery/load-bootstrap-descriptor!
                                     (.getAbsolutePath unsigned-file)
                                     {:require-pqc-identity? true :current-epoch 20})))
-             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Bootstrap descriptor verification failed"
+             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid descriptor: Authority Principal Proof hex is invalid or oversized"
                                    (discovery/load-bootstrap-descriptor!
                                     (.getAbsolutePath oversized-file)
                                     {:require-pqc-identity? true :current-epoch 20}))))
@@ -505,8 +511,9 @@
              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Bootstrap descriptor verification failed"
                                    (discovery/load-verified-bootstrap-descriptor!
                                     (.getAbsolutePath ed-file) ed-pid 20 {:require-pqc-identity? true}))))
-           (testing "HIGH-1 shell/light_node runtime callers forward :require-pqc-identity?"
-             (let [run-one-shot! (requiring-resolve 'bitecho.shell.light-node/run-one-shot!)
+           (testing "HIGH-1 shell/light_node runtime callers (serve, one-shot, mcp) forward :require-pqc-identity?"
+             (let [run-serve! (requiring-resolve 'bitecho.shell.light-node/run-serve!)
+                   run-one-shot! (requiring-resolve 'bitecho.shell.light-node/run-one-shot!)
                    run-mcp! (requiring-resolve 'bitecho.shell.light-node/run-mcp!)
                    captured-opts (atom nil)
                    tmp-dir (doto (java.io.File/createTempFile "w2-ln-state-" "") (.delete) (.mkdirs))]
@@ -515,6 +522,12 @@
                                (fn [_src opts]
                                  (reset! captured-opts opts)
                                  (throw (ex-info "mock-untrusted" {:type :UntrustedBootstrapDescriptor :error :pqc-identity-required})))]
+                   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"mock-untrusted"
+                                         (run-serve! {:state-dir (.getAbsolutePath tmp-dir)
+                                                      :bootstrap (.getAbsolutePath unsigned-file)
+                                                      :require-pqc-identity? true})))
+                   (is (= {:require-pqc-identity? true} @captured-opts))
+                   (reset! captured-opts nil)
                    (let [res (run-one-shot! {:state-dir (.getAbsolutePath tmp-dir)
                                              :bootstrap (.getAbsolutePath unsigned-file)
                                              :require-pqc-identity? true
@@ -552,4 +565,22 @@
        (is (string? (aget res "cause")))
        (is (= (inc before-count) after-count))
        (is (string? last-err))
-       (is (clojure.string/includes? last-err "untrusted-bootstrap-descriptor:")))))
+       (is (clojure.string/includes? last-err "untrusted-bootstrap-descriptor:"))
+       (testing "LOW-3 browser connect-mesh enforces expiry when currentEpoch > expires-epoch"
+         (let [pqc-seed (.encode (js/TextEncoder.) "w2-r2-low3-expiry")
+               pqc-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 pqc-seed))
+               pqc-pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key pqc-kp)))
+               exp-desc (light-core/sign-bootstrap-descriptor
+                         {:signer-alg :mldsa65 :signer-pk (:public-key pqc-kp) :signer-sk (:private-key pqc-kp)}
+                         {:network :devnet
+                          :domain "devnet.bitecho.org"
+                          :authority-pubkey pqc-pid
+                          :issued-epoch 10
+                          :expires-epoch 100
+                          :nodes {:node1 {:ip "127.0.0.1" :agent-port 9001}}})
+               res-exp (browser-main/connect-mesh #js {:bootstrap exp-desc
+                                                       :expectedAuthorityPubkey pqc-pid
+                                                       :currentEpoch 200})]
+           (is (false? (aget res-exp "ok")))
+           (is (= "untrusted-bootstrap-descriptor" (aget res-exp "error")))
+           (is (string? (aget res-exp "cause"))))))))

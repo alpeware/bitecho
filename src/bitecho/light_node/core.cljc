@@ -14034,6 +14034,9 @@
                (and (some? auth-pub) (not (contains? trusted-auths auth-pub)))
                {:ok? false :valid? false :error :authority-pubkey-mismatch}
 
+               (some? (:principal-proof-error desc))
+               {:ok? false :valid? false :error "invalid-principal-proof"}
+
                (and (nil? auth-pub) (nil? single-trusted))
                {:ok? false :valid? false :error :authority-pubkey-mismatch}
 
@@ -14172,11 +14175,12 @@
                               (assoc acc :signature (str/trim (second (re-find #"^Authority Signature:\s*(.+)$" t))))
                               (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)
                               (let [raw-pp (str/trim (second (re-find #"^Authority Principal Proof:\s*([^\s]+)$" t)))
-                                    parsed-pp (try (fressian/decode-wire (fressian/hex->bytes raw-pp))
-                                                   (catch #?(:clj Exception :cljs :default) _ nil))]
+                                    parsed-pp (when (and (<= (count raw-pp) 262144) (even? (count raw-pp)))
+                                                (try (fressian/decode-wire (fressian/hex->bytes raw-pp))
+                                                     (catch #?(:clj Exception :cljs :default) _ nil)))]
                                 (if (map? parsed-pp)
                                   (assoc acc :principal-proof parsed-pp)
-                                  acc))
+                                  (assoc acc :principal-proof-error :invalid-principal-proof)))
                               (re-find #"^Treasury Public Key:\s*(.+)$" t)
                               (assoc acc :treasury-pubkey (str/trim (second (re-find #"^Treasury Public Key:\s*(.+)$" t))))
                               (re-find #"^Custody Public Key:\s*(.+)$" t)

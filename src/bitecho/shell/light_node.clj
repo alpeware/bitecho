@@ -3925,7 +3925,10 @@
             state-file (str (io/file state-dir "state.fressian"))
             cmd-file (:cmd-file opts)
             identity (load-or-create-light-identity! state-dir opts)
-            bootstrap (discovery/load-bootstrap-descriptor! (:bootstrap opts))
+            bootstrap (discovery/load-bootstrap-descriptor!
+                       (:bootstrap opts)
+                       (when (contains? opts :require-pqc-identity?)
+                         {:require-pqc-identity? (boolean (:require-pqc-identity? opts))}))
             load-diags-atom (atom [])
             loaded-state (load-light-state! state-file
                                             (cond-> {:diagnostics-atom load-diags-atom}
@@ -4195,7 +4198,18 @@
       :try-delegate! (fn [sd rcm o on-done] (on-done (try-delegate-one-shot-to-daemon! sd rcm o)))
       :state-file-path (fn [sd] (str (io/file sd "state.fressian")))
       :load-identity! load-or-create-light-identity!
-      :load-bootstrap! (fn [bpath on-done] (on-done {:ok? true :descriptor (discovery/load-bootstrap-descriptor! bpath)}))
+      :load-bootstrap! (fn [bpath on-done]
+                         (try
+                           (on-done {:ok? true
+                                     :descriptor (discovery/load-bootstrap-descriptor!
+                                                  bpath
+                                                  (when (contains? opts :require-pqc-identity?)
+                                                    {:require-pqc-identity? (boolean (:require-pqc-identity? opts))}))})
+                           (catch Exception e
+                             (if (true? (:require-pqc-identity? opts))
+                               (on-done {:ok? false
+                                         :error (or (:error (ex-data e)) (ex-message e) :bootstrap-verification-failed)})
+                               (throw e)))))
       :load-state! (fn [sf o]
                      (load-light-state! sf (cond-> {:diagnostics-atom load-diags-atom}
                                              (some? (:min-free-disk-bytes o)) (assoc :min-free-disk-bytes (:min-free-disk-bytes o)))))
@@ -4320,7 +4334,14 @@
         in-reader (or (:in-reader opts) (BufferedReader. (InputStreamReader. System/in StandardCharsets/UTF_8)))]
     (binding [*out* *err*]
       (let [identity (load-or-create-light-identity! state-dir)
-            bootstrap (try (discovery/load-bootstrap-descriptor! (:bootstrap opts)) (catch Exception _ nil))
+            bootstrap (try (discovery/load-bootstrap-descriptor!
+                            (:bootstrap opts)
+                            (when (contains? opts :require-pqc-identity?)
+                              {:require-pqc-identity? (boolean (:require-pqc-identity? opts))}))
+                           (catch Exception e
+                             (when (true? (:require-pqc-identity? opts))
+                               (throw e))
+                             nil))
             loaded-state (load-light-state! state-file (cond-> {} (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))
             hyd (light-rt/hydrate-startup-state loaded-state identity bootstrap opts)
             base-state (apply-jvm-startup-diagnostics!

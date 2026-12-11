@@ -1898,13 +1898,35 @@
          target-desc (or (:bootstrap opts-map)
                          (get-in cur-node [:light-state :bootstrap])
                          default-bootstrap-descriptor)
-         v-opts (browser/resolve-browser-bootstrap-verify-opts cur-node opts-map default-authority-pubkey)]
-     (if-not (:ok? (light-core/verify-bootstrap-descriptor
-                    (:authority v-opts)
-                    target-desc
-                    0
-                    (select-keys v-opts [:require-pqc-identity?])))
-       (clj->js {:ok false :error "untrusted-bootstrap-descriptor"})
+         v-opts (browser/resolve-browser-bootstrap-verify-opts cur-node opts-map default-authority-pubkey)
+         ;; Use caller-supplied epoch or synced node finalized epoch when available;
+         ;; pre-sync default is 0 (0 skips expiry checks until initial network epoch sync).
+         cur-epoch (long (or (:currentEpoch opts-map)
+                             (:current-epoch opts-map)
+                             (:epoch opts-map)
+                             (get-in cur-node [:light-state :finalized-epoch])
+                             (get-in cur-node [:light-state :current-epoch])
+                             0))
+         v-res (light-core/verify-bootstrap-descriptor
+                (:authority v-opts)
+                target-desc
+                cur-epoch
+                (select-keys v-opts [:require-pqc-identity?]))]
+     (if-not (:ok? v-res)
+       (let [err-key (:error v-res)
+             cause-str (cond
+                         (keyword? err-key) (name err-key)
+                         (string? err-key) err-key
+                         (some? err-key) (str err-key)
+                         :else "unknown")]
+         (when-let [na @active-node-atom]
+           (swap! na (fn [st]
+                       (-> st
+                           (update-in [:light-state :diagnostics :untrusted-bootstrap-descriptor] (fnil inc 0))
+                           (assoc-in [:light-state :diagnostics :last-error]
+                                     (str "untrusted-bootstrap-descriptor:" cause-str)))))
+           (notify-ui-listeners!))
+         (clj->js {:ok false :error "untrusted-bootstrap-descriptor" :cause cause-str}))
        (let [node-atom (or @active-node-atom (init-node nil))
              _opts-map opts-map
              _ (doseq [[_nid tid] @keepalive-timers-atom]

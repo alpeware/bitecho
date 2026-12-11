@@ -500,9 +500,14 @@
         sig (find-header #"(?i)^Authority Signature:\s*([0-9a-fA-F]+)")
         pp-raw (find-header #"(?i)^Authority Principal Proof:\s*([^\s]+)")
         pproof (when pp-raw
-                 (let [parsed-pp (try (fressian/decode-wire (fressian/hex->bytes (str/trim pp-raw)))
-                                      (catch :default _ nil))]
-                   (when (map? parsed-pp) parsed-pp)))
+                 (let [raw-pp (str/trim pp-raw)
+                       parsed-pp (when (and (<= (count raw-pp) 262144) (even? (count raw-pp)))
+                                   (try (fressian/decode-wire (fressian/hex->bytes raw-pp))
+                                        (catch :default _ nil)))]
+                   (when-not (map? parsed-pp)
+                     (throw (ex-info "Invalid descriptor: Authority Principal Proof hex is invalid or oversized"
+                                     {:error :invalid-descriptor :field "principal-proof"})))
+                   parsed-pp))
         treasury-raw (find-header #"(?i)^Treasury Public Key:\s*([^\s]+)")
         custody-raw (find-header #"(?i)^Custody Public Key:\s*([^\s]+)")
         dir-raw (find-header #"(?i)^Directory Authority Public Key:\s*([^\s]+)")
@@ -1370,6 +1375,7 @@
                                current-epoch (:current-epoch opts)
                                req-pqc-id? (boolean (:require-pqc-identity? opts))
                                must-verify? (or (true? verify-sig?)
+                                                (true? req-pqc-id?)
                                                 (some? expected-pk)
                                                 (and (not (false? verify-sig?))
                                                      (or remote-url? (some? (:signature desc)) (map? (:principal-proof desc)))))]
@@ -6457,7 +6463,9 @@
             cmd-file (:cmd-file opts)
             identity (load-or-create-light-identity! state-dir opts)]
         (load-bootstrap-descriptor!
-         (:bootstrap opts) nil
+         (:bootstrap opts)
+         (when (contains? opts :require-pqc-identity?)
+           {:require-pqc-identity? (boolean (:require-pqc-identity? opts))})
          (fn [b-res]
            (if-not (:ok? b-res)
              (do
@@ -6887,7 +6895,12 @@
     :try-delegate! try-delegate-one-shot-to-daemon!
     :state-file-path (fn [sd] (.join node-path sd "state.fressian"))
     :load-identity! load-or-create-light-identity!
-    :load-bootstrap! (fn [bpath on-done] (load-bootstrap-descriptor! bpath nil on-done))
+    :load-bootstrap! (fn [bpath on-done]
+                       (load-bootstrap-descriptor!
+                        bpath
+                        (when (contains? opts :require-pqc-identity?)
+                          {:require-pqc-identity? (boolean (:require-pqc-identity? opts))})
+                        on-done))
     :apply-telemetry! apply-telemetry-cli-opts!
     :load-state! (fn [sf o]
                    (load-light-state! sf (cond-> {} (some? (:min-free-disk-bytes o)) (assoc :min-free-disk-bytes (:min-free-disk-bytes o)))))
@@ -7023,8 +7036,13 @@
         load-opts (cond-> {}
                     (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts)))]
     (load-bootstrap-descriptor!
-     (:bootstrap opts) nil
+     (:bootstrap opts)
+     (when (contains? opts :require-pqc-identity?)
+       {:require-pqc-identity? (boolean (:require-pqc-identity? opts))})
      (fn [b-res]
+       (when (and (not (:ok? b-res)) (true? (:require-pqc-identity? opts)))
+         (throw (ex-info (str "Bootstrap descriptor verification failed: " (:error b-res))
+                         {:type :UntrustedBootstrapDescriptor :error (:error b-res)})))
        (let [bootstrap (when (:ok? b-res) (:descriptor b-res))
              _ (when-not (:ok? b-res)
                  (.write (.-stderr js/process)

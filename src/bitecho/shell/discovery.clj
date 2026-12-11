@@ -177,11 +177,16 @@
         issued-match (re-find #"(?im)^Issued Epoch:\s*([0-9]+)" txt-str)
         expires-match (re-find #"(?im)^Expires Epoch:\s*([0-9]+)" txt-str)
         sig-match (re-find #"(?im)^Authority Signature:\s*([0-9a-fA-F]+)" txt-str)
-        pp-match (re-find #"(?im)^Authority Principal Proof:\s*([^\s]+)$" txt-str)
+        pp-match (re-find #"(?im)^Authority Principal Proof:\s*([^\s]+)" txt-str)
         pproof (when pp-match
-                 (let [parsed-pp (try (fressian/decode-wire (fressian/hex->bytes (str/trim (second pp-match))))
-                                      (catch Exception _ nil))]
-                   (when (map? parsed-pp) parsed-pp)))
+                 (let [raw-pp (str/trim (second pp-match))
+                       parsed-pp (when (and (<= (count raw-pp) 262144) (even? (count raw-pp)))
+                                   (try (fressian/decode-wire (fressian/hex->bytes raw-pp))
+                                        (catch Exception _ nil)))]
+                   (when-not (map? parsed-pp)
+                     (throw (ex-info "Invalid descriptor: Authority Principal Proof hex is invalid or oversized"
+                                     {:error :invalid-descriptor :field "principal-proof"})))
+                   parsed-pp))
         treasury-match (re-find #"(?im)^Treasury Public Key:\s*([^\s]+)" txt-str)
         custody-match (re-find #"(?im)^Custody Public Key:\s*([^\s]+)" txt-str)
         dir-match (re-find #"(?im)^Directory Authority Public Key:\s*([^\s]+)" txt-str)
@@ -439,6 +444,7 @@
                              (empty? expected-pk)
                              (str/blank? (str expected-pk)))
          must-verify? (or (true? verify-sig?)
+                          (true? req-pqc-id?)
                           (some? expected-pk)
                           (and (not (false? verify-sig?))
                                (or remote-url? (some? (:signature desc)) (map? (:principal-proof desc)))))]
@@ -460,12 +466,15 @@
   "Unconditionally verifies expected-authority-pubkey signature on bootstrap descriptor.
    Fails closed throwing ex-info if descriptor is missing, unsigned, tampered, or expired."
   ([source-or-url expected-authority-pubkey]
-   (load-verified-bootstrap-descriptor! source-or-url expected-authority-pubkey nil))
+   (load-verified-bootstrap-descriptor! source-or-url expected-authority-pubkey nil nil))
   ([source-or-url expected-authority-pubkey current-epoch]
+   (load-verified-bootstrap-descriptor! source-or-url expected-authority-pubkey current-epoch nil))
+  ([source-or-url expected-authority-pubkey current-epoch opts]
    (when (str/blank? (str expected-authority-pubkey))
      (throw (ex-info "expected-authority-pubkey must not be blank"
                      {:type :UntrustedBootstrapDescriptor :error :missing-expected-authority-pubkey})))
    (load-bootstrap-descriptor! source-or-url
-                               {:expected-authority-pubkey expected-authority-pubkey
-                                :verify-signature? true
-                                :current-epoch current-epoch})))
+                               (merge (when (map? opts) opts)
+                                      {:expected-authority-pubkey expected-authority-pubkey
+                                       :verify-signature? true
+                                       :current-epoch current-epoch}))))
