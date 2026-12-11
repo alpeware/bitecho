@@ -76,6 +76,7 @@
             [bitecho.v02322-hotfix-test]
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]
+            [bitecho.window1-step2b-fleet-mldsa65-test]
             [bitecho.wire-negotiation-test]
             [cljs.test :as test :refer-macros [run-tests]]))
 
@@ -133,6 +134,7 @@
              'bitecho.crypto.principal-wave1d-test
              'bitecho.window1-ceremony-prep-test
              'bitecho.window1-step2-mldsa65-shell-test
+             'bitecho.window1-step2b-fleet-mldsa65-test
              'bitecho.d45-bip018-hardening-and-failover-test
              'bitecho.d46-bip019-fepoch1-test
              'bitecho.d47-bip020-delivery-telemetry-test

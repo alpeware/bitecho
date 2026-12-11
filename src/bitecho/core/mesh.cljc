@@ -208,10 +208,10 @@
                           diet-state)
           secrets-and-ephemeral-stripped
           (-> (apply dissoc queue-handled
-                     :keypair :keys :node-private-key :treasury-privkey :custody-privkey
+                     :keypair :keys :node-private-key :mldsa65-keypair :treasury-privkey :custody-privkey
                      ephemeral-snapshot-keys)
               (cond-> (map? (:config queue-handled))
-                (update :config dissoc :keypair :keys :node-private-key :treasury-privkey :custody-privkey)))]
+                (update :config dissoc :keypair :keys :node-private-key :mldsa65-keypair :treasury-privkey :custody-privkey)))]
       (-> secrets-and-ephemeral-stripped
           scrub-top-level-unserializable
           normalize-record-bearing-keys))))
@@ -924,9 +924,12 @@
                    (get-in cluster-cfg [:custody-privkey]))
         vk-raw (or (:validator-keys cfg)
                    (get-in cfg [:protocol :validator-keys])
-                   (get-in cluster-cfg [:validator-keys]))]
-    (cond-> {}
-      vk-raw (assoc :validator-keys vk-raw)
+                   (get-in cluster-cfg [:validator-keys]))
+        req-pqc-qc? (boolean (or (:require-pqc-validator-qc? cfg)
+                                 (get-in cfg [:protocol :require-pqc-validator-qc?])
+                                 (get-in cluster-cfg [:require-pqc-validator-qc?])))]
+    (cond-> {:require-pqc-validator-qc? req-pqc-qc?}
+      vk-raw (assoc :validator-keys (sm/normalize-validator-keys vk-raw))
       (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger]))
       (assoc :genesis-ledger (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger])))
 
@@ -1016,13 +1019,16 @@
          base-state (sm/init-state initial-peers pubkey-hex proto-cfg)]
      (merge base-state
             overrides
-            {:node-id node-id
-             :node-pubkey pubkey-hex
-             :node-private-key privkey-bytes
-             :keypair (or (:keypair identity) {:public pubkey-bytes :private privkey-bytes})
-             :validators validators
-             :peers-map peers-map
-             :mesh-nodes mesh-nodes})))
+            (cond-> {:node-id node-id
+                     :node-pubkey pubkey-hex
+                     :node-private-key privkey-bytes
+                     :keypair (or (:keypair identity) {:public pubkey-bytes :private privkey-bytes})
+                     :validators validators
+                     :peers-map peers-map
+                     :mesh-nodes mesh-nodes}
+              (:mldsa65-keypair identity) (assoc :mldsa65-keypair (:mldsa65-keypair identity))
+              (:principal-id identity) (assoc :principal-id (:principal-id identity))
+              (:sig-alg identity) (assoc :sig-alg (:sig-alg identity))))))
   ([cfg identity loaded-state]
    (if loaded-state
      (rebind-restored-state loaded-state cfg identity)
@@ -1161,7 +1167,10 @@
                                 :needs-ledger-reconcile? true}
                          (seq effective-validators) (assoc :validators effective-validators)
                          (seq effective-mesh-nodes) (assoc :mesh-nodes effective-mesh-nodes)
-                         (seq effective-peers-map) (assoc :peers-map effective-peers-map)))]
+                         (seq effective-peers-map) (assoc :peers-map effective-peers-map)
+                         (:mldsa65-keypair identity) (assoc :mldsa65-keypair (:mldsa65-keypair identity))
+                         (:principal-id identity) (assoc :principal-id (:principal-id identity))
+                         (:sig-alg identity) (assoc :sig-alg (:sig-alg identity))))]
     (-> rebound
         (dissoc :epoch-started-at-ms :last-proposal-dwell-epoch)
         streamlet/repair-corrupt-block-depths
@@ -1695,7 +1704,12 @@
          conn-dropped (long (or (:conn_dropped conn-diag-summary) 0))
          conn-stale (long (or (:conn_stale conn-diag-summary) 0))
          k-bps (long (or (:k-bps state) (get-in state [:config :treasury-k-bps]) (get-in state [:config :k-bps]) treasury/default-k-bps))
-         corrupt-depth-repaired (long (or (get-in state [:diagnostics :corrupt-block-depth-repaired]) 0))]
+         corrupt-depth-repaired (long (or (get-in state [:diagnostics :corrupt-block-depth-repaired]) 0))
+         principal-id (or (:principal-id state) (get-in state [:config :principal-id]) "none")
+         sig-alg (or (:sig-alg state) (get-in state [:config :sig-alg]) (if (:mldsa65-keypair state) "mldsa65" "ed25519"))
+         req-pqc-qc? (boolean (or (:require-pqc-validator-qc? state) (get-in state [:config :require-pqc-validator-qc?])))
+         pqc-qc-ready? (boolean (and (some? (:mldsa65-keypair state))
+                                     (seq (or (:validator-keys state) (get-in state [:config :validator-keys])))))]
      (str "role=" role
           " epoch=" epoch
           " head=" head
@@ -1713,6 +1727,10 @@
           " conn_stale=" conn-stale
           " k_bps=" k-bps
           " corrupt_block_depth_repaired=" corrupt-depth-repaired
+          " principal_id=" principal-id
+          " sig_alg=" sig-alg
+          " require_pqc_validator_qc=" req-pqc-qc?
+          " validator_pqc_qc_ready=" pqc-qc-ready?
           "\n"))))
 
 (defn- parse-long-or-zero [s]

@@ -171,6 +171,12 @@
     :type :boolean
     :default false
     :shells all-shells
+    :security-relevant? true}
+   {:flag "--require-pqc-validator-qc"
+    :config-key :require-pqc-validator-qc?
+    :type :boolean
+    :default false
+    :shells #{:full-node}
     :security-relevant? true}])
 
 (def security-relevant-flags
@@ -341,7 +347,8 @@
    `ctl/status` / `/statusz` (BIP-022 §4.1 A.1 + Step 3 Ceremony Window 1)."
   [{:keys [subnet-id subnet-id-overridden? trusted-dac-anchors trusted-dac-anchors-provenance
            trusted-deploy-authorities pin-version auto-update-pointer keystore-security-tier
-           principal-id sig-alg require-pqc-identity? require-pqc?]}]
+           principal-id sig-alg require-pqc-identity? require-pqc?
+           require-pqc-validator-qc? validator-pqc-qc-ready?]}]
   (let [dac-set (parse-anchor-list trusted-dac-anchors)
         dep-set (parse-anchor-list trusted-deploy-authorities)
         prov (or trusted-dac-anchors-provenance
@@ -357,7 +364,9 @@
      :principal-id (when (and (string? principal-id) (not (str/blank? principal-id))) principal-id)
      :sig-alg (when (and (string? sig-alg) (not (str/blank? sig-alg))) sig-alg)
      :require-pqc-identity? (boolean require-pqc-identity?)
-     :require-pqc? (boolean require-pqc?)}))
+     :require-pqc? (boolean require-pqc?)
+     :require-pqc-validator-qc? (boolean require-pqc-validator-qc?)
+     :validator-pqc-qc-ready? (boolean validator-pqc-qc-ready?)}))
 
 (defn security-flags->wire
   "Serializes a `:security-flags` echo map to canonical snake_case JSON/wire keys."
@@ -376,7 +385,9 @@
      "principal_id" (:principal-id echo)
      "sig_alg" (:sig-alg echo)
      "require_pqc_identity" (boolean (:require-pqc-identity? echo))
-     "require_pqc" (boolean (:require-pqc? echo))}))
+     "require_pqc" (boolean (:require-pqc? echo))
+     "require_pqc_validator_qc" (boolean (:require-pqc-validator-qc? echo))
+     "validator_pqc_qc_ready" (boolean (:validator-pqc-qc-ready? echo))}))
 
 (defn format-artifact-get-out-receipt
   "Formats the compact JSON metadata receipt for `artifact-get --out <file>` (BIP-022 §4.1 A.1),

@@ -100,7 +100,9 @@
                       :principal-id (safe-map-get state :principal-id)
                       :sig-alg (safe-map-get state :sig-alg)
                       :require-pqc-identity? (boolean (safe-map-get state :require-pqc-identity? false))
-                      :require-pqc? (boolean (safe-map-get state :require-pqc? false))}))
+                      :require-pqc? (boolean (safe-map-get state :require-pqc? false))
+                      :require-pqc-validator-qc? (boolean (safe-map-get state :require-pqc-validator-qc? false))
+                      :validator-pqc-qc-ready? (boolean (safe-map-get state :validator-pqc-qc-ready? false))}))
         wire (flags/security-flags->wire base-echo)]
     (assoc wire
            "subnet_override" (boolean (get wire "subnet_id_overridden"))

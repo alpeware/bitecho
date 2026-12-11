@@ -46,4 +46,39 @@ In `src/bitecho/state_machine.cljc`:
 1. **Rendezvous Exemption (Documented Q5 §4 Compromise):**
    - `src/bitecho/light_node/core.cljc` (`rendezvous-classical-suites` & `rendezvous-reveal` initial DM at `L11644`) intentionally remains on classical X25519 suites because 2-phase rendezvous does not yet carry ML-KEM-768 encapsulation. All direct sealed DMs (`offer`, `accept`, `send`, inbound `open`) enforce `:require-pqc?` fail-closed.
 2. **Browser Cleanup Tracker (Phase 4 Browser Pass):**
-   - `src/bitecho/browser_main.cljs:2920` currently hardcodes `"suite-v1-aes256gcm"` on a legacy browser path. Tracked for Phase 4 browser cleanup (Owner: **Vector + Lumen**) before marking browser CNDL purge complete in Phase 7.
+   - `src/bitecho/browser_main.cljs:2920` hardcoded `"suite-v1-aes256gcm"` was closed at `1a1704f`. Browser `:require-pqc?` remains default `false` until browser `:p2p-direct` hybrid accept lands.
+
+---
+
+## 4. Phase 1 + Phase 5 Fleet-Node ML-DSA-65 Cutover Runbook (Step 2b)
+
+> **Applies to:** `ns1..ns3`, `node1..node3` (6-node `quorum=4` Streamlet committee + WebRTC relay/bootstrap fleet).
+> **Prerequisite:** Step 2b merged + built (`bitecho-full-node.cjs`), fresh Simon GO (`Axiom`), and Window 1 Freeze active.
+
+### 4.1 Idempotent ML-DSA-65 Provisioning (Zero Downtime)
+1. Back up each node's `<state-dir>/identity/keystore.enc.edn` (`0600`) before provisioning.
+2. Run the idempotent headless CLI verb on each of the 6 fleet hosts:
+   ```bash
+   node bitecho-full-node.cjs provision-mldsa65 \
+     --identity-dir <state-dir>/identity \
+     --keystore-passphrase-file <path-to-keystore.pass>
+   ```
+   (Alias: `rotate-identity`; `--state-dir <dir>` is also accepted.)
+   - First run generates an independent random 32B ML-DSA-65 seed (NEVER derived from Ed25519), preserves all existing DTLS/ICE metadata in `keystore.enc.edn` (`0600`), verifies round-trip on disk, and emits JSON:
+     `{"ok":true,"already_provisioned":false,"ed25519_pubkey_hex":"...","principal_id":"echp1...","sig_alg":"mldsa65","mldsa65_pubkey_hex":"...","keystore_path":"...","keystore_security_tier":"encrypted-keystore-0600"}`.
+   - Re-running is a strict no-op (`"already_provisioned":true`) and never overwrites keys.
+3. Collect all 6 `{ed25519_pubkey_hex -> {:alg :mldsa65 :principal-id "echp1..." :pk-hex "<3904-hex>"}}` descriptors into `:validator-keys` in each node's `config.edn` (normalized automatically into raw `:pk-bytes` by `sm/normalize-validator-keys`).
+
+### 4.2 Rolling-Upgrade Cutover (Zero Committee Stall) + Phase 5 DTLS/ICE & Browser Rebuild
+1. **Wave A (Rolling dual-signing, `--require-pqc-validator-qc` OFF):**
+   - Roll `node1..node3` and `ns1..ns3` one-by-one onto the Step 2b bundle with `:validator-keys` populated in `config.edn`.
+   - Upgraded nodes attach ML-DSA-65 `:principal-proof` (under `:context :vote`) alongside classical Ed25519 `:signature` on Streamlet proposals, votes, and checkpoint QCs; both upgraded and not-yet-upgraded peers maintain `quorum=4` with zero stall.
+   - During the single Phase 1+5 cutover on relay/bootstrap hosts, regenerate fresh DTLS cert/fingerprint & ICE credentials, republish `bootstrap.txt` / `config.edn` peer entries, and perform the **single** `dist/bitecho-browser.js` rebuild (keeping browser `:require-pqc?` default `false` for uninterrupted Chrome 155).
+   - Verify `/statusz` JSON `security_flags` on all `6/6` hosts reports:
+     `principal_id: "echp1..."`, `sig_alg: "mldsa65"`, `require_pqc: true`, `validator_pqc_qc_ready: true`, `require_pqc_validator_qc: false`.
+2. **Wave B (Strict PQC validator QC enforcement, `--require-pqc-validator-qc` ON):**
+   - Only after `6/6` hosts confirm `validator_pqc_qc_ready: true` and healthy epoch advancement, flip `--require-pqc-validator-qc` (or `:require-pqc-validator-qc? true` in `config.edn`) across `6/6`.
+   - Confirm `/statusz` JSON `security_flags.require_pqc_validator_qc: true` on `6/6` and verify classical-only votes/blocks/checkpoint QCs are rejected fail-closed.
+3. **Phase 6 Reconciliation & Phase 7 Soak:**
+   - Reconcile balances, DACs, escrows, and `:rotation-registry` against Phase 0 snapshot `3cb0f0bc...`.
+   - Only after Phase 7 soak passes and Circle/Simon sign off: scrub retained `0600` pre-Phase-4 plaintext `node-identity.edn` files across `slimbeast` and fleet hosts.

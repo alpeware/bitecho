@@ -284,6 +284,83 @@
                     :pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))
                     :kdesc {:alg :mldsa65 :pk-bytes (:public-key dsa-kp)}}))))))))))
 
+(defn provision-keystore-mldsa65
+  "Pure Sans-IO idempotent ML-DSA-65 provisioning for `bitecho.keystore/v1` (Step 3 Ceremony Step 2b).
+   - Opens `keystore-map` with `passphrase` (fail-closed on wrong passphrase or corrupt format).
+   - If `:mldsa65-seed-hex` is already present and valid in `:metadata`: returns an idempotent no-op
+     (`:modified? false :already-provisioned? true`) with the existing `principal-id` & `mldsa65-pubkey-hex`.
+   - If `:mldsa65-seed-hex` is present but corrupt/mismatched: fails closed (`:ok? false`) without overwriting.
+   - If absent: generates an independent 32-byte ML-DSA-65 seed (or uses `mldsa65-seed-bytes`, NEVER derived
+     from the Ed25519 seed), merges `:mldsa65-seed-hex`, `:principal-id`, and `:sig-alg` into existing
+     `:metadata` (preserving DTLS cert/key/fingerprint and ICE creds), re-seals, and round-trip verifies."
+  ([opts]
+   (provision-keystore-mldsa65 opts (pqc/default-mldsa65-provider)))
+  ([{:keys [keystore-map passphrase mldsa65-seed-bytes now-ms]} _dsa-provider]
+   (let [opened (open-keystore-edn keystore-map passphrase)]
+     (if-not (:ok? opened)
+       (let [err (or (:error opened) :invalid-passphrase-or-corrupt)]
+         {:ok? false
+          :error err
+          :diagnose {:effect :diagnose :reason :keystore-unlock-failed :detail (name err)}})
+       (let [existing (open-keystore-mldsa65 opened _dsa-provider)]
+         (cond
+           (not (:ok? existing))
+           (let [err (or (:error existing) :invalid-mldsa65-seed)]
+             {:ok? false
+              :error err
+              :diagnose {:effect :diagnose :reason :mldsa65-keystore-corrupt :detail (name err)}})
+
+           (:present? existing)
+           {:ok? true
+            :already-provisioned? true
+            :modified? false
+            :keystore-map keystore-map
+            :ed25519-pubkey-hex (:pubkey opened)
+            :principal-id (:principal-id existing)
+            :sig-alg "mldsa65"
+            :mldsa65-pubkey-hex (:pk-hex existing)
+            :kdesc (:kdesc existing)}
+
+           :else
+           (let [dsa-seed (or mldsa65-seed-bytes (crypto/random-bytes 32))
+                 dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
+             (if-not (:ok? dsa-kp)
+               {:ok? false
+                :error :mldsa65-keygen-failed
+                :diagnose {:effect :diagnose :reason :mldsa65-keygen-failed}}
+               (let [derived (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))
+                     pid (:principal-id derived)
+                     pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))
+                     seed-hex (str/lower-case (fressian/bytes->hex dsa-seed))
+                     new-meta (merge (or (:metadata opened) {})
+                                     {:mldsa65-seed-hex seed-hex
+                                      :principal-id pid
+                                      :sig-alg "mldsa65"})
+                     new-ks (seal-keystore-edn {:pubkey (:pubkey opened)
+                                                :seed-bytes (:seed-bytes opened)
+                                                :passphrase passphrase
+                                                :created-ms (long (or (:created-ms opened) now-ms 0))
+                                                :metadata new-meta})
+                     verify-open (open-keystore-edn new-ks passphrase)
+                     verify-dsa (when (:ok? verify-open)
+                                  (open-keystore-mldsa65 verify-open _dsa-provider))]
+                 (if-not (and (:ok? verify-open)
+                              (:ok? verify-dsa)
+                              (:present? verify-dsa)
+                              (= pid (:principal-id verify-dsa)))
+                   {:ok? false
+                    :error :keystore-roundtrip-verification-failed
+                    :diagnose {:effect :diagnose :reason :keystore-roundtrip-verification-failed}}
+                   {:ok? true
+                    :already-provisioned? false
+                    :modified? true
+                    :keystore-map new-ks
+                    :ed25519-pubkey-hex (:pubkey opened)
+                    :principal-id pid
+                    :sig-alg "mldsa65"
+                    :mldsa65-pubkey-hex pk-hex
+                    :kdesc {:alg :mldsa65 :principal-id pid :pk-bytes (:public-key dsa-kp)}}))))))))))
+
 (defn build-v0-to-mldsa65-rotation-bundle
   "Pure Sans-IO helper generating an independent ML-DSA-65 keypair from `mldsa65-seed-bytes`
    (or fresh 32-byte random entropy, NEVER derived from the retired Ed25519 seed), deriving its

@@ -659,9 +659,12 @@
                    (get-in cluster-cfg [:custody-privkey]))
         vk-raw (or (:validator-keys cfg)
                    (get-in cfg [:protocol :validator-keys])
-                   (get-in cluster-cfg [:validator-keys]))]
-    (cond-> {}
-      vk-raw (assoc :validator-keys vk-raw)
+                   (get-in cluster-cfg [:validator-keys]))
+        req-pqc-qc? (boolean (or (:require-pqc-validator-qc? cfg)
+                                 (get-in cfg [:protocol :require-pqc-validator-qc?])
+                                 (get-in cluster-cfg [:require-pqc-validator-qc?])))]
+    (cond-> {:require-pqc-validator-qc? req-pqc-qc?}
+      vk-raw (assoc :validator-keys (sm/normalize-validator-keys vk-raw))
       (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger]))
       (assoc :genesis-ledger (or (:genesis-ledger cfg) (get-in cluster-cfg [:genesis-ledger])))
 
@@ -1530,9 +1533,14 @@
          conn-dropped (long (or (:conn_dropped conn-diag-summary) 0))
          conn-stale (long (or (:conn_stale conn-diag-summary) 0))
          k-bps (long (or (:k-bps state) (get-in state [:config :treasury-k-bps]) (get-in state [:config :k-bps]) treasury/default-k-bps))
-         corrupt-depth-repaired (long (or (get-in state [:diagnostics :corrupt-block-depth-repaired]) 0))]
-     (format "role=%s epoch=%d head=%s notarized=%d finalized=%d peers=%d/%d supply=%d minted=%d burns=%d finalized_epoch=%d burn_digest=%s pending_receipts=%d failed_receipts=%d conn_dropped=%d conn_stale=%d k_bps=%d corrupt_block_depth_repaired=%d\n"
-             role epoch head notarized finalized (long connected-count) (long total-peers) supply minted burns finalized-epoch burn-digest pending-receipts failed-receipts conn-dropped conn-stale k-bps corrupt-depth-repaired))))
+         corrupt-depth-repaired (long (or (get-in state [:diagnostics :corrupt-block-depth-repaired]) 0))
+         principal-id (or (:principal-id state) (get-in state [:config :principal-id]) "none")
+         sig-alg (or (:sig-alg state) (get-in state [:config :sig-alg]) (if (:mldsa65-keypair state) "mldsa65" "ed25519"))
+         req-pqc-qc? (boolean (or (:require-pqc-validator-qc? state) (get-in state [:config :require-pqc-validator-qc?])))
+         pqc-qc-ready? (boolean (and (some? (:mldsa65-keypair state))
+                                     (seq (or (:validator-keys state) (get-in state [:config :validator-keys])))))]
+     (format "role=%s epoch=%d head=%s notarized=%d finalized=%d peers=%d/%d supply=%d minted=%d burns=%d finalized_epoch=%d burn_digest=%s pending_receipts=%d failed_receipts=%d conn_dropped=%d conn_stale=%d k_bps=%d corrupt_block_depth_repaired=%d principal_id=%s sig_alg=%s require_pqc_validator_qc=%s validator_pqc_qc_ready=%s\n"
+             role epoch head notarized finalized (long connected-count) (long total-peers) supply minted burns finalized-epoch burn-digest pending-receipts failed-receipts conn-dropped conn-stale k-bps corrupt-depth-repaired principal-id sig-alg req-pqc-qc? pqc-qc-ready?))))
 
 (defn parse-statusz-line
   "Parses a statusz line string into a keyword map with numeric fields parsed as longs."

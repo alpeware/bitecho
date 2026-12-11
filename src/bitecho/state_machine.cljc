@@ -140,6 +140,8 @@
       :else
       cmd)))
 
+(declare normalize-validator-keys)
+
 (defn init-state
   "Initializes the pure Bitecho state map.
    node-pubkey should be the hex-encoded public key of this node.
@@ -156,7 +158,8 @@
          view-size (:basalt-max-view-size cfg)]
      {:node-pubkey node-pubkey
       :config cfg
-      :validator-keys (or (:validator-keys cfg) {})
+      :validator-keys (normalize-validator-keys (:validator-keys cfg))
+      :require-pqc-validator-qc? (boolean (:require-pqc-validator-qc? cfg))
       :epoch 0
       :epoch-entropy epoch-entropy
       :epoch-burns {}
@@ -253,19 +256,42 @@
       (:rotation-registry state)
       (assoc :rotation-registry (:rotation-registry state)))))
 
+(defn normalize-validator-keys
+  "Pure helper normalizing epoch `:validator-keys` maps (`{id -> {:alg :mldsa65 :pk-bytes ... :pk-hex ...}}`)
+   so config-file hex strings (`:pk-hex` or hex-encoded `:pk-bytes`) become raw byte arrays in `:pk-bytes`."
+  [validator-keys]
+  (if (and (map? validator-keys) (seq validator-keys))
+    (into {}
+          (keep (fn [[k desc]]
+                  (when (and (some? k) (map? desc))
+                    (let [raw-pk (or (:pk-bytes desc) (:pk-hex desc) (:mldsa65-pubkey-hex desc))
+                          pk-b (cond
+                                 (fressian/bytes? raw-pk) raw-pk
+                                 (string? raw-pk)
+                                 (try (fressian/hex->bytes (string/trim raw-pk))
+                                      (catch #?(:clj Exception :cljs :default) _ nil))
+                                 :else nil)
+                          norm-desc (cond-> desc
+                                      pk-b (assoc :pk-bytes pk-b)
+                                      (string? (:alg desc)) (assoc :alg (keyword (:alg desc))))]
+                      [(str k) norm-desc]))))
+          validator-keys)
+    {}))
+
 (defn merge-validator-keys
   "Pure helper merging epoch `:validator-keys` descriptors (`{principal-id -> kdesc}`)
    into both `[:validator-keys]` and `[:config :validator-keys]` for Streamlet ML-DSA-65
    vote & checkpoint QC verification (Phase 1 / Wave 1D follow-up)."
   [state validator-keys]
-  (if (and (map? validator-keys) (seq validator-keys))
-    (let [merged (merge (or (:validator-keys state) {})
-                        (or (get-in state [:config :validator-keys]) {})
-                        validator-keys)]
-      (-> state
-          (assoc :validator-keys merged)
-          (assoc-in [:config :validator-keys] merged)))
-    state))
+  (let [norm-new (normalize-validator-keys validator-keys)]
+    (if (seq norm-new)
+      (let [merged (merge (normalize-validator-keys (:validator-keys state))
+                          (normalize-validator-keys (get-in state [:config :validator-keys]))
+                          norm-new)]
+        (-> state
+            (assoc :validator-keys merged)
+            (assoc-in [:config :validator-keys] merged)))
+      state)))
 
 (defn apply-principal-rotation
   "Pure transition applying a §2.4 rotation-continuity record into `(:rotation-registry state)`.
@@ -4444,6 +4470,27 @@
     :state-digest (str state-digest)
     :signature (sign-checkpoint-attestation privkey finalized-epoch latest-finalized-block-hash state-digest)}))
 
+(defn sign-checkpoint-attestation-principal
+  "Step 2b: Signs a checkpoint attestation with BOTH classical Ed25519 (`:signature`, rolling-upgrade
+   compatible) AND ML-DSA-65 `:principal-proof` (under `:context :vote`, bound to `:validator-keys`)."
+  [privkey validator-pubkey mldsa65-keypair finalized-epoch latest-finalized-block-hash state-digest]
+  (let [base (sign-checkpoint-attestation privkey validator-pubkey finalized-epoch latest-finalized-block-hash state-digest)
+        msg-bytes (checkpoint-signing-bytes finalized-epoch latest-finalized-block-hash state-digest)]
+    (if (and (map? mldsa65-keypair)
+             (fressian/bytes? (:public-key mldsa65-keypair))
+             (fressian/bytes? (:private-key mldsa65-keypair)))
+      (let [pres (principal/sign-principal-proof
+                  {:signer-alg :mldsa65
+                   :signer-pk (:public-key mldsa65-keypair)
+                   :signer-sk (:private-key mldsa65-keypair)
+                   :context :vote}
+                  msg-bytes)]
+        (if (:ok? pres)
+          (cond-> (assoc base :principal-proof (:proof pres))
+            (:principal-id mldsa65-keypair) (assoc :principal-id (:principal-id mldsa65-keypair)))
+          base))
+      base)))
+
 (defn sign-checkpoint-attestation-hybrid
   "BIP-047 Phase 2C: Signs a checkpoint attestation with BOTH Ed25519 (`:signature`, N+1 compatible)
    and ML-DSA-65 (`:sig-alg :hybrid-ed25519-mldsa65`, `:mldsa65-sig`, `:mldsa65-pk`, `:mldsa65-pk-sig`)
@@ -4510,7 +4557,10 @@
                               (vec (for [[voter vote] (get-in state [:block-vote-proofs b-hash] {})]
                                      (into {:voter voter} vote))))
         my-att (when (and my-priv my-pub b-hash (contains? (set vals-vec) my-pub))
-                 (sign-checkpoint-attestation my-priv my-pub fin-epoch b-hash digest))
+                 (if (:mldsa65-keypair state)
+                   (sign-checkpoint-attestation-principal
+                    my-priv my-pub (:mldsa65-keypair state) fin-epoch b-hash digest)
+                   (sign-checkpoint-attestation my-priv my-pub fin-epoch b-hash digest)))
         existing-qc (or (get-in state [:checkpoint-qcs [fin-epoch b-hash]]) [])
         qc (vec (vals (into {}
                             (map (fn [a] [(:validator a) a])
@@ -4580,13 +4630,26 @@
            (= digest (compute-checkpoint-state-digest snapshot))
            (pos? (count auth-vals))
            (let [msg-bytes (checkpoint-signing-bytes fin-epoch b-hash digest)
+                 strict-pqc-qc? (boolean (or (:require-pqc-validator-qc? state)
+                                             (get-in state [:config :require-pqc-validator-qc?])
+                                             (:require-pqc-validator-qc? pin-opts)))
+                 norm-vks (normalize-validator-keys
+                           (merge (or (get-in state [:config :validator-keys]) {})
+                                  (or (:validator-keys state) {})))
                  valid-signers
                  (reduce
                   (fn [acc att]
                     (let [v-hex (:validator att)
                           sig (:signature att)
-                          kdesc (or (get-in state [:validator-keys v-hex])
-                                    (get-in state [:config :validator-keys v-hex]))
+                          kdesc (let [low (when (string? v-hex) (string/lower-case (string/trim v-hex)))
+                                      spki-prefix "302a300506032b6570032100"
+                                      alt (cond
+                                            (and (string? low) (= 88 (count low)) (string/starts-with? low spki-prefix)) (subs low 24)
+                                            (and (string? low) (= 64 (count low))) (str spki-prefix low)
+                                            :else nil)]
+                                  (or (get norm-vks v-hex)
+                                      (when low (get norm-vks low))
+                                      (when alt (get norm-vks alt))))
                           pub-raw (or (get-in state [:peers-map v-hex])
                                       (when (and (string? v-hex)
                                                  (or (= 64 (count v-hex)) (= 88 (count v-hex)))
@@ -4595,65 +4658,70 @@
                       (if (and (string? v-hex)
                                (contains? auth-vals v-hex)
                                (not (contains? acc v-hex))
-                               (or (and kdesc (:principal-proof att))
-                                   (and pub-raw sig))
+                               (if strict-pqc-qc?
+                                 (and kdesc (:principal-proof att))
+                                 (or (and kdesc (:principal-proof att))
+                                     (and pub-raw sig)))
                                (try
                                  (if (and kdesc (:principal-proof att))
-                                   (true? (:ok? (principal/verify-principal-proof
-                                                 v-hex msg-bytes (:principal-proof att)
-                                                 (or (:dsa-provider pin-opts) (pqc/default-mldsa65-provider))
-                                                 {:context :vote :allow-v0? (not (boolean (:require-pqc-identity? state)))})))
-                                   (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))
-                                         sig-bytes (cond
-                                                     (fressian/bytes? sig) sig
-                                                     (string? sig) (fressian/hex->bytes sig)
-                                                     :else (to-byte-array sig))]
-                                     (and (crypto/verify pub-bytes msg-bytes sig-bytes)
-                                          (streamlet/verify-hybrid-signature-fields att pub-bytes msg-bytes pin-opts))))
+                                   (streamlet/verify-validator-principal-proof
+                                    v-hex kdesc msg-bytes (:principal-proof att) pin-opts)
+                                   (and (not strict-pqc-qc?)
+                                        (let [pub-bytes (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw)))
+                                              sig-bytes (cond
+                                                          (fressian/bytes? sig) sig
+                                                          (string? sig) (fressian/hex->bytes sig)
+                                                          :else (to-byte-array sig))]
+                                          (and (crypto/verify pub-bytes msg-bytes sig-bytes)
+                                               (streamlet/verify-hybrid-signature-fields att pub-bytes msg-bytes pin-opts)))))
                                  (catch #?(:clj Exception :cljs :default) _
                                    false)))
                         (conj acc v-hex)
                         acc)))
                   #{}
                   qc)]
-             (>= (count valid-signers) q-thresh))
-           (or (empty? proofs)
-               (let [valid-voters
-                     (reduce
-                      (fn [acc p]
-                        (let [v-hex (or (:voter p) (when (string? (:voter p)) (:voter p)))
-                              sig (or (:voter-signature p) (:signature p))
-                              val-kdesc (streamlet/resolve-validator-key state v-hex)
-                              pub-raw (or val-kdesc
-                                          (get-in state [:peers-map v-hex])
-                                          (when (and (string? v-hex)
-                                                     (or (= 64 (count v-hex)) (= 88 (count v-hex)))
-                                                     (re-matches #"^[0-9a-fA-F]+$" v-hex))
-                                            (fressian/hex->bytes v-hex)))]
-                          (if (and (string? v-hex)
-                                   (contains? auth-vals v-hex)
-                                   (not (contains? acc v-hex))
-                                   pub-raw
-                                   sig
-                                   (try
-                                     (let [pub-or-desc (if (map? pub-raw)
-                                                         pub-raw
-                                                         (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw))))
-                                           vote-map (cond-> (assoc p :block-hash (or (:block-hash p) b-hash))
-                                                      (nil? (:voter-signature p))
-                                                      (assoc :voter-signature (if (fressian/bytes? sig)
-                                                                                (basalt/bytes->hex sig)
-                                                                                (str sig))))
-                                           eff-opts (cond-> (or pin-opts {})
-                                                      (:validator-keys state) (assoc :validator-keys (:validator-keys state)))]
-                                       (streamlet/verify-vote-signature vote-map pub-or-desc eff-opts))
-                                     (catch #?(:clj Exception :cljs :default) _
-                                       false)))
-                            (conj acc v-hex)
-                            acc)))
-                      #{}
-                      proofs)]
-                 (>= (count valid-voters) q-thresh))))))))
+             (and (>= (count valid-signers) q-thresh)
+                  (or (empty? proofs)
+                      (let [valid-voters
+                            (reduce
+                             (fn [acc p]
+                               (let [v-hex (or (:voter p) (when (string? (:voter p)) (:voter p)))
+                                     sig (or (:voter-signature p) (:signature p))
+                                     is-v1-pid? (and (string? v-hex)
+                                                     (string/starts-with? (string/lower-case (string/trim v-hex)) "echp1"))
+                                     val-kdesc (when is-v1-pid?
+                                                 (streamlet/resolve-validator-key (assoc state :validator-keys norm-vks) v-hex))
+                                     pub-raw (or val-kdesc
+                                                 (get-in state [:peers-map v-hex])
+                                                 (when (and (string? v-hex)
+                                                            (or (= 64 (count v-hex)) (= 88 (count v-hex)))
+                                                            (re-matches #"^[0-9a-fA-F]+$" v-hex))
+                                                   (fressian/hex->bytes v-hex)))]
+                                 (if (and (string? v-hex)
+                                          (contains? auth-vals v-hex)
+                                          (not (contains? acc v-hex))
+                                          pub-raw
+                                          sig
+                                          (try
+                                            (let [pub-or-desc (if (map? pub-raw)
+                                                                pub-raw
+                                                                (if (fressian/bytes? pub-raw) pub-raw (fressian/hex->bytes (str pub-raw))))
+                                                  vote-map (cond-> (assoc p :block-hash (or (:block-hash p) b-hash))
+                                                             (nil? (:voter-signature p))
+                                                             (assoc :voter-signature (if (fressian/bytes? sig)
+                                                                                       (basalt/bytes->hex sig)
+                                                                                       (str sig))))
+                                                  eff-opts (cond-> (or pin-opts {})
+                                                             (seq norm-vks) (assoc :validator-keys norm-vks)
+                                                             strict-pqc-qc? (assoc :require-pqc-validator-qc? true))]
+                                              (streamlet/verify-vote-signature vote-map pub-or-desc eff-opts))
+                                            (catch #?(:clj Exception :cljs :default) _
+                                              false)))
+                                   (conj acc v-hex)
+                                   acc)))
+                             #{}
+                             proofs)]
+                        (>= (count valid-voters) q-thresh))))))))))
 
 (defn handle-request-checkpoint
   "Handles a :request-checkpoint or :receive-request-checkpoint event.

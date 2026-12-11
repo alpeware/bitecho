@@ -916,12 +916,24 @@
                  (throw (ex-info "Keystore unlock failed" {:error :keystore-unlock-failed :detail (:error opened)})))
                (let [seed (:seed-bytes opened)
                      provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
-                     kp-map (crypto/pure-ed25519-keypair seed)]
+                     kp-map (crypto/pure-ed25519-keypair seed)
+                     dsa-res (kp/open-keystore-mldsa65 opened)]
+                 (when-not (:ok? dsa-res)
+                   (emit-diag! {:effect :diagnose :reason :mldsa65-keystore-corrupt :detail (name (or (:error dsa-res) :invalid-mldsa65-seed))})
+                   (throw (ex-info "ML-DSA-65 keystore material corrupt" {:error :mldsa65-keystore-corrupt :detail (:error dsa-res)})))
                  {:pk-hex (str/lower-case (kp->pk-hex kp-map))
                   :sk-hex (str/lower-case (basalt/bytes->hex (kp->sk kp-map)))
                   :key-provider provider
                   :tier :encrypted-keystore-0600
                   :metadata (:metadata opened)
+                  :mldsa65-keypair (when (:present? dsa-res)
+                                     {:public-key (:public-key dsa-res)
+                                      :private-key (:private-key dsa-res)
+                                      :pk-hex (:pk-hex dsa-res)
+                                      :principal-id (:principal-id dsa-res)
+                                      :kdesc (:kdesc dsa-res)})
+                  :principal-id (when (:present? dsa-res) (:principal-id dsa-res))
+                  :sig-alg (if (:present? dsa-res) "mldsa65" "ed25519")
                   :write-plaintext? false})))
 
            (and (string? (:pubkey-hex combined)) (string? (:privkey-hex combined)))
@@ -1040,6 +1052,9 @@
       :pubkey-bytes pk-bytes
       :privkey-bytes sk-bytes
       :keypair {:public pk-bytes :private sk-bytes}
+      :mldsa65-keypair (:mldsa65-keypair ed-res)
+      :principal-id (:principal-id ed-res)
+      :sig-alg (or (:sig-alg ed-res) "ed25519")
       :cert-pem cert-pem
       :key-pem key-pem
       :fingerprint fp
@@ -1788,7 +1803,16 @@
                                    :principal-id (or (:principal-id cfg) (:principal-id rt))
                                    :sig-alg (or (:sig-alg cfg) (:sig-alg rt))
                                    :require-pqc-identity? (boolean (or (:require-pqc-identity? cfg) (:require-pqc-identity? rt)))
-                                   :require-pqc? (boolean (or (:require-pqc? cfg) (:require-pqc? rt)))})))
+                                   :require-pqc? (boolean (or (:require-pqc? cfg) (:require-pqc? rt)))
+                                   :require-pqc-validator-qc? (boolean (or (:require-pqc-validator-qc? cfg)
+                                                                           (get-in cfg [:validator :require-pqc-validator-qc?])
+                                                                           (:require-pqc-validator-qc? rt)))
+                                   :validator-pqc-qc-ready? (boolean
+                                                             (and (:mldsa65-ready? rt)
+                                                                  (seq (or (:validator-keys cfg)
+                                                                           (get-in cfg [:validator :validator-keys])
+                                                                           (when-let [sa (get-in rt [:validator-node :state-atom])]
+                                                                             (:validator-keys @sa))))))})))
               :diagnostics {:runtime (core-infra/shell-status-summary @(:shell-atom rt))
                             :http (when http-shell-atom (core-infra/shell-status-summary @http-shell-atom))
                             :dns (when dns-shell-atom (core-infra/shell-status-summary @dns-shell-atom))
@@ -7184,6 +7208,9 @@
                 :node-privkey sk
                 :key-provider (:key-provider ident)
                 :keystore-security-tier (:keystore-security-tier ident)
+                :principal-id (:principal-id ident)
+                :sig-alg (:sig-alg ident)
+                :mldsa65-ready? (boolean (:mldsa65-keypair ident))
                 :tls-secret tls-secret
                 :tls-ctx-atom tls-ctx-atom
                 :tls-pem-atom tls-pem-atom}
@@ -7260,12 +7287,18 @@
                   (:shell-atom @smtp-handle-atom))))
     ;; Co-located Validator Mesh Engine (when :validator is configured) + bi-directional Relay<->Validator bridge
         (when has-embedded-val?
-          (let [val-cfg (assoc raw-val-cfg
-                               :node/id (or (:node/id raw-val-cfg) (:node-id raw-val-cfg) node-id)
-                               :node-id (or (:node-id raw-val-cfg) (:node/id raw-val-cfg) node-id)
-                               :state-dir (or (:state-dir raw-val-cfg) state-dir)
-                               :http (merge {:enabled? diag-enabled? :host "127.0.0.1" :port 8080}
-                                            (:http raw-val-cfg)))
+          (let [val-cfg (cond-> (assoc raw-val-cfg
+                                       :node/id (or (:node/id raw-val-cfg) (:node-id raw-val-cfg) node-id)
+                                       :node-id (or (:node-id raw-val-cfg) (:node/id raw-val-cfg) node-id)
+                                       :state-dir (or (:state-dir raw-val-cfg) state-dir)
+                                       :http (merge {:enabled? diag-enabled? :host "127.0.0.1" :port 8080}
+                                                    (:http raw-val-cfg)))
+                          (and (:require-pqc-validator-qc? config) (not (contains? raw-val-cfg :require-pqc-validator-qc?)))
+                          (assoc :require-pqc-validator-qc? true)
+                          (and (:require-pqc-identity? config) (not (contains? raw-val-cfg :require-pqc-identity?)))
+                          (assoc :require-pqc-identity? true)
+                          (and (seq (:validator-keys config)) (not (seq (:validator-keys raw-val-cfg))))
+                          (assoc :validator-keys (:validator-keys config)))
                 vnode (start-validator-mesh-node!
                        val-cfg
                        {:identity ident
@@ -7681,6 +7714,11 @@
     (println (str "Node: " (name node-id)))
     (println (str "State directory: " state-dir))
     (println (str "Ed25519 Pubkey: " (:pubkey-hex id-data)))
+    (when (:principal-id id-data)
+      (println (str "Principal ID: " (:principal-id id-data))))
+    (println (str "Sig Alg: " (or (:sig-alg id-data) "ed25519")))
+    (when-let [dsa-pk (get-in id-data [:mldsa65-keypair :pk-hex])]
+      (println (str "ML-DSA-65 Pubkey: " dsa-pk)))
     (println (str "Keystore tier: " (name (or (:keystore-security-tier id-data) :legacy-file-0600))))
     (println (str "SHA-256 Fingerprint: " (:fingerprint id-data)))
     (println (str "ICE ufrag: " (get-in id-data [:ice-creds :ufrag])))
@@ -7713,11 +7751,66 @@
         (println (str "Ed25519 Pubkey: " pub-hex))
         (println "Pass an output file path (e.g. bitecho gen-keypair <path>) to persist private key securely with 0600 permissions.")))))
 
+(defn- cmd-provision-mldsa65!
+  "Idempotent headless ML-DSA-65 provisioning verb (`provision-mldsa65` / `rotate-identity`)
+   for fleet nodes already running `keystore.enc.edn` (`0600`). Accepts `--identity-dir <dir>`
+   (or `--state-dir <dir>` -> `<state-dir>/identity`) and `--keystore-passphrase-file <path>`
+   (or `BITECHO_KEYSTORE_PASSPHRASE`). Emits scriptable JSON to stdout and fails closed on errors."
+  [argv]
+  (let [v (vec (or argv []))
+        flag-val (fn [flag]
+                   (let [idx (.indexOf v flag)]
+                     (when (and (>= idx 0) (< (inc idx) (count v)))
+                       (nth v (inc idx)))))
+        id-dir (or (flag-val "--identity-dir")
+                   (when-let [sd (flag-val "--state-dir")]
+                     (.join node-path sd "identity")))
+        fail! (fn [err detail]
+                (println (js/JSON.stringify
+                          (clj->js (cond-> {:ok false :error (name err)}
+                                     detail (assoc :detail detail)))))
+                (.exit js/process 1))]
+    (when (str/blank? (str id-dir))
+      (fail! :missing-identity-dir "Pass --identity-dir <dir> or --state-dir <dir>"))
+    (let [enc-file (.join node-path id-dir "keystore.enc.edn")
+          {:keys [passphrase]} (resolve-full-node-keystore-passphrase! nil)]
+      (when-not (.existsSync node-fs enc-file)
+        (fail! :keystore-not-found (str "Missing encrypted keystore: " enc-file)))
+      (when (str/blank? (str passphrase))
+        (fail! :keystore-unlock-failed "Missing passphrase (pass --keystore-passphrase-file or set BITECHO_KEYSTORE_PASSPHRASE)"))
+      (let [ks-map (try (edn/read-string (.readFileSync node-fs enc-file "utf8"))
+                        (catch :default e
+                          (fail! :invalid-keystore-format (.-message e))))
+            res (kp/provision-keystore-mldsa65 {:keystore-map ks-map
+                                                :passphrase passphrase
+                                                :now-ms (.now js/Date)})]
+        (when-not (:ok? res)
+          (fail! (or (:error res) :mldsa65-provision-failed) (get-in res [:diagnose :detail])))
+        (when (:modified? res)
+          (atomic-write-file! enc-file (pr-str (:keystore-map res)) 0600)
+          ;; Re-read from disk to confirm atomic write integrity fail-closed
+          (let [disk-ks (try (edn/read-string (.readFileSync node-fs enc-file "utf8"))
+                             (catch :default _ nil))
+                disk-open (when (map? disk-ks) (kp/open-keystore-edn disk-ks passphrase))
+                disk-dsa (when (:ok? disk-open) (kp/open-keystore-mldsa65 disk-open))]
+            (when-not (and (:ok? disk-open) (:ok? disk-dsa) (:present? disk-dsa)
+                           (= (:principal-id res) (:principal-id disk-dsa)))
+              (fail! :keystore-disk-verify-failed "On-disk verification failed after atomic write"))))
+        (println (js/JSON.stringify
+                  (clj->js {:ok true
+                            :already_provisioned (boolean (:already-provisioned? res))
+                            :ed25519_pubkey_hex (:ed25519-pubkey-hex res)
+                            :principal_id (:principal-id res)
+                            :sig_alg (:sig-alg res)
+                            :mldsa65_pubkey_hex (:mldsa65-pubkey-hex res)
+                            :keystore_path enc-file
+                            :keystore_security_tier "encrypted-keystore-0600"})))))))
+
 (defn parse-window1-pqc-cli-flags
   "Pure helper extracting Step 3 Ceremony Window 1 PQC flags (`--principal-id`,
-   `--sig-alg`, `--require-pqc-identity`, `--require-pqc`) from full-node CLI `argv`
-   so both `run` and `infra-node` populate `cfg` -> `/statusz` JSON `security_flags`
-   (Axiom `seq 1983` M1)."
+   `--sig-alg`, `--require-pqc-identity`, `--require-pqc`, `--require-pqc-validator-qc`)
+   from full-node CLI `argv` so both `run` and `infra-node` populate `cfg` -> `/statusz` JSON
+   `security_flags` (Axiom `seq 1983` M1 + Step 2b)."
   [argv]
   (let [v (vec (or argv []))
         flag-val (fn [flag]
@@ -7727,12 +7820,14 @@
         principal-id (flag-val "--principal-id")
         sig-alg (flag-val "--sig-alg")
         require-pqc-identity? (boolean (some #{"--require-pqc-identity"} v))
-        require-pqc? (boolean (some #{"--require-pqc"} v))]
+        require-pqc? (boolean (some #{"--require-pqc"} v))
+        require-pqc-validator-qc? (boolean (some #{"--require-pqc-validator-qc"} v))]
     (cond-> {}
       principal-id (assoc :principal-id principal-id)
       sig-alg (assoc :sig-alg sig-alg)
       require-pqc-identity? (assoc :require-pqc-identity? true)
-      require-pqc? (assoc :require-pqc? true))))
+      require-pqc? (assoc :require-pqc? true)
+      require-pqc-validator-qc? (assoc :require-pqc-validator-qc? true))))
 
 (defn- parse-infra-cli-config
   [argv]
@@ -7856,7 +7951,7 @@
                      :help true
                      :runtime "nodejs"
                      :version full-node-version
-                     :commands #js ["run" "infra-node" "print-identity" "print-fingerprint" "validate-config" "gen-keypair" "--check-pointer" "--attest-root" "--self-test" "--version" "--help"]}))
+                     :commands #js ["run" "infra-node" "print-identity" "print-fingerprint" "provision-mldsa65" "rotate-identity" "validate-config" "gen-keypair" "--check-pointer" "--attest-root" "--self-test" "--version" "--help"]}))
 
       (= first-arg "run")
       (let [extra (cond-> (parse-window1-pqc-cli-flags argv)
@@ -7870,6 +7965,9 @@
 
       (or (= first-arg "print-identity") (= first-arg "print-fingerprint"))
       (cmd-print-identity! (second argv))
+
+      (or (= first-arg "provision-mldsa65") (= first-arg "rotate-identity"))
+      (cmd-provision-mldsa65! (rest argv))
 
       (= first-arg "validate-config")
       (cmd-validate-config! (second argv))

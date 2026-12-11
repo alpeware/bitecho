@@ -165,6 +165,7 @@
             [bitecho.v02322-hotfix-test]
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]
+            [bitecho.window1-step2b-fleet-mldsa65-test]
             [bitecho.wire-first-statusz-chain-state-test]
             [bitecho.wire-negotiation-test]
             [clojure.string :as str]

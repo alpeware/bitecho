@@ -132,10 +132,57 @@
 
       :else false)))
 
+(defn- lookup-validator-kdesc
+  [validator-id opts]
+  (when (and (string? validator-id) (map? (:validator-keys opts)))
+    (let [vk (:validator-keys opts)
+          low (str/lower-case (str/trim validator-id))
+          spki-prefix "302a300506032b6570032100"
+          alt (cond
+                (and (= 88 (count low)) (str/starts-with? low spki-prefix)) (subs low 24)
+                (= 64 (count low)) (str spki-prefix low)
+                :else nil)]
+      (or (get vk validator-id)
+          (get vk low)
+          (when alt (get vk alt))))))
+
+(defn verify-validator-principal-proof
+  "Purely verifies an ML-DSA-65 `:principal-proof` attached to a Streamlet block or vote
+   against the epoch `:validator-keys` descriptor `kdesc` under context `:vote`.
+   Supports both v1 `echp1...` validator IDs and rolling-upgrade v0 Ed25519 validator IDs
+   whose `kdesc` binds their authorized ML-DSA-65 public key."
+  [validator-id kdesc msg-bytes proof opts]
+  (boolean
+   (when (and (map? kdesc)
+              (= :mldsa65 (:alg kdesc))
+              (bytes? (:pk-bytes kdesc))
+              (map? proof)
+              (= :mldsa65 (:signer-alg proof))
+              (bytes? (:signer-pk proof)))
+     (let [derived (principal/derive-principal-id :mldsa65 (:pk-bytes kdesc))
+           expected-pid (when (:ok? derived) (:principal-id derived))
+           pinned-pid (:principal-id kdesc)
+           vid-low (when (string? validator-id) (str/lower-case (str/trim validator-id)))
+           dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))]
+       (and expected-pid
+            (or (nil? pinned-pid) (= (str/lower-case (str pinned-pid)) expected-pid))
+            (or (nil? vid-low)
+                (not (str/starts-with? vid-low "echp1"))
+                (= vid-low expected-pid))
+            (= (bytes->hex (:pk-bytes kdesc)) (bytes->hex (:signer-pk proof)))
+            (true? (:ok? (principal/verify-principal-proof
+                          expected-pid msg-bytes proof dsa-prov
+                          {:context :vote :allow-v0? false}))))))))
+
 (defn verify-block-signature
-  "Verifies the Ed25519 (and optional BIP-047 Phase 2C ML-DSA-65 hybrid) signature of a block
-   against the proposer's public key bytes. Supports N/N-1 rolling verification and optional
-   `{:trusted-mldsa65-pubkeys ...}` pinning."
+  "Verifies the Ed25519 (and optional BIP-047 Phase 2C ML-DSA-65 hybrid OR Step 2b ML-DSA-65
+   `:principal-proof`) signature of a block against the proposer's public key bytes and optional
+   `{:trusted-mldsa65-pubkeys ... :validator-keys ... :require-pqc-validator-qc? ...}`.
+   - Rolling-upgrade mode (`:require-pqc-validator-qc?` false/nil): if `:principal-proof` is present
+     and a `:validator-keys` entry exists for `:proposer`, verifies `:principal-proof` fail-closed;
+     otherwise accepts classical Ed25519.
+   - Strict mode (`:require-pqc-validator-qc? true`): requires valid ML-DSA-65 `:principal-proof`
+     bound to `:validator-keys` (rejects classical-only blocks fail-closed)."
   ([block proposer-pubkey-bytes]
    (verify-block-signature block proposer-pubkey-bytes nil))
   ([block proposer-pubkey-bytes opts]
@@ -144,16 +191,31 @@
                (valid-hex-string? (:signature block))
                (bytes? proposer-pubkey-bytes))
       (try
-        (and (crypto/verify-canonical proposer-pubkey-bytes
-                                      [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
-                                      (hex->bytes (:signature block)))
-             (verify-hybrid-signature-fields block proposer-pubkey-bytes (block-signing-bytes block) opts))
+        (let [proposer-id (:proposer block)
+              msg-bytes (block-signing-bytes block)
+              kdesc (lookup-validator-kdesc proposer-id opts)
+              proof (:principal-proof block)
+              strict-pqc? (boolean (:require-pqc-validator-qc? opts))
+              pqc-ok? (cond
+                        strict-pqc?
+                        (verify-validator-principal-proof proposer-id kdesc msg-bytes proof opts)
+
+                        (and kdesc (some? proof))
+                        (verify-validator-principal-proof proposer-id kdesc msg-bytes proof opts)
+
+                        :else true)]
+          (and pqc-ok?
+               (crypto/verify-canonical proposer-pubkey-bytes
+                                        [(:epoch block) (:parent-hash block) (:payload block) (:proposer block)]
+                                        (hex->bytes (:signature block)))
+               (verify-hybrid-signature-fields block proposer-pubkey-bytes msg-bytes opts)))
         (catch #?(:clj Exception :cljs :default) _ false))))))
 
 (defn verify-vote-signature
-  "Verifies the Ed25519 (and optional BIP-047 Phase 2C ML-DSA-65 hybrid) OR Wave 1 v1 `echp1...`
-   ML-DSA-65 epoch `:validator-keys` signature of a vote.
-   Supports N/N-1 rolling verification and optional `{:trusted-mldsa65-pubkeys ...}` / `{:validator-keys ...}`.
+  "Verifies the Ed25519 (and optional BIP-047 Phase 2C ML-DSA-65 hybrid OR Step 2b ML-DSA-65
+   `:principal-proof`) OR Wave 1 v1 `echp1...` ML-DSA-65 epoch `:validator-keys` signature of a vote.
+   Supports N/N-1 rolling verification and optional `{:trusted-mldsa65-pubkeys ... :validator-keys ...
+   :require-pqc-validator-qc? ...}`.
    Returns false on any non-string field, malformed hex, or verification error."
   ([vote voter-pubkey-bytes]
    (verify-vote-signature vote voter-pubkey-bytes nil))
@@ -163,41 +225,53 @@
                (string? (:block-hash vote))
                (valid-hex-string? (:voter-signature vote)))
       (let [v-id (:voter vote)
-            kdesc (cond
-                    (and (map? voter-pubkey-bytes) (:alg voter-pubkey-bytes) (:pk-bytes voter-pubkey-bytes))
-                    voter-pubkey-bytes
+            compact-kdesc (cond
+                            (and (map? voter-pubkey-bytes) (:alg voter-pubkey-bytes) (:pk-bytes voter-pubkey-bytes))
+                            voter-pubkey-bytes
 
-                    (and (string? v-id) (map? (:validator-keys opts)))
-                    (or (get-in opts [:validator-keys v-id])
-                        (when-let [norm (and (str/starts-with? (str/lower-case v-id) "echp1")
-                                             (:ok? (bech32m/bech32m->principal (str/lower-case v-id)))
-                                             (str/lower-case v-id))]
-                          (get-in opts [:validator-keys norm])))
+                            (and (string? v-id)
+                                 (str/starts-with? (str/lower-case v-id) "echp1")
+                                 (:ok? (bech32m/bech32m->principal (str/lower-case v-id)))
+                                 (map? (:validator-keys opts)))
+                            (lookup-validator-kdesc v-id opts)
 
-                    :else nil)]
-        (if kdesc
+                            :else nil)]
+        (if compact-kdesc
           (try
             (let [sig-bytes (hex->bytes (:voter-signature vote))
                   msg-bytes (fressian/utf8->bytes (:block-hash vote))
                   dsa-prov (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
-                  derived (principal/derive-principal-id :mldsa65 (:pk-bytes kdesc))
+                  derived (principal/derive-principal-id :mldsa65 (:pk-bytes compact-kdesc))
                   ctx-res (principal/wrap-context-bytes :vote msg-bytes)]
-              (and (= :mldsa65 (:alg kdesc))
+              (and (= :mldsa65 (:alg compact-kdesc))
                    (:ok? derived)
                    (:ok? ctx-res)
                    (or (nil? v-id) (= (:principal-id derived) (str/lower-case (str v-id))))
-                   (true? (:ok? (pqc/mldsa65-verify dsa-prov (:pk-bytes kdesc) (:bytes ctx-res) sig-bytes)))))
+                   (true? (:ok? (pqc/mldsa65-verify dsa-prov (:pk-bytes compact-kdesc) (:bytes ctx-res) sig-bytes)))))
             (catch #?(:clj Exception :cljs :default) _ false))
           (let [pk-bytes (if (string? voter-pubkey-bytes)
                            (hex->bytes voter-pubkey-bytes)
-                           voter-pubkey-bytes)]
+                           voter-pubkey-bytes)
+                pk-hex-lookup (or v-id (when (bytes? pk-bytes) (str/lower-case (bytes->hex pk-bytes))))
+                kdesc (lookup-validator-kdesc pk-hex-lookup opts)
+                proof (:principal-proof vote)
+                strict-pqc? (boolean (:require-pqc-validator-qc? opts))]
             (when (bytes? pk-bytes)
               (try
                 (let [sig-bytes (hex->bytes (:voter-signature vote))
                       msg-bytes (fressian/utf8->bytes (:block-hash vote))
+                      pqc-ok? (cond
+                                strict-pqc?
+                                (verify-validator-principal-proof pk-hex-lookup kdesc msg-bytes proof opts)
+
+                                (and kdesc (some? proof))
+                                (verify-validator-principal-proof pk-hex-lookup kdesc msg-bytes proof opts)
+
+                                :else true)
                       ed-ok? (or (crypto/verify pk-bytes msg-bytes sig-bytes)
                                  (crypto/verify-canonical pk-bytes (:block-hash vote) sig-bytes))]
-                  (and ed-ok?
+                  (and pqc-ok?
+                       ed-ok?
                        (verify-hybrid-signature-fields vote pk-bytes msg-bytes opts)))
                 (catch #?(:clj Exception :cljs :default) _ false))))))))))
 
@@ -206,11 +280,33 @@
   [block]
   (bytes->hex (crypto/sha256 (fressian/encode-canonical (into {} block)))))
 
+(defn- attach-mldsa65-principal-proof
+  "Attaches an ML-DSA-65 `:principal-proof` (under `:context :vote`) and `:principal-id`
+   when `state` carries an unlocked `:mldsa65-keypair`, preserving classical fields for
+   zero-stall rolling upgrades."
+  [entry state msg-bytes]
+  (let [dsa-kp (:mldsa65-keypair state)]
+    (if (and (map? dsa-kp)
+             (bytes? (:public-key dsa-kp))
+             (bytes? (:private-key dsa-kp)))
+      (let [pres (principal/sign-principal-proof
+                  {:signer-alg :mldsa65
+                   :signer-pk (:public-key dsa-kp)
+                   :signer-sk (:private-key dsa-kp)
+                   :context :vote}
+                  msg-bytes)]
+        (if (:ok? pres)
+          (cond-> (assoc entry :principal-proof (:proof pres))
+            (:principal-id dsa-kp) (assoc :principal-id (:principal-id dsa-kp)))
+          entry))
+      entry)))
+
 (defn propose-block
   "Proposes a block for a given epoch.
    Uses :node-pubkey for the proposer, :head-hash (defaulting to 'genesis') for parent-hash,
    and :mempool (defaulting to []) for payload.
-   Signs the block if a private key is present in state."
+   Signs the block if a private key is present in state, and attaches an ML-DSA-65 `:principal-proof`
+   when `:mldsa65-keypair` is unlocked in state."
   [state epoch]
   (let [raw-block (->Block epoch
                            (get state :head-hash "genesis")
@@ -218,10 +314,11 @@
                            (get state :node-pubkey))
         priv-key (or (get-in state [:keypair :private])
                      (get-in state [:keys :private])
-                     (:node-private-key state))]
-    (if priv-key
-      (sign-block raw-block priv-key)
-      raw-block)))
+                     (:node-private-key state))
+        signed (if priv-key
+                 (sign-block raw-block priv-key)
+                 raw-block)]
+    (attach-mldsa65-principal-proof signed state (block-signing-bytes signed))))
 
 (defn chain-length
   "Calculates the length of the chain ending at block-hash.
@@ -447,7 +544,8 @@
 (defn cast-vote
   "Casts a vote on a block if the state has not already voted in this epoch
    and the block's parent-hash extends one of the longest notarized chains.
-   Returns a Vote record with a valid signature, or nil if already voted or invalid parent."
+   Returns a Vote record with a valid signature (plus ML-DSA-65 `:principal-proof` when
+   `:mldsa65-keypair` is unlocked in state), or nil if already voted or invalid parent."
   [state block]
   (let [epoch (:epoch block)
         parent-hash (:parent-hash block)
@@ -455,9 +553,11 @@
     (when (and (not (contains? voted epoch))
                (longest-notarized-parent? state parent-hash epoch))
       (let [b-hash (hash-block block)
+            msg-bytes (fressian/utf8->bytes b-hash)
             private-key (get-in state [:keypair :private])
-            sig-bytes (crypto/sign private-key (fressian/utf8->bytes b-hash))]
-        (->Vote b-hash epoch (bytes->hex sig-bytes))))))
+            sig-bytes (crypto/sign private-key msg-bytes)
+            base-vote (->Vote b-hash epoch (bytes->hex sig-bytes))]
+        (attach-mldsa65-principal-proof base-vote state msg-bytes)))))
 
 (defn cast-vote-hybrid
   "BIP-047 Phase 2C: Casts a hybrid Ed25519 + ML-DSA-65 Streamlet vote using an `IHybridKeyProvider`,
@@ -491,13 +591,17 @@
   (int #?(:clj (Math/ceil (/ (* 2.0 n) 3)) :cljs (js/Math.ceil (/ (* 2.0 n) 3)))))
 
 (defn- state-pqc-opts
-  "Extracts optional BIP-047 Phase 2C PQC pinning and Wave 1 epoch `:validator-keys` from Streamlet state."
+  "Extracts optional BIP-047 Phase 2C PQC pinning, Wave 1 epoch `:validator-keys`,
+   and Step 2b `:require-pqc-validator-qc?` from Streamlet state."
   [state]
   (let [opts (cond-> {}
                (:trusted-mldsa65-pubkeys state)
                (assoc :trusted-mldsa65-pubkeys (:trusted-mldsa65-pubkeys state))
                (:validator-keys state)
-               (assoc :validator-keys (:validator-keys state)))]
+               (assoc :validator-keys (:validator-keys state))
+               (or (:require-pqc-validator-qc? state)
+                   (get-in state [:config :require-pqc-validator-qc?]))
+               (assoc :require-pqc-validator-qc? true))]
     (when (seq opts) opts)))
 
 (defn accumulate-vote
@@ -1458,7 +1562,8 @@
                                              (= ep (:epoch v))
                                              (valid-hex-string? (:voter-signature v))
                                              (verify-vote-signature v
-                                                                    (or (resolve-validator-key state vhex)
+                                                                    (or (when (str/starts-with? (str/lower-case (str/trim vhex)) "echp1")
+                                                                          (resolve-validator-key state vhex))
                                                                         (resolve-peer-pubkey-bytes state vhex)
                                                                         (when (valid-hex-string? vhex) (hex->bytes vhex)))
                                                                     (state-pqc-opts state)))
