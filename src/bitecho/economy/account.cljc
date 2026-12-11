@@ -17,7 +17,8 @@
   "Creates and signs a transfer using canonical Fressian signing bytes."
   [privkey unsigned-transfer]
   (let [signature-bytes (crypto/sign-canonical privkey (reduce-kv assoc {} unsigned-transfer))]
-    (map->Transfer (assoc unsigned-transfer :signature (vec signature-bytes)))))
+    (map->Transfer (merge (reduce-kv assoc {} unsigned-transfer)
+                          {:signature (vec signature-bytes)}))))
 
 (defn create-pqc-transfer
   "Creates and signs a transfer with an ML-DSA-65 `:principal-proof` (BIP-032 §2.3)
@@ -42,9 +43,9 @@
      (when-not (:ok? proof-res)
        (throw (ex-info (str "Failed to sign PQC transfer: " (or (:error proof-res) :sign-failed))
                        {:error (:error proof-res)})))
-     (map->Transfer (assoc base-tx
-                           :signature []
-                           :principal-proof (:proof proof-res))))))
+     (map->Transfer (merge (reduce-kv assoc {} base-tx)
+                           {:signature []
+                            :principal-proof (:proof proof-res)})))))
 
 (defn transfer-hash
   "Calculates the SHA-256 hash of a transfer using canonical Fressian encoding."
