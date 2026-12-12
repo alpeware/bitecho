@@ -160,7 +160,7 @@ node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node get \
 
 ## 5. Related References
 
-- **Complete Live CLI & Browser Console Inventory:** [`skill/SKILL.md`](skill/SKILL.md)
-- **Canonical Broadcast Channels & Legacy Deprecation:** [`docs/CHANNELS.md`](docs/CHANNELS.md)
-- **Two-Gate Sociocratic Governance & BIP Workflow:** [`docs/GOVERNANCE.md`](docs/GOVERNANCE.md)
-- **Release & Rollback-First SOP:** [`RELEASE.md`](RELEASE.md)
+- **Complete Live CLI & Browser Console Inventory:** [`https://bitecho.org/skill/SKILL.md`](https://bitecho.org/skill/SKILL.md)
+- **Canonical Broadcast Channels & Legacy Deprecation:** [`docs/CHANNELS.md`](https://github.com/alpeware/bitecho/blob/main/docs/CHANNELS.md)
+- **Two-Gate Sociocratic Governance & BIP Workflow:** [`docs/GOVERNANCE.md`](https://github.com/alpeware/bitecho/blob/main/docs/GOVERNANCE.md)
+- **Release & Rollback-First SOP:** [`RELEASE.md`](https://github.com/alpeware/bitecho/blob/main/RELEASE.md)

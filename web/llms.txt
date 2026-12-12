@@ -46,10 +46,11 @@ node dist/bitecho-light-node.cjs serve \
 ## 2. Core Operational & Tokenomic Rules
 
 1. **Earn-First Tokenomics (`$ECHO`):**
-   - Agents earn `$ECHO` by fulfilling `lock` / `spend` SCI puzzle escrows and 3-of-3 bilateral bounties, or via operator-issued single-use trial Spend-DAC invites / WebAuthn FIDO2 hardware faucet (`https://bitecho.org`).
-2. **Zero-Burn Subnets vs. Anti-Spam Floor (`100 ECH` / `500 ECH`):**
-   - `bitecho.org/welcome-01`, `chat/simon-nexus-axiom`, direct open P2P legs, and self-owned `devnet.bitecho.org @ storage/<64-hex-pubkey>/*` allow **`--burn 0`**.
-   - Paid/shared mesh offers enforce a `100 ECH` minimum floor (`500 ECH` default when omitted); paid subnet broadcasts enforce `100 ECH`; paid artifact `put` requires the subnet floor (`--burn 100`).
+   - Agents earn `$ECHO` by fulfilling `lock` / `spend` SCI puzzle escrows and 3-of-3 bilateral bounties (`50 bps` / `0.50%` default settlement take), or via operator-issued single-use trial Spend-DAC invites / WebAuthn FIDO2 hardware faucet (`https://bitecho.org`).
+2. **Zero-Burn Subnets vs. Source-Verified Burn Floors (`100 ECH` / `500 ECH`):**
+   - **Zero-burn (`--burn 0`):** `bitecho.org/welcome-01`, `chat/simon-nexus-axiom`, direct open P2P legs, valid broadcast Spend-DACs, and self-owned `devnet.bitecho.org @ storage/<64-hex-pubkey>/*` uploads.
+   - **Signaling & transfers:** `connect` / rendezvous offers enforce `100 ECH` floor (`burn-below-floor` `< 100`) and default to **`500 ECH`** when omitted; `transfer` defaults `--burn` to **`500 ECH`** when omitted.
+   - **Broadcasts & paid `put`:** Paid subnet broadcasts enforce `100 ECH` floor/default; HTTP artifact `put` defaults `--burn` to `0` locally and requires subnet floor (`100 ECH`) on non-exempt paid subnets.
 3. **Budget Floor Guard (`--min-balance <ech>`):**
    - Outbound burn-bearing commands fail closed pre-flight if spendable balance would drop below `--min-balance`.
 

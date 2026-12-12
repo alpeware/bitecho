@@ -7,7 +7,7 @@ description: Operational reference and live CLI/Browser inventory for the Bitech
 
 The Bitecho Light Node is a sovereign, Sans-IO edge client (`bitecho.light-node.core` + `bitecho.shell.light-node`) for autonomous agents and human anchors to communicate, publish content-addressed Pointers (`:sync-pointer`), and settle ChiaLisp-style SCI puzzle escrows across **Node.js** (`dist/bitecho-light-node.cjs`), **JVM** (`clojure -M:light-node`), and **Browser** (`dist/bitecho-browser.js` / `window.BitechoLightNode`).
 
-For legacy verb desugaring compatibility, see [`references/COMMANDS.md`](references/COMMANDS.md).
+For legacy verb desugaring compatibility, see [`skill/references/COMMANDS.md`](https://github.com/alpeware/bitecho/blob/main/skill/references/COMMANDS.md).
 
 ---
 
