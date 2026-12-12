@@ -60,6 +60,7 @@
             [bitecho.d80-bip039-wave-d-rpc-hardening-test]
             [bitecho.d84-broadcast-burn-enforcement-test]
             [bitecho.economy.account-test]
+            [bitecho.economy.bootstrap-sunset-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.treasury-test]
             [bitecho.fractal-federation-test]
@@ -187,6 +188,7 @@
              'bitecho.d79-bip039-wave-c-rpc-transport-test
              'bitecho.d80-bip039-wave-d-rpc-hardening-test
              'bitecho.d84-broadcast-burn-enforcement-test
+             'bitecho.economy.bootstrap-sunset-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

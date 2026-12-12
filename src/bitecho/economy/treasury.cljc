@@ -28,6 +28,63 @@
   "Default 3-year hard sunset in 1-hour epochs (3 * 365 * 24 = 26,280)."
   26280)
 
+(def default-epoch-length-ms
+  "Canonical 1-hour epoch length in milliseconds (3,600,000 ms)."
+  3600000)
+
+(def default-bootstrap-sunset-duration-ms
+  "Canonical 3-year bootstrap sunset wall-clock duration in milliseconds
+   (26,280 1-hour epochs = 94,608,000,000 ms)."
+  (* default-bootstrap-sunset-epoch default-epoch-length-ms))
+
+(defn default-bootstrap-sunset-epoch-for-length
+  "Computes the epoch-duration-aware 3-year bootstrap sunset epoch count for `epoch-length-ms`:
+     max(1, ceil(26280 * 3600000 / epoch-length-ms))
+   Preserves >= 3 years wall-clock duration across any epoch length:
+     - 3,600,000 ms (1h)  -> 26,280
+     -    10,000 ms (10s) -> 9,460,800
+     -    12,000 ms (12s) -> 7,884,000
+   Falls back to `default-bootstrap-sunset-epoch` (26,280) when `epoch-length-ms` is nil or non-positive."
+  [epoch-length-ms]
+  (if (and (number? epoch-length-ms) (pos? epoch-length-ms))
+    (let [len-ms (max 1 (long epoch-length-ms))
+          num default-bootstrap-sunset-duration-ms]
+      (max 1 (long (quot (+ num (dec len-ms)) len-ms))))
+    default-bootstrap-sunset-epoch))
+
+(defn effective-bootstrap-sunset-epoch
+  "Resolves the effective `:bootstrap-sunset-epoch`.
+   - 2-arity `[explicit-sunset epoch-length-ms]`: honors positive `explicit-sunset` verbatim;
+     otherwise scales the 3-year default from `epoch-length-ms`.
+   - 1-arity `[cfg-or-state]`: resolves an explicit `:bootstrap-sunset-epoch` from `cfg-or-state`
+     (or nested `:config`/`:protocol`/`:cluster`), falling back to scaling from `:epoch-length-ms`
+     (or `:tick-interval-ms`, then 3,600,000 ms)."
+  ([cfg-or-state]
+   (let [cfg (when (map? cfg-or-state)
+               (if (map? (:config cfg-or-state))
+                 (:config cfg-or-state)
+                 cfg-or-state))
+         explicit (when (map? cfg-or-state)
+                    (or (:bootstrap-sunset-epoch cfg-or-state)
+                        (:bootstrap-sunset-epoch cfg)
+                        (get-in cfg-or-state [:protocol :bootstrap-sunset-epoch])
+                        (get-in cfg-or-state [:cluster :bootstrap-sunset-epoch])
+                        (get-in cfg-or-state [:cluster :protocol :bootstrap-sunset-epoch])))
+         epoch-len (when (map? cfg-or-state)
+                     (or (:epoch-length-ms cfg-or-state)
+                         (:epoch-length-ms cfg)
+                         (get-in cfg-or-state [:protocol :epoch-length-ms])
+                         (get-in cfg-or-state [:cluster :protocol :epoch-length-ms])
+                         (:tick-interval-ms cfg-or-state)
+                         (:tick-interval-ms cfg)
+                         (get-in cfg-or-state [:protocol :tick-interval-ms])
+                         (get-in cfg-or-state [:cluster :protocol :tick-interval-ms])))]
+     (effective-bootstrap-sunset-epoch explicit epoch-len)))
+  ([explicit-sunset epoch-length-ms]
+   (if (and (number? explicit-sunset) (pos? explicit-sunset))
+     (long explicit-sunset)
+     (default-bootstrap-sunset-epoch-for-length epoch-length-ms))))
+
 (def hard-cap
   "Canonical v2.1 hard supply cap: 42,000,000,000 ECHO."
   42000000000)

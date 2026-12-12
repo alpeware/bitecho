@@ -11,6 +11,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
+            [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
@@ -112,7 +113,12 @@
     :settlement-take-bps    (long (or (:settlement-take-bps opts) default-settlement-take-bps))
     :advisory-twin-pubkeys  (set (or (:advisory-twin-pubkeys opts) #{}))
     :max-attestation-lag    (long (or (:max-attestation-lag opts) default-max-attestation-lag-epochs))
-    :bootstrap-sunset-epoch (long (or (:bootstrap-sunset-epoch opts) default-bootstrap-sunset-epoch))
+    :bootstrap-sunset-epoch (treasury/effective-bootstrap-sunset-epoch
+                             (:bootstrap-sunset-epoch opts)
+                             (or (:epoch-length-ms opts)
+                                 (:tick-interval-ms opts)
+                                 (get-in opts [:config :epoch-length-ms])
+                                 (get-in opts [:config :tick-interval-ms])))
     :genesis-custody-supply (long (or (:genesis-custody-supply opts) 0))
     :total-minted           (long (or (:total-minted opts) 0))
     :root-unallocated       (long (or (:root-unallocated opts) 0))
@@ -834,12 +840,11 @@
             {:ok? true :state st' :net-amount net-amt :take-amount take-amt :effects []}))))))
 
 (defn apply-bootstrap-sunset
-  "At `current-epoch >= bootstrap-sunset-epoch` (default 26,280), burns strictly unspent
-   `:custody-bucket :bootstrap` vault balances into `:sunset-custody-burned` (preserving `INV-C1`)."
+  "At `current-epoch >= bootstrap-sunset-epoch` (default 26,280 for 1h epochs, scaled by
+   `:epoch-length-ms` when unset), burns strictly unspent `:custody-bucket :bootstrap` vault
+   balances into `:sunset-custody-burned` (preserving `INV-C1`)."
   [state current-epoch]
-  (let [sunset-ep (long (or (:bootstrap-sunset-epoch state)
-                            (get-in state [:config :bootstrap-sunset-epoch])
-                            default-bootstrap-sunset-epoch))]
+  (let [sunset-ep (treasury/effective-bootstrap-sunset-epoch state)]
     (if (< (long current-epoch) sunset-ep)
       {:ok? true :burned 0 :state state :effects []}
       (let [[vaults' burned]

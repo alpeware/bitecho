@@ -109,6 +109,7 @@
             [bitecho.economy.account-fuzz-test]
             [bitecho.economy.account-test]
             [bitecho.economy.attestation-test]
+            [bitecho.economy.bootstrap-sunset-test]
             [bitecho.economy.bundle-test]
             [bitecho.economy.burn-test]
             [bitecho.economy.escrow-test]

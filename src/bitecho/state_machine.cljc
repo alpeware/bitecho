@@ -660,9 +660,11 @@
      :custody-pubkey custody-pk
      :custody-privkey custody-sk
      :custody-allocations (or (:custody-allocations state) (:custody-allocations cfg))
-     :bootstrap-sunset-epoch (or (:bootstrap-sunset-epoch state)
-                                 (:bootstrap-sunset-epoch cfg)
-                                 treasury/default-bootstrap-sunset-epoch)
+     :bootstrap-sunset-epoch (treasury/effective-bootstrap-sunset-epoch
+                              (or (:bootstrap-sunset-epoch state)
+                                  (:bootstrap-sunset-epoch cfg))
+                              (or (:epoch-length-ms cfg)
+                                  (:tick-interval-ms cfg)))
      :sunset-custody-burned (or (:sunset-custody-burned state) 0)
      :treasury-pubkey (or (:treasury-pubkey state) (:treasury-pubkey cfg))
      :treasury-privkey (or (:treasury-privkey state) (:treasury-privkey cfg))}))

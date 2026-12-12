@@ -1083,8 +1083,15 @@
       (or (:custody-allocations cfg) (get-in cluster-cfg [:custody-allocations]))
       (assoc :custody-allocations (or (:custody-allocations cfg) (get-in cluster-cfg [:custody-allocations])))
 
-      (or (:bootstrap-sunset-epoch cfg) (get-in cluster-cfg [:bootstrap-sunset-epoch]))
-      (assoc :bootstrap-sunset-epoch (or (:bootstrap-sunset-epoch cfg) (get-in cluster-cfg [:bootstrap-sunset-epoch]))))))
+      (or (:bootstrap-sunset-epoch cfg)
+          (get-in cfg [:protocol :bootstrap-sunset-epoch])
+          (get-in cluster-cfg [:bootstrap-sunset-epoch])
+          (get-in cluster-cfg [:protocol :bootstrap-sunset-epoch]))
+      (assoc :bootstrap-sunset-epoch
+             (or (:bootstrap-sunset-epoch cfg)
+                 (get-in cfg [:protocol :bootstrap-sunset-epoch])
+                 (get-in cluster-cfg [:bootstrap-sunset-epoch])
+                 (get-in cluster-cfg [:protocol :bootstrap-sunset-epoch]))))))
 
 (declare rebind-restored-state)
 
@@ -1146,13 +1153,18 @@
          net-uri (or (config/resolve-network-uri cfg)
                      (:network-uri base-proto-cfg)
                      "devnet.bitecho.org")
-         proto-cfg (merge base-proto-cfg
-                          (get cfg :protocol {})
-                          (get cluster-cfg :protocol {})
-                          overrides
-                          {:network-uri net-uri
-                           :validators validators
-                           :mesh-nodes mesh-nodes})
+         proto-cfg-raw (merge base-proto-cfg
+                              (get cfg :protocol {})
+                              (get cluster-cfg :protocol {})
+                              overrides
+                              {:network-uri net-uri
+                               :validators validators
+                               :mesh-nodes mesh-nodes})
+         effective-sunset (treasury/effective-bootstrap-sunset-epoch
+                           (:bootstrap-sunset-epoch overrides)
+                           (or (:epoch-length-ms proto-cfg-raw)
+                               (:tick-interval-ms proto-cfg-raw)))
+         proto-cfg (assoc proto-cfg-raw :bootstrap-sunset-epoch effective-sunset)
          base-state (sm/init-state initial-peers pubkey-hex proto-cfg)]
      (merge base-state
             overrides
@@ -1162,7 +1174,8 @@
                      :keypair (or (:keypair identity) {:public pubkey-bytes :private privkey-bytes})
                      :validators validators
                      :peers-map peers-map
-                     :mesh-nodes mesh-nodes}
+                     :mesh-nodes mesh-nodes
+                     :bootstrap-sunset-epoch effective-sunset}
               (:mldsa65-keypair identity) (assoc :mldsa65-keypair (:mldsa65-keypair identity))
               (:principal-id identity) (assoc :principal-id (:principal-id identity))
               (:sig-alg identity) (assoc :sig-alg (:sig-alg identity))))))
@@ -1284,15 +1297,21 @@
                                                   :delivery-sample-size :delivery-threshold]))
                              legacy-wire-budget?
                              (assoc :max-propose-wire-bytes streamlet/default-max-propose-wire-bytes))
-        merged-config (cond-> (merge base-loaded-config
-                                     (get config :protocol {})
-                                     (get cluster-cfg :protocol {})
-                                     overrides)
-                        (seq effective-validators) (assoc :validators effective-validators)
-                        (seq effective-mesh-nodes) (assoc :mesh-nodes effective-mesh-nodes))
+        merged-config-raw (cond-> (merge base-loaded-config
+                                         (get config :protocol {})
+                                         (get cluster-cfg :protocol {})
+                                         overrides)
+                            (seq effective-validators) (assoc :validators effective-validators)
+                            (seq effective-mesh-nodes) (assoc :mesh-nodes effective-mesh-nodes))
+        effective-sunset (treasury/effective-bootstrap-sunset-epoch
+                          (:bootstrap-sunset-epoch overrides)
+                          (or (:epoch-length-ms merged-config-raw)
+                              (:tick-interval-ms merged-config-raw)))
+        merged-config (assoc merged-config-raw :bootstrap-sunset-epoch effective-sunset)
         rebound (merge loaded-state
                        overrides
                        (cond-> {:config merged-config
+                                :bootstrap-sunset-epoch effective-sunset
                                 :node-pubkey pubkey-hex
                                 :node-private-key privkey-bytes
                                 :keypair (or (:keypair identity) {:public pubkey-bytes :private privkey-bytes})

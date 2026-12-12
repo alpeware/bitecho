@@ -278,22 +278,32 @@
 ;; Genesis Devnet preset (3-node cluster, N = 3)
 ;; ---------------------------------------------------------------------------
 
+(defn- bootstrap-sunset-epoch-for-length
+  "Epoch-duration-aware 3-year bootstrap sunset count: max(1, ceil(26280 * 3600000 / epoch-length-ms))."
+  [epoch-length-ms]
+  (if (and (number? epoch-length-ms) (pos? epoch-length-ms))
+    (let [len-ms (max 1 (long epoch-length-ms))
+          num (* 26280 3600000)]
+      (max 1 (long (quot (+ num (dec len-ms)) len-ms))))
+    26280))
+
 (def devnet-config
   "Protocol parameters tuned for the 3-node Genesis Devnet cluster (N = 3)."
   (merge default-config
-         {:network              :devnet
-          :network-uri          "devnet.bitecho.org"
-          :strict-network-uri?  true
-          :epoch-length-ms      10000
-          :tick-interval-ms     10000
-          :murmur-k             2
-          :basalt-max-view-size 10
-          :echo-sample-size     2
-          :echo-threshold       2
-          :ready-sample-size    2
-          :ready-threshold      1
-          :delivery-sample-size 2
-          :delivery-threshold   2}))
+         {:network                :devnet
+          :network-uri            "devnet.bitecho.org"
+          :strict-network-uri?    true
+          :epoch-length-ms        10000
+          :tick-interval-ms       10000
+          :bootstrap-sunset-epoch (bootstrap-sunset-epoch-for-length 10000)
+          :murmur-k               2
+          :basalt-max-view-size   10
+          :echo-sample-size       2
+          :echo-threshold         2
+          :ready-sample-size      2
+          :ready-threshold        1
+          :delivery-sample-size   2
+          :delivery-threshold     2}))
 
 ;; ---------------------------------------------------------------------------
 ;; Unified 6-Validator Devnet preset (N = 6, quorum = 4)
@@ -309,24 +319,33 @@
   ([]
    (devnet-6-config {}))
   ([overrides]
-   (merge default-config
-          {:network              :devnet
-           :network-uri          "devnet.bitecho.org"
-           :strict-network-uri?  true
-           :nodes                devnet-6-nodes
-           :validator-count      6
-           :quorum-threshold     4
-           :epoch-length-ms      10000
-           :tick-interval-ms     10000
-           :murmur-k             5
-           :basalt-max-view-size 10
-           :echo-sample-size     5
-           :echo-threshold       4
-           :ready-sample-size    5
-           :ready-threshold      2
-           :delivery-sample-size 5
-           :delivery-threshold   4}
-          overrides)))
+   (let [merged (merge default-config
+                       {:network                :devnet
+                        :network-uri            "devnet.bitecho.org"
+                        :strict-network-uri?    true
+                        :nodes                  devnet-6-nodes
+                        :validator-count        6
+                        :quorum-threshold       4
+                        :epoch-length-ms        10000
+                        :tick-interval-ms       10000
+                        :bootstrap-sunset-epoch (bootstrap-sunset-epoch-for-length 10000)
+                        :murmur-k               5
+                        :basalt-max-view-size   10
+                        :echo-sample-size       5
+                        :echo-threshold         4
+                        :ready-sample-size      5
+                        :ready-threshold        2
+                        :delivery-sample-size   5
+                        :delivery-threshold     4}
+                       overrides)]
+     (if (and (map? overrides)
+              (not (contains? overrides :bootstrap-sunset-epoch))
+              (or (contains? overrides :epoch-length-ms)
+                  (contains? overrides :tick-interval-ms)))
+       (assoc merged :bootstrap-sunset-epoch
+              (bootstrap-sunset-epoch-for-length
+               (or (:epoch-length-ms merged) (:tick-interval-ms merged))))
+       merged))))
 
 ;; ---------------------------------------------------------------------------
 ;; Testnet & Mainnet presets (Milestone D23 — BIP-001 Tokenomics v2.2 defaults)
@@ -360,9 +379,20 @@
 ;; ---------------------------------------------------------------------------
 
 (defn make-config
-  "Returns `default-config` with any keys in `overrides` merged on top."
+  "Returns `default-config` with any keys in `overrides` merged on top.
+   When `overrides` customizes `:epoch-length-ms` or `:tick-interval-ms` without explicitly
+   setting `:bootstrap-sunset-epoch`, scales `:bootstrap-sunset-epoch` to preserve the 3-year duration."
   ([] default-config)
-  ([overrides] (merge default-config overrides)))
+  ([overrides]
+   (let [merged (merge default-config overrides)]
+     (if (and (map? overrides)
+              (not (contains? overrides :bootstrap-sunset-epoch))
+              (or (contains? overrides :epoch-length-ms)
+                  (contains? overrides :tick-interval-ms)))
+       (assoc merged :bootstrap-sunset-epoch
+              (bootstrap-sunset-epoch-for-length
+               (or (:epoch-length-ms merged) (:tick-interval-ms merged))))
+       merged))))
 
 (def default-zero-burn-subnets
   "Canonical zero-burn onboarding and team coordination subnets exempt from signaling burn floors."
