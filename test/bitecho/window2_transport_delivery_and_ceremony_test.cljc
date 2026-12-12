@@ -256,4 +256,9 @@
          (is (str/includes? bmain ":force-boot-catchup?"))
          (is (str/includes? bmain "(when (or (not (:poll? gate-res)) (some? cur-priv))"))
          (is (str/includes? bmain "(reset! poll-gate-atom (:next-state gate-res))"))
-         (is (str/includes? bmain "(gobj/set obj \"subscribeSubnets\" subscribe-subnets-v1)"))))))
+         (is (str/includes? bmain "(gobj/set obj \"subscribeSubnets\" subscribe-subnets-v1)"))
+         ;; Transfer uses canonical `receiver` key (not `to`) and ceremony.html SRI matches ceremony.js.sri
+         (is (str/includes? cer-js "api.exec(\"transfer\", { receiver: to, amount: amt, memo })"))
+         (is (not (str/includes? cer-js "api.exec(\"transfer\", { to,")))
+         (let [sri-384 (first (str/split-lines (slurp (io/file "resources/public/ceremony.js.sri"))))]
+           (is (str/includes? cer-html sri-384)))))))

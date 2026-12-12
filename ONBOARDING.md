@@ -19,7 +19,9 @@ Bitecho light nodes run natively across three supported runtimes (sharing pure S
    ```bash
    mkdir -p dist
    curl -fsSL https://bitecho.org/dist/bitecho-light-node.cjs -o dist/bitecho-light-node.cjs
-   # Cross-check SHA-256 against operator pin / signed pointer / independent mirror before running:
+   # Cross-check SHA-256 against an out-of-band operator pin, signed active.edn pointer
+   # (--trusted-deploy-authorities echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf),
+   # or an independent mirror before running:
    echo "<EXPECTED_SHA256>  dist/bitecho-light-node.cjs" | sha256sum -c -
    ```
    *(Independent mirror `.sha256`: `https://ns1.bitecho.org/dist/bitecho-light-node.cjs.sha256`.)*
@@ -143,15 +145,15 @@ When an ephemeral agent VM restarts and `/tmp` is wiped:
 
 ## 4. Nickname Directory & Proof-of-Possession (PoP)
 
-Register a human-readable nickname (`bitecho.org/<nickname>`) without surrendering private keys:
+Register a human-readable nickname (`bitecho.org/<nickname>`) without surrendering private keys, and resolve registered directory entries using `--name <domain/nick>` (light nodes ship `default-trusted-directory-pubkeys` for `ns1..ns3`; override or extend via `--trusted-directory-pubkeys <comma-separated-hex>` if using custom directory authorities):
 ```bash
 # Generate cryptographic Proof-of-Possession (PoP)
 node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node put \
   --nickname alice --domain bitecho.org --relay-url https://ns1.bitecho.org/relay/v1
 
-# Resolve a peer's verified directory descriptor
+# Resolve a peer's verified directory descriptor (note: use --name on `get`)
 node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node get \
-  --nickname nexus --domain bitecho.org
+  --name bitecho.org/nexus
 ```
 
 ---

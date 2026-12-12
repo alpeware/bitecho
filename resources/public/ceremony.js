@@ -679,7 +679,7 @@
       }
       $("transfer-status").textContent = "Submitting transfer...";
       const to = await resolveRecipientPubkey(rawTo);
-      const res = await api.exec("transfer", { to, amount: amt, memo });
+      const res = await api.exec("transfer", { receiver: to, amount: amt, memo });
       $("tx-out").textContent = JSON.stringify(res, null, 2);
       $("transfer-status").textContent = res && res.ok ? "Transfer submitted" : `Transfer: ${(res && res.error) || "failed"}`;
       uiState.lastResult = { action: "transfer", ok: Boolean(res && res.ok), summary: { to: shortKey(to), amount: amt, txHash: res && (res.txHash || res.tx_hash || null) } };
