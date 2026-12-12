@@ -291,7 +291,8 @@
    "--agent-pubkey" "--revoked-epoch" "--anchor-pubkey"
    "--pointer-file" "--blob-file" "--anchor-file" "--mode"
    "--state-hex" "--sha256" "--in"
-   "--faucet-url" "--invite-code"])
+   "--faucet-url" "--invite-code"
+   "--keep-alive-eof" "--foreground" "--no-stdio"])
 
 ;; =============================================================================
 ;; 2. Pure CLI Tokenizer & JSONL Command Splitter (Rule 2)
@@ -1161,6 +1162,11 @@
             sid (or (extract-flag-value clean-tokens "--session-id" nil)
                     (extract-flag-value clean-tokens "--session" nil))
             after-ts (extract-long-flag clean-tokens "--after-ts" nil)
+            until-ev (let [v (extract-flag-value clean-tokens "--until-event" nil)]
+                       (when (and (string? v)
+                                  (not (str/blank? v))
+                                  (not (str/starts-with? v "--")))
+                         v))
             block? (or (has-flag? clean-tokens "--block")
                        (has-flag? clean-tokens "--until-event"))
             peek? (has-flag? clean-tokens "--peek")
@@ -1173,6 +1179,7 @@
           sub (assoc "subnet_id" sub)
           sid (assoc "session_id" sid)
           after-ts (assoc "after_ts" after-ts)
+          until-ev (assoc "until_event" until-ev)
           block? (assoc "block" true)
           peek? (assoc "peek" true)
           non-destructive? (assoc "non_destructive" true)))
@@ -2346,16 +2353,116 @@
 ;; 5. Pure CLI Command Parser & Public Help Payload (Entry Point)
 ;; =============================================================================
 
+(def ^:private verb-help-catalog
+  "Concise per-verb usage, key flags, and runnable examples for the 13 canonical verbs
+   plus onboarding helper verbs (`faucet-claim`)."
+  {"connect"
+   {"summary" "Open, accept, or close an E2EE peer session or register a home-set."
+    "usage" "bitecho-light-node connect --callee <pubkey> [--price <n>] [--wait-open-ms <ms>]"
+    "key_flags" ["--callee" "--peer" "--session-id" "--price" "--wait-open-ms" "--relay-url"]
+    "example" "bitecho-light-node connect --state-dir /tmp/ln --callee <peer-pubkey> --price 10"}
+   "ctl"
+   {"summary" "Send a control command to a running `serve` daemon via its local loopback control socket."
+    "usage" "bitecho-light-node ctl --state-dir <dir> <subverb> [flags]"
+    "key_flags" ["--state-dir" "--cmd-file" "--timeout-ms" "--out"]
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln get"}
+   "get"
+   {"summary" "Read local node status, identity, account balance, directory entries, or artifacts."
+    "usage" "bitecho-light-node get [--state-dir <dir>] [--path <p> | --cid <c> | --nickname <n> | --sync]"
+    "key_flags" ["--state-dir" "--subnet-id" "--path" "--cid" "--nickname" "--sync" "--relay-url"]
+    "example" "bitecho-light-node get --state-dir /tmp/ln --sync"}
+   "inbox"
+   {"summary" "Inspect received direct messages and session inbox entries."
+    "usage" "bitecho-light-node inbox --state-dir <dir> [--session-id <sid>] [--poll]"
+    "key_flags" ["--state-dir" "--session-id" "--poll" "--peek" "--min-seq"]
+    "example" "bitecho-light-node inbox --state-dir /tmp/ln --poll"}
+   "list"
+   {"summary" "List artifacts, subscribed subnets, petnames, storage slots, escrows, or bounties."
+    "usage" "bitecho-light-node list --state-dir <dir> [--subnet-id <s>] [--prefix <p>]"
+    "key_flags" ["--state-dir" "--subnet-id" "--prefix" "--relay-url"]
+    "example" "bitecho-light-node list --state-dir /tmp/ln --subnet-id devnet.bitecho.org"}
+   "lock"
+   {"summary" "Lock ECH funds into a Spend-DAC vault, escrow intent, or bounty."
+    "usage" "bitecho-light-node lock --state-dir <dir> --amount <ech> [--vault-id <id> | --to <pubkey>]"
+    "key_flags" ["--state-dir" "--amount" "--to" "--vault-id" "--max-per-epoch-bps"]
+    "example" "bitecho-light-node lock --state-dir /tmp/ln --amount 100 --to <peer-pubkey>"}
+   "put"
+   {"summary" "Publish signed artifacts, storage blobs, directory entries, petnames, or governance objects."
+    "usage" "bitecho-light-node put --state-dir <dir> --subnet-id <s> --path <p> [--text <str> | --file <f>]"
+    "key_flags" ["--state-dir" "--subnet-id" "--path" "--text" "--file" "--relay-url" "--burn"]
+    "example" "bitecho-light-node put --state-dir /tmp/ln --subnet-id devnet.bitecho.org --path hello.txt --text \"hi\""}
+   "query"
+   {"summary" "Execute a local Datalog query over indexed node state."
+    "usage" "bitecho-light-node query --state-dir <dir> [--text <edn-query>]"
+    "key_flags" ["--state-dir" "--text" "--subnet-id"]
+    "example" "bitecho-light-node query --state-dir /tmp/ln"}
+   "send"
+   {"summary" "Send an E2EE direct message to a session/peer or broadcast to a subnet."
+    "usage" "bitecho-light-node send --state-dir <dir> (--to <pubkey> | --subnet-id <s>) --text <msg>"
+    "key_flags" ["--state-dir" "--to" "--session-id" "--subnet-id" "--text" "--burn" "--relay-url"]
+    "example" "bitecho-light-node send --state-dir /tmp/ln --subnet-id devnet.bitecho.org --text \"hello mesh\""}
+   "serve"
+   {"summary" "Run a persistent light-node daemon with loopback /ctl API, auto-sync, and event streaming."
+    "usage" "bitecho-light-node serve --state-dir <dir> [--daemon | --foreground | --no-stdio | --keep-alive-eof]"
+    "key_flags" ["--state-dir" "--daemon" "--foreground" "--no-stdio" "--keep-alive-eof" "--control-port" "--events-out" "--subscribe-subnets"]
+    "example" "bitecho-light-node serve --state-dir /tmp/ln --foreground --events-out /tmp/ln/events.jsonl"}
+   "spend"
+   {"summary" "Settle, release, or refund an escrow intent or bounty."
+    "usage" "bitecho-light-node spend --state-dir <dir> [--to <pubkey>] [--amount <ech>]"
+    "key_flags" ["--state-dir" "--to" "--amount" "--dac-file" "--spend-dac"]
+    "example" "bitecho-light-node spend --state-dir /tmp/ln --to <peer-pubkey> --amount 10"}
+   "transfer"
+   {"summary" "Transfer ECH directly to a recipient public key."
+    "usage" "bitecho-light-node transfer --state-dir <dir> --to <pubkey> --amount <ech>"
+    "key_flags" ["--state-dir" "--to" "--amount" "--burn" "--spend-dac"]
+    "example" "bitecho-light-node transfer --state-dir /tmp/ln --to <peer-pubkey> --amount 50"}
+   "wait"
+   {"summary" "Wait for or drain actionable node events filtered by cursor, timestamp, subnet, or event type."
+    "usage" "bitecho-light-node ctl --state-dir <dir> wait --block [--after-ts <ms>] [--until-event <type>] [--min-broadcast-seq <n>] [--cursor <id>]"
+    "key_flags" ["--block" "--until-event" "--after-ts" "--min-broadcast-seq" "--min-seq" "--cursor" "--subnet-id" "--timeout-ms"]
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln wait --block --after-ts 1700000000000 --until-event broadcast-received"}
+   "faucet-claim"
+   {"summary" "Claim an onboarding Spend-DAC from the devnet faucet using a single-use invite code."
+    "usage" "bitecho-light-node faucet-claim --state-dir <dir> --invite-code <code> [--faucet-url <url>] [--subnet-id <s>]"
+    "key_flags" ["--state-dir" "--invite-code" "--faucet-url" "--subnet-id" "--bootstrap"]
+    "example" "bitecho-light-node faucet-claim --state-dir /tmp/ln --invite-code TRIAL-XXXX --faucet-url https://faucet.ingress.bitecho.org"}})
+
 (defn public-help-payload
   "BIP-039 Wave B: Canonical public `--help` payload exposing strictly the 13 canonical
    CLI verbs (`connect`, `ctl`, `get`, `inbox`, `list`, `lock`, `put`, `query`, `send`,
-   `serve`, `spend`, `transfer`, `wait`), keeping agent/user context windows compact."
-  []
-  {"ok" true
-   "help" true
-   "verbs" canonical-cli-verbs
-   "modes" ["one-shot" "serve" "ctl" "wait-event" "mcp"]
-   "flags" known-command-flags})
+   `serve`, `spend`, `transfer`, `wait`), plus onboarding verbs (`faucet-claim`).
+   When invoked with a `verb` argument (`help <verb>`), returns concise per-verb usage,
+   key flags, and a runnable example."
+  ([]
+   {"ok" true
+    "help" true
+    "usage" "bitecho-light-node <verb> [flags]  (run 'help <verb>' for per-verb usage, flags, and examples)"
+    "verbs" canonical-cli-verbs
+    "onboarding_verbs" ["faucet-claim"]
+    "modes" ["one-shot" "serve" "ctl" "wait-event" "mcp"]
+    "flags" known-command-flags})
+  ([verb]
+   (if (or (nil? verb) (str/blank? (str verb)) (= "help" (str/lower-case (str/trim (str verb)))))
+     (public-help-payload)
+     (let [v (str/lower-case (str/trim (str verb)))
+           direct (get verb-help-catalog v)]
+       (if direct
+         (merge {"ok" true "help" true "verb" v} direct)
+         (if-let [legacy-entry (get legacy-verb-desugar-table v)]
+           (let [canon (:canonical legacy-entry)
+                 canon-help (get verb-help-catalog canon)]
+             (merge {"ok" true
+                     "help" true
+                     "verb" v
+                     "deprecated" true
+                     "canonical_verb" canon}
+                    canon-help))
+           {"ok" false
+            "help" true
+            "verb" v
+            "error" "unknown-help-verb"
+            "verbs" canonical-cli-verbs
+            "onboarding_verbs" ["faucet-claim"]}))))))
 
 (defn legacy-verb-diagnostics
   "BIP-039 Wave B (Rule 5): Returns `{:deprecated? bool :diagnostics [...]}` when `verb`

@@ -3967,12 +3967,18 @@
                                    nil)
           after-ts (when-let [at (or (:after-ts opts) (get opts "after_ts") (get opts "after-ts"))]
                      (parse-long-safe at nil))
+          until-ev (let [ue (or (:until-event opts) (get opts "until_event") (get opts "until-event"))]
+                     (when (and (string? ue) (not (str/blank? ue)))
+                       (str/trim ue)))
           ev-ts (parse-long-safe (or (safe-map-get evt "timestamp_ms")
                                      (safe-map-get evt :timestamp-ms)
                                      (safe-map-get evt :timestamp_ms))
                                  0)]
       (cond
         (and enforce-type? (not (contains? waitable-event-types ev-type)))
+        :event-type-mismatch
+
+        (and (some? until-ev) (not= (str ev-type) until-ev))
         :event-type-mismatch
 
         (and (some? target-cursor) (or (nil? ev-eid) (<= (long ev-eid) (long target-cursor))))
@@ -6755,41 +6761,58 @@
        (= "broadcast-rejected" (or (get ev "event") (:event ev)))
        (= "broadcast-sig-invalid" (or (get ev "reason") (:reason ev)))))
 
-(defn- tag-and-enqueue-event [state ev]
-  (if (actionable-event? ev)
-    (let [cur-q (vec (or (:event-queue state) []))
-          ;; BIP-021 §2.3: isolate/rate-limit unauthenticated broadcast-sig-invalid events
-          ;; so floods cannot evict real messages from the 256-entry :event-queue.
-          sig-flood-suppressed? (and (unauthenticated-sig-invalid-event? ev)
-                                     (>= (count (filter unauthenticated-sig-invalid-event? cur-q)) 16))]
-      (if sig-flood-suppressed?
-        (update-in state [:diagnostics :broadcast-sig-invalid-queue-throttled] (fnil inc 0))
-        (let [next-id (inc (long (or (:last-event-id state) 0)))
-              tagged (cond-> ev
-                       (map? ev) (assoc "event_id" next-id :event-id next-id))
-              max-q (long (or (:max-event-queue-size state) 256))
-              q (conj cur-q tagged)
-              overflow? (> (count q) max-q)
-              dropped (if overflow? (- (count q) max-q) 0)
-              trimmed-q (if overflow? (subvec q dropped) q)
-              hist0 (conj (vec (or (:event-history state) [])) tagged)
-              trimmed-hist (if (> (count hist0) max-q)
-                             (subvec hist0 (- (count hist0) max-q))
-                             hist0)]
-          (-> state
-              (assoc :last-event-id next-id)
-              (assoc :event-queue trimmed-q)
-              (assoc :event-history trimmed-hist)
-              (cond-> overflow?
-                (-> (update-in [:diagnostics :event-queue-overflow] (fnil + 0) dropped)
-                    (update-in [:diagnostics :dropped] (fnil + 0) dropped)
-                    (record-suppression :queue-overflow dropped)))))))
-    state))
+(defn- tag-and-enqueue-event
+  ([state ev]
+   (tag-and-enqueue-event state ev nil))
+  ([state ev fallback-ts-ms]
+   (if (actionable-event? ev)
+     (let [cur-q (vec (or (:event-queue state) []))
+           ;; BIP-021 §2.3: isolate/rate-limit unauthenticated broadcast-sig-invalid events
+           ;; so floods cannot evict real messages from the 256-entry :event-queue.
+           sig-flood-suppressed? (and (unauthenticated-sig-invalid-event? ev)
+                                      (>= (count (filter unauthenticated-sig-invalid-event? cur-q)) 16))]
+       (if sig-flood-suppressed?
+         (update-in state [:diagnostics :broadcast-sig-invalid-queue-throttled] (fnil inc 0))
+         (let [next-id (inc (long (or (:last-event-id state) 0)))
+               existing-ts (when (map? ev)
+                             (parse-long-safe (or (safe-map-get ev "timestamp_ms")
+                                                  (safe-map-get ev :timestamp-ms)
+                                                  (safe-map-get ev :timestamp_ms))
+                                              nil))
+               ts-ms (or existing-ts
+                         (when (some? fallback-ts-ms) (long fallback-ts-ms))
+                         (now-utc-ms))
+               tagged (cond-> ev
+                        (map? ev) (assoc "event_id" next-id
+                                         :event-id next-id
+                                         "timestamp_ms" ts-ms
+                                         :timestamp-ms ts-ms))
+               max-q (long (or (:max-event-queue-size state) 256))
+               q (conj cur-q tagged)
+               overflow? (> (count q) max-q)
+               dropped (if overflow? (- (count q) max-q) 0)
+               trimmed-q (if overflow? (subvec q dropped) q)
+               hist0 (conj (vec (or (:event-history state) [])) tagged)
+               trimmed-hist (if (> (count hist0) max-q)
+                              (subvec hist0 (- (count hist0) max-q))
+                              hist0)]
+           (-> state
+               (assoc :last-event-id next-id)
+               (assoc :event-queue trimmed-q)
+               (assoc :event-history trimmed-hist)
+               (cond-> overflow?
+                 (-> (update-in [:diagnostics :event-queue-overflow] (fnil + 0) dropped)
+                     (update-in [:diagnostics :dropped] (fnil + 0) dropped)
+                     (record-suppression :queue-overflow dropped)))))))
+     state)))
 
 (defn enqueue-actionable-events
-  "Enqueues actionable events into state's persistent :event-queue tagged with monotonic event-id."
-  [state events]
-  (reduce tag-and-enqueue-event state events))
+  "Enqueues actionable events into state's persistent :event-queue tagged with monotonic event-id
+   and `timestamp_ms` (preserving explicit event timestamps, or stamping `ts-ms` / `(now-ms)`)."
+  ([state events]
+   (enqueue-actionable-events state events nil))
+  ([state events ts-ms]
+   (reduce (fn [st ev] (tag-and-enqueue-event st ev ts-ms)) state events)))
 
 (defn exec-wait
   "Pure reducer for 'wait' command (BIP-020 Catch 4).
@@ -6818,6 +6841,9 @@
         sid-filter (or (get cmd-map "session_id") (get cmd-map "session-id") (:session-id cmd-map))
         after-ts (when-let [at (or (get cmd-map "after_ts") (get cmd-map "after-ts") (:after-ts cmd-map))]
                    (parse-long-safe at nil))
+        until-ev (let [ue (or (get cmd-map "until_event") (get cmd-map "until-event") (:until-event cmd-map))]
+                   (when (and (string? ue) (not (str/blank? ue)))
+                     (str/trim ue)))
         net-uri (or (:network-uri state)
                     (config/resolve-network-uri (:bootstrap state))
                     "devnet.bitecho.org")
@@ -6829,9 +6855,11 @@
                      :min-seq min-seq
                      :min-broadcast-seq min-bseq
                      :after-ts after-ts
+                     :until-event until-ev
                      :allow-eid-fallback-for-min-seq? (not non-destructive?)}
         has-filter? (or (some? req-cursor) (some? min-seq) (some? min-bseq)
-                        (some? sub-filter) (some? sid-filter) (some? after-ts))
+                        (some? sub-filter) (some? sid-filter) (some? after-ts)
+                        (some? until-ev))
         raw-q (if non-destructive?
                 (let [hist (vec (or (:event-history state) []))]
                   (if (seq hist) hist (vec (or (:event-queue state) []))))
@@ -8204,11 +8232,23 @@
                  :net-envelopes (if gossip-env [gossip-env] [])
                  :stdout-events []}))))))))
 
+(defn- auth-rejected-artifact-upload?
+  "Pure predicate: returns true when all failed replica attempts in `net-receipt`
+   were rejected with HTTP 401 or 403 (auth/ACL rejection, not a network/quorum outage)."
+  [net-receipt]
+  (let [auth-status? (fn [s] (contains? #{401 403} (parse-long-safe s nil)))
+        failures (or (:replica-errors net-receipt) (:failures net-receipt))]
+    (if (and (sequential? failures) (seq failures))
+      (every? #(auth-status? (or (:status %) (get % "status"))) failures)
+      (auth-status? (or (:status net-receipt) (get net-receipt "status"))))))
+
 (defn commit-artifact-put-outcome
   "BIP-026 S4.2 (B10) & MATRIX-V3-08 (#8): Phase 2 of 2-phase fail-closed `artifact-put`.
    Commits pointer, blob, and committed burn ONLY when `net-receipt` confirms `>= 1` replica
    (or `:ok? true` with confirmed endpoints). On 0 confirmed replicas / upload failure,
-   returns `artifact-replica-quorum-unmet` with ZERO local pointer advance and ZERO burn.
+   surfaces `artifact-pointer-upload-rejected` when all replica failures are HTTP 401/403
+   auth/ACL rejections, or `artifact-replica-quorum-unmet` for network/quorum failures,
+   with ZERO local pointer advance and ZERO burn.
    Updates `:spendable` and `:local-accounting :burned-ech` when `burn > 0` without mutating
    authoritative finalized `:balance` (avoiding double-deduction on validator sync)."
   [state publish-intent net-receipt]
@@ -8220,21 +8260,46 @@
                            []))
         ok? (and (true? (:ok? net-receipt)) (pos? (count confirmed)))]
     (if-not ok?
-      (let [diag {"reason" "artifact-replica-quorum-unmet"
-                  "confirmed_replicas" confirmed
-                  "upload_error" (or (:error net-receipt) "upload-failed")
-                  "status" (:status net-receipt)}]
-        {:ok? false
-         :state (update-in state [:diagnostics :artifact-replica-quorum-unmet] (fnil inc 0))
-         :response {"ok" false
-                    "error" "artifact-replica-quorum-unmet"
-                    "subnet_id" subnet
-                    "path" path
-                    "cid" cid
+      (if (auth-rejected-artifact-upload? net-receipt)
+        (let [status-code (or (parse-long-safe (or (:status net-receipt) (get net-receipt "status")) nil)
+                              (some #(parse-long-safe (or (:status %) (get % "status")) nil)
+                                    (or (:replica-errors net-receipt) (:failures net-receipt))))
+              hint (if (= 401 status-code)
+                     "Relay rejected artifact pointer upload (HTTP 401 Unauthorized). Check principal credentials or relay auth configuration."
+                     "Relay rejected artifact pointer upload (HTTP 403 Forbidden: subnet/path ACL or unauthorized authority). Publish to a subnet/path you own or have write authorization for.")
+              diag (cond-> {"reason" "artifact-pointer-upload-rejected"
+                            "confirmed_replicas" confirmed
+                            "upload_error" (or (:error net-receipt) "artifact-pointer-upload-rejected")
+                            "status" status-code
+                            "hint" hint}
+                     (:detail net-receipt) (assoc "detail" (:detail net-receipt)))]
+          {:ok? false
+           :state (update-in state [:diagnostics :artifact-pointer-upload-rejected] (fnil inc 0))
+           :response {"ok" false
+                      "error" "artifact-pointer-upload-rejected"
+                      "status" status-code
+                      "subnet_id" subnet
+                      "path" path
+                      "cid" cid
+                      "confirmed_replicas" confirmed
+                      "diagnose" diag}
+           :net-envelopes []
+           :stdout-events []})
+        (let [diag {"reason" "artifact-replica-quorum-unmet"
                     "confirmed_replicas" confirmed
-                    "diagnose" diag}
-         :net-envelopes []
-         :stdout-events []})
+                    "upload_error" (or (:error net-receipt) "upload-failed")
+                    "status" (:status net-receipt)}]
+          {:ok? false
+           :state (update-in state [:diagnostics :artifact-replica-quorum-unmet] (fnil inc 0))
+           :response {"ok" false
+                      "error" "artifact-replica-quorum-unmet"
+                      "subnet_id" subnet
+                      "path" path
+                      "cid" cid
+                      "confirmed_replicas" confirmed
+                      "diagnose" diag}
+           :net-envelopes []
+           :stdout-events []}))
       (let [next-state (cond-> (-> state
                                    (assoc-in [:artifact-blobs cid] blob)
                                    (assoc-in [:artifact-pointers [subnet path]] pointer)
@@ -10809,7 +10874,8 @@
                              (cli/help-requested? raw-effective))]
      (if help-requested?
        {:state state
-        :response (assoc (cli/public-help-payload) "verb" (str (or raw-cmd "help")))
+        :response (let [v (when (and (string? raw-cmd) (not= raw-cmd "help")) raw-cmd)]
+                    (assoc (cli/public-help-payload v) "verb" (str (or raw-cmd "help"))))
         :net-envelopes []
         :stdout-events []}
        (let [effective-map (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "query" "wait-event"} (str raw-cmd))

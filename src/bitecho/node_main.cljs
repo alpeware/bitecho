@@ -5274,7 +5274,9 @@
                                                                      "chunks_count" total-chunks
                                                                      "confirmed_replicas" [base-url]
                                                                      "diagnostics" all-diags}}))
-                                              (fail! "artifact-pointer-upload-failed"
+                                              (fail! (if (contains? #{401 403} status)
+                                                       "artifact-pointer-upload-rejected"
+                                                       "artifact-pointer-upload-failed")
                                                      (or error (str "http-" status ":" body))
                                                      {"status" status "cid" blob-cid "manifest_cid" mcid})))))))))))))))]
                 (letfn [(pump! []
@@ -5597,13 +5599,16 @@
                        (long mb))
             after-ts (when-let [at (or (get cmd-map "after_ts") (get cmd-map "after-ts") (:after-ts cmd-map))]
                        (long at))
+            until-ev (let [ue (or (get cmd-map "until_event") (get cmd-map "until-event") (:until-event cmd-map))]
+                       (when (and (string? ue) (not (str/blank? ue)))
+                         (str/trim ue)))
             deadline (+ (.now js/Date) timeout-ms)
             check! (fn check! []
                      (let [st @state-atom
                            q (if (some? cursor)
                                (let [h (:event-history st)] (if (seq h) h (:event-queue st)))
                                (:event-queue st))
-                           has-filter? (or min-seq cursor sub-filter sid-filter min-bseq after-ts)
+                           has-filter? (or min-seq cursor sub-filter sid-filter min-bseq after-ts until-ev)
                            filter-opts {:enforce-waitable-type? false
                                         :cursor cursor
                                         :session-id sid-filter
@@ -5611,6 +5616,7 @@
                                         :min-seq min-seq
                                         :min-broadcast-seq min-bseq
                                         :after-ts after-ts
+                                        :until-event until-ev
                                         :allow-eid-fallback-for-min-seq? (nil? cursor)}
                            has-event? (if has-filter?
                                         (boolean (some #(light-core/event-matches-wait-filter? % filter-opts) q))
@@ -6778,11 +6784,12 @@
                                (reset! offset-atom next-offset)
                                (doseq [ln lines] (enqueue-line! ln))))
                            50)))
-                      (let [rl (.createInterface node-readline #js {:input (.-stdin js/process) :terminal false})]
-                        (.on rl "line" (fn [line] (enqueue-line! line)))
-                        (.on rl "close" (fn []
-                                          (when-not (and cmd-file (not (str/blank? (str cmd-file))))
-                                            (js/setTimeout #(.exit js/process 0) 100)))))))))))))))))
+                      (when-not (:no-stdio? opts)
+                        (let [rl (.createInterface node-readline #js {:input (.-stdin js/process) :terminal false})]
+                          (.on rl "line" (fn [line] (enqueue-line! line)))
+                          (.on rl "close" (fn []
+                                            (when-not (light-args/keep-alive-on-stdin-eof? opts)
+                                              (js/setTimeout #(.exit js/process 0) 100))))))))))))))))))
 
 (defn- pid-alive? [pid]
   (try
@@ -6892,7 +6899,7 @@
    opts
    {:emit! (fn [p] (emit-json-line! p))
     :emit-stderr! (fn [p] (.write (.-stderr js/process) (str (write-json-str p) "\n")))
-    :finish-exit! (fn [_resp code] (.exit js/process code))
+    :finish-exit! (fn [_resp code] (exit-after-stdout-drain! code))
     :try-delegate! try-delegate-one-shot-to-daemon!
     :state-file-path (fn [sd] (.join node-path sd "state.fressian"))
     :load-identity! load-or-create-light-identity!
@@ -6961,7 +6968,7 @@
             pid (or (get control-data "pid") (get control-data :pid))]
         (if-not (and port token)
           (cb nil)
-          (let [body-json (write-json-str {"cmd" "status"})
+          (let [body-json (write-json-str {"cmd" "get"})
                 body-buf (.from (.-Buffer js/globalThis) body-json "utf8")
                 called? (make-io-cell false)
                 finish! (fn [val]
@@ -7334,9 +7341,9 @@
   (let [parsed (parse-light-node-args args)]
     (case (:mode parsed)
       :help
-      (do
-        (emit-json-line! (cli/public-help-payload))
-        (.exit js/process 0))
+      (let [help-resp (cli/public-help-payload (:help-verb parsed))]
+        (emit-json-line! help-resp)
+        (exit-after-stdout-drain! (ln-shared/response->exit-code help-resp)))
       :mcp (run-mcp! parsed)
       :daemon (run-daemon! parsed)
       :ctl (run-ctl! parsed)

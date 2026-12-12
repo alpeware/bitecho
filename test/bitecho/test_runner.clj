@@ -167,6 +167,7 @@
             [bitecho.tokenomics-v2-e2e-test]
             [bitecho.track-a-matrix-v3-07-08-test]
             [bitecho.track1-p1-faucet-and-revoke-test]
+            [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]

@@ -781,6 +781,15 @@
 ;; 5. Shared One-Shot Command Orchestrator (`run-one-shot!`)
 ;; =============================================================================
 
+(defn response->exit-code
+  "Pure helper: returns 1 when `resp` is a map with `\"ok\"` or `:ok` equal to `false`, else 0."
+  [resp]
+  (if (and (map? resp)
+           (or (false? (get resp "ok"))
+               (false? (:ok resp))))
+    1
+    0))
+
 (defn run-one-shot!
   "Shared cross-platform CPS-capable one-shot CLI command orchestrator.
    Eliminates ~250-350L of duplicated logic across `node_main.cljs` and `shell/light_node.clj`.
@@ -796,7 +805,7 @@
        (if delegated
          (do
            (emit! delegated)
-           (finish-exit! delegated (if (and (map? delegated) (false? (get delegated "ok"))) 1 0)))
+           (finish-exit! delegated (response->exit-code delegated)))
          (let [state-file ((:state-file-path io) state-dir)
                identity ((:load-identity! io) state-dir opts)]
            ((:load-bootstrap! io)
@@ -805,7 +814,7 @@
               (if-not (:ok? b-res)
                 (let [err {"ok" false "error" (:error b-res)}]
                   (emit! err)
-                  (finish-exit! err 0))
+                  (finish-exit! err (response->exit-code err)))
                 (let [bootstrap (:descriptor b-res)
                       _ (when-let [f (:apply-telemetry! io)] (f opts))
                       loaded-state ((:load-state! io) state-file opts)
@@ -861,14 +870,14 @@
                                                                   (when-not (get cmd-map "peek")
                                                                     ((:save-state! io) state-file new-state))
                                                                   (emit! (:response res))
-                                                                  (finish-exit! (:response res) 0))
+                                                                  (finish-exit! (:response res) (response->exit-code (:response res))))
                                                                 ((:connect-validators! io)
                                                                  identity bootstrap opts
                                                                  (fn [conn-res]
                                                                    (if-not (:ok? conn-res)
                                                                      (let [err {"ok" false "error" (or (:error conn-res) "listener-disabled")}]
                                                                        (emit! err)
-                                                                       (finish-exit! err 0))
+                                                                       (finish-exit! err (response->exit-code err)))
                                                                      ((:send-and-close! io)
                                                                       conn-res all-envs
                                                                       (fn [sent?]
@@ -877,10 +886,10 @@
                                                                             (when-not (get cmd-map "peek")
                                                                               ((:save-state! io) state-file new-state))
                                                                             (emit! (:response res))
-                                                                            (finish-exit! (:response res) 0))
+                                                                            (finish-exit! (:response res) (response->exit-code (:response res))))
                                                                           (let [err {"ok" false "error" "connection-closed"}]
                                                                             (emit! err)
-                                                                            (finish-exit! err 0)))))))))))]
+                                                                            (finish-exit! err (response->exit-code err))))))))))))]
                                                       (when (and (= "artifact-revoke" eff-domain-verb) art-relay)
                                                         ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res1)))
                                                       (if-let [exec-planned! (:execute-planned-effects! io)]
@@ -985,7 +994,7 @@
                                    (if (false? (:ok? sync-res))
                                      (let [err {"ok" false "error" (:error sync-res)}]
                                        (emit! err)
-                                       (finish-exit! err 0))
+                                       (finish-exit! err (response->exit-code err)))
                                      (after-sync!))))
                                 (after-sync!))))]
                       (if (:directory-fetch? cls0)

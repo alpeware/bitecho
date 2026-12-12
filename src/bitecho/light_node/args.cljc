@@ -154,6 +154,17 @@
       (merge base-map json-args {"cmd" (get base-map "cmd")})
       base-map)))
 
+(defn keep-alive-on-stdin-eof?
+  "Pure predicate: returns true when `serve` should remain alive after STDIN EOF
+   (`--keep-alive-eof`, `--foreground`, `--no-stdio`, or non-blank `--cmd-file`)."
+  [opts]
+  (boolean
+   (or (:keep-alive-eof? opts)
+       (:foreground? opts)
+       (:no-stdio? opts)
+       (and (string? (:cmd-file opts))
+            (not (str/blank? (:cmd-file opts)))))))
+
 (defn parse-light-node-args
   "Shared pure light-node CLI argument parser (`BIP-037` Wave 6 §B).
    Runtime shells supply `{:getenv fn :default-state-dir str :build-cmd-map-fn fn :default-verb str}`."
@@ -164,6 +175,19 @@
                          (:subverb (cli/extract-subverb-and-args clean-args))
                          first-tok)
         help? (boolean (or (some #{"--help" "-h"} clean-args) (= first-non-flag "help")))
+        help-verb (when help?
+                    (if (= first-non-flag "help")
+                      (let [after-help (rest (drop-while #(not= % "help") clean-args))
+                            sub (:subverb (cli/extract-subverb-and-args after-help))]
+                        (when (and (string? sub)
+                                   (not (str/blank? sub))
+                                   (not (str/starts-with? sub "-")))
+                          sub))
+                      (when (and (string? first-non-flag)
+                                 (not (str/blank? first-non-flag))
+                                 (not (str/starts-with? first-non-flag "-"))
+                                 (not= first-non-flag "help"))
+                        first-non-flag)))
         mcp? (boolean (or (some #{"--mcp"} clean-args) (= first-non-flag "mcp")))
         verb (cond help? "help" mcp? "mcp" :else (or first-non-flag default-verb))
         no-poll? (boolean (some #{"--no-poll"} clean-args))
@@ -171,6 +195,8 @@
         serve? (= verb "serve")
         wait-event? (= verb "wait-event")
         keep-alive-eof? (boolean (some #{"--keep-alive-eof"} clean-args))
+        foreground? (boolean (some #{"--foreground"} clean-args))
+        no-stdio? (boolean (some #{"--no-stdio"} clean-args))
         serve-daemon? (and serve? (boolean (some #{"--daemon"} clean-args)))
         ctl-sub (when ctl? (cli/extract-subverb-and-args (rest clean-args)))
         ctl-ensure? (and ctl? (= (:subverb ctl-sub) "ensure"))
@@ -286,6 +312,8 @@
              :auto-sync? (boolean auto-sync?)
              :auto-register-home-set? (boolean auto-register-home-set?)
              :keep-alive-eof? keep-alive-eof?
+             :foreground? foreground?
+             :no-stdio? no-stdio?
              :transport transport
              :cmd-map (let [m (when-not (or help? mcp? ctl? serve? wait-event? ctl-ensure? serve-daemon?)
                                 ((or build-cmd-map-fn cli/build-cmd-map)
@@ -295,6 +323,7 @@
                                    (rest clean-args))))]
                         (cond-> m
                           (and subnet-id (nil? (get m "subnet_id"))) (assoc "subnet_id" subnet-id)))}
+      help-verb (assoc :help-verb help-verb)
       no-poll? (assoc :no-poll? true)
       relay-only? (assoc :relay-only? true)
       control-port (assoc :control-port control-port)

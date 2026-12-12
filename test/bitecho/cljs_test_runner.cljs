@@ -76,6 +76,7 @@
             [bitecho.storage.app-release-test]
             [bitecho.storage.chunk-fetch-test]
             [bitecho.streamlet.core-test]
+            [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]
@@ -191,6 +192,7 @@
              'bitecho.d80-bip039-wave-d-rpc-hardening-test
              'bitecho.d84-broadcast-burn-enforcement-test
              'bitecho.economy.bootstrap-sunset-test
+             'bitecho.ultra-pilot-p1-cli-onboarding-test
              'bitecho.v02322-hotfix-test))
 
 (set! *main-cli-fn* -main)

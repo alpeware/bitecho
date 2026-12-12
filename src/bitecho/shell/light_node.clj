@@ -3488,7 +3488,10 @@
                                                                (long mb))
                                                     after-ts (when-let [at (or (get cmd-map "after_ts") (get cmd-map "after-ts") (:after-ts cmd-map))]
                                                                (long at))
-                                                    has-filter? (or min-seq cursor sub-filter sid-filter min-bseq after-ts)
+                                                    until-ev (let [ue (or (get cmd-map "until_event") (get cmd-map "until-event") (:until-event cmd-map))]
+                                                               (when (and (string? ue) (not (str/blank? ue)))
+                                                                 (str/trim ue)))
+                                                    has-filter? (or min-seq cursor sub-filter sid-filter min-bseq after-ts until-ev)
                                                     filter-opts {:enforce-waitable-type? false
                                                                  :cursor cursor
                                                                  :session-id sid-filter
@@ -3496,6 +3499,7 @@
                                                                  :min-seq min-seq
                                                                  :min-broadcast-seq min-bseq
                                                                  :after-ts after-ts
+                                                                 :until-event until-ev
                                                                  :allow-eid-fallback-for-min-seq? (nil? cursor)}
                                                     deadline (+ (System/currentTimeMillis) timeout-ms)]
                                                 (loop []
@@ -4123,7 +4127,7 @@
                   (if-let [line (.readLine reader)]
                     (do (when-not (str/blank? line) (locking serve-cmd-lock (handle-serve-line! line ctx)))
                         (recur))
-                    (when (or (:keep-alive-eof? opts) (and cmd-file (not (str/blank? (str cmd-file)))))
+                    (when (light-args/keep-alive-on-stdin-eof? opts)
                       (while @daemon-running?
                         (try (Thread/sleep 1000) (catch InterruptedException _ (reset! daemon-running? false)))))))))
             (finally (cleanup!))))))))
@@ -4270,7 +4274,7 @@
                           (.header "Authorization" (str "Bearer " token))
                           (.header "Content-Type" "application/json")
                           (.timeout (Duration/ofMillis 2000))
-                          (.POST (HttpRequest$BodyPublishers/ofString (json/write-str {"cmd" "status"}) StandardCharsets/UTF_8))
+                          (.POST (HttpRequest$BodyPublishers/ofString (json/write-str {"cmd" "get"}) StandardCharsets/UTF_8))
                           (.build))
                   resp (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
               (when (= 200 (.statusCode resp))
@@ -4397,7 +4401,7 @@
   (let [parsed (parse-light-node-args args)]
     (case (:mode parsed)
       :help
-      (let [res (cli/public-help-payload)]
+      (let [res (cli/public-help-payload (:help-verb parsed))]
         (println (json/write-str res))
         res)
       :mcp (run-mcp! parsed)
