@@ -1784,6 +1784,10 @@
                          (doseq [eff (:effects r)]
                            (when (= :forward-to-validators (:effect eff))
                              (try (forwarder eff) (catch Exception _ nil))))))
+                     (when-let [agent-forwarder (:on-agent-forward config)]
+                       (doseq [eff (:effects r)]
+                         (when (= :forward-to-agents (:effect eff))
+                           (try (agent-forwarder eff) (catch Exception _ nil)))))
                      (when (relay/should-replicate-to-peers? r {:replicated? replicated?})
                        (replicate-relay-request! config "/relay/v1/send" body-bytes))
                      (let [recip (or (get-in r [:response "recipient"])
@@ -3558,10 +3562,21 @@
                                                    (when-let [reconn (connect-bridge!)]
                                                      (light-node/send-all-envelopes! (:send-fn reconn) [payload-to-send]))))))
                                            (catch Exception _ nil))))))
+        default-agent-forwarder (when (and (nil? (:on-agent-forward config))
+                                           (:validator-node subnet-runtime))
+                                  (fn [eff]
+                                    (when-let [acs (get-in subnet-runtime [:validator-node :agent-conns])]
+                                      (.submit vthread-executor
+                                               ^Runnable
+                                               (fn []
+                                                 (try
+                                                   (mesh/forward-relay-agent-effect! acs eff)
+                                                   (catch Exception _ nil)))))))
         relay-chain-state-cache (or (:relay-chain-state-cache config) (atom {}))
         faucet-atom (or (:faucet-atom config) (atom (faucet/init-faucet-state (or (:faucet config) {}))))
         effective-config (cond-> (assoc config :relay-chain-state-cache relay-chain-state-cache :faucet-atom faucet-atom)
-                           default-forwarder (assoc :on-relay-forward default-forwarder))
+                           default-forwarder (assoc :on-relay-forward default-forwarder)
+                           default-agent-forwarder (assoc :on-agent-forward default-agent-forwarder))
         bridge-enabled? (and (get-in config [:http :relay-validator-bridge?] true)
                              (:peer-identity subnet-runtime)
                              val-bootstrap)

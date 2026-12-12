@@ -2134,6 +2134,67 @@
 
     :else nil))
 
+(defn bridge-agent-conn-key?
+  "Returns true when conn-key identifies an internal colocated HTTP relay bridge."
+  [k]
+  (boolean (and (keyword? k) (str/starts-with? (name k) "colocated-bridge-"))))
+
+(defn plan-relay-agent-forward
+  "Pure planner selecting authenticated WebRTC/agent targets and wire payload for a
+   relay `:forward-to-agents` effect (supporting both broadcasts and unicast DMs).
+   Deduplicates against `:sent-msg-ids` and respects `:skip-bridge?` and `exclude-sender`."
+  ([agent-conns-map eff] (plan-relay-agent-forward agent-conns-map eff nil))
+  ([agent-conns-map eff {:keys [skip-bridge? include-anon?] :or {skip-bridge? true include-anon? false}}]
+   (let [conns (or agent-conns-map {})]
+     (if (:broadcast? eff)
+       (let [wire-bytes (or (when-let [wb (:wire-bytes eff)] (ensure-fressian-wire-bytes wb))
+                            (ensure-fressian-wire-bytes (:envelope eff)))
+             msg-id (when wire-bytes (or (extract-gossip-msg-id wire-bytes) (:envelope-id eff)))
+             env-id (:envelope-id eff)
+             exclude-sender (:sender eff)
+             targets (if-not wire-bytes
+                       []
+                       (into []
+                             (keep (fn [[pk conn]]
+                                     (when (and (not= pk exclude-sender)
+                                                (or include-anon? (not (anon-conn-key? pk)))
+                                                (or (not skip-bridge?) (not (bridge-agent-conn-key? pk)))
+                                                (or (some? (conn-channel-id conn))
+                                                    (some? (:on-message conn)))
+                                                (let [sent-ids (conn-sent-msg-ids conn)]
+                                                  (not (or (and msg-id (contains? sent-ids msg-id))
+                                                           (and env-id (contains? sent-ids env-id))))))
+                                       pk)))
+                             conns))]
+         {:mode :broadcast
+          :wire-bytes wire-bytes
+          :msg-id msg-id
+          :envelope-id env-id
+          :targets targets})
+       (let [recip (:recipient eff)
+             wire-bytes (or (when-let [wb (:wire-bytes eff)] (ensure-fressian-wire-bytes wb))
+                            (ensure-fressian-wire-bytes (:envelope eff)))
+             msg-id (when wire-bytes (or (extract-gossip-msg-id wire-bytes) (:envelope-id eff)))
+             env-id (:envelope-id eff)
+             conn (when recip (get conns recip))
+             eligible? (boolean
+                        (and recip
+                             wire-bytes
+                             conn
+                             (or include-anon? (not (anon-conn-key? recip)))
+                             (or (not skip-bridge?) (not (bridge-agent-conn-key? recip)))
+                             (or (some? (conn-channel-id conn))
+                                 (some? (:on-message conn)))
+                             (let [sent-ids (conn-sent-msg-ids conn)]
+                               (not (or (and msg-id (contains? sent-ids msg-id))
+                                        (and env-id (contains? sent-ids env-id)))))))]
+         {:mode :direct
+          :recipient recip
+          :wire-bytes wire-bytes
+          :msg-id msg-id
+          :envelope-id env-id
+          :targets (if eligible? [recip] [])})))))
+
 (defn is-network-command?
   "Determines if a given command map is meant for external network peers."
   [cmd]

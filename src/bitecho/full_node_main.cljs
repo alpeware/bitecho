@@ -215,7 +215,7 @@
                    (first (obs/route-records r [rt-rec relay-rec] {:disk {:ok? true} :network {:ok? true}})))))))
     (catch :default _ nil)))
 
-(declare apply-shell-event! fetch-validator-chain-state-snapshots! forward-gossip-to-agents! start-validator-mesh-node! step-validator-event!)
+(declare apply-mesh-conn-event! apply-shell-event! fetch-validator-chain-state-snapshots! forward-gossip-to-agents! start-validator-mesh-node! step-validator-event!)
 
 (defn- sample-v8-max-old-space-mb
   "BIP-027 S5: Returns effective V8 heap_size_limit in MiB from `v8.getHeapStatistics()`."
@@ -2537,6 +2537,41 @@
     (doseq [wake-fn to-wake]
       (try (wake-fn) (catch :default _ nil)))))
 
+(defn- forward-relay-agent-effect!
+  "Forwards an admitted relay `:forward-to-agents` effect (broadcasts incl. zero-burn
+   chat subnets and unicast DMs) to authenticated connected WebRTC agent DataChannels."
+  [rt eff]
+  (when-let [vnode (:validator-node rt)]
+    (when-let [acs (:agent-conns vnode)]
+      (let [plan (core-mesh/plan-relay-agent-forward @acs eff {:skip-bridge? true})
+            wire-bytes (:wire-bytes plan)
+            msg-id (:msg-id plan)
+            env-id (:envelope-id plan)]
+        (when (and wire-bytes (seq (:targets plan)))
+          (doseq [pk (:targets plan)]
+            (when-let [conn (get @acs pk)]
+              (if-let [on-msg (:on-message conn)]
+                (try
+                  (on-msg wire-bytes)
+                  (when msg-id
+                    (apply-mesh-conn-event! acs pk {:type :record-sent-msg :msg-id msg-id}))
+                  (when (and env-id (not= env-id msg-id))
+                    (apply-mesh-conn-event! acs pk {:type :record-sent-msg :msg-id env-id}))
+                  (catch :default e
+                    (apply-mesh-conn-event! acs pk {:type :send-failed :error (or (.-message e) "send-failed")})
+                    nil))
+                (when-let [node (:node conn)]
+                  (let [cid (or (core-mesh/conn-channel-id conn) 0)]
+                    (try
+                      (api/send! node wire-bytes cid)
+                      (when msg-id
+                        (apply-mesh-conn-event! acs pk {:type :record-sent-msg :msg-id msg-id}))
+                      (when (and env-id (not= env-id msg-id))
+                        (apply-mesh-conn-event! acs pk {:type :record-sent-msg :msg-id env-id}))
+                      (catch :default e
+                        (apply-mesh-conn-event! acs pk {:type :send-failed :error (or (.-message e) "send-failed")})
+                        nil))))))))))))
+
 (defn- maybe-ingest-artifact-envelope!
   [rt raw-env now-ms]
   (when rt
@@ -2706,6 +2741,9 @@
                          (doseq [eff (:effects r)]
                            (when (= :forward-to-validators (:effect eff))
                              (forward-relay-to-validator-mesh! rt eff))))
+                       (doseq [eff (:effects r)]
+                         (when (= :forward-to-agents (:effect eff))
+                           (forward-relay-agent-effect! rt eff)))
                        (when (relay/should-replicate-to-peers? r {:replicated? (:replicated? rep-auth)})
                          (replicate-relay-to-peers! rt "/relay/v1/send" body-buf))
                        (wake-relay-waiters! waiters-atom
@@ -5646,7 +5684,30 @@
                                       (do
                                         (step-validator-event! ctx unwrapped true)
                                         (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
-                                          (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped))))))))))))))))
+                                          (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped)))
+                                        (when (and (not= (:type unwrapped) :receive-gossip)
+                                                   (:recipient unwrapped)
+                                                   agent-conns)
+                                          (let [recip (:recipient unwrapped)
+                                                dm-bytes (core-mesh/ensure-fressian-wire-bytes (:payload evt))
+                                                dm-id (when dm-bytes (core-mesh/extract-gossip-msg-id dm-bytes))]
+                                            (when dm-bytes
+                                              (when-let [conn (get @agent-conns recip)]
+                                                (when (and (not (core-mesh/anon-conn-key? recip))
+                                                           (not (and dm-id (contains? (core-mesh/conn-sent-msg-ids conn) dm-id))))
+                                                  (when-let [node (:node conn)]
+                                                    (let [cid (or (core-mesh/conn-channel-id conn) 0)]
+                                                      (try
+                                                        (api/send! node dm-bytes cid)
+                                                        (when dm-id
+                                                          (apply-mesh-conn-event! agent-conns recip {:type :record-sent-msg :msg-id dm-id}))
+                                                        (catch :default e
+                                                          (apply-mesh-conn-event! agent-conns recip {:type :send-failed :error (or (.-message e) "send-failed")})
+                                                          nil))))))
+                                              (doseq [[bkey bconn] @agent-conns
+                                                      :when (and (core-mesh/bridge-agent-conn-key? bkey)
+                                                                 (some? (:on-message bconn)))]
+                                                (try ((:on-message bconn) dm-bytes) (catch :default _ nil)))))))))))))))))))
               :on-close (fn [_]
                           (when agent-conns
                             (apply-mesh-conn-event! agent-conns @conn-key

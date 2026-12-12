@@ -2239,6 +2239,50 @@
         (apply-mesh-conn-event! agent-conns pk
                                 {:type :invalid-frame :error "garbage-wire-bytes-dropped"})))))
 
+(defn forward-relay-agent-effect!
+  "Forwards an admitted relay `:forward-to-agents` effect (broadcasts incl. zero-burn
+   chat subnets and unicast DMs) to authenticated connected WebRTC agent DataChannels."
+  [agent-conns eff]
+  (when agent-conns
+    (let [plan (core-mesh/plan-relay-agent-forward @agent-conns eff {:skip-bridge? true})
+          wire-bytes (:wire-bytes plan)
+          msg-id (:msg-id plan)
+          env-id (:envelope-id plan)]
+      (when (and wire-bytes (seq (:targets plan)))
+        (doseq [pk (:targets plan)]
+          (when-let [conn (get @agent-conns pk)]
+            (if-let [on-msg (:on-message conn)]
+              (try
+                (on-msg wire-bytes)
+                (when msg-id
+                  (if (instance? clojure.lang.IAtom (:sent-msg-ids conn))
+                    (swap! (:sent-msg-ids conn) conj msg-id)
+                    (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id msg-id})))
+                (when (and env-id (not= env-id msg-id))
+                  (if (instance? clojure.lang.IAtom (:sent-msg-ids conn))
+                    (swap! (:sent-msg-ids conn) conj env-id)
+                    (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id env-id})))
+                (catch Exception e
+                  (apply-mesh-conn-event! agent-conns pk
+                                          {:type :send-failed :error (or (.getMessage e) "send-failed")})
+                  nil))
+              (when-let [node (:node conn)]
+                (when-let [cid (or (conn-channel-id conn) 0)]
+                  (try
+                    (api/send! node wire-bytes cid)
+                    (when msg-id
+                      (if (instance? clojure.lang.IAtom (:sent-msg-ids conn))
+                        (swap! (:sent-msg-ids conn) conj msg-id)
+                        (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id msg-id})))
+                    (when (and env-id (not= env-id msg-id))
+                      (if (instance? clojure.lang.IAtom (:sent-msg-ids conn))
+                        (swap! (:sent-msg-ids conn) conj env-id)
+                        (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id env-id})))
+                    (catch Exception e
+                      (apply-mesh-conn-event! agent-conns pk
+                                              {:type :send-failed :error (or (.getMessage e) "send-failed")})
+                      nil)))))))))))
+
 (defn- start-net-out-loop!
   "Consumes net-out commands, transforms them to peer events, and delivers to targets."
   [ctx]
@@ -2719,7 +2763,30 @@
                                  (do
                                    (async/put! (:network-in shell-node) unwrapped)
                                    (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
-                                     (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped))))))))))))))
+                                     (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped)))
+                                   (when (and (not= (:type unwrapped) :receive-gossip)
+                                              (:recipient unwrapped)
+                                              agent-conns)
+                                     (let [recip (:recipient unwrapped)
+                                           dm-bytes (core-mesh/ensure-fressian-wire-bytes (:payload evt))
+                                           dm-id (when dm-bytes (core-mesh/extract-gossip-msg-id dm-bytes))]
+                                       (when dm-bytes
+                                         (when-let [conn (get @agent-conns recip)]
+                                           (when (and (not (anon-conn-key? recip))
+                                                      (not (and dm-id (contains? (core-mesh/conn-sent-msg-ids conn) dm-id))))
+                                             (when-let [node (:node conn)]
+                                               (let [cid (or (conn-channel-id conn) 0)]
+                                                 (try
+                                                   (api/send! node dm-bytes cid)
+                                                   (when dm-id
+                                                     (apply-mesh-conn-event! agent-conns recip {:type :record-sent-msg :msg-id dm-id}))
+                                                   (catch Exception e
+                                                     (apply-mesh-conn-event! agent-conns recip {:type :send-failed :error (or (.getMessage e) "send-failed")})
+                                                     nil))))))
+                                         (doseq [[bkey bconn] @agent-conns
+                                                 :when (and (core-mesh/bridge-agent-conn-key? bkey)
+                                                            (some? (:on-message bconn)))]
+                                           (try ((:on-message bconn) dm-bytes) (catch Exception _ nil)))))))))))))))))
              :on-close (fn [_]
                          (when agent-conns
                            (apply-mesh-conn-event! agent-conns @conn-key

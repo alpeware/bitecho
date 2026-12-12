@@ -175,6 +175,7 @@
             [bitecho.window2-deploy-crl-shell-wiring-test]
             [bitecho.window2-deploy-quorum-crl-floor-test]
             [bitecho.window2-principal-proof-prep-test]
+            [bitecho.window2-transport-delivery-and-ceremony-test]
             [bitecho.wire-first-statusz-chain-state-test]
             [bitecho.wire-negotiation-test]
             [clojure.string :as str]

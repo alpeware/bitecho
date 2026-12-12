@@ -221,13 +221,15 @@
                                  (assoc-in [:light-state :pubkey] new-pub))
                        pub-changed?
                        (-> (assoc-in [:light-state :chain-state-snapshots] {})
-                           (assoc-in [:light-state :account] {:balance 0 :spendable 0 :seq 0 :deps []})))))
+                           (assoc-in [:light-state :account] {:balance 0 :spendable 0 :seq 0 :deps []}))
+                       true
+                       (assoc :force-boot-catchup? true))))
             ;; If already connected to mesh DataChannels, re-register home-set and query chain state for unlocked identity
             (let [channels (:active-channels @na)
                   open-dcs (keep (fn [[_id dc]] (when (and dc (= (.-readyState dc) "open")) dc)) channels)]
               (when (seq open-dcs)
                 (let [reg-res (light-core/handle-command (:light-state @na)
-                                                         {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3"]}
+                                                         {"cmd" "register-home-set" "price" 10 "nodes" ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}
                                                          eff-priv)]
                   (swap! na assoc :light-state (:state reg-res))
                   (doseq [env (:net-envelopes reg-res)]
@@ -799,12 +801,19 @@
                (fn poll-tick! []
                  (when-let [cur-node @node-atom]
                    (let [mesh-diag (browser/summarize-mesh-diagnostics (:mesh-conns cur-node))
+                         gate-input (when-not (:force-boot-catchup? cur-node) @poll-gate-atom)
                          gate-res (browser/should-poll-http-relay?
-                                   @poll-gate-atom
+                                   gate-input
                                    {:conn-phase (get-in cur-node [:conn :phase])
                                     :open-mesh-peers (count (:open-peers mesh-diag))
                                     :instance-role (get-in cur-node [:instance-lock :role])})]
-                     (reset! poll-gate-atom (:next-state gate-res))
+                     ;; Commit poll-gate-atom whenever no poll is needed (e.g. WebRTC recovery updates
+                     ;; :last-webrtc-open?) OR privkey is unlocked; only withhold when poll needed & locked.
+                     (let [cur-priv (get-in cur-node [:keypair :private-key])]
+                       (when (or (not (:poll? gate-res)) (some? cur-priv))
+                         (reset! poll-gate-atom (:next-state gate-res))
+                         (when (:force-boot-catchup? cur-node)
+                           (swap! node-atom dissoc :force-boot-catchup?))))
                      (when-let [diag (:diagnose gate-res)]
                        (swap! node-atom update-in [:light-state :diagnostics :webrtc-to-http-fallback] (fnil inc 0))
                        (emit-browser-event! node-atom

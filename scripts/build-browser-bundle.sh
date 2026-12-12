@@ -1296,6 +1296,49 @@ for (const m of scripts) {
 console.log('Strict CSP + external legacy.js SHA-384 SRI verified!');
 "
 
+if [ -f resources/public/chat.js ]; then
+  cp resources/public/chat.js dist/chat.js
+  node -c dist/chat.js
+fi
+
+if [ -f resources/public/ceremony.js ] && [ -f resources/public/ceremony.html ]; then
+  echo "Packaging & verifying dist/ceremony.html and dist/ceremony.js..."
+  cp resources/public/ceremony.js dist/ceremony.js
+  node -c dist/ceremony.js
+  CEREMONY_SHA384_BASE64=$(openssl dgst -sha384 -binary dist/ceremony.js | openssl base64 -A)
+  CEREMONY_SHA256_BASE64=$(openssl dgst -sha256 -binary dist/ceremony.js | openssl base64 -A)
+  CEREMONY_SRI_384="sha384-${CEREMONY_SHA384_BASE64}"
+  printf "%s\nsha256-%s\n" "${CEREMONY_SRI_384}" "${CEREMONY_SHA256_BASE64}" > dist/ceremony.js.sri
+  cp dist/ceremony.js.sri resources/public/ceremony.js.sri
+  BITECHO_SRI="${SRI_384}" CEREMONY_SRI="${CEREMONY_SRI_384}" node -e "
+    const fs = require('fs');
+    let html = fs.readFileSync('resources/public/ceremony.html', 'utf8');
+    html = html.replace(
+      /(<script[^>]*src=\"\.\/bitecho-browser\.js\"[^>]*integrity=\")[^\"]*(\")/,
+      '\$1' + process.env.BITECHO_SRI + '\$2'
+    ).replace(
+      /(<script[^>]*src=\"\.\/ceremony\.js\"[^>]*integrity=\")[^\"]*(\")/,
+      '\$1' + process.env.CEREMONY_SRI + '\$2'
+    );
+    fs.writeFileSync('dist/ceremony.html', html, 'utf8');
+    const inline = [...html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>/gi)];
+    if (inline.length !== 0) throw new Error('Inline script found in dist/ceremony.html');
+    const scripts = [...html.matchAll(/<script\b[^>]*>/gi)];
+    if (scripts.length !== 2) throw new Error('Expected 2 external scripts in ceremony.html, got ' + scripts.length);
+    if (!html.includes(process.env.BITECHO_SRI) || !html.includes(process.env.CEREMONY_SRI)) {
+      throw new Error('Failed to stamp SRI into dist/ceremony.html');
+    }
+    const cspMatch = html.match(/<meta[^>]*http-equiv=\"Content-Security-Policy\"[^>]*content=\"([^\"]+)\"/i);
+    if (!cspMatch || !cspMatch[1].includes(\"script-src 'self' 'wasm-unsafe-eval'\") || /'unsafe-inline'[^;]*;/.test((cspMatch[1].match(/script-src[^;]*/i) || [''])[0]) || /'unsafe-eval'/i.test(cspMatch[1])) {
+      throw new Error('Missing or unsafe CSP meta in dist/ceremony.html');
+    }
+    const cerJs = fs.readFileSync('dist/ceremony.js', 'utf8');
+    if (/\beval\s*\(|new\s+Function\s*\(/.test(cerJs)) throw new Error('Forbidden eval/Function in ceremony.js');
+    console.log('Strict CSP + external ceremony.js SHA-384 SRI verified!');
+  "
+  cp dist/ceremony.html resources/public/ceremony.html
+fi
+
 echo "Running Node.js + pure-Browser (no node:crypto) smoke assertions on :advanced bundle..."
 node -e "
 const _nodeFs = require('fs');

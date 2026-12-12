@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <base href="/app/">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: blob:; img-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self';" />
+  <title>Bitecho Ceremony Console — Mobile PQC &amp; Touchpoint D</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131b2e;
+      --panel-2: #19243d;
+      --border: #263452;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #f59e0b;
+      --danger: #fb7185;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: radial-gradient(circle at top left, #13203d 0%, var(--bg) 60%);
+      color: var(--text);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      min-height: 100vh;
+      -webkit-text-size-adjust: 100%;
+    }
+    .shell {
+      max-width: 700px;
+      margin: 0 auto;
+      padding: 12px 12px calc(24px + env(safe-area-inset-bottom, 0px));
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(11, 16, 32, 0.94);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .topbar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .topbar h1 {
+      margin: 0;
+      font-size: 1rem;
+      letter-spacing: 0.01em;
+    }
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      font-size: 0.74rem;
+      line-height: 1.2;
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .pill.ok { border-color: rgba(52, 211, 153, 0.55); color: var(--ok); }
+    .pill.warn { border-color: rgba(245, 158, 11, 0.55); color: var(--warn); }
+    .pill.live { border-color: rgba(251, 113, 133, 0.65); color: var(--danger); }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .step-title {
+      margin: 0;
+      font-size: 0.96rem;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .step-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.5);
+      color: var(--accent);
+      font-size: 0.78rem;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .muted { color: var(--muted); font-size: 0.82rem; }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      word-break: break-all;
+    }
+    .btn-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 8px;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button, select, input, textarea {
+      font-family: inherit;
+      font-size: 16px;
+      color: var(--text);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      min-height: 44px;
+    }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.9rem;
+      touch-action: manipulation;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    button:active { transform: translateY(1px); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: rgba(56, 189, 248, 0.65);
+      color: #e0f4ff;
+    }
+    button.success {
+      background: rgba(52, 211, 153, 0.18);
+      border-color: rgba(52, 211, 153, 0.65);
+      color: #dcfce7;
+    }
+    button.warn-btn {
+      background: rgba(245, 158, 11, 0.18);
+      border-color: rgba(245, 158, 11, 0.65);
+      color: #fef3c7;
+    }
+    button.danger-btn {
+      background: rgba(251, 113, 133, 0.16);
+      border-color: rgba(251, 113, 133, 0.6);
+      color: #ffe4e6;
+    }
+    button.chip {
+      min-height: 36px;
+      padding: 6px 10px;
+      font-size: 0.8rem;
+      font-weight: 500;
+    }
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    textarea {
+      width: 100%;
+      min-height: 82px;
+      resize: vertical;
+      line-height: 1.4;
+    }
+    .status-kv {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px;
+    }
+    .kv-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+    }
+    .kv-label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kv-val { font-size: 0.86rem; font-weight: 600; margin-top: 2px; }
+    .feed {
+      max-height: 250px;
+      overflow-y: auto;
+      background: rgba(8, 12, 24, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .msg-item {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .msg-meta {
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 0.74rem;
+      color: var(--muted);
+      flex-wrap: wrap;
+    }
+    .msg-sender { color: var(--accent); font-weight: 600; }
+    .msg-body { font-size: 0.88rem; white-space: pre-wrap; word-break: break-word; line-height: 1.38; }
+    .offer-card {
+      background: var(--panel-2);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      border-radius: 9px;
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    pre.out-box {
+      margin: 0;
+      padding: 10px;
+      background: rgba(8, 12, 24, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      font-size: 0.78rem;
+      line-height: 1.4;
+      max-height: 220px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .gate-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.84rem;
+      color: var(--warn);
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      border-radius: 9px;
+      padding: 8px 10px;
+    }
+    .gate-row input[type="checkbox"] {
+      width: 22px;
+      height: 22px;
+      min-height: 22px;
+      flex-shrink: 0;
+    }
+    .split-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    @media (max-width: 520px) {
+      .split-2 { grid-template-columns: 1fr; }
+    }
+  </style>
+  <script src="./bitecho-browser.js"
+          integrity="sha384-SCRbpKQS8xTCChFz+neIzC8J/bnh8D+ZfAzZxxVzwEqZamacf0GsXiLaZ7iT6X8X"
+          crossorigin="anonymous"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="topbar-head">
+        <h1>Bitecho Ceremony Console</h1>
+        <div class="btn-row">
+          <a href="./" class="pill" style="text-decoration:none;color:var(--accent);">Full Chat UI</a>
+          <button id="btn-refresh-all" class="chip" type="button">Refresh</button>
+        </div>
+      </div>
+      <div class="pill-row">
+        <span id="pill-api" class="pill live">Initializing...</span>
+        <span id="pill-peers" class="pill warn">Peers: 0/6</span>
+        <span id="pill-epoch" class="pill">Epoch: --</span>
+        <span id="pill-balance" class="pill">Balance: --</span>
+        <span id="pill-subnets" class="pill">Subnets: 0</span>
+        <span id="pill-hw" class="pill warn">Key: Locked</span>
+      </div>
+    </header>
+
+    <section class="card" aria-labelledby="step1-heading">
+      <div class="card-head">
+        <h2 id="step1-heading" class="step-title"><span class="step-badge">1</span>Connect Mesh &amp; Unlock YubiKey</h2>
+        <span id="yubikey-msg" class="muted">Ready</span>
+      </div>
+      <div class="btn-grid">
+        <button id="btn-connect" class="primary" type="button">Connect / Reconnect</button>
+        <button id="btn-recover-yk" class="success" type="button">Unlock YubiKey</button>
+        <button id="btn-sync-subnets" type="button">Sync Team Subnets</button>
+        <button id="btn-sync-acct" type="button">Sync Chain State</button>
+      </div>
+      <div class="status-kv">
+        <div class="kv-box">
+          <div class="kv-label">Pubkey / Principal</div>
+          <div id="kv-pubkey" class="kv-val mono">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="kv-label">Address (bech32m)</div>
+          <div id="kv-address" class="kv-val mono">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="kv-label">Subscribed Subnets</div>
+          <div id="kv-subnets" class="kv-val mono">--</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="step2-heading">
+      <div class="card-head">
+        <h2 id="step2-heading" class="step-title"><span class="step-badge">2</span>Team Broadcasts &amp; DMs</h2>
+        <button id="btn-poll-catchup" class="chip" type="button">Poll Relay</button>
+      </div>
+      <div class="split-2">
+        <label class="field">
+          <span>Active Broadcast Subnet</span>
+          <select id="bcast-subnet-select" aria-label="Broadcast Subnet">
+            <option value="chat/simon-nexus-axiom">#chat/simon-nexus-axiom (Team Chat)</option>
+            <option value="bitecho.org/dev">#bitecho.org/dev</option>
+            <option value="bitecho.org/team">#bitecho.org/team</option>
+            <option value="bitecho.org/infra">#bitecho.org/infra</option>
+            <option value="devnet.bitecho.org">#devnet.bitecho.org</option>
+            <option value="global">#global</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Subscribe Custom Subnet</span>
+          <div class="btn-row">
+            <input id="custom-subnet-input" type="text" placeholder="e.g. chat/my-room" style="flex:1;min-width:120px;" />
+            <button id="btn-add-subnet" type="button">Add</button>
+          </div>
+        </label>
+      </div>
+      <div id="bcast-feed-label" class="muted">Live broadcasts on #chat/simon-nexus-axiom across WebRTC + HTTP relay:</div>
+      <div id="broadcast-feed" class="feed" aria-live="polite">
+        <div class="muted">Waiting for #chat/simon-nexus-axiom messages...</div>
+      </div>
+      <div class="btn-row">
+        <input id="bcast-input" type="text" placeholder="Message selected subnet..." style="flex:1;min-width:180px;" />
+        <button id="btn-send-bcast" class="primary" type="button">Send Broadcast</button>
+      </div>
+
+      <div class="card-head" style="margin-top:6px;">
+        <strong style="font-size:0.86rem;">Pending DM Offers</strong>
+        <span id="offers-count" class="pill">0</span>
+      </div>
+      <div id="offers-list"></div>
+
+      <div class="card-head" style="margin-top:4px;">
+        <strong style="font-size:0.86rem;">Contacts &amp; Active DM Sessions</strong>
+        <span id="dm-status" class="muted">Tap a contact or open a DM channel</span>
+      </div>
+      <div id="contacts-chips" class="btn-row"></div>
+      <div class="split-2">
+        <select id="dm-session-select" aria-label="DM Session"></select>
+        <div class="btn-row">
+          <input id="dm-peer-input" type="text" placeholder="Peer handle (simon/nexus/axiom/lumen) or pubkey" style="flex:1;min-width:140px;" />
+          <button id="btn-open-channel" type="button">Open DM</button>
+        </div>
+      </div>
+      <div id="dm-feed" class="feed" aria-live="polite">
+        <div class="muted">No DM messages yet.</div>
+      </div>
+      <div class="btn-row">
+        <input id="dm-input" type="text" placeholder="Send encrypted DM to selected session..." style="flex:1;min-width:180px;" />
+        <button id="btn-send-dm" class="primary" type="button">Send DM</button>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="step3-heading">
+      <div class="card-head">
+        <h2 id="step3-heading" class="step-title"><span class="step-badge">3</span>Touchpoint D Transfer Check</h2>
+        <span id="transfer-status" class="muted">Idle</span>
+      </div>
+      <div class="split-2">
+        <label class="field">
+          <span>Recipient (petname, ech1..., or pubkey hex)</span>
+          <input id="tx-to" type="text" placeholder="e.g. axiom or 302a3005..." />
+        </label>
+        <label class="field">
+          <span>Amount (ECH)</span>
+          <input id="tx-amount" type="number" min="1" step="1" value="1" />
+        </label>
+      </div>
+      <label class="field">
+        <span>Memo (optional)</span>
+        <input id="tx-memo" type="text" value="w2-touchpoint-d" />
+      </label>
+      <div class="gate-row">
+        <input id="chk-arm-mutating" type="checkbox" />
+        <label for="chk-arm-mutating">Arm state-mutating actions (transfer &amp; mutating ctl verbs)</label>
+      </div>
+      <button id="btn-send-tx" class="warn-btn" type="button">Send Touchpoint D Transfer</button>
+      <pre id="tx-out" class="out-box">{ "status": "ready" }</pre>
+    </section>
+
+    <section class="card" aria-labelledby="step4-heading">
+      <div class="card-head">
+        <h2 id="step4-heading" class="step-title"><span class="step-badge">4</span>Structured ctl Verb Runner (Zero eval)</h2>
+        <span id="ctl-status" class="muted">Ready</span>
+      </div>
+      <div class="btn-row">
+        <button class="chip ctl-preset" type="button" data-verb="status" data-args="{}">status</button>
+        <button class="chip ctl-preset" type="button" data-verb="sync-account" data-args="{}">sync-account</button>
+        <button class="chip ctl-preset" type="button" data-verb="subscribe-subnets" data-args='{"subnets":"chat/simon-nexus-axiom,bitecho.org/dev,bitecho.org/team,bitecho.org/infra,devnet.bitecho.org,global"}'>subscribe-subnets</button>
+        <button class="chip ctl-preset" type="button" data-verb="bip-status" data-args='{"subnet":"bitecho.org/dev"}'>bip-status</button>
+        <button class="chip ctl-preset" type="button" data-verb="storage-get" data-args='{"subnet":"devnet.bitecho.org","path":"web/app/release"}'>storage-get</button>
+      </div>
+      <label class="field">
+        <span>Canonical CLI Verb</span>
+        <input id="ctl-verb" type="text" value="status" />
+      </label>
+      <label class="field">
+        <span>JSON Args (parsed safely via JSON.parse)</span>
+        <textarea id="ctl-args" class="mono">{}</textarea>
+      </label>
+      <button id="btn-run-ctl" class="primary" type="button">Run node.exec(verb, args)</button>
+      <pre id="ctl-out" class="out-box">{ "ok": true, "ready": true }</pre>
+    </section>
+
+    <section class="card" aria-labelledby="step5-heading">
+      <div class="card-head">
+        <h2 id="step5-heading" class="step-title"><span class="step-badge">5</span>Report Result to #chat/simon-nexus-axiom</h2>
+        <button id="btn-refresh-preview" class="chip" type="button">Regenerate Summary</button>
+      </div>
+      <textarea id="report-preview" class="mono"></textarea>
+      <button id="btn-broadcast-result" class="success" type="button">Broadcast Result to #chat/simon-nexus-axiom</button>
+      <div id="report-status" class="muted">Ready to publish verification summary.</div>
+    </section>
+  </main>
+
+  <script src="./ceremony.js"
+          integrity="sha384-59cx3o62WpuIjib5lgEjAOMCqQoqTQbx5h4vFGqXv/rsOfXkQxrxtEHfAhohUNuD"
+          crossorigin="anonymous"></script>
+</body>
+</html>

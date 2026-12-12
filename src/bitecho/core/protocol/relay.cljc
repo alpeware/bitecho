@@ -600,7 +600,9 @@
                         recipient (cond
                                     callee-response?
                                     (or (when-let [r (:caller inner-msg)] (normalize-pubkey-hex r))
+                                        (when-let [r (get-in decoded [:event :caller])] (normalize-pubkey-hex r))
                                         (when-let [r (:recipient inner-msg)] (normalize-pubkey-hex r))
+                                        (when-let [r (get-in decoded [:event :recipient])] (normalize-pubkey-hex r))
                                         (when-let [r (:recipient decoded)] (normalize-pubkey-hex r)))
                                     :else
                                     (or (when-let [r (:recipient decoded)] (normalize-pubkey-hex r))
@@ -618,6 +620,7 @@
                                             (normalize-pubkey-hex r)))))
                         raw-recip (or (:recipient decoded)
                                       (get-in decoded [:event :recipient])
+                                      (when callee-response? (get-in decoded [:event :caller]))
                                       (get-in decoded [:payload :recipient])
                                       (when callee-response? (:caller inner-msg))
                                       (:recipient inner-msg)
@@ -643,7 +646,8 @@
                         forward-to-validators? (and (not from-val?)
                                                     (not= :p2p-link-bind inner-type)
                                                     (or (nil? gossip-msg)
-                                                        (>= (long (or burn-amt 0)) min-burn)))]
+                                                        (>= (long (or burn-amt 0)) min-burn)))
+                        forward-to-agents? (not from-val?)]
                     (cond
                       (and snap? (seq (:known-validators state))
                            (let [kv (:known-validators state)
@@ -732,13 +736,22 @@
                                  :envelope decoded
                                  :wire-bytes wire-bytes
                                  :envelope-id envelope-id
-                                 :broadcast? true}]
+                                 :broadcast? true}
+                            agent-eff {:effect :forward-to-agents
+                                       :envelope decoded
+                                       :wire-bytes wire-bytes
+                                       :envelope-id envelope-id
+                                       :sender sender
+                                       :subnet-id sub-id
+                                       :broadcast? true}]
                         {:state new-st
                          :ok? true
                          :duplicate? false
                          :envelope-id envelope-id
                          :response {"ok" true "envelope_id" envelope-id "seq" next-bseq "broadcast" true "status" "forwarded"}
-                         :effects (into (vec cap-effects) (if forward-to-validators? [eff] []))})
+                         :effects (cond-> (vec cap-effects)
+                                    forward-to-validators? (conj eff)
+                                    forward-to-agents? (conj agent-eff))})
 
                       :else
                       (let [[capped-st cap-effects] (enforce-global-byte-cap state payload-size now-ms)
@@ -797,13 +810,22 @@
                                  :envelope-id envelope-id
                                  :recipient recipient
                                  :sender sender
-                                 :broadcast? false}]
+                                 :broadcast? false}
+                            agent-eff {:effect :forward-to-agents
+                                       :envelope decoded
+                                       :wire-bytes wire-bytes
+                                       :envelope-id envelope-id
+                                       :recipient recipient
+                                       :sender sender
+                                       :broadcast? false}]
                         {:state new-st
                          :ok? true
                          :duplicate? false
                          :envelope-id envelope-id
                          :response {"ok" true "envelope_id" envelope-id "seq" next-seq "recipient" recipient "broadcast" false "status" "accepted"}
-                         :effects (into (into (vec cap-effects) inbox-evict-effects) (if forward-to-validators? [eff] []))})))))))))
+                         :effects (cond-> (into (vec cap-effects) inbox-evict-effects)
+                                    forward-to-validators? (conj eff)
+                                    (and forward-to-agents? (some? recipient)) (conj agent-eff))})))))))))
 
       :relay-poll
       (let [v (verify-poll-request state event)]
