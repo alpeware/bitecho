@@ -122,15 +122,19 @@
     const target = api || getApi();
     if (!target) return null;
     const subs = effectiveSubnetsList();
+    let res = null;
     try {
-      if (typeof target.subscribeSubnets === "function") {
-        return await target.subscribeSubnets(subs);
-      }
       if (typeof target.exec === "function") {
-        return await target.exec("subscribe-subnets", { subnets: subs.join(",") });
+        res = await target.exec("subscribe-subnets", { subnets: subs.join(",") });
+      }
+      if (typeof target.subscribeSubnets === "function") {
+        const subRes = await target.subscribeSubnets(subs);
+        if (!res || (subRes && Array.isArray(subRes.subnets) && subRes.subnets.length)) {
+          res = subRes;
+        }
       }
     } catch (_) {}
-    return null;
+    return res;
   }
 
   function normalizeChatEntry(raw) {
@@ -177,6 +181,13 @@
     }
   }
 
+  function openPeersCount(peersObj, st) {
+    if (peersObj && Array.isArray(peersObj.openPeers)) return peersObj.openPeers.length;
+    if (peersObj && peersObj.openPeers != null) return Number(peersObj.openPeers) || 0;
+    if (st && Array.isArray(st.openPeers)) return st.openPeers.length;
+    return Number(st && st.openPeers != null ? st.openPeers : 0) || 0;
+  }
+
   function renderTopState() {
     const api = getApi();
     const b = getBrowser();
@@ -186,8 +197,8 @@
     const anchorPk = dash && dash.identity && dash.identity["anchor-pubkey"];
     const addr = (dash && dash.identity && dash.identity.address) || st.address || "--";
     const pub = st.pubkey || anchorPk || "--";
-    const openPeers = Number(peersObj.openPeers != null ? peersObj.openPeers : (st.openPeers || 0));
-    const totalPeers = Number(peersObj.totalPeers != null ? peersObj.totalPeers : 6);
+    const openPeers = openPeersCount(peersObj, st);
+    const totalPeers = Number(peersObj.totalPeers != null ? peersObj.totalPeers : 6) || 6;
     const epoch = st.finalizedEpoch != null ? st.finalizedEpoch : (st.epoch != null ? st.epoch : "--");
     const bal = st.spendable != null ? `${st.spendable} (tot ${st.balance != null ? st.balance : st.spendable})` : (st.balance != null ? String(st.balance) : "--");
     const subs = uiState.subnets || [];
@@ -342,8 +353,8 @@
   function buildCeremonySummary() {
     const st = uiState.status || {};
     const peersObj = uiState.peers || {};
-    const openPeers = Number(peersObj.openPeers != null ? peersObj.openPeers : 0);
-    const totalPeers = Number(peersObj.totalPeers != null ? peersObj.totalPeers : 6);
+    const openPeers = openPeersCount(peersObj, st);
+    const totalPeers = Number(peersObj.totalPeers != null ? peersObj.totalPeers : 6) || 6;
     const epoch = st.finalizedEpoch != null ? st.finalizedEpoch : (st.epoch != null ? st.epoch : "?");
     const bal = st.spendable != null ? st.spendable : (st.balance != null ? st.balance : "?");
     const subs = uiState.subnets || [];

@@ -1968,15 +1968,19 @@ async function syncDefaultSubnets(apiLike) {
   const target = apiLike || node || window.BitechoLightNode;
   if (!target) return null;
   const allSubs = mergedSubnetsList([]);
+  let res = null;
   try {
-    if (typeof target.subscribeSubnets === "function") {
-      return await target.subscribeSubnets(allSubs);
-    }
     if (typeof target.exec === "function") {
-      return await target.exec("subscribe-subnets", { subnets: allSubs.join(",") });
+      res = await target.exec("subscribe-subnets", { subnets: allSubs.join(",") });
+    }
+    if (typeof target.subscribeSubnets === "function") {
+      const subRes = await target.subscribeSubnets(allSubs);
+      if (!res || (subRes && Array.isArray(subRes.subnets) && subRes.subnets.length)) {
+        res = subRes;
+      }
     }
   } catch (_) {}
-  return null;
+  return res;
 }
 
 async function connectNode() {

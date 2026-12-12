@@ -245,14 +245,15 @@
          (is (str/includes? cer-html "src=\"./ceremony.js\""))
          ;; Zero eval / Function in ceremony.js; real BitechoLightNode API surface + lock guard wired
          (is (nil? (re-find #"\beval\s*\(|new\s+Function\s*\(" cer-js)))
-         (doseq [tok ["JSON.parse" "isIdentityLocked" "Unlock YubiKey first"
+         (doseq [tok ["JSON.parse" "isIdentityLocked" "Unlock YubiKey first" "openPeersCount"
                       "recoverYubiKey" "subscribeSubnets" "sendBroadcast"
                       "openChannel" "approveOffer" "sendMessage" "api.exec" "chat/simon-nexus-axiom"]]
            (is (str/includes? cer-js tok) (str "Missing ceremony.js token: " tok)))
          ;; chat.js syncs subscribed subnets on connect, YubiKey recovery, and IndexedDB restore
          (is (str/includes? chat-js "async function syncDefaultSubnets"))
          (is (>= (count (re-seq #"await syncDefaultSubnets\(" chat-js)) 3))
-         ;; browser_main.cljs fixes poll-gate-atom commit & force-boot-catchup?
+         ;; browser_main.cljs fixes poll-gate-atom commit, force-boot-catchup?, and subscribeSubnets facade
          (is (str/includes? bmain ":force-boot-catchup?"))
          (is (str/includes? bmain "(when (or (not (:poll? gate-res)) (some? cur-priv))"))
-         (is (str/includes? bmain "(reset! poll-gate-atom (:next-state gate-res))"))))))
+         (is (str/includes? bmain "(reset! poll-gate-atom (:next-state gate-res))"))
+         (is (str/includes? bmain "(gobj/set obj \"subscribeSubnets\" subscribe-subnets-v1)"))))))

@@ -1423,6 +1423,14 @@ async function test() {
   if (!subList || !subList.ok || !Array.isArray(subList.subnets)) {
     throw new Error('BitechoLightNode.listSubnets failed: ' + JSON.stringify(subList));
   }
+  const subArrRes = await LN.subscribeSubnets(['chat/simon-nexus-axiom', 'bitecho.org/dev']);
+  if (!subArrRes || !subArrRes.ok || !Array.isArray(subArrRes.subnets) || !subArrRes.subnets.includes('chat/simon-nexus-axiom')) {
+    throw new Error('BitechoLightNode.subscribeSubnets(array) failed: ' + JSON.stringify(subArrRes));
+  }
+  const subListAfter = await LN.listSubnets();
+  if (!subListAfter || !Array.isArray(subListAfter.subnets) || !subListAfter.subnets.includes('chat/simon-nexus-axiom')) {
+    throw new Error('BitechoLightNode.listSubnets missing subscribed subnet: ' + JSON.stringify(subListAfter));
+  }
   const bcastRes = await LN.sendBroadcast({ subnetId: 'global', text: 'Line 1\nLine 2 🌍' });
   // BIP-020 dead-mesh honesty: with 0 open channels/relay, sendBroadcast must fail loudly (never ok:true)
   if (!bcastRes || bcastRes.ok !== false || bcastRes.meshSubmitted !== false || bcastRes.subnetId !== 'global' || bcastRes.error !== 'no-open-mesh-channels') {

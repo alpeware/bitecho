@@ -4319,10 +4319,17 @@
        (js/Promise.resolve #js {"ok" false "error" "node-not-initialized"})
        (let [node @na
              privkey (:private-key (:keypair node))
+             raw-subs (if (and (some? subnets)
+                               (not (string? subnets))
+                               (not (coll? subnets))
+                               (not (array? subnets)))
+                        (let [m (js-params->clj-map subnets)]
+                          (or (get m "subnets") (:subnets m) (get m "subnet_id") (get m "subnet-id")))
+                        subnets)
              sub-vec (cond
-                       (string? subnets) (vec (remove str/blank? (map str/trim (str/split subnets #","))))
-                       (coll? subnets) (vec (remove str/blank? (map (comp str/trim str) subnets)))
-                       (array? subnets) (vec (remove str/blank? (map (comp str/trim str) (array-seq subnets))))
+                       (string? raw-subs) (vec (remove str/blank? (map str/trim (str/split raw-subs #","))))
+                       (coll? raw-subs) (vec (remove str/blank? (map (comp str/trim str) raw-subs)))
+                       (array? raw-subs) (vec (remove str/blank? (map (comp str/trim str) (array-seq raw-subs))))
                        :else [])
              cmd-res (light-core/handle-command (:light-state node)
                                                 {"cmd" "subscribe-subnets" "subnets" sub-vec}
@@ -5277,6 +5284,8 @@
       (gobj/set obj js-method
                 (fn [& [params opts]]
                   (exec-light-node-verb verb params opts))))
+    ;; Preserve rich array/string/object subscribeSubnets v1 facade over the generic CLI verb wrapper
+    (gobj/set obj "subscribeSubnets" subscribe-subnets-v1)
     ;; Attach additive BIP-017a v1.1.0 top-level camelCase facade methods (preserving all v1.0.0 methods)
     (gobj/set obj "openChannel" open-channel-v11)
     (gobj/set obj "openSession" open-session-v11)
