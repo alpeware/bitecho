@@ -51,9 +51,13 @@
   "Pinned Devnet Online Deploy Authority Ed25519 public key (HEX) for signed release pointers."
   "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc")
 
+(def devnet-pqc-deploy-authority-principal
+  "Ratified Window 2 `0x04` 2-of-3 ML-DSA-65 Devnet Deploy Authority Principal ID (`echp1...`)."
+  "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf")
+
 (def default-trusted-deploy-authorities
-  "Fail-closed default set of pinned Ed25519 deploy authority public keys (HEX)."
-  #{infra-cold-root-pubkey devnet-deploy-authority-pubkey})
+  "Fail-closed default set of pinned deploy authorities (legacy Ed25519 + Window 2 `0x04` 2-of-3 ML-DSA-65 dual-anchor)."
+  #{infra-cold-root-pubkey devnet-deploy-authority-pubkey devnet-pqc-deploy-authority-principal})
 
 (def default-trusted-directory-pubkeys
   "Shipped default set of trusted directory authority Ed25519 public keys (HEX):

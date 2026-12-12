@@ -1380,7 +1380,8 @@
                                                 (and (not (false? verify-sig?))
                                                      (or remote-url? (some? (:signature desc)) (map? (:principal-proof desc)))))]
                            (when must-verify?
-                             (let [auth-pk (or expected-pk default-devnet-authority-pubkey)
+                             (let [auth-pk (or expected-pk
+                                               #{default-devnet-authority-pubkey config/devnet-pqc-deploy-authority-principal})
                                    v-res (light-core/verify-bootstrap-descriptor
                                           auth-pk desc current-epoch
                                           (cond-> {}

@@ -131,6 +131,24 @@
        (= (count a) (count b))
        (zero? (reduce bit-or 0 (map #(bit-xor (int %1) (int %2)) a b)))))
 
+(defn coerce-sig-bytes
+  "Coerces a signature value to raw bytes (`byte[]`/`Uint8Array`), accepting either
+   raw `fressian/bytes?` or a non-empty even-length `[0-9a-fA-F]+` hex string.
+   Returns `nil` for any malformed, empty, odd-length, non-hex, or unsupported value."
+  [sig]
+  (cond
+    (fressian/bytes? sig)
+    sig
+
+    (and (string? sig)
+         (pos? (count sig))
+         (even? (count sig))
+         (re-matches #"[0-9a-fA-F]+" sig))
+    (fressian/hex->bytes (str/lower-case sig))
+
+    :else
+    nil))
+
 ;; =============================================================================
 ;; 3. SPKI Stripping (`Ed25519` 44 B -> 32 B, `ML-DSA-65` 1,974 B -> 1,952 B)
 ;; =============================================================================
@@ -140,7 +158,10 @@
   [pk]
   (let [bs (cond
              (fressian/bytes? pk) pk
-             (and (string? pk) (re-matches #"(?i)[0-9a-f]{64}|[0-9a-f]{88}" (str/trim pk)))
+             (and (string? pk)
+                  (let [s (str/trim pk)]
+                    (and (contains? #{64 88} (count s))
+                         (re-matches #"[0-9a-fA-F]+" s))))
              (fressian/hex->bytes (str/lower-case (str/trim pk)))
              :else nil)]
     (if-not bs
@@ -166,7 +187,7 @@
                   (let [s (str/trim pk)]
                     (and (contains? #{(* 2 pqc/mldsa65-pk-bytes)
                                       (* 2 pqc/mldsa65-spki-pk-bytes)} (count s))
-                         (re-matches #"(?i)[0-9a-f]+" s))))
+                         (re-matches #"[0-9a-fA-F]+" s))))
              (fressian/hex->bytes (str/lower-case (str/trim pk)))
              :else nil)]
     (if-not bs
@@ -452,7 +473,8 @@
            ;; Legacy v0 Ed25519 verification path (for rotation records & explicit N+1 compat)
            (= :v0 (:version norm-exp))
            (let [spki-bytes (fressian/hex->bytes (:spki-hex norm-exp))
-                 pk-check (strip-ed25519-spki (:signer-pk proof))]
+                 pk-check (strip-ed25519-spki (:signer-pk proof))
+                 sig-bytes (coerce-sig-bytes (:sig proof))]
              (cond
                (not= :ed25519 (:signer-alg proof))
                (fail-diag :principal-id-binding-mismatch {:expected-version :v0 :alg (:signer-alg proof)})
@@ -463,10 +485,10 @@
                               (fressian/bytes->hex (:bytes norm-exp)))))
                (fail-diag :principal-id-binding-mismatch {:expected expected-principal-id})
 
-               (not (fressian/bytes? (:sig proof)))
+               (not sig-bytes)
                (fail-diag :invalid-signature-bytes)
 
-               (not (crypto/verify spki-bytes eff-msg (:sig proof)))
+               (not (crypto/verify spki-bytes eff-msg sig-bytes))
                (fail-diag :ed25519-signature-invalid {:principal-id expected-principal-id})
 
                :else
@@ -539,15 +561,19 @@
                (case alg
                  :ed25519
                  (let [raw-ed (:bytes (strip-ed25519-spki (:signer-pk proof)))
-                       spki-ed (concat-bytes [ed25519-spki-prefix-bytes raw-ed])]
-                   (if (and (fressian/bytes? (:sig proof))
-                            (crypto/verify spki-ed eff-msg (:sig proof)))
+                       spki-ed (concat-bytes [ed25519-spki-prefix-bytes raw-ed])
+                       sig-bytes (coerce-sig-bytes (:sig proof))]
+                   (if (and sig-bytes
+                            (crypto/verify spki-ed eff-msg sig-bytes))
                      {:ok? true :principal-id (:principal-id norm-exp) :version :v1 :signer-alg :ed25519}
                      (fail-diag :ed25519-signature-invalid {:principal-id (:principal-id norm-exp)})))
 
                  :mldsa65
                  (let [raw-dsa (:bytes (strip-mldsa65-spki (:signer-pk proof)))
-                       vres (pqc/mldsa65-verify dsa-provider raw-dsa eff-msg (:sig proof))]
+                       sig-bytes (coerce-sig-bytes (:sig proof))
+                       vres (if sig-bytes
+                              (pqc/mldsa65-verify dsa-provider raw-dsa eff-msg sig-bytes)
+                              (fail-diag :pqc-dsa-invalid-sig {:principal-id (:principal-id norm-exp)}))]
                    (if (:ok? vres)
                      {:ok? true :principal-id (:principal-id norm-exp) :version :v1 :signer-alg :mldsa65}
                      vres))
@@ -556,11 +582,18 @@
                  (let [raw-ed (:bytes (strip-ed25519-spki (:ed25519-pk (:signer-pk proof))))
                        spki-ed (concat-bytes [ed25519-spki-prefix-bytes raw-ed])
                        raw-dsa (:bytes (strip-mldsa65-spki (:mldsa65-pk (:signer-pk proof))))
+                       raw-sig (:sig proof)
+                       sig-map (when (map? raw-sig)
+                                 (cond-> raw-sig
+                                   (contains? raw-sig :ed25519-sig)
+                                   (assoc :ed25519-sig (coerce-sig-bytes (:ed25519-sig raw-sig)))
+                                   (contains? raw-sig :mldsa65-sig)
+                                   (assoc :mldsa65-sig (coerce-sig-bytes (:mldsa65-sig raw-sig)))))
                        vres (pqc/hybrid-verify {:sig-alg :hybrid-ed25519-mldsa65
                                                 :ed25519-pk spki-ed
                                                 :mldsa65-pk raw-dsa}
                                                eff-msg
-                                               (:sig proof)
+                                               sig-map
                                                crypto/verify
                                                dsa-provider)]
                    (if (:ok? vres)

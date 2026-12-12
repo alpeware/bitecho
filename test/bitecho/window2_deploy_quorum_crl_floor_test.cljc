@@ -12,6 +12,8 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
+            #?(:clj [clojure.edn :as edn]
+               :cljs [cljs.reader :as edn])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -428,3 +430,73 @@
                          (if (< ptr-seq expected-floor)
                            (= :below-config-seq-floor (:error v2))
                            (true? (:ok? v2))))))))
+
+(defn- hexify-edn-bytes
+  [x]
+  (cond
+    (fressian/bytes? x) (fressian/bytes->hex x)
+    (map? x) (into {} (map (fn [[k v]] [k (hexify-edn-bytes v)]) x))
+    (vector? x) (mapv hexify-edn-bytes x)
+    (set? x) (into #{} (map hexify-edn-bytes) x)
+    :else x))
+
+(deftest test-edn-hex-roundtrip-pointers-and-crl
+  (testing "EDN pr-str -> edn/read-string round-trip with hex-encoded :signer-pk and :sig verifies on canary, active, and CRL"
+    (let [s1 (make-mldsa65-signer "edn-s1")
+          s2 (make-mldsa65-signer "edn-s2")
+          s3 (make-mldsa65-signer "edn-s3")
+          ms04 (make-0x04-multisig 2 [s1 s2 s3])
+          ed1 (make-ed25519-signer "edn-ed1")
+          pid-ed (:principal-id (principal/derive-principal-id :ed25519 (:pub ed1)))
+          pid-hyb (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65
+                                                                {:ed25519-pk (:pub ed1)
+                                                                 :mldsa65-pk (:pk s1)}))
+          trusted #{(:principal-id ms04) (:principal-id s1) (:principal-id s2) pid-ed pid-hyb}
+          canary-grace-state {:trusted-deploy-authorities trusted
+                              :pointer-url "https://bitecho.org/config/devnet/canary.edn"
+                              :require-pqc-identity? false
+                              :active-config-seq 0}
+          canary-pqc-state (assoc canary-grace-state :require-pqc-identity? true)
+          active-pqc-state (assoc canary-pqc-state :pointer-url "https://bitecho.org/config/devnet/active.edn")
+          ;; 0x01 Ed25519 principal-proof (canary grace)
+          base-ed (make-base-ptr pid-ed 10)
+          p-ed (:proof (principal/sign-principal-proof {:signer-alg :ed25519
+                                                        :signer-pk (:pub ed1)
+                                                        :signer-sk (:priv ed1)
+                                                        :context :pointer}
+                                                       (pointer-signing-bytes base-ed)))
+          ptr-ed-rt (edn/read-string (pr-str (hexify-edn-bytes (assoc base-ed :principal-proof p-ed))))
+          ;; 0x02 Hybrid principal-proof (canary PQC)
+          base-hyb (make-base-ptr pid-hyb 11)
+          p-hyb (:proof (principal/sign-principal-proof {:signer-alg :hybrid-ed25519-mldsa65
+                                                         :signer-pk {:ed25519-pk (:pub ed1) :mldsa65-pk (:pk s1)}
+                                                         :signer-sk {:ed25519-sk (:priv ed1) :mldsa65-sk (:sk s1)}
+                                                         :context :pointer}
+                                                        (pointer-signing-bytes base-hyb)))
+          ptr-hyb-rt (edn/read-string (pr-str (hexify-edn-bytes (assoc base-hyb :principal-proof p-hyb))))
+          ;; 0x03 ML-DSA-65 principal-proof (canary PQC)
+          ptr-03-rt (edn/read-string (pr-str (hexify-edn-bytes (sign-ptr-0x03 s1 (make-base-ptr (:principal-id s1) 12)))))
+          ;; 0x04 2-of-3 multisig principal-proof (canary & active PQC)
+          ptr-04-rt (edn/read-string (pr-str (hexify-edn-bytes (sign-ptr-0x04 ms04 [s1 s2] (make-base-ptr (:principal-id ms04) 13)))))
+          ;; 0x04 2-of-3 multisig CRL
+          crl-04-rt (edn/read-string (pr-str (hexify-edn-bytes
+                                              (sign-crl-0x04 ms04 [s2 s3]
+                                                             {:crl-seq 1
+                                                              :author-pubkey (:principal-id ms04)
+                                                              :revoked #{(:principal-id s1)}
+                                                              :min-config-seq 15
+                                                              :effective-epoch 250000}))))
+          ;; Malformed hex sig in EDN pointer & CRL must fail closed
+          bad-ptr-rt (assoc-in ptr-04-rt [:principal-proof :member-proofs 0 :sig] "not-hex-xyz!")
+          bad-crl-rt (assoc-in crl-04-rt [:principal-proof :member-proofs 0 :sig] "abc")]
+      (is (true? (:ok? (deploy/verify-config-pointer canary-grace-state ptr-ed-rt))))
+      (is (true? (:ok? (deploy/verify-config-pointer canary-pqc-state ptr-hyb-rt))))
+      (is (true? (:ok? (deploy/verify-config-pointer canary-pqc-state ptr-03-rt))))
+      (is (true? (:ok? (deploy/verify-config-pointer canary-pqc-state ptr-04-rt))))
+      (is (true? (:ok? (deploy/verify-config-pointer active-pqc-state ptr-04-rt))))
+      (let [crl-res (deploy/apply-deploy-authority-crl active-pqc-state crl-04-rt {:current-epoch 250000})]
+        (is (true? (:ok? crl-res)))
+        (is (= 1 (get-in crl-res [:state :crl-seq])))
+        (is (= 15 (get-in crl-res [:state :min-config-seq-floor]))))
+      (is (false? (:ok? (deploy/verify-config-pointer active-pqc-state bad-ptr-rt))))
+      (is (false? (:ok? (deploy/apply-deploy-authority-crl active-pqc-state bad-crl-rt {:current-epoch 250000})))))))

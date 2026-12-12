@@ -1,7 +1,8 @@
 (ns bitecho.shell.discovery
   "Bootstrap peer and WebRTC connection descriptor discovery and parsing.
    Supports both canonical EDN (devnet/bootstrap.edn) and text (devnet/bootstrap.txt) formats."
-  (:require [bitecho.core.protocol.relay :as relay]
+  (:require [bitecho.config :as config]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-node]
@@ -452,7 +453,8 @@
        (if (and (true? verify-sig?) missing-expected?)
          (throw (ex-info "Missing required expected-authority-pubkey for bootstrap verification"
                          {:type :UntrustedBootstrapDescriptor :error :missing-expected-authority-pubkey :descriptor desc}))
-         (let [auth-pk (or expected-pk default-devnet-authority-pubkey)
+         (let [auth-pk (or expected-pk
+                           #{default-devnet-authority-pubkey config/devnet-pqc-deploy-authority-principal})
                v-res (light-node/verify-bootstrap-descriptor
                       auth-pk desc current-epoch
                       (cond-> {}

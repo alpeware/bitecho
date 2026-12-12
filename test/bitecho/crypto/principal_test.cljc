@@ -5,6 +5,7 @@
    and rotation-continuity records)."
   (:require [bitecho.backup.core :as backup]
             [bitecho.bech32m :as bech32m]
+            [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
@@ -13,6 +14,8 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.shell.browser :as browser]
+            #?(:clj [clojure.edn :as edn]
+               :cljs [cljs.reader :as edn])
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -451,3 +454,181 @@
       (is (fn? storage/pack-capability-descriptor))
       (is (fn? subnet/policy-cid))
       (is (fn? data/create-directory-entity-proof)))))
+
+(defn- hexify-proof-bytes
+  "Recursively converts raw byte arrays in a `:principal-proof` map to hex strings
+   so it can survive UTF-8 EDN `pr-str` -> `edn/read-string` round-trips."
+  ([x] (hexify-proof-bytes x false))
+  ([x uppercase?]
+   (cond
+     (fressian/bytes? x)
+     (let [h (fressian/bytes->hex x)]
+       (if uppercase? (str/upper-case h) h))
+
+     (map? x)
+     (into {} (map (fn [[k v]] [k (hexify-proof-bytes v uppercase?)]) x))
+
+     (vector? x)
+     (mapv #(hexify-proof-bytes % uppercase?) x)
+
+     :else x)))
+
+(defn- edn-roundtrip
+  [x]
+  (edn/read-string (pr-str x)))
+
+(deftest edn-hex-principal-proof-roundtrip-and-fail-closed-test
+  (testing "EDN pr-str -> edn/read-string round-trip with hex-encoded :signer-pk and :sig verifies for 0x01, 0x02, 0x03, and 0x04"
+    (let [msg (fressian/utf8->bytes "phase3-edn-hex-sig-roundtrip-payload")
+          ed1 (crypto/generate-keypair)
+          prov (pqc/default-mldsa65-provider)
+          dsa1 (pqc/mldsa65-keygen prov)
+          dsa2 (pqc/mldsa65-keygen prov)
+          dsa3 (pqc/mldsa65-keygen prov)
+          _ (do (is (true? (:ok? dsa1)))
+                (is (true? (:ok? dsa2)))
+                (is (true? (:ok? dsa3))))
+          pid-ed (:principal-id (principal/derive-principal-id :ed25519 (:public ed1)))
+          pid-hyb (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65
+                                                                {:ed25519-pk (:public ed1)
+                                                                 :mldsa65-pk (:public-key dsa1)}))
+          pid-dsa1 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa1)))
+          pid-dsa2 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa2)))
+          pid-dsa3 (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa3)))
+          ms-desc {:version 1 :threshold 2 :members [pid-dsa1 pid-dsa2 pid-dsa3]}
+          pid-ms (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
+          p-ed (:proof (principal/sign-principal-proof {:signer-alg :ed25519
+                                                        :signer-pk (:public ed1)
+                                                        :signer-sk (:private ed1)
+                                                        :context :pointer}
+                                                       msg prov))
+          p-hyb (:proof (principal/sign-principal-proof {:signer-alg :hybrid-ed25519-mldsa65
+                                                         :signer-pk {:ed25519-pk (:public ed1) :mldsa65-pk (:public-key dsa1)}
+                                                         :signer-sk {:ed25519-sk (:private ed1) :mldsa65-sk (:private-key dsa1)}
+                                                         :context :pointer}
+                                                        msg prov))
+          p-dsa1 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65
+                                                          :signer-pk (:public-key dsa1)
+                                                          :signer-sk (:private-key dsa1)
+                                                          :context :pointer}
+                                                         msg prov))
+          p-dsa2 (:proof (principal/sign-principal-proof {:signer-alg :mldsa65
+                                                          :signer-pk (:public-key dsa2)
+                                                          :signer-sk (:private-key dsa2)
+                                                          :context :pointer}
+                                                         msg prov))
+          p-ms {:principal-id pid-ms
+                :signer-alg :multisig-mldsa65
+                :multisig-descriptor ms-desc
+                :member-proofs [p-dsa1 p-dsa2]
+                :context :pointer}]
+      (doseq [uppercase? [false true]]
+        (let [ed-rt (edn-roundtrip (hexify-proof-bytes p-ed uppercase?))
+              hyb-rt (edn-roundtrip (hexify-proof-bytes p-hyb uppercase?))
+              dsa-rt (edn-roundtrip (hexify-proof-bytes p-dsa1 uppercase?))
+              ms-rt (edn-roundtrip (hexify-proof-bytes p-ms uppercase?))]
+          (is (string? (:sig ed-rt)))
+          (is (string? (:sig dsa-rt)))
+          (is (string? (get-in hyb-rt [:sig :ed25519-sig])))
+          (is (string? (get-in hyb-rt [:sig :mldsa65-sig])))
+          (is (true? (:ok? (principal/verify-principal-proof pid-ed msg ed-rt prov {:context :pointer}))))
+          (is (true? (:ok? (principal/verify-principal-proof pid-hyb msg hyb-rt prov {:context :pointer}))))
+          (is (true? (:ok? (principal/verify-principal-proof pid-dsa1 msg dsa-rt prov {:context :pointer}))))
+          (is (true? (:ok? (principal/verify-principal-proof pid-ms msg ms-rt prov {:context :pointer}))))))
+
+      (testing "Malformed / odd-length / non-hex / empty / wrong-length :sig fails closed with exact diagnostics (no exceptions)"
+        (let [ed-base (edn-roundtrip (hexify-proof-bytes p-ed))
+              dsa-base (edn-roundtrip (hexify-proof-bytes p-dsa1))
+              hyb-base (edn-roundtrip (hexify-proof-bytes p-hyb))
+              bad-sigs ["" "   " "abc" "zzzz" "deadbeef" "0123456789abcdef!" nil 42 :bad-sig [:a] {:x 1}]]
+          (doseq [bad bad-sigs]
+            (let [r-ed (principal/verify-principal-proof pid-ed msg (assoc ed-base :sig bad) prov {:context :pointer})
+                  r-dsa (principal/verify-principal-proof pid-dsa1 msg (assoc dsa-base :sig bad) prov {:context :pointer})
+                  r-hyb-ed (principal/verify-principal-proof pid-hyb msg (assoc-in hyb-base [:sig :ed25519-sig] bad) prov {:context :pointer})
+                  r-hyb-dsa (principal/verify-principal-proof pid-hyb msg (assoc-in hyb-base [:sig :mldsa65-sig] bad) prov {:context :pointer})
+                  r-hyb-top (principal/verify-principal-proof pid-hyb msg (assoc hyb-base :sig bad) prov {:context :pointer})]
+              (is (false? (:ok? r-ed)) (str "ed25519 must fail closed for: " (pr-str bad)))
+              (is (= :ed25519-signature-invalid (:error r-ed)))
+              (is (= :diagnose (get-in r-ed [:diagnose :effect])))
+              (is (false? (:ok? r-dsa)) (str "mldsa65 must fail closed for: " (pr-str bad)))
+              (is (= :pqc-dsa-invalid-sig (:error r-dsa)))
+              (is (= :diagnose (get-in r-dsa [:diagnose :effect])))
+              (is (false? (:ok? r-hyb-ed)) (str "hybrid ed25519-sig must fail closed for: " (pr-str bad)))
+              (is (= :diagnose (get-in r-hyb-ed [:diagnose :effect])))
+              (is (false? (:ok? r-hyb-dsa)) (str "hybrid mldsa65-sig must fail closed for: " (pr-str bad)))
+              (is (= :pqc-dsa-invalid-sig (:error r-hyb-dsa)))
+              (is (= :diagnose (get-in r-hyb-dsa [:diagnose :effect])))
+              (is (false? (:ok? r-hyb-top)) (str "hybrid top-level :sig must fail closed for: " (pr-str bad)))
+              (is (= :pqc-dsa-invalid-sig (:error r-hyb-top)))
+              (is (= :diagnose (get-in r-hyb-top [:diagnose :effect]))))))))))
+
+(deftest prop-principal-proof-hex-sig-roundtrip-and-malformed-fail-closed
+  (testing "Generative test.check: valid hex round-trips verify and arbitrary malformed :sig values fail closed without throwing"
+    (let [prov (pqc/default-mldsa65-provider)
+          ed (crypto/generate-keypair)
+          dsa (pqc/mldsa65-keygen prov)
+          _ (is (true? (:ok? dsa)))
+          pid-ed (:principal-id (principal/derive-principal-id :ed25519 (:public ed)))
+          pid-dsa (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa)))
+          pid-hyb (:principal-id (principal/derive-principal-id :hybrid-ed25519-mldsa65
+                                                                {:ed25519-pk (:public ed)
+                                                                 :mldsa65-pk (:public-key dsa)}))
+          msg (fressian/utf8->bytes "prop-hex-sig-msg")
+          p-ed (edn-roundtrip (hexify-proof-bytes (:proof (principal/sign-principal-proof
+                                                           {:signer-alg :ed25519 :signer-pk (:public ed) :signer-sk (:private ed)}
+                                                           msg prov))))
+          p-dsa (edn-roundtrip (hexify-proof-bytes (:proof (principal/sign-principal-proof
+                                                            {:signer-alg :mldsa65 :signer-pk (:public-key dsa) :signer-sk (:private-key dsa)}
+                                                            msg prov))))
+          p-hyb (edn-roundtrip (hexify-proof-bytes (:proof (principal/sign-principal-proof
+                                                            {:signer-alg :hybrid-ed25519-mldsa65
+                                                             :signer-pk {:ed25519-pk (:public ed) :mldsa65-pk (:public-key dsa)}
+                                                             :signer-sk {:ed25519-sk (:private ed) :mldsa65-sk (:private-key dsa)}}
+                                                            msg prov))))
+          malformed-gen (gen/one-of [gen/string-ascii
+                                     gen/small-integer
+                                     gen/keyword
+                                     (gen/return nil)
+                                     (gen/vector gen/small-integer 0 4)
+                                     (gen/map gen/keyword gen/string-ascii {:max-elements 3})])
+          res (tc/quick-check
+               30
+               (prop/for-all [bad malformed-gen
+                              upper? gen/boolean]
+                             (let [ok-ed (:ok? (principal/verify-principal-proof
+                                                pid-ed msg (if upper? (update p-ed :sig str/upper-case) p-ed) prov))
+                                   ok-dsa (:ok? (principal/verify-principal-proof
+                                                 pid-dsa msg (if upper? (update p-dsa :sig str/upper-case) p-dsa) prov))
+                                   ok-hyb (:ok? (principal/verify-principal-proof
+                                                 pid-hyb msg (if upper?
+                                                               (-> p-hyb
+                                                                   (update-in [:sig :ed25519-sig] str/upper-case)
+                                                                   (update-in [:sig :mldsa65-sig] str/upper-case))
+                                                               p-hyb) prov))
+                                   r-ed (principal/verify-principal-proof pid-ed msg (assoc p-ed :sig bad) prov)
+                                   r-dsa (principal/verify-principal-proof pid-dsa msg (assoc p-dsa :sig bad) prov)
+                                   r-hyb (principal/verify-principal-proof pid-hyb msg (assoc p-hyb :sig bad) prov)]
+                               (and (true? ok-ed)
+                                    (true? ok-dsa)
+                                    (true? ok-hyb)
+                                    (false? (:ok? r-ed))
+                                    (= :diagnose (get-in r-ed [:diagnose :effect]))
+                                    (false? (:ok? r-dsa))
+                                    (= :diagnose (get-in r-dsa [:diagnose :effect]))
+                                    (false? (:ok? r-hyb))
+                                    (= :diagnose (get-in r-hyb [:diagnose :effect]))))))]
+      (is (:result res) (pr-str res)))))
+
+(deftest window2-pqc-deploy-authority-dual-anchor-defaults-test
+  (testing "Window 2 ratified 0x04 2-of-3 ML-DSA-65 authority principal is dual-anchored in defaults and browser bootstrap opts"
+    (let [expected-pqc "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf"
+          norm (principal/normalize-id config/devnet-pqc-deploy-authority-principal {:allow-v0? false})
+          default-set #{config/devnet-deploy-authority-pubkey config/devnet-pqc-deploy-authority-principal}
+          resolved (browser/resolve-browser-bootstrap-verify-opts nil {} default-set)]
+      (is (= expected-pqc config/devnet-pqc-deploy-authority-principal))
+      (is (true? (:ok? norm)))
+      (is (= :v1 (:version norm)))
+      (is (contains? config/default-trusted-deploy-authorities config/devnet-pqc-deploy-authority-principal))
+      (is (contains? config/default-trusted-deploy-authorities config/infra-cold-root-pubkey))
+      (is (contains? config/default-trusted-deploy-authorities config/devnet-deploy-authority-pubkey))
+      (is (= default-set (:authority resolved))))))
