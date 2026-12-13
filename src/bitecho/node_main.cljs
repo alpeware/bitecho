@@ -794,6 +794,17 @@
     (catch :default e
       (cb nil (str e)))))
 
+(defn- make-proxy-tls-agent
+  "Returns a single-use `https.Agent` whose `createConnection` returns the
+   pre-opened CONNECT `tls-sock` directly (Node 22 ignores `opts.createConnection`
+   when `agent` is set/false) with `keepAlive: true` so CONNECT proxies do not
+   half-close truncate mid-drain on >16 KiB responses; callers destroy `tls-sock` in `done!`."
+  [tls-sock]
+  (let [AgentCtor (.-Agent node-https)
+        ag (new AgentCtor #js {:keepAlive true :maxSockets 1})]
+    (gobj/set ag "createConnection" (fn [_ _] tls-sock))
+    ag))
+
 (defn- http-get-json!
   "Fetches `url-str` over HTTP/HTTPS with a timeout (tunneling via HTTPS_PROXY when present),
    reading body on any status code, parsing JSON, attaching `:status (.-statusCode res)`,
@@ -830,11 +841,10 @@
                                 _ (when (map? headers)
                                     (set! (.-headers opts-obj) (clj->js headers)))
                                 _ (when tls-sock
-                                    (set! (.-agent opts-obj) false)
+                                    (set! (.-agent opts-obj) (make-proxy-tls-agent tls-sock))
                                     (let [h (or (.-headers opts-obj) #js {})]
-                                      (aset h "Connection" "close")
-                                      (set! (.-headers opts-obj) h))
-                                    (set! (.-createConnection opts-obj) (fn [_ _] tls-sock)))
+                                      (aset h "Connection" "keep-alive")
+                                      (set! (.-headers opts-obj) h)))
                                 req (.request client opts-obj
                                               (fn [res]
                                                 (let [status-code (.-statusCode res)
@@ -917,13 +927,14 @@
                                               :method "GET"
                                               :headers hdrs
                                               :timeout inactivity-ms}
-                                ;; Omit Connection: close so CONNECT proxies do not half-close truncate
-                                ;; mid-drain; use a dedicated Agent({keepAlive: false}) when tunneling
-                                ;; via `tls-sock` so Node 22 honors `createConnection` without pooling.
+                                ;; Route via single-use Agent({keepAlive: true}) with instance-level
+                                ;; createConnection so Node 22 actually uses `tls-sock` and CONNECT
+                                ;; proxies do not half-close truncate mid-drain on >16 KiB responses;
+                                ;; `done!` destroys `active-tls-sock` immediately on settlement.
                                 _ (if tls-sock
-                                    (let [AgentCtor (.-Agent node-https)]
-                                      (gobj/set opts-obj "agent" (new AgentCtor #js {:keepAlive false}))
-                                      (gobj/set opts-obj "createConnection" (fn [_ _] tls-sock)))
+                                    (do
+                                      (gobj/set hdrs "Connection" "keep-alive")
+                                      (gobj/set opts-obj "agent" (make-proxy-tls-agent tls-sock)))
                                     (gobj/set opts-obj "agent" false))
                                 ^js req (.request
                                          client opts-obj
@@ -1078,11 +1089,10 @@
                                               :timeout (or timeout-ms 5000)
                                               :headers (clj->js hdrs)}
                                  _ (when tls-sock
-                                     (set! (.-agent options) false)
+                                     (set! (.-agent options) (make-proxy-tls-agent tls-sock))
                                      (let [h (or (.-headers options) #js {})]
-                                       (aset h "Connection" "close")
-                                       (set! (.-headers options) h))
-                                     (set! (.-createConnection options) (fn [_ _] tls-sock)))
+                                       (aset h "Connection" "keep-alive")
+                                       (set! (.-headers options) h)))
                                  req (.request client options
                                                (fn [res]
                                                  (let [chunks #js []]
@@ -1152,11 +1162,10 @@
                                              :timeout (or timeout-ms 30000)
                                              :headers (clj->js hdrs)}
                                 _ (when tls-sock
-                                    (set! (.-agent options) false)
+                                    (set! (.-agent options) (make-proxy-tls-agent tls-sock))
                                     (let [h (or (.-headers options) #js {})]
-                                      (aset h "Connection" "close")
-                                      (set! (.-headers options) h))
-                                    (set! (.-createConnection options) (fn [_ _] tls-sock)))
+                                      (aset h "Connection" "keep-alive")
+                                      (set! (.-headers options) h)))
                                 req (.request client options
                                               (fn [res]
                                                 (let [status (.-statusCode res)

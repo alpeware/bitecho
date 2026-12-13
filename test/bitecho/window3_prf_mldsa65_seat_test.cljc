@@ -4,7 +4,8 @@
    - Fail-closed WebAuthn PRF -> ML-DSA-65 0x03 principal derivation (never falls back to userHandle)
    - Domain-separated PRF assertion options & 0x04 2-of-3 multisig proof compatibility
    - Browser ceremony UI wiring & strict CSP invariants."
-  (:require [bitecho.crypto.pqc :as pqc]
+  (:require [bitecho.config :as config]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.webauthn :as webauthn]
@@ -149,3 +150,24 @@
          (is (str/includes? html "w3-principal-id"))
          (is (str/includes? js "derivePrfMldsa65Seat"))
          (is (str/includes? js "signPrfMldsa65Proof"))))))
+
+(deftest test-gate-w3-2-dual-anchor-and-node22-proxy-agent-fix
+  (testing "Gate W3-2: default-trusted-deploy-authorities pins BOTH W2_MS and W3_MS"
+    (let [desc {:version 1
+                :threshold 2
+                :members ["echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
+                          "echp1xme8p24m3rr4j7ezpqx85qdpl68ehm48jpyp7vy0jgpxahkvx9tsea4m8q"
+                          "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"]}
+          derived (:principal-id (principal/derive-principal-id :multisig-mldsa65 desc))]
+      (is (= "echp1dn6rgajvzwsn795erywvxevp3dt44v0tsekq98gt3ltw7vp2770qq9rl5y" derived))
+      (is (= derived config/devnet-w3-pqc-deploy-authority-principal))
+      (is (contains? config/default-trusted-deploy-authorities config/devnet-pqc-deploy-authority-principal))
+      (is (contains? config/default-trusted-deploy-authorities config/devnet-w3-pqc-deploy-authority-principal))))
+  #?(:clj
+     (testing "Gate W3-2: node_main.cljs routes all 4 proxy helpers via Agent.createConnection + keepAlive:true"
+       (let [src (slurp (io/file "src/bitecho/node_main.cljs"))]
+         (is (str/includes? src "(defn- make-proxy-tls-agent"))
+         (is (str/includes? src ":keepAlive true"))
+         (is (not (str/includes? src "(set! (.-createConnection opts-obj)")))
+         (is (not (str/includes? src "(set! (.-createConnection options)")))
+         (is (not (str/includes? src "(gobj/set opts-obj \"createConnection\"")))))))
