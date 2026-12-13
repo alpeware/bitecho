@@ -571,7 +571,8 @@
       min-burn (assoc :min-signaling-burn min-burn))))
 
 (defn parse-bootstrap-descriptor
-  "Auto-detects EDN or text format and parses into a validated descriptor map."
+  "Auto-detects EDN, `bitecho-bootstrap-v1:<base64-edn>`, or canonical text format
+   and parses into a validated descriptor map."
   [str-or-map]
   (cond
     (map? str-or-map)
@@ -582,6 +583,16 @@
       (cond
         (str/starts-with? trimmed "{")
         (parse-bootstrap-edn trimmed)
+
+        (str/starts-with? trimmed "bitecho-bootstrap-v1:")
+        (let [b64 (str/replace (subs trimmed (count "bitecho-bootstrap-v1:")) #"\s+" "")]
+          (when (or (str/blank? b64)
+                    (not (zero? (mod (count b64) 4)))
+                    (not (re-matches #"^[A-Za-z0-9+/]+={0,2}$" b64)))
+            (throw (ex-info "Invalid descriptor: malformed bitecho-bootstrap-v1 base64 payload"
+                            {:error :invalid-descriptor})))
+          (let [decoded (.toString (js/Buffer.from b64 "base64") "utf8")]
+            (parse-bootstrap-edn decoded)))
 
         (str/starts-with? trimmed ";;")
         (try
@@ -1372,6 +1383,19 @@
        (do (promise-fn nil nil) nil)
        (js/Promise. promise-fn)))))
 
+(defn- bootstrap-load-opts
+  "Builds options map for `load-bootstrap-descriptor!` from CLI `opts`,
+   preserving `:require-pqc-identity?` and forwarding `--trusted-directory-pubkeys`
+   as `:expected-authority-pubkey` when explicitly supplied."
+  [opts]
+  (let [tdp (:trusted-directory-pubkeys opts)
+        m (cond-> {}
+            (contains? opts :require-pqc-identity?)
+            (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+            (seq tdp)
+            (assoc :expected-authority-pubkey (set tdp)))]
+    (when (seq m) m)))
+
 (defn load-bootstrap-descriptor!
   "Loads and verifies a bootstrap descriptor from a local file or HTTP/HTTPS URL,
    invoking `(cb {:ok? true :descriptor desc})` or `(cb {:ok? false :error ...})`."
@@ -1390,7 +1414,7 @@
                                                      (or remote-url? (some? (:signature desc)) (map? (:principal-proof desc)))))]
                            (when must-verify?
                              (let [auth-pk (or expected-pk
-                                               #{default-devnet-authority-pubkey config/devnet-pqc-deploy-authority-principal})
+                                               config/default-devnet-bootstrap-authorities)
                                    v-res (light-core/verify-bootstrap-descriptor
                                           auth-pk desc current-epoch
                                           (cond-> {}
@@ -6480,8 +6504,7 @@
             identity (load-or-create-light-identity! state-dir opts)]
         (load-bootstrap-descriptor!
          (:bootstrap opts)
-         (when (contains? opts :require-pqc-identity?)
-           {:require-pqc-identity? (boolean (:require-pqc-identity? opts))})
+         (bootstrap-load-opts opts)
          (fn [b-res]
            (if-not (:ok? b-res)
              (do
@@ -6915,8 +6938,7 @@
     :load-bootstrap! (fn [bpath on-done]
                        (load-bootstrap-descriptor!
                         bpath
-                        (when (contains? opts :require-pqc-identity?)
-                          {:require-pqc-identity? (boolean (:require-pqc-identity? opts))})
+                        (bootstrap-load-opts opts)
                         on-done))
     :apply-telemetry! apply-telemetry-cli-opts!
     :load-state! (fn [sf o]
@@ -7054,8 +7076,7 @@
                     (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts)))]
     (load-bootstrap-descriptor!
      (:bootstrap opts)
-     (when (contains? opts :require-pqc-identity?)
-       {:require-pqc-identity? (boolean (:require-pqc-identity? opts))})
+     (bootstrap-load-opts opts)
      (fn [b-res]
        (when (and (not (:ok? b-res)) (true? (:require-pqc-identity? opts)))
          (throw (ex-info (str "Bootstrap descriptor verification failed: " (:error b-res))

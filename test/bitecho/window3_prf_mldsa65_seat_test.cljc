@@ -8,12 +8,14 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.light-node.core :as light-core]
             [bitecho.webauthn :as webauthn]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
+            #?(:clj [bitecho.shell.discovery :as discovery])
             #?(:clj [clojure.java.io :as io])
             #?(:clj [bitecho.crypto :as crypto]
                :cljs [bitecho.crypto :as crypto])))
@@ -171,3 +173,91 @@
          (is (not (str/includes? src "(set! (.-createConnection opts-obj)")))
          (is (not (str/includes? src "(set! (.-createConnection options)")))
          (is (not (str/includes? src "(gobj/set opts-obj \"createConnection\"")))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Cold-Start Bootstrap W3_MS Authority Pin & Format Parity (Strict TDD)
+;; ---------------------------------------------------------------------------
+
+(deftest test-default-devnet-bootstrap-authorities-includes-w3-and-legacy
+  (testing "Single-source default-devnet-bootstrap-authorities pins legacy Ed25519 + W2_MS + W3_MS + W4_MS"
+    (is (set? config/default-devnet-bootstrap-authorities))
+    (is (contains? config/default-devnet-bootstrap-authorities
+                   config/devnet-bootstrap-authority-pubkey))
+    (is (contains? config/default-devnet-bootstrap-authorities
+                   config/devnet-pqc-deploy-authority-principal))
+    (is (contains? config/default-devnet-bootstrap-authorities
+                   config/devnet-w3-pqc-deploy-authority-principal))
+    (is (contains? config/default-devnet-bootstrap-authorities
+                   config/devnet-w4-pqc-deploy-authority-principal)))
+  (testing "W4_MS derivation matches pinned [Vector, Nexus, Simon_PRF] 2-of-3 principal and is in deploy authorities"
+    (let [members (vec (sort ["echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
+                              "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
+                              "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"]))
+          derived (principal/derive-principal-id :multisig-mldsa65
+                                                 {:version 1 :threshold 2 :members members})]
+      (is (:ok? derived))
+      (is (= (:principal-id derived) config/devnet-w4-pqc-deploy-authority-principal))
+      (is (contains? config/default-trusted-deploy-authorities
+                     config/devnet-w4-pqc-deploy-authority-principal))))
+  (testing "verify-bootstrap-descriptor rejects unknown authority against default-devnet-bootstrap-authorities"
+    (let [bad-desc {:network :devnet
+                    :domain "bitecho.org"
+                    :authority-pubkey "echp1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    :issued-epoch 264675
+                    :expires-epoch 1000000000
+                    :principal-proof {:signer-alg :mldsa65}
+                    :treasury-pubkey config/devnet-w3-pqc-deploy-authority-principal
+                    :custody-pubkey config/devnet-w3-pqc-deploy-authority-principal
+                    :nodes {}}
+          res (light-core/verify-bootstrap-descriptor
+               config/default-devnet-bootstrap-authorities bad-desc 264675 {:require-pqc-identity? true})]
+      (is (false? (:ok? res)))
+      (is (= :authority-pubkey-mismatch (:error res))))))
+
+#?(:clj
+   (deftest test-coldstart-bootstrap-authority-wiring-and-format-parity
+     (testing "All 3 bootstrap verify sites use config/default-devnet-bootstrap-authorities"
+       (doseq [path ["src/bitecho/node_main.cljs"
+                     "src/bitecho/browser_main.cljs"
+                     "src/bitecho/shell/discovery.clj"]]
+         (let [src (slurp (io/file path))]
+           (is (str/includes? src "config/default-devnet-bootstrap-authorities")
+               (str path " must pin config/default-devnet-bootstrap-authorities")))))
+     (testing "Node.js and JVM light-node shells forward :trusted-directory-pubkeys to bootstrap verification"
+       (doseq [path ["src/bitecho/node_main.cljs"
+                     "src/bitecho/shell/light_node.clj"]]
+         (let [src (slurp (io/file path))]
+           (is (str/includes? src "bootstrap-load-opts")
+               (str path " must build bootstrap load opts with :trusted-directory-pubkeys forwarding")))))
+     (testing "parse-bootstrap-descriptor accepts both canonical format-bootstrap-txt and bitecho-bootstrap-v1:<base64-edn>"
+       (let [sample-desc {:network :devnet
+                          :domain "bitecho.org"
+                          :authority-pubkey config/devnet-w3-pqc-deploy-authority-principal
+                          :issued-epoch 264348
+                          :expires-epoch 1000000000
+                          :treasury-pubkey config/devnet-w3-pqc-deploy-authority-principal
+                          :custody-pubkey config/devnet-w3-pqc-deploy-authority-principal
+                          :directory-pubkey config/devnet-w3-pqc-deploy-authority-principal
+                          :relay-url "https://bitecho.org/relay/v1"
+                          :nodes {:node1 {:ip "35.212.129.138"
+                                          :port 5000
+                                          :agent-port 5010
+                                          :agent-tcp-port 5010
+                                          :ingress-host "node1.ingress.bitecho.org"
+                                          :ingress-port 443
+                                          :pubkey "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086"
+                                          :fingerprint "80:60:37:04:F2:4E:17:9F:74:E4:51:B7:F2:6E:09:3E:87:B8:5E:A4:8E:CE:96:85:67:04:61:26:DC:45:B0:FE"
+                                          :ice-ufrag "b4441963"
+                                          :ice-pwd "37034e63f401d5278ce54927"}}}
+             txt (discovery/format-bootstrap-txt sample-desc)
+             b64-str (str "bitecho-bootstrap-v1:"
+                          (.encodeToString (java.util.Base64/getEncoder)
+                                           (.getBytes (pr-str sample-desc) java.nio.charset.StandardCharsets/UTF_8)))
+             parsed-txt (discovery/parse-bootstrap-descriptor txt)
+             parsed-b64 (discovery/parse-bootstrap-descriptor b64-str)]
+         (is (= (:authority-pubkey parsed-txt) config/devnet-w3-pqc-deploy-authority-principal))
+         (is (= (:custody-pubkey parsed-txt) config/devnet-w3-pqc-deploy-authority-principal))
+         (is (= (:treasury-pubkey parsed-txt) config/devnet-w3-pqc-deploy-authority-principal))
+         (is (= parsed-txt parsed-b64))
+         (is (thrown? clojure.lang.ExceptionInfo
+                      (discovery/parse-bootstrap-descriptor "bitecho-bootstrap-v1:!!!not-base64!!!")))))))

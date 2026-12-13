@@ -289,7 +289,8 @@
     (.toString sb)))
 
 (defn parse-bootstrap-descriptor
-  "Auto-detects EDN or text format and parses into a validated descriptor map."
+  "Auto-detects EDN, `bitecho-bootstrap-v1:<base64-edn>`, or canonical text format
+   and parses into a validated descriptor map."
   [str-or-map]
   (cond
     (map? str-or-map)
@@ -300,6 +301,19 @@
       (cond
         (str/starts-with? trimmed "{")
         (parse-bootstrap-edn trimmed)
+
+        (str/starts-with? trimmed "bitecho-bootstrap-v1:")
+        (let [b64 (str/replace (subs trimmed (count "bitecho-bootstrap-v1:")) #"\s+" "")]
+          (when (or (str/blank? b64) (not (re-matches #"^[A-Za-z0-9+/=]+$" b64)))
+            (throw (ex-info "Invalid descriptor: malformed bitecho-bootstrap-v1 base64 payload"
+                            {:error :invalid-descriptor})))
+          (let [decoded (try
+                          (String. (.decode (java.util.Base64/getDecoder) b64)
+                                   java.nio.charset.StandardCharsets/UTF_8)
+                          (catch Exception e
+                            (throw (ex-info (str "Invalid descriptor: bitecho-bootstrap-v1 base64 decode failed: " (ex-message e))
+                                            {:error :invalid-descriptor} e))))]
+            (parse-bootstrap-edn decoded)))
 
         (str/starts-with? trimmed ";;")
         (try
@@ -454,7 +468,7 @@
          (throw (ex-info "Missing required expected-authority-pubkey for bootstrap verification"
                          {:type :UntrustedBootstrapDescriptor :error :missing-expected-authority-pubkey :descriptor desc}))
          (let [auth-pk (or expected-pk
-                           #{default-devnet-authority-pubkey config/devnet-pqc-deploy-authority-principal})
+                           config/default-devnet-bootstrap-authorities)
                v-res (light-node/verify-bootstrap-descriptor
                       auth-pk desc current-epoch
                       (cond-> {}

@@ -59,12 +59,28 @@
   "Ratified Window 3 `0x04` 2-of-3 ML-DSA-65 Devnet Deploy Authority Principal ID (`echp1...`, Simon PRF + Nexus + Lumen)."
   "echp1dn6rgajvzwsn795erywvxevp3dt44v0tsekq98gt3ltw7vp2770qq9rl5y")
 
+(def devnet-w4-pqc-deploy-authority-principal
+  "Ratified Window 4 `0x04` 2-of-3 ML-DSA-65 Devnet Deploy Authority Principal ID (`echp1...`, Simon PRF + Nexus + Vector)."
+  "echp1wl86v6ealhun3cau97kh63duexkp2lcvtk76xf2frp89lqgk9u5sn6z5m0")
+
 (def default-trusted-deploy-authorities
-  "Fail-closed default set of pinned deploy authorities (legacy Ed25519 + Window 2 + Window 3 `0x04` 2-of-3 ML-DSA-65 dual-anchor)."
+  "Fail-closed default set of pinned deploy authorities (legacy Ed25519 + Window 2 + Window 3 + Window 4 `0x04` 2-of-3 ML-DSA-65 dual-anchor)."
   #{infra-cold-root-pubkey
     devnet-deploy-authority-pubkey
     devnet-pqc-deploy-authority-principal
-    devnet-w3-pqc-deploy-authority-principal})
+    devnet-w3-pqc-deploy-authority-principal
+    devnet-w4-pqc-deploy-authority-principal})
+
+(def devnet-bootstrap-authority-pubkey
+  "Pinned legacy Devnet Directory Authority Ed25519 public key (HEX) for signed bootstrap descriptors."
+  "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
+
+(def default-devnet-bootstrap-authorities
+  "Fail-closed default set of pinned bootstrap descriptor authorities (legacy Ed25519 + Window 2 + Window 3 + Window 4 `0x04` 2-of-3 ML-DSA-65)."
+  #{devnet-bootstrap-authority-pubkey
+    devnet-pqc-deploy-authority-principal
+    devnet-w3-pqc-deploy-authority-principal
+    devnet-w4-pqc-deploy-authority-principal})
 
 (def default-trusted-directory-pubkeys
   "Shipped default set of trusted directory authority Ed25519 public keys (HEX):

@@ -3899,6 +3899,19 @@
              (when (and pid-ok? tok-ok?)
                (try (.delete lock-file) (catch Exception _ false))))))))))
 
+(defn- bootstrap-load-opts
+  "Builds options map for `discovery/load-bootstrap-descriptor!` from CLI `opts`,
+   preserving `:require-pqc-identity?` and forwarding `--trusted-directory-pubkeys`
+   as `:expected-authority-pubkey` when explicitly supplied."
+  [opts]
+  (let [tdp (:trusted-directory-pubkeys opts)
+        m (cond-> {}
+            (contains? opts :require-pqc-identity?)
+            (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+            (seq tdp)
+            (assoc :expected-authority-pubkey (set tdp)))]
+    (when (seq m) m)))
+
 (defn run-serve!
   "Runs the light node in continuous JSONL serve mode reading STDIN (and optional --cmd-file) and writing STDOUT (and optional --events-out).
    Enforces the atomic single-instance serve lock (`BIP-010` / `P-OPS-3`, Rule 5),
@@ -3931,8 +3944,7 @@
             identity (load-or-create-light-identity! state-dir opts)
             bootstrap (discovery/load-bootstrap-descriptor!
                        (:bootstrap opts)
-                       (when (contains? opts :require-pqc-identity?)
-                         {:require-pqc-identity? (boolean (:require-pqc-identity? opts))}))
+                       (bootstrap-load-opts opts))
             load-diags-atom (atom [])
             loaded-state (load-light-state! state-file
                                             (cond-> {:diagnostics-atom load-diags-atom}
@@ -4207,8 +4219,7 @@
                            (on-done {:ok? true
                                      :descriptor (discovery/load-bootstrap-descriptor!
                                                   bpath
-                                                  (when (contains? opts :require-pqc-identity?)
-                                                    {:require-pqc-identity? (boolean (:require-pqc-identity? opts))}))})
+                                                  (bootstrap-load-opts opts))})
                            (catch Exception e
                              (if (true? (:require-pqc-identity? opts))
                                (on-done {:ok? false
@@ -4340,8 +4351,7 @@
       (let [identity (load-or-create-light-identity! state-dir)
             bootstrap (try (discovery/load-bootstrap-descriptor!
                             (:bootstrap opts)
-                            (when (contains? opts :require-pqc-identity?)
-                              {:require-pqc-identity? (boolean (:require-pqc-identity? opts))}))
+                            (bootstrap-load-opts opts))
                            (catch Exception e
                              (when (true? (:require-pqc-identity? opts))
                                (throw e))

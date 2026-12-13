@@ -1912,7 +1912,7 @@
          v-opts (browser/resolve-browser-bootstrap-verify-opts
                  cur-node
                  opts-map
-                 #{default-authority-pubkey config/devnet-pqc-deploy-authority-principal})
+                 config/default-devnet-bootstrap-authorities)
          ;; Use caller-supplied epoch or synced node finalized epoch when available;
          ;; pre-sync default is 0 (0 skips expiry checks until initial network epoch sync).
          cur-epoch (long (or (:currentEpoch opts-map)
