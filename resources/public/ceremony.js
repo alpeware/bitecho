@@ -704,6 +704,92 @@
         ? `Broadcasted to #${TEAM_SUBNET} (seq=${res.seq ?? "?"})`
         : `Broadcast failed: ${(res && res.error) || "error"}`;
     });
+
+    // Window 3: Hardware-Key PRF ML-DSA-65 Seat Derivation & Proof Signing
+    let lastW3Principal = "";
+    const W3_GATE1_PROBE_HEX = "77696e646f77332d676174652d77332d312d7072662d6368616c6c656e67652d7631";
+    const btnW3Derive = $("btn-w3-derive-prf");
+    if (btnW3Derive) {
+      btnW3Derive.addEventListener("click", async () => {
+        const b = getBrowser();
+        if (!b || typeof b.derivePrfMldsa65Seat !== "function") {
+          $("w3-status").textContent = "derivePrfMldsa65Seat unavailable in bundle";
+          return;
+        }
+        $("w3-status").textContent = "Touch YubiKey (WebAuthn PRF)...";
+        try {
+          const res = await b.derivePrfMldsa65Seat({});
+          if (!res || !res.ok) {
+            $("w3-status").textContent = `PRF derivation failed: ${(res && res.error) || "unknown"}`;
+            return;
+          }
+          const pid = String(res.principalId || "");
+          $("w3-principal-id").textContent = pid || "--";
+          $("w3-pk-sha256").textContent = String(res.pkSha256 || "--");
+          if (lastW3Principal) {
+            $("w3-repeat-check").textContent = (lastW3Principal === pid)
+              ? "MATCH (100% deterministic)"
+              : "MISMATCH!";
+          } else {
+            $("w3-repeat-check").textContent = "Touch #1 recorded (reload & touch again to verify)";
+          }
+          lastW3Principal = pid;
+          $("w3-status").textContent = "Derived 0x03 ML-DSA-65 seat via WebAuthn PRF (private key zeroized)";
+        } catch (err) {
+          $("w3-status").textContent = `PRF error: ${err.message || err}`;
+        }
+      });
+    }
+    const btnW3LoadProbe = $("btn-w3-load-probe");
+    if (btnW3LoadProbe) {
+      btnW3LoadProbe.addEventListener("click", () => {
+        $("w3-context").value = "pointer";
+        $("w3-payload-hex").value = W3_GATE1_PROBE_HEX;
+        $("w3-status").textContent = "Loaded Gate W3-1 challenge probe (context=:pointer)";
+      });
+    }
+    const btnW3Sign = $("btn-w3-sign-proof");
+    if (btnW3Sign) {
+      btnW3Sign.addEventListener("click", async () => {
+        const b = getBrowser();
+        if (!b || typeof b.signPrfMldsa65Proof !== "function") {
+          $("w3-status").textContent = "signPrfMldsa65Proof unavailable in bundle";
+          return;
+        }
+        const payloadHex = String($("w3-payload-hex").value || "").trim();
+        const context = String($("w3-context").value || "pointer").trim();
+        if (!payloadHex) {
+          $("w3-status").textContent = "Payload hex required";
+          return;
+        }
+        $("w3-status").textContent = "Touch YubiKey to sign 0x03 ML-DSA-65 proof...";
+        try {
+          const res = await b.signPrfMldsa65Proof({ payloadHex, context });
+          if (!res || !res.ok) {
+            $("w3-status").textContent = `Sign failed: ${(res && res.error) || "unknown"}`;
+            return;
+          }
+          $("w3-principal-id").textContent = String(res.principalId || "--");
+          $("w3-proof-out").value = String(res.proofEdn || "");
+          $("w3-status").textContent = `Signed & locally verified (${res.context}) — private key zeroized`;
+        } catch (err) {
+          $("w3-status").textContent = `Sign error: ${err.message || err}`;
+        }
+      });
+    }
+    const btnW3Copy = $("btn-w3-copy-proof");
+    if (btnW3Copy) {
+      btnW3Copy.addEventListener("click", async () => {
+        const txt = String($("w3-proof-out").value || "").trim();
+        if (!txt) return;
+        try {
+          await navigator.clipboard.writeText(txt);
+          $("w3-status").textContent = "Copied 0x03 ML-DSA-65 proof EDN to clipboard";
+        } catch (_) {
+          $("w3-status").textContent = "Select & copy the Proof EDN box manually";
+        }
+      });
+    }
   }
 
   async function boot() {

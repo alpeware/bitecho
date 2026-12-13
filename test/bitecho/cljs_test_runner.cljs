@@ -86,6 +86,7 @@
             [bitecho.window2-deploy-quorum-crl-floor-test]
             [bitecho.window2-principal-proof-prep-test]
             [bitecho.window2-transport-delivery-and-ceremony-test]
+            [bitecho.window3-prf-mldsa65-seat-test]
             [bitecho.wire-negotiation-test]
             [cljs.test :as test :refer-macros [run-tests]]))
 
@@ -151,6 +152,7 @@
              'bitecho.window2-deploy-crl-shell-wiring-test
              'bitecho.window2-principal-proof-prep-test
              'bitecho.window2-transport-delivery-and-ceremony-test
+             'bitecho.window3-prf-mldsa65-seat-test
              'bitecho.d45-bip018-hardening-and-failover-test
              'bitecho.d46-bip019-fepoch1-test
              'bitecho.d47-bip020-delivery-telemetry-test

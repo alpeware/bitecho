@@ -287,7 +287,7 @@
     }
   </style>
   <script src="./bitecho-browser.js"
-          integrity="sha384-NJ0aJCNHehkD5uNGhwuW5e/Ev0E+FISJLXnwiFGOVw7oKXe0kDBKd5jrLFbXvvqv"
+          integrity="sha384-2hqtHJplZuXJ+TZmcdM0qE2QSy4ghxXllew67bMUz0uWi08z1JXzMfX3UcSsnSkw"
           crossorigin="anonymous"></script>
 </head>
 <body>
@@ -458,10 +458,53 @@
       <button id="btn-broadcast-result" class="success" type="button">Broadcast Result to #chat/simon-nexus-axiom</button>
       <div id="report-status" class="muted">Ready to publish verification summary.</div>
     </section>
+
+    <section class="card" aria-labelledby="step6-heading">
+      <div class="card-head">
+        <h2 id="step6-heading" class="step-title"><span class="step-badge">6</span>Window 3 Hardware-Key PRF ML-DSA-65 Seat &amp; Proof Signer</h2>
+        <span id="w3-status" class="muted">Ready (strict PRF only; zero private-key export)</span>
+      </div>
+      <div class="btn-row">
+        <button id="btn-w3-derive-prf" class="primary" type="button">Derive PRF ML-DSA-65 Seat (Touch YubiKey)</button>
+        <button id="btn-w3-load-probe" class="chip" type="button">Load Gate W3-1 Challenge Probe</button>
+      </div>
+      <div class="status-kv">
+        <div class="kv-box">
+          <div class="kv-label">PRF ML-DSA-65 Principal (0x03)</div>
+          <div id="w3-principal-id" class="kv-val mono">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="kv-label">PK SHA-256</div>
+          <div id="w3-pk-sha256" class="kv-val mono">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="kv-label">Repeat-Touch Check</div>
+          <div id="w3-repeat-check" class="kv-val mono">--</div>
+        </div>
+      </div>
+      <div class="split-2">
+        <label class="field">
+          <span>Signing Context</span>
+          <select id="w3-context" aria-label="Window 3 Signing Context">
+            <option value="pointer">:pointer (Config Pointer / Bootstrap / CRL)</option>
+            <option value="tx">:tx (0x04 Multisig Custody Transfer)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Canonical Payload Hex</span>
+          <input id="w3-payload-hex" class="mono" type="text" placeholder="Hex bytes from Nexus Gate W3-1 / W3-3" />
+        </label>
+      </div>
+      <div class="btn-row">
+        <button id="btn-w3-sign-proof" class="success" type="button">Sign ML-DSA-65 Member Proof (Touch YubiKey)</button>
+        <button id="btn-w3-copy-proof" class="chip" type="button">Copy Proof EDN</button>
+      </div>
+      <textarea id="w3-proof-out" class="mono" readonly placeholder="Signed 0x03 ML-DSA-65 member-proof EDN will appear here..."></textarea>
+    </section>
   </main>
 
   <script src="./ceremony.js"
-          integrity="sha384-xfM+tbM63IWKxj1q6J4ueZpwrIUvH7163rBdCakbDnX+ujNddvDRyWeWVUobIpvh"
+          integrity="sha384-l8AIbqQNdJQm+EPpqb11aEEgr9jnfvyFgPrfgqhwS6wrE0H/Rq6hdXBufFaYo9Js"
           crossorigin="anonymous"></script>
 </body>
 </html>

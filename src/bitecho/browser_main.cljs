@@ -14,6 +14,8 @@
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
@@ -3261,6 +3263,110 @@
                                  (:diagnostics res) (assoc :diagnostics (:diagnostics res)))]
                  (resolve (clj->js with-diag))))))))))))
 
+(defn- zeroize-u8!
+  [buf]
+  (when (instance? js/Uint8Array buf)
+    (try (.fill buf 0) (catch :default _ nil))))
+
+(defn derive-prf-mldsa65-seat
+  "Window 3 (Gate W3-0/W3-1): Touches the hardware key via WebAuthn PRF
+   (`extensions.prf.eval.first = SHA-256('bitecho-mldsa65-prf-v1')`), strictly
+   requires genuine PRF output (never falls back to userHandle), derives the
+   deterministic 0x03 ML-DSA-65 principal (`echp1...`) + `pkHex`, immediately
+   zeroizes the private key in memory, and returns a Promise."
+  ([] (derive-prf-mldsa65-seat nil))
+  ([opts]
+   (let [rp-id (or (when opts (gobj/get opts "rpId"))
+                   (if (exists? js/window) js/window.location.hostname "bitecho.org"))]
+     (js/Promise.
+      (fn [resolve _reject]
+        (webauthn/get-prf-mldsa65-assertion!
+         {:rp-id rp-id}
+         (fn [err assertion]
+           (if err
+             (resolve (clj->js {:ok false :error (or (:error err) "prf-assertion-failed")}))
+             (let [derived (webauthn/derive-mldsa65-from-prf assertion)]
+               (try
+                 (if (:ok? derived)
+                   (resolve (clj->js {:ok true
+                                      :principalId (:principal-id derived)
+                                      :pkHex (:pk-hex derived)
+                                      :pkSha256 (:pk-sha256 derived)
+                                      :alg "mldsa65"
+                                      :recoverySource "webauthn-prf"
+                                      :credentialId (when assertion (gobj/get assertion "id"))}))
+                   (resolve (clj->js {:ok false
+                                      :error (name (or (:error derived) :prf-output-missing))
+                                      :diagnose (:diagnose derived)})))
+                 (finally
+                   (zeroize-u8! (:private-key derived)))))))))))))
+
+(defn sign-prf-mldsa65-proof
+  "Window 3 (Gate W3-1/W3-3): Touches the hardware key via WebAuthn PRF,
+   derives the ephemeral 0x03 ML-DSA-65 keypair in memory, signs the given
+   `payloadHex` under `context` (:pointer or :tx), verifies locally, immediately
+   zeroizes the private key in `finally`, and returns a Promise with `proofEdn`."
+  [opts]
+  (let [rp-id (or (when opts (gobj/get opts "rpId"))
+                  (if (exists? js/window) js/window.location.hostname "bitecho.org"))
+        payload-hex (str/trim (str (or (when opts (gobj/get opts "payloadHex")) "")))
+        ctx-raw (str/lower-case (str/trim (str (or (when opts (gobj/get opts "context")) "pointer"))))
+        ctx-kw (case ctx-raw
+                 ("tx" ":tx") :tx
+                 ("pointer" ":pointer") :pointer
+                 nil)]
+    (js/Promise.
+     (fn [resolve _reject]
+       (cond
+         (or (str/blank? payload-hex) (odd? (count payload-hex)) (not (re-matches #"[0-9a-fA-F]+" payload-hex)))
+         (resolve (clj->js {:ok false :error "invalid-payload-hex"}))
+
+         (nil? ctx-kw)
+         (resolve (clj->js {:ok false :error "invalid-context-must-be-pointer-or-tx"}))
+
+         :else
+         (webauthn/get-prf-mldsa65-assertion!
+          {:rp-id rp-id}
+          (fn [err assertion]
+            (if err
+              (resolve (clj->js {:ok false :error (or (:error err) "prf-assertion-failed")}))
+              (let [derived (webauthn/derive-mldsa65-from-prf assertion)]
+                (try
+                  (if-not (:ok? derived)
+                    (resolve (clj->js {:ok false
+                                       :error (name (or (:error derived) :prf-output-missing))
+                                       :diagnose (:diagnose derived)}))
+                    (let [payload-bytes (fressian/hex->bytes payload-hex)
+                          pr-res (principal/sign-principal-proof
+                                  {:signer-alg :mldsa65
+                                   :signer-pk (:public-key derived)
+                                   :signer-sk (:private-key derived)
+                                   :context ctx-kw}
+                                  payload-bytes)]
+                      (if-not (:ok? pr-res)
+                        (resolve (clj->js {:ok false :error (name (or (:error pr-res) :sign-failed))}))
+                        (let [raw-proof (:proof pr-res)
+                              ver-res (principal/verify-principal-proof
+                                       (:principal-id derived)
+                                       payload-bytes
+                                       raw-proof
+                                       (pqc/default-mldsa65-provider)
+                                       {:context ctx-kw :allow-v0? false})
+                              edn-proof (reduce-kv (fn [m k v]
+                                                     (assoc m k (if (instance? js/Uint8Array v)
+                                                                  (fressian/bytes->hex v)
+                                                                  v)))
+                                                   {:principal-id (:principal-id derived)}
+                                                   raw-proof)]
+                          (resolve (clj->js {:ok (boolean (:ok? ver-res))
+                                             :verified (boolean (:ok? ver-res))
+                                             :principalId (:principal-id derived)
+                                             :pkHex (:pk-hex derived)
+                                             :context (name ctx-kw)
+                                             :proofEdn (pr-str edn-proof)}))))))
+                  (finally
+                    (zeroize-u8! (:private-key derived)))))))))))))
+
 ;; =============================================================================
 ;; HTTP Gateway Relay Client Helpers (/relay/v1/*)
 ;; =============================================================================
@@ -4009,6 +4115,8 @@
        "recoverFromYubiKey" recover-from-yubikey
        "createDiscoverableCredential" create-discoverable-credential
        "getDiscoverableCredential" get-discoverable-credential
+       "derivePrfMldsa65Seat" derive-prf-mldsa65-seat
+       "signPrfMldsa65Proof" sign-prf-mldsa65-proof
        "queueOffer" queue-offer
        "generateNonExtractableKey" generate-non-extractable-key
        "approveOffer" approve-offer-cmd

@@ -177,6 +177,7 @@
             [bitecho.window2-deploy-quorum-crl-floor-test]
             [bitecho.window2-principal-proof-prep-test]
             [bitecho.window2-transport-delivery-and-ceremony-test]
+            [bitecho.window3-prf-mldsa65-seat-test]
             [bitecho.wire-first-statusz-chain-state-test]
             [bitecho.wire-negotiation-test]
             [clojure.string :as str]

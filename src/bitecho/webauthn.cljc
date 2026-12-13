@@ -5,7 +5,10 @@
   (:require [bitecho.bech32m :as bech32m]
             [bitecho.cbor :as cbor]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fido :as fido]
+            [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
             [clojure.string :as str]
             #?(:cljs [goog.object :as gobj])))
@@ -479,6 +482,107 @@
     (catch #?(:clj Exception :cljs :default) _ nil)))
 
 ;;; ---------------------------------------------------------------------------
+;;; Window 3: Domain-Separated WebAuthn PRF -> FIPS 204 ML-DSA-65 Seat (0x03)
+;;; ---------------------------------------------------------------------------
+
+(def ^:const ^{:doc "Domain separation tag for deriving a FIPS 204 ML-DSA-65 seat from WebAuthn PRF output."}
+  mldsa65-prf-domain-tag
+  "bitecho-mldsa65-prf-v1")
+
+(defn mldsa65-prf-salt-bytes
+  "Deterministic 32-byte WebAuthn PRF `eval.first` salt for Window 3 ML-DSA-65 seat derivation."
+  []
+  (crypto/sha256 (fressian/utf8->bytes mldsa65-prf-domain-tag)))
+
+(defn build-prf-mldsa65-assertion-options
+  "Builds WebAuthn PublicKeyCredentialRequestOptions for Window 3 hardware-key PRF
+   ML-DSA-65 seat derivation. Always passes `userVerification: 'required'` and a
+   deterministic 32-byte `extensions.prf.eval.first` salt (never falls back to userHandle)."
+  ([] (build-prf-mldsa65-assertion-options {}))
+  ([opts]
+   (let [challenge (or (:challenge opts) (crypto/random-bytes 32))
+         rp-id (or (:rp-id opts) "bitecho.org")
+         timeout (or (:timeout opts) 300000)
+         salt (mldsa65-prf-salt-bytes)]
+     {:challenge challenge
+      :rpId rp-id
+      :allowCredentials []
+      :userVerification "required"
+      :extensions {:prf {:eval {:first salt}}}
+      :timeout timeout
+      :metadata {:origin-scoping origin-scoping-disclosure
+                 :trust-boundary trust-boundary-disclosure
+                 :prf-domain-tag mldsa65-prf-domain-tag}})))
+
+(defn- extract-strict-prf-raw
+  "Extracts ONLY genuine WebAuthn PRF output (`prf.results.first` / `prfOutput`).
+   Strictly ignores `userHandle` so Window 3 ML-DSA-65 derivation never falls back to userHandle."
+  [prf-or-assertion]
+  (cond
+    (nil? prf-or-assertion) nil
+
+    (map? prf-or-assertion)
+    (or (:prf-output prf-or-assertion)
+        (:prfOutput prf-or-assertion)
+        (get prf-or-assertion "prfOutput")
+        (get prf-or-assertion "prf_output")
+        (get-in prf-or-assertion [:extensions :prf :results :first])
+        (get-in prf-or-assertion [:client-extension-results :prf :results :first])
+        (get-in prf-or-assertion [:clientExtensionResults :prf :results :first])
+        (get-in prf-or-assertion ["clientExtensionResults" "prf" "results" "first"])
+        (get-in prf-or-assertion ["extensions" "prf" "results" "first"])
+        (get-in prf-or-assertion [:prf :results :first]))
+
+    #?@(:cljs
+        [(native-js-obj? prf-or-assertion)
+         (let [cer (or (js-call-0 prf-or-assertion "getClientExtensionResults")
+                       (js-prop prf-or-assertion "clientExtensionResults"))
+               prf (or (when cer (js-prop cer "prf"))
+                       (js-prop prf-or-assertion "prf"))
+               results (or (when prf (js-prop prf "results"))
+                           (js-prop prf-or-assertion "results"))]
+           (or (when results (js-prop results "first"))
+               (when prf (js-prop prf "first"))
+               (js-prop prf-or-assertion "prfOutput")
+               (js-prop prf-or-assertion "prf_output")))])
+
+    :else nil))
+
+(defn derive-mldsa65-from-prf
+  "Deterministically derives a Window 3 FIPS 204 ML-DSA-65 (`0x03`, `echp1...`) seat
+   STRICTLY from genuine WebAuthn PRF output (>= 32 bytes). Fails closed with
+   `:prf-output-missing` + `:diagnose` if PRF output is absent or < 32 bytes
+   (never falls back to `userHandle`)."
+  [prf-or-assertion]
+  (let [prf-raw (extract-strict-prf-raw prf-or-assertion)
+        prf-bs (when (some? prf-raw) (to-byte-seq prf-raw))]
+    (if (or (nil? prf-bs) (< (count prf-bs) 32))
+      {:ok? false
+       :error :prf-output-missing
+       :diagnose {:effect :diagnose :reason :prf-output-missing}}
+      (let [tag-bs (to-byte-seq (fressian/utf8->bytes mldsa65-prf-domain-tag))
+            seed-input (to-byte-array (into (vec tag-bs) prf-bs))
+            seed-32 (crypto/sha256 seed-input)
+            kp-res (pqc/mldsa65-keygen-deterministic seed-32)]
+        (if-not (:ok? kp-res)
+          kp-res
+          (let [pk (:public-key kp-res)
+                sk (:private-key kp-res)
+                pid-res (principal/derive-principal-id :mldsa65 pk)]
+            (if-not (:ok? pid-res)
+              pid-res
+              {:ok? true
+               :principal-id (:principal-id pid-res)
+               :signer-alg :mldsa65
+               :public-key pk
+               :private-key sk
+               :pk-hex (fressian/bytes->hex pk)
+               :pk-sha256 (fressian/bytes->hex (crypto/sha256 pk))
+               :recovery-source :webauthn-prf
+               :origin-scoping origin-scoping-disclosure
+               :trust-boundary trust-boundary-disclosure})))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Non-Extractable WebCrypto Key Specification & Browser Interop (Step 11B.1)
 ;;; ---------------------------------------------------------------------------
 
@@ -589,6 +693,22 @@
              (.catch (fn [err]
                        (cb {:error (str err)} nil))))
          (cb {:error "webauthn-navigator-credentials-unavailable" :assertion-options req-opts} nil)))))
+
+#?(:cljs
+   (defn get-prf-mldsa65-assertion!
+     "Executes navigator.credentials.get({publicKey: ...}) with deterministic Window 3
+      ML-DSA-65 PRF salt (`extensions.prf.eval.first`) and `userVerification: 'required'`.
+      Invokes `(cb err assertion-or-nil)`."
+     [opts cb]
+     (let [req-opts (build-prf-mldsa65-assertion-options opts)]
+       (if (and (exists? js/navigator) (.-credentials js/navigator))
+         (-> (.get (.-credentials js/navigator)
+                   (clj->js {:publicKey (dissoc req-opts :metadata)}))
+             (.then (fn [assertion]
+                      (cb nil assertion)))
+             (.catch (fn [err]
+                       (cb {:error (or (.-message err) (str err))} nil))))
+         (cb {:error "webauthn-navigator-credentials-unavailable"} nil)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Cold-Certifies-Hot DAC & Second-Key Redundancy (Step 11B)
