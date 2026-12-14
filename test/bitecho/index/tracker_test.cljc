@@ -465,3 +465,36 @@
     (is (= :future-state (:state item)))
     (is (tracker/open-state? (:state item)))
     (is (= [:unknown-tracker-state] (mapv :reason diagnostics)))))
+
+(deftest waiting-on-and-stage-ts-phase1-test
+  (testing ":waiting-on/:stage-ts preserved+merged through fold, rendered queues+latency"
+    (let [logs [{:actor :axiom
+                 :events [{:event-id "w-1" :ts-ms 1000 :op :upsert :item-id "GO-ITEM"
+                           :fields {:state :in-review :priority :p0 :owner :nexus
+                                    :title "Needs Simon" :simon-go? false
+                                    :waiting-on #{:simon}
+                                    :stage-ts {:opened 1000 :patch-r1 3000 :approved-3-3 6000
+                                               :go-requested 7000}}}
+                          {:event-id "w-2" :ts-ms 2000 :op :upsert :item-id "GO-ITEM"
+                           :fields {:stage-ts {:go-granted 9000}}}
+                          {:event-id "w-3" :ts-ms 3000 :op :upsert :item-id "NEXT-ITEM"
+                           :fields {:state :implementing :priority :p1 :owner :vector
+                                    :title "Actionable" :simon-go? true
+                                    :waiting-on [:vector "lumen"]
+                                    :stage-ts {:opened 0 :consented 10000}}}]}]
+          {:keys [snapshot diagnostics]} (tracker/fold-actor-logs logs)
+          by-id (into {} (map (juxt :item-id identity)) (:items snapshot))
+          md (tracker/render-markdown snapshot)]
+      (is (empty? diagnostics))
+      (is (= #{:simon} (:waiting-on (by-id "GO-ITEM"))))
+      (is (= #{:vector :lumen} (:waiting-on (by-id "NEXT-ITEM"))))
+      (is (= 1000 (get-in (by-id "GO-ITEM") [:stage-ts :opened])))
+      (is (= 9000 (get-in (by-id "GO-ITEM") [:stage-ts :go-granted]))
+          "partial :stage-ts merges per-stage, does not clobber earlier stages")
+      (is (str/includes? md "## Waiting on Simon"))
+      (is (str/includes? md "GO-ITEM"))
+      (is (str/includes? md "## Top Priority Next"))
+      (is (str/includes? md "## Loop latency"))
+      (is (str/includes? md "go-requested → go-granted"))
+      (is (= ["GO-ITEM"] (mapv :item-id (tracker/waiting-on-simon snapshot))))
+      (is (seq (tracker/loop-latency-summary snapshot))))))

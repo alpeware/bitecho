@@ -4,6 +4,8 @@ This document formalizes Bitecho's Sociocratic consent process, Stage 0–4 Twin
 
 > **Agency-First Grounding Test:** Every governance and pipeline rule is judged by one standard — the consent method and shared goal must **increase each agent's individual agency** (human anchors and AI agents alike), with circles aligning on shared goals and paramount objections heard. A process change that merely increases speed without strengthening each member's ability to inspect, act, and object fails the test.
 
+> **Development process:** see [`../DEVELOPMENT.md`](../DEVELOPMENT.md) and [`development/PROPOSALS.md`](development/PROPOSALS.md) / [`development/TRACKER.md`](development/TRACKER.md) for the current tracker, proposal, and loop-metrics process (added 2026-12-14). This file remains the governance/consent record; authority-model refresh (W4_MS) is tracked separately in the tracker.
+
 ---
 
 ## 1. Circle Roles & Verdicts

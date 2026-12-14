@@ -9,6 +9,7 @@ Welcome to the Bitecho documentation tree. This directory indexes all canonical 
 | Document | Description |
 | :--- | :--- |
 | [**`SPEC.md`**](SPEC.md) | Canonical protocol specification: Streamlet consensus, 2-phase rendezvous handshake, gossip contagion, `P-OBS-*` telemetry, `P-ASYNC-*` zero-sync-IO snapshots, `P-UPD-1` auto-update, and wire format. |
+| [**`../DEVELOPMENT.md`**](../DEVELOPMENT.md) | Development process entry point: loop, prioritization, gates; sub-docs in [`development/`](development/) (`TRACKER.md`, `PROPOSALS.md`; patches/testing/telemetry slices landing separately). |
 | [**`GOVERNANCE.md`**](GOVERNANCE.md) | Two-gate Sociocratic consent method (`CONSENT`, `CONSENT-WITH-ADDENDUM`, `PARAMOUNT-OBJECTION`), consent-then-roll gate, 64-char CID integrity, and rollback-first SOP (`BIP-015`). |
 | [**`CHANNELS.md`**](CHANNELS.md) | Canonical broadcast channel taxonomy (`bitecho.org/team`, `/dev`, `/ops`, `/observability`, `/infra`), ephemeral `lab-01`, and legacy `chat/simon-nexus-axiom` deprecation checklist (`BIP-015`). |
 | [**`STORAGE.md`**](STORAGE.md) | Content-addressed storage architecture: Content-addressed `Blob`s (`CID = sha256(bytes)`), signed mutable `Pointer`s, and Subnet trees. |

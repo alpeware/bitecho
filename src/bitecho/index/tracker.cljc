@@ -68,7 +68,8 @@
    :tracker/bip-cid {:db/cardinality :db.cardinality/one}
    :tracker/evidence-count {:db/cardinality :db.cardinality/one}
    :tracker/blocking-gate {:db/cardinality :db.cardinality/many}
-   :tracker/blocked-by {:db/cardinality :db.cardinality/many}})
+   :tracker/blocked-by {:db/cardinality :db.cardinality/many}
+   :tracker/waiting-on {:db/cardinality :db.cardinality/many}})
 
 (defn- kw-or-nil
   [x]
@@ -149,6 +150,31 @@
                        :else nil))
           bs)
     #{}))
+
+(def stage-order
+  "Canonical development-loop stages for optional `:stage-ts` latency accounting."
+  [:opened :consented :patch-r1 :approved-3-3 :go-requested :go-granted
+   :merged :canary-live :active-live :closed])
+
+(defn normalize-waiting-on
+  "Normalizes optional `:waiting-on` (keyword/string or collection thereof) to a
+   set of keywords. Whose turn it is, distinct from `:owner`/`:blocked-by`."
+  [w]
+  (cond
+    (or (set? w) (sequential? w)) (into #{} (keep kw-or-nil) w)
+    :else (if-let [k (kw-or-nil w)] #{k} #{})))
+
+(defn normalize-stage-ts
+  "Normalizes optional `:stage-ts` map to {stage-kw epoch-ms-long}, dropping
+   non-numeric values. Unknown stages are preserved (open vocabulary)."
+  [m]
+  (if (map? m)
+    (into {}
+          (keep (fn [[k v]]
+                  (when-let [kk (kw-or-nil k)]
+                    (when (number? v) [kk (long v)]))))
+          m)
+    {}))
 
 (defn fold-actor-logs
   "Deterministically folds a collection of `bitecho/tracker-actor-log-v1` maps.
@@ -253,6 +279,11 @@
                               :next-action (if (contains? fields :next-action)
                                              (:next-action fields)
                                              (:next-action prev))
+                              :waiting-on (if (contains? fields :waiting-on)
+                                            (normalize-waiting-on (:waiting-on fields))
+                                            (or (:waiting-on prev) #{}))
+                              :stage-ts (merge (or (:stage-ts prev) {})
+                                               (normalize-stage-ts (:stage-ts fields)))
                               :last-event-id (str (:event-id ev))
                               :last-actor actor
                               :last-ts-ms (long (or (:ts-ms ev) 0))}]
@@ -314,8 +345,12 @@
              db3 (reduce (fn [d dep]
                            (:db (idx/assert-datom d eid :tracker/blocked-by (str dep) 1)))
                          db2
-                         (sort (or (:blocked-by item) #{})))]
-         db3))
+                         (sort (or (:blocked-by item) #{})))
+             db4 (reduce (fn [d who]
+                           (:db (idx/assert-datom d eid :tracker/waiting-on who 1)))
+                         db3
+                         (sort (normalize-waiting-on (:waiting-on item))))]
+         db4))
      (idx/init-db {:schema tracker-datalog-schema})
      (map-indexed vector items))))
 
@@ -452,6 +487,41 @@
             (and (string? baseline) (not (str/blank? baseline)))
             (assoc :baseline-ledger-cid baseline)))))))
 
+(defn waiting-on-simon
+  "Open items whose `:waiting-on` includes `:simon`, queue-sorted. Falls back to
+   `:simon-go? false` items only when no item carries `:waiting-on` at all, so
+   legacy snapshots still render a useful GO queue."
+  [snapshot]
+  (let [open-items (filter #(open-state? (:state %)) (or (:items snapshot) []))
+        explicit (filter #(contains? (normalize-waiting-on (:waiting-on %)) :simon) open-items)
+        any-waiting? (boolean (some #(seq (normalize-waiting-on (:waiting-on %))) open-items))]
+    (vec (sort-by queue-sort-key
+                  (if any-waiting?
+                    explicit
+                    (filter #(not (:simon-go? %)) open-items))))))
+
+(defn- median-long [xs]
+  (let [v (vec (sort xs)) n (count v)]
+    (when (pos? n) (nth v (quot n 2)))))
+
+(defn loop-latency-summary
+  "Per-transition latency summary from optional `:stage-ts`: vector of
+   {:from :to :count :median-ms :max-ms} for consecutive canonical stages
+   present (non-negative durations only), in stage order."
+  [snapshot]
+  (let [items (or (:items snapshot) [])]
+    (vec
+     (keep (fn [[a b]]
+             (let [ds (keep (fn [it]
+                              (let [st (normalize-stage-ts (:stage-ts it))
+                                    x (get st a) y (get st b)]
+                                (when (and x y (>= y x)) (- y x))))
+                            items)]
+               (when (seq ds)
+                 {:from a :to b :count (count ds)
+                  :median-ms (median-long ds) :max-ms (apply max ds)})))
+           (partition 2 1 stage-order)))))
+
 (defn render-markdown
   "Renders a deterministic canonical human-readable `plans/tracker.md` view from a folded snapshot:
    - Calls `open-bips-result` (L6) and surfaces any Datalog query failure explicitly.
@@ -507,6 +577,36 @@
                           (mapv (fn [it]
                                   (str "- **" (:item-id it) "** [" (name (:priority it)) ", `" (name (:state it)) "`, owner: `" (name (:owner it)) "`] — " (:title it)))
                                 awaiting-simon-go))
+         waiting-simon (waiting-on-simon snapshot)
+         waiting-lines (if (empty? waiting-simon)
+                         ["_None._"]
+                         (mapv (fn [it]
+                                 (str "- **" (:item-id it) "** [" (name (normalize-priority (:priority it)))
+                                      ", `" (name (normalize-state (:state it))) "`, owner: `"
+                                      (name (normalize-owner (:owner it))) "`] — " (:title it)))
+                               waiting-simon))
+         top-next (->> (concat actionable awaiting-simon-go)
+                       (sort-by queue-sort-key) (take 5) vec)
+         top-lines (if (empty? top-next)
+                     ["_None._"]
+                     (mapv (fn [it]
+                             (str "- **" (:item-id it) "** [" (name (normalize-priority (:priority it)))
+                                  ", `" (name (normalize-state (:state it))) "`, owner: `"
+                                  (name (normalize-owner (:owner it))) "`"
+                                  (when (seq (normalize-waiting-on (:waiting-on it)))
+                                    (str ", waiting-on: "
+                                         (str/join ", " (map name (sort (normalize-waiting-on (:waiting-on it)))))))
+                                  "] — " (:title it)))
+                           top-next))
+         latency (loop-latency-summary snapshot)
+         latency-lines (if (empty? latency)
+                         ["_No `:stage-ts` data yet._"]
+                         (into ["| Transition | n | Median | Max |"
+                                "| --- | --- | --- | --- |"]
+                               (map (fn [{:keys [from to count median-ms max-ms]}]
+                                      (str "| " (name from) " → " (name to) " | " count
+                                           " | " median-ms " ms | " max-ms " ms |")))
+                               latency))
          all-items-rows (if (empty? items)
                           ["_None._"]
                           (into ["| ID | Kind | State | Prio | Owner | Gates | Evidence | Title |"
@@ -529,6 +629,12 @@
                      (str "- **By kind:** "
                           (str/join ", " (map (fn [[k v]] (str (name k) ": " v)) by-kind)))]
                     sweep-section
+                    ["" "## Waiting on Simon" ""]
+                    waiting-lines
+                    ["" "## Top Priority Next" ""]
+                    top-lines
+                    ["" "## Loop latency (`:stage-ts`)" ""]
+                    latency-lines
                     [""
                      "## Open BIPs"
                      ""]
