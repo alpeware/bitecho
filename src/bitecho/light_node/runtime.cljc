@@ -211,6 +211,77 @@
                             (not (contains? m "descriptor"))
                             (not (contains? m :descriptor)))}))
 
+(def ^:const default-mcp-wait-max-timeout-ms
+  "Default maximum wait budget (ms) for standalone MCP `wait` relay polling."
+  30000)
+
+(def ^:const default-mcp-wait-poll-interval-ms
+  "Default polling interval (ms) between relay polls during standalone MCP `wait`."
+  1000)
+
+(defn resolve-mcp-wait-budget-ms
+  "Pure helper clamping standalone MCP `wait` timeout to `[0, max-timeout-ms]`
+   so standalone MCP never hangs indefinitely without an attached daemon."
+  [cmd-map opts]
+  (let [max-ms (long (max 0 (or (:mcp-wait-max-timeout-ms opts) default-mcp-wait-max-timeout-ms)))
+        raw-ms (or (get cmd-map "timeout_ms")
+                   (get cmd-map "timeout-ms")
+                   (:timeout-ms cmd-map)
+                   (:timeout-ms opts)
+                   max-ms)
+        parsed (cond
+                 (number? raw-ms) (long raw-ms)
+                 (string? raw-ms) (try #?(:clj (Long/parseLong (str/trim raw-ms))
+                                          :cljs (let [n (js/parseInt (str/trim raw-ms) 10)]
+                                                  (if (js/isNaN n) max-ms n)))
+                                       (catch #?(:clj Throwable :cljs :default) _ max-ms))
+                 :else max-ms)]
+    (long (max 0 (min max-ms parsed)))))
+
+(defn plan-mcp-wait-poll
+  "Pure planner for bounded standalone MCP `wait` relay polling.
+   Given `{:verb :resp :remaining-ms :poll-interval-ms :has-poller? :peek?}`,
+   returns `{:continue? bool :delay-ms long :next-remaining-ms long}`."
+  [{:keys [verb resp remaining-ms poll-interval-ms has-poller? peek?]}]
+  (let [rem-ms (long (or remaining-ms 0))
+        interval (long (max 1 (or poll-interval-ms default-mcp-wait-poll-interval-ms)))
+        events (when (map? resp) (or (get resp "events") (:events resp)))
+        waiting? (and (map? resp)
+                      (true? (or (get resp "ok") (:ok resp)))
+                      (or (true? (or (get resp "park") (:park resp)))
+                          (true? (or (get resp "timeout") (:timeout resp)))))
+        continue? (boolean (and (= "wait" (str (or verb "")))
+                                waiting?
+                                (empty? events)
+                                has-poller?
+                                (not peek?)
+                                (pos? rem-ms)))]
+    (if continue?
+      (let [delay-ms (long (min interval rem-ms))]
+        {:continue? true
+         :delay-ms delay-ms
+         :next-remaining-ms (long (- rem-ms delay-ms))})
+      {:continue? false
+       :delay-ms 0
+       :next-remaining-ms (long (max 0 rem-ms))})))
+
+(defn compute-mcp-poll-subnets
+  "Pure helper returning the sorted, deduplicated vector of subnet IDs to poll
+   for a standalone MCP command: `effective-subscribed-subnets` union any
+   explicit `subnet_id` on `cmd-map`."
+  [state cmd-map]
+  (let [base (set (or (light-core/effective-subscribed-subnets state) []))
+        explicit (when (map? cmd-map)
+                   (or (get cmd-map "subnet_id")
+                       (get cmd-map "subnet-id")
+                       (:subnet-id cmd-map)
+                       (get cmd-map "subnet")
+                       (:subnet cmd-map)))
+        merged (cond-> base
+                 (and (some? explicit) (not (str/blank? (str explicit))))
+                 (conj (str/trim (str explicit))))]
+    (vec (sort merged))))
+
 ;; =============================================================================
 ;; 3. P2P Candidate Filtering, mDNS Query Planning & Envelope Routing (`dial-p2p-peer!` + `route-net-envelope!`)
 ;; =============================================================================

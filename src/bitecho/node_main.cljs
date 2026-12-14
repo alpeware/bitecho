@@ -7164,6 +7164,11 @@
                                                  (if-let [rurl (first urls)]
                                                    (hydrate-pointer-readthrough-async! sa verb m rurl (fn [_] (on-done @sa)))
                                                    (on-done @sa)))
+                 :poll-relay-once! poll-and-ingest-relay-once!
+                 :delay! (fn [ms f] (js/setTimeout f ms))
+                 :on-diagnose! (fn [d]
+                                 (.write (.-stderr js/process)
+                                         (str (write-json-str d) "\n")))
                  :submit-relay-envelopes-async! submit-envs!}]
          (on-ready {:state-dir state-dir
                     :identity identity

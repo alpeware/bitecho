@@ -4540,6 +4540,9 @@
                               :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
                               :sync-account! (fn [sa bs pk sk sopts cb] (cb (maybe-sync-account-state! sa bs pk sk sopts)))
                               :hydrate-pointer-readthrough! (fn [sa verb m urls cb] (cb (hydrate-pointer-readthrough! sa verb m urls)))
+                              :poll-relay-once! (fn [rurl id sa sf o on-done] (on-done (poll-and-ingest-relay-once! rurl id sa sf o)))
+                              :delay! (fn [ms f] (Thread/sleep (long ms)) (f))
+                              :on-diagnose! (fn [d] (binding [*out* *err*] (println (json/write-str d))))
                               :submit-relay-envelopes-async! submit-envs!}
                              #(deliver p %))
                             @p))]

@@ -112,7 +112,11 @@
                                  "peek" {"type" "boolean"
                                          "description" "If true, inspects queued events without advancing cursor."}
                                  "session_id" {"type" "string"
-                                               "description" "Optional session ID filter."}}}}
+                                               "description" "Optional session ID filter."}
+                                 "subnet_id" {"type" "string"
+                                              "description" "Optional subnet ID filter for broadcast events."}
+                                 "until_event" {"type" "string"
+                                                "description" "Optional event type filter (e.g. broadcast-received, message-received)."}}}}
    {"name" "bitecho_storage"
     "description" "Read, write, or list E2EE private storage slots or on-network immutable Blobs and signed Pointers (artifacts)."
     "inputSchema" {"type" "object"
@@ -389,7 +393,9 @@
                              "cursor" (get args "cursor")
                              "peek" (get args "peek")
                              "block" (get args "block")
-                             "session_id" (get args "session_id"))
+                             "session_id" (get args "session_id")
+                             "subnet_id" (get args "subnet_id")
+                             "until_event" (get args "until_event"))
 
               "bitecho_storage"
               (let [op (str/lower-case (str (or (get args "op")

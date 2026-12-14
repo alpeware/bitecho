@@ -14,6 +14,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
+            [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -164,3 +165,214 @@
                                {:ok? true})]
         (is (= 1 (:read-calls out-art)))
         (is (true? (get-in out-art [:resp "ok"])))))))
+
+(defspec ^{:doc "Pure standalone MCP wait-poll planner always terminates monotonically and clamps timeouts."}
+  prop-plan-mcp-wait-poll-invariants 100
+  (prop/for-all
+   [verb (gen/elements ["wait" "inbox" "status" "broadcast"])
+    wait-key (gen/elements [nil "park" "timeout"])
+    has-events gen/boolean
+    has-poller gen/boolean
+    peek-flag gen/boolean
+    remaining-ms (gen/choose -500 60000)
+    interval-ms (gen/choose 1 5000)]
+   (let [resp (cond-> {"ok" true "events" (if has-events [{"event" "broadcast-received"}] [])}
+                wait-key (assoc wait-key true))
+         plan (light-rt/plan-mcp-wait-poll
+               {:verb verb
+                :resp resp
+                :remaining-ms remaining-ms
+                :poll-interval-ms interval-ms
+                :has-poller? has-poller
+                :peek? peek-flag})
+         should-continue? (and (= verb "wait")
+                               (some? wait-key)
+                               (not has-events)
+                               has-poller
+                               (not peek-flag)
+                               (pos? remaining-ms))]
+     (and (= should-continue? (:continue? plan))
+          (if (:continue? plan)
+            (and (pos? (:delay-ms plan))
+                 (<= (:delay-ms plan) (min interval-ms remaining-ms))
+                 (= (:next-remaining-ms plan) (- remaining-ms (:delay-ms plan)))
+                 (< (:next-remaining-ms plan) remaining-ms))
+            (= 0 (:delay-ms plan)))))))
+
+(defspec ^{:doc "Pure MCP poll-subnet merger always includes subscribed subnets plus any explicit cmd subnet_id."}
+  prop-compute-mcp-poll-subnets-invariants 50
+  (prop/for-all
+   [subs (gen/vector (gen/elements ["devnet.bitecho.org" "bitecho.org/welcome-01" "chat/simon-nexus-axiom"]) 0 4)
+    explicit (gen/one-of [(gen/return nil) (gen/return "") (gen/elements ["bitecho.org/welcome-01" "bitecho.org/dev"])])]
+   (let [state {:subscribed-subnets (set subs) :subnet-id (first subs)}
+         cmd (cond-> {"cmd" "inbox"} explicit (assoc "subnet_id" explicit))
+         merged (light-rt/compute-mcp-poll-subnets state cmd)]
+     (and (vector? merged)
+          (= merged (vec (distinct (sort merged))))
+          (every? #(contains? (set merged) %) subs)
+          (if (and explicit (not (str/blank? explicit)))
+            (contains? (set merged) explicit)
+            true)))))
+
+(deftest bitecho-wait-schema-and-translator-support-subnet-and-until-event-test
+  (testing "bitecho_wait exposes optional subnet_id and until_event for targeted MCP waiting"
+    (let [t-wait (find-tool "bitecho_wait")
+          props (get-in t-wait ["inputSchema" "properties"])
+          res (mcp/tool-call->cmd-map "bitecho_wait"
+                                      {"subnet_id" "bitecho.org/welcome-01"
+                                       "until_event" "broadcast-received"
+                                       "timeout_ms" 5000})]
+      (is (contains? props "subnet_id"))
+      (is (contains? props "until_event"))
+      (is (true? (:ok? res)))
+      (is (= "wait" (get-in res [:cmd-map "cmd"])))
+      (is (= "bitecho.org/welcome-01" (get-in res [:cmd-map "subnet_id"])))
+      (is (= "broadcast-received" (get-in res [:cmd-map "until_event"]))))))
+
+(deftest standalone-mcp-inbound-relay-polling-test
+  (testing "Standalone execute-mcp-command-async! polls relay on inbox/wait, preserves peek semantics, forwards poll auto-envs, and loops boundedly on wait"
+    (let [n (make-node "standalone-mcp-poll-node" {:balance 1000})
+          ident {:pubkey (:pubkey n) :privkey-bytes (:privkey n)}
+          make-bcast-ev (fn [seq-n text]
+                          {:event "broadcast-received"
+                           :event-id seq-n
+                           :seq seq-n
+                           :subnet-id "bitecho.org/welcome-01"
+                           :msg-id (str "msg-" seq-n)
+                           :text text})]
+      ;; 1. Standalone `inbox` polls relay before reading and returns newly ingested broadcast + forwards auto-envs
+      (let [state-box (atom (:state n))
+            poll-calls (atom [])
+            submit-calls (atom [])
+            save-calls (atom 0)
+            res-box (promise)
+            io {:try-delegate-to-daemon! (fn [_ _ _ cb] (cb nil))
+                :enrich-artifact-cmd-map (fn [_ m] m)
+                :save-state-async! (fn [_ _] (swap! save-calls inc))
+                :poll-relay-once! (fn [rurl _id sa _sf popts cb]
+                                    (swap! poll-calls conj {:relay-url rurl :opts popts})
+                                    (swap! sa update :broadcast-inbox conj
+                                           {:from "greeter" :subnet-id "bitecho.org/welcome-01"
+                                            :seq 40 :msg-id "welcome-40" :text "Welcome to Bitecho!"})
+                                    (cb [(byte-array [1 2 3])]))
+                :submit-relay-envelopes-async! (fn [rurl envs cb]
+                                                 (swap! submit-calls conj {:relay-url rurl :count (count envs)})
+                                                 (cb {:ok? true}))}]
+        (ln-shared/execute-mcp-command-async!
+         "/tmp/mcp-poll-test" state-box ident
+         (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
+         {"cmd" "inbox" "subnet_id" "bitecho.org/welcome-01"} {} io #(deliver res-box %))
+        (let [resp @res-box]
+          (is (= 1 (count @poll-calls)))
+          (is (false? (boolean (:peek? (:opts (first @poll-calls))))))
+          (is (contains? (set (:subnets (:opts (first @poll-calls)))) "bitecho.org/welcome-01"))
+          (is (true? (get resp "ok")))
+          (is (= 1 (count (get resp "broadcasts"))))
+          (is (= "Welcome to Bitecho!" (:text (first (get resp "broadcasts")))))
+          (is (= 1 (count @submit-calls)))
+          (is (= 1 (:count (first @submit-calls))))
+          (is (pos? @save-calls))))
+
+      ;; 2. Standalone `inbox` with `peek: true` passes `:peek? true`, does not drain inbox, does not save state
+      (let [state-box (atom (:state n))
+            poll-opts-seen (atom nil)
+            save-calls (atom 0)
+            res-box (promise)
+            io {:try-delegate-to-daemon! (fn [_ _ _ cb] (cb nil))
+                :enrich-artifact-cmd-map (fn [_ m] m)
+                :save-state-async! (fn [_ _] (swap! save-calls inc))
+                :poll-relay-once! (fn [_rurl _id sa _sf popts cb]
+                                    (reset! poll-opts-seen popts)
+                                    (swap! sa update :broadcast-inbox conj
+                                           {:from "greeter" :subnet-id "bitecho.org/welcome-01"
+                                            :seq 41 :msg-id "welcome-41" :text "Peek reply"})
+                                    (cb []))}]
+        (ln-shared/execute-mcp-command-async!
+         "/tmp/mcp-poll-test" state-box ident
+         (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
+         {"cmd" "inbox" "subnet_id" "bitecho.org/welcome-01" "peek" true} {} io #(deliver res-box %))
+        (let [resp @res-box]
+          (is (true? (:peek? @poll-opts-seen)))
+          (is (= 1 (count (get resp "broadcasts"))))
+          (is (= 1 (count (:broadcast-inbox @state-box))))
+          (is (= 0 @save-calls))))
+
+      ;; 3. Standalone `inbox` with `:no-poll? true` skips relay polling
+      (let [state-box (atom (:state n))
+            poll-calls (atom 0)
+            res-box (promise)
+            io {:try-delegate-to-daemon! (fn [_ _ _ cb] (cb nil))
+                :enrich-artifact-cmd-map (fn [_ m] m)
+                :save-state-async! (fn [_ _] nil)
+                :poll-relay-once! (fn [_ _ _ _ _ cb] (swap! poll-calls inc) (cb []))}]
+        (ln-shared/execute-mcp-command-async!
+         "/tmp/mcp-poll-test" state-box ident
+         (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
+         {"cmd" "inbox"} {:no-poll? true} io #(deliver res-box %))
+        (is (= 0 @poll-calls))
+        (is (true? (get @res-box "ok"))))
+
+      ;; 4. Standalone `wait` polls boundedly until an inbound event arrives on the 3rd poll
+      (let [state-box (atom (:state n))
+            poll-calls (atom 0)
+            delays (atom [])
+            res-box (promise)
+            io {:try-delegate-to-daemon! (fn [_ _ _ cb] (cb nil))
+                :enrich-artifact-cmd-map (fn [_ m] m)
+                :save-state-async! (fn [_ _] nil)
+                :delay! (fn [ms f] (swap! delays conj ms) (f))
+                :poll-relay-once! (fn [_ _ sa _ _ cb]
+                                    (let [k (swap! poll-calls inc)]
+                                      (when (= k 3)
+                                        (swap! sa update :event-queue conj (make-bcast-ev 99 "Arrived on poll 3")))
+                                      (cb [])))}]
+        (ln-shared/execute-mcp-command-async!
+         "/tmp/mcp-poll-test" state-box ident
+         (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
+         {"cmd" "wait" "timeout_ms" 5000 "subnet_id" "bitecho.org/welcome-01"}
+         {:mcp-wait-poll-interval-ms 500} io #(deliver res-box %))
+        (let [resp @res-box]
+          (is (= 3 @poll-calls))
+          (is (= [500 500] @delays))
+          (is (true? (get resp "ok")))
+          (is (= 1 (count (get resp "events"))))
+          (is (= "Arrived on poll 3" (:text (first (get resp "events")))))))
+
+      ;; 5. Standalone `wait` terminates cleanly when timeout_ms elapses with no events
+      (let [state-box (atom (:state n))
+            poll-calls (atom 0)
+            delays (atom [])
+            res-box (promise)
+            io {:try-delegate-to-daemon! (fn [_ _ _ cb] (cb nil))
+                :enrich-artifact-cmd-map (fn [_ m] m)
+                :save-state-async! (fn [_ _] nil)
+                :delay! (fn [ms f] (swap! delays conj ms) (f))
+                :poll-relay-once! (fn [_ _ _ _ _ cb] (swap! poll-calls inc) (cb []))}]
+        (ln-shared/execute-mcp-command-async!
+         "/tmp/mcp-poll-test" state-box ident
+         (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
+         {"cmd" "wait" "timeout_ms" 1200}
+         {:mcp-wait-poll-interval-ms 500} io #(deliver res-box %))
+        (let [resp @res-box]
+          (is (= 4 @poll-calls))
+          (is (= [500 500 200] @delays))
+          (is (true? (get resp "ok")))
+          (is (true? (get resp "park")))
+          (is (empty? (get resp "events")))))
+
+      ;; 6. Zero silent failures: poll exception emits diagnose callback and still returns local inbox
+      (let [state-box (atom (:state n))
+            diags (atom [])
+            res-box (promise)
+            io {:try-delegate-to-daemon! (fn [_ _ _ cb] (cb nil))
+                :enrich-artifact-cmd-map (fn [_ m] m)
+                :save-state-async! (fn [_ _] nil)
+                :on-diagnose! (fn [d] (swap! diags conj d))
+                :poll-relay-once! (fn [_ _ _ _ _ _cb] (throw (ex-info "relay-timeout" {:code 504})))}]
+        (ln-shared/execute-mcp-command-async!
+         "/tmp/mcp-poll-test" state-box ident
+         (:bootstrap n) "https://ns1.bitecho.org/relay/v1"
+         {"cmd" "inbox"} {} io #(deliver res-box %))
+        (is (= 1 (count @diags)))
+        (is (= "mcp-standalone-poll-failed" (:reason (first @diags))))
+        (is (true? (get @res-box "ok")))))))

@@ -2193,8 +2193,9 @@
   "Shared cross-platform MCP tool execution orchestrator for `--mcp` mode.
    1. Tries daemon delegation via `:try-delegate-to-daemon!` first so attached daemons stay authoritative.
    2. In standalone mode, syncs chain-state before balance/vault/escrow mutations (and explicit `sync`),
-      runs cold artifact pointer read-through when needed, and awaits real HTTP relay submission
-      fail-closed (rolling back optimistic local mutations on relay error)."
+      polls the HTTP relay for inbound messages/broadcasts on poll verbs (`inbox`, `wait`, etc.)
+      with bounded poll-wait looping for `wait`, runs cold artifact pointer read-through when needed,
+      and awaits real HTTP relay submission fail-closed (rolling back optimistic local mutations on relay error)."
   [state-dir state-atom identity bootstrap effective-relay-url raw-cmd-map opts io on-done]
   (let [delegate-fn (or (:try-delegate-to-daemon! io) (:try-delegate! io))
         finish! (fn [resp] (when on-done (on-done resp)))]
@@ -2223,25 +2224,36 @@
                            art-relay-urls (vec (remove str/blank? [art-relay]))
                            readthrough? (and (:hydrate-pointer-readthrough! io)
                                              (contains? mcp-readthrough-verbs eff-domain-verb))
-                           run-handle!
-                           (fn [_hydrated-state]
-                             (let [prev-state @state-atom
-                                   res (light-core/handle-command
-                                        prev-state enriched (:privkey-bytes identity)
-                                        (identity->pqc-cmd-opts identity))
-                                   _ (when (:state res) (reset! state-atom (:state res)))
-                                   _ (when (and state-file (seq (:cache-effects res)) (:execute-cache-effects! io))
-                                       ((:execute-cache-effects! io) state-file (:cache-effects res) state-atom))
-                                   out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
-                                                   (mw eff-domain-verb enriched (:response res) state-atom)
-                                                   {:applied? false})
-                                   res1 (if (:applied? out-write-res)
-                                          (assoc res :response (:response out-write-res) :state @state-atom)
-                                          res)
-                                   envs (vec (or (:net-envelopes res1) []))
+                           peek? (boolean (or (:peek? opts) (get enriched "peek") (:peek enriched)))
+                           poll-fn (:poll-relay-once! io)
+                           poll-wanted? (boolean (and (:poll-verb? cls) poll-fn))
+                           safe-poll-once!
+                           (fn [on-polled]
+                             (if-not poll-wanted?
+                               (on-polled [])
+                               (let [poll-opts (assoc (or opts {})
+                                                      :peek? peek?
+                                                      :subnets (light-rt/compute-mcp-poll-subnets @state-atom enriched)
+                                                      :relay-url effective-relay-url)]
+                                 (try
+                                   (poll-fn effective-relay-url identity state-atom state-file poll-opts
+                                            (fn [auto-envs]
+                                              (on-polled (vec (or auto-envs [])))))
+                                   (catch #?(:clj Throwable :cljs :default) e
+                                     (when-let [diag-fn (:on-diagnose! io)]
+                                       (try (diag-fn {:event "diagnose"
+                                                      :reason "mcp-standalone-poll-failed"
+                                                      :verb (str (or verb ""))
+                                                      :error (str (or #?(:clj (.getMessage e) :cljs (.-message e)) e))})
+                                            (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                     (on-polled []))))))
+                           finalize-handle!
+                           (fn [prev-state res1 accumulated-poll-envs]
+                             (let [envs (into (vec (or accumulated-poll-envs []))
+                                              (or (:net-envelopes res1) []))
                                    save-if-needed! (fn [st]
                                                      (when (and state-file
-                                                                (not (get enriched "peek"))
+                                                                (not peek?)
                                                                 (:save-state-async! io))
                                                        (try ((:save-state-async! io) state-file st)
                                                             (catch #?(:clj Throwable :cljs :default) _ nil))))]
@@ -2276,10 +2288,55 @@
                                                                          "relay-send-failed"))})))))))
                                    (do
                                      (save-if-needed! @state-atom)
-                                     (finish! (:response res1)))))))]
-                       (if readthrough?
-                         ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb enriched art-relay-urls run-handle!)
-                         (run-handle! @state-atom)))))]
+                                     (finish! (:response res1)))))))
+                           exec-once!
+                           (fn []
+                             (let [prev-state @state-atom
+                                   res (light-core/handle-command
+                                        prev-state enriched (:privkey-bytes identity)
+                                        (identity->pqc-cmd-opts identity))
+                                   _ (when (:state res) (reset! state-atom (:state res)))
+                                   _ (when (and state-file (seq (:cache-effects res)) (:execute-cache-effects! io))
+                                       ((:execute-cache-effects! io) state-file (:cache-effects res) state-atom))
+                                   out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
+                                                   (mw eff-domain-verb enriched (:response res) state-atom)
+                                                   {:applied? false})
+                                   res1 (if (:applied? out-write-res)
+                                          (assoc res :response (:response out-write-res) :state @state-atom)
+                                          res)]
+                               {:prev-state prev-state :res1 res1}))
+                           run-handle-with-poll!
+                           (fn [initial-poll-envs]
+                             (let [wait-interval-ms (or (:mcp-wait-poll-interval-ms opts)
+                                                        light-rt/default-mcp-wait-poll-interval-ms)
+                                   delay-fn (:delay! io)
+                                   has-wait-poller? (boolean (and poll-wanted? delay-fn))]
+                               (letfn [(step! [rem-ms acc-envs]
+                                         (let [{:keys [prev-state res1]} (exec-once!)
+                                               plan (light-rt/plan-mcp-wait-poll
+                                                     {:verb verb
+                                                      :resp (:response res1)
+                                                      :remaining-ms rem-ms
+                                                      :poll-interval-ms wait-interval-ms
+                                                      :has-poller? has-wait-poller?
+                                                      :peek? peek?})]
+                                           (if (:continue? plan)
+                                             (delay-fn (:delay-ms plan)
+                                                       (fn []
+                                                         (safe-poll-once!
+                                                          (fn [more-envs]
+                                                            (step! (:next-remaining-ms plan)
+                                                                   (into acc-envs more-envs))))))
+                                             (finalize-handle! prev-state res1 acc-envs))))]
+                                 (step! (light-rt/resolve-mcp-wait-budget-ms enriched opts)
+                                        (vec (or initial-poll-envs []))))))]
+                       (safe-poll-once!
+                        (fn [initial-poll-envs]
+                          (if readthrough?
+                            ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb enriched art-relay-urls
+                                                                (fn [_hydrated-state]
+                                                                  (run-handle-with-poll! initial-poll-envs)))
+                            (run-handle-with-poll! initial-poll-envs)))))))]
              (if sync-needed?
                ((:sync-account! io)
                 state-atom bootstrap (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity)
