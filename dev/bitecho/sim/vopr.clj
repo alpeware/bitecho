@@ -679,7 +679,7 @@
                 node (get-in w [:nodes nid])
                 ctx (or (:ctx evt)
                         {:now-ms (quot (:t-ns w) 1000000)
-                         :path-acl [{:pattern (:pointer/path ptr) :principal {:type :allowlist}}]
+                         :path-acl [{:pattern (:pointer/path ptr) :principal {:type :allowlist :signers #{(:pointer/authority ptr)}}}]
                          :trust-anchors #{(:pointer/authority ptr)}})
                 res (data/apply-pointer node ptr ctx)
                 node' (:state res)
@@ -1646,9 +1646,10 @@
                                   :gate/admission :allowlist
                                   :gate/trust-anchors #{a1 a2}
                                   :gate/governance {:governance/type :quorum
+                                                    :signers #{a1 a2}
                                                     :threshold 1}}
                     :subnet/path-acl [{:pattern "subnet/policy" :principal {:type :governance}}
-                                      {:pattern "head/<pubkey>/*" :principal {:type :self-path-owner}}]
+                                      {:pattern "infra/*" :principal {:type :leader}}]
                     :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
                     :subnet/replication {:replication/pointers :leader-election :replication/blobs :eager-push}}
           gen-cid (subnet/policy-cid base-pol)
@@ -1671,7 +1672,8 @@
           a2-ptr (data/sign-pointer (:private kp-a2)
                                     {:pointer/authority a2
                                      :pointer/subnet "infra-10"
-                                     :pointer/path (str "head/" a2 "/status")
+                                     :pointer/path "infra/status"
+                                     :pointer/leader-term 1
                                      :pointer/seq 1
                                      :pointer/target (:blob/cid a2-blob)
                                      :pointer/proof {:proof/type :self}})
@@ -2674,8 +2676,8 @@
 
         scenario-1-valid? (and lock-ok?
                                (= :released escrow-status)
-                               (= 896 author-bal)
-                               (= 99 oracle-bal)
+                               (= 895 author-bal)
+                               (= 100 oracle-bal)
                                (= 5 settled-take)
                                (= 1000 (+ author-bal oracle-bal settled-take)))
 
