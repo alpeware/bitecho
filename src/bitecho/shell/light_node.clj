@@ -766,9 +766,12 @@
          st)))))
 
 (defn hydrate-pointer-readthrough!
-  "D2 (JVM): Fail-closed HTTP pointer-layer read-through on local cache miss for
-   `verify-subnet-anchor` and `capability-resolve`. Uses pure `light-core/plan-pointer-readthrough`
-   and `light-core/hydrate-fetched-pointer-and-blob`, counting any failures in `:diagnostics` (Rule 5)."
+  "D2 / FOLLOWUP-MATRIX-V3-07 (JVM): Fail-closed HTTP pointer-layer read-through on local
+   cache miss for `verify-subnet-anchor`, `capability-resolve`, `capability-list`,
+   `artifact-list`, and `artifact-get --cid`. Mirrors Node.js `hydrate-pointer-readthrough-async!`
+   using pure `light-core/plan-pointer-readthrough`, `light-core/plan-capability-list-readthrough-entries`,
+   `light-core/matching-capability-entry?`, and `light-core/hydrate-fetched-pointer-and-blob`,
+   counting all failures in `:diagnostics` (Rule 5)."
   [state-atom eff-verb cmd-map relay-urls]
   (let [plan (light-core/plan-pointer-readthrough @state-atom eff-verb cmd-map)
         urls (vec (remove #(or (nil? %) (str/blank? (str %))) relay-urls))]
@@ -776,12 +779,90 @@
       @state-atom
       (let [kind (:kind plan)
             sub (:subnet plan)
-            path (:path plan)]
+            primary-path (:path plan)
+            fallback-path (:fallback-path plan)]
         (or (some (fn [u]
                     (let [base (or (relay/normalize-relay-base-url u)
                                    (str/replace (str/trim (str u)) #"/+$" ""))]
                       (try
                         (cond
+                          (or (= :capability-list kind) (= :capability-resolve kind))
+                          (let [subs (vec (distinct (remove str/blank? (or (:subnets plan) (when sub [(str sub)]) []))))
+                                prefixes (vec (distinct (remove str/blank? (or (:prefixes plan) (when-let [p (:prefix plan)] [p]) ["capability/"]))))
+                                queries (vec (for [s subs p prefixes] [s p]))
+                                cap-id (:capability-id plan)
+                                req-provider (:provider plan)
+                                any-list-ok? (atom false)]
+                            (doseq [[q-sub q-prefix] queries]
+                              (let [list-url (str base "/artifact/v1/list?subnet="
+                                                  (java.net.URLEncoder/encode (str q-sub) "UTF-8")
+                                                  "&prefix="
+                                                  (java.net.URLEncoder/encode (str q-prefix) "UTF-8"))
+                                    resp (try
+                                           (let [req (-> (HttpRequest/newBuilder (URI/create list-url))
+                                                         (.timeout (Duration/ofMillis 10000))
+                                                         (.GET)
+                                                         (.build))]
+                                             (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString)))
+                                           (catch Exception _ nil))
+                                    body (when (and resp (= 200 (.statusCode resp))) (.body resp))
+                                    parsed (when (and (string? body) (not (str/blank? body)))
+                                             (or (try (json/read-str body) (catch Exception _ nil))
+                                                 (try (edn/read-string body) (catch Exception _ nil))))]
+                                (if-not (or (map? parsed) (sequential? parsed))
+                                  (swap! state-atom update-in [:diagnostics :remote-capability-list-failed] (fnil inc 0))
+                                  (let [_ (reset! any-list-ok? true)
+                                        raw-entries (or (when (map? parsed)
+                                                          (or (get parsed "pointers") (:pointers parsed)
+                                                              (get parsed "entries") (:entries parsed)))
+                                                        (when (sequential? parsed) parsed)
+                                                        [])
+                                        planned (light-core/plan-capability-list-readthrough-entries @state-atom q-sub raw-entries)
+                                        _ (reset! state-atom (:state planned))
+                                        entries (:entries planned)]
+                                    (doseq [e entries]
+                                      (let [raw-ptr (or (get e "pointer") (:pointer e) e)
+                                            norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                            p-path (when norm-ptr (:pointer/path norm-ptr))
+                                            cid (when norm-ptr (:pointer/target norm-ptr))
+                                            matches? (and cid p-path
+                                                          (or (= :capability-list kind)
+                                                              (light-core/matching-capability-entry? norm-ptr cap-id req-provider)))]
+                                        (when matches?
+                                          (let [cached-ptr (get-in @state-atom [:capabilities [q-sub p-path]])
+                                                cached-blob (get-in @state-atom [:capability-blobs cid])]
+                                            (cond
+                                              (and cached-ptr cached-blob)
+                                              nil
+
+                                              (and cached-blob (bytes? (:blob/bytes cached-blob)))
+                                              (let [hyd (light-core/hydrate-fetched-pointer-and-blob
+                                                         @state-atom :capability q-sub p-path raw-ptr (:blob/bytes cached-blob))]
+                                                (if (:ok? hyd)
+                                                  (reset! state-atom (:state hyd))
+                                                  (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                                                    (swap! state-atom update-in [:diagnostics reason] (fnil inc 0)))))
+
+                                              :else
+                                              (let [b-resp (try
+                                                             (let [b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob/" cid)))
+                                                                             (.timeout (Duration/ofMillis 15000))
+                                                                             (.GET)
+                                                                             (.build))]
+                                                               (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofByteArray)))
+                                                             (catch Exception _ nil))]
+                                                (if-not (and b-resp (= 200 (.statusCode b-resp)))
+                                                  (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
+                                                  (let [^bytes bs (.body b-resp)
+                                                        hyd (light-core/hydrate-fetched-pointer-and-blob
+                                                             @state-atom :capability q-sub p-path raw-ptr bs)]
+                                                    (if (:ok? hyd)
+                                                      (reset! state-atom (:state hyd))
+                                                      (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                                                        (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))))))))))))))))
+                            (when @any-list-ok?
+                              @state-atom))
+
                           (= :artifact-list kind)
                           (let [prefix (str (or (:prefix plan) ""))
                                 list-url (str base "/artifact/v1/list?subnet="
@@ -823,42 +904,48 @@
                                     nil)))))
 
                           :else
-                          (let [ptr-url (str base "/artifact/v1/pointer?subnet="
-                                             (java.net.URLEncoder/encode (str sub) "UTF-8")
-                                             "&path="
-                                             (java.net.URLEncoder/encode (str path) "UTF-8"))
-                                req (-> (HttpRequest/newBuilder (URI/create ptr-url))
-                                        (.timeout (Duration/ofMillis 10000))
-                                        (.GET)
-                                        (.build))
-                                resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString))]
-                            (when (= 200 (.statusCode resp))
-                              (let [body (.body resp)
-                                    parsed (or (try (edn/read-string body) (catch Exception _ nil))
-                                               (try (json/read-str body) (catch Exception _ nil)))
-                                    raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
-                                    norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-                                    cid (when norm-ptr (:pointer/target norm-ptr))]
-                                (if-not (and cid (string? cid) (not (str/blank? cid)))
-                                  (do
-                                    (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
-                                    nil)
-                                  (let [b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob/" cid)))
-                                                  (.timeout (Duration/ofMillis 15000))
+                          (letfn [(fetch-pointer-path! [target-path try-fallback?]
+                                    (let [ptr-url (str base "/artifact/v1/pointer?subnet="
+                                                       (java.net.URLEncoder/encode (str sub) "UTF-8")
+                                                       "&path="
+                                                       (java.net.URLEncoder/encode (str target-path) "UTF-8"))
+                                          req (-> (HttpRequest/newBuilder (URI/create ptr-url))
+                                                  (.timeout (Duration/ofMillis 10000))
                                                   (.GET)
                                                   (.build))
-                                        b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofByteArray))]
-                                    (when (= 200 (.statusCode b-resp))
-                                      (let [^bytes bs (.body b-resp)
-                                            hyd (light-core/hydrate-fetched-pointer-and-blob
-                                                 @state-atom kind sub path raw-ptr bs)]
-                                        (if (:ok? hyd)
-                                          (do
-                                            (reset! state-atom (:state hyd))
-                                            @state-atom)
-                                          (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
-                                            (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
-                                            nil))))))))))
+                                          resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString))]
+                                      (if-not (= 200 (.statusCode resp))
+                                        (when (and try-fallback? (string? fallback-path) (not (str/blank? fallback-path)))
+                                          (fetch-pointer-path! fallback-path false))
+                                        (let [body (.body resp)
+                                              parsed (or (try (edn/read-string body) (catch Exception _ nil))
+                                                         (try (json/read-str body) (catch Exception _ nil)))
+                                              raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                                              norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                              cid (when norm-ptr (:pointer/target norm-ptr))]
+                                          (if-not (and cid (string? cid) (not (str/blank? cid)))
+                                            (if (and try-fallback? (string? fallback-path) (not (str/blank? fallback-path)))
+                                              (fetch-pointer-path! fallback-path false)
+                                              (do
+                                                (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+                                                nil))
+                                            (let [b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob/" cid)))
+                                                            (.timeout (Duration/ofMillis 15000))
+                                                            (.GET)
+                                                            (.build))
+                                                  b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofByteArray))]
+                                              (when (= 200 (.statusCode b-resp))
+                                                (let [^bytes bs (.body b-resp)
+                                                      hyd (light-core/hydrate-fetched-pointer-and-blob
+                                                           @state-atom kind sub target-path raw-ptr bs)]
+                                                  (if (:ok? hyd)
+                                                    (do
+                                                      (reset! state-atom (:state hyd))
+                                                      @state-atom)
+                                                    (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                                                      (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
+                                                      nil))))))))))]
+                            (fetch-pointer-path! primary-path true)))
                         (catch Exception _ nil))))
                   urls)
             @state-atom)))))

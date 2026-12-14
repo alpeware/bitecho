@@ -7,15 +7,19 @@
      and hydrate `capability/<pk>/<cap-id>` (such as `:network/transport` on `bitecho.org/infra`)
      as well as `subnet/<sid>/capability/<pk>/<cap-id>`, search subscribed subnets when omitted,
      avoid guessing self-pubkey when `--authority` is omitted, and keep `:read-index` synchronized."
-  (:require [bitecho.core.storage :as storage]
+  (:require [bitecho.core.data :as data]
+            [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as ln]
+            [bitecho.shell.light-node :as jvm-ln]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop])
+  (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
+           [java.net InetSocketAddress URLDecoder]))
 
 (defn- make-node
   [seed & [{:keys [subnet-id subscribed-subnets balance]
@@ -207,3 +211,144 @@
       (is (= :remote-blob-cid-mismatch (get-in bad-hyd [:diagnose :reason])))
       (is (empty? (get-in (:state bad-hyd) [:capabilities])))
       (is (= 0 (get-in after-list [:response "count"]))))))
+
+;; =============================================================================
+;; FOLLOWUP-MATRIX-V3-07-JVM-READTHROUGH: JVM `hydrate-pointer-readthrough!` Parity
+;; =============================================================================
+
+(defn- parse-query-params [^String q]
+  (into {}
+        (for [pair (str/split (or q "") #"&")
+              :when (not (str/blank? pair))
+              :let [[k v] (str/split pair #"=" 2)]]
+          [(URLDecoder/decode k "UTF-8") (URLDecoder/decode (or v "") "UTF-8")])))
+
+(defn- with-mock-artifact-server
+  "Starts an ephemeral local HTTP artifact server serving `/artifact/v1/list`,
+   `/artifact/v1/pointer`, and `/artifact/v1/blob/<cid>` for JVM read-through tests."
+  [{:keys [pointers blobs fail-list? fail-blob?]} f]
+  (let [srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+        send-resp (fn [^HttpExchange ex status ^bytes body]
+                    (.sendResponseHeaders ex (int status) (long (alength body)))
+                    (with-open [os (.getResponseBody ex)]
+                      (.write os body)))]
+    (.createContext srv "/artifact/v1/list"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (if fail-list?
+                          (send-resp ex 500 (.getBytes "list-error" "UTF-8"))
+                          (let [qs (parse-query-params (.getRawQuery (.getRequestURI ex)))
+                                sub (get qs "subnet")
+                                pref (or (get qs "prefix") "")
+                                entries (vec (keep (fn [[[p-sub p-path] ptr]]
+                                                     (when (and (= p-sub sub)
+                                                                (str/starts-with? p-path pref))
+                                                       {:pointer ptr}))
+                                                   pointers))]
+                            (send-resp ex 200 (.getBytes (pr-str {:pointers entries}) "UTF-8")))))))
+    (.createContext srv "/artifact/v1/pointer"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (let [qs (parse-query-params (.getRawQuery (.getRequestURI ex)))
+                              sub (get qs "subnet")
+                              path (get qs "path")]
+                          (if-let [ptr (get pointers [sub path])]
+                            (send-resp ex 200 (.getBytes (pr-str {:pointer ptr}) "UTF-8"))
+                            (send-resp ex 404 (.getBytes "not-found" "UTF-8")))))))
+    (.createContext srv "/artifact/v1/blob/"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (let [uri-path (.getPath (.getRequestURI ex))
+                              cid (subs uri-path (count "/artifact/v1/blob/"))]
+                          (if fail-blob?
+                            (send-resp ex 502 (.getBytes "blob-error" "UTF-8"))
+                            (if-let [^bytes bs (get blobs cid)]
+                              (send-resp ex 200 bs)
+                              (send-resp ex 404 (.getBytes "not-found" "UTF-8"))))))))
+    (.start srv)
+    (try
+      (f (str "http://127.0.0.1:" (.getPort (.getAddress srv)) "/relay/v1"))
+      (finally
+        (.stop srv 0)))))
+
+(deftest jvm-hydrate-pointer-readthrough-capability-parity-test
+  (testing "FOLLOWUP-MATRIX-V3-07: JVM hydrate-pointer-readthrough! supports :capability-list, :capability-resolve (no authority), :fallback-path, and counted failure diagnostics"
+    (let [provider (make-node "jvm-cap-prov" {:subnet-id "bitecho.org/infra"})
+          packed (storage/pack-capability-descriptor {:privkey (:privkey provider)
+                                                      :pubkey (:pubkey provider)
+                                                      :subnet-id "bitecho.org/infra"
+                                                      :capability-id "transport"
+                                                      :capability-type :network/transport
+                                                      :seq 1})
+          cap-path (:path packed)
+          cap-cid (:cid packed)
+          cap-ptr (:pointer packed)
+          cap-bytes (get-in packed [:blob :blob/bytes])
+          pointers {["bitecho.org/infra" cap-path] cap-ptr}
+          blobs {cap-cid cap-bytes}]
+      (with-mock-artifact-server {:pointers pointers :blobs blobs}
+        (fn [relay-url]
+          ;; 1. capability-list (default subscribed subnets -> discovers capability/<pk>/transport on bitecho.org/infra)
+          (let [consumer (make-node "jvm-cap-cons-list" {:subnet-id "devnet.bitecho.org"
+                                                         :subscribed-subnets #{"devnet.bitecho.org" "bitecho.org/infra"}})
+                sa (atom (:state consumer))
+                _ (jvm-ln/hydrate-pointer-readthrough! sa "capability-list" {"cmd" "capability-list"} [relay-url])
+                res (ln/handle-command @sa {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} (:privkey consumer))]
+            (is (= 1 (get-in res [:response "count"])))
+            (is (= "transport" (get-in res [:response "capabilities" 0 "capability_id"]))))
+
+          ;; 2. capability-resolve without --authority (discovers via /artifact/v1/list + /artifact/v1/blob)
+          (let [consumer (make-node "jvm-cap-cons-res" {:subnet-id "bitecho.org/infra"})
+                sa (atom (:state consumer))
+                cmd {"cmd" "capability-resolve" "subnet_id" "bitecho.org/infra" "capability_id" "transport"}
+                _ (jvm-ln/hydrate-pointer-readthrough! sa "capability-resolve" cmd [relay-url])
+                res (ln/handle-command @sa cmd (:privkey consumer))]
+            (is (true? (get-in res [:response "ok"])))
+            (is (= cap-cid (get-in res [:response "cid"])))
+            (is (= cap-path (get-in res [:response "path"]))))
+
+          ;; 3. capability-resolve WITH --authority on non-transport cap: primary subnet/<sid>/capability/<pk>/relay-v1 404s -> falls back to :fallback-path capability/<pk>/relay-v1
+          (let [packed-fb (storage/pack-capability-descriptor {:privkey (:privkey provider)
+                                                               :pubkey (:pubkey provider)
+                                                               :subnet-id "bitecho.org/infra"
+                                                               :capability-id "relay-v1"
+                                                               :capability-type :network/turn-relay
+                                                               :seq 1})
+                fb-path (str "capability/" (:pubkey provider) "/relay-v1")
+                fb-cid (:cid packed-fb)
+                fb-ptr (assoc (:pointer packed-fb) :pointer/path fb-path)
+                fb-ptr-signed (data/sign-pointer (:privkey provider) (dissoc fb-ptr :pointer/sig))
+                fb-bytes (get-in packed-fb [:blob :blob/bytes])]
+            (with-mock-artifact-server {:pointers {["bitecho.org/infra" fb-path] fb-ptr-signed}
+                                        :blobs {fb-cid fb-bytes}}
+              (fn [fb-relay-url]
+                (let [consumer (make-node "jvm-cap-cons-fb" {:subnet-id "bitecho.org/infra"})
+                      sa (atom (:state consumer))
+                      cmd {"cmd" "capability-resolve"
+                           "subnet_id" "bitecho.org/infra"
+                           "capability_id" "relay-v1"
+                           "authority" (:pubkey provider)}
+                      plan (ln/plan-pointer-readthrough @sa "capability-resolve" cmd)
+                      _ (is (= :capability (:kind plan)))
+                      _ (is (= (str "subnet/bitecho.org/infra/" fb-path) (:path plan)))
+                      _ (is (= fb-path (:fallback-path plan)))
+                      _ (jvm-ln/hydrate-pointer-readthrough! sa "capability-resolve" cmd [fb-relay-url])
+                      res (ln/handle-command @sa cmd (:privkey consumer))]
+                  (is (true? (get-in res [:response "ok"])))
+                  (is (= fb-cid (get-in res [:response "cid"])))
+                  (is (= fb-path (get-in res [:response "path"])))))))))
+
+      ;; 4. Failure injection: list failure -> :remote-capability-list-failed; blob failure -> :remote-capability-blob-failed (Rule 5)
+      (with-mock-artifact-server {:pointers pointers :blobs blobs :fail-list? true}
+        (fn [relay-url]
+          (let [consumer (make-node "jvm-cap-fail-list" {:subnet-id "bitecho.org/infra"})
+                sa (atom (:state consumer))]
+            (jvm-ln/hydrate-pointer-readthrough! sa "capability-list" {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} [relay-url])
+            (is (pos? (long (get-in @sa [:diagnostics :remote-capability-list-failed] 0)))))))
+
+      (with-mock-artifact-server {:pointers pointers :blobs blobs :fail-blob? true}
+        (fn [relay-url]
+          (let [consumer (make-node "jvm-cap-fail-blob" {:subnet-id "bitecho.org/infra"})
+                sa (atom (:state consumer))]
+            (jvm-ln/hydrate-pointer-readthrough! sa "capability-list" {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} [relay-url])
+            (is (pos? (long (get-in @sa [:diagnostics :remote-capability-blob-failed] 0))))))))))
