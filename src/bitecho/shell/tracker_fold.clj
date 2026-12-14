@@ -116,6 +116,10 @@
         snap (:snapshot built)
         md (:markdown built)
         edn-str (with-out-str (pprint/pprint snap))
+        _ (when (seq (remove #(= :warning (:severity %)) (:diagnostics built)))
+            (throw (ex-info (str "Tracker fold diagnostics (fail-closed, nothing written/published): "
+                                 (pr-str (:diagnostics built)))
+                            {:diagnostics (:diagnostics built)})))
         edn-sha (sha256-hex (.getBytes edn-str "UTF-8"))
         md-sha (sha256-hex (.getBytes md "UTF-8"))]
     (when-let [p (:out-edn opts)]

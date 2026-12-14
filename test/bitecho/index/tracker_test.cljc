@@ -429,3 +429,39 @@
       (is (= 50 (:threshold sc)))
       (is (= "9dbc7ff986e74fb8bc112149bc33f39d56fdb4511ed6318d5ce09195c81886f6" (:baseline-ledger-cid sc)))
       (is (str/includes? md "## Sweep counter (BIP-037, threshold 50 feature commits): **43/50** feature commits (166 total) across 7 repos")))))
+
+(deftest fold-parity-states-and-partial-upsert-test
+  (testing "open/queued/in-progress/review states fold; partial upsert defaults"
+    (let [logs [{:actor :axiom
+                 :events [{:event-id "a-1" :ts-ms 1 :op :upsert :item-id "A"
+                           :fields {:state :open :simon-go? true}}
+                          {:event-id "a-2" :ts-ms 2 :op :upsert :item-id "B"
+                           :fields {:state :queued}}
+                          {:event-id "a-3" :ts-ms 3 :op :upsert :item-id "C"
+                           :fields {:state :in-progress}}
+                          {:event-id "a-4" :ts-ms 4 :op :upsert :item-id "D"
+                           :fields {:state :in-review}}
+                          {:event-id "a-5" :ts-ms 5 :op :upsert :item-id "E"
+                           :fields {:state :review}}
+                          {:event-id "a-6" :ts-ms 6 :op :upsert :item-id "F"
+                           :fields {:title "partial, no state"}}
+                          {:event-id "a-7" :ts-ms 7 :op :upsert :item-id "A"
+                           :fields {:priority :p0}}]}]
+          {:keys [snapshot diagnostics]} (tracker/fold-actor-logs logs)
+          by-id (into {} (map (juxt :item-id identity)) (:items snapshot))]
+      (is (empty? diagnostics))
+      (is (= 6 (count by-id)))
+      (is (= :open (:state (by-id "F"))))
+      (is (= :open (:state (by-id "A"))))
+      (is (= :p0 (:priority (by-id "A"))))
+      (is (every? #(tracker/open-state? (:state %)) (vals by-id))))))
+
+(deftest unknown-state-kept-as-open-test
+  (let [{:keys [snapshot diagnostics]}
+        (tracker/fold-actor-logs
+         [{:actor :axiom :events [{:event-id "u-1" :ts-ms 1 :op :upsert
+                                   :item-id "U" :fields {:state :future-state}}]}])
+        item (first (:items snapshot))]
+    (is (= :future-state (:state item)))
+    (is (tracker/open-state? (:state item)))
+    (is (= [:unknown-tracker-state] (mapv :reason diagnostics)))))

@@ -24,9 +24,12 @@
 ;; 1. Canonical Schema & Normalization
 ;; =============================================================================
 
-(def valid-states
-  "Canonical lifecycle states for network tracker items."
+(def known-states
+  "Known lifecycle states. State is data: unknown keyword states are kept
+   as open-ish and surfaced via diagnostics, never silently dropped.
+   Only terminal-states are special."
   #{:backlog :draft :consented :implementing :merged :verifying
+    :open :queued :in-progress :in-review :review
     :closed :tabled :superseded})
 
 (def terminal-states
@@ -75,13 +78,11 @@
     :else nil))
 
 (defn normalize-state
-  "Normalizes lifecycle state keywords/strings, aliasing `:drafting` -> `:draft`.
+  "Normalizes lifecycle state keywords/strings, aliasing `:drafting` -> `:draft`, `:stage2-consented` -> `:consented`.
    Returns nil for unrecognized states."
   [st]
-  (let [k (kw-or-nil st)
-        k (if (= :drafting k) :draft k)]
-    (when (contains? valid-states k)
-      k)))
+  (let [k (kw-or-nil st)]
+    (get {:drafting :draft :stage2-consented :consented} k k)))
 
 (defn normalize-kind
   "Normalizes an item `:kind` keyword/string, defaulting unknown kinds to `:gap`."
@@ -195,7 +196,7 @@
 
                :else
                (let [prev (get items item-id)
-                     raw-st (if (contains? fields :state) (:state fields) (:state prev))
+                     raw-st (if (contains? fields :state) (:state fields) (or (:state prev) :open))
                      norm-st (normalize-state raw-st)]
                  (if (nil? norm-st)
                    (update acc :diagnostics conj
@@ -255,7 +256,17 @@
                               :last-event-id (str (:event-id ev))
                               :last-actor actor
                               :last-ts-ms (long (or (:ts-ms ev) 0))}]
-                         (assoc-in acc [:items item-id] merged-item)))))))))
+                         (cond-> (assoc-in acc [:items item-id] merged-item)
+                           (not (contains? known-states norm-st))
+                           (update :diagnostics conj
+                                   {:effect :diagnose
+                                    :type :diagnose
+                                    :severity :warning
+                                    :reason :unknown-tracker-state
+                                    :state norm-st
+                                    :item-id item-id
+                                    :event-id (:event-id ev)
+                                    :actor actor}))))))))))
          {:items {} :diagnostics []}
          tagged-events)
         sorted-items (vec (sort-by :item-id (vals items)))
@@ -369,11 +380,16 @@
 
 (def ^:private state-urgency-rank
   {:verifying 0
+   :review 0
+   :in-review 0
    :merged 1
    :implementing 2
+   :in-progress 2
    :consented 3
    :draft 4
-   :backlog 5})
+   :backlog 5
+   :open 5
+   :queued 5})
 
 (defn- queue-sort-key
   [item]
