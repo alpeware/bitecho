@@ -1,5 +1,8 @@
 # Step 3 Key-Rotation Ceremony — Window 1 Prep Runbook & Disposition Record
 
+> [!NOTE]
+> **Historical Record (Completed 2026-12-13):** Step 3 Ceremony Windows 1–4 (ML-DSA-65 `0x03`/`0x04` rotation, `W4_MS` 2-of-3 deploy/custody cutover, `deploy-crl.edn` `crl-seq 3`, and 6/6 fleet plaintext `node-identity.edn` scrub) are complete. Retained as the historical disposition record; for current release procedures see [`RELEASE.md`](../../RELEASE.md).
+
 > **Status:** Authoritative in-repo disposition & operational note for Step 3 Ceremony Window 1 (`Phase 1 + Phase 4 + Phase 5`) and Window 2 (`Phase 2 + Phase 3`).
 > **Cross-references:**
 > - Ceremony Plan REV 2: `bitecho.org/dev @ reviews/node-key-rotation-step3-ceremony-2026-12-10.md` (`ptr seq 2`, CID `d5924a77...`)
