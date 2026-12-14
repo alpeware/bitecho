@@ -2739,12 +2739,27 @@
                         (let [blob (:blob blob-res)
                               blob-len (alength ^bytes (:blob/bytes blob))
                               quota-res (infra/check-chunk-store-quota! target-rt config blob-len)
-                              auth-res (core-infra/verify-http-blob-auth
-                                        {:pubkey (first (get (:request/headers req) :header/x-bitecho-pubkey))
-                                         :sig-hex (first (get (:request/headers req) :header/x-bitecho-blob-sig))
-                                         :ts-str (first (get (:request/headers req) :header/x-bitecho-blob-ts))
-                                         :cid (:blob/cid blob)
-                                         :now-ms now-ms})]
+                              auth-res (if replicated?
+                                         (let [secret-bytes (resolve-relay-shared-secret config)
+                                               expected (when (and secret-bytes (pos? (alength ^bytes secret-bytes)))
+                                                          (compute-relay-auth-hmac secret-bytes "/artifact/v1/blob" (or body-bytes (byte-array 0))))
+                                               got (first (get (:request/headers req) :header/x-bitecho-artifact-auth))]
+                                           (if (core-infra/verify-peer-artifact-hmac expected got)
+                                             {:ok? true
+                                              :sender (or (first (get (:request/headers req) :header/x-bitecho-pubkey))
+                                                          (:default-sender target-rt))}
+                                             {:ok? false
+                                              :error :invalid-peer-artifact-auth
+                                              :diagnose {:effect :diagnose
+                                                         :type :diagnose
+                                                         :reason :http-blob-auth-failed
+                                                         :error :invalid-peer-artifact-auth}}))
+                                         (core-infra/verify-http-blob-auth
+                                          {:pubkey (first (get (:request/headers req) :header/x-bitecho-pubkey))
+                                           :sig-hex (first (get (:request/headers req) :header/x-bitecho-blob-sig))
+                                           :ts-str (first (get (:request/headers req) :header/x-bitecho-blob-ts))
+                                           :cid (:blob/cid blob)
+                                           :now-ms now-ms}))]
                           (cond
                             (not (:ok? quota-res))
                             (send-response exchange

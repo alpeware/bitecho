@@ -246,6 +246,35 @@
                                        (:entries s-final))]
                   (= expected (data/committed-blob-bytes s-final)))))
 
+(defspec ^{:doc "Property: replacing a size-0 placeholder (e.g. pre-pinned CID) with a real blob updates :committed-bytes and :unpinned-bytes by the exact delta in both hot and cold paths."}
+  prop-data-committed-bytes-placeholder-delta 60
+  (prop/for-all [payload (gen/such-that seq gen/string-alphanumeric)
+                 pre-pin? gen/boolean
+                 force-cold? gen/boolean]
+                (let [b (data/make-blob payload "text/plain")
+                      cid (:blob/cid b)
+                      sz (alength ^bytes (:blob/bytes b))
+                      s0 (data/init-blob-store (if force-cold?
+                                                 {:max-hot-blob-bytes (max 1 (dec sz))}
+                                                 {:max-hot-bytes 4096}))
+                      ;; Seed a size-0 placeholder entry (same shape as pin-blob on unknown CID)
+                      s1 (assoc-in s0 [:entries cid]
+                                   {:cid cid :media-type "application/octet-stream"
+                                    :bytes nil :size 0
+                                    :pins (if pre-pin? 1 0)
+                                    :app-pinned? false :last-access 0})
+                      s2 (:store (data/put-blob s1 b {:now-ms 1000}))
+                      expected-committed (reduce (fn [acc [_ e]] (+ acc (long (or (:size e) 0)))) 0 (:entries s2))
+                      expected-unpinned (reduce (fn [acc [_ e]]
+                                                  (if (zero? (long (or (:pins e) 0)))
+                                                    (+ acc (long (or (:size e) 0)))
+                                                    acc))
+                                                0
+                                                (:entries s2))]
+                  (and (= expected-committed (data/committed-blob-bytes s2))
+                       (= sz (data/committed-blob-bytes s2))
+                       (= expected-unpinned (long (or (:unpinned-bytes s2) 0)))))))
+
 (deftest test-verify-peer-artifact-hmac-fail-closed
   (testing "verify-peer-artifact-hmac fails closed on nil/blank/mismatched/tampered HMACs (H2)"
     (is (false? (core-infra/verify-peer-artifact-hmac nil nil))
@@ -285,9 +314,13 @@
              "full_node_main.cljs must HMAC-authenticate replicated peer artifact POSTs")
          (is (str/includes? fnm-src "data/committed-blob-bytes")
              "full_node_main.cljs must use O(1) data/committed-blob-bytes on POST /artifact/v1/blob"))
-       (testing "http.clj enforces signed blob auth and pressure shedding in parity with full_node_main.cljs"
+       (testing "http.clj enforces signed blob auth, peer HMAC auth, and pressure shedding in parity with full_node_main.cljs"
          (is (str/includes? http-src "verify-http-blob-auth")
              "http.clj must verify signed HTTP blob upload auth on POST /artifact/v1/blob")
+         (is (str/includes? http-src "verify-peer-artifact-hmac")
+             "http.clj must verify X-Bitecho-Artifact-Auth HMAC on replicated POST /artifact/v1/blob")
+         (is (str/includes? http-src ":header/x-bitecho-artifact-auth")
+             "http.clj must read X-Bitecho-Artifact-Auth header for replicated peer artifact POSTs")
          (is (str/includes? http-src "evaluate-artifact-http-pressure")
              "http.clj must enforce defense pressure shedding on /artifact/v1/blob"))
        (testing "All JVM, Node.js, and Browser POST /artifact/v1/blob callers sign requests (H1)"

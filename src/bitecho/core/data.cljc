@@ -286,6 +286,8 @@
                (let [pins (long (or (:pins existing) 0))
                      app-pinned? (boolean (:app-pinned? existing))
                      was-present? (some? existing)
+                     old-sz (long (or (:size existing) 0))
+                     delta-sz (- sz old-sz)
                      max-entry (:max-hot-blob-bytes store)
                      oversize-cold? (and (some? max-entry)
                                          (pos? (long max-entry))
@@ -325,10 +327,9 @@
                            st1 (-> store
                                    (assoc :access-seq next-seq)
                                    (assoc-in [:entries norm-cid] entry)
-                                   (cond-> (not was-present?)
-                                     (update :committed-bytes (fnil + 0) sz))
-                                   (cond-> (and (not was-present?) (zero? pins))
-                                     (update :unpinned-bytes (fnil + 0) sz))
+                                   (update :committed-bytes #(max 0 (+ (long (or % 0)) delta-sz)))
+                                   (cond-> (zero? pins)
+                                     (update :unpinned-bytes #(max 0 (+ (long (or % 0)) delta-sz))))
                                    (update-in [:diagnostics :blob-stored-cold] (fnil inc 0)))
                            st2 (evict-unpinned-lru st1 norm-cid)]
                        {:ok? true :cid norm-cid :store st2 :effects [diag]}))
@@ -343,12 +344,11 @@
                                  (assoc :access-seq next-seq)
                                  (assoc-in [:entries norm-cid] entry)
                                  (update :hot-bytes (fnil + 0) sz)
-                                 (cond-> (not was-present?)
-                                   (update :committed-bytes (fnil + 0) sz))
+                                 (update :committed-bytes #(max 0 (+ (long (or % 0)) delta-sz)))
                                  (cond-> app-pinned?
                                    (update :pinned-app-bytes (fnil + 0) sz))
-                                 (cond-> (and (not was-present?) (zero? pins))
-                                   (update :unpinned-bytes (fnil + 0) sz)))
+                                 (cond-> (zero? pins)
+                                   (update :unpinned-bytes #(max 0 (+ (long (or % 0)) delta-sz)))))
                          st2 (evict-unpinned-lru st1 norm-cid)
                          [st3 evict-effs] (evict-hot-lru st2 norm-cid)]
                      {:ok? true :cid norm-cid :store st3 :effects evict-effs})))))))))))
