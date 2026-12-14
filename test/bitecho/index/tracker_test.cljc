@@ -498,3 +498,52 @@
       (is (str/includes? md "go-requested → go-granted"))
       (is (= ["GO-ITEM"] (mapv :item-id (tracker/waiting-on-simon snapshot))))
       (is (seq (tracker/loop-latency-summary snapshot))))))
+
+(deftest silent-drop-open-maps-and-kind-vocabulary-test
+  (testing "unknown fields/kinds preserved with warning, ech-cost/group projected"
+    (let [logs [{:actor :axiom
+                 :events [{:event-id "s-1" :ts-ms 1 :op :upsert :item-id "BUG-1"
+                           :fields {:kind :bug :state :open :title "Bug" :simon-go? false
+                                    :group :g10 :parent-bip "GENERALIZED-BOUNTY-PRIMITIVE"
+                                    :ech-cost {:burn-ech 100 :total-ech 250
+                                               :trace-cids ["cid-a"]}
+                                    :future-field {:nested [1 2]}}}
+                          {:event-id "s-2" :ts-ms 2 :op :upsert :item-id "BUG-1"
+                           :fields {:ech-cost {:bounty-ech 150}}}
+                          {:event-id "s-3" :ts-ms 3 :op :upsert :item-id "LEGACY"
+                           :fields {:kind "defect" :state :open :simon-go? false}}]}]
+          {:keys [snapshot diagnostics]} (tracker/fold-actor-logs logs)
+          by-id (into {} (map (juxt :item-id identity)) (:items snapshot))
+          bug (by-id "BUG-1")
+          q (tracker/query-tracker
+             snapshot
+             '[:find ?id ?kind ?group ?parent ?total
+               :where [?e :tracker/id ?id] [?e :tracker/kind ?kind]
+               [?e :tracker/group ?group] [?e :tracker/parent-bip ?parent]
+               [?e :tracker/ech-cost-total ?total]])]
+      (is (= :bug (:kind bug)) "unknown kind not coerced to :gap")
+      (is (= :defect (:kind (by-id "LEGACY"))))
+      (is (= [:unknown-tracker-kind :unknown-tracker-kind] (mapv :reason diagnostics)))
+      (is (every? #(= :warning (:severity %)) diagnostics))
+      (is (= :g10 (:group bug)))
+      (is (= "GENERALIZED-BOUNTY-PRIMITIVE" (:parent-bip bug)))
+      (is (= {:burn-ech 100 :total-ech 250 :bounty-ech 150 :trace-cids ["cid-a"]}
+             (:ech-cost bug)) "partial ech-cost merges, does not clobber")
+      (is (= {:nested [1 2]} (:future-field bug)) "unknown future fields preserved")
+      (is (= [["BUG-1" :bug :g10 "GENERALIZED-BOUNTY-PRIMITIVE" 250]]
+             (:results q))))))
+
+(deftest waiting-on-partial-backfill-safety-test
+  (testing "partial waiting-on backfill does not hide legacy Simon items"
+    (let [logs [{:actor :axiom
+                 :events [{:event-id "p-1" :ts-ms 1 :op :upsert :item-id "EXPLICIT-SIMON"
+                           :fields {:state :open :simon-go? false :waiting-on #{:simon}}}
+                          {:event-id "p-2" :ts-ms 2 :op :upsert :item-id "LEGACY-SIMON"
+                           :fields {:state :open :simon-go? false}}
+                          {:event-id "p-3" :ts-ms 3 :op :upsert :item-id "EXPLICIT-VECTOR"
+                           :fields {:state :open :simon-go? false :waiting-on #{:vector}}}
+                          {:event-id "p-4" :ts-ms 4 :op :upsert :item-id "ACTIONABLE"
+                           :fields {:state :open :simon-go? true}}]}]
+          {:keys [snapshot]} (tracker/fold-actor-logs logs)]
+      (is (= #{"EXPLICIT-SIMON" "LEGACY-SIMON"}
+             (into #{} (map :item-id) (tracker/waiting-on-simon snapshot)))))))

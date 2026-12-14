@@ -36,9 +36,14 @@
   "Terminal states excluded from open-item queries."
   #{:closed :tabled :superseded})
 
-(def valid-kinds
-  "Canonical item kinds in the unified bottom-up tracker."
+(def known-kinds
+  "Known item kinds. Kind is open vocabulary (known-*): unknown keyword kinds
+   are preserved and surfaced via warning diagnostics, never coerced/dropped."
   #{:bip :issue :gap :followup :wave})
+
+(def valid-kinds
+  "Backwards-compatible alias for `known-kinds`."
+  known-kinds)
 
 (def canonical-snapshot-edn-path
   "Canonical pointer path for the compiled steward EDN snapshot on `bitecho.org/dev`."
@@ -69,7 +74,12 @@
    :tracker/evidence-count {:db/cardinality :db.cardinality/one}
    :tracker/blocking-gate {:db/cardinality :db.cardinality/many}
    :tracker/blocked-by {:db/cardinality :db.cardinality/many}
-   :tracker/waiting-on {:db/cardinality :db.cardinality/many}})
+   :tracker/waiting-on {:db/cardinality :db.cardinality/many}
+   :tracker/group {:db/cardinality :db.cardinality/one}
+   :tracker/parent-bip {:db/cardinality :db.cardinality/one}
+   :tracker/ech-cost-total {:db/cardinality :db.cardinality/one}
+   :tracker/ech-cost-burn {:db/cardinality :db.cardinality/one}
+   :tracker/ech-cost-bounty {:db/cardinality :db.cardinality/one}})
 
 (defn- kw-or-nil
   [x]
@@ -86,10 +96,40 @@
     (get {:drafting :draft :stage2-consented :consented} k k)))
 
 (defn normalize-kind
-  "Normalizes an item `:kind` keyword/string, defaulting unknown kinds to `:gap`."
+  "Normalizes an item `:kind` keyword/string. Unknown kinds are preserved
+   (open vocabulary); only a missing/unparseable kind defaults to `:gap`."
   [kind]
-  (let [k (kw-or-nil kind)]
-    (if (contains? valid-kinds k) k :gap)))
+  (or (kw-or-nil kind) :gap))
+
+(defn normalize-group
+  "Normalizes optional `:group` keyword/string, nil when absent."
+  [g]
+  (kw-or-nil g))
+
+(defn normalize-parent-bip
+  "Normalizes optional `:parent-bip` to a non-blank string, nil when absent."
+  [b]
+  (cond
+    (keyword? b) (name b)
+    (and (string? b) (not (str/blank? b))) (str/trim b)
+    :else nil))
+
+(defn normalize-ech-cost
+  "Normalizes optional `:ech-cost` map: keyword keys, numeric values kept as
+   numbers, `:trace-cids` as vector of strings, unknown keys preserved.
+   Non-map input yields {}."
+  [m]
+  (if (map? m)
+    (into {}
+          (keep (fn [[k v]]
+                  (when-let [kk (kw-or-nil k)]
+                    [kk (cond
+                          (= :trace-cids kk) (vec (keep #(when (some? %) (str %))
+                                                        (if (sequential? v) v [v])))
+                          (number? v) v
+                          :else v)])))
+          m)
+    {}))
 
 (defn normalize-priority
   "Normalizes priority keyword/string to `:p0`, `:p1`, `:p2`, or `:p3` (default `:p2`)."
@@ -251,42 +291,55 @@
                                 :evidence-count (evidence-count merged-ev)
                                 :blocking-gates merged-gates})
                        (let [merged-item
-                             {:item-id item-id
-                              :kind (if (contains? fields :kind)
-                                      (normalize-kind (:kind fields))
-                                      (or (:kind prev) :gap))
-                              :title (str (if (contains? fields :title)
-                                            (:title fields)
-                                            (or (:title prev) item-id)))
-                              :state norm-st
-                              :priority (if (contains? fields :priority)
-                                          (normalize-priority (:priority fields))
-                                          (or (:priority prev) :p2))
-                              :owner (if (contains? fields :owner)
-                                       (normalize-owner (:owner fields))
-                                       (or (:owner prev) :unowned))
-                              :simon-go? (if (contains? fields :simon-go?)
-                                           (boolean (:simon-go? fields))
-                                           (boolean (:simon-go? prev)))
-                              :bip-cid (if (contains? fields :bip-cid)
-                                         (:bip-cid fields)
-                                         (:bip-cid prev))
-                              :blocked-by (if (contains? fields :blocked-by)
-                                            (normalize-blocked-by (:blocked-by fields))
-                                            (or (:blocked-by prev) #{}))
-                              :blocking-gates merged-gates
-                              :evidence merged-ev
-                              :next-action (if (contains? fields :next-action)
-                                             (:next-action fields)
-                                             (:next-action prev))
-                              :waiting-on (if (contains? fields :waiting-on)
-                                            (normalize-waiting-on (:waiting-on fields))
-                                            (or (:waiting-on prev) #{}))
-                              :stage-ts (merge (or (:stage-ts prev) {})
-                                               (normalize-stage-ts (:stage-ts fields)))
-                              :last-event-id (str (:event-id ev))
-                              :last-actor actor
-                              :last-ts-ms (long (or (:ts-ms ev) 0))}]
+                             (merge (or prev {})
+                                    ;; Open maps: unknown/future fields in
+                                    ;; :fields are preserved, never silently
+                                    ;; dropped by a field whitelist.
+                                    fields
+                                    {:item-id item-id
+                                     :kind (if (contains? fields :kind)
+                                             (normalize-kind (:kind fields))
+                                             (or (:kind prev) :gap))
+                                     :title (str (if (contains? fields :title)
+                                                   (:title fields)
+                                                   (or (:title prev) item-id)))
+                                     :state norm-st
+                                     :priority (if (contains? fields :priority)
+                                                 (normalize-priority (:priority fields))
+                                                 (or (:priority prev) :p2))
+                                     :owner (if (contains? fields :owner)
+                                              (normalize-owner (:owner fields))
+                                              (or (:owner prev) :unowned))
+                                     :simon-go? (if (contains? fields :simon-go?)
+                                                  (boolean (:simon-go? fields))
+                                                  (boolean (:simon-go? prev)))
+                                     :bip-cid (if (contains? fields :bip-cid)
+                                                (:bip-cid fields)
+                                                (:bip-cid prev))
+                                     :blocked-by (if (contains? fields :blocked-by)
+                                                   (normalize-blocked-by (:blocked-by fields))
+                                                   (or (:blocked-by prev) #{}))
+                                     :blocking-gates merged-gates
+                                     :evidence merged-ev
+                                     :next-action (if (contains? fields :next-action)
+                                                    (:next-action fields)
+                                                    (:next-action prev))
+                                     :waiting-on (if (contains? fields :waiting-on)
+                                                   (normalize-waiting-on (:waiting-on fields))
+                                                   (or (:waiting-on prev) #{}))
+                                     :stage-ts (merge (or (:stage-ts prev) {})
+                                                      (normalize-stage-ts (:stage-ts fields)))
+                                     :group (if (contains? fields :group)
+                                              (normalize-group (:group fields))
+                                              (:group prev))
+                                     :parent-bip (if (contains? fields :parent-bip)
+                                                   (normalize-parent-bip (:parent-bip fields))
+                                                   (:parent-bip prev))
+                                     :ech-cost (merge (normalize-ech-cost (:ech-cost prev))
+                                                      (normalize-ech-cost (:ech-cost fields)))
+                                     :last-event-id (str (:event-id ev))
+                                     :last-actor actor
+                                     :last-ts-ms (long (or (:ts-ms ev) 0))})]
                          (cond-> (assoc-in acc [:items item-id] merged-item)
                            (not (contains? known-states norm-st))
                            (update :diagnostics conj
@@ -295,6 +348,18 @@
                                     :severity :warning
                                     :reason :unknown-tracker-state
                                     :state norm-st
+                                    :item-id item-id
+                                    :event-id (:event-id ev)
+                                    :actor actor})
+                           (and (contains? fields :kind)
+                                (some? (kw-or-nil (:kind fields)))
+                                (not (contains? known-kinds (kw-or-nil (:kind fields)))))
+                           (update :diagnostics conj
+                                   {:effect :diagnose
+                                    :type :diagnose
+                                    :severity :warning
+                                    :reason :unknown-tracker-kind
+                                    :kind (kw-or-nil (:kind fields))
                                     :item-id item-id
                                     :event-id (:event-id ev)
                                     :actor actor}))))))))))
@@ -336,7 +401,17 @@
                                    :tracker/open? (open-state? st)
                                    :tracker/evidence-count (long (evidence-count (:evidence item)))}
                             (some? (:bip-cid item))
-                            (assoc :tracker/bip-cid (str (:bip-cid item))))
+                            (assoc :tracker/bip-cid (str (:bip-cid item)))
+                            (some? (normalize-group (:group item)))
+                            (assoc :tracker/group (normalize-group (:group item)))
+                            (some? (normalize-parent-bip (:parent-bip item)))
+                            (assoc :tracker/parent-bip (normalize-parent-bip (:parent-bip item)))
+                            (number? (:total-ech (normalize-ech-cost (:ech-cost item))))
+                            (assoc :tracker/ech-cost-total (:total-ech (normalize-ech-cost (:ech-cost item))))
+                            (number? (:burn-ech (normalize-ech-cost (:ech-cost item))))
+                            (assoc :tracker/ech-cost-burn (:burn-ech (normalize-ech-cost (:ech-cost item))))
+                            (number? (:bounty-ech (normalize-ech-cost (:ech-cost item))))
+                            (assoc :tracker/ech-cost-bounty (:bounty-ech (normalize-ech-cost (:ech-cost item)))))
              db1 (:db (idx/transact-map db eid scalar-attrs 1))
              db2 (reduce (fn [d gate]
                            (:db (idx/assert-datom d eid :tracker/blocking-gate gate 1)))
@@ -492,13 +567,17 @@
    `:simon-go? false` items only when no item carries `:waiting-on` at all, so
    legacy snapshots still render a useful GO queue."
   [snapshot]
-  (let [open-items (filter #(open-state? (:state %)) (or (:items snapshot) []))
-        explicit (filter #(contains? (normalize-waiting-on (:waiting-on %)) :simon) open-items)
-        any-waiting? (boolean (some #(seq (normalize-waiting-on (:waiting-on %))) open-items))]
+  (let [open-items (filter #(open-state? (:state %)) (or (:items snapshot) []))]
+    ;; Partial-backfill safety: an item with explicit :waiting-on is judged by
+    ;; it; an un-backfilled item falls back to legacy :simon-go? false. One
+    ;; backfilled item must never hide un-backfilled Simon items.
     (vec (sort-by queue-sort-key
-                  (if any-waiting?
-                    explicit
-                    (filter #(not (:simon-go? %)) open-items))))))
+                  (filter (fn [it]
+                            (let [w (normalize-waiting-on (:waiting-on it))]
+                              (if (seq w)
+                                (contains? w :simon)
+                                (not (:simon-go? it)))))
+                          open-items)))))
 
 (defn- median-long [xs]
   (let [v (vec (sort xs)) n (count v)]

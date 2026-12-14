@@ -34,8 +34,17 @@ silently dropped — classification belongs in queries):
   `{:opened :consented :patch-r1 :approved-3-3 :go-requested :go-granted :merged
     :canary-live :active-live :closed}`.
   The fold computes stage latencies (`patch→review`, `review→GO`, `GO→live`, …).
-- `:ech-cost` — `{:burn-ech :bounty-ech :trace-cids [...]}` linking the item to
-  on-chain receipts and Hive Trace v3 runs. Phase 2, alongside marketplace trace wiring.
+- `:ech-cost` — `{:burn-ech :bounty-ech :total-ech :trace-cids [...]}` linking the item to
+  on-chain receipts and Hive Trace v3 runs. Partial updates merge per-key; totals are
+  projected into the Datalog DB (`:tracker/ech-cost-total` etc.).
+- `:group` / `:parent-bip` — BIP grouping (`:g1`…`:g10`) and parent BIP item ID;
+  preserved through the fold and projected (`:tracker/group`, `:tracker/parent-bip`).
+- Any other field is preserved through the fold (open maps) — the fold must never
+  silently drop unknown/future fields. Unknown `:kind`/`:state` values are kept
+  with a warning diagnostic, never coerced.
+- `:waiting-on` backfill is partial-safe: items without explicit `:waiting-on`
+  fall back per-item to legacy `:simon-go? false` in “Waiting on Simon”, so one
+  backfilled item never hides un-backfilled Simon items.
 
 ### Invariants
 
