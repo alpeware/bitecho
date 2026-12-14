@@ -154,7 +154,7 @@
          (is (str/includes? js "signPrfMldsa65Proof"))))))
 
 (deftest test-gate-w3-2-dual-anchor-and-node22-proxy-agent-fix
-  (testing "Gate W3-2: default-trusted-deploy-authorities pins BOTH W2_MS and W3_MS"
+  (testing "Historical W3_MS derivation constant preserved while post-grace defaults pin strictly W4_MS"
     (let [desc {:version 1
                 :threshold 2
                 :members ["echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
@@ -163,8 +163,8 @@
           derived (:principal-id (principal/derive-principal-id :multisig-mldsa65 desc))]
       (is (= "echp1dn6rgajvzwsn795erywvxevp3dt44v0tsekq98gt3ltw7vp2770qq9rl5y" derived))
       (is (= derived config/devnet-w3-pqc-deploy-authority-principal))
-      (is (contains? config/default-trusted-deploy-authorities config/devnet-pqc-deploy-authority-principal))
-      (is (contains? config/default-trusted-deploy-authorities config/devnet-w3-pqc-deploy-authority-principal))))
+      (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
+             config/default-trusted-deploy-authorities))))
   #?(:clj
      (testing "Gate W3-2: node_main.cljs routes all 4 proxy helpers via Agent.createConnection + keepAlive:true"
        (let [src (slurp (io/file "src/bitecho/node_main.cljs"))]
@@ -175,21 +175,22 @@
          (is (not (str/includes? src "(gobj/set opts-obj \"createConnection\"")))))))
 
 ;; ---------------------------------------------------------------------------
-;; 7. Cold-Start Bootstrap W3_MS Authority Pin & Format Parity (Strict TDD)
+;; 7. Post-Grace W4_MS-Only Authority Pin & Format Parity (Strict TDD)
 ;; ---------------------------------------------------------------------------
 
 (deftest test-default-devnet-bootstrap-authorities-includes-w3-and-legacy
-  (testing "Single-source default-devnet-bootstrap-authorities pins legacy Ed25519 + W2_MS + W3_MS + W4_MS"
+  (testing "Post-grace default-devnet-bootstrap-authorities pins strictly W4_MS and rejects revoked anchors"
     (is (set? config/default-devnet-bootstrap-authorities))
-    (is (contains? config/default-devnet-bootstrap-authorities
-                   config/devnet-bootstrap-authority-pubkey))
-    (is (contains? config/default-devnet-bootstrap-authorities
-                   config/devnet-pqc-deploy-authority-principal))
-    (is (contains? config/default-devnet-bootstrap-authorities
-                   config/devnet-w3-pqc-deploy-authority-principal))
-    (is (contains? config/default-devnet-bootstrap-authorities
-                   config/devnet-w4-pqc-deploy-authority-principal)))
-  (testing "W4_MS derivation matches pinned [Vector, Nexus, Simon_PRF] 2-of-3 principal and is in deploy authorities"
+    (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
+           config/default-devnet-bootstrap-authorities))
+    (doseq [revoked [config/devnet-bootstrap-authority-pubkey
+                     config/devnet-deploy-authority-pubkey
+                     config/infra-cold-root-pubkey
+                     config/devnet-pqc-deploy-authority-principal
+                     config/devnet-w3-pqc-deploy-authority-principal]]
+      (is (not (contains? config/default-devnet-bootstrap-authorities revoked)))
+      (is (not (contains? config/default-trusted-deploy-authorities revoked)))))
+  (testing "W4_MS derivation matches pinned [Vector, Nexus, Simon_PRF] 2-of-3 principal and is sole deploy authority"
     (let [members (vec (sort ["echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj"
                               "echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d"
                               "echp1y38qyhekwr27tjxvx98lns8zr40vpqe0sgsmzqyv4e04w2gmtfqq4k4he2"]))
@@ -197,22 +198,26 @@
                                                  {:version 1 :threshold 2 :members members})]
       (is (:ok? derived))
       (is (= (:principal-id derived) config/devnet-w4-pqc-deploy-authority-principal))
-      (is (contains? config/default-trusted-deploy-authorities
-                     config/devnet-w4-pqc-deploy-authority-principal))))
-  (testing "verify-bootstrap-descriptor rejects unknown authority against default-devnet-bootstrap-authorities"
-    (let [bad-desc {:network :devnet
-                    :domain "bitecho.org"
-                    :authority-pubkey "echp1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    :issued-epoch 264675
-                    :expires-epoch 1000000000
-                    :principal-proof {:signer-alg :mldsa65}
-                    :treasury-pubkey config/devnet-w3-pqc-deploy-authority-principal
-                    :custody-pubkey config/devnet-w3-pqc-deploy-authority-principal
-                    :nodes {}}
-          res (light-core/verify-bootstrap-descriptor
-               config/default-devnet-bootstrap-authorities bad-desc 264675 {:require-pqc-identity? true})]
-      (is (false? (:ok? res)))
-      (is (= :authority-pubkey-mismatch (:error res))))))
+      (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
+             config/default-trusted-deploy-authorities))))
+  (testing "verify-bootstrap-descriptor rejects revoked W2/W3/Ed25519 and unknown authorities against defaults"
+    (doseq [bad-auth [config/devnet-bootstrap-authority-pubkey
+                      config/devnet-pqc-deploy-authority-principal
+                      config/devnet-w3-pqc-deploy-authority-principal
+                      "echp1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]]
+      (let [bad-desc {:network :devnet
+                      :domain "bitecho.org"
+                      :authority-pubkey bad-auth
+                      :issued-epoch 264990
+                      :expires-epoch 1000000000
+                      :principal-proof {:signer-alg :mldsa65}
+                      :treasury-pubkey config/devnet-w4-pqc-deploy-authority-principal
+                      :custody-pubkey config/devnet-w4-pqc-deploy-authority-principal
+                      :nodes {}}
+            res (light-core/verify-bootstrap-descriptor
+                 config/default-devnet-bootstrap-authorities bad-desc 270000 {:require-pqc-identity? true})]
+        (is (false? (:ok? res)))
+        (is (= :authority-pubkey-mismatch (:error res)))))))
 
 #?(:clj
    (deftest test-coldstart-bootstrap-authority-wiring-and-format-parity

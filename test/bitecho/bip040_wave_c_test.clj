@@ -228,8 +228,9 @@
       (is (empty? stale-hits) (str "Found stale D27 d88b92f0 in: " (mapv #(.getPath ^java.io.File %) stale-hits)))
       (is (= "302a300506032b6570032100aa535fc5dfafb60248644aaa1aa9308b0d70ecb8b737dc89164f4018ee7af34b"
              config/infra-cold-root-pubkey))
-      (is (contains? config/default-trusted-deploy-authorities config/devnet-deploy-authority-pubkey)
-          "Lumen #2: devnet-deploy-authority-pubkey (9b33a9eb...) MUST remain in default-trusted-deploy-authorities")
+      (is (= #{config/devnet-w4-pqc-deploy-authority-principal}
+             config/default-trusted-deploy-authorities)
+          "Post-grace CHORE-POST-GRACE-W4-ANCHOR-PRUNING: default-trusted-deploy-authorities pins strictly W4_MS (revoked Ed25519/W2/W3 pruned)")
       (let [browser-src (slurp "src/bitecho/browser_main.cljs")
             node-src (slurp "src/bitecho/node_main.cljs")
             jvm-src (slurp "src/bitecho/shell/light_node.clj")

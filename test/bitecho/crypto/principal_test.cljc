@@ -620,15 +620,20 @@
       (is (:result res) (pr-str res)))))
 
 (deftest window2-pqc-deploy-authority-dual-anchor-defaults-test
-  (testing "Window 2 ratified 0x04 2-of-3 ML-DSA-65 authority principal is dual-anchored in defaults and browser bootstrap opts"
-    (let [expected-pqc "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf"
-          norm (principal/normalize-id config/devnet-pqc-deploy-authority-principal {:allow-v0? false})
-          default-set #{config/devnet-deploy-authority-pubkey config/devnet-pqc-deploy-authority-principal}
+  (testing "Post-grace W4_MS is sole default deploy authority; historical W2_MS and Ed25519 constants remain valid for audit/override"
+    (let [expected-w2 "echp1clyrykludlw6crqdmvq4ml6lggjq5gka2lxhqnq3nw0zas323pvq5ceqkf"
+          norm-w2 (principal/normalize-id config/devnet-pqc-deploy-authority-principal {:allow-v0? false})
+          norm-w4 (principal/normalize-id config/devnet-w4-pqc-deploy-authority-principal {:allow-v0? false})
+          default-set config/default-trusted-deploy-authorities
           resolved (browser/resolve-browser-bootstrap-verify-opts nil {} default-set)]
-      (is (= expected-pqc config/devnet-pqc-deploy-authority-principal))
-      (is (true? (:ok? norm)))
-      (is (= :v1 (:version norm)))
-      (is (contains? config/default-trusted-deploy-authorities config/devnet-pqc-deploy-authority-principal))
-      (is (contains? config/default-trusted-deploy-authorities config/infra-cold-root-pubkey))
-      (is (contains? config/default-trusted-deploy-authorities config/devnet-deploy-authority-pubkey))
+      (is (= expected-w2 config/devnet-pqc-deploy-authority-principal))
+      (is (true? (:ok? norm-w2)))
+      (is (= :v1 (:version norm-w2)))
+      (is (true? (:ok? norm-w4)))
+      (is (= :v1 (:version norm-w4)))
+      (is (= #{config/devnet-w4-pqc-deploy-authority-principal} default-set))
+      (is (not (contains? default-set config/devnet-pqc-deploy-authority-principal)))
+      (is (not (contains? default-set config/devnet-w3-pqc-deploy-authority-principal)))
+      (is (not (contains? default-set config/infra-cold-root-pubkey)))
+      (is (not (contains? default-set config/devnet-deploy-authority-pubkey)))
       (is (= default-set (:authority resolved))))))
