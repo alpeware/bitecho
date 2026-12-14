@@ -581,4 +581,6 @@
       (is (str/includes? cluster-sh ":ready-threshold 2"))
       (is (str/includes? cluster-sh ":delivery-sample-size 5"))
       (is (str/includes? cluster-sh ":delivery-threshold 4"))
-      (is (contains? #{"0.23.12" "0.23.13" "0.23.14" "0.23.15" "0.23.16"} config/version)))))
+      (let [parts (mapv parse-long (re-seq #"\d+" config/version))]
+        (is (= 3 (count parts)))
+        (is (>= (compare parts [0 23 12]) 0))))))

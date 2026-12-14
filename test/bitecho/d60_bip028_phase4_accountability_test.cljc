@@ -133,16 +133,18 @@
           st1 (run-enc payload)
           b1 (fressian/finalize-chunked-encode st1)
           h1 (fressian/bytes->hex b1)
+          d1 (fressian/decode b1)
           #?@(:cljs [buf1 (.-buffer b1)])
           st2 (run-enc (assoc payload :epoch 160952))
           b2 (fressian/finalize-chunked-encode st2)
           h2 (fressian/bytes->hex b2)
+          d2 (fressian/decode b2)
           #?@(:cljs [buf2 (.-buffer b2)])]
       (is (empty? (:chunks st1)))
       (is (= h1 (fressian/bytes->hex (run-std payload))))
       (is (= h2 (fressian/bytes->hex (run-std (assoc payload :epoch 160952)))))
-      (is (= payload (fressian/decode b1)))
-      (is (= (assoc payload :epoch 160952) (fressian/decode b2)))
+      (is (= payload d1))
+      (is (= (assoc payload :epoch 160952) d2))
       #?(:cljs (is (identical? buf1 buf2))))))
 
 (deftest test-light-node-render-status-exposes-memory-and-offheap-attribution

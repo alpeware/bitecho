@@ -38,13 +38,13 @@
     (is (some? open-proxy-src) "open-https-proxy-tls-socket! must exist")
     (is (some? get-bytes-src) "http-get-bytes! must exist")
 
-    (testing "(1) http-get-bytes! omits Connection: close and uses dedicated Agent({keepAlive: false}) with tls-sock"
+    (testing "(1) http-get-bytes! omits Connection: close and routes tls-sock via make-proxy-tls-agent"
       (is (not (str/includes? get-bytes-src "\"Connection\" \"close\""))
           "http-get-bytes! must NOT send Connection: close (triggers CONNECT proxy half-close truncation)")
       (is (str/includes? get-bytes-src "\"Accept-Encoding\" \"identity\"")
           "http-get-bytes! preserves Accept-Encoding: identity")
-      (is (re-find #"Agent\.\s+#js\s+\{:keepAlive\s+false\}|.-Agent\s+node-https" get-bytes-src)
-          "http-get-bytes! must pass a dedicated non-pooled Agent({keepAlive: false}) when tls-sock is provided"))
+      (is (str/includes? get-bytes-src "(make-proxy-tls-agent tls-sock)")
+          "http-get-bytes! must route tls-sock via make-proxy-tls-agent (Window 3 Node 22 proxy Agent.createConnection fix)"))
 
     (testing "(2) http-get-bytes! calls (done! {:ok? false :status 408 ...}) BEFORE (.destroy req/r)"
       (let [timeout-line (re-find #"\(.on req \"timeout\"[^\n]+\)" get-bytes-src)

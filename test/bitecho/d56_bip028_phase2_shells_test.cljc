@@ -106,12 +106,15 @@
 
 #?(:clj
    (deftest test-bip028-phase2-shell-wiring-static-audit
-     (testing "node_main.cljs wires Unified State Root, persistence sanitizer, bounded peers with close-on-overwrite, gobj/get statfs, and clean _ (swap!) scopes"
-       (let [src (slurp (io/file "src/bitecho/node_main.cljs"))]
-         (is (str/includes? src "state-root/init-state-root")
-             "node_main.cljs must initialize a Unified State Root")
-         (is (str/includes? src "state-root/register-resource-registry")
-             "node_main.cljs must register bounded peer/shell registries")
+     (testing "node_main.cljs wires Unified State Root (via light_node_shared), persistence sanitizer, bounded peers with close-on-overwrite, gobj/get statfs, and clean _ (swap!) scopes"
+       (let [src (slurp (io/file "src/bitecho/node_main.cljs"))
+             shared-src (slurp (io/file "src/bitecho/shell/light_node_shared.cljc"))]
+         (is (str/includes? src "ln-shared/init-light-state-root")
+             "node_main.cljs must initialize its Unified State Root via ln-shared/init-light-state-root")
+         (is (str/includes? shared-src "state-root/init-state-root")
+             "light_node_shared/init-light-state-root must initialize a Unified State Root")
+         (is (str/includes? shared-src "state-root/register-resource-registry")
+             "light_node_shared/init-light-state-root must register bounded peer/shell registries")
          (is (str/includes? src "state-root/sanitize-state-root-for-persistence")
              "node_main.cljs must invoke state-root sanitizer on persistence save paths")
          (is (str/includes? src "state-root/admit-bounded-peer")

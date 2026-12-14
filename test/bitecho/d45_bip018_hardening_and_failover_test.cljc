@@ -416,12 +416,12 @@
        (let [src (slurp (io/file "src/bitecho/crypto.cljc"))]
          (is (str/includes? src "(.createHash node-crypto \"sha256\")")
              "crypto/sha256 must use node:crypto on Node.js to avoid 512 KiB Uint32Array allocations per chunk")))
-     (testing "full_node_main.cljs configures :max-hot-blob-bytes on infra nodes"
-       (let [src (slurp (io/file "src/bitecho/full_node_main.cljs"))]
+     (testing "core/infra.cljc configures :max-hot-blob-bytes on infra nodes"
+       (let [src (slurp (io/file "src/bitecho/core/infra.cljc"))]
          (is (str/includes? src ":max-hot-blob-bytes")
-             "start-infra-node! must pass :max-hot-blob-bytes to subnet/init-subnet-instance")
+             "core/infra/init-infra-subnet-instance must pass :max-hot-blob-bytes to subnet/init-subnet-instance")
          (is (str/includes? src "default-infra-max-hot-blob-bytes")
-             "start-infra-node! must default :max-hot-blob-bytes to data/default-infra-max-hot-blob-bytes")))
+             "core/infra/init-infra-subnet-instance must default :max-hot-blob-bytes to data/default-infra-max-hot-blob-bytes")))
      (testing "scripts/run-infra-node.sh bounds glibc mmap threshold to 16 KiB for Node.js HTTP/TLS chunks"
        (let [src (slurp (io/file "scripts/run-infra-node.sh"))]
          (is (str/includes? src "MALLOC_MMAP_THRESHOLD_:-16384")
@@ -492,8 +492,9 @@
              "build-statusz-payload must normalize process.memoryUsage() via core-infra/normalize-memory-telemetry")
          (is (str/includes? src ":memory ")
              "build-statusz-payload must include structured :memory telemetry")
-         (is (str/includes? src "blob-index-failed")
-             "POST /artifact/v1/blob must fail closed with 500 blob-index-failed if submit-subnet-event! does not apply")))
+         (is (and (str/includes? src "(if-not (:applied? sub-res)")
+                  (str/includes? src ":put-blob-rejected"))
+             "POST /artifact/v1/blob must fail closed with 403/503 if submit-subnet-event! does not apply")))
      (testing "node_main.cljs awaits post-artifact-to-relay! in serve/ctl mode and validates pointer uploads fail-closed"
        (let [src (slurp (io/file "src/bitecho/node_main.cljs"))]
          (is (not (str/includes? src "(post-artifact-to-relay! art-relay eff-domain-verb (:response res) nil)"))
