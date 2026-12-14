@@ -278,20 +278,28 @@
       (let [sym-key (kp/derive-domain-key key-provider backup-domain-context)]
         (if (provider-error? sym-key)
           (fail-unpack (:error sym-key) {})
-          (let [dec-res (storage/decrypt-storage-payload sym-key (:blob/bytes blob))]
-            (if-not (:ok? dec-res)
+          (let [dec-res (storage/decrypt-and-decode-canonical-payload sym-key (:blob/bytes blob))]
+            (cond
+              (and (not (:ok? dec-res)) (= :decryption-failed (:error dec-res)))
               (fail-unpack :decryption-failed {:cid (:blob/cid blob)})
-              (let [decoded (try
-                              (fressian/decode-canonical (:plaintext dec-res))
-                              (catch #?(:clj Exception :cljs :default) _ nil))]
-                (if-not (map? decoded)
-                  (fail-unpack :corrupt-backup-payload {:cid (:blob/cid blob)})
-                  {:ok? true
-                   :payload decoded
-                   :seq (long (:pointer/seq pointer))
-                   :cid (:blob/cid blob)
-                   :path ptr-path
-                   :effects []})))))))))
+
+              (or (not (:ok? dec-res)) (not (map? (:decoded dec-res))))
+              (fail-unpack :corrupt-backup-payload {:cid (:blob/cid blob)})
+
+              :else
+              (cond-> {:ok? true
+                       :payload (:decoded dec-res)
+                       :seq (long (:pointer/seq pointer))
+                       :cid (:blob/cid blob)
+                       :path ptr-path
+                       :effects (if (:legacy-salsa20-ctr? dec-res)
+                                  [{:effect :diagnose
+                                    :reason :backup-legacy-salsa20-ctr-opened
+                                    :cid (:blob/cid blob)
+                                    :stage :backup-unpack}]
+                                  [])}
+                (:legacy-salsa20-ctr? dec-res)
+                (assoc :legacy-salsa20-ctr? true)))))))))
 
 ;; =============================================================================
 ;; Pure Restore Reducer (BIP-016 Grow-Only Tombstones + Lumen seq 7 Quarantine)

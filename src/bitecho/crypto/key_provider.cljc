@@ -209,9 +209,31 @@
      :nonce-hex (str/lower-case (fressian/bytes->hex nonce))
      :ciphertext-hex (str/lower-case (fressian/bytes->hex boxed))}))
 
+(defn- decode-and-verify-keystore-pt
+  [pt expected-pub]
+  (try
+    (let [decoded (fressian/decode-canonical pt)
+          seed (extract-ed25519-seed (:ed25519-seed decoded))]
+      (if-not seed
+        {:ok? false :error :invalid-passphrase-or-corrupt}
+        (let [derived-pub (str/lower-case (fressian/bytes->hex (seed->raw-pubkey-bytes seed)))]
+          (if (not= derived-pub expected-pub)
+            {:ok? false :error :pubkey-mismatch}
+            (cond-> {:ok? true
+                     :pubkey derived-pub
+                     :seed-bytes seed
+                     :created-ms (:created-ms decoded)
+                     :security-tier :encrypted-keystore-0600}
+              (map? (:metadata decoded)) (assoc :metadata (:metadata decoded)))))))
+    (catch #?(:clj Exception :cljs :default) _
+      {:ok? false :error :invalid-passphrase-or-corrupt})))
+
 (defn open-keystore-edn
   "Purely decrypts and verifies a `bitecho.keystore/v1` EDN map with `passphrase`.
    Verifies decrypted seed reproduces `:pubkey`.
+   Supports Poly1305-authenticated fallback for legacy CLJS-written >32B keystores
+   (BUG-CRYPTO-SALSA20-JS-SHIFT32), emitting `:legacy-salsa20-ctr? true` and a counted
+   `:diagnose` map when used.
    Returns `{:ok? true :pubkey <hex> :seed-bytes <bytes> :metadata <map-or-nil> :security-tier :encrypted-keystore-0600}`
    or `{:ok? false :error <:invalid-keystore-format | :invalid-passphrase-or-corrupt | :pubkey-mismatch>}`."
   [keystore-map passphrase]
@@ -234,20 +256,21 @@
             pt (crypto/secretbox-open kek nonce ct)]
         (if-not pt
           {:ok? false :error :invalid-passphrase-or-corrupt}
-          (let [decoded (fressian/decode-canonical pt)
-                seed (extract-ed25519-seed (:ed25519-seed decoded))
-                expected-pub (normalize-pubkey-hex (:pubkey keystore-map))]
-            (if-not seed
-              {:ok? false :error :invalid-passphrase-or-corrupt}
-              (let [derived-pub (str/lower-case (fressian/bytes->hex (seed->raw-pubkey-bytes seed)))]
-                (if (not= derived-pub expected-pub)
-                  {:ok? false :error :pubkey-mismatch}
-                  (cond-> {:ok? true
-                           :pubkey derived-pub
-                           :seed-bytes seed
-                           :created-ms (:created-ms decoded)
-                           :security-tier :encrypted-keystore-0600}
-                    (map? (:metadata decoded)) (assoc :metadata (:metadata decoded)))))))))
+          (let [expected-pub (normalize-pubkey-hex (:pubkey keystore-map))
+                std-res (decode-and-verify-keystore-pt pt expected-pub)]
+            (if (:ok? std-res)
+              std-res
+              (if (> (fressian/count-bytes pt) 32)
+                (if-let [legacy-pt (crypto/secretbox-open-legacy-js-ctr kek nonce ct)]
+                  (let [legacy-res (decode-and-verify-keystore-pt legacy-pt expected-pub)]
+                    (if (:ok? legacy-res)
+                      (assoc legacy-res
+                             :legacy-salsa20-ctr? true
+                             :diagnose {:effect :diagnose
+                                        :reason :keystore-legacy-salsa20-ctr-opened})
+                      std-res))
+                  std-res)
+                std-res)))))
       (catch #?(:clj Exception :cljs :default) _
         {:ok? false :error :invalid-passphrase-or-corrupt}))))
 

@@ -825,20 +825,49 @@
       :else
       {:ok? true :cid (descriptor-cid envelope) :blinded-path b-path})))
 
+(defn- decode-canonical-map-exact
+  "Decodes `pt` with `fressian/decode-wire` and verifies exact canonical
+   re-encoding parity (`encode-canonical(decoded) == pt`) for a map. Required on
+   CLJS where `clj-fressian` may return partial/tagged garbage on corrupted
+   trailing bytes instead of throwing."
+  [pt]
+  (try
+    (let [decoded (fressian/decode-wire pt)]
+      (when (map? decoded)
+        (let [re-encoded (fressian/encode-canonical decoded)]
+          (when (= (fressian/bytes->hex re-encoded) (fressian/bytes->hex pt))
+            decoded))))
+    (catch #?(:clj Throwable :cljs :default) _
+      nil)))
+
 (defn decrypt-shared-descriptor
-  "Decrypts a `:directory/encrypted-entity-envelope` using `group-key-bytes`."
+  "Decrypts a `:directory/encrypted-entity-envelope` using `group-key-bytes`.
+   Supports Poly1305-authenticated fallback for legacy CLJS-written >32B descriptors
+   (BUG-CRYPTO-SALSA20-JS-SHIFT32) with counted `:diagnose`."
   [envelope group-key-bytes]
   (try
     (let [nonce-24 (basalt/hex->bytes (:nonce-hex envelope))
           ct (basalt/hex->bytes (:ciphertext-hex envelope))
-          pt (crypto/secretbox-open group-key-bytes nonce-24 ct)]
+          pt (crypto/secretbox-open group-key-bytes nonce-24 ct)
+          base-fields (select-keys envelope [:network-uri :network-genesis-cid :version
+                                             :prev-descriptor-cid :retention-policy
+                                             :storage-accounting :visibility])]
       (if-not pt
         (diag-fail :shared-descriptor-decryption-failed)
-        {:ok? true
-         :descriptor (merge (select-keys envelope [:network-uri :network-genesis-cid :version
-                                                   :prev-descriptor-cid :retention-policy
-                                                   :storage-accounting :visibility])
-                            (fressian/decode-wire pt))}))
+        (if-let [std-decoded (decode-canonical-map-exact pt)]
+          {:ok? true
+           :descriptor (merge base-fields std-decoded)}
+          (if (> (fressian/count-bytes pt) 32)
+            (if-let [legacy-pt (crypto/secretbox-open-legacy-js-ctr group-key-bytes nonce-24 ct)]
+              (if-let [legacy-decoded (decode-canonical-map-exact legacy-pt)]
+                {:ok? true
+                 :descriptor (merge base-fields legacy-decoded)
+                 :legacy-salsa20-ctr? true
+                 :diagnose {:effect :diagnose
+                            :reason :circle-legacy-salsa20-ctr-opened}}
+                (diag-fail :shared-descriptor-decryption-failed))
+              (diag-fail :shared-descriptor-decryption-failed))
+            (diag-fail :shared-descriptor-decryption-failed)))))
     (catch #?(:clj Throwable :cljs :default) _
       (diag-fail :shared-descriptor-decryption-failed))))
 

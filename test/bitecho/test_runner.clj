@@ -31,6 +31,7 @@
             [bitecho.core.storage-test]
             [bitecho.core.subnet-test]
             [bitecho.cors-header-inventory-test]
+            [bitecho.crypto-salsa20-parity-test]
             [bitecho.crypto-test]
             [bitecho.crypto.principal-test]
             [bitecho.crypto.principal-wave1c-test]

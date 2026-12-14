@@ -19,6 +19,7 @@
             [bitecho.core.protocol.dns-test]
             [bitecho.core.protocol.relay-test]
             [bitecho.core.subnet-test]
+            [bitecho.crypto-salsa20-parity-test]
             [bitecho.crypto.principal-test]
             [bitecho.crypto.principal-wave1c-test]
             [bitecho.crypto.principal-wave1d-test]
@@ -141,6 +142,7 @@
              'bitecho.core.protocol.dns-test
              'bitecho.core.protocol.relay-test
              'bitecho.core.subnet-test
+             'bitecho.crypto-salsa20-parity-test
              'bitecho.crypto.principal-test
              'bitecho.crypto.principal-wave1c-test
              'bitecho.crypto.principal-wave1d-test

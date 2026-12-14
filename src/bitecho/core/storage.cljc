@@ -98,6 +98,28 @@
           {:ok? true :plaintext pt}
           {:ok? false :error :decryption-failed})))))
 
+(defn- decrypt-storage-payload-legacy-js-ctr
+  "Poly1305-authenticated backward-compat decryption for pre-fix CLJS-written
+   storage blobs (>32B) affected by BUG-CRYPTO-SALSA20-JS-SHIFT32."
+  [key-32-bytes packed-ciphertext-bytes]
+  (let [total-len (if packed-ciphertext-bytes (fressian/count-bytes packed-ciphertext-bytes) 0)]
+    (if (< total-len 40)
+      {:ok? false :error :decryption-failed}
+      (let [nonce #?(:clj (byte-array 24) :cljs (js/Uint8Array. 24))
+            ct-len (- total-len 24)
+            boxed #?(:clj (byte-array ct-len) :cljs (js/Uint8Array. ct-len))]
+        #?(:clj
+           (do
+             (System/arraycopy packed-ciphertext-bytes 0 nonce 0 24)
+             (System/arraycopy packed-ciphertext-bytes 24 boxed 0 ct-len))
+           :cljs
+           (do
+             (.set nonce (.subarray packed-ciphertext-bytes 0 24) 0)
+             (.set boxed (.subarray packed-ciphertext-bytes 24 total-len) 0)))
+        (if-let [pt (crypto/secretbox-open-legacy-js-ctr key-32-bytes nonce boxed)]
+          {:ok? true :plaintext pt}
+          {:ok? false :error :decryption-failed})))))
+
 ;; =============================================================================
 ;; 2. Browser / Light-Node E2EE State Backup & Restore over Blob + Pointer
 ;; =============================================================================
@@ -297,10 +319,53 @@
                    :base-bytes full-bytes
                    :chain-bytes full-bytes})))))))))
 
-(defn- decode-decrypted-payload [pt]
+(defn- canonical-fressian-decode-exact
+  "Decodes `pt` with `fressian/decode-canonical` and verifies exact canonical
+   re-encoding parity (`encode-canonical(decoded) == pt`). Required on CLJS where
+   `clj-fressian` may return partial/tagged garbage on corrupted trailing bytes
+   instead of throwing."
+  [pt]
   (try
-    (fressian/decode-canonical pt)
-    (catch #?(:clj Exception :cljs :default) _ pt)))
+    (let [decoded (fressian/decode-canonical pt)
+          re-encoded (fressian/encode-canonical decoded)]
+      (when (= (fressian/bytes->hex re-encoded) (fressian/bytes->hex pt))
+        {:ok? true :decoded decoded}))
+    (catch #?(:clj Throwable :cljs :default) _
+      nil)))
+
+(defn decrypt-and-decode-canonical-payload
+  "Decrypts and strictly Fressian-decodes a canonical storage/backup blob.
+   If standard XSalsa20-Poly1305 MAC-authenticates but exact canonical Fressian
+   round-trip verification fails on a >32B payload, attempts Poly1305-authenticated
+   legacy-JS-ctr fallback (BUG-CRYPTO-SALSA20-JS-SHIFT32) with counted :diagnose.
+   Fails closed with `{:ok? false :error :corrupt-payload}` if neither standard nor
+   legacy plaintext decodes to exact canonical Fressian."
+  [sym-key packed-ciphertext-bytes]
+  (let [dec-res (decrypt-storage-payload sym-key packed-ciphertext-bytes)]
+    (if-not (:ok? dec-res)
+      dec-res
+      (let [pt (:plaintext dec-res)]
+        (if-let [exact (canonical-fressian-decode-exact pt)]
+          exact
+          (or (when (> (fressian/count-bytes pt) 32)
+                (let [leg-res (decrypt-storage-payload-legacy-js-ctr sym-key packed-ciphertext-bytes)]
+                  (when (:ok? leg-res)
+                    (when-let [leg-exact (canonical-fressian-decode-exact (:plaintext leg-res))]
+                      (assoc leg-exact
+                             :legacy-salsa20-ctr? true
+                             :diagnose {:effect :diagnose :reason :storage-legacy-salsa20-ctr-opened})))))
+              {:ok? false :error :corrupt-payload :plaintext pt}))))))
+
+(defn- decrypt-and-decode-storage-payload
+  "Decrypts and Fressian-decodes a storage blob via `decrypt-and-decode-canonical-payload`,
+   preserving raw byte-array payloads written by `pack-encrypted-state` (`raw-bytes?`)
+   without invoking a second non-exact Fressian decode."
+  [sym-key packed-ciphertext-bytes]
+  (let [res (decrypt-and-decode-canonical-payload sym-key packed-ciphertext-bytes)]
+    (cond
+      (:ok? res) res
+      (= :corrupt-payload (:error res)) {:ok? true :decoded (:plaintext res)}
+      :else res)))
 
 (defn unpack-delta-chain
   "Reconstructs a BIP-035 delta storage chain (`B_0 -> D_1 -> ... -> D_k`) or `:full`
@@ -339,11 +404,7 @@
                               {:ok? false :error :invalid-blob-cid :cid cid}
 
                               :else
-                              (let [dec-res (decrypt-storage-payload sym-key (:blob/bytes b))]
-                                (if-not (:ok? dec-res)
-                                  dec-res
-                                  {:ok? true
-                                   :decoded (decode-decrypted-payload (:plaintext dec-res))})))))]
+                              (decrypt-and-decode-storage-payload sym-key (:blob/bytes b)))))]
         (if (not= :delta (:pointer/mode ptr))
           (if (and (map? cached-entry)
                    (contains? cached-entry :data)
@@ -361,22 +422,26 @@
                 (let [decoded (:decoded res)]
                   (if (delta/delta-envelope? decoded)
                     {:ok? false :error :delta-anchor-not-full :cid head-cid}
-                    {:ok? true
-                     :data decoded
-                     :seq (:pointer/seq ptr)
-                     :cid head-cid
-                     :path path
-                     :mode :full
-                     :hops 0})))))
+                    (cond-> {:ok? true
+                             :data decoded
+                             :seq (:pointer/seq ptr)
+                             :cid head-cid
+                             :path path
+                             :mode :full
+                             :hops 0}
+                      (:legacy-salsa20-ctr? res)
+                      (assoc :legacy-salsa20-ctr? true
+                             :diagnose (:diagnose res))))))))
           (let [walk-res
                 (loop [cid head-cid
                        hops []
-                       visited #{}]
+                       visited #{}
+                       legacy-diag nil]
                   (cond
                     (and (map? cached-entry)
                          (contains? cached-entry :data)
                          (= cid (:cid cached-entry)))
-                    {:ok? true :base-state (:data cached-entry) :hops (rseq hops)}
+                    {:ok? true :base-state (:data cached-entry) :hops (rseq hops) :legacy-diag legacy-diag}
 
                     (contains? visited cid)
                     {:ok? false :error :delta-cycle-detected :cid cid}
@@ -385,7 +450,8 @@
                     (let [dec-res (decrypt-cid cid)]
                       (if-not (:ok? dec-res)
                         dec-res
-                        (let [decoded (:decoded dec-res)]
+                        (let [decoded (:decoded dec-res)
+                              next-diag (or legacy-diag (:diagnose dec-res))]
                           (if (delta/delta-envelope? decoded)
                             (cond
                               (= cid (:pointer/anchor-cid ptr))
@@ -409,11 +475,12 @@
                               :else
                               (recur (:delta/prev-cid decoded)
                                      (conj hops decoded)
-                                     (conj visited cid)))
+                                     (conj visited cid)
+                                     next-diag))
                             (if (and (some? (:pointer/anchor-cid ptr))
                                      (not= cid (:pointer/anchor-cid ptr)))
                               {:ok? false :error :delta-anchor-mismatch :cid cid}
-                              {:ok? true :base-state decoded :hops (rseq hops)})))))))]
+                              {:ok? true :base-state decoded :hops (rseq hops) :legacy-diag next-diag})))))))]
             (if-not (:ok? walk-res)
               walk-res
               (let [hops-seq (:hops walk-res)
@@ -426,13 +493,16 @@
                                      hops-seq)]
                 (if-not (:ok? fold-res)
                   fold-res
-                  {:ok? true
-                   :data (:state fold-res)
-                   :seq (:pointer/seq ptr)
-                   :cid head-cid
-                   :path path
-                   :mode :delta
-                   :hops (count hops-seq)})))))))))
+                  (cond-> {:ok? true
+                           :data (:state fold-res)
+                           :seq (:pointer/seq ptr)
+                           :cid head-cid
+                           :path path
+                           :mode :delta
+                           :hops (count hops-seq)}
+                    (:legacy-diag walk-res)
+                    (assoc :legacy-salsa20-ctr? true
+                           :diagnose (:legacy-diag walk-res))))))))))))
 
 (defn unpack-encrypted-state
   "Verifies Blob and Pointer, checks anti-rollback monotonicity, decrypts, and decodes state.
@@ -462,18 +532,20 @@
                    (subs path (count (str "storage/" pubkey-str "/"))))
             ctx-str (str (or context slot "state"))
             sym-key (derive-storage-key privkey ctx-str)
-            dec-res (decrypt-storage-payload sym-key (:blob/bytes blob))]
+            dec-res (decrypt-and-decode-storage-payload sym-key (:blob/bytes blob))]
         (if-not (:ok? dec-res)
           dec-res
-          (let [pt (:plaintext dec-res)
-                decoded (decode-decrypted-payload pt)]
+          (let [decoded (:decoded dec-res)]
             (if (delta/delta-envelope? decoded)
               {:ok? false :error :delta-anchor-not-full :cid (:blob/cid blob)}
-              {:ok? true
-               :data decoded
-               :seq (:pointer/seq pointer)
-               :cid (:blob/cid blob)
-               :path path})))))))
+              (cond-> {:ok? true
+                       :data decoded
+                       :seq (:pointer/seq pointer)
+                       :cid (:blob/cid blob)
+                       :path path}
+                (:legacy-salsa20-ctr? dec-res)
+                (assoc :legacy-salsa20-ctr? true
+                       :diagnose (:diagnose dec-res))))))))))
 
 ;; =============================================================================
 ;; 3. Fractal Capability Descriptors on Blob + Pointer

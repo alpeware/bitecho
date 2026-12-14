@@ -1073,7 +1073,8 @@
     (aset x 6 (bytes->u32-le n 0))
     (aset x 7 (bytes->u32-le n 4))
     (aset x 8 (unchecked-int (bit-and counter 0xffffffff)))
-    (aset x 9 (unchecked-int (unsigned-bit-shift-right counter 32)))
+    (aset x 9 #?(:clj (unchecked-int (unsigned-bit-shift-right counter 32))
+                 :cljs (unchecked-int (js/Math.floor (/ counter 4294967296)))))
     (aset x 10 c2)
     (aset x 11 (bytes->u32-le k 16))
     (aset x 12 (bytes->u32-le k 20))
@@ -1334,6 +1335,86 @@
                            (aset pt (+ b-offset j) (bit-xor (aget ct (+ b-offset j)) (aget block j))))))))
                  pt)
                nil)))))))
+
+(defn- salsa20-block-legacy-js-ctr
+  "Historical JS `>>> 32` compatibility block function (`x[8] = lo32, x[9] = lo32`).
+   ONLY for Poly1305-authenticated read fallback on legacy CLJS-written >32B ciphertexts
+   (BUG-CRYPTO-SALSA20-JS-SHIFT32). Never used for new encryption."
+  [k n counter]
+  #?(:clj
+     (let [lo (bit-and (long counter) 0xffffffff)]
+       (salsa20-block k n (bit-or (bit-shift-left lo 32) lo)))
+     :cljs
+     (let [lo (unsigned-bit-shift-right counter 0)]
+       (salsa20-block k n (+ (* lo 4294967296) lo)))))
+
+(defn secretbox-open-legacy-js-ctr
+  "Poly1305-authenticated XSalsa20-Poly1305 read-only fallback for legacy CLJS-written
+   >32B ciphertexts produced prior to BUG-CRYPTO-SALSA20-JS-SHIFT32. Verifies the
+   Poly1305 MAC over `ct` using standard `block0` (`counter = 0`) BEFORE decrypting."
+  [key nonce boxed]
+  (let [k (ensure-bytes key)
+        n (ensure-bytes nonce)
+        b (ensure-bytes boxed)
+        b-len (if b (fressian/count-bytes b) 0)]
+    (when (>= b-len 16)
+      (let [ct-len (- b-len 16)]
+        #?(:clj
+           (let [n-sub (byte-array 16)
+                 n-rem (byte-array 8)]
+             (System/arraycopy n 0 n-sub 0 16)
+             (System/arraycopy n 16 n-rem 0 8)
+             (let [sub-k (hsalsa20 k n-sub)
+                   ct (byte-array ct-len)
+                   recv-tag (byte-array 16)]
+               (System/arraycopy b 0 recv-tag 0 16)
+               (System/arraycopy b 16 ct 0 ct-len)
+               (let [block0 (salsa20-block sub-k n-rem 0)
+                     poly-k (byte-array 32)]
+                 (System/arraycopy block0 0 poly-k 0 32)
+                 (let [expected-tag (poly1305-mac poly-k ct)]
+                   (when (Arrays/equals ^bytes recv-tag ^bytes expected-tag)
+                     (let [pt (byte-array ct-len)
+                           first-chunk (min 32 ct-len)]
+                       (dotimes [i first-chunk]
+                         (aset pt i (unchecked-byte (bit-xor (int (aget ct i)) (int (aget ^bytes block0 (+ 32 i)))))))
+                       (when (> ct-len 32)
+                         (let [rem (- ct-len 32)
+                               num-blocks (long (Math/ceil (/ (double rem) 64.0)))]
+                           (dotimes [b-idx num-blocks]
+                             (let [block (salsa20-block-legacy-js-ctr sub-k n-rem (inc b-idx))
+                                   b-offset (+ 32 (* b-idx 64))
+                                   cur-chunk (min 64 (- ct-len b-offset))]
+                               (dotimes [j cur-chunk]
+                                 (aset pt (+ b-offset j) (unchecked-byte (bit-xor (int (aget ^bytes ct (+ b-offset j))) (int (aget ^bytes block j))))))))))
+                       pt))))))
+           :cljs
+           (let [n-sub (.subarray n 0 16)
+                 n-rem (.subarray n 16 24)
+                 sub-k (hsalsa20 k n-sub)
+                 recv-tag (.subarray b 0 16)
+                 ct (.subarray b 16 b-len)
+                 block0 (salsa20-block sub-k n-rem 0)
+                 poly-k (.subarray block0 0 32)
+                 expected-tag (poly1305-mac poly-k ct)
+                 tag-diff (atom 0)]
+             (dotimes [i 16]
+               (reset! tag-diff (bit-or @tag-diff (bit-xor (aget recv-tag i) (aget expected-tag i)))))
+             (when (zero? @tag-diff)
+               (let [pt (js/Uint8Array. ct-len)
+                     first-chunk (js/Math.min 32 ct-len)]
+                 (dotimes [i first-chunk]
+                   (aset pt i (bit-xor (aget ct i) (aget block0 (+ 32 i)))))
+                 (when (> ct-len 32)
+                   (let [rem (- ct-len 32)
+                         num-blocks (js/Math.ceil (/ rem 64))]
+                     (dotimes [b-idx num-blocks]
+                       (let [block (salsa20-block-legacy-js-ctr sub-k n-rem (inc b-idx))
+                             b-offset (+ 32 (* b-idx 64))
+                             cur-chunk (js/Math.min 64 (- ct-len b-offset))]
+                         (dotimes [j cur-chunk]
+                           (aset pt (+ b-offset j) (bit-xor (aget ct (+ b-offset j)) (aget block j))))))))
+                 pt))))))))
 
 (defn canonicalize-agent-event
   "Recursively converts an agent event data structure into a content-deterministic
