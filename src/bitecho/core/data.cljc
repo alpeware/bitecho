@@ -87,6 +87,7 @@
   ([opts]
    {:entries {}
     :hot-bytes 0
+    :committed-bytes 0
     :unpinned-bytes 0
     :pinned-app-bytes 0
     :access-seq 0
@@ -105,6 +106,19 @@
                   :blob-hot-evicted 0
                   :blob-stored-cold 0
                   :pinned-app-cap-exceeded 0}}))
+
+(defn committed-blob-bytes
+  "O(1) total bytes across all tracked unique blobs in `store` (hot + cold).
+   Falls back to scanning `:entries` only for legacy deserialized stores lacking `:committed-bytes`."
+  [store]
+  (if (contains? store :committed-bytes)
+    (long (or (:committed-bytes store) 0))
+    (reduce (fn [acc [_ entry]]
+              (+ acc (long (or (:size entry)
+                               (when (:bytes entry) (fressian/count-bytes (:bytes entry)))
+                               0))))
+            0
+            (or (:entries store) store))))
 
 (defn has-blob?
   "Returns true if CID is logically tracked in the Blob store (either hot in RAM or cold/pinned)."
@@ -134,6 +148,7 @@
                   was-hot? (some? (:bytes victim))]
               (recur (-> st
                          (update :entries dissoc victim-cid)
+                         (update :committed-bytes #(max 0 (- (long (or % 0)) sz)))
                          (update :unpinned-bytes #(max 0 (- (long (or % 0)) sz)))
                          (cond-> was-hot?
                            (update :hot-bytes #(max 0 (- (long (or % 0)) sz))))
@@ -310,6 +325,8 @@
                            st1 (-> store
                                    (assoc :access-seq next-seq)
                                    (assoc-in [:entries norm-cid] entry)
+                                   (cond-> (not was-present?)
+                                     (update :committed-bytes (fnil + 0) sz))
                                    (cond-> (and (not was-present?) (zero? pins))
                                      (update :unpinned-bytes (fnil + 0) sz))
                                    (update-in [:diagnostics :blob-stored-cold] (fnil inc 0)))
@@ -326,6 +343,8 @@
                                  (assoc :access-seq next-seq)
                                  (assoc-in [:entries norm-cid] entry)
                                  (update :hot-bytes (fnil + 0) sz)
+                                 (cond-> (not was-present?)
+                                   (update :committed-bytes (fnil + 0) sz))
                                  (cond-> app-pinned?
                                    (update :pinned-app-bytes (fnil + 0) sz))
                                  (cond-> (and (not was-present?) (zero? pins))

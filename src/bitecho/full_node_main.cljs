@@ -91,13 +91,28 @@
   (atom false))
 
 (def ^:private peer-http-agent
-  "BIP-027 S6.4: Dedicated bounded outbound `http.Agent` for peer replication & heartbeats."
+  "BIP-027 S6.4: Dedicated bounded outbound `http.Agent` for peer heartbeats & control plane."
   (let [AgentCtor (.-Agent ^js node-http)
         cfg core-infra/default-peer-http-agent-config]
     (new AgentCtor #js {:keepAlive (:keep-alive? cfg)
                         :maxSockets (:max-sockets cfg)
                         :maxFreeSockets (:max-free-sockets cfg)
                         :timeout (:timeout-ms cfg)})))
+
+(def ^:private peer-replication-http-agent
+  "BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE: Dedicated bounded outbound `http.Agent`
+   (`maxSockets: 2`) for bulk peer artifact replication, strictly isolated from `peer-http-agent`
+   so 1 MiB blob replication can never starve peer heartbeats."
+  (let [AgentCtor (.-Agent ^js node-http)
+        cfg core-infra/default-peer-replication-http-agent-config]
+    (new AgentCtor #js {:keepAlive (:keep-alive? cfg)
+                        :maxSockets (:max-sockets cfg)
+                        :maxFreeSockets (:max-free-sockets cfg)
+                        :timeout (:timeout-ms cfg)})))
+
+(def ^:private peer-replication-queue-atom
+  "Single-authority bounded per-peer replication queue state (Rules 4, 5)."
+  (atom (core-infra/init-peer-replication-queue)))
 
 (def ^:private peer-https-agent
   "BIP-028 Phase 1: Dedicated bounded outbound `https.Agent` (replaces unbounded `https.globalAgent`)."
@@ -163,7 +178,12 @@
                     (swap! runtime-metrics-atom
                            (fn [m]
                              (cond-> (assoc m :loop-lag-samples next-ring)
-                               (seq effs) (update-in [:diagnostics :event-loop-lag-high] (fnil inc 0))))))))
+                               (seq effs) (update-in [:diagnostics :event-loop-lag-high] (fnil inc 0)))))
+                    (swap! defense-state-atom
+                           (fn [dst]
+                             (first (defense/update-adaptive-pressure
+                                     dst {:event-loop-lag-ms lag
+                                          :now-ms now})))))))
               1000)]
       (when (.-unref iv) (.unref iv)))))
 
@@ -607,38 +627,41 @@
 (defn- write-disk-blob-async!
   "Zero-Sync-IO async CAS blob persistence (`fs.promises`) returning a JS Promise
    that resolves to `{:ok? true :cid ... :path ...}` or `{:ok? false :error ... :detail ...}`.
-   Emits Rule 5 `:diagnose` on failure."
-  [state-dir blob shell-atom]
-  (let [ncid (core-infra/normalize-cid (:blob/cid blob))
-        bs (:blob/bytes blob)
-        mt (str (or (:blob/media-type blob) "application/octet-stream"))]
-    (if-not (and (core-infra/valid-cid? ncid) (fressian/bytes? bs))
-      (do
-        (apply-shell-event! shell-atom {:type :diagnose :reason :blob-fs-malformed-write :cid ncid})
-        (js/Promise.resolve {:ok? false :error :malformed-blob :detail "malformed-blob"}))
-      (let [actual (data/compute-cid bs)]
-        (if (not= ncid actual)
-          (do
-            (apply-shell-event! shell-atom {:type :diagnose :reason :blob-cid-mismatch :expected ncid :actual actual})
-            (js/Promise.resolve {:ok? false :error :blob-cid-mismatch :detail "blob-cid-mismatch"}))
-          (let [dest (blob-file-path state-dir ncid)
-                mdest (blob-meta-path state-dir ncid)
-                buf (u8->buf bs)
-                meta-str (pr-str {:media-type mt :size (.-length buf)})]
-            (-> (.access node-fsp dest)
-                (.catch (fn [_] (atomic-write-file-async! dest buf nil)))
-                (.then (fn [_]
-                         (-> (.access node-fsp mdest)
-                             (.catch (fn [_] (atomic-write-file-async! mdest meta-str nil))))))
-                (.then (fn [_] {:ok? true :cid ncid :path dest}))
-                (.catch (fn [e]
-                          (let [msg (or (.-message e) (str e))]
-                            (apply-shell-event! shell-atom
-                                                {:type :diagnose
-                                                 :reason :blob-fs-async-write-failed
-                                                 :cid ncid
-                                                 :detail msg})
-                            {:ok? false :error :blob-fs-async-write-failed :detail msg}))))))))))
+   Emits Rule 5 `:diagnose` on failure. When `(:verified-cid? opts)` is true, skips
+   redundant SHA-256 recomputation on already-verified blobs (BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE)."
+  ([state-dir blob shell-atom]
+   (write-disk-blob-async! state-dir blob shell-atom nil))
+  ([state-dir blob shell-atom opts]
+   (let [ncid (core-infra/normalize-cid (:blob/cid blob))
+         bs (:blob/bytes blob)
+         mt (str (or (:blob/media-type blob) "application/octet-stream"))]
+     (if-not (and (core-infra/valid-cid? ncid) (fressian/bytes? bs))
+       (do
+         (apply-shell-event! shell-atom {:type :diagnose :reason :blob-fs-malformed-write :cid ncid})
+         (js/Promise.resolve {:ok? false :error :malformed-blob :detail "malformed-blob"}))
+       (let [actual (if (:verified-cid? opts) ncid (data/compute-cid bs))]
+         (if (not= ncid actual)
+           (do
+             (apply-shell-event! shell-atom {:type :diagnose :reason :blob-cid-mismatch :expected ncid :actual actual})
+             (js/Promise.resolve {:ok? false :error :blob-cid-mismatch :detail "blob-cid-mismatch"}))
+           (let [dest (blob-file-path state-dir ncid)
+                 mdest (blob-meta-path state-dir ncid)
+                 buf (u8->buf bs)
+                 meta-str (pr-str {:media-type mt :size (.-length buf)})]
+             (-> (.access node-fsp dest)
+                 (.catch (fn [_] (atomic-write-file-async! dest buf nil)))
+                 (.then (fn [_]
+                          (-> (.access node-fsp mdest)
+                              (.catch (fn [_] (atomic-write-file-async! mdest meta-str nil))))))
+                 (.then (fn [_] {:ok? true :cid ncid :path dest}))
+                 (.catch (fn [e]
+                           (let [msg (or (.-message e) (str e))]
+                             (apply-shell-event! shell-atom
+                                                 {:type :diagnose
+                                                  :reason :blob-fs-async-write-failed
+                                                  :cid ncid
+                                                  :detail msg})
+                             {:ok? false :error :blob-fs-async-write-failed :detail msg})))))))))))
 
 (defn- write-disk-blob!
   "Fire-and-forget wrapper over `write-disk-blob-async!` for non-HTTP gossip ingestion paths."
@@ -1234,55 +1257,134 @@
         {:node-id (keyword nid) :ip ip :port (long port)}))))
 
 (defn- post-to-peer!
-  [peer endpoint headers body-buf shell-atom diag-reason]
-  (try
-    (let [req-opts #js {:hostname (:ip peer)
-                        :port (:port peer)
-                        :path endpoint
-                        :method "POST"
-                        :timeout 10000
-                        :agent peer-http-agent
-                        :headers (clj->js (assoc headers "Content-Length" (.-length body-buf)))}
-          req (.request node-http req-opts
-                        (fn [res]
-                          (let [cls (core-infra/classify-peer-replication-response
-                                     {:status (.-statusCode res)
-                                      :peer (:node-id peer)
-                                      :reason diag-reason})]
-                            (when-let [diag (:diagnose cls)]
-                              (apply-shell-event! shell-atom diag)))
-                          (.resume res)))]
-      (.on req "error"
-           (fn [err]
-             (when-let [diag (:diagnose (core-infra/classify-peer-replication-response
-                                         {:error (or (.-message err) (str err))
-                                          :peer (:node-id peer)
-                                          :reason diag-reason}))]
-               (apply-shell-event! shell-atom diag))))
-      (.on req "timeout"
-           (fn []
-             (.destroy req)
-             (when-let [diag (:diagnose (core-infra/classify-peer-replication-response
-                                         {:error "timeout"
-                                          :peer (:node-id peer)
-                                          :reason diag-reason}))]
-               (apply-shell-event! shell-atom diag))))
-      (.write req body-buf)
-      (.end req))
-    (catch :default e
-      (when-let [diag (:diagnose (core-infra/classify-peer-replication-response
-                                  {:error (or (.-message e) (str e))
-                                   :peer (:node-id peer)
-                                   :reason diag-reason}))]
-        (apply-shell-event! shell-atom diag)))))
+  ([peer endpoint headers body-buf shell-atom diag-reason]
+   (post-to-peer! peer endpoint headers body-buf shell-atom diag-reason nil))
+  ([peer endpoint headers body-buf shell-atom diag-reason opts]
+   (let [done? (atom false)
+         finish! (fn [outcome]
+                   (when (compare-and-set! done? false true)
+                     (when-let [cb (:on-complete opts)]
+                       (cb outcome))))
+         agent (or (:agent opts) peer-http-agent)]
+     (try
+       (let [req-opts #js {:hostname (:ip peer)
+                           :port (:port peer)
+                           :path endpoint
+                           :method "POST"
+                           :timeout 10000
+                           :agent agent
+                           :headers (clj->js (assoc headers "Content-Length" (.-length body-buf)))}
+             req (.request node-http req-opts
+                           (fn [res]
+                             (let [sc (.-statusCode res)
+                                   ra-hdr (when (.-headers res) (aget (.-headers res) "retry-after"))
+                                   ra-ms (when (or (= sc 429) (= sc 503))
+                                           (core-infra/compute-retry-after-delay-ms ra-hdr 0))
+                                   cls (core-infra/classify-peer-replication-response
+                                        {:status sc
+                                         :peer (:node-id peer)
+                                         :reason diag-reason})]
+                               (when-let [diag (:diagnose cls)]
+                                 (apply-shell-event! shell-atom diag))
+                               (.resume res)
+                               (finish! {:ok? (:ok? cls)
+                                         :status sc
+                                         :retry-after-ms ra-ms}))))]
+         (.on req "error"
+              (fn [err]
+                (let [msg (or (.-message err) (str err))]
+                  (when-let [diag (:diagnose (core-infra/classify-peer-replication-response
+                                              {:error msg
+                                               :peer (:node-id peer)
+                                               :reason diag-reason}))]
+                    (apply-shell-event! shell-atom diag))
+                  (finish! {:ok? false :error msg}))))
+         (.on req "timeout"
+              (fn []
+                (.destroy req)
+                (when-let [diag (:diagnose (core-infra/classify-peer-replication-response
+                                            {:error "timeout"
+                                             :peer (:node-id peer)
+                                             :reason diag-reason}))]
+                  (apply-shell-event! shell-atom diag))
+                (finish! {:ok? false :error "timeout"})))
+         (.write req body-buf)
+         (.end req))
+       (catch :default e
+         (let [msg (or (.-message e) (str e))]
+           (when-let [diag (:diagnose (core-infra/classify-peer-replication-response
+                                       {:error msg
+                                        :peer (:node-id peer)
+                                        :reason diag-reason}))]
+             (apply-shell-event! shell-atom diag))
+           (finish! {:ok? false :error msg})))))))
+
+(declare dispatch-peer-replication-effects!)
+
+(defn- schedule-peer-replication-drain!
+  [rt delay-ms]
+  (let [d (long (max 250 (min 30000 (or delay-ms 2000))))]
+    (js/setTimeout
+     (fn []
+       (let [eff-box (atom nil)]
+         (swap! peer-replication-queue-atom
+                (fn [q]
+                  (let [r (core-infra/drain-peer-replication q (.now js/Date))]
+                    (reset! eff-box (:effects r))
+                    (:queue r))))
+         (dispatch-peer-replication-effects! rt @eff-box)))
+     d)))
+
+(defn- dispatch-peer-replication-effects!
+  [rt effects]
+  (doseq [eff effects]
+    (case (:effect eff)
+      :diagnose
+      (apply-shell-event! (:shell-atom rt) (assoc eff :type :diagnose))
+
+      :dispatch-peer-replication
+      (let [{:keys [peer req-id item]} eff
+            {:keys [peer-info endpoint headers payload-buf]} item]
+        (post-to-peer!
+         peer-info endpoint headers payload-buf (:shell-atom rt) :peer-artifact-replicate-failed
+         {:agent peer-replication-http-agent
+          :on-complete
+          (fn [outcome]
+            (let [now-ms (.now js/Date)
+                  eff-box (atom nil)]
+              (swap! peer-replication-queue-atom
+                     (fn [q]
+                       (let [r (core-infra/complete-peer-replication q peer req-id outcome now-ms)]
+                         (reset! eff-box (:effects r))
+                         (:queue r))))
+              (dispatch-peer-replication-effects! rt @eff-box)
+              (when (and (not (:ok? outcome))
+                         (seq (get-in @peer-replication-queue-atom [:peers peer :pending])))
+                (schedule-peer-replication-drain! rt (or (:retry-after-ms outcome) 2000)))))}))
+
+      nil)))
 
 (defn- replicate-artifact-to-peers!
   [rt kind payload-buf headers]
   (when (get-in (:config rt) [:cluster :enabled?] false)
     (let [endpoint (if (= kind :blob) "/artifact/v1/blob" "/artifact/v1/pointer")
-          hdrs (assoc headers "X-Bitecho-Artifact-Replicated" "true")]
+          hmac (compute-relay-auth-hmac (:tls-secret rt) endpoint payload-buf)
+          hdrs (cond-> (assoc headers "X-Bitecho-Artifact-Replicated" "true")
+                 hmac (assoc "X-Bitecho-Artifact-Auth" hmac))
+          now-ms (.now js/Date)]
       (doseq [peer (eligible-http-peers (:config rt))]
-        (post-to-peer! peer endpoint hdrs payload-buf (:shell-atom rt) :peer-artifact-replicate-failed)))))
+        (let [peer-id (:node-id peer)
+              item {:peer-info peer
+                    :endpoint endpoint
+                    :headers hdrs
+                    :payload-buf payload-buf}
+              eff-box (atom nil)]
+          (swap! peer-replication-queue-atom
+                 (fn [q]
+                   (let [r (core-infra/enqueue-peer-replication q peer-id item now-ms)]
+                     (reset! eff-box (:effects r))
+                     (:queue r))))
+          (dispatch-peer-replication-effects! rt @eff-box))))))
 
 (defn- replicate-relay-to-peers!
   [rt endpoint body-buf]
@@ -2155,6 +2257,27 @@
                      (send-resolved-blob! req res disk-direct method extra-headers limiter-atom)
                      (send-text! res 404 "Not Found\n" method))))))))))))
 
+(defn- check-artifact-http-pressure!
+  [_rt method replicated? now-ms]
+  (let [samples (:loop-lag-samples @runtime-metrics-atom)
+        latest-lag (long (or (last samples) 0))
+        p-box (atom nil)
+        _ (swap! defense-state-atom
+                 (fn [dst]
+                   (let [[dst' p-map p-effs] (defense/update-adaptive-pressure
+                                              dst {:event-loop-lag-ms latest-lag
+                                                   :now-ms now-ms})]
+                     (reset! p-box [p-map p-effs])
+                     dst')))
+        [p-map p-effs] @p-box]
+    (doseq [eff p-effs]
+      (log-diagnostic! eff))
+    (core-infra/evaluate-artifact-http-pressure
+     {:pressure-state (:pressure-state p-map)
+      :backoff-ms (:backoff-ms p-map)
+      :method (keyword method)
+      :replicated? replicated?})))
+
 (defn- handle-artifact-endpoint!
   [req res rt clean-path query-str method]
   (let [now-ms (.now js/Date)
@@ -2163,212 +2286,249 @@
       (= clean-path "/artifact/v1/blob")
       (if (not= method "POST")
         (send-json! res 405 {:ok false :error "method-not-allowed"})
-        (let [req-max (long (or (get-in (:config rt) [:http :max-artifact-blob-bytes])
-                                chunk-const/max-chunk-bytes))
-              max-blob (:value (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max))]
-          (read-req-body-bounded!
-           req max-blob
-           (fn [body-buf exceeded?]
-             (if exceeded?
-               (send-json! res 413 {:ok false :error "payload-too-large" :max_chunk_bytes max-blob})
-               (let [ct (str (or (get-header req "content-type") ""))
-                     hdr-cid (get-header req "x-bitecho-blob-cid")
-                     parsed-json (when (and body-buf (pos? (.-length body-buf))
-                                            (or (str/includes? (str/lower-case ct) "application/json")
-                                                (= 0x7B (aget body-buf 0))))
-                                   (try
-                                     (let [m (js->clj (js/JSON.parse (.toString body-buf "utf8")))]
-                                       (when (and (map? m) (some #(contains? m %) ["bytes_hex" "bytes-hex" "data" "bytes" "blob"]))
-                                         (or (get m "blob") m)))
-                                     (catch :default _ nil)))
-                     blob-res (if parsed-json
-                                (core-infra/normalize-artifact-blob parsed-json)
-                                (core-infra/normalize-artifact-blob {:bytes (buf->u8 (or body-buf (.alloc js/Buffer 0)))
-                                                                     :media-type (if (str/blank? ct) "application/octet-stream" ct)
-                                                                     :cid hdr-cid}))]
-                 (if-not (:ok? blob-res)
-                   (send-json! res 400 {:ok false :error (name (or (:error blob-res) :invalid-blob))})
-                   (let [blob (:blob blob-res)
-                         blob-len (fressian/count-bytes (:blob/bytes blob))
-                         inst @(:subnet-atom rt)
-                         blobs (merge (get-in inst [:data :blobs] {}) (:blobs inst {}))
-                         committed (reduce (fn [acc [_ b]]
-                                             (+ acc (long (or (when (:blob/bytes b) (fressian/count-bytes (:blob/bytes b)))
-                                                              (:blob/size b)
-                                                              0))))
-                                           0
-                                           blobs)
-                         staged-atom (:staged-unhashed-bytes-atom rt)
-                         staged (when staged-atom (long (or @staged-atom 0)))
-                         max-quota (or (get-in (:config rt) [:http :max-chunk-store-bytes])
-                                       (:max-chunk-store-bytes (:config rt))
-                                       chunk-const/default-infra-chunk-quota-bytes)
-                         quota-res (when staged-atom
-                                     (chunk-const/evaluate-chunk-quota
-                                      {:committed-bytes committed
-                                       :staged-unhashed-bytes staged
-                                       :incoming-bytes blob-len
-                                       :max-quota-bytes max-quota}))]
-                     (cond
-                       (nil? staged-atom)
-                       (do
-                         (when (:shell-atom rt)
-                           (swap! (:shell-atom rt) core-infra/record-shell-diagnostic
-                                  {:effect :diagnose :reason :admission-control-source-missing :source :staged-unhashed-bytes-atom}))
-                         (send-json! res 503 {:ok false :error "admission-control-source-missing"}))
-
-                       (not (:ok? quota-res))
-                       (send-json! res 507 {:ok false
-                                            :error "chunk-store-quota-exceeded"
-                                            :bytes_at_rest (:bytes-at-rest quota-res)
-                                            :quota_bytes (:quota-bytes quota-res)})
-
-                       :else
-                       (let [sender (or (get-header req "x-bitecho-pubkey") (:default-sender rt))
-                             adm (subnet/check-gate-admission (:policy inst) inst {:type :put-blob
-                                                                                   :blob blob
-                                                                                   :sender sender})]
-                         (if-not (:admitted? adm)
-                           (let [err-kw (or (:error adm) :not-in-allowlist)
-                                 status (cond
-                                          (= :payload-too-large err-kw) 413
-                                          (= :self-path-owner-blob-rate-limited err-kw) 429
-                                          (= :chunk-store-quota-exceeded err-kw) 507
-                                          :else 403)]
+        (let [p-gate (check-artifact-http-pressure! rt "POST" replicated? now-ms)]
+          (if-not (:admitted? p-gate)
+            (do
+              (when (:shell-atom rt)
+                (apply-shell-event! (:shell-atom rt) (:diagnose p-gate)))
+              (.setHeader res "Retry-After" (str (:retry-after-sec p-gate)))
+              (send-json! res (:status p-gate)
+                          {:ok false
+                           :error (:error p-gate)
+                           :retry_after_ms (:retry-after-ms p-gate)}))
+            (let [req-max (long (or (get-in (:config rt) [:http :max-artifact-blob-bytes])
+                                    chunk-const/max-chunk-bytes))
+                  max-blob (:value (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max))]
+              (read-req-body-bounded!
+               req max-blob
+               (fn [body-buf exceeded?]
+                 (if exceeded?
+                   (send-json! res 413 {:ok false :error "payload-too-large" :max_chunk_bytes max-blob})
+                   (let [ct (str (or (get-header req "content-type") ""))
+                         hdr-cid (get-header req "x-bitecho-blob-cid")
+                         parsed-json (when (and body-buf (pos? (.-length body-buf))
+                                                (or (str/includes? (str/lower-case ct) "application/json")
+                                                    (= 0x7B (aget body-buf 0))))
+                                       (try
+                                         (let [m (js->clj (js/JSON.parse (.toString body-buf "utf8")))]
+                                           (when (and (map? m) (some #(contains? m %) ["bytes_hex" "bytes-hex" "data" "bytes" "blob"]))
+                                             (or (get m "blob") m)))
+                                         (catch :default _ nil)))
+                         blob-res (if parsed-json
+                                    (core-infra/normalize-artifact-blob parsed-json)
+                                    (core-infra/normalize-artifact-blob {:bytes (buf->u8 (or body-buf (.alloc js/Buffer 0)))
+                                                                         :media-type (if (str/blank? ct) "application/octet-stream" ct)
+                                                                         :cid hdr-cid}))]
+                     (if-not (:ok? blob-res)
+                       (send-json! res 400 {:ok false :error (name (or (:error blob-res) :invalid-blob))})
+                       (let [blob (:blob blob-res)
+                             blob-len (fressian/count-bytes (:blob/bytes blob))
+                             inst @(:subnet-atom rt)
+                             committed (data/committed-blob-bytes (get-in inst [:data :blobs]))
+                             staged-atom (:staged-unhashed-bytes-atom rt)
+                             staged (when staged-atom (long (or @staged-atom 0)))
+                             max-quota (or (get-in (:config rt) [:http :max-chunk-store-bytes])
+                                           (:max-chunk-store-bytes (:config rt))
+                                           chunk-const/default-infra-chunk-quota-bytes)
+                             quota-res (when staged-atom
+                                         (chunk-const/evaluate-chunk-quota
+                                          {:committed-bytes committed
+                                           :staged-unhashed-bytes staged
+                                           :incoming-bytes blob-len
+                                           :max-quota-bytes max-quota}))
+                             auth-res (if replicated?
+                                        (let [expected (compute-relay-auth-hmac (:tls-secret rt) "/artifact/v1/blob" (or body-buf (.alloc js/Buffer 0)))
+                                              got (get-header req "x-bitecho-artifact-auth")]
+                                          (if (core-infra/verify-peer-artifact-hmac expected got)
+                                            {:ok? true :sender (or (get-header req "x-bitecho-pubkey") (:default-sender rt))}
+                                            {:ok? false
+                                             :error :invalid-peer-artifact-auth
+                                             :diagnose {:effect :diagnose
+                                                        :type :diagnose
+                                                        :reason :http-blob-auth-failed
+                                                        :error :invalid-peer-artifact-auth}}))
+                                        (core-infra/verify-http-blob-auth
+                                         {:pubkey (get-header req "x-bitecho-pubkey")
+                                          :sig-hex (get-header req "x-bitecho-blob-sig")
+                                          :ts-str (get-header req "x-bitecho-blob-ts")
+                                          :cid (:blob/cid blob)
+                                          :now-ms now-ms}))]
+                         (cond
+                           (nil? staged-atom)
+                           (do
                              (when (:shell-atom rt)
                                (swap! (:shell-atom rt) core-infra/record-shell-diagnostic
-                                      {:effect :diagnose :reason :http-blob-rejected :error err-kw}))
-                             (send-json! res status {:ok false :error (name err-kw)}))
-                           (-> (write-disk-blob-async! (:state-dir rt) blob (:shell-atom rt))
-                               (.then (fn [persist-res]
-                                        (if-not (:ok? persist-res)
-                                          (send-json! res 503 {:ok false
-                                                               :error "blob-persist-failed"
-                                                               :detail (or (:detail persist-res) "disk-write-failed")})
-                                          (let [sub-res (submit-subnet-event! rt {:type :put-blob
-                                                                                  :blob blob
-                                                                                  :sender sender
-                                                                                  :now-ms now-ms
-                                                                                  :from-peer? replicated?
-                                                                                  :skip-disk-write? true})]
-                                            (if-not (:applied? sub-res)
-                                              (let [err-kw (or (:error sub-res) :put-blob-rejected)
-                                                    status (if (contains? #{:not-in-allowlist :unauthorized-pointer-authority
-                                                                            :invalid-or-missing-dac :mtls-admission-denied
-                                                                            :insufficient-stake :invalid-blob-cid}
-                                                                          err-kw)
-                                                             403
-                                                             503)]
-                                                (send-json! res status {:ok false
-                                                                        :error (name err-kw)}))
-                                              (send-json! res 200 {:ok true
-                                                                   :cid (:blob/cid blob)
-                                                                   :size_bytes blob-len}))))))
-                               (.catch (fn [e]
-                                         (send-json! res 503 {:ok false
-                                                              :error "blob-persist-failed"
-                                                              :detail (or (.-message e) (str e))})))))))))))))))
+                                      {:effect :diagnose :reason :admission-control-source-missing :source :staged-unhashed-bytes-atom}))
+                             (send-json! res 503 {:ok false :error "admission-control-source-missing"}))
+
+                           (not (:ok? quota-res))
+                           (send-json! res 507 {:ok false
+                                                :error "chunk-store-quota-exceeded"
+                                                :bytes_at_rest (:bytes-at-rest quota-res)
+                                                :quota_bytes (:quota-bytes quota-res)})
+
+                           (not (:ok? auth-res))
+                           (do
+                             (when (:shell-atom rt)
+                               (apply-shell-event! (:shell-atom rt) (:diagnose auth-res)))
+                             (send-json! res 403 {:ok false :error (name (or (:error auth-res) :http-blob-auth-failed))}))
+
+                           :else
+                           (let [sender (:sender auth-res)
+                                 adm (subnet/check-gate-admission (:policy inst) inst {:type :put-blob
+                                                                                       :blob blob
+                                                                                       :sender sender})]
+                             (if-not (:admitted? adm)
+                               (let [err-kw (or (:error adm) :not-in-allowlist)
+                                     status (cond
+                                              (= :payload-too-large err-kw) 413
+                                              (= :self-path-owner-blob-rate-limited err-kw) 429
+                                              (= :chunk-store-quota-exceeded err-kw) 507
+                                              :else 403)]
+                                 (when (:shell-atom rt)
+                                   (swap! (:shell-atom rt) core-infra/record-shell-diagnostic
+                                          {:effect :diagnose :reason :http-blob-rejected :error err-kw}))
+                                 (send-json! res status {:ok false :error (name err-kw)}))
+                               (-> (write-disk-blob-async! (:state-dir rt) blob (:shell-atom rt) {:verified-cid? true})
+                                   (.then (fn [persist-res]
+                                            (if-not (:ok? persist-res)
+                                              (send-json! res 503 {:ok false
+                                                                   :error "blob-persist-failed"
+                                                                   :detail (or (:detail persist-res) "disk-write-failed")})
+                                              (let [sub-res (submit-subnet-event! rt {:type :put-blob
+                                                                                      :blob blob
+                                                                                      :sender sender
+                                                                                      :now-ms now-ms
+                                                                                      :from-peer? replicated?
+                                                                                      :skip-disk-write? true})]
+                                                (if-not (:applied? sub-res)
+                                                  (let [err-kw (or (:error sub-res) :put-blob-rejected)
+                                                        status (if (contains? #{:not-in-allowlist :unauthorized-pointer-authority
+                                                                                :invalid-or-missing-dac :mtls-admission-denied
+                                                                                :insufficient-stake :invalid-blob-cid}
+                                                                              err-kw)
+                                                                 403
+                                                                 503)]
+                                                    (send-json! res status {:ok false
+                                                                            :error (name err-kw)}))
+                                                  (send-json! res 200 {:ok true
+                                                                       :cid (:blob/cid blob)
+                                                                       :size_bytes blob-len}))))))
+                                   (.catch (fn [e]
+                                             (send-json! res 503 {:ok false
+                                                                  :error "blob-persist-failed"
+                                                                  :detail (or (.-message e) (str e))})))))))))))))))))
 
       (str/starts-with? clean-path "/artifact/v1/blob/")
       (if-not (contains? #{"GET" "HEAD"} method)
         (send-json! res 405 {:ok false :error "method-not-allowed"})
-        (let [cid (subs clean-path (count "/artifact/v1/blob/"))
-              ncid (core-infra/normalize-cid cid)
-              range-hdr (get-header req "range")
-              send-416! (fn [blob-cid ct total-size]
-                          (let [hdrs (chunk-const/safe-blob-response-headers
-                                      {:cid blob-cid
+        (let [p-gate (check-artifact-http-pressure! rt "GET" replicated? now-ms)]
+          (if-not (:admitted? p-gate)
+            (do
+              (when (:shell-atom rt)
+                (apply-shell-event! (:shell-atom rt) (:diagnose p-gate)))
+              (.setHeader res "Retry-After" (str (:retry-after-sec p-gate)))
+              (send-json! res (:status p-gate)
+                          {:ok false
+                           :error (:error p-gate)
+                           :retry_after_ms (:retry-after-ms p-gate)}))
+            (let [cid (subs clean-path (count "/artifact/v1/blob/"))
+                  ncid (core-infra/normalize-cid cid)
+                  range-hdr (get-header req "range")
+                  send-416! (fn [blob-cid ct total-size]
+                              (let [hdrs (chunk-const/safe-blob-response-headers
+                                          {:cid blob-cid
+                                           :content-type ct
+                                           :content-length 0
+                                           :content-range (str "bytes */" total-size)})]
+                                (.writeHead res 416 (clj->js hdrs))
+                                (.end res)))
+                  serve-full-or-range-from-mem!
+                  (fn [b]
+                    (let [^js buf (u8->buf (:blob/bytes b))
+                          total-size (.-length buf)
+                          ct (or (:blob/media-type b) "application/octet-stream")]
+                      (if range-hdr
+                        (if-let [[start end] (core-infra/parse-byte-range range-hdr total-size)]
+                          (let [^js slice (.subarray buf start (inc end))
+                                hdrs (chunk-const/safe-blob-response-headers
+                                      {:cid (:blob/cid b)
                                        :content-type ct
-                                       :content-length 0
-                                       :content-range (str "bytes */" total-size)})]
-                            (.writeHead res 416 (clj->js hdrs))
-                            (.end res)))
-              serve-full-or-range-from-mem!
-              (fn [b]
-                (let [^js buf (u8->buf (:blob/bytes b))
-                      total-size (.-length buf)
-                      ct (or (:blob/media-type b) "application/octet-stream")]
-                  (if range-hdr
-                    (if-let [[start end] (core-infra/parse-byte-range range-hdr total-size)]
-                      (let [^js slice (.subarray buf start (inc end))
-                            hdrs (chunk-const/safe-blob-response-headers
-                                  {:cid (:blob/cid b)
-                                   :content-type ct
-                                   :content-length (.-length slice)
-                                   :content-range (str "bytes " start "-" end "/" total-size)})]
-                        (.writeHead res 206 (clj->js hdrs))
-                        (if (= method "HEAD") (.end res) (stream-buf-response! res slice)))
-                      (send-416! (:blob/cid b) ct total-size))
-                    (let [hdrs (chunk-const/safe-blob-response-headers
-                                {:cid (:blob/cid b)
-                                 :content-type ct
-                                 :content-length total-size})]
-                      (.writeHead res 200 (clj->js hdrs))
-                      (if (= method "HEAD") (.end res) (stream-buf-response! res buf))))))]
-          (if range-hdr
+                                       :content-length (.-length slice)
+                                       :content-range (str "bytes " start "-" end "/" total-size)})]
+                            (.writeHead res 206 (clj->js hdrs))
+                            (if (= method "HEAD") (.end res) (stream-buf-response! res slice)))
+                          (send-416! (:blob/cid b) ct total-size))
+                        (let [hdrs (chunk-const/safe-blob-response-headers
+                                    {:cid (:blob/cid b)
+                                     :content-type ct
+                                     :content-length total-size})]
+                          (.writeHead res 200 (clj->js hdrs))
+                          (if (= method "HEAD") (.end res) (stream-buf-response! res buf))))))]
+              (if range-hdr
             ;; BIP-022 Stage D.1 F4: Positional disk Range serving (zero full-file load on disk CAS)
-            (let [inst @(:subnet-atom rt)
-                  sid (:subnet-id inst)
-                  denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
-              (if (or (nil? ncid) (contains? denied ncid))
-                (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})
-                (let [r-box (atom nil)
-                      _ (swap! (:subnet-atom rt)
-                               (fn [cur]
-                                 (let [r (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms now-ms})]
-                                   (reset! r-box r)
-                                   (assoc-in cur [:data :blobs] (:store r)))))
-                      r1 @r-box]
-                  (if (:hit? r1)
-                    (serve-full-or-range-from-mem! (:blob r1))
-                    (let [fpath (blob-file-path (:state-dir rt) ncid)
-                          mpath (blob-meta-path (:state-dir rt) ncid)]
-                      (if-not fpath
-                        (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})
-                        (-> (.stat node-fsp fpath)
-                            (.then (fn [^js st]
-                                     (let [total-size (long (gobj/get st "size"))]
-                                       (-> (if mpath
-                                             (-> (.readFile node-fsp mpath "utf8")
-                                                 (.then (fn [s] (try (edn/read-string s) (catch :default _ nil))))
-                                                 (.catch (fn [_] nil)))
-                                             (js/Promise.resolve nil))
-                                           (.then (fn [meta-map]
-                                                    (let [ct (or (:media-type meta-map) "application/octet-stream")]
-                                                      (if-let [[start end] (core-infra/parse-byte-range range-hdr total-size)]
-                                                        (let [part-len (inc (- end start))]
-                                                          (if (= method "HEAD")
-                                                            (let [hdrs (chunk-const/safe-blob-response-headers
-                                                                        {:cid ncid
-                                                                         :content-type ct
-                                                                         :content-length part-len
-                                                                         :content-range (str "bytes " start "-" end "/" total-size)})]
-                                                              (.writeHead res 206 (clj->js hdrs))
-                                                              (.end res))
-                                                            (read-disk-blob-slice-async!
-                                                             (:state-dir rt) ncid start part-len (:shell-atom rt)
-                                                             {:max-len (* 4 1024 1024)}
-                                                             (fn [sres]
-                                                               (if (:ok? sres)
-                                                                 (let [^js slice-buf (u8->buf (:bytes sres))
-                                                                       hdrs (chunk-const/safe-blob-response-headers
-                                                                             {:cid ncid
-                                                                              :content-type ct
-                                                                              :content-length (.-length slice-buf)
-                                                                              :content-range (str "bytes " start "-" (+ start (dec (.-length slice-buf))) "/" total-size)})]
-                                                                   (.writeHead res 206 (clj->js hdrs))
-                                                                   (stream-buf-response! res slice-buf))
-                                                                 (send-json! res (if (= :busy (:error sres)) 503 500)
-                                                                             {:ok false :error (name (or (:error sres) :blob-read-failed))}))))))
-                                                        (send-416! ncid ct total-size)))))))))
-                            (.catch (fn [_]
-                                      (send-json! res 404 {:ok false :error "blob-not-found" :cid cid}))))))))))
-            (resolve-cid-blob-async!
-             rt cid now-ms
-             (fn [r]
-               (if (:ok? r)
-                 (serve-full-or-range-from-mem! (:blob r))
-                 (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})))))))
+                (let [inst @(:subnet-atom rt)
+                      sid (:subnet-id inst)
+                      denied (into #{} (map core-infra/normalize-cid) (get-in inst [:policy :subnet/denied-cids] #{}))]
+                  (if (or (nil? ncid) (contains? denied ncid))
+                    (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})
+                    (let [r-box (atom nil)
+                          _ (swap! (:subnet-atom rt)
+                                   (fn [cur]
+                                     (let [r (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms now-ms})]
+                                       (reset! r-box r)
+                                       (assoc-in cur [:data :blobs] (:store r)))))
+                          r1 @r-box]
+                      (if (:hit? r1)
+                        (serve-full-or-range-from-mem! (:blob r1))
+                        (let [fpath (blob-file-path (:state-dir rt) ncid)
+                              mpath (blob-meta-path (:state-dir rt) ncid)]
+                          (if-not fpath
+                            (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})
+                            (-> (.stat node-fsp fpath)
+                                (.then (fn [^js st]
+                                         (let [total-size (long (gobj/get st "size"))]
+                                           (-> (if mpath
+                                                 (-> (.readFile node-fsp mpath "utf8")
+                                                     (.then (fn [s] (try (edn/read-string s) (catch :default _ nil))))
+                                                     (.catch (fn [_] nil)))
+                                                 (js/Promise.resolve nil))
+                                               (.then (fn [meta-map]
+                                                        (let [ct (or (:media-type meta-map) "application/octet-stream")]
+                                                          (if-let [[start end] (core-infra/parse-byte-range range-hdr total-size)]
+                                                            (let [part-len (inc (- end start))]
+                                                              (if (= method "HEAD")
+                                                                (let [hdrs (chunk-const/safe-blob-response-headers
+                                                                            {:cid ncid
+                                                                             :content-type ct
+                                                                             :content-length part-len
+                                                                             :content-range (str "bytes " start "-" end "/" total-size)})]
+                                                                  (.writeHead res 206 (clj->js hdrs))
+                                                                  (.end res))
+                                                                (read-disk-blob-slice-async!
+                                                                 (:state-dir rt) ncid start part-len (:shell-atom rt)
+                                                                 {:max-len (* 4 1024 1024)}
+                                                                 (fn [sres]
+                                                                   (if (:ok? sres)
+                                                                     (let [^js slice-buf (u8->buf (:bytes sres))
+                                                                           hdrs (chunk-const/safe-blob-response-headers
+                                                                                 {:cid ncid
+                                                                                  :content-type ct
+                                                                                  :content-length (.-length slice-buf)
+                                                                                  :content-range (str "bytes " start "-" (+ start (dec (.-length slice-buf))) "/" total-size)})]
+                                                                       (.writeHead res 206 (clj->js hdrs))
+                                                                       (stream-buf-response! res slice-buf))
+                                                                     (send-json! res (if (= :busy (:error sres)) 503 500)
+                                                                                 {:ok false :error (name (or (:error sres) :blob-read-failed))}))))))
+                                                            (send-416! ncid ct total-size)))))))))
+                                (.catch (fn [_]
+                                          (send-json! res 404 {:ok false :error "blob-not-found" :cid cid}))))))))))
+                (resolve-cid-blob-async!
+                 rt cid now-ms
+                 (fn [r]
+                   (if (:ok? r)
+                     (serve-full-or-range-from-mem! (:blob r))
+                     (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})))))))))
 
       (= clean-path "/artifact/v1/pointer")
       (cond
@@ -5804,26 +5964,30 @@
 (defn- post-https-artifact!
   "Best-effort HTTPS POST to an infra node `/artifact/v1/*` endpoint with bounded timeout and
    counted `:diagnose` on failure (`Rule 5`)."
-  [hostname path content-type body-buf on-done]
-  (try
-    (let [req (.request node-https
-                        #js {:hostname hostname
-                             :agent peer-https-agent
-                             :port 443
-                             :path path
-                             :method "POST"
-                             :timeout 5000
-                             :headers #js {"Content-Type" content-type
-                                           "Content-Length" (.-length body-buf)}}
-                        (fn [res]
-                          (.resume res)
-                          (let [sc (.-statusCode res)]
-                            (on-done (and (>= sc 200) (< sc 300)) sc))))]
-      (.on req "error" (fn [e] (on-done false (.-message e))))
-      (.on req "timeout" (fn [] (.destroy req)))
-      (.end req body-buf))
-    (catch :default e
-      (on-done false (.-message e)))))
+  ([hostname path content-type body-buf on-done]
+   (post-https-artifact! hostname path content-type body-buf nil on-done))
+  ([hostname path content-type body-buf extra-headers on-done]
+   (try
+     (let [hdrs (merge {"Content-Type" content-type
+                        "Content-Length" (.-length body-buf)}
+                       extra-headers)
+           req (.request node-https
+                         #js {:hostname hostname
+                              :agent peer-https-agent
+                              :port 443
+                              :path path
+                              :method "POST"
+                              :timeout 5000
+                              :headers (clj->js hdrs)}
+                         (fn [res]
+                           (.resume res)
+                           (let [sc (.-statusCode res)]
+                             (on-done (and (>= sc 200) (< sc 300)) sc))))]
+       (.on req "error" (fn [e] (on-done false (.-message e))))
+       (.on req "timeout" (fn [] (.destroy req)))
+       (.end req body-buf))
+     (catch :default e
+       (on-done false (.-message e))))))
 
 (defn- telemetry-lifecycle-path
   [state-dir nid]
@@ -5963,9 +6127,10 @@
                                                     :reason :telemetry-digest-publish-failed
                                                     :node-id nid
                                                     :path (:path pub)})
-                                  (let [h (nth targets idx)]
+                                  (let [h (nth targets idx)
+                                        blob-auth (core-infra/sign-http-blob-auth auth-priv auth-pub (:blob/cid blob) now-ms)]
                                     (post-https-artifact!
-                                     h "/artifact/v1/blob" "application/edn" blob-buf
+                                     h "/artifact/v1/blob" "application/edn" blob-buf blob-auth
                                      (fn [ok1 _]
                                        (if-not ok1
                                          (try-host! (inc idx))

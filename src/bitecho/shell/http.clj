@@ -2676,329 +2676,381 @@
                      {:response/status 503
                       :response/headers {"Content-Type" "application/json; charset=utf-8"}
                       :response/body (json/write-str {"ok" false "error" "subnet-runtime-unavailable"})})
-      (cond
-        (= clean-path "/artifact/v1/blob")
-        (if-not (= method :POST)
-          (send-response exchange
-                         {:response/status 405
-                          :response/headers {"Allow" "POST" "Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
-          (let [req-max (long (or (get-in config [:http :max-artifact-blob-bytes])
-                                  chunk-const/max-chunk-bytes))
-                clamp-res (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max)
-                max-blob (:value clamp-res)
-                [body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
-                                              (read-body-bounded is max-blob))]
-            (if body-exceeded?
-              (send-response exchange
-                             {:response/status 413
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false "error" "payload-too-large"
-                                                              "max_chunk_bytes" max-blob})})
-              (let [ct (first (get (:request/headers req) :header/content-type ""))
-                    header-cid (first (get (:request/headers req) :header/x-bitecho-blob-cid))
-                    parsed-json (when (and body-bytes
-                                           (pos? (alength ^bytes body-bytes))
-                                           (or (and (string? ct) (str/includes? (str/lower-case ct) "application/json"))
-                                               (= 0x7B (aget ^bytes body-bytes 0))))
-                                  (try
-                                    (let [m (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))]
-                                      (when (and (map? m)
-                                                 (some #(contains? m %) ["bytes_hex" "bytes-hex" "data" "bytes" "blob"]))
-                                        (or (get m "blob") m)))
-                                    (catch Exception _ nil)))
-                    blob-res (if parsed-json
-                               (normalize-artifact-blob parsed-json)
-                               (normalize-artifact-blob {:bytes (or body-bytes (byte-array 0))
-                                                         :media-type (if (str/blank? (str ct)) "application/octet-stream" (str ct))
-                                                         :cid header-cid}))]
-                (if-not (:ok? blob-res)
+      (let [def-st (when-let [da (:defense-atom target-rt)] @da)
+            replicated? (= "true" (str/lower-case (str (or (first (get (:request/headers req) :header/x-bitecho-artifact-replicated)) ""))))]
+        (cond
+          (= clean-path "/artifact/v1/blob")
+          (if-not (= method :POST)
+            (send-response exchange
+                           {:response/status 405
+                            :response/headers {"Allow" "POST" "Content-Type" "application/json; charset=utf-8"}
+                            :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+            (let [p-gate (core-infra/evaluate-artifact-http-pressure
+                          {:pressure-state (:pressure-state def-st)
+                           :backoff-ms (:backoff-ms def-st)
+                           :method :POST
+                           :replicated? replicated?})]
+              (if-not (:admitted? p-gate)
+                (do
+                  (when-let [da (:diagnostics-atom target-rt)]
+                    (swap! da update (get-in p-gate [:diagnose :reason]) (fnil inc 0)))
                   (send-response exchange
-                                 {:response/status 400
-                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                 {:response/status (:status p-gate)
+                                  :response/headers {"Content-Type" "application/json; charset=utf-8"
+                                                     "Retry-After" (str (:retry-after-sec p-gate))}
                                   :response/body (json/write-str {"ok" false
-                                                                  "error" (name (or (:error blob-res) :invalid-blob))})})
-                  (let [blob (:blob blob-res)
-                        blob-len (alength ^bytes (:blob/bytes blob))
-                        quota-res (infra/check-chunk-store-quota! target-rt config blob-len)]
-                    (if-not (:ok? quota-res)
-                      (send-response exchange
-                                     {:response/status 507
-                                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                      :response/body (json/write-str {"ok" false
-                                                                      "error" "chunk-store-quota-exceeded"
-                                                                      "bytes_at_rest" (:bytes-at-rest quota-res)
-                                                                      "quota_bytes" (:quota-bytes quota-res)})})
-                      (let [sender (or (first (get (:request/headers req) :header/x-bitecho-pubkey))
-                                       (:default-sender target-rt))
-                            sub-res (infra/submit-event! target-rt
-                                                         {:type :put-blob
-                                                          :blob blob
-                                                          :sender sender
-                                                          :now-ms now-ms})]
-                        (if-not (:applied? sub-res)
-                          (let [err-kw (or (:error sub-res) :put-blob-rejected)
-                                status (cond
-                                         (contains? #{:not-in-allowlist :unauthorized-pointer-authority
-                                                      :invalid-or-missing-dac :mtls-admission-denied
-                                                      :insufficient-stake :invalid-blob-cid}
-                                                    err-kw) 403
-                                         (= :payload-too-large err-kw) 413
-                                         (= :self-path-owner-blob-rate-limited err-kw) 429
-                                         (= :chunk-store-quota-exceeded err-kw) 507
-                                         :else 503)]
-                            (when-let [da (:diagnostics-atom target-rt)]
-                              (swap! da update :http-blob-rejected (fnil inc 0)))
+                                                                  "error" (:error p-gate)
+                                                                  "retry_after_ms" (:retry-after-ms p-gate)})}))
+                (let [req-max (long (or (get-in config [:http :max-artifact-blob-bytes])
+                                        chunk-const/max-chunk-bytes))
+                      clamp-res (chunk-const/clamp-cap :max-chunk-bytes chunk-const/max-chunk-bytes req-max)
+                      max-blob (:value clamp-res)
+                      [body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
+                                                    (read-body-bounded is max-blob))]
+                  (if body-exceeded?
+                    (send-response exchange
+                                   {:response/status 413
+                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                    :response/body (json/write-str {"ok" false "error" "payload-too-large"
+                                                                    "max_chunk_bytes" max-blob})})
+                    (let [ct (first (get (:request/headers req) :header/content-type ""))
+                          header-cid (first (get (:request/headers req) :header/x-bitecho-blob-cid))
+                          parsed-json (when (and body-bytes
+                                                 (pos? (alength ^bytes body-bytes))
+                                                 (or (and (string? ct) (str/includes? (str/lower-case ct) "application/json"))
+                                                     (= 0x7B (aget ^bytes body-bytes 0))))
+                                        (try
+                                          (let [m (json/read-str (String. ^bytes body-bytes StandardCharsets/UTF_8))]
+                                            (when (and (map? m)
+                                                       (some #(contains? m %) ["bytes_hex" "bytes-hex" "data" "bytes" "blob"]))
+                                              (or (get m "blob") m)))
+                                          (catch Exception _ nil)))
+                          blob-res (if parsed-json
+                                     (normalize-artifact-blob parsed-json)
+                                     (normalize-artifact-blob {:bytes (or body-bytes (byte-array 0))
+                                                               :media-type (if (str/blank? (str ct)) "application/octet-stream" (str ct))
+                                                               :cid header-cid}))]
+                      (if-not (:ok? blob-res)
+                        (send-response exchange
+                                       {:response/status 400
+                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                        :response/body (json/write-str {"ok" false
+                                                                        "error" (name (or (:error blob-res) :invalid-blob))})})
+                        (let [blob (:blob blob-res)
+                              blob-len (alength ^bytes (:blob/bytes blob))
+                              quota-res (infra/check-chunk-store-quota! target-rt config blob-len)
+                              auth-res (core-infra/verify-http-blob-auth
+                                        {:pubkey (first (get (:request/headers req) :header/x-bitecho-pubkey))
+                                         :sig-hex (first (get (:request/headers req) :header/x-bitecho-blob-sig))
+                                         :ts-str (first (get (:request/headers req) :header/x-bitecho-blob-ts))
+                                         :cid (:blob/cid blob)
+                                         :now-ms now-ms})]
+                          (cond
+                            (not (:ok? quota-res))
                             (send-response exchange
-                                           {:response/status status
+                                           {:response/status 507
                                             :response/headers {"Content-Type" "application/json; charset=utf-8"}
                                             :response/body (json/write-str {"ok" false
-                                                                            "error" (name err-kw)})}))
+                                                                            "error" "chunk-store-quota-exceeded"
+                                                                            "bytes_at_rest" (:bytes-at-rest quota-res)
+                                                                            "quota_bytes" (:quota-bytes quota-res)})})
+
+                            (not (:ok? auth-res))
+                            (do
+                              (when-let [da (:diagnostics-atom target-rt)]
+                                (swap! da update :http-blob-auth-failed (fnil inc 0)))
+                              (send-response exchange
+                                             {:response/status 403
+                                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                              :response/body (json/write-str {"ok" false
+                                                                              "error" (name (or (:error auth-res) :http-blob-auth-failed))})}))
+
+                            :else
+                            (let [sender (:sender auth-res)
+                                  sub-res (infra/submit-event! target-rt
+                                                               {:type :put-blob
+                                                                :blob blob
+                                                                :sender sender
+                                                                :now-ms now-ms})]
+                              (if-not (:applied? sub-res)
+                                (let [err-kw (or (:error sub-res) :put-blob-rejected)
+                                      status (cond
+                                               (contains? #{:not-in-allowlist :unauthorized-pointer-authority
+                                                            :invalid-or-missing-dac :mtls-admission-denied
+                                                            :insufficient-stake :invalid-blob-cid}
+                                                          err-kw) 403
+                                               (= :payload-too-large err-kw) 413
+                                               (= :self-path-owner-blob-rate-limited err-kw) 429
+                                               (= :chunk-store-quota-exceeded err-kw) 507
+                                               :else 503)]
+                                  (when-let [da (:diagnostics-atom target-rt)]
+                                    (swap! da update :http-blob-rejected (fnil inc 0)))
+                                  (send-response exchange
+                                                 {:response/status status
+                                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                                  :response/body (json/write-str {"ok" false
+                                                                                  "error" (name err-kw)})}))
+                                (send-response exchange
+                                               {:response/status 200
+                                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                                :response/body (json/write-str {"ok" true
+                                                                                "cid" (:blob/cid blob)
+                                                                                "size_bytes" blob-len})}))))))))))))
+
+          (str/starts-with? clean-path "/artifact/v1/blob/")
+          (if-not (or (= method :GET) (= method :HEAD))
+            (send-response exchange
+                           {:response/status 405
+                            :response/headers {"Allow" "GET, HEAD" "Content-Type" "application/json; charset=utf-8"}
+                            :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+            (let [p-gate (core-infra/evaluate-artifact-http-pressure
+                          {:pressure-state (:pressure-state def-st)
+                           :backoff-ms (:backoff-ms def-st)
+                           :method :GET
+                           :replicated? replicated?})]
+              (if-not (:admitted? p-gate)
+                (do
+                  (when-let [da (:diagnostics-atom target-rt)]
+                    (swap! da update (get-in p-gate [:diagnose :reason]) (fnil inc 0)))
+                  (send-response exchange
+                                 {:response/status (:status p-gate)
+                                  :response/headers {"Content-Type" "application/json; charset=utf-8"
+                                                     "Retry-After" (str (:retry-after-sec p-gate))}
+                                  :response/body (json/write-str {"ok" false
+                                                                  "error" (:error p-gate)
+                                                                  "retry_after_ms" (:retry-after-ms p-gate)})}))
+                (let [cid (subs clean-path (count "/artifact/v1/blob/"))
+                      res (infra/resolve-cid-blob! target-rt cid)]
+                  (if (:ok? res)
+                    (let [b (:blob res)
+                          bs ^bytes (:blob/bytes b)
+                          ^File disk-file (:disk-file res)
+                          tier1? (some? bs)
+                          total-size (long (if tier1? (alength bs) (if (and disk-file (.exists disk-file)) (.length disk-file) 0)))
+                          ct (or (:blob/media-type b) "application/octet-stream")
+                          range-hdr (first (get (:request/headers req) :header/range))]
+                      (if range-hdr
+                        (if-let [[start end] (parse-byte-range range-hdr total-size)]
+                          (let [part-len (inc (- end start))
+                                hdrs (chunk-const/safe-blob-response-headers
+                                      {:cid (:blob/cid b)
+                                       :content-type ct
+                                       :content-length part-len
+                                       :content-range (str "bytes " start "-" end "/" total-size)})
+                                body (cond
+                                       (= method :HEAD) nil
+                                       tier1? (Arrays/copyOfRange bs (int start) (int (inc end)))
+                                       :else {:file disk-file :offset start :length part-len})]
+                            (send-response exchange
+                                           {:response/status 206
+                                            :response/headers hdrs
+                                            :response/body body}))
+                          (send-response exchange
+                                         {:response/status 416
+                                          :response/headers (chunk-const/safe-blob-response-headers
+                                                             {:cid (:blob/cid b)
+                                                              :content-type ct
+                                                              :content-length 0
+                                                              :content-range (str "bytes */" total-size)})
+                                          :response/body nil}))
+                        (let [hdrs (chunk-const/safe-blob-response-headers
+                                    {:cid (:blob/cid b)
+                                     :content-type ct
+                                     :content-length total-size})
+                              body (cond
+                                     (= method :HEAD) nil
+                                     tier1? bs
+                                     :else {:file disk-file :offset 0 :length total-size})]
                           (send-response exchange
                                          {:response/status 200
-                                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                          :response/body (json/write-str {"ok" true
-                                                                          "cid" (:blob/cid blob)
-                                                                          "size_bytes" blob-len})}))))))))))
-
-        (str/starts-with? clean-path "/artifact/v1/blob/")
-        (if-not (or (= method :GET) (= method :HEAD))
-          (send-response exchange
-                         {:response/status 405
-                          :response/headers {"Allow" "GET, HEAD" "Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
-          (let [cid (subs clean-path (count "/artifact/v1/blob/"))
-                res (infra/resolve-cid-blob! target-rt cid)]
-            (if (:ok? res)
-              (let [b (:blob res)
-                    bs ^bytes (:blob/bytes b)
-                    ^File disk-file (:disk-file res)
-                    tier1? (some? bs)
-                    total-size (long (if tier1? (alength bs) (if (and disk-file (.exists disk-file)) (.length disk-file) 0)))
-                    ct (or (:blob/media-type b) "application/octet-stream")
-                    range-hdr (first (get (:request/headers req) :header/range))]
-                (if range-hdr
-                  (if-let [[start end] (parse-byte-range range-hdr total-size)]
-                    (let [part-len (inc (- end start))
-                          hdrs (chunk-const/safe-blob-response-headers
-                                {:cid (:blob/cid b)
-                                 :content-type ct
-                                 :content-length part-len
-                                 :content-range (str "bytes " start "-" end "/" total-size)})
-                          body (cond
-                                 (= method :HEAD) nil
-                                 tier1? (Arrays/copyOfRange bs (int start) (int (inc end)))
-                                 :else {:file disk-file :offset start :length part-len})]
-                      (send-response exchange
-                                     {:response/status 206
-                                      :response/headers hdrs
-                                      :response/body body}))
+                                          :response/headers hdrs
+                                          :response/body body}))))
                     (send-response exchange
-                                   {:response/status 416
-                                    :response/headers (chunk-const/safe-blob-response-headers
-                                                       {:cid (:blob/cid b)
-                                                        :content-type ct
-                                                        :content-length 0
-                                                        :content-range (str "bytes */" total-size)})
-                                    :response/body nil}))
-                  (let [hdrs (chunk-const/safe-blob-response-headers
-                              {:cid (:blob/cid b)
-                               :content-type ct
-                               :content-length total-size})
-                        body (cond
-                               (= method :HEAD) nil
-                               tier1? bs
-                               :else {:file disk-file :offset 0 :length total-size})]
-                    (send-response exchange
-                                   {:response/status 200
-                                    :response/headers hdrs
-                                    :response/body body}))))
-              (send-response exchange
-                             {:response/status 404
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false "error" "blob-not-found" "cid" cid})}))))
+                                   {:response/status 404
+                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                    :response/body (json/write-str {"ok" false "error" "blob-not-found" "cid" cid})}))))))
 
-        (= clean-path "/artifact/v1/pointer")
-        (cond
-          (or (= method :GET) (= method :HEAD))
-          (let [qparams (parse-query-params (get-in req [:request/uri :query]))
-                req-path (or (get qparams "path") "")
-                req-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
-                inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
-                ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)]
-            (if-not ptr
-              (send-response exchange
-                             {:response/status 404
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false
-                                                              "error" "pointer-not-found"
-                                                              "subnet" (or req-subnet (:subnet-id inst))
-                                                              "path" req-path})})
-              (let [headers (cond-> {"Content-Type" "application/edn; charset=utf-8"
-                                     "Cache-Control" "no-store"}
-                              (:pointer/target ptr) (assoc "X-Bitecho-Blob-Cid" (str (:pointer/target ptr))))
-                    body (pr-str {:ok true
-                                  :subnet (:pointer/subnet ptr)
-                                  :path (:pointer/path ptr)
-                                  :cid (:pointer/target ptr)
-                                  :seq (:pointer/seq ptr)
-                                  :authority (:pointer/authority ptr)
-                                  :pointer ptr})]
+          (= clean-path "/artifact/v1/pointer")
+          (cond
+            (or (= method :GET) (= method :HEAD))
+            (let [qparams (parse-query-params (get-in req [:request/uri :query]))
+                  req-path (or (get qparams "path") "")
+                  req-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
+                  inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
+                  ptr (core-infra/lookup-hosted-pointer inst req-subnet req-path)]
+              (if-not ptr
                 (send-response exchange
-                               {:response/status 200
-                                :response/headers headers
-                                :response/body (when-not (= method :HEAD) body)}))))
+                               {:response/status 404
+                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                :response/body (json/write-str {"ok" false
+                                                                "error" "pointer-not-found"
+                                                                "subnet" (or req-subnet (:subnet-id inst))
+                                                                "path" req-path})})
+                (let [headers (cond-> {"Content-Type" "application/edn; charset=utf-8"
+                                       "Cache-Control" "no-store"}
+                                (:pointer/target ptr) (assoc "X-Bitecho-Blob-Cid" (str (:pointer/target ptr))))
+                      body (pr-str {:ok true
+                                    :subnet (:pointer/subnet ptr)
+                                    :path (:pointer/path ptr)
+                                    :cid (:pointer/target ptr)
+                                    :seq (:pointer/seq ptr)
+                                    :authority (:pointer/authority ptr)
+                                    :pointer ptr})]
+                  (send-response exchange
+                                 {:response/status 200
+                                  :response/headers headers
+                                  :response/body (when-not (= method :HEAD) body)}))))
 
-          (not= method :POST)
-          (send-response exchange
-                         {:response/status 405
-                          :response/headers {"Allow" "GET, HEAD, POST" "Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+            (not= method :POST)
+            (send-response exchange
+                           {:response/status 405
+                            :response/headers {"Allow" "GET, HEAD, POST" "Content-Type" "application/json; charset=utf-8"}
+                            :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+
+            :else
+            (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
+                                                (read-body-bounded is 65536))]
+              (if body-exceeded?
+                (send-response exchange
+                               {:response/status 413
+                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
+                (let [body-str (when (and body-bytes (pos? (alength ^bytes body-bytes)))
+                                 (String. ^bytes body-bytes StandardCharsets/UTF_8))
+                      parsed (or (when body-str
+                                   (try (json/read-str body-str) (catch Exception _ nil)))
+                                 (when body-str
+                                   (try (edn/read-string body-str) (catch Exception _ nil)))
+                                 (when (and body-bytes (pos? (alength ^bytes body-bytes)))
+                                   (try (fressian/decode-wire body-bytes) (catch Exception _ nil))))
+                      raw-ptr (when (map? parsed)
+                                (or (get parsed "pointer") (:pointer parsed) parsed))
+                      ptr (normalize-artifact-pointer raw-ptr)]
+                  (if-not ptr
+                    (send-response exchange
+                                   {:response/status 400
+                                    :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                    :response/body (json/write-str {"ok" false "error" "invalid-pointer"})})
+                    (let [_ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
+                              (infra/resolve-cid-blob! target-rt (:pointer/target ptr) now-ms)
+                              (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
+                                (let [inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
+                                      sid (or (:subnet-id inst) (:pointer/subnet ptr))
+                                      prev-ptr (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                                                   (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
+                                      prev-target (:pointer/target prev-ptr)]
+                                  (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
+                                    (infra/resolve-cid-blob! target-rt prev-target now-ms)))))
+                          sub-res (infra/submit-event! target-rt
+                                                       {:type :publish-pointer
+                                                        :pointer ptr
+                                                        :sender (or (:pointer/authority ptr) (:default-sender target-rt))
+                                                        :now-ms now-ms})
+                          after-diag (:diagnostics @(:shell-atom target-rt))
+                          accepted? (boolean (:applied? sub-res))
+                          inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
+                          sid (:subnet-id inst)
+                          existing (when inst
+                                     (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                                         (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])
+                                         (get-in inst [:pointers [(str sid) (:pointer/path ptr)]])
+                                         (get-in inst [:pointers (:pointer/path ptr)])))
+                          idempotent? (boolean
+                                       (and (not accepted?)
+                                            existing
+                                            (= (:pointer/target existing) (:pointer/target ptr))
+                                            (>= (long (or (:pointer/seq existing) 0))
+                                                (long (or (:pointer/seq ptr) 0)))))]
+                      (cond
+                        accepted?
+                        (send-response exchange
+                                       {:response/status 200
+                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                        :response/body (json/write-str {"ok" true
+                                                                        "path" (:pointer/path ptr)
+                                                                        "cid" (:pointer/target ptr)
+                                                                        "seq" (:pointer/seq ptr)
+                                                                        "authority" (:pointer/authority ptr)
+                                                                        "tombstoned" (nil? (:pointer/target ptr))})})
+
+                        idempotent?
+                        (send-response exchange
+                                       {:response/status 200
+                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                        :response/body (json/write-str {"ok" true
+                                                                        "idempotent" true
+                                                                        "path" (:pointer/path ptr)
+                                                                        "cid" (:pointer/target existing)
+                                                                        "seq" (:pointer/seq existing)
+                                                                        "authority" (:pointer/authority existing)
+                                                                        "tombstoned" (nil? (:pointer/target existing))})})
+
+                        :else
+                        (send-response exchange
+                                       {:response/status 403
+                                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                        :response/body (json/write-str {"ok" false
+                                                                        "error" (name (or (:error sub-res) (:last-error after-diag) :pointer-rejected))
+                                                                        "path" (:pointer/path ptr)
+                                                                        "seq" (:pointer/seq ptr)})}))))))))
+
+          (= clean-path "/artifact/v1/list")
+          (if-not (or (= method :GET) (= method :HEAD))
+            (send-response exchange
+                           {:response/status 405
+                            :response/headers {"Allow" "GET, HEAD" "Content-Type" "application/json; charset=utf-8"}
+                            :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
+            (let [query-params (parse-query-params (get-in req [:request/uri :query]))
+                  prefix (or (get query-params "prefix") (get query-params "path_prefix") "")
+                  st @(:subnet-atom target-rt)
+                  raw-ptrs (merge (get-in st [:data :pointers] {}) (:pointers st {}))
+                  ptrs (->> raw-ptrs
+                            (keep (fn [[k ptr]]
+                                    (let [psub (when (vector? k) (str (first k)))
+                                          p (if (vector? k) (str (second k)) (str k))]
+                                      (when (and (some? (:pointer/target ptr))
+                                                 (or (str/blank? prefix) (str/starts-with? p prefix)))
+                                        (cond-> {"path" p
+                                                 "subnet" (or (:pointer/subnet ptr) psub)
+                                                 "cid" (:pointer/target ptr)
+                                                 "seq" (:pointer/seq ptr)
+                                                 "leader_term" (:pointer/leader-term ptr)
+                                                 "authority" (:pointer/authority ptr)
+                                                 "sig" (:pointer/sig ptr)
+                                                 "timestamp" (:pointer/timestamp ptr)}
+                                          (:pointer/sig-alg ptr) (assoc "sig_alg" (name (:pointer/sig-alg ptr)))
+                                          (:pointer/mldsa65-pk ptr) (assoc "mldsa65_pk" (:pointer/mldsa65-pk ptr))
+                                          (:pointer/mldsa65-sig ptr) (assoc "mldsa65_sig" (:pointer/mldsa65-sig ptr))
+                                          (:pointer/mldsa65-pk-sig ptr) (assoc "mldsa65_pk_sig" (:pointer/mldsa65-pk-sig ptr)))))))
+                            (sort-by #(get % "path"))
+                            vec)
+                  ptr-tombs (->> raw-ptrs
+                                 (keep (fn [[k ptr]]
+                                         (let [p (if (vector? k) (str (second k)) (str k))]
+                                           (when (and (nil? (:pointer/target ptr))
+                                                      (or (str/blank? prefix) (str/starts-with? p prefix)))
+                                             p)))))
+                  tombs (->> (concat (or (:tombstones st) #{}) ptr-tombs)
+                             (map str)
+                             distinct
+                             (filter #(or (str/blank? prefix) (str/starts-with? % prefix)))
+                             sort
+                             vec)]
+              (send-response exchange
+                             {:response/status 200
+                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                              :response/body (if (= method :HEAD)
+                                               nil
+                                               (json/write-str {"ok" true
+                                                                "count" (count ptrs)
+                                                                "pointers" ptrs
+                                                                "tombstones" tombs}))})))
 
           :else
-          (let [[body-bytes body-exceeded?] (with-open [is (.getRequestBody exchange)]
-                                              (read-body-bounded is 65536))]
-            (if body-exceeded?
-              (send-response exchange
-                             {:response/status 413
-                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                              :response/body (json/write-str {"ok" false "error" "payload-too-large"})})
-              (let [body-str (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                               (String. ^bytes body-bytes StandardCharsets/UTF_8))
-                    parsed (or (when body-str
-                                 (try (json/read-str body-str) (catch Exception _ nil)))
-                               (when body-str
-                                 (try (edn/read-string body-str) (catch Exception _ nil)))
-                               (when (and body-bytes (pos? (alength ^bytes body-bytes)))
-                                 (try (fressian/decode-wire body-bytes) (catch Exception _ nil))))
-                    raw-ptr (when (map? parsed)
-                              (or (get parsed "pointer") (:pointer parsed) parsed))
-                    ptr (normalize-artifact-pointer raw-ptr)]
-                (if-not ptr
-                  (send-response exchange
-                                 {:response/status 400
-                                  :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                  :response/body (json/write-str {"ok" false "error" "invalid-pointer"})})
-                  (let [_ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
-                            (infra/resolve-cid-blob! target-rt (:pointer/target ptr) now-ms)
-                            (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
-                              (let [inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
-                                    sid (or (:subnet-id inst) (:pointer/subnet ptr))
-                                    prev-ptr (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                                                 (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
-                                    prev-target (:pointer/target prev-ptr)]
-                                (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
-                                  (infra/resolve-cid-blob! target-rt prev-target now-ms)))))
-                        sub-res (infra/submit-event! target-rt
-                                                     {:type :publish-pointer
-                                                      :pointer ptr
-                                                      :sender (or (:pointer/authority ptr) (:default-sender target-rt))
-                                                      :now-ms now-ms})
-                        after-diag (:diagnostics @(:shell-atom target-rt))
-                        accepted? (boolean (:applied? sub-res))
-                        inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
-                        sid (:subnet-id inst)
-                        existing (when inst
-                                   (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                                       (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]])
-                                       (get-in inst [:pointers [(str sid) (:pointer/path ptr)]])
-                                       (get-in inst [:pointers (:pointer/path ptr)])))
-                        idempotent? (boolean
-                                     (and (not accepted?)
-                                          existing
-                                          (= (:pointer/target existing) (:pointer/target ptr))
-                                          (>= (long (or (:pointer/seq existing) 0))
-                                              (long (or (:pointer/seq ptr) 0)))))]
-                    (cond
-                      accepted?
-                      (send-response exchange
-                                     {:response/status 200
-                                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                      :response/body (json/write-str {"ok" true
-                                                                      "path" (:pointer/path ptr)
-                                                                      "cid" (:pointer/target ptr)
-                                                                      "seq" (:pointer/seq ptr)
-                                                                      "authority" (:pointer/authority ptr)
-                                                                      "tombstoned" (nil? (:pointer/target ptr))})})
-
-                      idempotent?
-                      (send-response exchange
-                                     {:response/status 200
-                                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                      :response/body (json/write-str {"ok" true
-                                                                      "idempotent" true
-                                                                      "path" (:pointer/path ptr)
-                                                                      "cid" (:pointer/target existing)
-                                                                      "seq" (:pointer/seq existing)
-                                                                      "authority" (:pointer/authority existing)
-                                                                      "tombstoned" (nil? (:pointer/target existing))})})
-
-                      :else
-                      (send-response exchange
-                                     {:response/status 403
-                                      :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                                      :response/body (json/write-str {"ok" false
-                                                                      "error" (name (or (:error sub-res) (:last-error after-diag) :pointer-rejected))
-                                                                      "path" (:pointer/path ptr)
-                                                                      "seq" (:pointer/seq ptr)})}))))))))
-
-        (= clean-path "/artifact/v1/list")
-        (if-not (or (= method :GET) (= method :HEAD))
           (send-response exchange
-                         {:response/status 405
-                          :response/headers {"Allow" "GET, HEAD" "Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
-          (let [query-params (parse-query-params (get-in req [:request/uri :query]))
-                prefix (or (get query-params "prefix") (get query-params "path_prefix") "")
-                st @(:subnet-atom target-rt)
-                raw-ptrs (merge (get-in st [:data :pointers] {}) (:pointers st {}))
-                ptrs (->> raw-ptrs
-                          (keep (fn [[k ptr]]
-                                  (let [psub (when (vector? k) (str (first k)))
-                                        p (if (vector? k) (str (second k)) (str k))]
-                                    (when (and (some? (:pointer/target ptr))
-                                               (or (str/blank? prefix) (str/starts-with? p prefix)))
-                                      (cond-> {"path" p
-                                               "subnet" (or (:pointer/subnet ptr) psub)
-                                               "cid" (:pointer/target ptr)
-                                               "seq" (:pointer/seq ptr)
-                                               "leader_term" (:pointer/leader-term ptr)
-                                               "authority" (:pointer/authority ptr)
-                                               "sig" (:pointer/sig ptr)
-                                               "timestamp" (:pointer/timestamp ptr)}
-                                        (:pointer/sig-alg ptr) (assoc "sig_alg" (name (:pointer/sig-alg ptr)))
-                                        (:pointer/mldsa65-pk ptr) (assoc "mldsa65_pk" (:pointer/mldsa65-pk ptr))
-                                        (:pointer/mldsa65-sig ptr) (assoc "mldsa65_sig" (:pointer/mldsa65-sig ptr))
-                                        (:pointer/mldsa65-pk-sig ptr) (assoc "mldsa65_pk_sig" (:pointer/mldsa65-pk-sig ptr)))))))
-                          (sort-by #(get % "path"))
-                          vec)
-                ptr-tombs (->> raw-ptrs
-                               (keep (fn [[k ptr]]
-                                       (let [p (if (vector? k) (str (second k)) (str k))]
-                                         (when (and (nil? (:pointer/target ptr))
-                                                    (or (str/blank? prefix) (str/starts-with? p prefix)))
-                                           p)))))
-                tombs (->> (concat (or (:tombstones st) #{}) ptr-tombs)
-                           (map str)
-                           distinct
-                           (filter #(or (str/blank? prefix) (str/starts-with? % prefix)))
-                           sort
-                           vec)]
-            (send-response exchange
-                           {:response/status 200
-                            :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                            :response/body (if (= method :HEAD)
-                                             nil
-                                             (json/write-str {"ok" true
-                                                              "count" (count ptrs)
-                                                              "pointers" ptrs
-                                                              "tombstones" tombs}))})))
-
-        :else
-        (send-response exchange
-                       {:response/status 404
-                        :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                        :response/body (json/write-str {"ok" false "error" "not-found" "path" path})})))))
+                         {:response/status 404
+                          :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                          :response/body (json/write-str {"ok" false "error" "not-found" "path" path})}))))))
 
 (defn- make-port-80-handler
   ([subnet-runtime https-port limiter-atom]

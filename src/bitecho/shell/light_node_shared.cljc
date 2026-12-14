@@ -497,7 +497,10 @@
                                                       (send-async! @conn-atom live-envs on-val-result!)
                                                       (on-val-result! false))))))))]
                                     (if-let [exec-planned! (:execute-planned-effects! io)]
-                                      (exec-planned! state-atom eff-domain-verb effective-map res1 art-relay after-planned!)
+                                      (exec-planned! state-atom eff-domain-verb effective-map
+                                                     (assoc res1 :blob-auth-identity identity)
+                                                     art-relay
+                                                     #(after-planned! (dissoc % :blob-auth-identity)))
                                       (after-planned! res1)))))]
                           (cond
                             (:stage-c-verb? cls2)
@@ -529,7 +532,7 @@
                                         (after-cmd! (cond-> (dissoc prep :ok?)
                                                       (and hyd? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
                                         ((:post-artifact! io)
-                                         art-relay "storage-put" (:publish-intent prep)
+                                         art-relay "storage-put" (assoc (:publish-intent prep) :blob-auth-identity identity)
                                          (fn [net-receipt]
                                            (let [committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
                                                  committed (cond-> committed
@@ -551,7 +554,7 @@
                                                       (after-cmd! (assoc (dissoc committed :ok?)
                                                                          :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))]
                                   (if art-relay
-                                    ((:post-artifact! io) art-relay "artifact-put" (:publish-intent prep) finish-art!)
+                                    ((:post-artifact! io) art-relay "artifact-put" (assoc (:publish-intent prep) :blob-auth-identity identity) finish-art!)
                                     (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
 
                             :else
@@ -893,9 +896,12 @@
                                                       (when (and (= "artifact-revoke" eff-domain-verb) art-relay)
                                                         ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res1)))
                                                       (if-let [exec-planned! (:execute-planned-effects! io)]
-                                                        (exec-planned! state-atom eff-domain-verb cmd-map res1 art-relay after-net-prep!)
+                                                        (exec-planned! state-atom eff-domain-verb cmd-map
+                                                                       (assoc res1 :blob-auth-identity identity)
+                                                                       art-relay
+                                                                       #(after-net-prep! (dissoc % :blob-auth-identity)))
                                                         (if (and art-relay (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb) (:replicate-pointer! io))
-                                                          ((:replicate-pointer! io) state-atom eff-domain-verb res1 art-relay #(after-net-prep! res1))
+                                                          ((:replicate-pointer! io) state-atom eff-domain-verb (assoc res1 :blob-auth-identity identity) art-relay #(after-net-prep! res1))
                                                           (after-net-prep! res1)))))]
                                               (cond
                                                 (:stage-c-verb? cls)
@@ -927,7 +933,7 @@
                                                             (after-cmd! (cond-> (dissoc prep :ok?)
                                                                           (and hyd-read? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
                                                             ((:post-artifact! io)
-                                                             art-relay "storage-put" (:publish-intent prep)
+                                                             art-relay "storage-put" (assoc (:publish-intent prep) :blob-auth-identity identity)
                                                              (fn [net-receipt]
                                                                (let [committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
                                                                      committed (cond-> committed
@@ -949,7 +955,7 @@
                                                                           (after-cmd! (assoc (dissoc committed :ok?)
                                                                                              :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))]
                                                       (if art-relay
-                                                        ((:post-artifact! io) art-relay "artifact-put" (:publish-intent prep) finish-art!)
+                                                        ((:post-artifact! io) art-relay "artifact-put" (assoc (:publish-intent prep) :blob-auth-identity identity) finish-art!)
                                                         (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
 
                                                 :else

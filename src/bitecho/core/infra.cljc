@@ -11,6 +11,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [clojure.string :as str])
   #?(:clj (:import [java.net URLDecoder]
@@ -1308,11 +1309,284 @@
   512)
 
 (def default-peer-http-agent-config
-  "BIP-027 S6.4: Bounded outbound `http.Agent` settings for peer replication & heartbeats."
+  "BIP-027 S6.4: Bounded outbound `http.Agent` settings for peer heartbeats & control plane."
   {:keep-alive? true
    :max-sockets 16
    :max-free-sockets 4
    :timeout-ms 15000})
+
+(def default-peer-replication-http-agent-config
+  "BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE: Dedicated bounded outbound `http.Agent`
+   for bulk peer artifact replication, strictly isolated from `default-peer-http-agent-config`
+   so 1 MiB blob replication can never starve peer heartbeats."
+  {:keep-alive? true
+   :max-sockets 2
+   :max-free-sockets 1
+   :timeout-ms 15000})
+
+(defn init-peer-replication-queue
+  "Initializes a pure single-authority bounded per-peer artifact replication queue (Rules 2, 4, 5)."
+  ([] (init-peer-replication-queue nil))
+  ([opts]
+   {:max-in-flight-per-peer (max 1 (long (or (:max-in-flight-per-peer opts) 1)))
+    :max-queued-per-peer (max 1 (long (or (:max-queued-per-peer opts) 64)))
+    :default-backoff-ms (max 250 (long (or (:default-backoff-ms opts) 2000)))
+    :next-req-id 1
+    :peers {}}))
+
+(defn- dispatch-peer-ready
+  [q peer now-ms]
+  (let [max-inf (:max-in-flight-per-peer q)
+        ps (get-in q [:peers peer] {:in-flight {} :pending [] :backoff-until-ms 0})
+        backoff-until (long (or (:backoff-until-ms ps) 0))]
+    (if (< (long now-ms) backoff-until)
+      [q []]
+      (loop [cur-q q
+             cur-ps ps
+             effs []]
+        (if (and (< (count (:in-flight cur-ps)) max-inf)
+                 (seq (:pending cur-ps)))
+          (let [item (first (:pending cur-ps))
+                req-id (:next-req-id cur-q)
+                next-ps (-> cur-ps
+                            (assoc :pending (vec (rest (:pending cur-ps))))
+                            (assoc-in [:in-flight req-id] item))
+                next-q (-> cur-q
+                           (assoc :next-req-id (inc req-id))
+                           (assoc-in [:peers peer] next-ps))]
+            (recur next-q
+                   next-ps
+                   (conj effs {:effect :dispatch-peer-replication
+                               :peer peer
+                               :req-id req-id
+                               :item item})))
+          [cur-q effs])))))
+
+(defn enqueue-peer-replication
+  "Enqueues a replication item for `peer` under strict in-flight and queue bounds.
+   Emits `:dispatch-peer-replication` when capacity is available and peer is not in backoff,
+   or counted `:diagnose` `:peer-artifact-replicate-queue-full` on overflow (Rule 5)."
+  [q peer item now-ms]
+  (let [ps (get-in q [:peers peer] {:in-flight {} :pending [] :backoff-until-ms 0})
+        max-inf (:max-in-flight-per-peer q)
+        max-qd (:max-queued-per-peer q)
+        backoff-until (long (or (:backoff-until-ms ps) 0))
+        can-dispatch-now? (and (>= (long now-ms) backoff-until)
+                               (< (count (:in-flight ps)) max-inf)
+                               (empty? (:pending ps)))]
+    (cond
+      can-dispatch-now?
+      (let [req-id (:next-req-id q)
+            ps' (assoc-in ps [:in-flight req-id] item)
+            q' (-> q
+                   (assoc :next-req-id (inc req-id))
+                   (assoc-in [:peers peer] ps'))]
+        {:accepted? true
+         :queue q'
+         :effects [{:effect :dispatch-peer-replication
+                    :peer peer
+                    :req-id req-id
+                    :item item}]})
+
+      (< (count (:pending ps)) max-qd)
+      (let [ps' (update ps :pending conj item)
+            q' (assoc-in q [:peers peer] ps')
+            [q'' effs] (dispatch-peer-ready q' peer now-ms)]
+        {:accepted? true
+         :queue q''
+         :effects effs})
+
+      :else
+      {:accepted? false
+       :queue q
+       :effects [{:effect :diagnose
+                  :type :diagnose
+                  :reason :peer-artifact-replicate-queue-full
+                  :peer peer
+                  :queued (count (:pending ps))
+                  :in-flight (count (:in-flight ps))}]})))
+
+(defn complete-peer-replication
+  "Completes an in-flight replication request `req-id` for `peer`, applying peer backoff
+   on 429/503/timeout/error and dispatching the next queued item when eligible."
+  [q peer req-id {:keys [ok? status retry-after-ms error]} now-ms]
+  (let [ps (get-in q [:peers peer] {:in-flight {} :pending [] :backoff-until-ms 0})
+        ps1 (update ps :in-flight dissoc req-id)
+        needs-backoff? (or (not ok?)
+                           (= status 429)
+                           (= status 503)
+                           (some? error))
+        backoff-ms (if needs-backoff?
+                     (max (long (:default-backoff-ms q))
+                          (long (or retry-after-ms 0)))
+                     0)
+        ps2 (if needs-backoff?
+              (assoc ps1 :backoff-until-ms (max (long (or (:backoff-until-ms ps1) 0))
+                                                (+ (long now-ms) backoff-ms)))
+              ps1)
+        q1 (assoc-in q [:peers peer] ps2)
+        [q2 effs] (dispatch-peer-ready q1 peer now-ms)]
+    {:queue q2
+     :effects effs}))
+
+(defn drain-peer-replication
+  "Advances time to `now-ms` and dispatches any queued replication items whose peer backoff has expired."
+  [q now-ms]
+  (reduce (fn [{:keys [queue effects]} peer]
+            (let [[q' effs'] (dispatch-peer-ready queue peer now-ms)]
+              {:queue q' :effects (into effects effs')}))
+          {:queue q :effects []}
+          (keys (:peers q))))
+
+(defn evaluate-artifact-http-pressure
+  "Pure adaptive pressure gate for `POST`/`GET /artifact/v1/blob` (BUG-BIP044-EAGER-REPLICATION-BACKPRESSURE).
+   - `:nominal` -> admitted.
+   - `:elevated` -> non-replicated client `POST` returns 429 + `Retry-After` so uploaders pace down;
+                    replicated peer writes and reads still proceed.
+   - `:shedding` -> all `POST` and `GET` blob requests return 503 + `Retry-After`."
+  [{:keys [pressure-state backoff-ms method replicated?]}]
+  (let [tier (or pressure-state :nominal)
+        b-ms (max 1000 (long (or backoff-ms 1000)))
+        retry-sec (long (max 1 (quot (+ b-ms 999) 1000)))]
+    (cond
+      (= tier :shedding)
+      {:admitted? false
+       :status 503
+       :error "server-busy-shedding"
+       :retry-after-ms b-ms
+       :retry-after-sec retry-sec
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :artifact-http-shed-pressure
+                  :pressure-state tier
+                  :method method}}
+
+      (and (= tier :elevated) (= method :POST) (not replicated?))
+      {:admitted? false
+       :status 429
+       :error "server-busy-backpressure"
+       :retry-after-ms b-ms
+       :retry-after-sec retry-sec
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :artifact-http-backpressure
+                  :pressure-state tier
+                  :method method}}
+
+      :else
+      {:admitted? true})))
+
+(def ^:const http-blob-auth-max-skew-ms
+  "Maximum allowed clock skew (5 minutes) for signed HTTP `POST /artifact/v1/blob` requests."
+  300000)
+
+(defn verify-peer-artifact-hmac
+  "Fail-closed constant-time HMAC comparator for peer-replicated `POST /artifact/v1/blob`.
+   Always returns `false` when `expected` or `got` is nil, blank, or differs in length
+   (never fails open when `:tls-secret` is absent)."
+  [expected got]
+  (if (and (string? expected)
+           (string? got)
+           (pos? (count expected))
+           (= (count expected) (count got)))
+    (let [n (count expected)]
+      (loop [i 0
+             diff 0]
+        (if (< i n)
+          (recur (inc i)
+                 (bit-or diff (bit-xor #?(:clj (int (.charAt ^String expected i))
+                                          :cljs (.charCodeAt expected i))
+                                       #?(:clj (int (.charAt ^String got i))
+                                          :cljs (.charCodeAt got i)))))
+          (zero? diff))))
+    false))
+
+(defn http-blob-auth-signing-payload
+  "Canonical Fressian signing payload for `POST /artifact/v1/blob` authentication."
+  [cid ts-ms]
+  ["bitecho-http-blob-v1" (normalize-cid cid) (long ts-ms)])
+
+(defn sign-http-blob-auth
+  "Signs HTTP `POST /artifact/v1/blob` auth headers (`X-Bitecho-Pubkey`, `X-Bitecho-Blob-Ts`,
+   `X-Bitecho-Blob-Sig`) using raw private key bytes or a 1-arg signing function `(fn [payload-bytes] sig-bytes)`."
+  [signer pubkey-hex cid ts-ms]
+  (let [norm-cid (normalize-cid cid)
+        ts (long ts-ms)
+        payload (http-blob-auth-signing-payload norm-cid ts)
+        sig-bytes (if (fn? signer)
+                    (signer (crypto/canonical-signing-bytes payload))
+                    (crypto/sign-canonical signer payload))
+        sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
+    {"X-Bitecho-Pubkey" (str/lower-case (str pubkey-hex))
+     "X-Bitecho-Blob-Ts" (str ts)
+     "X-Bitecho-Blob-Sig" sig-hex}))
+
+(defn verify-http-blob-auth
+  "Fail-closed verifier for signed HTTP `POST /artifact/v1/blob` headers (closes unsigned
+   `X-Bitecho-Pubkey` DoS bypass). Returns `{:ok? true :sender pubkey}` or
+   `{:ok? false :error ... :diagnose {...}}`."
+  [{:keys [pubkey sig-hex ts-str cid now-ms max-skew-ms]}]
+  (let [pk (when (string? pubkey) (str/lower-case (str/trim pubkey)))
+        sig (when (string? sig-hex) (str/lower-case (str/trim sig-hex)))
+        norm-cid (normalize-cid cid)
+        skew-cap (long (or max-skew-ms http-blob-auth-max-skew-ms))
+        parsed-ts (when (and (some? ts-str) (not (str/blank? (str ts-str))))
+                    (try
+                      #?(:clj (Long/parseLong (str/trim (str ts-str)))
+                         :cljs (let [s (str/trim (str ts-str))]
+                                 (when (re-matches #"^-?\d+$" s)
+                                   (js/parseInt s 10))))
+                      (catch #?(:clj Exception :cljs :default) _ nil)))
+        fail (fn [err]
+               {:ok? false
+                :error err
+                :diagnose {:effect :diagnose
+                           :type :diagnose
+                           :reason :http-blob-auth-failed
+                           :error err
+                           :cid norm-cid}})]
+    (cond
+      (or (nil? pk) (str/blank? pk))
+      (fail :missing-blob-pubkey)
+
+      (or (nil? sig) (str/blank? sig))
+      (fail :missing-blob-signature)
+
+      (nil? parsed-ts)
+      (fail :invalid-blob-timestamp)
+
+      (nil? norm-cid)
+      (fail :invalid-blob-cid)
+
+      (> (Math/abs (- (long now-ms) (long parsed-ts))) skew-cap)
+      (fail :blob-timestamp-skew-exceeded)
+
+      :else
+      (let [payload (http-blob-auth-signing-payload norm-cid parsed-ts)
+            valid? (try
+                     (let [sig-bytes (basalt/hex->bytes sig)]
+                       (true? (crypto/verify-canonical pk payload sig-bytes)))
+                     (catch #?(:clj Exception :cljs :default) _ false))]
+        (if valid?
+          {:ok? true :sender pk :ts-ms parsed-ts}
+          (fail :invalid-blob-signature))))))
+
+(defn compute-retry-after-delay-ms
+  "Pure Retry-After delay calculator for HTTP 429/503 chunk upload backoff.
+   Honors numeric `Retry-After` seconds header clamped to `[250, 30000]`,
+   or falls back to bounded exponential backoff `min(30000, 250 * (attempt + 1))`."
+  [retry-after-header attempt]
+  (let [parsed-sec (when (and (some? retry-after-header)
+                              (not (str/blank? (str retry-after-header))))
+                     (let [s (str/trim (str retry-after-header))]
+                       (when (re-matches #"^\d+$" s)
+                         #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
+                            :cljs (let [n (js/parseInt s 10)]
+                                    (when-not (js/isNaN n) n))))))
+        raw-ms (if (some? parsed-sec)
+                 (* 1000 (long parsed-sec))
+                 (* 250 (inc (max 0 (long (or attempt 0))))))]
+    (long (max 250 (min 30000 raw-ms)))))
 
 (defn plan-idle-agent-reap
   "BIP-027 S6.4: Purely plans reaping of BOTH idle anonymous (`>= anon-idle-ms`, default 10s)

@@ -502,7 +502,7 @@
             "governance" "governance-replication-rejected" "lab-subnets" "subnet-anchors"
             "blob-store" "blobs" "pointers" "bips" "bounties" "circles" "circle-responses"
             "regression-vectors" "subnet-regression-vectors" "scheduled-upgrades" "activated-upgrades" "subnet-policies"
-            "entries" "hot-bytes" "unpinned-bytes" "access-seq" "max-hot-bytes" "max-unpinned-bytes"
+            "entries" "hot-bytes" "committed-bytes" "unpinned-bytes" "access-seq" "max-hot-bytes" "max-unpinned-bytes"
             "evicted-hot" "evicted-unpinned" "cache-misses" "cid-mismatch" "dangling-pointers"
             "builders-stewards" "mesh-validators" "anchor-agent-users"
             "invalid-lab-subnet-rejected" "bip-admission-rejected" "sybil-bounty-claim-rejected"

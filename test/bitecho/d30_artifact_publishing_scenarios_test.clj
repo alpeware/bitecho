@@ -9,6 +9,7 @@
    7. `S-D30-5`: 3-node in-memory mesh + HTTPS relay P2P broadcast propagation & `import-poll` live forwarding repro"
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
+            [bitecho.core.infra :as core-infra]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
@@ -515,8 +516,12 @@
                         blob-body (json/write-str {"bytes_hex" (basalt/bytes->hex (.getBytes "# Bitecho Skill v2\n" StandardCharsets/UTF_8))
                                                    "cid" skill-cid
                                                    "media_type" "text/markdown; charset=utf-8"})
+                        blob-auth (core-infra/sign-http-blob-auth (kp->sk nexus-kp) k-nexus skill-cid (System/currentTimeMillis))
                         b-req (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/blob")))
                                   (.header "Content-Type" "application/json")
+                                  (.header "X-Bitecho-Pubkey" (get blob-auth "X-Bitecho-Pubkey"))
+                                  (.header "X-Bitecho-Blob-Ts" (get blob-auth "X-Bitecho-Blob-Ts"))
+                                  (.header "X-Bitecho-Blob-Sig" (get blob-auth "X-Bitecho-Blob-Sig"))
                                   (.POST (HttpRequest$BodyPublishers/ofString blob-body StandardCharsets/UTF_8))
                                   (.build))
                         b-resp (.send client b-req (HttpResponse$BodyHandlers/ofString))

@@ -10,6 +10,7 @@
             [bitecho.bip040-wave-c-test]
             [bitecho.bip041-dns-delegation-test]
             [bitecho.bip042-transport-discovery-test]
+            [bitecho.bip044-replication-backpressure-test]
             [bitecho.bip047-phase1b-hybrid-handshake-test]
             [bitecho.bip047-phase2a-hybrid-signatures-test]
             [bitecho.bip047-phase2b-live-hybrid-wiring-test]

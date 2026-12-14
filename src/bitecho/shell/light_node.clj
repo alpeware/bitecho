@@ -961,9 +961,22 @@
       {:ok? true :skipped? true}
       (try
         (let [^bytes bs (:blob-bytes pub-art)
-              b-req (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob")))
-                        (.timeout (Duration/ofMillis 15000))
-                        (.header "Content-Type" (or (:media-type pub-art) "application/octet-stream"))
+              id-map (:blob-auth-identity res)
+              blob-cid (or (:cid pub-art) (get-in pub-art [:pointer :pointer/target]))
+              blob-signer (or (:privkey-bytes id-map)
+                              (when-let [kprov (:key-provider id-map)]
+                                #(kp/sign kprov %)))
+              blob-pk (or (:pubkey-hex id-map)
+                          (when-let [kprov (:key-provider id-map)]
+                            (kp/public-key kprov)))
+              auth-hdrs (when (and blob-signer blob-pk blob-cid)
+                          (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (System/currentTimeMillis)))
+              b-bldr (-> (HttpRequest/newBuilder (URI/create (str base "/artifact/v1/blob")))
+                         (.timeout (Duration/ofMillis 15000))
+                         (.header "Content-Type" (or (:media-type pub-art) "application/octet-stream")))
+              _ (when blob-cid (.header b-bldr "X-Bitecho-Blob-Cid" (str blob-cid)))
+              _ (doseq [[k v] auth-hdrs] (.header b-bldr k v))
+              b-req (-> b-bldr
                         (.POST (HttpRequest$BodyPublishers/ofByteArray bs))
                         (.build))
               b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofString))]
@@ -1241,24 +1254,32 @@
       (str/replace #"/+$" "")))
 
 (defn- default-http-post-blob!
-  [relay-base-url pubkey blob]
-  (try
-    (let [client (default-http-client)
-          url (str (jvm-artifact-base-url relay-base-url) "/artifact/v1/blob")
-          req (-> (HttpRequest/newBuilder (URI/create url))
-                  (.timeout (Duration/ofSeconds 10))
-                  (.header "Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian"))
-                  (.header "X-Bitecho-Blob-Cid" (:blob/cid blob))
-                  (.header "X-Bitecho-Pubkey" (str pubkey))
-                  (.POST (HttpRequest$BodyPublishers/ofByteArray ^bytes (:blob/bytes blob)))
-                  (.build))
-          resp (.send client req (HttpResponse$BodyHandlers/ofString))
-          code (.statusCode resp)]
-      (if (<= 200 code 299)
-        {:ok? true :status code :body (.body resp)}
-        {:ok? false :status code :error (str "http-" code) :body (.body resp)}))
-    (catch Exception e
-      {:ok? false :status 0 :error (.getMessage e)})))
+  ([relay-base-url pubkey blob]
+   (default-http-post-blob! relay-base-url pubkey blob nil))
+  ([relay-base-url pubkey blob signer]
+   (try
+     (let [client (default-http-client)
+           url (str (jvm-artifact-base-url relay-base-url) "/artifact/v1/blob")
+           auth-hdrs (when (and signer pubkey (:blob/cid blob))
+                       (core-infra/sign-http-blob-auth signer pubkey (:blob/cid blob) (System/currentTimeMillis)))
+           bldr (-> (HttpRequest/newBuilder (URI/create url))
+                    (.timeout (Duration/ofSeconds 10))
+                    (.header "Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian"))
+                    (.header "X-Bitecho-Blob-Cid" (:blob/cid blob))
+                    (.header "X-Bitecho-Pubkey" (str (or (get auth-hdrs "X-Bitecho-Pubkey") pubkey))))
+           _ (when auth-hdrs
+               (.header bldr "X-Bitecho-Blob-Ts" (get auth-hdrs "X-Bitecho-Blob-Ts"))
+               (.header bldr "X-Bitecho-Blob-Sig" (get auth-hdrs "X-Bitecho-Blob-Sig")))
+           req (-> bldr
+                   (.POST (HttpRequest$BodyPublishers/ofByteArray ^bytes (:blob/bytes blob)))
+                   (.build))
+           resp (.send client req (HttpResponse$BodyHandlers/ofString))
+           code (.statusCode resp)]
+       (if (<= 200 code 299)
+         {:ok? true :status code :body (.body resp)}
+         {:ok? false :status code :error (str "http-" code) :body (.body resp)}))
+     (catch Exception e
+       {:ok? false :status 0 :error (.getMessage e)}))))
 
 (defn- default-http-post-pointer!
   [relay-base-url pubkey pointer]
@@ -1314,7 +1335,8 @@
          :state st'
          :effects (vec (:effects packed))})
       (let [own-pk (kp/public-key key-provider)
-            post-blob! (or http-post-blob-fn #(default-http-post-blob! relay-url own-pk %))
+            blob-signer #(kp/sign key-provider %)
+            post-blob! (or http-post-blob-fn #(default-http-post-blob! relay-url own-pk % blob-signer))
             post-ptr! (or http-post-pointer-fn #(default-http-post-pointer! relay-url own-pk %))
             blob-res (post-blob! (:blob packed))]
         (if-not (:ok? blob-res)
@@ -3001,11 +3023,13 @@
       :else
       (try
         (let [client (default-http-client)
-              post-req! (fn [subpath payload-str content-type timeout-ms]
-                          (let [req (-> (HttpRequest/newBuilder)
-                                        (.uri (URI/create (str base-url subpath)))
-                                        (.timeout (Duration/ofMillis (long timeout-ms)))
-                                        (.header "Content-Type" content-type)
+              post-req! (fn [subpath payload-str content-type timeout-ms extra-hdrs]
+                          (let [bldr (-> (HttpRequest/newBuilder)
+                                         (.uri (URI/create (str base-url subpath)))
+                                         (.timeout (Duration/ofMillis (long timeout-ms)))
+                                         (.header "Content-Type" content-type))
+                                _ (doseq [[k v] extra-hdrs] (.header bldr k v))
+                                req (-> bldr
                                         (.POST (HttpRequest$BodyPublishers/ofString payload-str StandardCharsets/UTF_8))
                                         (.build))
                                 r (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
@@ -3016,13 +3040,24 @@
               needs-blob? (contains? #{"artifact-put" "put" "storage-put"} (str verb))
               blob (or (get resp "blob") (:blob resp))
               ptr (or (get resp "pointer") (:pointer resp))
+              id-map (:blob-auth-identity resp)
+              blob-signer (or (:privkey-bytes id-map)
+                              (when-let [kprov (:key-provider id-map)]
+                                #(kp/sign kprov %)))
+              blob-pk (or (:pubkey-hex id-map)
+                          (when-let [kprov (:key-provider id-map)]
+                            (kp/public-key kprov)))
+              blob-auth (when (and needs-blob? blob blob-signer blob-pk (:blob/cid blob))
+                          (core-infra/sign-http-blob-auth blob-signer blob-pk (:blob/cid blob) (System/currentTimeMillis)))
               blob-res (if (and needs-blob? blob)
                          (post-req! "/artifact/v1/blob"
                                     (json/write-str {"bytes_hex" (basalt/bytes->hex (:blob/bytes blob))
                                                      "cid" (:blob/cid blob)
                                                      "media_type" (or (:blob/media-type blob) "application/octet-stream")})
                                     "application/json"
-                                    30000)
+                                    30000
+                                    (merge (when (:blob/cid blob) {"X-Bitecho-Blob-Cid" (:blob/cid blob)})
+                                           blob-auth))
                          {:ok? true :status 200})]
           (if-not (:ok? blob-res)
             {:ok? false
@@ -3033,7 +3068,8 @@
                             (post-req! "/artifact/v1/pointer"
                                        (pr-str ptr)
                                        "application/edn"
-                                       15000)
+                                       15000
+                                       nil)
                             {:ok? true :status 200})]
               (if (:ok? ptr-res)
                 {:ok? true :endpoints [base-url]}
@@ -3102,34 +3138,48 @@
       {:applied? false :ok? true :response resp})))
 
 (defn- jvm-upload-blob-with-retry!
-  [^HttpClient client base-url ^bytes raw-bytes content-type expected-cid max-retries]
-  (loop [n 0]
-    (let [res (try
-                (let [req (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/blob")))
-                              (.timeout (Duration/ofSeconds 30))
-                              (.header "Content-Type" content-type)
-                              (.POST (HttpRequest$BodyPublishers/ofByteArray raw-bytes))
-                              (.build))
-                      resp (.send client req (HttpResponse$BodyHandlers/ofString))
-                      status (.statusCode resp)
-                      body (.body resp)
-                      parsed (try (json/read-str body) (catch Exception _ nil))
-                      got-cid (some-> (get parsed "cid") str str/lower-case)]
-                  (cond
-                    (and (= 200 status) (or (nil? expected-cid) (= got-cid expected-cid)))
-                    {:ok? true :cid (or got-cid expected-cid)}
+  ([^HttpClient client base-url ^bytes raw-bytes content-type expected-cid max-retries]
+   (jvm-upload-blob-with-retry! client base-url raw-bytes content-type expected-cid max-retries nil nil))
+  ([^HttpClient client base-url ^bytes raw-bytes content-type expected-cid max-retries signer owner-pk]
+   (loop [n 0]
+     (let [res (try
+                 (let [auth-hdrs (when (and signer owner-pk expected-cid)
+                                   (core-infra/sign-http-blob-auth signer owner-pk expected-cid (System/currentTimeMillis)))
+                       bldr (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/blob")))
+                                (.timeout (Duration/ofSeconds 30))
+                                (.header "Content-Type" content-type))
+                       _ (when expected-cid
+                           (.header bldr "X-Bitecho-Blob-Cid" expected-cid))
+                       _ (doseq [[k v] auth-hdrs]
+                           (.header bldr k v))
+                       req (-> bldr
+                               (.POST (HttpRequest$BodyPublishers/ofByteArray raw-bytes))
+                               (.build))
+                       resp (.send client req (HttpResponse$BodyHandlers/ofString))
+                       status (.statusCode resp)
+                       retry-after-hdr (some-> (.firstValue (.headers resp) "Retry-After")
+                                               (.orElse nil))
+                       body (.body resp)
+                       parsed (try (json/read-str body) (catch Exception _ nil))
+                       got-cid (some-> (get parsed "cid") str str/lower-case)]
+                   (cond
+                     (and (= 200 status) (or (nil? expected-cid) (= got-cid expected-cid)))
+                     {:ok? true :cid (or got-cid expected-cid)}
 
-                    (and (= 200 status) expected-cid (not= got-cid expected-cid))
-                    {:ok? false :status status :error "cid-mismatch" :detail (str got-cid "!=" expected-cid)}
+                     (and (= 200 status) expected-cid (not= got-cid expected-cid))
+                     {:ok? false :status status :error "cid-mismatch" :detail (str got-cid "!=" expected-cid)}
 
-                    :else
-                    {:ok? false :status status :error (str "http-" status) :detail body}))
-                (catch Exception e
-                  {:ok? false :error (.getMessage e)}))]
-      (cond
-        (:ok? res) res
-        (< n max-retries) (do (Thread/sleep (* 250 (inc n))) (recur (inc n)))
-        :else res))))
+                     :else
+                     {:ok? false :status status :retry-after retry-after-hdr :error (str "http-" status) :detail body}))
+                 (catch Exception e
+                   {:ok? false :error (.getMessage e)}))]
+       (cond
+         (:ok? res) res
+         (< n max-retries)
+         (do
+           (Thread/sleep (core-infra/compute-retry-after-delay-ms (:retry-after res) n))
+           (recur (inc n)))
+         :else res)))))
 
 (defn handle-jvm-artifact-put-chunked!
   "BIP-044 / BIP-017a JVM light-node handler for `artifact-put-chunked`."
@@ -3173,9 +3223,13 @@
                             (.readFully raf buf)
                             (.update total-md buf)
                             (let [ch-cid (fressian/bytes->hex (crypto/sha256 buf))
+                                  blob-signer (or (:privkey-bytes identity)
+                                                  (when-let [kprov (:key-provider identity)]
+                                                    #(kp/sign kprov %)))
                                   ures (jvm-upload-blob-with-retry!
                                         client base-url buf "application/octet-stream" ch-cid
-                                        chunk-const/default-max-retries-per-chunk)]
+                                        chunk-const/default-max-retries-per-chunk
+                                        blob-signer owner-pk)]
                               (if-not (:ok? ures)
                                 {:ok? false :error "chunk-upload-failed" :detail (:error ures) :chunk-index index :chunk-cid ch-cid}
                                 (recur (rest remaining) (conj acc {"index" index "cid" ch-cid "size" size})))))))
@@ -3203,9 +3257,13 @@
                       (let [jcs-bytes (fressian/utf8->bytes (:jcs-json built))
                             blob-cid (:blob-cid built)
                             mcid (:manifest-cid built)
+                            blob-signer (or (:privkey-bytes identity)
+                                            (when-let [kprov (:key-provider identity)]
+                                              #(kp/sign kprov %)))
                             mres (jvm-upload-blob-with-retry!
                                   client base-url jcs-bytes "application/json" blob-cid
-                                  chunk-const/default-max-retries-per-chunk)]
+                                  chunk-const/default-max-retries-per-chunk
+                                  blob-signer owner-pk)]
                         (if-not (:ok? mres)
                           {:response {"ok" false "error" "manifest-blob-upload-failed" "detail" (:error mres)}}
                           (if (or (nil? path-str) (str/blank? (str path-str)))

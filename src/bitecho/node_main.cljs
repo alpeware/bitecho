@@ -2586,10 +2586,22 @@
       (cb {:ok? true :skipped? true})
       (let [blob-url (str base "/artifact/v1/blob")
             ptr-url (str base "/artifact/v1/pointer")
-            ptr-edn (pr-str (:pointer pub-art))]
+            ptr-edn (pr-str (:pointer pub-art))
+            id-map (:blob-auth-identity res)
+            blob-cid (or (:cid pub-art) (get-in pub-art [:pointer :pointer/target]))
+            blob-signer (or (:privkey-bytes id-map)
+                            (when-let [kprov (:key-provider id-map)]
+                              #(kp/sign kprov %)))
+            blob-pk (or (:pubkey-hex id-map)
+                        (when-let [kprov (:key-provider id-map)]
+                          (kp/public-key kprov)))
+            auth-hdrs (when (and blob-signer blob-pk blob-cid)
+                        (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (.now js/Date)))]
         (http-post-bytes-detailed!
          blob-url (:blob-bytes pub-art)
-         {"Content-Type" (or (:media-type pub-art) "application/octet-stream")}
+         (merge {"Content-Type" (or (:media-type pub-art) "application/octet-stream")}
+                (when blob-cid {"X-Bitecho-Blob-Cid" blob-cid})
+                auth-hdrs)
          15000
          (fn [b-res]
            (if-not (and (:status b-res) (<= 200 (:status b-res) 299))
@@ -3104,14 +3116,16 @@
               own-pk (kp/public-key provider)
               blob (:blob packed)
               ptr (:pointer packed)
-              blob-buf (.from js/Buffer (:blob/bytes blob))]
+              blob-buf (.from js/Buffer (:blob/bytes blob))
+              auth-hdrs (core-infra/sign-http-blob-auth #(kp/sign provider %) own-pk (:blob/cid blob) (.now js/Date))]
           (node-http-request!
            (str base-url "/artifact/v1/blob")
            "POST"
-           {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
-            "X-Bitecho-Blob-Cid" (:blob/cid blob)
-            "X-Bitecho-Pubkey" own-pk
-            "Content-Length" (.-length blob-buf)}
+           (merge {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
+                   "X-Bitecho-Blob-Cid" (:blob/cid blob)
+                   "X-Bitecho-Pubkey" own-pk
+                   "Content-Length" (.-length blob-buf)}
+                  auth-hdrs)
            blob-buf
            10000
            (fn [b-res]
@@ -5102,67 +5116,88 @@
                      :detail "missing-blob-payload"
                      :relay-url base-url
                      :cid (or cid (get resp "cid") (:cid resp))}))
-              (let [upload-attempt!
+              (let [id-map (:blob-auth-identity resp)
+                    blob-signer (or (:privkey-bytes id-map)
+                                    (when-let [kprov (:key-provider id-map)]
+                                      #(kp/sign kprov %)))
+                    blob-pk (or (:pubkey-hex id-map)
+                                (when-let [kprov (:key-provider id-map)]
+                                  (kp/public-key kprov)))
+                    upload-attempt!
                     (fn upload-attempt! [attempt]
-                      (http-post-bytes-detailed!
-                       (str base-url "/artifact/v1/blob")
-                       raw-bytes
-                       {"Content-Type" media-type
-                        "X-Bitecho-Blob-Cid" cid}
-                       30000
-                       (fn [{:keys [status body error]}]
-                         (let [parsed (when (and (string? body) (not (str/blank? body)))
-                                        (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
-                               eval-res (core-infra/evaluate-artifact-blob-upload-response
-                                         {:status status
-                                          :parsed-body parsed
-                                          :transport-error error
-                                          :expected-cid cid})]
-                           (cond
-                             (:ok? eval-res)
-                             (post-ptr!)
+                      (let [auth-hdrs (when (and blob-signer blob-pk cid)
+                                        (core-infra/sign-http-blob-auth blob-signer blob-pk cid (.now js/Date)))]
+                        (http-post-bytes-detailed!
+                         (str base-url "/artifact/v1/blob")
+                         raw-bytes
+                         (merge {"Content-Type" media-type
+                                 "X-Bitecho-Blob-Cid" cid}
+                                auth-hdrs)
+                         30000
+                         (fn [{:keys [status body error]}]
+                           (let [parsed (when (and (string? body) (not (str/blank? body)))
+                                          (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
+                                 eval-res (core-infra/evaluate-artifact-blob-upload-response
+                                           {:status status
+                                            :parsed-body parsed
+                                            :transport-error error
+                                            :expected-cid cid})]
+                             (cond
+                               (:ok? eval-res)
+                               (post-ptr!)
 
-                             (and (:retryable? eval-res) (< attempt 2))
-                             (js/setTimeout #(upload-attempt! (inc attempt)) (* 250 (inc attempt)))
+                               (and (:retryable? eval-res) (< attempt 2))
+                               (js/setTimeout #(upload-attempt! (inc attempt))
+                                              (core-infra/compute-retry-after-delay-ms nil attempt))
 
-                             :else
-                             (when cb
-                               (cb {:ok? false
-                                    :error "artifact-blob-upload-failed"
-                                    :status (:status eval-res)
-                                    :detail (or (:detail eval-res) (name (or (:error eval-res) :upload-failed)))
-                                    :relay-url base-url
-                                    :cid cid})))))))]
+                               :else
+                               (when cb
+                                 (cb {:ok? false
+                                      :error "artifact-blob-upload-failed"
+                                      :status (:status eval-res)
+                                      :detail (or (:detail eval-res) (name (or (:error eval-res) :upload-failed)))
+                                      :relay-url base-url
+                                      :cid cid}))))))))]
                 (upload-attempt! 0))))
           (post-ptr!))))))
 
 (defn- upload-blob-with-retry!
-  [base-url raw-buf content-type expected-cid max-retries on-done]
-  (letfn [(attempt! [n]
-            (http-post-bytes-detailed!
-             (str base-url "/artifact/v1/blob")
-             raw-buf
-             {"Content-Type" content-type}
-             30000
-             (fn [{:keys [status body error]}]
-               (let [parsed (when (and (string? body) (not (str/blank? body)))
-                              (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
-                     got-cid (some-> (or (get parsed "cid") (:cid parsed)) str str/lower-case)
-                     ok? (and (= 200 status) (or (nil? expected-cid) (= got-cid expected-cid)))]
-                 (cond
-                   ok?
-                   (on-done {:ok? true :cid (or got-cid expected-cid)})
+  ([base-url raw-buf content-type expected-cid max-retries on-done]
+   (upload-blob-with-retry! base-url raw-buf content-type expected-cid max-retries nil nil on-done))
+  ([base-url raw-buf content-type expected-cid max-retries signer owner-pk on-done]
+   (letfn [(attempt! [n]
+             (let [auth-hdrs (when (and signer owner-pk expected-cid)
+                               (core-infra/sign-http-blob-auth signer owner-pk expected-cid (.now js/Date)))]
+               (http-post-bytes-detailed!
+                (str base-url "/artifact/v1/blob")
+                raw-buf
+                (merge {"Content-Type" content-type}
+                       (when expected-cid {"X-Bitecho-Blob-Cid" expected-cid})
+                       auth-hdrs)
+                30000
+                (fn [{:keys [status body error]}]
+                  (let [parsed (when (and (string? body) (not (str/blank? body)))
+                                 (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
+                        got-cid (some-> (or (get parsed "cid") (:cid parsed)) str str/lower-case)
+                        ok? (and (= 200 status) (or (nil? expected-cid) (= got-cid expected-cid)))
+                        retry-ms (when (and (map? parsed) (or (= 429 status) (= 503 status)))
+                                   (let [ra (get parsed "retry_after_ms")]
+                                     (when (number? ra) (str (js/Math.ceil (/ ra 1000))))))]
+                    (cond
+                      ok?
+                      (on-done {:ok? true :cid (or got-cid expected-cid)})
 
-                   (< n max-retries)
-                   (js/setTimeout #(attempt! (inc n)) (* 250 (inc n)))
+                      (< n max-retries)
+                      (js/setTimeout #(attempt! (inc n))
+                                     (core-infra/compute-retry-after-delay-ms retry-ms n))
 
-                   :else
-                   (on-done {:ok? false
-                             :error (or error (when status (str "http-" status)) "blob-upload-failed")
-                             :status status
-                             :detail (when (and expected-cid got-cid (not= got-cid expected-cid))
-                                       (str "cid-mismatch:" got-cid "!=" expected-cid))}))))))]
-    (attempt! 0)))
+                      :else
+                      (on-done {:ok? false
+                                :error (or error (when status (str "http-" status)) "blob-upload-failed")
+                                :status status
+                                :detail (when (and expected-cid got-cid (not= got-cid expected-cid))
+                                          (str "cid-mismatch:" got-cid "!=" expected-cid))})))))))]
+     (attempt! 0))))
 
 (defn- handle-node-artifact-put-chunked!
   "BIP-044 / BIP-017a Node.js light-node handler for `artifact-put-chunked`:
@@ -5252,6 +5287,7 @@
                                 mcid (:manifest-cid built)]
                             (upload-blob-with-retry!
                              base-url jcs-buf "application/json" blob-cid chunk-const/default-max-retries-per-chunk
+                             (:privkey-bytes identity) owner-pk
                              (fn [mres]
                                (if-not (:ok? mres)
                                  (fail! "manifest-blob-upload-failed" (:error mres))
@@ -5329,6 +5365,7 @@
                                     (fail! "file-read-failed" (str "short-read-chunk-" idx)))
                                   (upload-blob-with-retry!
                                    base-url buf "application/octet-stream" cid chunk-const/default-max-retries-per-chunk
+                                   (:privkey-bytes identity) owner-pk
                                    (fn [cres]
                                      (swap! in-flight dec)
                                      (when-not @failed?

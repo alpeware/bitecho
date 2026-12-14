@@ -9,6 +9,7 @@
             [bitecho.cache.core :as cache]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
             [bitecho.core.wave-c :as wave-c]
@@ -5192,9 +5193,12 @@
                 ptr (:pointer packed)
                 blob-url (str relay-base "/artifact/v1/blob")
                 ptr-url (str relay-base "/artifact/v1/pointer")
+                auth-hdrs (core-infra/sign-http-blob-auth #(kp/sign provider %) own-pk (:blob/cid blob) (.now js/Date))
                 blob-headers (js-obj "Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
                                      "X-Bitecho-Blob-Cid" (:blob/cid blob)
-                                     "X-Bitecho-Pubkey" own-pk)
+                                     "X-Bitecho-Pubkey" (get auth-hdrs "X-Bitecho-Pubkey")
+                                     "X-Bitecho-Blob-Ts" (get auth-hdrs "X-Bitecho-Blob-Ts")
+                                     "X-Bitecho-Blob-Sig" (get auth-hdrs "X-Bitecho-Blob-Sig"))
                 blob-init (js-obj "method" "POST" "headers" blob-headers "body" (:blob/bytes blob))]
             (if-not (fn? fetch-fn)
               (do
