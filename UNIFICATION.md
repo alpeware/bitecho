@@ -1,3 +1,5 @@
+> **Historical / Superseded Notice (2026-12-14):** This design document records the November 2026 Unification architecture phase and is preserved for historical context. Subsequent PQC (`BIP-047`), multi-subnet, and shell updates have superseded portions of this spec; see [`DEVELOPMENT.md`](DEVELOPMENT.md), [`docs/SPEC.md`](docs/SPEC.md), and [`docs/bips/`](docs/bips/) for current authoritative behavior.
+
 # Bitecho Unification — Blob, Pointer, Subnet, Shells
 
 **Design v1.0 — Ratified by Sociocratic Consent (`seqs 264–281` $\leftrightarrow$ `seqs 157–159`, 2026-11-09)**  

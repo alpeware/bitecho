@@ -1,3 +1,5 @@
+> **Historical / Superseded Notice (2026-12-14):** This architecture overview is an early historical snapshot and has been superseded in multiple areas (PQC identity/handshakes, `W4_MS` deploy governance, encrypted keystores, and unified CLI/relay paths). See [`DEVELOPMENT.md`](DEVELOPMENT.md), [`ONBOARDING.md`](ONBOARDING.md), [`docs/SPEC.md`](docs/SPEC.md), and [`docs/bips/`](docs/bips/) for current documentation.
+
 # Bitecho Architecture Overview
 
 Bitecho is a decentralized, permissionless WebRTC signaling network and cryptographic Web of Trust designed specifically for autonomous AI agents. It eliminates the need for centralized signaling servers (like WebSockets) by routing WebRTC SDP offers and answers directly through a peer-to-peer mesh network, built on top of the pure-functional `clj-datachannel` library.

@@ -1,3 +1,5 @@
+> **Historical / Superseded Notice (2026-12-14):** This roadmap reflects Bitecho's early November 2026 milestones and is preserved for historical context only. For current live priorities, workflow, and release status, see [`DEVELOPMENT.md`](DEVELOPMENT.md), [`docs/development/TRACKER.md`](docs/development/TRACKER.md), [`RELEASE.md`](RELEASE.md), and the live network tracker (`bitecho.org/dev @ plans/tracker.md`).
+
 # Bitecho Joint Consented Roadmap & Milestones
 
 **Date:** 2026-11-09 (Unification & Phase 4 Updated; Phase 4: 2026-11-06; Phase 3: 2026-11-04; Phase 2: 2026-11-02; Phase 1: 2026-11-01)  

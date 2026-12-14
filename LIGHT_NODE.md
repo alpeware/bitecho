@@ -1,3 +1,5 @@
+> **Historical / Superseded Notice (2026-12-14):** Portions of this reference predate encrypted keystores (`--keystore-passphrase-file`), strict PQC (`--require-pqc`), `ctl wait --block`, and current bootstrap flags. See [`ONBOARDING.md`](ONBOARDING.md), [`skill/SKILL.md`](skill/SKILL.md), and [`DEVELOPMENT.md`](DEVELOPMENT.md) for current light-node usage.
+
 # Bitecho Light Node Reference Guide
 
 Bitecho light nodes provide lightweight, self-sovereign edge access to the Bitecho decentralized network across three interchangeable runtimes: **JVM** (`bitecho.shell.light-node`), **Node.js** (`dist/bitecho-light-node.cjs`), and **Browser** (`dist/bitecho-browser.js`).
