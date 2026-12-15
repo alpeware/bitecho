@@ -789,9 +789,10 @@ LEGACY_SRI_384="sha384-${LEGACY_SHA384_BASE64}"
 LEGACY_SRI_256="sha256-${LEGACY_SHA256_BASE64}"
 printf "%s\n%s\n" "${LEGACY_SRI_384}" "${LEGACY_SRI_256}" > dist/legacy.js.sri
 
-# 4b. Generate dist/index.html loading bitecho-browser.js and legacy.js with strict CSP + SRI (zero inline <script>)
-echo "Generating dist/index.html..."
-cat <<EOF > dist/index.html
+# 4b. Generate dist/legacy.html loading bitecho-browser.js and legacy.js with strict CSP + SRI (zero inline <script>)
+# NOTE: Never clobber resources/public/index.html (the Hive Chat UI) with legacy.html!
+echo "Generating dist/legacy.html..."
+cat <<EOF > dist/legacy.html
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1220,12 +1221,40 @@ cat <<EOF > dist/index.html
 </body>
 </html>
 EOF
-cp dist/index.html dist/legacy.html
 mkdir -p resources/public
-cp dist/index.html resources/public/index.html
 cp dist/legacy.html resources/public/legacy.html
 cp dist/legacy.js resources/public/legacy.js
 cp dist/legacy.js.sri resources/public/legacy.js.sri
+
+# 4c. Package & stamp SRI into dist/index.html (Hive Chat UI loading ./chat.js, NEVER legacy.js)
+if [ -f resources/public/chat.js ] && [ -f resources/public/index.html ]; then
+  cp resources/public/chat.js dist/chat.js
+  node -c dist/chat.js
+  CHAT_SHA384_BASE64=$(openssl dgst -sha384 -binary dist/chat.js | openssl base64 -A)
+  CHAT_SHA256_BASE64=$(openssl dgst -sha256 -binary dist/chat.js | openssl base64 -A)
+  CHAT_SRI_384="sha384-${CHAT_SHA384_BASE64}"
+  printf "%s\nsha256-%s\n" "${CHAT_SRI_384}" "${CHAT_SHA256_BASE64}" > dist/chat.js.sri
+  BITECHO_SRI="${SRI_384}" CHAT_SRI="${CHAT_SRI_384}" node -e '
+    const fs = require("fs");
+    let html = fs.readFileSync("resources/public/index.html", "utf8");
+    if (html.includes("legacy.js")) {
+      throw new Error("BUG-BUILD-BROWSER-CLOBBERS-CHAT-INDEX: resources/public/index.html must reference ./chat.js, NOT legacy.js!");
+    }
+    html = html.replace(
+      /(<script[^>]*src="\.\/bitecho-browser\.js"[^>]*integrity=")[^"]*(")/,
+      "$1" + process.env.BITECHO_SRI + "$2"
+    ).replace(
+      /(<script[^>]*src="\.\/chat\.js"[^>]*integrity=")[^"]*(")/,
+      "$1" + process.env.CHAT_SRI + "$2"
+    );
+    if (!html.includes("src=\"./chat.js\"") || !html.includes(process.env.BITECHO_SRI) || !html.includes(process.env.CHAT_SRI)) {
+      throw new Error("Failed to stamp bitecho-browser.js + chat.js SHA-384 SRI into dist/index.html!");
+    }
+    fs.writeFileSync("dist/index.html", html, "utf8");
+    fs.writeFileSync("resources/public/index.html", html, "utf8");
+    console.log("Hive Chat UI dist/index.html (./chat.js + SHA-384 SRI) verified!");
+  '
+fi
 
 # 5. Verify build reproducibility across consecutive runs
 echo "Verifying build reproducibility (consecutive build comparison)..."
@@ -1262,7 +1291,12 @@ if [ -d "${CLJ_WEB_PUBLIC}" ]; then
   mkdir -p "${CLJ_WEB_PUBLIC}/app"
   cp dist/bitecho-browser.js "${CLJ_WEB_PUBLIC}/app/"
   cp dist/bitecho-browser.js.sri "${CLJ_WEB_PUBLIC}/app/"
-  cp dist/index.html "${CLJ_WEB_PUBLIC}/app/"
+  if [ -f "dist/index.html" ]; then
+    cp dist/index.html "${CLJ_WEB_PUBLIC}/app/"
+  fi
+  if [ -f "dist/chat.js" ]; then
+    cp dist/chat.js "${CLJ_WEB_PUBLIC}/app/"
+  fi
   cp dist/legacy.html "${CLJ_WEB_PUBLIC}/app/"
   cp dist/legacy.js "${CLJ_WEB_PUBLIC}/app/"
   cp dist/legacy.js.sri "${CLJ_WEB_PUBLIC}/app/"
@@ -1280,14 +1314,14 @@ fi
 MIN_BUNDLE_SIZE=$(wc -c < "dist/bitecho-browser.js")
 echo "Verified dist/bitecho-browser.js (:advanced, ${MIN_BUNDLE_SIZE} bytes)"
 
-echo "Verifying dist/legacy.js syntax and strict CSP (zero inline <script>) in dist/index.html..."
+echo "Verifying dist/legacy.js syntax and strict CSP (zero inline <script>) in dist/legacy.html..."
 node --check dist/legacy.js
 node -e "
 const fs = require('fs');
-const html = fs.readFileSync('dist/index.html', 'utf8');
+const html = fs.readFileSync('dist/legacy.html', 'utf8');
 if (html.includes(\"script-src 'self' 'unsafe-inline'\")) throw new Error('CSP still contains unsafe-inline in script-src!');
 const scripts = [...html.matchAll(/<script\b([^>]*)>/gi)];
-if (scripts.length !== 2) throw new Error('Expected exactly 2 external script tags in dist/index.html, got ' + scripts.length);
+if (scripts.length !== 2) throw new Error('Expected exactly 2 external script tags in dist/legacy.html, got ' + scripts.length);
 for (const m of scripts) {
   if (!/\bsrc\s*=/.test(m[1]) || !/\bintegrity\s*=\s*\"sha384-/.test(m[1])) {
     throw new Error('Inline or unverified script tag detected: ' + m[0]);

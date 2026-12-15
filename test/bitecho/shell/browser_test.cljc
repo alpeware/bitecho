@@ -1190,21 +1190,28 @@
 
 #?(:clj
    (deftest test-browser-bundle-and-index-html-refresh-restore-wiring
-     (testing "M1 & L7: dist/index.html calls exact BitechoBrowser.loadStateFromIndexedDB exported by dist/bitecho-browser.js and preserves identity across reload"
+     (testing "M1 & L7: legacy.html wires BitechoBrowser.loadStateFromIndexedDB and index.html serves Hive Chat UI (./chat.js, never legacy.js)"
        (let [index-f (if (.exists (io/file "resources/public/index.html"))
                        (io/file "resources/public/index.html")
                        (io/file "dist/index.html"))
+             legacy-html-f (if (.exists (io/file "resources/public/legacy.html"))
+                             (io/file "resources/public/legacy.html")
+                             (io/file "dist/legacy.html"))
              legacy-f (if (.exists (io/file "resources/public/legacy.js"))
                         (io/file "resources/public/legacy.js")
                         (io/file "dist/legacy.js"))
-             html (slurp index-f)
+             index-html (slurp index-f)
+             legacy-html (slurp legacy-html-f)
              legacy-js (slurp legacy-f)
              sri-lines (str/split-lines (str/trim (slurp "dist/bitecho-browser.js.sri")))
              sri-384 (first sri-lines)]
          (is (str/includes? legacy-js "globalThis.BitechoBrowser.loadStateFromIndexedDB"))
          (is (not (str/includes? legacy-js "loadStateFromIndexedDb")))
-         (is (str/includes? html "/app/legacy.js"))
-         (is (str/includes? html sri-384))
+         (is (str/includes? legacy-html "/app/legacy.js"))
+         (is (str/includes? legacy-html sri-384))
+         (is (str/includes? index-html "src=\"./chat.js\""))
+         (is (not (str/includes? index-html "legacy.js")))
+         (is (str/includes? index-html sri-384))
          (let [node-res (sh/sh "node" "-e"
                                "require('./dist/bitecho-browser.js');
                                 const api = globalThis.BitechoBrowser;
