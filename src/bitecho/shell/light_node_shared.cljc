@@ -6,6 +6,7 @@
    behind explicit `io` adapter maps and introducing zero new atoms."
   (:require [bitecho.cache.core :as cache]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
@@ -1633,6 +1634,208 @@
         (when-let [d (:diagnose plan)]
           (record-diag! d))
         (on-done {:ok? false :error (or (:error plan) :no-transport-available)})))))
+
+;; =============================================================================
+;; 5b. BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3: Transport-Agnostic Client Storage RPC
+;; =============================================================================
+
+(defn- slice-bytes
+  [raw-bytes start end]
+  #?(:clj (java.util.Arrays/copyOfRange ^bytes raw-bytes (int start) (int end))
+     :cljs (.slice raw-bytes start end)))
+
+(defn- byte-len
+  [raw-bytes]
+  #?(:clj (alength ^bytes raw-bytes)
+     :cljs (.-length raw-bytes)))
+
+(defn split-bytes-into-rpc-chunks
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3: Purely slices `raw-bytes` into stateless
+   content-addressed chunks each `<= rpc/max-blob-chunk-bytes` (192 KiB / 196,608 B).
+   Returns a vector of `{:index i :cid <64-hex-sha256> :bytes <slice> :size-bytes n}`."
+  ([raw-bytes]
+   (split-bytes-into-rpc-chunks raw-bytes rpc/max-blob-chunk-bytes))
+  ([raw-bytes max-chunk-bytes]
+   (let [total (byte-len raw-bytes)
+         step (long (min rpc/max-blob-chunk-bytes (max 1 (long (or max-chunk-bytes rpc/max-blob-chunk-bytes)))))]
+     (if (zero? total)
+       []
+       (loop [off 0 idx 0 acc []]
+         (if (< off total)
+           (let [end (min total (+ off step))
+                 chunk (slice-bytes raw-bytes off end)
+                 cid (crypto/sha256-hex chunk)]
+             (recur end (inc idx) (conj acc {:index idx
+                                             :cid cid
+                                             :bytes chunk
+                                             :size-bytes (byte-len chunk)})))
+           acc))))))
+
+(defn build-signed-storage-rpc-envelope
+  "Validates `rpc-req` via `rpc/validate-rpc-req` fail-closed and encodes it inside
+   a signed binary Fressian outer agent envelope (`<= 256 KiB` SCTP MTU).
+   Returns `{:ok? true :rpc-req :wire-bytes}` or `{:ok? false :error :diagnose}`."
+  [rpc-req {:keys [pubkey-hex privkey-bytes]}]
+  (let [v (rpc/validate-rpc-req rpc-req)]
+    (cond
+      (not (:ok? v))
+      v
+
+      (or (not (string? pubkey-hex)) (str/blank? pubkey-hex) (nil? privkey-bytes))
+      {:ok? false
+       :error :missing-signing-credentials
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :missing-signing-credentials
+                  :op (:op rpc-req)}}
+
+      :else
+      (let [env (core-mesh/wrap-agent-event rpc-req pubkey-hex privkey-bytes)
+            wire-bytes (fressian/encode-wire env)]
+        {:ok? true
+         :rpc-req rpc-req
+         :wire-bytes wire-bytes}))))
+
+(defn execute-storage-rpc-wire-first!
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3: Shared cross-platform CPS-capable executor
+   for signed storage RPCs (`:blob-put-chunk`, `:blob-get-chunk`, `:pointer-put`,
+   `:pointer-get`) across JVM, Node.js, and Browser shells.
+   - Prefers `:wire` (DataChannel/UDP) with zero HTTP calls when available.
+   - Transparently falls back to `:http` (`POST /relay/v1/send` carrying the exact
+     same signed binary Fressian `:rpc-req` envelope) with counted `:rpc-http-fallback`
+     diagnostic when wire is unavailable or fails.
+   - Honors explicit `--relay-only` cleanly without fallback diagnostics."
+  [state-atom rpc-req opts io on-done]
+  (let [emit-diag! (:emit-diagnose! io)
+        record-diag! (fn [diag]
+                       (when diag
+                         (when (atom-instance? state-atom)
+                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
+                         (when (fn? emit-diag!) (emit-diag! diag))))
+        built (build-signed-storage-rpc-envelope rpc-req opts)]
+    (if-not (:ok? built)
+      (do
+        (record-diag! (:diagnose built))
+        (on-done {:ok? false :error (:error built) :diagnose (:diagnose built)}))
+      (let [wire-bytes (:wire-bytes built)
+            http-url (or (:http-url opts) (:relay-url opts))
+            relay-endpoint (when (and (string? http-url) (not (str/blank? http-url)))
+                             (str (str/replace http-url #"/+$" "") "/relay/v1/send"))
+            wire-available? (boolean (and (fn? (:send-wire-rpc! io))
+                                          (if (contains? opts :wire-available?)
+                                            (:wire-available? opts)
+                                            true)))
+            plan (rpc/choose-rpc-transport-order
+                  {:op (:op rpc-req)
+                   :relay-only? (boolean (:relay-only? opts))
+                   :transport (:transport opts)
+                   :wire-available? wire-available?
+                   :http-fallback-url relay-endpoint})
+            unwrap-res (fn [transport fallback? raw-out]
+                         (let [rpc-res (:rpc-res raw-out)]
+                           (cond
+                             (not (:ok? raw-out))
+                             {:ok? false
+                              :transport transport
+                              :fallback? (boolean fallback?)
+                              :error (or (:error raw-out) :rpc-transport-failed)}
+
+                             (not (:ok? (rpc/validate-rpc-res rpc-res)))
+                             {:ok? false
+                              :transport transport
+                              :fallback? (boolean fallback?)
+                              :error :invalid-rpc-response}
+
+                             (not (:ok? rpc-res))
+                             {:ok? false
+                              :transport transport
+                              :fallback? (boolean fallback?)
+                              :error (or (:error rpc-res) :rpc-failed)
+                              :data (:data rpc-res)}
+
+                             :else
+                             {:ok? true
+                              :transport transport
+                              :fallback? (boolean fallback?)
+                              :data (:data rpc-res)
+                              :rpc-res rpc-res})))
+            run-http! (fn [fallback?]
+                        (if (and (fn? (:send-http-rpc! io)) relay-endpoint)
+                          ((:send-http-rpc! io)
+                           relay-endpoint wire-bytes rpc-req
+                           (fn [http-out]
+                             (on-done (unwrap-res :http fallback? http-out))))
+                          (on-done {:ok? false :error :http-rpc-adapter-missing})))]
+        (cond
+          (= [:http] (:order plan))
+          (do
+            (when-let [d (:diagnose plan)]
+              (record-diag! d))
+            (run-http! (not (:explicit-http? plan))))
+
+          (= :wire (first (:order plan)))
+          ((:send-wire-rpc! io)
+           wire-bytes rpc-req
+           (fn [wire-out]
+             (let [parsed (unwrap-res :wire false wire-out)]
+               (if (:ok? parsed)
+                 (on-done parsed)
+                 (if (and (= [:wire :http] (:order plan)) relay-endpoint (not (:rpc-res wire-out)))
+                   (do
+                     (record-diag! (rpc/make-http-fallback-diagnose (:op rpc-req) (or (:error wire-out) :wire-failed)))
+                     (run-http! true))
+                   (on-done parsed))))))
+
+          :else
+          (do
+            (when-let [d (:diagnose plan)]
+              (record-diag! d))
+            (on-done {:ok? false :error (or (:error plan) :no-transport-available)})))))))
+
+(defn storage-rpc-put-chunk!
+  "Uploads a single stateless `<= 192 KiB` content-addressed chunk via signed `:blob-put-chunk` RPC."
+  [state-atom {:keys [req-id cid bytes media-type subnet voucher]} opts io on-done]
+  (let [eff-cid (or cid (when bytes (crypto/sha256-hex bytes)))
+        req (rpc/make-rpc-req (or req-id (str "blob-put-" (now-ms)))
+                              :blob-put-chunk
+                              (cond-> {:cid eff-cid :bytes bytes}
+                                media-type (assoc :media-type media-type)
+                                subnet (assoc :subnet subnet))
+                              voucher)]
+    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+
+(defn storage-rpc-blob-get-chunk!
+  "Fetches a `<= 192 KiB` blob slice via signed `:blob-get-chunk` RPC."
+  [state-atom {:keys [req-id cid offset length subnet voucher]} opts io on-done]
+  (let [req (rpc/make-rpc-req (or req-id (str "blob-get-" (now-ms)))
+                              :blob-get-chunk
+                              (cond-> {:cid cid
+                                       :offset (long (or offset 0))
+                                       :length (long (or length rpc/max-blob-chunk-bytes))}
+                                subnet (assoc :subnet subnet))
+                              voucher)]
+    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+
+(defn storage-rpc-pointer-put!
+  "Publishes a signed pointer via signed `:pointer-put` RPC."
+  [state-atom {:keys [req-id pointer subnet path voucher]} opts io on-done]
+  (let [req (rpc/make-rpc-req (or req-id (str "ptr-put-" (now-ms)))
+                              :pointer-put
+                              (cond-> {:pointer pointer}
+                                subnet (assoc :subnet-id subnet)
+                                path (assoc :path path))
+                              voucher)]
+    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+
+(defn storage-rpc-pointer-get!
+  "Fetches a signed pointer via signed `:pointer-get` RPC."
+  [state-atom {:keys [req-id subnet path voucher]} opts io on-done]
+  (let [req (rpc/make-rpc-req (or req-id (str "ptr-get-" (now-ms)))
+                              :pointer-get
+                              (cond-> {:path path}
+                                subnet (assoc :subnet-id subnet))
+                              voucher)]
+    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
 
 (defn connect-validators!
   "Shared cross-platform CPS-capable validator failover dialer."

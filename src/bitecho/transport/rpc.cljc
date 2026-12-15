@@ -10,6 +10,7 @@
      stale-generation response, unknown req-id, timeout, or transport reset emits a
      counted `:diagnose` effect."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.data :as core-data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
@@ -803,36 +804,68 @@
   (when (and (string? s) (not (str/blank? s)))
     (str/lower-case (str/trim s))))
 
-(defn- path-acl-pattern-matches?
-  [pattern path]
-  (let [pat (str (or pattern ""))
-        p (str (or path ""))]
-    (cond
-      (= pat "*") true
-      (str/ends-with? pat "/*")
-      (let [prefix (subs pat 0 (dec (count pat)))]
-        (str/starts-with? p prefix))
-      (str/ends-with? pat "*")
-      (let [prefix (subs pat 0 (dec (count pat)))]
-        (str/starts-with? p prefix))
-      :else (= pat p))))
-
 (defn extract-quorum-signers-for-pointer
-  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A): Purely extracts the ACL-verified signer set
-   from `policy`'s `:subnet/path-acl` matching `(:pointer/path pointer)`.
-   Returns a set of normalized lowercase signer strings (or `#{}` when no matching ACL
-   rule supplies `:signers`). Never reads unverified proof-claimed signers."
-  [policy pointer]
-  (let [path (when (map? pointer) (:pointer/path pointer))
-        rules (when (map? policy) (:subnet/path-acl policy))]
-    (if-not (and (string? path) (not (str/blank? path)) (sequential? rules))
-      #{}
-      (if-let [rule (first (filter #(path-acl-pattern-matches? (:pattern %) path) rules))]
-        (let [principal (:principal rule)
-              signers (or (:signers principal)
-                          (when-let [pk (:pubkey principal)] [pk]))]
-          (into #{} (keep norm-identity-str) signers))
-        #{}))))
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A + L1/L2): Purely extracts the union of
+   ACL-verified signer sets across ALL matching rules in `policy`'s `:subnet/path-acl`
+   using canonical `core-data/match-path-pattern` (exact, `prefix/*`, `<pubkey>` owner).
+   Supports `:signers`, `:pubkeys`, `:pubkey`, `<pubkey>` owner extraction, and
+   `:signers-path` (resolved via optional `(:signers-by-path opts)`).
+   Never reads unverified proof-claimed signers."
+  ([policy pointer]
+   (extract-quorum-signers-for-pointer policy pointer {}))
+  ([policy pointer {:keys [signers-by-path]}]
+   (let [path (when (map? pointer) (:pointer/path pointer))
+         rules (when (map? policy) (:subnet/path-acl policy))]
+     (if-not (and (string? path) (not (str/blank? path)) (sequential? rules))
+       #{}
+       (reduce
+        (fn [acc rule]
+          (let [m (core-data/match-path-pattern (:pattern rule) path)]
+            (if-not (:matched? m)
+              acc
+              (let [principal (:principal rule)
+                    spath (:signers-path principal)
+                    raw-from-path (when (and (string? spath) (map? signers-by-path))
+                                    (get signers-by-path spath))
+                    from-path (cond
+                                (map? raw-from-path) (or (:signers raw-from-path) (:pubkeys raw-from-path))
+                                (coll? raw-from-path) raw-from-path
+                                :else nil)
+                    candidates (concat (:signers principal)
+                                       (:pubkeys principal)
+                                       from-path
+                                       (when-let [pk (:pubkey principal)] [pk])
+                                       (when-let [owner (:owner m)] [owner]))]
+                (into acc (keep norm-identity-str) candidates)))))
+        #{}
+        rules)))))
+
+(defn remaining-voucher-balance
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom L3 + PR3 L2): Computes remaining Spend-DAC
+   voucher balance as `(max 0 (- cap (max voucher-spent ledger-spent)))` rather than raw `:cap`.
+   Fails closed to `0` (never throws) on missing or non-integer `:cap`, `:spent`, or `ledger-spent`."
+  ([voucher]
+   (remaining-voucher-balance voucher 0))
+  ([voucher ledger-spent]
+   (if-not (map? voucher)
+     0
+     (let [raw-cap (cond
+                     (contains? voucher :cap) (:cap voucher)
+                     (contains? voucher "cap") (get voucher "cap")
+                     :else nil)
+           raw-spent (cond
+                       (contains? voucher :spent) (:spent voucher)
+                       (contains? voucher "spent") (get voucher "spent")
+                       :else 0)
+           raw-ledger (if (nil? ledger-spent) 0 ledger-spent)]
+       (if (and (integer? raw-cap)
+                (integer? raw-spent)
+                (integer? raw-ledger))
+         (let [cap (long (max 0 (long raw-cap)))
+               v-spent (long (max 0 (long raw-spent)))
+               l-spent (long (max 0 (long raw-ledger)))]
+           (long (max 0 (- cap (max v-spent l-spent)))))
+         0)))))
 
 (defn pointer-sender-authorized?
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A): Pure fail-closed check verifying that
@@ -929,9 +962,11 @@
             (update :seen-keys (fnil conj #{}) dedupe-key))))))
 
 (defn reduce-storage-rpc-metering
-  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom C): Pure idempotent storage RPC metering reducer.
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom C + L3): Pure idempotent storage RPC metering reducer.
    Returns `[new-state result]`.
    - Retries/duplicates keyed by `[op normalized-sender normalized-cid]` are charged once only.
+   - When `(:commit? policy)` is explicitly `false`, evaluates admission/cost without consuming
+     the dedupe slot or incrementing counters (so failed submits never burn idempotency keys).
    - `:metering-mode :shadow` never rejects and emits `:storage-rpc-meter-shadow` diagnostic
      with ZERO voucher/signature/secret fields.
    - `:metering-mode :enforce` fails closed with `:storage-voucher-insufficient` when
@@ -939,6 +974,7 @@
   [meter-state {:keys [op sender cid bytes-count subnet public-web-allowlisted? voucher-balance]} policy]
   (let [st (or meter-state (init-storage-metering-state))
         mode (or (:metering-mode policy) :shadow)
+        commit? (if (contains? policy :commit?) (boolean (:commit? policy)) true)
         norm-sender (norm-identity-str sender)
         norm-cid (norm-identity-str cid)
         dedupe-key (when (and norm-sender norm-cid) [op norm-sender norm-cid])
@@ -952,7 +988,9 @@
         max-entries (:max-dedupe-entries policy)]
     (cond
       idempotent-hit?
-      [(update-in st [:diagnostics :idempotent-hits] (fnil inc 0))
+      [(if commit?
+         (update-in st [:diagnostics :idempotent-hits] (fnil inc 0))
+         st)
        {:ok? true
         :mode mode
         :idempotent-hit? true
@@ -968,8 +1006,10 @@
                   :cid norm-cid
                   :would-charge-ech raw-cost
                   :idempotent-hit? false}
-            st' (-> (record-dedupe-key st dedupe-key max-entries)
-                    (update-in [:diagnostics :shadow-logged] (fnil inc 0)))]
+            st' (if commit?
+                  (-> (record-dedupe-key st dedupe-key max-entries)
+                      (update-in [:diagnostics :shadow-logged] (fnil inc 0)))
+                  st)]
         [st' {:ok? true
               :mode :shadow
               :idempotent-hit? false
@@ -987,8 +1027,10 @@
                            :cid norm-cid
                            :required-ech raw-cost
                            :balance-ech bal})]
-          [(-> (record-dedupe-key st dedupe-key max-entries)
-               (update-in [:diagnostics :charged] (fnil inc 0)))
+          [(if commit?
+             (-> (record-dedupe-key st dedupe-key max-entries)
+                 (update-in [:diagnostics :charged] (fnil inc 0)))
+             st)
            {:ok? true
             :mode :enforce
             :idempotent-hit? false

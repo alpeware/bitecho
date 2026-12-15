@@ -1612,15 +1612,13 @@
 
             :else
             (let [cid (basalt/bytes->hex (crypto/sha256 raw-bytes))
-                  mres (apply-storage-rpc-metering!
-                        meter-atom
-                        {:op :blob-put
-                         :sender verified-sender
-                         :cid cid
-                         :bytes-count (alength ^bytes raw-bytes)
-                         :subnet (or (:subnet p) (:subnet-id subnet-st))
-                         :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
-                        meter-policy)]
+                  mev {:op :blob-put
+                       :sender verified-sender
+                       :cid cid
+                       :bytes-count (alength ^bytes raw-bytes)
+                       :subnet (or (:subnet p) (:subnet-id subnet-st))
+                       :voucher-balance (transport-rpc/remaining-voucher-balance (:voucher auth-ctx))}
+                  mres (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? false))]
               (if-not (:ok? mres)
                 {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
                 (let [r (infra/submit-event! subnet-runtime
@@ -1631,7 +1629,9 @@
                                                      :blob/media-type (or (:media-type p) "application/octet-stream")}
                                               :now-ms (System/currentTimeMillis)})]
                   (if (:ok? r)
-                    {:ok? true :data {:cid cid :size_bytes (alength ^bytes raw-bytes)}}
+                    (do
+                      (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
+                      {:ok? true :data {:cid cid :size_bytes (alength ^bytes raw-bytes)}})
                     {:ok? false :error (or (:error r) :blob-put-failed)})))))))
 
       :blob-put-chunk
@@ -1651,15 +1651,13 @@
 
             :else
             (let [sz (alength ^bytes raw-bytes)
-                  mres (apply-storage-rpc-metering!
-                        meter-atom
-                        {:op :blob-put-chunk
-                         :sender verified-sender
-                         :cid cid
-                         :bytes-count sz
-                         :subnet (or (:subnet p) (:subnet-id subnet-st))
-                         :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
-                        meter-policy)]
+                  mev {:op :blob-put-chunk
+                       :sender verified-sender
+                       :cid cid
+                       :bytes-count sz
+                       :subnet (or (:subnet p) (:subnet-id subnet-st))
+                       :voucher-balance (transport-rpc/remaining-voucher-balance (:voucher auth-ctx))}
+                  mres (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? false))]
               (if-not (:ok? mres)
                 {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
                 (let [r (infra/submit-event! subnet-runtime
@@ -1670,7 +1668,9 @@
                                                      :blob/media-type (or (:media-type p) "application/octet-stream")}
                                               :now-ms (System/currentTimeMillis)})]
                   (if (:ok? r)
-                    {:ok? true :data {:cid cid :stored? true :bytes_received sz}}
+                    (do
+                      (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
+                      {:ok? true :data {:cid cid :stored? true :bytes_received sz}})
                     {:ok? false :error (or (:error r) :blob-put-failed)})))))))
 
       :blob-get-chunk
@@ -1702,7 +1702,7 @@
                          :subnet (or (:subnet p) (:subnet-id subnet-st))
                          :public-web-allowlisted? (contains? (or (:public-blob-cids config) #{})
                                                              (str/lower-case (str cid)))
-                         :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
+                         :voucher-balance (transport-rpc/remaining-voucher-balance (:voucher auth-ctx))}
                         meter-policy)]
               (if-not (:ok? mres)
                 {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
@@ -1723,18 +1723,19 @@
 
             :else
             (let [ptr (core-infra/normalize-artifact-pointer (:pointer p))
-                  quorum-signers (transport-rpc/extract-quorum-signers-for-pointer (:policy subnet-st) ptr)]
+                  signers-by-path (when (map? subnet-st)
+                                    (subnet/resolve-circle-signers-map subnet-st))
+                  quorum-signers (transport-rpc/extract-quorum-signers-for-pointer
+                                  (:policy subnet-st) ptr {:signers-by-path signers-by-path})]
               (if-not (transport-rpc/pointer-sender-authorized? ptr verified-sender {:quorum-signers quorum-signers})
                 {:ok? false :error :unauthorized-pointer-sender}
-                (let [mres (apply-storage-rpc-metering!
-                            meter-atom
-                            {:op :pointer-put
-                             :sender verified-sender
-                             :cid (str (or (:pointer/subnet ptr) "") "/" (or (:pointer/path ptr) "") "@" (or (:pointer/seq ptr) 0))
-                             :bytes-count 0
-                             :subnet (:pointer/subnet ptr)
-                             :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
-                            meter-policy)]
+                (let [mev {:op :pointer-put
+                           :sender verified-sender
+                           :cid (str (or (:pointer/subnet ptr) "") "/" (or (:pointer/path ptr) "") "@" (or (:pointer/seq ptr) 0))
+                           :bytes-count 0
+                           :subnet (:pointer/subnet ptr)
+                           :voucher-balance (transport-rpc/remaining-voucher-balance (:voucher auth-ctx))}
+                      mres (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? false))]
                   (if-not (:ok? mres)
                     {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
                     (let [now-ms (System/currentTimeMillis)
@@ -1754,7 +1755,9 @@
                                                   :sender verified-sender
                                                   :now-ms now-ms})]
                       (if (:ok? r)
-                        {:ok? true :data {:pointer ptr}}
+                        (do
+                          (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
+                          {:ok? true :data {:pointer ptr}})
                         {:ok? false :error (or (:error r) :pointer-put-failed)})))))))))
 
       :pointer-get
