@@ -8,6 +8,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.economy.burn :as burn]
+            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
@@ -177,3 +178,278 @@
                  (let [n (- amount take)]
                    (assoc cond :take take :net n)))
                final-items))))))
+
+;; =============================================================================
+;; HIVE-BIP-004: Generalized Bounty SCI Predicate Bridge
+;; =============================================================================
+
+(defn- normalize-required-key
+  [k]
+  (cond
+    (keyword? k) k
+    (and (string? k) (not (str/blank? k)))
+    (let [clean (str/replace (str/trim k) #"^:+" "")
+          idx-slash (str/index-of clean "/")]
+      (if (and idx-slash (pos? idx-slash) (< (inc idx-slash) (count clean)))
+        (keyword (subs clean 0 idx-slash) (subs clean (inc idx-slash)))
+        (keyword clean)))
+    :else nil))
+
+(defn- parse-decimal-long
+  [s]
+  (when (and (string? s) (re-matches #"\d+" s))
+    #?(:clj (Long/parseLong s)
+       :cljs (js/parseInt s 10))))
+
+(defn- extract-embedded-take-bps
+  [predicate-src]
+  (when (string? predicate-src)
+    (when-let [[_ bps-s] (re-find #"expected-take-bps\s+(\d+)" predicate-src)]
+      (parse-decimal-long bps-s))))
+
+(defn- sha256-utf8-hex
+  [s]
+  (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/utf8->bytes s)))))
+
+(defn bounty->escrow-predicate-spec
+  "Projects a HIVE-BIP-004 generalized bounty map
+   `{:bounty/id :bounty/requester :bounty/demand-query :bounty/deliverable-pred :bounty/escrow}`
+   into the spec map accepted by `build-bounty-escrow-predicate`."
+  [bounty]
+  (let [b (or bounty {})
+        dpred (or (:bounty/deliverable-pred b) {})
+        esc (or (:bounty/escrow b) {})]
+    {:bounty-id (or (:bounty/id b) (:bounty-id b))
+     :claimant-pubkey (or (:claimant-pubkey esc) (:claimant esc) (:receiver esc) (:claimant-pubkey b))
+     :required-keys (or (:required-keys dpred) (:required-keys b) [])
+     :min-traces (if (contains? dpred :min-traces)
+                   (:min-traces dpred)
+                   (if (contains? b :min-traces) (:min-traces b) 1))
+     :expires-epoch (or (:expires-epoch esc) (:timeout-epoch esc) (:expires-epoch b))
+     :take-bps (if (contains? esc :take-bps)
+                 (:take-bps esc)
+                 (or (:take-bps b) burn/default-settlement-take-bps))}))
+
+(defn build-bounty-escrow-predicate
+  "Builds a canonical, deterministic SCI escrow predicate source string (plus SHA-256 hex hash
+   and AST `puzzle-cid`) for a HIVE-BIP-004 generalized bounty without changing validator protocol.
+   Verifies inside Bitecho's sandboxed SCI evaluator:
+   1. `claimant-pubkey` matches the spender/claimant,
+   2. `current-epoch < expires-epoch`,
+   3. deliverable map is non-empty and contains all `required-keys` (non-nil, non-blank),
+   4. `traces` is a sequential collection of maps with `(>= (count traces) min-traces)` and
+      every trace's `:trace/actor-pubkey` matches `claimant-pubkey`,
+   5. deliverable `:trace-head-hash` matches a trace's `:trace/deliverable-cid` when present."
+  [{:keys [bounty-id claimant-pubkey required-keys min-traces expires-epoch take-bps]}]
+  (let [bid (when (string? bounty-id) (str/trim bounty-id))
+        norm-claimant (normalize-party claimant-pubkey)
+        raw-req-keys (or required-keys [])
+        req-keys-valid? (and (or (sequential? raw-req-keys) (set? raw-req-keys))
+                             (every? some? (map normalize-required-key raw-req-keys)))
+        norm-req-keys (when req-keys-valid?
+                        (->> raw-req-keys
+                             (map normalize-required-key)
+                             distinct
+                             (sort-by pr-str)
+                             vec))
+        eff-min-traces (if (nil? min-traces) 1 min-traces)
+        eff-take-bps (if (nil? take-bps) burn/default-settlement-take-bps take-bps)]
+    (if-not (and (string? bid) (not (str/blank? bid))
+                 (string? norm-claimant) (not (str/blank? norm-claimant))
+                 req-keys-valid?
+                 (integer? eff-min-traces) (pos? eff-min-traces)
+                 (integer? expires-epoch) (pos? expires-epoch)
+                 (integer? eff-take-bps) (<= 0 eff-take-bps burn/max-settlement-take-bps))
+      {:ok? false
+       :error :invalid-bounty-predicate-spec
+       :diagnostics [{:effect :diagnose
+                      :code :invalid-bounty-predicate-spec
+                      :count 1
+                      :detail {:bounty-id bid
+                               :claimant-pubkey norm-claimant
+                               :expires-epoch expires-epoch
+                               :min-traces eff-min-traces
+                               :take-bps eff-take-bps}}]}
+      (let [pred-src
+            (str "(fn [env solution]\n"
+                 "  (let [expected-bounty-id " (pr-str bid) "\n"
+                 "        expected-claimant " (pr-str norm-claimant) "\n"
+                 "        required-keys " (pr-str norm-req-keys) "\n"
+                 "        expected-min-traces " (long eff-min-traces) "\n"
+                 "        expected-expires " (long expires-epoch) "\n"
+                 "        expected-take-bps " (long eff-take-bps) "\n"
+                 "        claimant (or (:claimant-pubkey env) (:receiver env))\n"
+                 "        current-epoch (:epoch env)\n"
+                 "        gross (:amount env)\n"
+                 "        deliverable (:deliverable solution)\n"
+                 "        traces (:traces solution)\n"
+                 "        non-blank-val? (fn [v]\n"
+                 "                         (cond\n"
+                 "                           (or (nil? v) (false? v)) false\n"
+                 "                           (string? v) (boolean\n"
+                 "                                        (some (fn [ch]\n"
+                 "                                                (and (not= ch \\space)\n"
+                 "                                                     (not= ch \\tab)\n"
+                 "                                                     (not= ch \\newline)\n"
+                 "                                                     (not= ch \\return)))\n"
+                 "                                              v))\n"
+                 "                           :else true))\n"
+                 "        bounty-ok? (and (contains? env :bounty-id)\n"
+                 "                        (= (:bounty-id env) expected-bounty-id))\n"
+                 "        take-bps-ok? (and (contains? env :take-bps)\n"
+                 "                          (= (:take-bps env) expected-take-bps))\n"
+                 "        claimant-ok? (and (string? claimant)\n"
+                 "                          (= claimant expected-claimant))\n"
+                 "        epoch-ok? (and (integer? current-epoch)\n"
+                 "                       (< current-epoch expected-expires))\n"
+                 "        deliverable-ok? (and (map? deliverable)\n"
+                 "                             (not (empty? deliverable))\n"
+                 "                             (every? (fn [k]\n"
+                 "                                       (and (contains? deliverable k)\n"
+                 "                                            (non-blank-val? (get deliverable k))))\n"
+                 "                                     required-keys))\n"
+                 "        traces-seq? (or (vector? traces) (seq? traces))\n"
+                 "        traces-ok? (and traces-seq?\n"
+                 "                        (>= (count traces) expected-min-traces)\n"
+                 "                        (every? (fn [t]\n"
+                 "                                  (and (map? t)\n"
+                 "                                       (string? (get t :trace/actor-pubkey))\n"
+                 "                                       (= (get t :trace/actor-pubkey) expected-claimant)))\n"
+                 "                                traces))\n"
+                 "        head-hash (when (map? deliverable) (get deliverable :trace-head-hash))\n"
+                 "        head-hash-ok? (if (and (map? deliverable) (contains? deliverable :trace-head-hash))\n"
+                 "                        (and (string? head-hash)\n"
+                 "                             (non-blank-val? head-hash)\n"
+                 "                             (boolean\n"
+                 "                              (some (fn [t]\n"
+                 "                                      (and (map? t)\n"
+                 "                                           (= (get t :trace/deliverable-cid) head-hash)))\n"
+                 "                                    traces)))\n"
+                 "                        true)]\n"
+                 "    (if (and (integer? gross)\n"
+                 "             (pos? gross)\n"
+                 "             bounty-ok?\n"
+                 "             take-bps-ok?\n"
+                 "             claimant-ok?\n"
+                 "             epoch-ok?\n"
+                 "             deliverable-ok?\n"
+                 "             traces-ok?\n"
+                 "             head-hash-ok?)\n"
+                 "      [[:release gross expected-claimant]]\n"
+                 "      false)))")
+            sha256-hex (sha256-utf8-hex pred-src)
+            cid (puzzle/puzzle-cid pred-src)]
+        {:ok? true
+         :predicate-src pred-src
+         :predicate-sha256 sha256-hex
+         :puzzle-cid cid
+         :spec {:bounty-id bid
+                :claimant-pubkey norm-claimant
+                :required-keys norm-req-keys
+                :min-traces (long eff-min-traces)
+                :expires-epoch (long expires-epoch)
+                :take-bps (long eff-take-bps)}
+         :diagnostics []}))))
+
+(defn- normalize-traces-for-eval
+  [traces]
+  (if (or (vector? traces) (seq? traces))
+    (mapv (fn [t]
+            (if (map? t)
+              (if-let [norm-actor (normalize-party (:trace/actor-pubkey t))]
+                (assoc t :trace/actor-pubkey norm-actor)
+                t)
+              t))
+          traces)
+    traces))
+
+(defn- settlement-failure
+  [err-kw detail]
+  {:ok? false
+   :valid? false
+   :error err-kw
+   :payout-ech 0
+   :take-burned-ech 0
+   :diagnostics [{:effect :diagnose
+                  :code err-kw
+                  :count 1
+                  :detail detail}]})
+
+(defn eval-bounty-escrow-settlement
+  "Evaluates a generalized bounty SCI predicate via Bitecho's sandboxed SCI evaluator
+   (`bitecho.economy.puzzle/eval-puzzle`), computing exact integer-floor `payout-ech` +
+   `take-burned-ech` conservation (`payout-ech + take-burned-ech == amount-ech`) and failing
+   closed with counted `:diagnose` on rejection, expiry, hash mismatch, or invalid inputs."
+  [predicate-src ctx]
+  (let [src (if (map? predicate-src) (:predicate-src predicate-src) predicate-src)
+        c (or ctx {})
+        amount-ech (if (contains? c :amount-ech) (:amount-ech c) (:amount c))
+        current-epoch (if (contains? c :current-epoch) (:current-epoch c) (:epoch c))
+        norm-claimant (normalize-party (or (:claimant-pubkey c) (:claimant c) (:spender c) (:receiver c)))
+        expected-sha (some-> (:expected-sha256 c) normalize-hex)
+        embedded-bps (extract-embedded-take-bps src)
+        eff-take-bps (cond
+                       (contains? c :take-bps) (:take-bps c)
+                       (some? embedded-bps) embedded-bps
+                       :else burn/default-settlement-take-bps)]
+    (cond
+      (or (not (string? src)) (str/blank? src))
+      (settlement-failure :invalid-predicate-source {:predicate-src src})
+
+      (or (not (integer? amount-ech)) (not (pos? amount-ech)))
+      (settlement-failure :invalid-escrow-amount {:amount-ech amount-ech})
+
+      (not (integer? current-epoch))
+      (settlement-failure :invalid-current-epoch {:current-epoch current-epoch})
+
+      (or (not (integer? eff-take-bps)) (< eff-take-bps 0) (> eff-take-bps burn/max-settlement-take-bps))
+      (settlement-failure :invalid-take-bps {:take-bps eff-take-bps
+                                             :max-take-bps burn/max-settlement-take-bps})
+
+      :else
+      (let [actual-sha (sha256-utf8-hex src)]
+        (if (and (some? expected-sha) (not= actual-sha expected-sha))
+          (settlement-failure :predicate-sha256-mismatch
+                              {:expected expected-sha :actual actual-sha})
+          (let [env-ctx (cond-> {:amount (long amount-ech)
+                                 :epoch (long current-epoch)
+                                 :claimant-pubkey norm-claimant
+                                 :receiver norm-claimant
+                                 :take-bps (long eff-take-bps)}
+                          (contains? c :bounty-id) (assoc :bounty-id (:bounty-id c))
+                          (some? (:puzzle-hash c)) (assoc :puzzle-hash (:puzzle-hash c)))
+                solution {:deliverable (:deliverable c)
+                          :traces (normalize-traces-for-eval (:traces c))}
+                eval-res (puzzle/eval-puzzle src solution env-ctx (:eval-opts c))]
+            (if-not (:valid? eval-res)
+              (settlement-failure (or (:error eval-res) :bounty-predicate-rejected)
+                                  {:steps (:steps eval-res)
+                                   :message (:message eval-res)})
+              (let [gross (long amount-ech)
+                    conds (vec (or (:conditions eval-res) []))
+                    valid-conds? (and (= 1 (count conds))
+                                      (let [c0 (first conds)]
+                                        (or (= c0 [:release gross norm-claimant])
+                                            (and (map? c0)
+                                                 (= :release (or (:type c0) (:op c0)))
+                                                 (= gross (long (or (:amount c0) -1)))
+                                                 (= norm-claimant (normalize-party (or (:receiver c0) (:target c0))))))))]
+                (if-not valid-conds?
+                  (settlement-failure :invalid-settlement-conditions
+                                      {:expected [[:release gross norm-claimant]]
+                                       :actual conds})
+                  (let [bps (long eff-take-bps)
+                        take-burned-ech (burn/calculate-settlement-take gross bps)
+                        payout-ech (- gross take-burned-ech)]
+                    {:ok? true
+                     :valid? true
+                     :claimant-pubkey norm-claimant
+                     :amount-ech gross
+                     :take-bps bps
+                     :payout-ech payout-ech
+                     :take-burned-ech take-burned-ech
+                     :conditions conds
+                     :steps (:steps eval-res)
+                     :predicate-sha256 actual-sha
+                     :puzzle-cid (puzzle/puzzle-cid src)
+                     :diagnostics []}))))))))))

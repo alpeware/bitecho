@@ -70,6 +70,7 @@
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
+            [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.memento-golden-vectors-test]
             [bitecho.murmur.core-test]
             [bitecho.rendezvous.core-test]
@@ -187,6 +188,7 @@
              'bitecho.index.datalog-projections-test
              'bitecho.index.datalog-rolodex-test
              'bitecho.index.datalog-test
+             'bitecho.marketplace-datalog-bounty-sci-test
              'bitecho.d72-bip035-delta-storage-pointers-test
              'bitecho.d73-unification-iv-cljs-seam-test
              'bitecho.d74-unification-iv-wave4-test

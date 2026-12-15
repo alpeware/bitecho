@@ -76,7 +76,17 @@
    :session/id {:db/cardinality :db.cardinality/one}
    :session/peer {:db/cardinality :db.cardinality/one}
    :session/state {:db/cardinality :db.cardinality/one}
-   :session/subnet {:db/cardinality :db.cardinality/one}})
+   :session/subnet {:db/cardinality :db.cardinality/one}
+   ;; HIVE-BIP-004: Cross-Subnet Capability Projection & Demand Query
+   :cap/key {:db/cardinality :db.cardinality/one}
+   :cap/subnet-id {:db/cardinality :db.cardinality/one}
+   :cap/kind {:db/cardinality :db.cardinality/one}
+   :cap/scope {:db/cardinality :db.cardinality/one}
+   :cap/price-ech {:db/cardinality :db.cardinality/one}
+   :cap/revoked? {:db/cardinality :db.cardinality/one}
+   :cap/expires-at-ms {:db/cardinality :db.cardinality/one}
+   :agent/pubkey {:db/cardinality :db.cardinality/one}
+   :agent/id {:db/cardinality :db.cardinality/one}})
 
 (defn- norm-str
   [x]
@@ -1099,3 +1109,405 @@
                      row))))
          (sort-by :session/id cmp/compare-values)
          vec)))
+
+;; =============================================================================
+;; HIVE-BIP-004: Cross-Subnet Capability Projection & Datalog Demand Query
+;; =============================================================================
+
+(def capability-scope-lattice
+  "Ordered privacy scope lattice for cross-subnet capabilities (`:public` > `:subnet-only` > `:scenario-only`)."
+  {:scenario-only 1
+   :subnet-only 2
+   :public 3})
+
+(defn normalize-capability-scope
+  "Normalizes a capability privacy scope onto `{:public :subnet-only :scenario-only}`.
+   Normalizes `:subnet` -> `:subnet-only`. Returns nil (fail-closed) on missing or invalid scope."
+  [scope]
+  (let [kw (cond
+             (keyword? scope) scope
+             (and (string? scope) (not (str/blank? scope)))
+             (keyword (str/lower-case (str/replace (str/trim scope) #"^:+" "")))
+             :else nil)]
+    (case kw
+      :public :public
+      (:subnet-only :subnet) :subnet-only
+      :scenario-only :scenario-only
+      nil)))
+
+(defn- normalize-cross-subnet-cap-kind
+  [kind]
+  (cond
+    (keyword? kind) kind
+    (and (string? kind) (not (str/blank? kind)))
+    (let [clean (str/replace (str/trim kind) #"^:+" "")
+          idx-slash (str/index-of clean "/")]
+      (if (and idx-slash (pos? idx-slash) (< (inc idx-slash) (count clean)))
+        (keyword (subs clean 0 idx-slash) (subs clean (inc idx-slash)))
+        (keyword clean)))
+    :else nil))
+
+(defn- cross-subnet-cap-eid
+  [subnet-id agent-pubkey cap-kind]
+  [:cap/key [subnet-id agent-pubkey cap-kind]])
+
+(defn- extract-ri-and-db
+  [ri-or-db]
+  (cond
+    (nil? ri-or-db)
+    (let [ri (init-read-index)]
+      [ri (:db ri)])
+
+    (and (map? ri-or-db) (map? (:db ri-or-db)) (contains? (:db ri-or-db) :eavt))
+    [ri-or-db (:db ri-or-db)]
+
+    (and (map? ri-or-db) (contains? ri-or-db :eavt))
+    [{:db ri-or-db :tx-counter 0 :capability-meta {} :source-refs nil} ri-or-db]
+
+    :else nil))
+
+(defn- tally-diagnostics
+  [diags]
+  (reduce (fn [acc d]
+            (update acc (:code d) (fnil + 0) (long (or (:count d) 1))))
+          {}
+          diags))
+
+(defn project-cross-subnet-capability
+  "Purely projects a single HIVE-BIP-004 capability record from any subnet into a `datalog.index` DB
+   (or `read-index`). Normalizes `:subnet` -> `:subnet-only` and fails closed with a counted
+   `:diagnose` entry on missing/invalid scope or malformed fields."
+  [ri-or-db cap]
+  (let [pair (extract-ri-and-db ri-or-db)]
+    (if-not pair
+      {:ok? false
+       :error :invalid-db
+       :db nil
+       :ri nil
+       :diagnostics [{:effect :diagnose :code :invalid-db :count 1}]}
+      (let [[ri0 db0] pair]
+        (if-not (map? cap)
+          {:ok? false
+           :error :invalid-capability-record
+           :db db0
+           :ri ri0
+           :diagnostics [{:effect :diagnose :code :invalid-capability-record :count 1}]}
+          (let [raw-scope (if (contains? cap :cap/scope) (:cap/scope cap) (:scope cap))
+                scope (normalize-capability-scope raw-scope)
+                sub-s (some-> (or (:cap/subnet-id cap) (:subnet-id cap) (:subnet cap)) norm-str str/trim)
+                kind (normalize-cross-subnet-cap-kind (or (:cap/kind cap) (:kind cap) (:capability/type cap)))
+                pub-s (norm-lower (or (:agent/pubkey cap) (:pubkey cap) (:provider cap)))
+                agent-id (or (some-> (or (:agent/id cap) (:id cap)) norm-str str/trim not-empty)
+                             pub-s)
+                raw-price (if (contains? cap :cap/price-ech)
+                            (:cap/price-ech cap)
+                            (or (:price-ech cap) (:capability/price-echo cap) 0))
+                revoked? (boolean (or (:cap/revoked? cap) (:revoked? cap)))
+                raw-seq (if (contains? cap :cap/seq) (:cap/seq cap) (:seq cap))
+                raw-exp (if (contains? cap :cap/expires-at-ms)
+                          (:cap/expires-at-ms cap)
+                          (:expires-at-ms cap))]
+            (cond
+              (nil? scope)
+              {:ok? false
+               :error :invalid-capability-scope
+               :db db0
+               :ri ri0
+               :diagnostics [{:effect :diagnose
+                              :code :invalid-capability-scope
+                              :count 1
+                              :detail {:raw-scope raw-scope
+                                       :cap/subnet-id sub-s
+                                       :agent/pubkey pub-s}}]}
+
+              (or (nil? sub-s) (str/blank? sub-s)
+                  (nil? kind)
+                  (nil? pub-s) (str/blank? pub-s)
+                  (not (integer? raw-price)) (neg? raw-price)
+                  (and (some? raw-seq) (or (not (integer? raw-seq)) (neg? raw-seq)))
+                  (and (some? raw-exp) (not (integer? raw-exp))))
+              {:ok? false
+               :error :invalid-capability-record
+               :db db0
+               :ri ri0
+               :diagnostics [{:effect :diagnose
+                              :code :invalid-capability-record
+                              :count 1
+                              :detail {:cap/subnet-id sub-s
+                                       :cap/kind kind
+                                       :agent/pubkey pub-s}}]}
+
+              :else
+              (let [eid (cross-subnet-cap-eid sub-s pub-s kind)
+                    existing (entity->map db0 eid)
+                    old-seq (long (or (:cap/seq existing) 0))
+                    new-seq (long (or raw-seq 0))
+                    stale-revocation-overwrite?
+                    (and existing
+                         (true? (:cap/revoked? existing))
+                         (not revoked?)
+                         (<= new-seq old-seq))
+                    stale-seq?
+                    (and existing
+                         (some? (:cap/seq existing))
+                         (some? raw-seq)
+                         (< new-seq old-seq))]
+                (if (or stale-revocation-overwrite? stale-seq?)
+                  {:ok? false
+                   :error :stale-capability-projection
+                   :db db0
+                   :ri ri0
+                   :diagnostics [{:effect :diagnose
+                                  :code :stale-capability-projection
+                                  :count 1
+                                  :detail {:cap/subnet-id sub-s
+                                           :cap/kind kind
+                                           :agent/pubkey pub-s
+                                           :existing-seq old-seq
+                                           :incoming-seq new-seq
+                                           :existing-revoked? (boolean (:cap/revoked? existing))}}]}
+                  (let [[ri1 tx] (next-tx ri0)
+                        db1 (retract-entity db0 eid)
+                        attrs (cond-> {:cap/key [sub-s pub-s kind]
+                                       :cap/subnet-id sub-s
+                                       :cap/kind kind
+                                       :cap/scope scope
+                                       :cap/price-ech (long raw-price)
+                                       :cap/revoked? revoked?
+                                       :agent/pubkey pub-s
+                                       :agent/id agent-id}
+                                (integer? raw-seq)
+                                (assoc :cap/seq (long raw-seq))
+                                (integer? raw-exp)
+                                (assoc :cap/expires-at-ms (long raw-exp)))
+                        db2 (:db (idx/transact-map db1 eid attrs tx))
+                        ri2 (assoc ri1 :db db2)]
+                    {:ok? true
+                     :db db2
+                     :ri ri2
+                     :entity attrs
+                     :diagnostics []}))))))))))
+
+(defn project-cross-subnet-capabilities
+  "Purely projects a sequence of capabilities from arbitrary subnets into one `datalog.index` DB
+   without requiring a single active subnet filter. Invalid/missing-scope entries fail closed
+   with counted `:diagnose` entries without polluting the DB."
+  [ri-or-db caps]
+  (let [pair (extract-ri-and-db ri-or-db)]
+    (if-not pair
+      {:ok? false
+       :error :invalid-db
+       :db nil
+       :ri nil
+       :projected-count 0
+       :rejected-count 0
+       :diagnostics [{:effect :diagnose :code :invalid-db :count 1}]}
+      (let [[ri0 db0] pair]
+        (reduce (fn [acc cap]
+                  (let [res (project-cross-subnet-capability (:ri acc) cap)]
+                    (if (:ok? res)
+                      (-> acc
+                          (assoc :db (:db res) :ri (:ri res))
+                          (update :projected-count inc))
+                      (-> acc
+                          (update :rejected-count inc)
+                          (update :diagnostics into (:diagnostics res))))))
+                {:ok? true
+                 :db db0
+                 :ri ri0
+                 :projected-count 0
+                 :rejected-count 0
+                 :diagnostics []}
+                (or caps []))))))
+
+(defn- trace-consent-covers?
+  [agent-traces cand-subnet req-trace-scope]
+  (let [req-rank (get capability-scope-lattice req-trace-scope)]
+    (boolean
+     (some (fn [t]
+             (let [grant-scope (:cap/scope t)
+                   grant-rank (get capability-scope-lattice grant-scope 0)]
+               (or (= grant-scope :public)
+                   (and (= (:cap/subnet-id t) cand-subnet)
+                        (>= grant-rank req-rank)))))
+           agent-traces))))
+
+(defn- capability-scope-allows?
+  [cap-scope cap-subnet caller-subnet]
+  (case cap-scope
+    :public true
+    :subnet-only (or (nil? caller-subnet) (= caller-subnet cap-subnet))
+    :scenario-only (and (some? caller-subnet) (= caller-subnet cap-subnet))
+    false))
+
+(defn query-cross-subnet-capabilities
+  "HIVE-BIP-004 cross-subnet Datalog capability demand query.
+   Accepts either a `read-index` map or raw `datalog.index` DB.
+   Options:
+   - `:subnets` (optional coll of subnet IDs; nil/empty queries all projected subnets)
+   - `:caller-subnet` (optional caller subnet ID for `:subnet-only` / `:scenario-only` cap scope enforcement)
+   - `:cap-kind` (optional keyword/string capability kind)
+   - `:require-trace-consent?` (boolean, default true)
+   - `:trace-scope` (`:public` | `:subnet-only` | `:subnet` | `:scenario-only`, default `:subnet-only`)
+   - `:max-price-ech` (optional non-negative integer)
+   - `:now-ms` (optional integer epoch-ms; required for any capability with `:cap/expires-at-ms`)
+   Returns `{:ok? true :matches [...] :denied-diagnostics [...] :denied-counts {...}}`
+   or fail-closed `{:ok? false :error ... :matches [] :denied-diagnostics [...]}`."
+  [db {:keys [subnets caller-subnet cap-kind require-trace-consent? trace-scope max-price-ech now-ms] :as query}]
+  (let [pair (extract-ri-and-db db)
+        q (or query {})
+        caller-sub (some-> caller-subnet norm-str str/trim not-empty)
+        require-consent? (if (contains? q :require-trace-consent?)
+                           (boolean require-trace-consent?)
+                           true)
+        req-trace-scope (when require-consent?
+                          (if (contains? q :trace-scope)
+                            (normalize-capability-scope trace-scope)
+                            :subnet-only))
+        kind-filter (when (some? cap-kind)
+                      (normalize-cross-subnet-cap-kind cap-kind))
+        sub-set (when (seq subnets)
+                  (into #{} (keep #(some-> % norm-str str/trim not-empty)) subnets))]
+    (cond
+      (nil? pair)
+      (let [diags [{:effect :diagnose :code :invalid-db :count 1}]]
+        {:ok? false :error :invalid-db :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
+
+      (and require-consent? (nil? req-trace-scope))
+      (let [diags [{:effect :diagnose
+                    :code :invalid-trace-scope
+                    :count 1
+                    :detail {:trace-scope trace-scope}}]]
+        {:ok? false :error :invalid-trace-scope :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
+
+      (and (some? cap-kind) (nil? kind-filter))
+      (let [diags [{:effect :diagnose
+                    :code :invalid-cap-kind
+                    :count 1
+                    :detail {:cap-kind cap-kind}}]]
+        {:ok? false :error :invalid-cap-kind :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
+
+      (and (some? max-price-ech) (or (not (integer? max-price-ech)) (neg? max-price-ech)))
+      (let [diags [{:effect :diagnose
+                    :code :invalid-max-price
+                    :count 1
+                    :detail {:max-price-ech max-price-ech}}]]
+        {:ok? false :error :invalid-max-price :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
+
+      (and (some? now-ms) (not (integer? now-ms)))
+      (let [diags [{:effect :diagnose
+                    :code :invalid-now-ms
+                    :count 1
+                    :detail {:now-ms now-ms}}]]
+        {:ok? false :error :invalid-now-ms :matches [] :denied-diagnostics diags :denied-counts (tally-diagnostics diags)})
+
+      :else
+      (let [[_ index-db] pair
+            cand-eids (if (some? kind-filter)
+                        (map #(nth % 2) (idx/avet-lookup index-db :cap/kind kind-filter))
+                        (map #(nth % 1)
+                             (btree/range-slice (:aevt index-db)
+                                                [:cap/key nil nil nil]
+                                                [:cap/key cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                                                idx/compare-aevt)))
+            active-traces-by-agent
+            (when require-consent?
+              (->> (idx/avet-lookup index-db :cap/kind :capability/traces)
+                   (map #(nth % 2))
+                   distinct
+                   (keep #(entity->map index-db %))
+                   (filter (fn [t]
+                             (and (false? (:cap/revoked? t))
+                                  (some? (normalize-capability-scope (:cap/scope t)))
+                                  (or (nil? (:cap/expires-at-ms t))
+                                      (and (some? now-ms)
+                                           (> (long (:cap/expires-at-ms t)) (long now-ms)))))))
+                   (group-by :agent/pubkey)))
+            {:keys [matches denied]}
+            (reduce
+             (fn [acc eid]
+               (if-let [row (entity->map index-db eid)]
+                 (let [in-scope-query?
+                       (and (or (nil? sub-set) (contains? sub-set (:cap/subnet-id row)))
+                            (or (nil? kind-filter) (= (:cap/kind row) kind-filter))
+                            (or (nil? max-price-ech)
+                                (<= (long (:cap/price-ech row)) (long max-price-ech))))]
+                   (if-not in-scope-query?
+                     acc
+                     (cond
+                       (true? (:cap/revoked? row))
+                       (update acc :denied conj
+                               {:effect :diagnose
+                                :code :capability-revoked
+                                :count 1
+                                :agent/pubkey (:agent/pubkey row)
+                                :agent/id (:agent/id row)
+                                :cap/subnet-id (:cap/subnet-id row)
+                                :cap/kind (:cap/kind row)})
+
+                       (not (capability-scope-allows? (:cap/scope row) (:cap/subnet-id row) caller-sub))
+                       (update acc :denied conj
+                               {:effect :diagnose
+                                :code :capability-scope-denied
+                                :count 1
+                                :agent/pubkey (:agent/pubkey row)
+                                :agent/id (:agent/id row)
+                                :cap/subnet-id (:cap/subnet-id row)
+                                :cap/kind (:cap/kind row)
+                                :cap/scope (:cap/scope row)})
+
+                       (and (nil? now-ms)
+                            (integer? (:cap/expires-at-ms row)))
+                       (update acc :denied conj
+                               {:effect :diagnose
+                                :code :missing-now-ms-for-expiring-capability
+                                :count 1
+                                :agent/pubkey (:agent/pubkey row)
+                                :agent/id (:agent/id row)
+                                :cap/subnet-id (:cap/subnet-id row)
+                                :cap/kind (:cap/kind row)})
+
+                       (and (some? now-ms)
+                            (integer? (:cap/expires-at-ms row))
+                            (<= (long (:cap/expires-at-ms row)) (long now-ms)))
+                       (update acc :denied conj
+                               {:effect :diagnose
+                                :code :capability-expired
+                                :count 1
+                                :agent/pubkey (:agent/pubkey row)
+                                :agent/id (:agent/id row)
+                                :cap/subnet-id (:cap/subnet-id row)
+                                :cap/kind (:cap/kind row)})
+
+                       (and require-consent?
+                            (not (trace-consent-covers?
+                                  (get active-traces-by-agent (:agent/pubkey row))
+                                  (:cap/subnet-id row)
+                                  req-trace-scope)))
+                       (update acc :denied conj
+                               {:effect :diagnose
+                                :code :trace-consent-denied
+                                :count 1
+                                :agent/pubkey (:agent/pubkey row)
+                                :agent/id (:agent/id row)
+                                :cap/subnet-id (:cap/subnet-id row)
+                                :cap/kind (:cap/kind row)
+                                :required-trace-scope req-trace-scope})
+
+                       :else
+                       (update acc :matches conj row))))
+                 acc))
+             {:matches [] :denied []}
+             (distinct cand-eids))
+            sorted-matches (->> matches
+                                (sort-by (fn [row]
+                                           [(long (:cap/price-ech row))
+                                            (:cap/subnet-id row)
+                                            (:agent/pubkey row)
+                                            (str (:cap/kind row))])
+                                         cmp/compare-values)
+                                vec)]
+        {:ok? true
+         :matches sorted-matches
+         :denied-diagnostics denied
+         :denied-counts (tally-diagnostics denied)}))))
