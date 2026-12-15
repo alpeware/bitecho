@@ -2824,12 +2824,35 @@
        :upstream-http
        (when-let [wb (:wire-bytes plan)]
          (let [body-buf (.from js/Buffer wb)
-               hdrs {"Content-Type" "application/octet-stream"
-                     "X-Bitecho-Relay-Upstream" "true"}]
+               record-fail! (fn [target-url detail]
+                              (when-let [ra (:relay-atom rt)]
+                                (swap! ra update-in [:diagnostics :peer-relay-validator-forward-failed] (fnil inc 0)))
+                              (when-let [sa (:shell-atom rt)]
+                                (apply-shell-event! sa {:effect :diagnose
+                                                        :type :diagnose
+                                                        :reason :peer-relay-validator-forward-failed
+                                                        :url target-url
+                                                        :detail detail})))]
            (doseq [target-url (:urls plan)]
-             (let [base (relay/normalize-relay-base-url target-url)]
-               (when base
-                 (post-to-peer! base "/relay/v1/send" hdrs body-buf (:shell-atom rt) :peer-relay-validator-forward-failed))))))
+             (try
+               (let [mod (if (str/starts-with? (str/lower-case target-url) "https://") node-https node-http)
+                     req (.request mod target-url
+                                   #js {:method "POST"
+                                        :timeout 8000
+                                        :headers #js {"Content-Type" "application/octet-stream"
+                                                      "Content-Length" (.-length body-buf)
+                                                      "X-Bitecho-Relay-Upstream" "true"}}
+                                   (fn [^js resp]
+                                     (.resume resp)
+                                     (let [st (long (or (.-statusCode resp) 500))]
+                                       (when (>= st 400)
+                                         (record-fail! target-url (str "http-" st))))))]
+                 (.on req "error" (fn [e] (record-fail! target-url (or (.-message e) (str e)))))
+                 (.on req "timeout" (fn [] (.destroy req) (record-fail! target-url "timeout")))
+                 (.write req body-buf)
+                 (.end req))
+               (catch :default e
+                 (record-fail! target-url (or (.-message e) (str e))))))))
 
        (when-let [diag (:diagnose plan)]
          (when-let [ra (:relay-atom rt)]

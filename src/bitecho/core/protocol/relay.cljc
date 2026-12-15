@@ -1024,14 +1024,36 @@
                 :envelope-id (:envelope-id eff)}}
 
     :else
-    (let [raw (or (get-in config [:relay :validator-urls])
-                  (get-in config [:cluster :validator-urls])
-                  (get-in config [:faucet :validator-urls])
-                  (:validator-urls config))
-          urls (->> (if (sequential? raw) raw [])
-                    (keep #(when (and (string? %) (not (str/blank? %)))
-                             (when-let [base (normalize-relay-base-url %)]
-                               (str base "/relay/v1/send"))))
+    (let [extract-url (fn [entry]
+                        (cond
+                          (string? entry) entry
+                          (map? entry) (or (:relay-url entry) (:http-url entry) (:url entry)
+                                           (get entry "relay_url") (get entry "http_url") (get entry "url"))
+                          :else nil))
+          raw-candidates (or (seq (get-in config [:relay :validator-urls]))
+                             (seq (get-in config [:cluster :validator-urls]))
+                             (seq (get-in config [:faucet :validator-urls]))
+                             (seq (:validator-urls config))
+                             (seq (:validator-bootstrap-urls config))
+                             (let [cv (get-in config [:validator :cluster :validators])]
+                               (cond
+                                 (map? cv) (seq (vals cv))
+                                 (sequential? cv) (seq cv)
+                                 :else nil))
+                             (let [vn (get-in config [:validator :nodes])]
+                               (cond
+                                 (map? vn) (seq (vals vn))
+                                 (sequential? vn) (seq vn)
+                                 :else nil)))
+          urls (->> (or raw-candidates [])
+                    (keep (fn [entry]
+                            (let [u (extract-url entry)]
+                              (when (and (string? u)
+                                         (not (str/blank? u))
+                                         (or (str/starts-with? (str/lower-case (str/trim u)) "http://")
+                                             (str/starts-with? (str/lower-case (str/trim u)) "https://")))
+                                (when-let [base (normalize-relay-base-url u)]
+                                  (str base "/relay/v1/send"))))))
                     distinct
                     vec)]
       (if (seq urls)

@@ -501,6 +501,7 @@ REMOTE_ID
  :tls-secret-file "/etc/clj-web/tls-secret.key"
  :cold-pubkey "${cold_pubkey}"
  :validator-bootstrap "/etc/bitecho-infra/bootstrap.txt"
+ :relay {:validator-urls ["https://node1.${DOMAIN}" "https://node2.${DOMAIN}" "https://node3.${DOMAIN}"]}
  :acme {:enabled? true
         :directory-url "https://acme-v02.api.letsencrypt.org/directory"
         :contact-email "mailto:admin@${DOMAIN}"

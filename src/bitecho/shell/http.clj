@@ -1816,6 +1816,34 @@
       (fn [_]
         {:ok? false :error :capability-invoke-not-configured})}}))
 
+(defonce ^:private upstream-validator-http-client
+  (delay
+    (-> (java.net.http.HttpClient/newBuilder)
+        (.connectTimeout (java.time.Duration/ofSeconds 5))
+        (.build))))
+
+(defn forward-upstream-validator-http!
+  "BUG-OFFER-CONSENSUS-BURN (L1): Forwards signed `:wire-bytes` to each upstream
+   validator `/relay/v1/send` URL using a shared `HttpClient`, incrementing
+   `:peer-relay-validator-forward-failed` on transport errors or HTTP >= 400."
+  [urls ^bytes wb relay-atom]
+  (let [client @upstream-validator-http-client]
+    (doseq [u urls]
+      (try
+        (let [hreq (-> (java.net.http.HttpRequest/newBuilder (java.net.URI/create u))
+                       (.timeout (java.time.Duration/ofSeconds 10))
+                       (.header "Content-Type" "application/octet-stream")
+                       (.header "X-Bitecho-Relay-Upstream" "true")
+                       (.POST (java.net.http.HttpRequest$BodyPublishers/ofByteArray wb))
+                       (.build))
+              resp (.send client hreq (java.net.http.HttpResponse$BodyHandlers/discarding))]
+          (when (>= (.statusCode resp) 400)
+            (when relay-atom
+              (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] (fnil inc 0)))))
+        (catch Exception _
+          (when relay-atom
+            (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] (fnil inc 0))))))))
+
 (defn- handle-relay-send
   ([^HttpExchange exchange req relay-atom relay-waiters-atom config]
    (handle-relay-send exchange req relay-atom relay-waiters-atom config nil))
@@ -1899,20 +1927,7 @@
                                    :upstream-http
                                    (when-let [^bytes wb (:wire-bytes plan)]
                                      (future
-                                       (let [client (-> (java.net.http.HttpClient/newBuilder)
-                                                        (.connectTimeout (java.time.Duration/ofSeconds 5))
-                                                        (.build))]
-                                         (doseq [u (:urls plan)]
-                                           (try
-                                             (let [hreq (-> (java.net.http.HttpRequest/newBuilder (java.net.URI/create u))
-                                                            (.timeout (java.time.Duration/ofSeconds 10))
-                                                            (.header "Content-Type" "application/octet-stream")
-                                                            (.header "X-Bitecho-Relay-Upstream" "true")
-                                                            (.POST (java.net.http.HttpRequest$BodyPublishers/ofByteArray wb))
-                                                            (.build))]
-                                               (.send client hreq (java.net.http.HttpResponse$BodyHandlers/discarding)))
-                                             (catch Exception _
-                                               (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] (fnil inc 0))))))))
+                                       (forward-upstream-validator-http! (:urls plan) wb relay-atom)))
 
                                    (when-let [diag (:diagnose plan)]
                                      (swap! relay-atom update-in [:diagnostics (:reason diag)] (fnil inc 0))))))))))

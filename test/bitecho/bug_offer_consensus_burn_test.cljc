@@ -11,6 +11,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
+            #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.state-machine :as sm]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -64,6 +65,16 @@
       (is (= :unconfigured (:mode plan)))
       (is (= :diagnose (get-in plan [:diagnose :effect])))
       (is (= :relay-validator-forward-unconfigured (get-in plan [:diagnose :reason])))))
+
+  (testing "resolves validator URLs from [:validator :cluster :validators] maps and :validator-bootstrap-urls (M1)"
+    (let [plan (relay/plan-upstream-validator-forwards
+                {:validator {:cluster {:validators {:node1 {:http-url "https://node1.bitecho.org"}
+                                                    :node2 {:relay-url "https://node2.bitecho.org/relay/v1"}}}}}
+                {:effect :forward-to-validators :wire-bytes (fressian/utf8->bytes "wire") :envelope-id "env-4"}
+                {:local-validator? false})]
+      (is (= :upstream-http (:mode plan)))
+      (is (= #{"https://node1.bitecho.org/relay/v1/send" "https://node2.bitecho.org/relay/v1/send"}
+             (set (:urls plan))))))
 
   (testing "loop-prevention guard skips forwarding when :upstream-forwarded? is true"
     (let [plan (relay/plan-upstream-validator-forwards
@@ -133,3 +144,39 @@
       (is (= dave-pk (:sender (first burn-receipts))))
       (is (= 1400 (sm/spendable-balance val-st1 dave-pk))
           "projected validator spendable balance must immediately reflect -100 ECH offer burn"))))
+
+#?(:clj
+   (deftest live-http-upstream-validator-forward-test
+     (testing "forward-upstream-validator-http! POSTs raw wire bytes with X-Bitecho-Relay-Upstream: true and counts >=400 failures (L1/L2)"
+       (let [received (atom [])
+             srv (com.sun.net.httpserver.HttpServer/create (java.net.InetSocketAddress. "127.0.0.1" 0) 0)
+             port (.getPort (.getAddress srv))
+             relay-atom (atom {:diagnostics {}})]
+         (try
+           (.createContext
+            srv "/relay/v1/send"
+            (reify com.sun.net.httpserver.HttpHandler
+              (handle [_ ex]
+                (let [hdr (.getFirst (.getRequestHeaders ex) "X-Bitecho-Relay-Upstream")
+                      body (.readAllBytes (.getRequestBody ex))]
+                  (swap! received conj {:upstream-hdr hdr :len (alength body)})
+                  (.sendResponseHeaders ex 200 0)
+                  (.close (.getResponseBody ex))))))
+           (.createContext
+            srv "/fail/relay/v1/send"
+            (reify com.sun.net.httpserver.HttpHandler
+              (handle [_ ex]
+                (.sendResponseHeaders ex 503 0)
+                (.close (.getResponseBody ex)))))
+           (.start srv)
+           (shell-http/forward-upstream-validator-http!
+            [(str "http://127.0.0.1:" port "/relay/v1/send")
+             (str "http://127.0.0.1:" port "/fail/relay/v1/send")]
+            (fressian/utf8->bytes "signed-offer-wire")
+            relay-atom)
+           (is (= 1 (count @received)))
+           (is (= "true" (:upstream-hdr (first @received))))
+           (is (= 17 (:len (first @received))))
+           (is (= 1 (get-in @relay-atom [:diagnostics :peer-relay-validator-forward-failed])))
+           (finally
+             (.stop srv 0)))))))
