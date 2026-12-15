@@ -1002,7 +1002,9 @@
     "statusz-http-fallback" "chain-state-http-fallback"
     "last-statusz-fallback" "target-peer-id" "cause"
     ;; BIP-047 PQC identity & enforcement policy keys
-    "principal-id" "sig-alg" "require-pqc?" "require-pqc-identity?" "pqc-suite-required-rejected"})
+    "principal-id" "sig-alg" "require-pqc?" "require-pqc-identity?" "pqc-suite-required-rejected"
+    ;; ARTIFACT-DATALOG-QUERY live multi-actor tracker fold monotonic high-water seqs (keyed by 88-hex pubkey)
+    "tracker-actor-high-water-seqs"})
 
 (def ^:private allowed-persistence-keys-compact
   (into #{} (map #(str/replace % #"[-?]" "") allowed-persistence-keys)))

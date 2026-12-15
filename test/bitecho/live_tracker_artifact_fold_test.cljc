@@ -1,0 +1,160 @@
+(ns bitecho.live-tracker-artifact-fold-test
+  (:require [bitecho.index.tracker :as tracker]
+            [bitecho.index.tracker-dashboard :as td]
+            [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.shell.browser :as browser]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(def ^:private pinned-pks td/canonical-actor-pubkeys)
+
+(defn- make-fetched-actor-entry
+  [actor-kw seq-num events & [{:keys [authority-override actor-override cid]}]]
+  (let [pk (or authority-override (get pinned-pks actor-kw))]
+    {:actor actor-kw
+     :authority pk
+     :seq seq-num
+     :cid (or cid (str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0" (mod seq-num 9)))
+     :log {:schema "bitecho/tracker-actor-log-v1"
+           :actor (or actor-override actor-kw)
+           :seq seq-num
+           :events events}}))
+
+(deftest prop-pinned-live-actor-fold-and-datalog-query-test
+  (testing "live-fold-pinned-actor-logs matches tracker/fold-actor-logs and executes clj-datalog queries"
+    (let [gen-event (fn [actor-kw]
+                      (gen/let [idx (gen/choose 1 40)
+                                state (gen/elements [:open :implementing :closed :queued])
+                                pri (gen/elements [:p0 :p1 :p2])]
+                        {:event-id (str (name actor-kw) "-" idx)
+                         :ts-ms (+ 1797300000000 (* idx 1000))
+                         :op :upsert
+                         :item-id (str "ITEM-" idx)
+                         :fields {:title (str "Title " idx)
+                                  :kind :bug
+                                  :priority pri
+                                  :group :g5
+                                  :owner actor-kw
+                                  :state state
+                                  :simon-go? true
+                                  :waiting-on (if (= state :open) #{:simon} #{})
+                                  :blocked-by #{}
+                                  :blocking-gates []
+                                  :evidence {:commit "abc1234"}
+                                  :next-action "Act"}}))
+          res (tc/quick-check
+               40
+               (prop/for-all [ax-ev (gen/vector (gen-event :axiom) 0 5)
+                              lu-ev (gen/vector (gen-event :lumen) 0 5)
+                              nx-ev (gen/vector (gen-event :nexus) 0 5)
+                              vc-ev (gen/vector (gen-event :vector) 0 5)]
+                             (let [entries [(make-fetched-actor-entry :axiom 10 ax-ev)
+                                            (make-fetched-actor-entry :lumen 12 lu-ev)
+                                            (make-fetched-actor-entry :nexus 14 nx-ev)
+                                            (make-fetched-actor-entry :vector 16 vc-ev)]
+                                   direct (:snapshot (tracker/fold-actor-logs (mapv :log entries)))
+                                   q '[:find ?id :where [?e :tracker/open? true] [?e :tracker/id ?id]]
+                                   live (td/live-fold-pinned-actor-logs
+                                         entries
+                                         {:pinned-pubkeys pinned-pks
+                                          :query q
+                                          :now-ms 1797350000000})
+                                   direct-open-ids (set (map :item-id (remove #(contains? td/terminal-states (:state %)) (:items direct))))
+                                   queried-ids (set (map first (:query-rows live)))]
+                               (and (true? (:ok? live))
+                                    (= (count (:items direct)) (count (get-in live [:snapshot :items])))
+                                    (= direct-open-ids queried-ids)
+                                    (= 4 (count (:actor-freshness live)))
+                                    (every? :verified? (vals (:actor-freshness live)))
+                                    (empty? (:diagnostics live))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest pinned-live-fold-fail-closed-security-test
+  (testing "rejects mismatched authority pubkey, spoofed inner :actor, and monotonic seq rollback with counted :diagnose"
+    (let [good-vec (make-fetched-actor-entry
+                    :vector 31
+                    [{:event-id "vector-0001"
+                      :ts-ms 1797350000000
+                      :op :upsert
+                      :item-id "GOOD-ITEM"
+                      :fields {:title "Good" :kind :bug :priority :p1 :group :g5 :owner :vector :state :open}}])
+          bad-auth (make-fetched-actor-entry
+                    :nexus 34
+                    [{:event-id "nexus-0001" :ts-ms 1797350000001 :op :upsert :item-id "SPOOF-AUTH" :fields {:state :open}}]
+                    {:authority-override "302a300506032b6570032100deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"})
+          bad-actor (make-fetched-actor-entry
+                     :lumen 32
+                     [{:event-id "lumen-0001" :ts-ms 1797350000002 :op :upsert :item-id "SPOOF-ACTOR" :fields {:state :open}}]
+                     {:actor-override :nexus})
+          rollback (make-fetched-actor-entry
+                    :axiom 5
+                    [{:event-id "axiom-0001" :ts-ms 1797350000003 :op :upsert :item-id "ROLLBACK-ITEM" :fields {:state :open}}])
+          res (td/live-fold-pinned-actor-logs
+               [good-vec bad-auth bad-actor rollback]
+               {:pinned-pubkeys pinned-pks
+                :prev-seqs {:axiom 10}
+                :now-ms 1797350000000})
+          item-ids (set (map :item-id (get-in res [:snapshot :items])))
+          diag-reasons (set (map :reason (:diagnostics res)))]
+      (is (true? (:ok? res)))
+      (is (= #{"GOOD-ITEM"} item-ids) "only verified non-rolled-back actor logs may enter the fold")
+      (is (contains? diag-reasons :tracker-actor-authority-mismatch))
+      (is (contains? diag-reasons :tracker-actor-id-mismatch))
+      (is (contains? diag-reasons :tracker-actor-seq-rollback))
+      (is (true? (get-in res [:actor-freshness :vector :verified?])))
+      (is (false? (get-in res [:actor-freshness :nexus :verified?])))
+      (is (false? (get-in res [:actor-freshness :lumen :verified?])))
+      (is (false? (get-in res [:actor-freshness :axiom :verified?]))))))
+
+(deftest pinned-live-fold-all-failed-returns-error-test
+  (testing "M1: when all actor-log fetches fail or fail verification, live-fold fails closed so UI falls back"
+    (let [failed-entries [{:actor :axiom :authority nil :seq nil :cid nil :log nil}
+                          {:actor :lumen :authority nil :seq nil :cid nil :log nil}
+                          {:actor :nexus :authority nil :seq nil :cid nil :log nil}
+                          {:actor :vector :authority nil :seq nil :cid nil :log nil}]
+          res (td/live-fold-pinned-actor-logs failed-entries {:pinned-pubkeys pinned-pks :now-ms 1797350000000})]
+      (is (false? (:ok? res)))
+      (is (= :no-verified-actor-logs (:error res)))
+      (is (nil? (:snapshot res)))
+      (is (some #(= :no-verified-actor-logs (:reason %)) (:diagnostics res))))))
+
+(deftest advance-actor-high-water-seqs-monotonic-test
+  (testing "Axiom M1 + Nexus r3 M1: advance-actor-high-water-seqs keys by 88-hex pubkey, advances monotonically, survives browser/sanitize-state-for-persistence, and enforces rollback"
+    (let [ax-pk (:axiom pinned-pks)
+          vec-pk (:vector pinned-pks)
+          lum-pk (:lumen pinned-pks)
+          prev {ax-pk 20 vec-pk 30}
+          fresh {:axiom {:seq 18 :authority ax-pk :verified? true}
+                 :vector {:seq 31 :authority vec-pk :verified? true}
+                 :nexus {:seq 99 :authority (:nexus pinned-pks) :verified? false}
+                 :lumen {:seq 34 :authority lum-pk :verified? true}}
+          next-hw (td/advance-actor-high-water-seqs prev fresh)
+          sanitized (browser/sanitize-state-for-persistence
+                     {:light-state {:tracker-actor-high-water-seqs next-hw}})
+          persisted-hw (get-in sanitized [:light-state :tracker-actor-high-water-seqs])
+          rollback-entry (make-fetched-actor-entry
+                          :vector 30
+                          [{:event-id "vector-rb" :ts-ms 1797350000000 :op :upsert :item-id "RB-1" :fields {:state :open}}])
+          rb-res (td/live-fold-pinned-actor-logs [rollback-entry] {:pinned-pubkeys pinned-pks :prev-seqs persisted-hw})]
+      (is (= {ax-pk 20 vec-pk 31 lum-pk 34} next-hw))
+      (is (= next-hw persisted-hw) "persisted high-water seqs must survive sanitize-state-for-persistence")
+      (is (false? (:ok? rb-res)))
+      (is (some #(= :tracker-actor-seq-rollback (:reason %)) (:diagnostics rb-res))))))
+
+(deftest mcp-bridge-allows-readonly-tracker-live-fold-test
+  (testing "mcp_bridge classifies bitecho_ctl tracker-live-fold as :read-only"
+    (let [cls (mcp-bridge/classify-tool-call "bitecho_ctl" {"cmd" "tracker-live-fold"})]
+      (is (true? (:ok? cls)))
+      (is (= :read-only (:safety cls)))
+      (is (= "tracker-live-fold" (:cmd cls)))))
+  #?(:clj
+     (testing "H1 + Axiom M1 structural guard: browser_main.cljs exec-light-node-verb wires tracker-live-fold and persists high-water prev-seqs"
+       (let [src (slurp "src/bitecho/browser_main.cljs")
+             verb-fn-idx (.indexOf src "(defn exec-light-node-verb")
+             verb-section (subs src verb-fn-idx (min (count src) (+ verb-fn-idx 3500)))]
+         (is (.contains verb-section "(= norm-verb \"tracker-live-fold\")"))
+         (is (.contains verb-section "(execute-tracker-live-fold! node-atom params-clj resolve)"))
+         (is (.contains src ":tracker-actor-high-water-seqs"))
+         (is (.contains src "advance-actor-high-water-seqs"))))))

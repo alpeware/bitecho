@@ -26,7 +26,7 @@
     "capability-list" "capability-resolve" "inbox" "wait" "wait-event"
     "storage-get" "storage-list" "artifact-get" "artifact-list"
     "escrows" "bounties" "spend-dac-list" "vault-status"
-    "datalog-query" "bip-status" "petname-list"})
+    "datalog-query" "tracker-live-fold" "bip-status" "petname-list"})
 
 (def forbidden-bridge-cmds
   "Commands permanently blocked across untrusted app bridges (never expose raw keys/state dumps)."

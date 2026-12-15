@@ -21,6 +21,8 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.index.tracker :as tracker]
+            [bitecho.index.tracker-dashboard :as tracker-dashboard]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
@@ -3674,6 +3676,7 @@
       #js {:ok true :stopped true})))
 
 (declare fetch-remote-artifact-fallback!)
+(declare execute-tracker-live-fold!)
 
 (defn ctl
   "Executes a CLI command string, token vector, or map against the browser node.
@@ -3697,9 +3700,18 @@
                                (= (get input-clj "cmd") "status")
                                (= (:cmd input-clj) "status")
                                (let [p (cli/parse-cli-command input-clj)]
-                                 (and (:ok? p) (= "status" (:verb p)))))]
-           (if status-cmd?
+                                 (and (:ok? p) (= "status" (:verb p)))))
+               live-fold-cmd? (or (= input-clj "tracker-live-fold")
+                                  (= (get input-clj "cmd") "tracker-live-fold")
+                                  (= (:cmd input-clj) "tracker-live-fold"))]
+           (cond
+             status-cmd?
              (resolve (get-status node-atom))
+
+             live-fold-cmd?
+             (execute-tracker-live-fold! node-atom input-clj resolve)
+
+             :else
              (let [parsed-cli (cli/parse-cli-command input-clj)
                    eff-verb (when (:ok? parsed-cli) (:verb parsed-cli))
                    cmd-map (when (:ok? parsed-cli) (:cmd-map parsed-cli))
@@ -4229,6 +4241,9 @@
 
           (= norm-verb "status")
           (resolve (get-status node-atom))
+
+          (= norm-verb "tracker-live-fold")
+          (execute-tracker-live-fold! node-atom params-clj resolve)
 
           :else
           (let [node-snap @node-atom
@@ -4897,7 +4912,7 @@
                                            "https://ns2.bitecho.org"
                                            "https://ns3.bitecho.org"])))
         fetch-blob-by-cid!
-        (fn [target-cid resolved-sub resolved-path chosen-base]
+        (fn [target-cid resolved-sub resolved-path chosen-base ptr-meta]
           (-> (get-artifact-v1 {"cid" target-cid
                                 "subnet" resolved-sub
                                 "baseUrl" chosen-base
@@ -4915,6 +4930,8 @@
                                             "remote" true}
                                      resolved-path (assoc "path" resolved-path)
                                      (some? txt) (assoc "text" txt)
+                                     (:pointer/authority ptr-meta) (assoc "authority" (:pointer/authority ptr-meta))
+                                     (some? (:pointer/seq ptr-meta)) (assoc "seq" (:pointer/seq ptr-meta))
                                      (some? (gobj/get bres "transport"))
                                      (assoc "transport" (gobj/get bres "transport")))]
                            (resolve (clj->js out))))))
@@ -4944,15 +4961,16 @@
                                                 ptr-map (or (:pointer raw-ptr) raw-ptr)
                                                 vchk (when (map? ptr-map)
                                                        (core-infra/verify-fetched-artifact-pointer ptr-map sub clean-path))
+                                                verified-ptr (:pointer vchk)
                                                 target-cid (when (:ok? vchk)
-                                                             (some-> (or (get-in vchk [:pointer :pointer/target])
+                                                             (some-> (or (:pointer/target verified-ptr)
                                                                          (:pointer/target ptr-map)
                                                                          (:target ptr-map)
                                                                          (:cid raw-ptr)
                                                                          (:cid ptr-map))
                                                                      str str/trim not-empty))]
                                             (if target-cid
-                                              (fetch-blob-by-cid! target-cid sub clean-path b)
+                                              (fetch-blob-by-cid! target-cid sub clean-path b verified-ptr)
                                               (try-pointer-base! (inc idx))))))
                                  (.catch (fn [_] (try-pointer-base! (inc idx))))))))
                   (.catch (fn [_] (try-pointer-base! (inc idx))))))))]
@@ -4961,13 +4979,94 @@
       (resolve (clj->js {"ok" false "error" "untrusted-artifact-base-url"}))
 
       (and cid (re-matches #"^[0-9a-fA-F]{64}$" cid))
-      (fetch-blob-by-cid! (str/lower-case cid) sub clean-path (first bases))
+      (fetch-blob-by-cid! (str/lower-case cid) sub clean-path (first bases) nil)
 
       (and clean-path (not (str/includes? clean-path "..")))
       (try-pointer-base! 0)
 
       :else
       (resolve (clj->js orig-resp)))))
+
+(defn- execute-tracker-live-fold!
+  "ARTIFACT-DATALOG-QUERY live multi-actor tracker fold for Browser MCP bridge (`bitecho_ctl`
+   `cmd: \"tracker-live-fold\"`): fetches all 4 signed actor-log pointers on `bitecho.org/dev`,
+   verifies Ed25519 pointer signatures + `SHA-256 == cid` + pinned `{actor -> pubkey}` +
+   persisted per-actor monotonic high-water `:prev-seqs`, folds via pure
+   `bitecho.index.tracker/fold-actor-logs` + `clj-datalog`, and returns canonical EDN snapshot
+   + per-actor freshness."
+  [node-atom cmd-map resolve]
+  (let [sub "bitecho.org/dev"
+        raw-q (or (get cmd-map "query") (:query cmd-map))
+        parsed-q (cond
+                   (vector? raw-q)
+                   (if (> (count (pr-str raw-q)) tracker-dashboard/max-tracker-query-chars)
+                     :invalid-query
+                     raw-q)
+                   (and (string? raw-q) (> (count raw-q) tracker-dashboard/max-tracker-query-chars))
+                   :invalid-query
+                   (and (string? raw-q) (not (str/blank? raw-q)))
+                   (try (edn/read-string raw-q) (catch :default _ :invalid-query))
+                   :else nil)
+        prev-seqs (get-in @node-atom [:light-state :tracker-actor-high-water-seqs] {})
+        actor-entries (vec tracker/canonical-actor-paths)
+        fetch-one
+        (fn [[actor-str path]]
+          (js/Promise.
+           (fn [res _rej]
+             (fetch-remote-artifact-fallback!
+              node-atom
+              {"subnet_id" sub "path" path}
+              {"ok" false "error" "actor-log-fetch-failed"}
+              (fn [js-out]
+                (let [m (js->clj js-out)]
+                  (if (and (true? (get m "ok")) (string? (get m "text")))
+                    (let [log-map (try (edn/read-string (get m "text")) (catch :default _ nil))]
+                      (res {:actor (keyword actor-str)
+                            :authority (get m "authority")
+                            :seq (get m "seq")
+                            :cid (get m "cid")
+                            :log log-map}))
+                    (res {:actor (keyword actor-str)
+                          :authority nil
+                          :seq nil
+                          :cid nil
+                          :log nil}))))))))]
+    (-> (js/Promise.all (clj->js (mapv fetch-one actor-entries)))
+        (.then (fn [results-js]
+                 (let [entries (vec (array-seq results-js))
+                       fold-res (tracker-dashboard/live-fold-pinned-actor-logs
+                                 entries
+                                 (cond-> {:now-ms (.now js/Date)
+                                          :prev-seqs prev-seqs}
+                                   (some? parsed-q) (assoc :query parsed-q)))
+                       next-seqs (tracker-dashboard/advance-actor-high-water-seqs
+                                  prev-seqs
+                                  (:actor-freshness fold-res))
+                       _ (when (and (not= next-seqs prev-seqs) node-atom @node-atom)
+                           (swap! node-atom assoc-in [:light-state :tracker-actor-high-water-seqs] next-seqs)
+                           (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom)))
+                       verified-cnt (count (filter :verified? (vals (:actor-freshness fold-res))))
+                       partial? (< verified-cnt (count actor-entries))
+                       freshness-out (into {}
+                                           (map (fn [[a f]]
+                                                  [(name a)
+                                                   {"seq" (:seq f)
+                                                    "cid" (:cid f)
+                                                    "verified" (boolean (:verified? f))
+                                                    "event_count" (:event-count f)}]))
+                                           (:actor-freshness fold-res))]
+                   (resolve
+                    (clj->js
+                     (cond-> {"ok" (boolean (:ok? fold-res))
+                              "partial" partial?
+                              "verified_actors" verified-cnt
+                              "actor_freshness" freshness-out
+                              "diagnostics_count" (count (:diagnostics fold-res))}
+                       (:snapshot fold-res) (assoc "text" (pr-str (:snapshot fold-res)))
+                       (:query-rows fold-res) (assoc "query_rows" (:query-rows fold-res))
+                       (:error fold-res) (assoc "error" (name (:error fold-res)))))))))
+        (.catch (fn [e]
+                  (resolve (clj->js {"ok" false "error" (str (or (.-message e) e))})))))))
 
 (defn list-pending-offers-v11
   "BIP-017a v1.1.0: Returns a Promise resolving to `{ ok: true, pendingOffers: [...] }`."

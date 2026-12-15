@@ -139,6 +139,7 @@
             [bitecho.light-node.cli-flag-inventory-test]
             [bitecho.light-node.cli-test]
             [bitecho.light-node.core-test]
+            [bitecho.live-tracker-artifact-fold-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.matrix-v3-15-anchor-cold-blob-hydration-test]
             [bitecho.matrix-v3-21-portability-and-ctl-drain-test]

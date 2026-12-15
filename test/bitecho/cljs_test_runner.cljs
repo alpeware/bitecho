@@ -77,6 +77,7 @@
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
+            [bitecho.live-tracker-artifact-fold-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.mcp-bridge-test]
             [bitecho.memento-golden-vectors-test]
@@ -215,6 +216,7 @@
              'bitecho.d84-broadcast-burn-enforcement-test
              'bitecho.d85-mcp-shared-orchestrator-parity-test
              'bitecho.dave-pilot-mcp-ux-and-redaction-test
+             'bitecho.live-tracker-artifact-fold-test
              'bitecho.economy.bootstrap-sunset-test
              'bitecho.ultra-pilot-p1-cli-onboarding-test
              'bitecho.v02322-hotfix-test

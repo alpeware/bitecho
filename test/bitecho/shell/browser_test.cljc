@@ -547,7 +547,9 @@
             "last-statusz-fallback" "target-peer-id" "cause"
             "trusted-directory-pubkeys" "behavior-cid"
             ;; BIP-047 PQC identity & enforcement policy keys
-            "principal-id" "sig-alg" "require-pqc?" "require-pqc-identity?" "pqc-suite-required-rejected"}
+            "principal-id" "sig-alg" "require-pqc?" "require-pqc-identity?" "pqc-suite-required-rejected"
+            ;; ARTIFACT-DATALOG-QUERY live multi-actor tracker fold monotonic high-water seqs
+            "tracker-actor-high-water-seqs"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)

@@ -329,6 +329,21 @@
     return true;
   }
 
+  function makeTrackerLiveFoldRpc(reqId) {
+    return {
+      jsonrpc: "2.0",
+      id: reqId,
+      method: "tools/call",
+      params: {
+        name: "bitecho_ctl",
+        arguments: {
+          cmd: "tracker-live-fold",
+          subnet_id: TRACKER_SUBNET
+        }
+      }
+    };
+  }
+
   function makeArtifactGetRpc(reqId) {
     return {
       jsonrpc: "2.0",
@@ -349,22 +364,26 @@
     if (!resp || resp.error) return null;
     const res = resp.result || resp;
     if (res.isError) return null;
-    if (typeof res.text === "string") return { text: res.text, cid: res.cid || null };
-    if (typeof res.data === "string") return { text: res.data, cid: res.cid || null };
+    if (typeof res.text === "string") {
+      return { text: res.text, cid: res.cid || null, actorFreshness: res.actor_freshness || null };
+    }
+    if (typeof res.data === "string") {
+      return { text: res.data, cid: res.cid || null, actorFreshness: res.actor_freshness || null };
+    }
     if (Array.isArray(res.content)) {
       for (const part of res.content) {
         if (part && typeof part.text === "string") {
           try {
             const parsed = JSON.parse(part.text);
             if (parsed && typeof parsed.text === "string") {
-              return { text: parsed.text, cid: parsed.cid || null };
+              return { text: parsed.text, cid: parsed.cid || null, actorFreshness: parsed.actor_freshness || null };
             }
             if (parsed && typeof parsed.data === "string") {
-              return { text: parsed.data, cid: parsed.cid || null };
+              return { text: parsed.data, cid: parsed.cid || null, actorFreshness: parsed.actor_freshness || null };
             }
           } catch (_) {
             if (part.text.indexOf("bitecho/tracker-v1") !== -1) {
-              return { text: part.text, cid: null };
+              return { text: part.text, cid: null, actorFreshness: null };
             }
           }
         }
@@ -373,7 +392,7 @@
     return null;
   }
 
-  function requestViaIframeBridge(timeoutMs) {
+  function requestViaIframeBridge(timeoutMs, rpcBuilder, transportLabel) {
     return new Promise(function (resolve) {
       if (typeof window === "undefined" || !window.parent || window.parent === window) {
         resolve(null);
@@ -399,11 +418,11 @@
         clearTimeout(timer);
         window.removeEventListener("message", onMsg);
         const extracted = extractTextFromMcpResponse(msg);
-        resolve(extracted ? Object.assign({ transport: "MCP iframe" }, extracted) : null);
+        resolve(extracted ? Object.assign({ transport: transportLabel || "MCP iframe" }, extracted) : null);
       }
 
       window.addEventListener("message", onMsg);
-      const rpc = makeArtifactGetRpc(reqId);
+      const rpc = (rpcBuilder || makeArtifactGetRpc)(reqId);
       try {
         window.parent.postMessage({ channel: MCP_CHANNEL_NAME, payload: rpc }, targetOrigin);
       } catch (_) {
@@ -414,7 +433,7 @@
     });
   }
 
-  function requestViaBroadcastChannel(timeoutMs) {
+  function requestViaBroadcastChannel(timeoutMs, rpcBuilder, transportLabel) {
     return new Promise(function (resolve) {
       if (typeof BroadcastChannel === "undefined") {
         resolve(null);
@@ -445,10 +464,10 @@
         clearTimeout(timer);
         bc.close();
         const extracted = extractTextFromMcpResponse(msg);
-        resolve(extracted ? Object.assign({ transport: "MCP BroadcastChannel" }, extracted) : null);
+        resolve(extracted ? Object.assign({ transport: transportLabel || "MCP BroadcastChannel" }, extracted) : null);
       };
 
-      bc.postMessage({ channel: MCP_CHANNEL_NAME, payload: makeArtifactGetRpc(reqId) });
+      bc.postMessage({ channel: MCP_CHANNEL_NAME, payload: (rpcBuilder || makeArtifactGetRpc)(reqId) });
     });
   }
 
@@ -497,12 +516,16 @@
   }
 
   async function loadSnapshot() {
-    const viaIframe = await requestViaIframeBridge(1800);
+    const liveIframe = await requestViaIframeBridge(3500, makeTrackerLiveFoldRpc, "MCP Live Fold (iframe)");
+    if (liveIframe) return liveIframe;
+    const viaIframe = await requestViaIframeBridge(1800, makeArtifactGetRpc, "MCP iframe");
     if (viaIframe) {
       await verifyCidSha256(viaIframe.text, viaIframe.cid);
       return viaIframe;
     }
-    const viaBc = await requestViaBroadcastChannel(1200);
+    const liveBc = await requestViaBroadcastChannel(3500, makeTrackerLiveFoldRpc, "MCP Live Fold (BroadcastChannel)");
+    if (liveBc) return liveBc;
+    const viaBc = await requestViaBroadcastChannel(1200, makeArtifactGetRpc, "MCP BroadcastChannel");
     if (viaBc) {
       await verifyCidSha256(viaBc.text, viaBc.cid);
       return viaBc;
@@ -743,7 +766,15 @@
     badge.className = meta.transport.indexOf("MCP") === 0 ? "badge badge-green" : "badge badge-blue";
 
     const updatedStr = stats.updatedAtMs ? new Date(stats.updatedAtMs).toISOString().replace("T", " ").slice(0, 19) + "Z" : "unknown";
-    document.getElementById("fold-meta").textContent = "Fold by " + stats.updatedBy + " @ " + updatedStr;
+    let foldMetaTxt = "Fold by " + stats.updatedBy + " @ " + updatedStr;
+    if (meta.actorFreshness && typeof meta.actorFreshness === "object") {
+      const parts = Object.keys(meta.actorFreshness).sort().map(function (a) {
+        const f = meta.actorFreshness[a];
+        return a + "#" + (f && f.seq !== null && f.seq !== undefined ? f.seq : "?") + (f && f.verified ? "" : "!");
+      });
+      if (parts.length > 0) foldMetaTxt = "Live fold (" + parts.join(" ") + ") @ " + updatedStr;
+    }
+    document.getElementById("fold-meta").textContent = foldMetaTxt;
     document.getElementById("cid-footer").textContent = meta.cid ? ("CID: " + meta.cid.slice(0, 16) + "...") : "";
 
     document.getElementById("kpi-open").textContent = String(stats.openCount);
