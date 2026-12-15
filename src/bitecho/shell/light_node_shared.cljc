@@ -2158,6 +2158,17 @@
                              next-chunks (if (pos? chunk-len) (conj chunks chunk-bytes) chunks)
                              transport (or (:transport res) last-transport)]
                          (cond
+                           (> chunk-len rpc/max-blob-chunk-bytes)
+                           (let [diag {:effect :diagnose
+                                       :type :diagnose
+                                       :reason :blob-slice-exceeds-mtu
+                                       :cid expected-cid
+                                       :offset offset
+                                       :slice-bytes chunk-len
+                                       :max-bytes rpc/max-blob-chunk-bytes}]
+                             (record-diag! diag)
+                             (on-done {:ok? false :error :blob-slice-exceeds-mtu :diagnose diag}))
+
                            (and (< next-offset total-bytes) (zero? chunk-len))
                            (let [diag {:effect :diagnose
                                        :type :diagnose

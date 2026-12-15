@@ -152,7 +152,36 @@
       (is (false? (:ok? @out-box)))
       (is (= :blob-cid-mismatch (:error @out-box)))
       (is (= 1 (get-in @state-atom [:diagnostics :blob-cid-mismatch])))
-      (is (some #(= :blob-cid-mismatch (:reason %)) @diags)))))
+      (is (some #(= :blob-cid-mismatch (:reason %)) @diags))))
+
+  (testing "oversized returned slice (> 192 KiB MTU) fails closed with :blob-slice-exceeds-mtu + counted diagnostic"
+    (let [id (make-test-identity)
+          oversize (make-bytes (repeat (+ rpc/max-blob-chunk-bytes 1) 9))
+          cid (crypto/sha256-hex oversize)
+          state-atom (atom {:diagnostics {}})
+          diags (atom [])
+          out-box (atom nil)]
+      (shared/storage-rpc-get-blob!
+       state-atom
+       {:cid cid}
+       (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
+       {:emit-diagnose! #(swap! diags conj %)
+        :send-wire-rpc! (fn [_wb req cb]
+                          (cb {:ok? true
+                               :rpc-res (rpc/make-rpc-res
+                                         (:req-id req)
+                                         true
+                                         {:cid cid
+                                          :offset 0
+                                          :length (byte-len oversize)
+                                          :total-bytes (byte-len oversize)
+                                          :bytes oversize}
+                                         nil)}))}
+       #(reset! out-box %))
+      (is (false? (:ok? @out-box)))
+      (is (= :blob-slice-exceeds-mtu (:error @out-box)))
+      (is (= 1 (get-in @state-atom [:diagnostics :blob-slice-exceeds-mtu])))
+      (is (some #(= :blob-slice-exceeds-mtu (:reason %)) @diags)))))
 
 (deftest storage-rpc-put-artifact-wire-first-and-oversize-guard-test
   (let [id (make-test-identity)]
