@@ -125,3 +125,93 @@
              (is (true? (:ok? res)) (pr-str (:violations res)))
              (is (empty? (:violations res)))
              (is (empty? (:diagnostics res)))))))))
+
+(deftest prop-soak-and-fleet-roll-summary-invariants-test
+  (testing "FEAT-APP-TRACKER-SOAK-AND-FLEET-ROLL: generative soak-gate extraction, countdown bounds, and canary-in-flight invariants"
+    (let [gen-gate (gen/elements ["72h-shadow-soak" "24h-canary-soak" "3m-soak" "soak-gate" "stage-2-3-of-3" "simon-go"])
+          gen-soak-item (gen/let [idx (gen/choose 1 500)
+                                  state gen-state
+                                  priority gen-priority
+                                  gates (gen/vector gen-gate 0 3)
+                                  age-hrs (gen/choose 0 120)]
+                          {:item-id (str "SOAK-" idx)
+                           :title (str "Item " idx)
+                           :state state
+                           :priority priority
+                           :owner :vector
+                           :blocking-gates gates
+                           :last-ts-ms (- base-now-ms (* age-hrs 3600000))
+                           :stage-ts {:opened (- base-now-ms (* age-hrs 3600000))}})
+          gen-cid (gen/elements ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"])
+          res (tc/quick-check
+               50
+               (prop/for-all [items (gen/vector gen-soak-item 0 20)
+                              has-act? gen/boolean
+                              has-can? gen/boolean
+                              act-cid gen-cid
+                              can-cid gen-cid
+                              act-seq (gen/choose 1000 2000)
+                              can-seq (gen/choose 1000 2000)
+                              rel-seq (gen/choose 1 100)]
+                             (let [deduped (vec (vals (into {} (map (juxt :item-id identity) items))))
+                                   snap {:schema "bitecho/tracker-v1"
+                                         :updated-at-ms base-now-ms
+                                         :items deduped}
+                                   active (when has-act?
+                                            {:target-version "0.23.28"
+                                             :seq act-seq
+                                             :activate-at-epoch 264348
+                                             :code-target-cid act-cid})
+                                   canary (when has-can?
+                                            {:target-version "0.23.28"
+                                             :seq can-seq
+                                             :activate-at-epoch 279900
+                                             :code-target-cid can-cid})
+                                   web-rel {:version (str "v0.23.28-release-abc-" rel-seq)
+                                            :seq rel-seq
+                                            :pointer-seq (+ rel-seq 16)
+                                            :published-at-ms (- base-now-ms 600000)}
+                                   out (td/compute-soak-and-roll-summary
+                                        snap
+                                        {:now-ms base-now-ms
+                                         :active-roll active
+                                         :canary-roll canary
+                                         :web-release web-rel})
+                                   soaks (:active-soaks out)
+                                   by-id (into {} (map (juxt :item-id identity) deduped))
+                                   expected-roll-status (cond
+                                                          (or (nil? active) (nil? canary)) :unavailable
+                                                          (or (not= act-cid can-cid) (> can-seq act-seq)) :canary-in-flight
+                                                          :else :synced)
+                                   expected-canary-in-flight? (= :canary-in-flight expected-roll-status)]
+                               (and (true? (:ok? out))
+                                    (= expected-roll-status (get-in out [:fleet-roll :roll-status]))
+                                    (= expected-canary-in-flight? (get-in out [:fleet-roll :canary-in-flight?]))
+                                    (if (= :unavailable expected-roll-status)
+                                      (some #(= :fleet-roll-pointers-unavailable (:reason %)) (:diagnostics out))
+                                      (empty? (:diagnostics out)))
+                                    (= rel-seq (get-in out [:web-release :seq]))
+                                    (every? (fn [s]
+                                              (let [orig (get by-id (:item-id s))]
+                                                (and (some? orig)
+                                                     (not (contains? td/terminal-states (:state orig)))
+                                                     (seq (:soak-gates s))
+                                                     (keyword? (:soak-start-source s))
+                                                     (>= (:elapsed-ms s) 0)
+                                                     (<= 0 (:progress-pct s) 100)
+                                                     (if (some? (:target-ms s))
+                                                       (and (>= (:remaining-ms s) 0)
+                                                            (if (>= (:elapsed-ms s) (:target-ms s))
+                                                              (and (= 0 (:remaining-ms s))
+                                                                   (= :ready (:soak-status s)))
+                                                              (and (pos? (:remaining-ms s))
+                                                                   (= :soaking (:soak-status s)))))
+                                                       (= :unbounded (:soak-status s))))))
+                                            soaks)))))]
+      (is (:pass? res) (pr-str res)))
+    (testing "malformed snapshot fails closed with counted :diagnose"
+      (let [bad (td/compute-soak-and-roll-summary {:schema "bad"} {:now-ms base-now-ms})]
+        (is (false? (:ok? bad)))
+        (is (= :invalid-tracker-snapshot (:error bad)))
+        (is (= :diagnose (:effect (first (:diagnostics bad)))))))))

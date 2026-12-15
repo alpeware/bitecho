@@ -793,7 +793,398 @@
     }
   }
 
-  function renderDashboard(stats, meta) {
+  function parseSoakDurationMs(text) {
+    if (typeof text !== "string" || !text) return null;
+    const m = text.match(/(?:^|[^0-9a-z])(\d+)\s*(d|h|hr|hrs|hour|hours|m|min|mins|minute|minutes)(?:$|[^0-9a-z])/i);
+    if (!m) return null;
+    const n = parseInt(m[1], 10);
+    if (!(n > 0)) return null;
+    const u = m[2].toLowerCase();
+    if (u === "d") return n * 86400000;
+    if (u.startsWith("h")) return n * 3600000;
+    if (u.startsWith("m")) return n * 60000;
+    return null;
+  }
+
+  function formatDurationMs(ms) {
+    if (typeof ms !== "number" || !isFinite(ms) || ms < 0) return "--";
+    const totalMin = Math.floor(ms / 60000);
+    const days = Math.floor(totalMin / 1440);
+    const hrs = Math.floor((totalMin % 1440) / 60);
+    const mins = totalMin % 60;
+    if (days > 0) return days + "d " + hrs + "h";
+    if (hrs > 0) return hrs + "h " + mins + "m";
+    return mins + "m";
+  }
+
+  function extractSoakGates(item) {
+    const gates = Array.isArray(item && item["blocking-gates"]) ? item["blocking-gates"] : [];
+    return gates
+      .map(function (g) { return String(g || "").trim(); })
+      .filter(function (g) { return g && /soak/i.test(g); });
+  }
+
+  function formatRollSeqOrTs(seqVal) {
+    if (typeof seqVal !== "number" || !isFinite(seqVal)) return "unknown";
+    if (seqVal > 1e9) {
+      return new Date(seqVal * 1000).toISOString().replace("T", " ").slice(0, 19) + "Z";
+    }
+    return "#" + seqVal;
+  }
+
+  function computeSoakSummary(items, nowMs) {
+    const effNow = typeof nowMs === "number" ? nowMs : Date.now();
+    const list = Array.isArray(items) ? items : [];
+    const out = [];
+    for (const item of list) {
+      if (!item || TERMINAL_STATES.has(item.state)) continue;
+      const sg = extractSoakGates(item);
+      if (sg.length === 0) continue;
+      const stageTs = (item["stage-ts"] && typeof item["stage-ts"] === "object") ? item["stage-ts"] : {};
+      let startedMs = effNow;
+      let startSource = "estimated";
+      if (typeof item["soak-start-ms"] === "number") {
+        startedMs = item["soak-start-ms"];
+        startSource = "soak-start";
+      } else if (typeof stageTs.verifying === "number") {
+        startedMs = stageTs.verifying;
+        startSource = "verifying";
+      } else if (typeof stageTs.implementing === "number") {
+        startedMs = stageTs.implementing;
+        startSource = "implementing";
+      } else if (typeof stageTs.opened === "number") {
+        startedMs = stageTs.opened;
+        startSource = "opened";
+      } else if (typeof item["last-ts-ms"] === "number") {
+        startedMs = item["last-ts-ms"];
+        startSource = "last-update";
+      }
+      let targetMs = typeof item["soak-target-ms"] === "number" ? item["soak-target-ms"] : null;
+      if (targetMs === null) {
+        for (const g of sg) {
+          targetMs = parseSoakDurationMs(g);
+          if (targetMs !== null) break;
+        }
+      }
+      if (targetMs === null) targetMs = parseSoakDurationMs(item["next-action"]) || parseSoakDurationMs(item.title);
+      const elapsedMs = Math.max(0, effNow - startedMs);
+      const remainingMs = (targetMs !== null && targetMs > 0) ? Math.max(0, targetMs - elapsedMs) : null;
+      const progressPct = (targetMs !== null && targetMs > 0)
+        ? Math.min(100, Math.max(0, Math.floor((elapsedMs / targetMs) * 100)))
+        : 0;
+      const soakStatus = (targetMs === null || targetMs <= 0)
+        ? "unbounded"
+        : (remainingMs === 0 ? "ready" : "soaking");
+      out.push({
+        itemId: item["item-id"] || "",
+        title: item.title || "",
+        priority: item.priority || "p3",
+        owner: item.owner || "unassigned",
+        state: item.state || "open",
+        soakGates: sg,
+        startedAtMs: startedMs,
+        soakStartSource: startSource,
+        targetMs: targetMs,
+        elapsedMs: elapsedMs,
+        remainingMs: remainingMs,
+        progressPct: progressPct,
+        soakStatus: soakStatus,
+        nextAction: item["next-action"] || ""
+      });
+    }
+    out.sort(function (a, b) {
+      const pa = PRIORITY_RANK[a.priority] !== undefined ? PRIORITY_RANK[a.priority] : 9;
+      const pb = PRIORITY_RANK[b.priority] !== undefined ? PRIORITY_RANK[b.priority] : 9;
+      if (pa !== pb) return pa - pb;
+      const ra = a.remainingMs !== null ? a.remainingMs : Number.MAX_SAFE_INTEGER;
+      const rb = b.remainingMs !== null ? b.remainingMs : Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return String(a.itemId).localeCompare(String(b.itemId));
+    });
+    return out;
+  }
+
+  function computeFleetRollSummary(activeRoll, canaryRoll, webRelease, provenance) {
+    const normRoll = function (m) {
+      if (!m || typeof m !== "object") return null;
+      const cid = m["code-target-cid"] || m["light-node-cid"] || null;
+      return {
+        targetVersion: m["target-version"] || null,
+        seq: typeof m.seq === "number" ? m.seq : null,
+        activateAtEpoch: typeof m["activate-at-epoch"] === "number" ? m["activate-at-epoch"] : null,
+        codeTargetCid: typeof cid === "string" ? cid.trim().toLowerCase() : null,
+        fullNodeCid: typeof m["full-node-cid"] === "string" ? m["full-node-cid"].trim().toLowerCase() : null
+      };
+    };
+    const act = normRoll(activeRoll);
+    const can = normRoll(canaryRoll);
+    let rollStatus = "unavailable";
+    if (act && can) {
+      const divergent = (act.codeTargetCid && can.codeTargetCid && act.codeTargetCid !== can.codeTargetCid) ||
+        (typeof act.seq === "number" && typeof can.seq === "number" && can.seq > act.seq);
+      rollStatus = divergent ? "canary-in-flight" : "synced";
+    }
+    const canaryInFlight = rollStatus === "canary-in-flight";
+    const web = (webRelease && typeof webRelease === "object") ? {
+      version: webRelease.version || null,
+      seq: typeof webRelease.seq === "number" ? webRelease.seq : null,
+      pointerSeq: typeof webRelease.pointerSeq === "number" ? webRelease.pointerSeq : null,
+      publishedAtMs: typeof webRelease.publishedAtMs === "number" ? webRelease.publishedAtMs : null,
+      cid: webRelease.cid || null
+    } : null;
+    const prov = provenance && typeof provenance === "object" ? provenance : {};
+    return {
+      active: act,
+      canary: can,
+      rollStatus: rollStatus,
+      canaryInFlight: canaryInFlight,
+      webRelease: web,
+      fleetVerified: Boolean(prov.fleetVerified),
+      fleetSource: prov.fleetSource || "Unavailable",
+      webVerified: Boolean(prov.webVerified),
+      webSource: prov.webSource || "Unavailable"
+    };
+  }
+
+  function makeInfraArtifactGetRpc(path) {
+    return function (reqId) {
+      return {
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "tools/call",
+        params: {
+          name: "bitecho_storage",
+          arguments: {
+            op: "artifact_get",
+            subnet_id: "bitecho.org/infra",
+            path: path
+          }
+        }
+      };
+    };
+  }
+
+  async function requestInfraArtifactViaMcp(path) {
+    const rpcBuilder = makeInfraArtifactGetRpc(path);
+    const viaIframe = await requestViaIframeBridge(1500, rpcBuilder, "MCP iframe (verified)");
+    if (viaIframe && typeof viaIframe.text === "string") return viaIframe;
+    const viaBc = await requestViaBroadcastChannel(1500, rpcBuilder, "MCP BroadcastChannel (verified)");
+    if (viaBc && typeof viaBc.text === "string") return viaBc;
+    return null;
+  }
+
+  async function fetchSafeEdnOrNull(url) {
+    if (typeof fetch !== "function" || !isSafeSnapshotUrl(url)) return null;
+    try {
+      const resp = await fetch(url, { cache: "no-store", credentials: "omit" });
+      if (!resp.ok) return null;
+      const txt = await resp.text();
+      return parseEdn(txt);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function fetchConfigEdnMcpFirst(path, httpUrl) {
+    const viaMcp = await requestInfraArtifactViaMcp(path);
+    if (viaMcp) {
+      try {
+        if (viaMcp.cid) await verifyCidSha256(viaMcp.text, viaMcp.cid);
+        return { data: parseEdn(viaMcp.text), verified: true, source: viaMcp.transport };
+      } catch (_) {
+        // Fall through fail-closed if parse/hash fails
+      }
+    }
+    const viaHttp = await fetchSafeEdnOrNull(httpUrl);
+    if (viaHttp) {
+      return { data: viaHttp, verified: false, source: "Standalone HTTP (unverified pointer sig)" };
+    }
+    return { data: null, verified: false, source: "Unavailable" };
+  }
+
+  async function fetchWebReleaseMetaMcpFirst() {
+    const viaMcp = await requestInfraArtifactViaMcp("web/app/release");
+    if (viaMcp) {
+      try {
+        if (viaMcp.cid) await verifyCidSha256(viaMcp.text, viaMcp.cid);
+        const parsed = parseEdn(viaMcp.text);
+        const rel = (parsed && parsed.release && typeof parsed.release === "object") ? parsed.release : parsed;
+        return {
+          data: {
+            version: rel && rel.version ? rel.version : null,
+            seq: rel && typeof rel.seq === "number" ? rel.seq : null,
+            pointerSeq: null,
+            publishedAtMs: rel && typeof rel["published-at-ms"] === "number" ? rel["published-at-ms"] : null,
+            cid: viaMcp.cid || null
+          },
+          verified: true,
+          source: viaMcp.transport
+        };
+      } catch (_) {
+        // Fall through
+      }
+    }
+    if (typeof fetch !== "function") return { data: null, verified: false, source: "Unavailable" };
+    try {
+      const ptrUrl = "/artifact/v1/pointer?subnet=bitecho.org%2Finfra&path=web%2Fapp%2Frelease";
+      if (!isSafeSnapshotUrl(ptrUrl)) return { data: null, verified: false, source: "Unavailable" };
+      const ptrResp = await fetch(ptrUrl, { cache: "no-store", credentials: "omit" });
+      if (!ptrResp.ok) return { data: null, verified: false, source: "Unavailable" };
+      const ptrEdn = parseEdn(await ptrResp.text());
+      const cid = ptrEdn && typeof ptrEdn.cid === "string" ? ptrEdn.cid : null;
+      const pointerSeq = ptrEdn && typeof ptrEdn.seq === "number" ? ptrEdn.seq : null;
+      if (!cid || !/^[0-9a-f]{64}$/i.test(cid)) return { data: null, verified: false, source: "Unavailable" };
+      const blobUrl = "/artifact/v1/blob/" + encodeURIComponent(cid);
+      if (!isSafeSnapshotUrl(blobUrl)) return { data: null, verified: false, source: "Unavailable" };
+      const blobResp = await fetch(blobUrl, { cache: "no-store", credentials: "omit" });
+      if (!blobResp.ok) return { data: null, verified: false, source: "Unavailable" };
+      const blobText = await blobResp.text();
+      await verifyCidSha256(blobText, cid);
+      const parsed = parseEdn(blobText);
+      const rel = (parsed && parsed.release && typeof parsed.release === "object") ? parsed.release : parsed;
+      return {
+        data: {
+          version: rel && rel.version ? rel.version : null,
+          seq: rel && typeof rel.seq === "number" ? rel.seq : null,
+          pointerSeq: pointerSeq,
+          publishedAtMs: rel && typeof rel["published-at-ms"] === "number" ? rel["published-at-ms"] : null,
+          cid: cid
+        },
+        verified: false,
+        source: "Standalone HTTP (SHA-256 ok, unverified pointer sig)"
+      };
+    } catch (_) {
+      return { data: null, verified: false, source: "Unavailable" };
+    }
+  }
+
+  async function loadFleetRollMetadata() {
+    const results = await Promise.all([
+      fetchConfigEdnMcpFirst("config/devnet/active.edn", "/config/devnet/active.edn"),
+      fetchConfigEdnMcpFirst("config/devnet/canary.edn", "/config/devnet/canary.edn"),
+      fetchWebReleaseMetaMcpFirst()
+    ]);
+    const actRes = results[0];
+    const canRes = results[1];
+    const webRes = results[2];
+    return computeFleetRollSummary(actRes.data, canRes.data, webRes.data, {
+      fleetVerified: Boolean(actRes.verified && canRes.verified),
+      fleetSource: (actRes.data && canRes.data)
+        ? (actRes.verified && canRes.verified ? actRes.source : "Standalone HTTP (unverified pointer sig)")
+        : "Unavailable",
+      webVerified: Boolean(webRes.verified),
+      webSource: webRes.source
+    });
+  }
+
+  function renderSoakAndRollPanel(soaks, rollSummary) {
+    const rollBox = document.getElementById("fleet-roll-box");
+    const soaksBox = document.getElementById("active-soaks-box");
+    const badge = document.getElementById("soak-roll-badge");
+    if (!rollBox || !soaksBox || !badge) return;
+
+    while (rollBox.firstChild) rollBox.removeChild(rollBox.firstChild);
+    while (soaksBox.firstChild) soaksBox.removeChild(soaksBox.firstChild);
+
+    const rollStatus = (rollSummary && rollSummary.rollStatus) ? rollSummary.rollStatus : "unavailable";
+    const soakCount = Array.isArray(soaks) ? soaks.length : 0;
+    const rollLabel = rollStatus === "canary-in-flight"
+      ? "Canary in flight"
+      : (rollStatus === "synced" ? "Fleet synced" : "Fleet status unavailable");
+    badge.textContent = rollLabel + " \u00b7 " + soakCount + " active soak" + (soakCount === 1 ? "" : "s");
+    badge.className = rollStatus === "canary-in-flight"
+      ? "badge badge-amber"
+      : (rollStatus === "unavailable" ? "badge badge-muted" : (soakCount > 0 ? "badge badge-blue" : "badge badge-green"));
+
+    const act = rollSummary && rollSummary.active;
+    const can = rollSummary && rollSummary.canary;
+    const web = rollSummary && rollSummary.webRelease;
+
+    const fleetCard = el("div", { className: "roll-card" });
+    const fleetHead = el("div", { className: "roll-card-head" });
+    fleetHead.appendChild(el("span", { className: "roll-title" }, "Fleet Roll (devnet active / canary)"));
+    const fleetPillText = rollStatus === "canary-in-flight"
+      ? "Canary != Active"
+      : (rollStatus === "synced" ? "Canary == Active" : "Unavailable");
+    const fleetPillClass = rollStatus === "canary-in-flight"
+      ? "badge badge-amber"
+      : (rollStatus === "synced" ? "badge badge-green" : "badge badge-muted");
+    fleetHead.appendChild(el("span", { className: fleetPillClass }, fleetPillText));
+    fleetCard.appendChild(fleetHead);
+    if (act) {
+      fleetCard.appendChild(el("div", { className: "roll-meta mono" },
+        "Active: v" + (act.targetVersion || "?") + " \u00b7 ep " + (act.activateAtEpoch || "?") +
+        " \u00b7 cid " + (act.codeTargetCid ? act.codeTargetCid.slice(0, 10) : "?") + " \u00b7 " + formatRollSeqOrTs(act.seq)));
+    } else {
+      fleetCard.appendChild(el("div", { className: "roll-meta" }, "Active pointer unavailable"));
+    }
+    if (can) {
+      fleetCard.appendChild(el("div", { className: "roll-meta mono" },
+        "Canary: v" + (can.targetVersion || "?") + " \u00b7 ep " + (can.activateAtEpoch || "?") +
+        " \u00b7 cid " + (can.codeTargetCid ? can.codeTargetCid.slice(0, 10) : "?") + " \u00b7 " + formatRollSeqOrTs(can.seq)));
+    } else {
+      fleetCard.appendChild(el("div", { className: "roll-meta" }, "Canary pointer unavailable"));
+    }
+    fleetCard.appendChild(el("div", { className: "roll-meta" },
+      "Source: " + (rollSummary ? rollSummary.fleetSource : "Unavailable")));
+    rollBox.appendChild(fleetCard);
+
+    const webCard = el("div", { className: "roll-card" });
+    const webHead = el("div", { className: "roll-card-head" });
+    webHead.appendChild(el("span", { className: "roll-title" }, "Web App Release (web/app/release)"));
+    webHead.appendChild(el("span", { className: web ? "badge badge-blue" : "badge badge-muted" },
+      web && web.seq !== null ? ("seq " + web.seq + (web.pointerSeq ? (" / ptr " + web.pointerSeq) : "")) : "unavailable"));
+    webCard.appendChild(webHead);
+    if (web) {
+      const pubTs = web.publishedAtMs ? new Date(web.publishedAtMs).toISOString().replace("T", " ").slice(0, 19) + "Z" : "unknown";
+      webCard.appendChild(el("div", { className: "roll-meta mono" },
+        (web.version || "?") + " \u00b7 published " + pubTs));
+    } else {
+      webCard.appendChild(el("div", { className: "roll-meta" }, "Web app release pointer unavailable"));
+    }
+    webCard.appendChild(el("div", { className: "roll-meta" },
+      "Source: " + (rollSummary ? rollSummary.webSource : "Unavailable")));
+    rollBox.appendChild(webCard);
+
+    if (soakCount === 0) {
+      const emptyCard = el("div", { className: "soak-card" });
+      emptyCard.appendChild(el("div", { className: "roll-meta" }, "No open soak-gated tracker items."));
+      soaksBox.appendChild(emptyCard);
+      return;
+    }
+
+    for (const s of soaks) {
+      const card = el("div", { className: "soak-card" });
+      const head = el("div", { className: "soak-card-head" });
+      head.appendChild(el("span", { className: "soak-id mono" }, s.itemId));
+      const statusLabel = s.soakStatus === "ready"
+        ? "SOAK READY"
+        : (s.soakStatus === "soaking" ? (formatDurationMs(s.remainingMs) + " left") : "SOAK ACTIVE");
+      const statusClass = s.soakStatus === "ready" ? "badge badge-green" : "badge badge-amber";
+      head.appendChild(el("span", { className: statusClass }, statusLabel));
+      card.appendChild(head);
+
+      card.appendChild(el("div", { className: "soak-meta" },
+        "Gates: " + s.soakGates.join(", ") + " \u00b7 owner: " + s.owner + " \u00b7 elapsed: " + formatDurationMs(s.elapsedMs) +
+        " (since " + s.soakStartSource + ")" +
+        (s.targetMs ? (" / " + formatDurationMs(s.targetMs)) : "")));
+
+      if (s.targetMs) {
+        const track = el("div", { className: "soak-bar-track" });
+        const fill = el("div", { className: "soak-bar-fill" + (s.soakStatus === "ready" ? " soak-bar-ready" : "") });
+        fill.style.width = s.progressPct + "%";
+        track.appendChild(fill);
+        card.appendChild(track);
+      }
+
+      if (s.nextAction) {
+        card.appendChild(el("div", { className: "soak-meta" }, s.nextAction));
+      }
+      soaksBox.appendChild(card);
+    }
+  }
+
+  function renderDashboard(stats, meta, rollSummary) {
     currentStats = stats;
     const errEl = document.getElementById("error-banner");
     const partialMsg = computePartialBannerText(meta);
@@ -839,6 +1230,9 @@
         "Sweep: " + stats.sweepCounter["feature-commits"] + "/" + (stats.sweepCounter.threshold || 50);
     }
 
+    const soaks = computeSoakSummary(stats.items, Date.now());
+    renderSoakAndRollPanel(soaks, rollSummary || null);
+
     renderVelocityChart(document.getElementById("velocity-chart"), stats.dailyClosed);
     renderBars(document.getElementById("group-bars"), stats.openByGroup, "");
     renderBars(document.getElementById("owner-bars"), stats.openByOwner, "bar-fill-green");
@@ -857,11 +1251,13 @@
   async function refresh() {
     const errEl = document.getElementById("error-banner");
     try {
-      const fetched = await loadSnapshot();
+      const results = await Promise.all([loadSnapshot(), loadFleetRollMetadata()]);
+      const fetched = results[0];
+      const rollSummary = results[1];
       const snapshot = parseEdn(fetched.text);
       const stats = computeStats(snapshot);
       if (!stats.ok) throw new Error(stats.error);
-      renderDashboard(stats, fetched);
+      renderDashboard(stats, fetched, rollSummary);
     } catch (e) {
       errEl.textContent = "Error loading tracker snapshot: " + (e && e.message ? e.message : String(e));
       errEl.className = "banner banner-error";
@@ -887,6 +1283,9 @@
       computeStats: computeStats,
       extractTextFromMcpResponse: extractTextFromMcpResponse,
       computePartialBannerText: computePartialBannerText,
+      parseSoakDurationMs: parseSoakDurationMs,
+      computeSoakSummary: computeSoakSummary,
+      computeFleetRollSummary: computeFleetRollSummary,
       isSafeSnapshotUrl: isSafeSnapshotUrl,
       allowedParentOrigin: allowedParentOrigin,
       verifyCidSha256: verifyCidSha256,

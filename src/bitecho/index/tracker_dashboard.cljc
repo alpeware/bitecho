@@ -373,3 +373,156 @@
     {:ok? (empty? violations)
      :violations violations
      :diagnostics diagnostics}))
+
+(def soak-and-roll-schema
+  "Canonical schema identifier for computed Active Soaks & Fleet Roll summary."
+  "bitecho/tracker-soak-roll-v1")
+
+(defn parse-soak-duration-ms
+  "Purely parses a soak duration hint (e.g. `72h`, `24h`, `3m`, `7d`) from gate/text `s`
+   into milliseconds, or returns `nil` if no duration token is present."
+  [s]
+  (when (string? s)
+    (when-let [[_ num-str unit-str] (re-find #"(?i)(?:^|[^0-9a-z])(\d+)\s*(d|h|hr|hrs|hour|hours|m|min|mins|minute|minutes)(?:$|[^0-9a-z])" s)]
+      (let [n #?(:clj (Long/parseLong num-str)
+                 :cljs (js/parseInt num-str 10))
+            u (str/lower-case unit-str)]
+        (when (pos? n)
+          (cond
+            (= u "d") (* n 86400000)
+            (str/starts-with? u "h") (* n 3600000)
+            (str/starts-with? u "m") (* n 60000)
+            :else nil))))))
+
+(defn- gate-name-str
+  [g]
+  (cond
+    (keyword? g) (name g)
+    (string? g) (str/trim g)
+    (some? g) (str g)
+    :else ""))
+
+(defn extract-soak-gates
+  "Returns vector of normalized soak-related blocking gate strings from tracker `item`."
+  [item]
+  (let [gates (or (:blocking-gates item) [])]
+    (->> gates
+         (map gate-name-str)
+         (filter #(and (not (str/blank? %))
+                       (re-find #"(?i)soak" %)))
+         vec)))
+
+(defn- normalize-roll-pointer
+  [m]
+  (when (map? m)
+    (let [cid (or (:code-target-cid m) (get m "code-target-cid")
+                  (:light-node-cid m) (get m "light-node-cid"))]
+      {:target-version (or (:target-version m) (get m "target-version"))
+       :seq (when-let [s (or (:seq m) (get m "seq"))] (long s))
+       :activate-at-epoch (when-let [e (or (:activate-at-epoch m) (get m "activate-at-epoch"))] (long e))
+       :code-target-cid (when (string? cid) (str/lower-case (str/trim cid)))
+       :full-node-cid (when-let [f (or (:full-node-cid m) (get m "full-node-cid"))]
+                        (str/lower-case (str/trim (str f))))
+       :browser-cid (when-let [b (or (:browser-cid m) (get m "browser-cid"))]
+                      (str/lower-case (str/trim (str b))))})))
+
+(defn compute-soak-and-roll-summary
+  "Pure Sans-IO summary of active soak-gated tracker items and fleet/web-app release roll status
+   (`FEAT-APP-TRACKER-SOAK-AND-FLEET-ROLL`). Fails closed with counted `:diagnose` on malformed snapshot."
+  ([snapshot]
+   (compute-soak-and-roll-summary snapshot {}))
+  ([snapshot {:keys [now-ms active-roll canary-roll web-release]}]
+   (if (or (not (map? snapshot))
+           (not= "bitecho/tracker-v1" (:schema snapshot))
+           (not (sequential? (:items snapshot))))
+     {:ok? false
+      :error :invalid-tracker-snapshot
+      :diagnostics [{:effect :diagnose
+                     :reason :invalid-tracker-snapshot
+                     :schema (when (map? snapshot) (:schema snapshot))}]}
+     (let [eff-now (long (or now-ms (:updated-at-ms snapshot) 0))
+           open-items (remove #(contains? terminal-states (:state %)) (:items snapshot))
+           soaks (->> open-items
+                      (keep (fn [item]
+                              (let [sg (extract-soak-gates item)]
+                                (when (seq sg)
+                                  (let [[started-ms start-source]
+                                        (cond
+                                          (number? (:soak-start-ms item)) [(long (:soak-start-ms item)) :soak-start-ms]
+                                          (number? (get-in item [:stage-ts :verifying])) [(long (get-in item [:stage-ts :verifying])) :verifying]
+                                          (number? (get-in item [:stage-ts :implementing])) [(long (get-in item [:stage-ts :implementing])) :implementing]
+                                          (number? (get-in item [:stage-ts :opened])) [(long (get-in item [:stage-ts :opened])) :opened]
+                                          (number? (:last-ts-ms item)) [(long (:last-ts-ms item)) :last-ts-ms]
+                                          :else [eff-now :fallback-now])
+                                        target-ms (or (when (number? (:soak-target-ms item))
+                                                        (long (:soak-target-ms item)))
+                                                      (some parse-soak-duration-ms sg)
+                                                      (parse-soak-duration-ms (:next-action item))
+                                                      (parse-soak-duration-ms (:title item)))
+                                        elapsed-ms (max 0 (- eff-now started-ms))
+                                        remaining-ms (when (and (some? target-ms) (pos? target-ms))
+                                                       (max 0 (- target-ms elapsed-ms)))
+                                        progress-pct (if (and (some? target-ms) (pos? target-ms))
+                                                       (min 100 (max 0 (int (Math/floor (* 100.0 (/ (double elapsed-ms) (double target-ms)))))))
+                                                       0)
+                                        soak-status (cond
+                                                      (or (nil? target-ms) (<= target-ms 0)) :unbounded
+                                                      (zero? remaining-ms) :ready
+                                                      :else :soaking)]
+                                    {:item-id (:item-id item)
+                                     :title (:title item)
+                                     :priority (:priority item)
+                                     :owner (:owner item)
+                                     :state (:state item)
+                                     :soak-gates sg
+                                     :started-at-ms started-ms
+                                     :soak-start-source start-source
+                                     :target-ms target-ms
+                                     :elapsed-ms elapsed-ms
+                                     :remaining-ms remaining-ms
+                                     :progress-pct progress-pct
+                                     :soak-status soak-status
+                                     :next-action (:next-action item)})))))
+                      (sort-by (fn [s]
+                                 [(get priority-rank (:priority s) 9)
+                                  (or (:remaining-ms s) 9223372036854775807)
+                                  (str (:item-id s))]))
+                      vec)
+           norm-active (normalize-roll-pointer active-roll)
+           norm-canary (normalize-roll-pointer canary-roll)
+           roll-status (cond
+                         (or (nil? norm-active) (nil? norm-canary)) :unavailable
+                         (or (and (some? (:code-target-cid norm-active))
+                                  (some? (:code-target-cid norm-canary))
+                                  (not= (:code-target-cid norm-active)
+                                        (:code-target-cid norm-canary)))
+                             (and (number? (:seq norm-active))
+                                  (number? (:seq norm-canary))
+                                  (> (long (:seq norm-canary))
+                                     (long (:seq norm-active)))))
+                         :canary-in-flight
+                         :else :synced)
+           canary-in-flight? (= :canary-in-flight roll-status)
+           diags (cond-> []
+                   (= :unavailable roll-status)
+                   (conj {:effect :diagnose
+                          :reason :fleet-roll-pointers-unavailable
+                          :has-active? (some? norm-active)
+                          :has-canary? (some? norm-canary)}))
+           norm-web (when (map? web-release)
+                      {:version (or (:version web-release) (get web-release "version"))
+                       :seq (when-let [s (or (:seq web-release) (get web-release "seq"))] (long s))
+                       :pointer-seq (when-let [ps (or (:pointer-seq web-release) (get web-release "pointer-seq"))] (long ps))
+                       :published-at-ms (when-let [ts (or (:published-at-ms web-release) (get web-release "published-at-ms"))] (long ts))
+                       :cid (or (:cid web-release) (get web-release "cid"))})]
+       {:ok? true
+        :schema soak-and-roll-schema
+        :now-ms eff-now
+        :active-soak-count (count soaks)
+        :active-soaks soaks
+        :fleet-roll {:active norm-active
+                     :canary norm-canary
+                     :roll-status roll-status
+                     :canary-in-flight? canary-in-flight?}
+        :web-release norm-web
+        :diagnostics diags}))))

@@ -132,6 +132,67 @@ code, .mono {
   color: #f2cc60;
 }
 
+.soak-roll-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, 1fr) minmax(300px, 1.4fr);
+  gap: 14px;
+}
+
+@media (max-width: 820px) {
+  .soak-roll-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.roll-box, .soaks-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.roll-card, .soak-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.roll-card-head, .soak-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.roll-title, .soak-id {
+  font-weight: 650;
+  font-size: 12px;
+}
+
+.roll-meta, .soak-meta {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.soak-bar-track {
+  height: 6px;
+  background: var(--bg);
+  border-radius: 999px;
+  overflow: hidden;
+  margin: 6px 0 4px;
+}
+
+.soak-bar-fill {
+  height: 100%;
+  background: var(--blue);
+  border-radius: 999px;
+}
+
+.soak-bar-ready {
+  background: var(--green);
+}
+
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
