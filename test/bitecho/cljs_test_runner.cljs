@@ -84,6 +84,7 @@
             [bitecho.storage.app-release-test]
             [bitecho.storage.chunk-fetch-test]
             [bitecho.streamlet.core-test]
+            [bitecho.tracker-dashboard-test]
             [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
             [bitecho.window1-ceremony-prep-test]
@@ -211,6 +212,7 @@
              'bitecho.ultra-pilot-p1-cli-onboarding-test
              'bitecho.v02322-hotfix-test
              'bitecho.node18-webcrypto-and-daemon-execargv-test
-             'bitecho.capability-publish-and-cross-subnet-query-test))
+             'bitecho.capability-publish-and-cross-subnet-query-test
+             'bitecho.tracker-dashboard-test))
 
 (set! *main-cli-fn* -main)

@@ -176,6 +176,7 @@
             [bitecho.tokenomics-v2-e2e-test]
             [bitecho.track-a-matrix-v3-07-08-test]
             [bitecho.track1-p1-faucet-and-revoke-test]
+            [bitecho.tracker-dashboard-test]
             [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
             [bitecho.web-skill-alias-parity-test]

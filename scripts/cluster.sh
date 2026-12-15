@@ -2177,6 +2177,9 @@ cmd_bump_pointers() {
     "dist/bitecho-full-node.cjs:${ROOT_DIR}/dist/bitecho-full-node.cjs"
     "web/app/bitecho-browser.js:${ROOT_DIR}/dist/bitecho-browser.js"
     "web/app/index.html:${ROOT_DIR}/resources/public/index.html"
+    "web/app/tracker/index.html:${ROOT_DIR}/web/app/tracker/index.html"
+    "web/app/tracker/tracker.js:${ROOT_DIR}/web/app/tracker/tracker.js"
+    "web/app/tracker/tracker.css:${ROOT_DIR}/web/app/tracker/tracker.css"
   )
 
   echo "==> [S-D41-5] Release Pointer-Bump Gate for ${version} (subnet=${subnet_id})"
@@ -2206,7 +2209,7 @@ cmd_bump_pointers() {
   done
 
   if [[ "${dry_run}" == "1" ]]; then
-    echo "==> [DRY-RUN OK] All 5 release artifacts verified for ${version}."
+    echo "==> [DRY-RUN OK] All ${#pointer_pairs[@]} release artifacts verified for ${version}."
     return 0
   fi
 

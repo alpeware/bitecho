@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://bitecho.org https://ns1.bitecho.org https://ns2.bitecho.org https://ns3.bitecho.org; base-uri 'none'; form-action 'none';">
+  <title>BitEcho Tracker Dashboard</title>
+  <link rel="stylesheet" href="./tracker.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">BE</div>
+      <div>
+        <h1>BitEcho Tracker</h1>
+        <p class="subtitle">Network-hosted read-only dashboard &middot; <code>bitecho.org/dev @ plans/tracker.edn</code></p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span id="transport-badge" class="badge badge-muted">Connecting...</span>
+      <span id="fold-meta" class="meta-text">Loading snapshot...</span>
+      <button id="refresh-btn" class="btn" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="error-banner" class="banner banner-error hidden" role="alert"></section>
+
+    <section class="kpi-grid" aria-label="Key metrics">
+      <article class="kpi-card">
+        <div class="kpi-label">Open Items</div>
+        <div id="kpi-open" class="kpi-value">--</div>
+        <div id="kpi-total-sub" class="kpi-sub">of -- total</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Active In Flight</div>
+        <div id="kpi-active" class="kpi-value accent-blue">--</div>
+        <div class="kpi-sub">implementing / verifying</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Waiting on Simon</div>
+        <div id="kpi-simon" class="kpi-value accent-amber">--</div>
+        <div id="kpi-go-sub" class="kpi-sub">-- open with GO</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Blocked</div>
+        <div id="kpi-blocked" class="kpi-value accent-red">--</div>
+        <div class="kpi-sub">unresolved deps</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Closed Total</div>
+        <div id="kpi-closed" class="kpi-value accent-green">--</div>
+        <div id="kpi-events-sub" class="kpi-sub">-- actor events</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">7-Day Velocity</div>
+        <div id="kpi-velocity" class="kpi-value accent-green">--</div>
+        <div id="kpi-velocity-sub" class="kpi-sub">-- closed / 24h</div>
+      </article>
+    </section>
+
+    <section class="charts-grid" aria-label="Velocity and breakdowns">
+      <article class="panel">
+        <div class="panel-header">
+          <h2>7-Day Closed Velocity</h2>
+          <span id="velocity-total-badge" class="badge badge-muted">-- closed</span>
+        </div>
+        <div id="velocity-chart" class="chart-box"></div>
+      </article>
+      <article class="panel">
+        <div class="panel-header">
+          <h2>Open by Group</h2>
+          <span id="sweep-badge" class="badge badge-muted">Sweep: --</span>
+        </div>
+        <div id="group-bars" class="bars-box"></div>
+      </article>
+      <article class="panel">
+        <div class="panel-header">
+          <h2>Open by Owner &amp; Priority</h2>
+          <span class="badge badge-muted">Live fold</span>
+        </div>
+        <div id="owner-bars" class="bars-box"></div>
+      </article>
+    </section>
+
+    <section id="simon-section" class="panel">
+      <div class="panel-header">
+        <h2>Waiting on Simon</h2>
+        <span id="simon-count-badge" class="badge badge-amber">0</span>
+      </div>
+      <div id="simon-list" class="simon-grid"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Tracker Items</h2>
+        <span id="filtered-count" class="badge badge-muted">0 shown</span>
+      </div>
+      <div class="filters-bar">
+        <input id="filter-search" type="search" placeholder="Search item ID, title, next action..." aria-label="Search tracker items">
+        <select id="filter-priority" aria-label="Filter by priority">
+          <option value="">All priorities</option>
+          <option value="p0">P0</option>
+          <option value="p1">P1</option>
+          <option value="p2">P2</option>
+          <option value="p3">P3</option>
+        </select>
+        <select id="filter-state" aria-label="Filter by state">
+          <option value="">All states</option>
+        </select>
+        <select id="filter-group" aria-label="Filter by group">
+          <option value="">All groups</option>
+        </select>
+        <select id="filter-owner" aria-label="Filter by owner">
+          <option value="">All owners</option>
+        </select>
+        <label class="checkbox-label">
+          <input id="filter-open-only" type="checkbox" checked>
+          <span>Open only</span>
+        </label>
+      </div>
+      <div class="table-wrap">
+        <table class="items-table">
+          <thead>
+            <tr>
+              <th>Pri</th>
+              <th>Item</th>
+              <th>State</th>
+              <th>Group</th>
+              <th>Owner</th>
+              <th>Waiting</th>
+              <th>Next Action</th>
+            </tr>
+          </thead>
+          <tbody id="items-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>BitEcho &middot; Zero-CDN, Strict-CSP Network-Hosted App &middot; Read-only MCP bridge (zero private keys exposed)</span>
+    <span id="cid-footer" class="mono"></span>
+  </footer>
+
+  <script src="./tracker.js" defer></script>
+</body>
+</html>
