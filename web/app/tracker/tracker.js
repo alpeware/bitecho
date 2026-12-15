@@ -360,15 +360,33 @@
     };
   }
 
+  function extractMcpPayloadFields(obj, textKey) {
+    return {
+      text: obj[textKey],
+      cid: obj.cid || null,
+      actorFreshness: obj.actor_freshness || null,
+      partial: Boolean(obj.partial),
+      verifiedActors: typeof obj.verified_actors === "number" ? obj.verified_actors : null
+    };
+  }
+
   function extractTextFromMcpResponse(resp) {
     if (!resp || resp.error) return null;
     const res = resp.result || resp;
     if (res.isError) return null;
     if (typeof res.text === "string") {
-      return { text: res.text, cid: res.cid || null, actorFreshness: res.actor_freshness || null };
+      return extractMcpPayloadFields(res, "text");
     }
     if (typeof res.data === "string") {
-      return { text: res.data, cid: res.cid || null, actorFreshness: res.actor_freshness || null };
+      return extractMcpPayloadFields(res, "data");
+    }
+    if (res.structuredContent && typeof res.structuredContent === "object") {
+      if (typeof res.structuredContent.text === "string") {
+        return extractMcpPayloadFields(res.structuredContent, "text");
+      }
+      if (typeof res.structuredContent.data === "string") {
+        return extractMcpPayloadFields(res.structuredContent, "data");
+      }
     }
     if (Array.isArray(res.content)) {
       for (const part of res.content) {
@@ -376,20 +394,39 @@
           try {
             const parsed = JSON.parse(part.text);
             if (parsed && typeof parsed.text === "string") {
-              return { text: parsed.text, cid: parsed.cid || null, actorFreshness: parsed.actor_freshness || null };
+              return extractMcpPayloadFields(parsed, "text");
             }
             if (parsed && typeof parsed.data === "string") {
-              return { text: parsed.data, cid: parsed.cid || null, actorFreshness: parsed.actor_freshness || null };
+              return extractMcpPayloadFields(parsed, "data");
             }
           } catch (_) {
             if (part.text.indexOf("bitecho/tracker-v1") !== -1) {
-              return { text: part.text, cid: null, actorFreshness: null };
+              return { text: part.text, cid: null, actorFreshness: null, partial: false, verifiedActors: null };
             }
           }
         }
       }
     }
     return null;
+  }
+
+  function computePartialBannerText(meta) {
+    if (!meta || typeof meta !== "object") return null;
+    const freshness = meta.actorFreshness && typeof meta.actorFreshness === "object" ? meta.actorFreshness : null;
+    const actorNames = freshness ? Object.keys(freshness).sort() : [];
+    const failedActors = actorNames.filter(function (a) {
+      const f = freshness[a];
+      return !f || !f.verified;
+    });
+    const isPartial = Boolean(meta.partial) || failedActors.length > 0;
+    if (!isPartial) return null;
+    const total = actorNames.length;
+    const verified = typeof meta.verifiedActors === "number"
+      ? meta.verifiedActors
+      : Math.max(0, total - failedActors.length);
+    const countStr = total > 0 ? (verified + "/" + total + " actors verified") : (verified + " actors verified");
+    const failedStr = failedActors.length > 0 ? ("; unverified/missing: " + failedActors.join(", ")) : "";
+    return "Partial live fold (" + countStr + failedStr + "). Showing verified actors only.";
   }
 
   function requestViaIframeBridge(timeoutMs, rpcBuilder, transportLabel) {
@@ -759,7 +796,14 @@
   function renderDashboard(stats, meta) {
     currentStats = stats;
     const errEl = document.getElementById("error-banner");
-    errEl.classList.add("hidden");
+    const partialMsg = computePartialBannerText(meta);
+    if (partialMsg) {
+      errEl.textContent = partialMsg;
+      errEl.className = "banner banner-warn";
+    } else {
+      errEl.textContent = "";
+      errEl.className = "banner banner-error hidden";
+    }
 
     const badge = document.getElementById("transport-badge");
     badge.textContent = meta.transport;
@@ -820,7 +864,7 @@
       renderDashboard(stats, fetched);
     } catch (e) {
       errEl.textContent = "Error loading tracker snapshot: " + (e && e.message ? e.message : String(e));
-      errEl.classList.remove("hidden");
+      errEl.className = "banner banner-error";
     }
   }
 
@@ -842,6 +886,7 @@
       parseEdn: parseEdn,
       computeStats: computeStats,
       extractTextFromMcpResponse: extractTextFromMcpResponse,
+      computePartialBannerText: computePartialBannerText,
       isSafeSnapshotUrl: isSafeSnapshotUrl,
       allowedParentOrigin: allowedParentOrigin,
       verifyCidSha256: verifyCidSha256,

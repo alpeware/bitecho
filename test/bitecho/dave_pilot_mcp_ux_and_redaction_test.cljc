@@ -129,3 +129,48 @@
       (is (not (str/includes? txt "/home/nexus")))
       (is (not (str/includes? txt "serve.lock")))
       (is (not (str/includes? txt "12345"))))))
+
+(deftest prop-mcp-escrow-lock-timeout-epoch-forwarding-test
+  (testing "BUG-MCP-ESCROW-LOCK-TIMEOUT-EPOCH: bitecho_escrow(op=lock) schema advertises timeout_epoch and forwards timeout_epoch / expires_epoch / expiry_epoch"
+    (let [esc-tool (first (filter #(= "bitecho_escrow" (get % "name")) mcp/curated-mcp-tools))
+          esc-props (get-in esc-tool ["inputSchema" "properties"])]
+      (is (contains? esc-props "timeout_epoch"))
+      (is (contains? esc-props "expires_epoch")))
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [amount (gen/choose 1 10000)
+                              t-ep (gen/choose 100 1000000)
+                              e-ep (gen/choose 100 1000000)]
+                             (let [r-timeout (mcp/tool-call->cmd-map
+                                              "bitecho_escrow"
+                                              {"op" "lock" "to" "peer-a" "amount" amount "timeout_epoch" t-ep})
+                                   r-expires (mcp/tool-call->cmd-map
+                                              "bitecho_escrow"
+                                              {"op" "lock" "to" "peer-a" "amount" amount "expires_epoch" e-ep})
+                                   r-expiry (mcp/tool-call->cmd-map
+                                             "bitecho_escrow"
+                                             {"op" "lock" "to" "peer-a" "amount" amount "expiry_epoch" e-ep})
+                                   r-both (mcp/tool-call->cmd-map
+                                           "bitecho_escrow"
+                                           {"op" "lock" "to" "peer-a" "amount" amount
+                                            "timeout_epoch" t-ep "expires_epoch" e-ep})
+                                   r-none (mcp/tool-call->cmd-map
+                                           "bitecho_escrow"
+                                           {"op" "lock" "to" "peer-a" "amount" amount})]
+                               (and (true? (:ok? r-timeout))
+                                    (= "lock-intent" (get-in r-timeout [:cmd-map "cmd"]))
+                                    (= t-ep (get-in r-timeout [:cmd-map "timeout_epoch"]))
+                                    (= t-ep (get-in r-timeout [:cmd-map "expires_epoch"]))
+                                    (true? (:ok? r-expires))
+                                    (= e-ep (get-in r-expires [:cmd-map "timeout_epoch"]))
+                                    (= e-ep (get-in r-expires [:cmd-map "expires_epoch"]))
+                                    (true? (:ok? r-expiry))
+                                    (= e-ep (get-in r-expiry [:cmd-map "timeout_epoch"]))
+                                    (= e-ep (get-in r-expiry [:cmd-map "expires_epoch"]))
+                                    (true? (:ok? r-both))
+                                    (= t-ep (get-in r-both [:cmd-map "timeout_epoch"]))
+                                    (= t-ep (get-in r-both [:cmd-map "expires_epoch"]))
+                                    (true? (:ok? r-none))
+                                    (not (contains? (:cmd-map r-none) "timeout_epoch"))
+                                    (not (contains? (:cmd-map r-none) "expires_epoch"))))))]
+      (is (:pass? res) (pr-str res)))))

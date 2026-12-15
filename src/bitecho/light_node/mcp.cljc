@@ -161,7 +161,9 @@
                                  "cap" {"type" "integer"
                                         "description" "Maximum cumulative spend cap in ECH for spend_dac_issue."}
                                  "expires_epoch" {"type" "integer"
-                                                  "description" "Expiration epoch for spend_dac_issue."}
+                                                  "description" "Expiration epoch for spend_dac_issue or op=lock."}
+                                 "timeout_epoch" {"type" "integer"
+                                                  "description" "Escrow timeout/expiration epoch for op=lock."}
                                  "agent_pubkey" {"type" "string"
                                                  "description" "Delegated agent/holder pubkey hex for spend_dac_issue."}
                                  "nonce" {"type" "string"
@@ -473,13 +475,18 @@
                                  "burn" (get args "burn"))
 
                   ("lock" "lock_intent" "lock-intent")
-                  (assoc-if-some {"cmd" "lock-intent"}
-                                 "to" to
-                                 "receiver" to
-                                 "amount" (get args "amount")
-                                 "puzzle_source" (get args "puzzle_source")
-                                 "deliverable_hash" (get args "deliverable_hash")
-                                 "burn" (get args "burn"))
+                  (let [ep (or (get args "timeout_epoch")
+                               (get args "expires_epoch")
+                               (get args "expiry_epoch"))]
+                    (assoc-if-some {"cmd" "lock-intent"}
+                                   "to" to
+                                   "receiver" to
+                                   "amount" (get args "amount")
+                                   "puzzle_source" (get args "puzzle_source")
+                                   "deliverable_hash" (get args "deliverable_hash")
+                                   "timeout_epoch" ep
+                                   "expires_epoch" ep
+                                   "burn" (get args "burn")))
 
                   ("release" "release_intent" "release-intent")
                   (assoc-if-some {"cmd" "release-intent"}
