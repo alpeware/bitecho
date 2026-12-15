@@ -1360,6 +1360,7 @@
                 rt {:shell-atom shell-atom
                     :subnet-atom subnet-atom
                     :app-release-atom app-release-atom
+                    :compressed-cache-atom (atom (core-infra/new-compression-cache))
                     :epoch-atom (atom (:initial-epoch opts))
                     :epoch-fn (:epoch-fn opts)
                     :peer-identity (:peer-identity opts)

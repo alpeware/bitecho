@@ -2118,79 +2118,133 @@
                  (cb (if (:ok? disk-res) disk-res ptr-res))))))
     (cb {:ok? false :error :forbidden})))
 
-(defn- send-resolved-blob!
-  [req res resolved method extra-headers limiter-atom]
-  (let [blob (:blob resolved)
-        cid (:blob/cid blob)
-        raw-ct (:blob/media-type blob)
-        ptr (:pointer resolved)
-        ptr-pk (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr))
-        ptr-seq (:pointer/seq ptr)
-        ptr-sig (:pointer/sig ptr)
-        fallback-name (or (:pointer/path ptr)
-                          (when-let [fp (:file-path resolved)] (.basename node-path fp))
-                          (first (str/split (or (.-url req) "/") #"\?" 2)))
-        path-ct (core-infra/content-type-for-file fallback-name)
-        ct (cond
-             (and (string? raw-ct) (not (str/blank? raw-ct))
-                  (not (contains? core-infra/default-extension-media-types raw-ct)))
-             raw-ct
-             (not= path-ct "application/octet-stream") path-ct
-             (and (string? raw-ct) (not (str/blank? raw-ct))) raw-ct
-             :else "application/octet-stream")
-        raw-buf (u8->buf (:blob/bytes blob))
-        total-size (.-length raw-buf)
-        etag (str "\"" cid "\"")
+(def ^:private brotli-compress-opts
+  (let [consts (.-constants node-zlib)
+        q-key (when consts (.-BROTLI_PARAM_QUALITY consts))
+        params #js {}]
+    (when (some? q-key)
+      (aset params q-key 4))
+    #js {:params params}))
+
+(defn- send-compressed-buffer!
+  "Sends `raw-buf` with RFC 9110 `ETag`/`If-None-Match` (`304 Not Modified`),
+   `Accept-Encoding` (`br` > `gzip` > `identity`) negotiation, bounded `[cid encoding]`
+   compression cache, and `Vary: Accept-Encoding` (`FEAT-HTTP-BROTLI-GZIP-APP-SERVING`)."
+  [req res rt cid raw-buf status-code ct base-hdrs method limiter-atom]
+  (let [total-size (.-length raw-buf)
+        etag (or (get base-hdrs "ETag") (when (string? cid) (str "\"" cid "\"")))
         inm (get-header req "if-none-match")
-        range-hdr (get-header req "range")
         ae (get-header req "accept-encoding")
-        auth-hdrs (cond-> (merge {} extra-headers)
-                    cid (assoc "X-Bitecho-Blob-Cid" cid "X-Checksum-SHA256" cid "ETag" etag)
-                    ptr-pk (assoc "X-Bitecho-Pointer-Pubkey" ptr-pk)
-                    ptr-seq (assoc "X-Bitecho-Pointer-Seq" (str ptr-seq))
-                    ptr-sig (assoc "X-Bitecho-Pointer-Signature" ptr-sig))]
-    (cond
-      (and inm (= (str/trim inm) etag))
+        compressible? (core-infra/compressible-content-type? ct)
+        base-with-vary (cond-> base-hdrs
+                         compressible? (core-infra/merge-vary-accept-encoding)
+                         (and etag (not (contains? base-hdrs "ETag"))) (assoc "ETag" etag))
+        cache-atom (:compressed-cache-atom rt)
+        finish-send! (fn [out-buf encoding]
+                       (let [out-len (.-length out-buf)
+                             hdrs (cond-> (assoc base-with-vary "Content-Length" out-len)
+                                    encoding (assoc "Content-Encoding" (name encoding)))]
+                         (when (and limiter-atom (pos? out-len))
+                           (swap! limiter-atom #(-> (dns-proto/record-egress % out-len (current-month-key)) :state)))
+                         (.writeHead res (int status-code) (clj->js hdrs))
+                         (if (= method "HEAD") (.end res) (.end res out-buf))))]
+    (if (and (= 200 (int status-code)) (core-infra/etag-matches? inm etag))
       (do
-        (.writeHead res 304 (clj->js (assoc auth-hdrs "Cache-Control" "public, max-age=3600")))
+        (.writeHead res 304 (clj->js (dissoc base-with-vary "Content-Length" "Content-Encoding")))
         (.end res))
+      (let [encoding (core-infra/should-compress-response?
+                      {:content-type ct
+                       :size-bytes total-size
+                       :accept-encoding ae
+                       :supported-encodings [:br :gzip]})
+            cached (when (and encoding cache-atom (string? cid))
+                     (core-infra/compression-cache-get @cache-atom cid encoding))]
+        (cond
+          (nil? encoding)
+          (finish-send! raw-buf nil)
 
-      range-hdr
-      (if-let [[start end] (core-infra/parse-byte-range range-hdr total-size)]
-        (let [slice (.subarray raw-buf start (inc end))
-              hdrs (assoc auth-hdrs
-                          "Content-Type" ct
-                          "Content-Range" (str "bytes " start "-" end "/" total-size)
-                          "Accept-Ranges" "bytes"
-                          "Content-Length" (.-length slice))]
-          (swap! limiter-atom #(-> (dns-proto/record-egress % (.-length slice) (current-month-key)) :state))
-          (.writeHead res 206 (clj->js hdrs))
-          (if (= method "HEAD") (.end res) (.end res slice)))
-        (do
-          (.writeHead res 416 #js {"Content-Range" (str "bytes */" total-size)})
-          (.end res)))
+          cached
+          (finish-send! cached encoding)
 
-      :else
-      (let [want-gz? (and (<= total-size 16777216)
-                          ae
-                          (str/includes? (str/lower-case ae) "gzip")
-                          (core-infra/compressible-content-type? ct))
-            finish-send! (fn [out-buf use-gz?]
-                           (let [hdrs (cond-> (assoc auth-hdrs
-                                                     "Content-Type" ct
-                                                     "Accept-Ranges" "bytes"
-                                                     "Content-Length" (.-length out-buf))
-                                        use-gz? (assoc "Content-Encoding" "gzip" "Vary" "Accept-Encoding"))]
-                             (when (pos? (.-length out-buf))
-                               (swap! limiter-atom #(-> (dns-proto/record-egress % (.-length out-buf) (current-month-key)) :state)))
-                             (.writeHead res 200 (clj->js hdrs))
-                             (if (= method "HEAD") (.end res) (.end res out-buf))))]
-        (if want-gz?
+          (= encoding :br)
+          (.brotliCompress node-zlib raw-buf brotli-compress-opts
+                           (fn [err br-buf]
+                             (if (and (nil? err) br-buf (< (.-length br-buf) total-size))
+                               (do
+                                 (when (and cache-atom (string? cid))
+                                   (swap! cache-atom core-infra/compression-cache-put cid :br br-buf (.-length br-buf)))
+                                 (finish-send! br-buf :br))
+                               (finish-send! raw-buf nil))))
+
+          :else
           (.gzip node-zlib raw-buf
                  (fn [err gz-buf]
-                   (let [use-gz? (and (nil? err) gz-buf (< (.-length gz-buf) total-size))]
-                     (finish-send! (if use-gz? gz-buf raw-buf) use-gz?))))
-          (finish-send! raw-buf false))))))
+                   (if (and (nil? err) gz-buf (< (.-length gz-buf) total-size))
+                     (do
+                       (when (and cache-atom (string? cid))
+                         (swap! cache-atom core-infra/compression-cache-put cid :gzip gz-buf (.-length gz-buf)))
+                       (finish-send! gz-buf :gzip))
+                     (finish-send! raw-buf nil)))))))))
+
+(defn- send-resolved-blob!
+  ([req res resolved method extra-headers limiter-atom]
+   (send-resolved-blob! req res resolved method extra-headers limiter-atom nil))
+  ([req res resolved method extra-headers limiter-atom rt]
+   (let [blob (:blob resolved)
+         cid (:blob/cid blob)
+         raw-ct (:blob/media-type blob)
+         ptr (:pointer resolved)
+         ptr-pk (or (:pointer/authority ptr) (:pointer/authority-pubkey ptr))
+         ptr-seq (:pointer/seq ptr)
+         ptr-sig (:pointer/sig ptr)
+         fallback-name (or (:pointer/path ptr)
+                           (when-let [fp (:file-path resolved)] (.basename node-path fp))
+                           (first (str/split (or (.-url req) "/") #"\?" 2)))
+         path-ct (core-infra/content-type-for-file fallback-name)
+         ct (cond
+              (and (string? raw-ct) (not (str/blank? raw-ct))
+                   (not (contains? core-infra/default-extension-media-types raw-ct)))
+              raw-ct
+              (not= path-ct "application/octet-stream") path-ct
+              (and (string? raw-ct) (not (str/blank? raw-ct))) raw-ct
+              :else "application/octet-stream")
+         raw-buf (u8->buf (:blob/bytes blob))
+         total-size (.-length raw-buf)
+         etag (str "\"" cid "\"")
+         inm (get-header req "if-none-match")
+         range-hdr (get-header req "range")
+         auth-hdrs (cond-> (merge {} extra-headers)
+                     cid (assoc "X-Bitecho-Blob-Cid" cid "X-Checksum-SHA256" cid "ETag" etag)
+                     ptr-pk (assoc "X-Bitecho-Pointer-Pubkey" ptr-pk)
+                     ptr-seq (assoc "X-Bitecho-Pointer-Seq" (str ptr-seq))
+                     ptr-sig (assoc "X-Bitecho-Pointer-Signature" ptr-sig))]
+     (cond
+       (core-infra/etag-matches? inm etag)
+       (do
+         (.writeHead res 304 (clj->js (-> auth-hdrs
+                                          (assoc "Cache-Control" "public, max-age=3600")
+                                          (core-infra/merge-vary-accept-encoding))))
+         (.end res))
+
+       range-hdr
+       (if-let [[start end] (core-infra/parse-byte-range range-hdr total-size)]
+         (let [slice (.subarray raw-buf start (inc end))
+               hdrs (assoc auth-hdrs
+                           "Content-Type" ct
+                           "Content-Range" (str "bytes " start "-" end "/" total-size)
+                           "Accept-Ranges" "bytes"
+                           "Content-Length" (.-length slice))]
+           (swap! limiter-atom #(-> (dns-proto/record-egress % (.-length slice) (current-month-key)) :state))
+           (.writeHead res 206 (clj->js hdrs))
+           (if (= method "HEAD") (.end res) (.end res slice)))
+         (do
+           (.writeHead res 416 #js {"Content-Range" (str "bytes */" total-size)})
+           (.end res)))
+
+       :else
+       (send-compressed-buffer! req res rt cid raw-buf 200 ct
+                                (assoc auth-hdrs "Content-Type" ct "Accept-Ranges" "bytes")
+                                method limiter-atom)))))
 
 (defn- handle-dist-request!
   [req res config rt raw-path query-str method extra-headers limiter-atom]
@@ -4243,11 +4297,10 @@
               (cond
                 (:ok? rel-res)
                 (let [buf (u8->buf (:body rel-res))
-                      hdrs (assoc (merge {} extra-hdrs (:headers rel-res))
-                                  "Content-Length" (.-length buf))]
-                  (swap! limiter-atom #(-> (dns-proto/record-egress % (.-length buf) (current-month-key)) :state))
-                  (.writeHead res (int (:status rel-res 200)) (clj->js hdrs))
-                  (if (= method "HEAD") (.end res) (.end res buf)))
+                      base-hdrs (merge {} extra-hdrs (:headers rel-res))
+                      ct (or (get base-hdrs "Content-Type") "application/octet-stream")
+                      cid (or (:cid rel-res) (get base-hdrs "X-Bitecho-Blob-Cid") (get base-hdrs "X-Checksum-SHA256"))]
+                  (send-compressed-buffer! req res rt cid buf (:status rel-res 200) ct base-hdrs method limiter-atom))
 
                 (:fallback? rel-res)
                 (resolve-web-blob-async!
@@ -4260,7 +4313,7 @@
                        (send-text! res 403 "Forbidden\n" method))
 
                      (:ok? resolved)
-                     (send-resolved-blob! req res resolved method extra-hdrs limiter-atom)
+                     (send-resolved-blob! req res resolved method extra-hdrs limiter-atom rt)
 
                      :else
                      (send-text! res 404 "Not Found\n" method))))
@@ -7447,6 +7500,7 @@
                 :shell-atom rt-shell-atom
                 :subnet-atom (atom inst0)
                 :staged-unhashed-bytes-atom (atom 0)
+                :compressed-cache-atom (atom (core-infra/new-compression-cache))
                 :app-release-atom (atom (app-release/init-release-state
                                          {:genesis-anchor-cid (or (:genesis-anchor-cid config)
                                                                   (get-in inst0 [:policy :subnet/genesis-policy-cid]))
