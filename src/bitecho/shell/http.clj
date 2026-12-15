@@ -1912,8 +1912,10 @@
                    (do
                      (maybe-ingest-artifact-envelope! subnet-runtime env now-ms)
                      (when-not replicated?
-                       (let [forwarder (:on-relay-forward config)
-                             upstream-hdr? (= "true" (str/lower-case (str (or (get-in req [:headers "x-bitecho-relay-upstream"]) ""))))]
+                       ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
+                       ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
+                       ;; reduce-relay envelope-id deduplication already prevents loops.
+                       (let [forwarder (:on-relay-forward config)]
                          (doseq [eff (:effects r)]
                            (when (= :forward-to-validators (:effect eff))
                              (if forwarder
@@ -1922,7 +1924,7 @@
                                            config
                                            eff
                                            {:local-validator? false
-                                            :upstream-forwarded? upstream-hdr?})]
+                                            :upstream-forwarded? false})]
                                  (case (:mode plan)
                                    :upstream-http
                                    (when-let [^bytes wb (:wire-bytes plan)]

@@ -2942,10 +2942,12 @@
                      (do
                        (maybe-ingest-artifact-envelope! rt env now-ms)
                        (when-not (:replicated? rep-auth)
-                         (let [upstream-hdr? (= "true" (str/lower-case (str (or (aget (.-headers req) "x-bitecho-relay-upstream") ""))))]
-                           (doseq [eff (:effects r)]
-                             (when (= :forward-to-validators (:effect eff))
-                               (forward-relay-to-validator-mesh! rt eff upstream-hdr?)))))
+                         ;; BUG-OFFER-CONSENSUS-BURN (Axiom M1): Never trust unauthenticated
+                         ;; X-Bitecho-Relay-Upstream headers to suppress validator forwarding;
+                         ;; reduce-relay envelope-id deduplication already prevents loops.
+                         (doseq [eff (:effects r)]
+                           (when (= :forward-to-validators (:effect eff))
+                             (forward-relay-to-validator-mesh! rt eff false))))
                        (doseq [eff (:effects r)]
                          (when (= :forward-to-agents (:effect eff))
                            (forward-relay-agent-effect! rt eff)))

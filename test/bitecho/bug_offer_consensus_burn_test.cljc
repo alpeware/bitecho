@@ -76,13 +76,26 @@
       (is (= #{"https://node1.bitecho.org/relay/v1/send" "https://node2.bitecho.org/relay/v1/send"}
              (set (:urls plan))))))
 
-  (testing "loop-prevention guard skips forwarding when :upstream-forwarded? is true"
-    (let [plan (relay/plan-upstream-validator-forwards
-                {:relay {:validator-urls ["https://node1.bitecho.org"]}}
-                {:effect :forward-to-validators :wire-bytes (fressian/utf8->bytes "wire") :envelope-id "env-3"}
-                {:local-validator? false :upstream-forwarded? true})]
-      (is (= :skip-loop (:mode plan)))
-      (is (= :relay-validator-forward-loop-skipped (get-in plan [:diagnose :reason]))))))
+  (testing "duplicate envelope-id in reduce-relay prevents forwarding loops without trusting client headers (Axiom M1)"
+    (let [dave-kp (crypto/generate-keypair)
+          dave-pk (basalt/bytes->hex (:public dave-kp))
+          dave-sk (:private dave-kp)
+          nexus-pk (basalt/bytes->hex (:public (crypto/generate-keypair)))
+          ln-st0 (-> (light-core/init-light-state {:pubkey dave-pk} {:subnet-id "bitecho.org/welcome-01"})
+                     (assoc :account {:balance 1500 :spendable 1500 :seq 0 :deps [] :finalized-epoch 10}
+                            :epoch 10))
+          offer-res (light-core/handle-command
+                     ln-st0
+                     {"cmd" "offer" "callee" nexus-pk "burn" 100 "subnet_id" "bitecho.org/welcome-01"}
+                     dave-sk)
+          gossip-env (first (filter #(= :receive-gossip (get-in % [:event :type])) (:net-envelopes offer-res)))
+          wire-bytes (fressian/encode-wire gossip-env)
+          st0 (relay/init-relay-state {:min-signaling-burn 100})
+          r1 (relay/reduce-relay st0 {:type :relay-submit :envelope wire-bytes :now-ms 1000})
+          r2 (relay/reduce-relay (:state r1) {:type :relay-submit :envelope wire-bytes :now-ms 1001})]
+      (is (some #(= :forward-to-validators (:effect %)) (:effects r1)))
+      (is (true? (:duplicate? r2)))
+      (is (empty? (filter #(= :forward-to-validators (:effect %)) (:effects r2)))))))
 
 (deftest offer-burn-via-relay-debits-validator-consensus-balance-test
   (testing "session offer burn (>=100 ECH) routed through infra-node relay forwards to validator and debits consensus spendable balance"
