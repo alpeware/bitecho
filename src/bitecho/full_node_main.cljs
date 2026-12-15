@@ -48,6 +48,7 @@
             [bitecho.light-node.core :as light-core]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
+            [bitecho.shell.mesh-shared :as mesh-shared]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
             [bitecho.state.root :as state-root]
@@ -5127,27 +5128,11 @@
 
 (defn- apply-mesh-conn-event!
   [conns-atom k event]
-  (let [effects-ref (atom [])]
-    (swap! conns-atom
-           (fn [conns]
-             (let [conn (get conns k)
-                   [new-conn effects] (core-mesh/transition-mesh-conn conn event)
-                   updated (assoc conns k new-conn)]
-               (reset! effects-ref effects)
-               (core-mesh/prune-closed-conn-tombstones updated))))
-    (execute-mesh-conn-effects! @effects-ref)
-    (get @conns-atom k)))
+  (mesh-shared/apply-mesh-conn-event! conns-atom k event execute-mesh-conn-effects!))
 
 (defn- apply-agent-sender-rebind!
   [agent-conns anon-key sender-hex cid now-ms]
-  (let [effects-ref (atom [])]
-    (swap! agent-conns
-           (fn [conns]
-             (let [[new-conns effects] (core-mesh/rebind-agent-conn-sender conns anon-key sender-hex cid now-ms)]
-               (reset! effects-ref effects)
-               (core-mesh/prune-closed-conn-tombstones new-conns))))
-    (execute-mesh-conn-effects! @effects-ref)
-    (get @agent-conns sender-hex)))
+  (mesh-shared/apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-mesh-conn-effects!))
 
 (defn- reap-idle-anon-agent-conns!
   "BIP-027 S6.4: Reaps BOTH idle anonymous (`>= 10s`) AND stale authenticated (`>= 300s`)
@@ -5156,82 +5141,27 @@
   ([agent-conns]
    (reap-idle-anon-agent-conns! agent-conns core-infra/default-anon-agent-idle-ms))
   ([agent-conns max-age-ms]
-   (when agent-conns
-     (let [now-ms (.now js/Date)
-           plan (core-infra/plan-idle-agent-reap
-                 @agent-conns
-                 now-ms
-                 {:anon-idle-ms (long (or max-age-ms core-infra/default-anon-agent-idle-ms))
-                  :auth-idle-ms core-infra/default-auth-agent-idle-ms})]
-       (doseq [k (:reap-keys plan)]
-         (apply-mesh-conn-event! agent-conns k {:type :reap :now-ms now-ms}))
-       (when (seq (:effects plan))
-         (swap! runtime-metrics-atom update-in [:diagnostics :agent-conn-idle-reaped]
-                (fnil + 0) (count (:effects plan)))
-         (doseq [eff (:effects plan)]
-           (log-diagnostic! eff)))))))
+   (mesh-shared/reap-idle-anon-agent-conns!
+    agent-conns max-age-ms core-infra/default-auth-agent-idle-ms (.now js/Date)
+    {:apply-event! apply-mesh-conn-event!
+     :on-diagnostics! (fn [effs]
+                        (swap! runtime-metrics-atom update-in [:diagnostics :agent-conn-idle-reaped]
+                               (fnil + 0) (count effs))
+                        (doseq [eff effs]
+                          (log-diagnostic! eff)))})))
 
 (defn- forward-gossip-to-agents!
   [agent-conns frozen-evt exclude-sender]
-  (when agent-conns
-    (if-let [wire-bytes (core-mesh/ensure-fressian-wire-bytes frozen-evt)]
-      (let [msg-id (core-mesh/extract-gossip-msg-id wire-bytes)]
-        (doseq [[pk conn] @agent-conns
-                :when (and (not= pk exclude-sender)
-                           (not (core-mesh/anon-conn-key? pk)))]
-          (let [sent-ids (core-mesh/conn-sent-msg-ids conn)]
-            (when-not (and msg-id (contains? sent-ids msg-id))
-              (when-let [cid (or (core-mesh/conn-channel-id conn) 0)]
-                (if-let [on-msg (:on-message conn)]
-                  (try
-                    (on-msg wire-bytes)
-                    (when msg-id
-                      (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id msg-id}))
-                    (catch :default e
-                      (apply-mesh-conn-event! agent-conns pk
-                                              {:type :send-failed :error (or (.-message e) "send-failed")})
-                      nil))
-                  (when-let [node (:node conn)]
-                    (let [dc-st (try (api/get-state node) (catch :default _ nil))]
-                      (if (= :established dc-st)
-                        (try
-                          (api/send! node wire-bytes cid)
-                          (when msg-id
-                            (apply-mesh-conn-event! agent-conns pk {:type :record-sent-msg :msg-id msg-id}))
-                          (catch :default e
-                            (apply-mesh-conn-event! agent-conns pk
-                                                    {:type :send-failed :error (or (.-message e) "send-failed")})
-                            nil))
-                        (apply-mesh-conn-event! agent-conns pk
-                                                {:type :send-failed
-                                                 :reason :agent-gossip-send-not-established
-                                                 :error (str "not-established:" (or dc-st "nil"))}))))))))))
-      (doseq [[pk _] @agent-conns
-              :when (not= pk exclude-sender)]
-        (apply-mesh-conn-event! agent-conns pk
-                                {:type :invalid-frame :error "garbage-wire-bytes-dropped"})))))
+  (mesh-shared/forward-gossip-to-agents!
+   agent-conns frozen-evt exclude-sender
+   {:apply-event! apply-mesh-conn-event!
+    :require-established? true}))
 
 (defn- replay-cached-gossip-to-agent!
   [state-atom agent-conns conn-key]
-  (when-let [st (when state-atom @state-atom)]
-    (let [messages-map (or (:messages st) {})
-          epochs-map (or (:message-epochs st) {})
-          sorted-msgs (sort-by (fn [[mid _]] [(long (get epochs-map mid 0)) (str mid)]) messages-map)]
-      (doseq [[mid message] sorted-msgs]
-        (let [conn (when agent-conns (get @agent-conns conn-key))]
-          (when-let [node (:node conn)]
-            (let [sent-ids (core-mesh/conn-sent-msg-ids conn)]
-              (when-not (contains? sent-ids mid)
-                (let [cid (or (core-mesh/conn-channel-id conn) 0)
-                      frozen (fressian/encode-wire {:type :receive-gossip :message message})]
-                  (try
-                    (api/send! node frozen cid)
-                    (apply-mesh-conn-event! agent-conns conn-key {:type :record-sent-msg :msg-id mid})
-                    (catch :default e
-                      (when agent-conns
-                        (apply-mesh-conn-event! agent-conns conn-key
-                                                {:type :send-failed :error (or (.-message e) "send-failed")}))
-                      nil)))))))))))
+  (mesh-shared/replay-cached-gossip-to-agent!
+   (when state-atom @state-atom) agent-conns conn-key
+   {:apply-event! apply-mesh-conn-event!}))
 
 (defn- send-net-out-cmd!
   [ctx cmd]
@@ -5321,239 +5251,93 @@
 
 (defn- init-datachannel-peer!
   [ctx pid peer-cfg]
-  (try
-    (let [peer-hex (:pubkey peer-cfg)
-          raw-fp (:fingerprint peer-cfg)
-          peer-fp (when (core-mesh/verify-peer-fingerprint? raw-fp raw-fp)
-                    (core-mesh/normalize-fingerprint raw-fp))
-          {:keys [node-id identity node-idx nodes-cfg state-atom peer-conns agent-conns peer-snapshot-waiters ledger-sync-atom]} ctx
-          local-fp (:fingerprint identity)
-          local-ice (or (:ice-creds identity)
-                        (when (and (:ice-ufrag identity) (:ice-pwd identity))
-                          {:ufrag (:ice-ufrag identity) :pwd (:ice-pwd identity)}))
-          remote-ice (or (:ice-creds peer-cfg)
-                         (when (and (:ice-ufrag peer-cfg) (:ice-pwd peer-cfg))
-                           {:ufrag (:ice-ufrag peer-cfg) :pwd (:ice-pwd peer-cfg)}))]
-      (cond
-        (not peer-fp)
-        (when peer-hex
-          (apply-mesh-conn-event! peer-conns peer-hex
-                                  {:type :dial-failed :peer pid :error "invalid-peer-fingerprint"}))
-
-        (or (nil? (:ufrag local-ice)) (nil? (:pwd local-ice))
-            (nil? (:ufrag remote-ice)) (nil? (:pwd remote-ice)))
-        (when peer-hex
-          (apply-mesh-conn-event! peer-conns peer-hex
-                                  {:type :dial-failed :peer pid :error "missing-ice-credentials"}))
-
-        :else
-        (let [next-gen (inc (long (get-in @peer-conns [peer-hex :generation] 0)))
-              peer-ip (or (:ip peer-cfg) (:ip4 peer-cfg) "127.0.0.1")
-              base-peer-port (int (or (:port peer-cfg) 5000))
-              peer-port (+ base-peer-port (int (get node-idx node-id 0)))
-              base-local-port (int (or (get-in nodes-cfg [node-id :port]) 5000))
-              local-port (+ base-local-port (int (get node-idx pid 0)))
-              setup (if (neg? (compare (name node-id) (name pid))) "active" "passive")
-              turn-cfg (or (:turn-config peer-cfg) (get-in ctx [:config :cluster :turn-config]))
-              node (create-peer-datachannel-node local-port setup (:cert-data identity) local-ice local-fp turn-cfg)
-              _ (apply-mesh-conn-event! peer-conns peer-hex
-                                        {:type :dial-started :generation next-gen :node node :peer pid})
-              remote-sdp {:ip peer-ip
-                          :port peer-port
-                          :fingerprint peer-fp
-                          :remote-ice-ufrag (:ufrag remote-ice)
-                          :remote-ice-pwd (:pwd remote-ice)}
-              callbacks {:on-open
-                         (fn [evt]
-                           (let [curr-conn (get @peer-conns peer-hex)]
-                             (if (or (< next-gen (long (:generation curr-conn 0)))
-                                     (not= node (:node curr-conn)))
-                               (apply-mesh-conn-event! peer-conns peer-hex
-                                                       {:type :on-open :generation next-gen :node node :peer pid})
-                               (let [cid (or (:channel-id evt)
-                                             (try (api/create-data-channel! node "bitecho" {:ordered true})
-                                                  (catch :default _ 0)))]
-                                 (apply-mesh-conn-event! peer-conns peer-hex
-                                                         {:type :on-open :generation next-gen :node node :channel-id cid :peer pid})))))
-                         :on-message
-                         (fn [evt]
-                           (let [updated (apply-mesh-conn-event!
-                                          peer-conns peer-hex
-                                          (cond-> {:type :on-message :generation next-gen :node node :peer pid}
-                                            (:channel-id evt) (assoc :channel-id (:channel-id evt))))]
-                             (when (= node (:node updated))
-                               (let [msg (fressian/decode-wire (:payload evt))]
-                                 (if-not (map? msg)
-                                   (apply-mesh-conn-event! peer-conns peer-hex
-                                                           {:type :invalid-frame :generation next-gen :node node :peer pid :error "malformed-peer-frame"})
-                                   (case (:type msg)
-                                     :keepalive nil
-                                     :peer-chain-state-query
-                                     (try
-                                       (let [st @state-atom
-                                             tpk (:target-pubkey msg)
-                                             n (:nonce msg)
-                                             snap (when (and (map? st) (seq st) tpk)
-                                                    (core-mesh/build-validator-chain-state-snapshot st identity tpk n))
-                                             cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
-                                         (when (and (map? snap) (string? (:signature snap)))
-                                           (api/send! node
-                                                      (fressian/encode-wire {:type :peer-chain-state-response
-                                                                             :target-pubkey tpk
-                                                                             :nonce (or n "")
-                                                                             :snapshot snap})
-                                                      cid)))
-                                       (catch :default _ nil))
-                                     :peer-chain-state-response
-                                     (try
-                                       (when peer-snapshot-waiters
-                                         (let [k [(:target-pubkey msg) (or (:nonce msg) "")]
-                                               snap (:snapshot msg)]
-                                           (when-let [waiter (and (map? snap) (get @peer-snapshot-waiters k))]
-                                             (let [snaps (swap! (:snapshots-atom waiter) conj snap)]
-                                               (when (>= (count snaps) (long (or (:target-count waiter) 5)))
-                                                 (when-let [done-fn (:done-fn waiter)]
-                                                   (done-fn)))))))
-                                       (catch :default _ nil))
-                                     :peer-ledger-sync-request
-                                     (try
-                                       (let [st @state-atom
-                                             n (or (:nonce msg) "")
-                                             resp (when (and (map? st) (seq st))
-                                                    (core-mesh/build-signed-ledger-sync-response st identity n))
-                                             cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
-                                         (when (and (map? resp) (string? (:signature resp)))
-                                           (api/send! node (fressian/encode-wire resp) cid)))
-                                       (catch :default _ nil))
-                                     :peer-ledger-sync-response
-                                     (try
-                                       (when ledger-sync-atom
-                                         (let [effs-box (atom nil)
-                                               cur-gen (:generation @ledger-sync-atom)]
-                                           (swap! ledger-sync-atom
-                                                  (fn [ls]
-                                                    (let [[ls' effs] (core-mesh/transition-ledger-sync
-                                                                      ls {:type :response
-                                                                          :generation cur-gen
-                                                                          :response msg})]
-                                                      (reset! effs-box effs)
-                                                      ls')))
-                                           (doseq [ef @effs-box]
-                                             (when (= :diagnose (:effect ef))
-                                               (log-diagnostic! ef)))))
-                                       (catch :default _ nil))
-                                     :artifact-blob-chunk-req
-                                     (let [req-cid (str (:cid msg))
-                                           req-id (:req-id msg)
-                                           ch-id (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)
-                                           st @state-atom
-                                           hot-bytes (get-in st [:data :blob-store :entries req-cid :bytes])
-                                           send-res! (fn [res-map]
-                                                       (try
-                                                         (api/send! node (fressian/encode-wire res-map) ch-id)
-                                                         (catch :default e
-                                                           (log-diagnostic! {:effect :diagnose :reason :peer-mesh-chunk-send-failed :cid req-cid :detail (.-message e)}))))]
-                                       (if (fressian/bytes? hot-bytes)
-                                         (send-res! (deploy/serve-mesh-blob-chunk hot-bytes msg))
-                                         (let [sdirs (vec (remove nil?
-                                                                  [(:state-dir ctx)
-                                                                   (get-in ctx [:config :state-dir])
-                                                                   (get-in ctx [:config :infra-state-dir])]))]
-                                           (if (seq sdirs)
-                                             (read-disk-blob-slice-async!
-                                              sdirs req-cid (:offset msg) (:length msg) (:shell-atom ctx)
-                                              (fn [disk-res]
-                                                (if (:ok? disk-res)
-                                                  (send-res! (cond-> {:type :artifact-blob-chunk-res
-                                                                      :ok? true
-                                                                      :cid req-cid
-                                                                      :offset (:offset disk-res)
-                                                                      :length (:length disk-res)
-                                                                      :total-bytes (:total-bytes disk-res)
-                                                                      :eof? (:eof? disk-res)
-                                                                      :bytes (:bytes disk-res)}
-                                                               req-id (assoc :req-id req-id)))
-                                                  (send-res! (cond-> {:type :artifact-blob-chunk-res
-                                                                      :ok? false
-                                                                      :error (or (:error disk-res) :not-found)
-                                                                      :cid req-cid}
-                                                               (:total-bytes disk-res) (assoc :total-bytes (:total-bytes disk-res))
-                                                               req-id (assoc :req-id req-id))))))
-                                             (send-res! (deploy/serve-mesh-blob-chunk nil msg))))))
-                                     :artifact-blob-chunk-res
-                                     (when-let [req-id (:req-id msg)]
-                                       (when-let [handler (get @peer-mesh-chunk-handlers-atom req-id)]
-                                         (try
-                                           (handler msg)
-                                           (catch :default e
-                                             (log-diagnostic! {:effect :diagnose :reason :peer-mesh-chunk-dispatch-error :cid (str (:cid msg)) :detail (or (ex-message e) (str e))})))))
-                                     (let [event (assoc msg
-                                                        :sender peer-hex
-                                                        :sender-pubkey-bytes (basalt/hex->bytes peer-hex)
-                                                        :now-ms (.now js/Date)
-                                                        :rng (crypto/make-random))]
-                                       (step-validator-event! ctx event true)
-                                       (when (= :receive-gossip (:type msg))
-                                         (forward-gossip-to-agents! agent-conns (fressian/encode-wire msg) nil)))))))))
-                         :on-close
-                         (fn [_]
-                           (apply-mesh-conn-event! peer-conns peer-hex
-                                                   {:type :on-close :generation next-gen :node node :peer pid}))}]
-          (try
-            (api/start! node remote-sdp callbacks)
-            (api/set-max-message-size! node)
-            (catch :default e
-              (apply-mesh-conn-event! peer-conns peer-hex
-                                      {:type :dial-failed :generation next-gen :node node :peer pid :error (or (.-message e) "start-failed")})
-              (throw e))))))
-    (catch :default e
-      (log-diagnostic! {:effect :diagnose :reason :peer-init-failed :peer pid :detail (.-message e)})
-      nil)))
+  (let [{:keys [state-atom]} ctx]
+    (mesh-shared/init-datachannel-peer!
+     ctx pid peer-cfg
+     {:apply-event! apply-mesh-conn-event!
+      :create-peer-node! create-peer-datachannel-node
+      :get-state-map (fn [] @state-atom)
+      :on-init-error! (fn [reason pid e]
+                        (log-diagnostic! {:effect :diagnose :reason reason :peer pid :detail (.-message e)}))
+      :on-ledger-sync-response! (fn [ls-atom msg]
+                                  (let [effs-box (atom nil)
+                                        cur-gen (:generation @ls-atom)]
+                                    (swap! ls-atom
+                                           (fn [ls]
+                                             (let [[ls' effs] (core-mesh/transition-ledger-sync
+                                                               ls {:type :response
+                                                                   :generation cur-gen
+                                                                   :response msg})]
+                                               (reset! effs-box effs)
+                                               ls')))
+                                    (doseq [ef @effs-box]
+                                      (when (= :diagnose (:effect ef))
+                                        (log-diagnostic! ef)))))
+      :handle-chunk-req! (fn [node ch-id msg]
+                           (let [req-cid (str (:cid msg))
+                                 req-id (:req-id msg)
+                                 send-res! (fn [res-map]
+                                             (try
+                                               (api/send! node (fressian/encode-wire res-map) ch-id)
+                                               (catch :default e
+                                                 (log-diagnostic! {:effect :diagnose :reason :peer-mesh-chunk-send-failed :cid req-cid :detail (.-message e)}))))
+                                 sdirs (vec (remove nil?
+                                                    [(:state-dir ctx)
+                                                     (get-in ctx [:config :state-dir])
+                                                     (get-in ctx [:config :infra-state-dir])]))]
+                             (if (seq sdirs)
+                               (read-disk-blob-slice-async!
+                                sdirs req-cid (:offset msg) (:length msg) (:shell-atom ctx)
+                                (fn [disk-res]
+                                  (if (:ok? disk-res)
+                                    (send-res! (cond-> {:type :artifact-blob-chunk-res
+                                                        :ok? true
+                                                        :cid req-cid
+                                                        :offset (:offset disk-res)
+                                                        :length (:length disk-res)
+                                                        :total-bytes (:total-bytes disk-res)
+                                                        :eof? (:eof? disk-res)
+                                                        :bytes (:bytes disk-res)}
+                                                 req-id (assoc :req-id req-id)))
+                                    (send-res! (cond-> {:type :artifact-blob-chunk-res
+                                                        :ok? false
+                                                        :error (or (:error disk-res) :not-found)
+                                                        :cid req-cid}
+                                                 (:total-bytes disk-res) (assoc :total-bytes (:total-bytes disk-res))
+                                                 req-id (assoc :req-id req-id))))))
+                               (send-res! (deploy/serve-mesh-blob-chunk nil msg)))))
+      :on-chunk-res! (fn [msg]
+                       (when-let [req-id (:req-id msg)]
+                         (when-let [handler (get @peer-mesh-chunk-handlers-atom req-id)]
+                           (try
+                             (handler msg)
+                             (catch :default e
+                               (log-diagnostic! {:effect :diagnose :reason :peer-mesh-chunk-dispatch-error :cid (str (:cid msg)) :detail (or (ex-message e) (str e))}))))))
+      :dispatch-peer-event! (fn [peer-hex msg]
+                              (step-validator-event!
+                               ctx
+                               (assoc msg
+                                      :sender peer-hex
+                                      :sender-pubkey-bytes (basalt/hex->bytes peer-hex)
+                                      :now-ms (.now js/Date)
+                                      :rng (crypto/make-random))
+                               true))
+      :forward-gossip! forward-gossip-to-agents!})))
 
 (defn- send-peer-keepalives!
   [peer-conns]
-  (when peer-conns
-    (let [keepalive-bytes (fressian/encode-wire {:type :keepalive})]
-      (doseq [[peer-hex conn] @peer-conns
-              :let [cid (core-mesh/conn-channel-id conn)]
-              :when (some? cid)]
-        (try
-          (when-let [node (:node conn)]
-            (api/send! node keepalive-bytes cid))
-          (catch :default e
-            (apply-mesh-conn-event! peer-conns peer-hex
-                                    {:type :send-failed :peer peer-hex :error (or (.-message e) "send-failed")})))))))
+  (mesh-shared/send-peer-keepalives! peer-conns {:apply-event! apply-mesh-conn-event!}))
 
 (defn- check-and-reconnect-peers!
   [ctx timeout-ms now-ms]
-  (let [{:keys [nodes-cfg node-id peer-conns state-atom]} ctx
-        active-peers-map (when state-atom (:peers-map @state-atom))
-        enforce-active? (boolean (seq active-peers-map))]
-    (when (and enforce-active? peer-conns)
-      (doseq [[peer-hex conn] @peer-conns
-              :when (and (not (contains? active-peers-map peer-hex))
-                         (not= :down (:phase conn)))]
-        (apply-mesh-conn-event! peer-conns peer-hex {:type :shutdown})))
-    (doseq [[pid pcfg] nodes-cfg
-            :when (not= pid node-id)
-            :let [peer-hex (:pubkey pcfg)]
-            :when (or (not enforce-active?) (contains? active-peers-map peer-hex))
-            :let [conn (get @peer-conns peer-hex)
-                  node (:node conn)
-                  st (when node (try (api/get-state node) (catch :default _ :closed)))
-                  cid (when conn (core-mesh/conn-channel-id conn))
-                  created-at (long (get conn :created-at 0))
-                  last-rx (long (or (when conn (core-mesh/conn-last-rx-at conn)) now-ms))
-                  stalled-unconnected? (and (nil? cid) (> (- (long now-ms) created-at) 12000))
-                  timed-out-connected? (and (some? cid) (> (- (long now-ms) last-rx) (long timeout-ms)))]]
-      (when (or (nil? conn)
-                (= st :closed)
-                stalled-unconnected?
-                timed-out-connected?)
-        (try
-          (init-datachannel-peer! ctx pid pcfg)
-          (catch :default e
-            (log-diagnostic! {:effect :diagnose :reason :peer-reconnect-error :peer pid :detail (.-message e)})))))))
+  (let [active-peers-map (when-let [sa (:state-atom ctx)]
+                           (:peers-map @sa))]
+    (mesh-shared/check-and-reconnect-peers!
+     ctx active-peers-map timeout-ms now-ms
+     {:apply-event! apply-mesh-conn-event!
+      :init-peer! init-datachannel-peer!
+      :on-reconnect-error! (fn [pid e]
+                             (log-diagnostic! {:effect :diagnose :reason :peer-reconnect-error :peer pid :detail (.-message e)}))})))
 
 (defonce ^:private anon-agent-id-seq (atom 0))
 

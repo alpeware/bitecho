@@ -1,0 +1,356 @@
+(ns bitecho.shell.mesh-shared
+  "Shared cross-platform (.cljc) DataChannel mesh boundary helpers used by both
+   JVM (`bitecho.shell.mesh`) and Node.js (`bitecho.full-node-main`).
+   Zero top-level atoms; all platform I/O and diagnostics flow through explicit `io` maps
+   (BIP-037 Wave 7)."
+  (:require [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.fressian :as fressian]
+            [datachannel.api :as api]))
+
+(defn apply-mesh-conn-event!
+  "Atomically transitions `k` in `conns-atom` via `core-mesh/transition-mesh-conn`,
+   prunes closed tombstones, executes resulting effects via `execute-effects!`,
+   and returns the updated connection entry."
+  ([conns-atom k event execute-effects!]
+   (apply-mesh-conn-event! conns-atom k event execute-effects! nil))
+  ([conns-atom k event execute-effects! opts]
+   (let [effects-ref (atom [])]
+     (swap! conns-atom
+            (fn [conns]
+              (let [conn (get conns k)
+                    [new-conn effects] (core-mesh/transition-mesh-conn conn event)
+                    updated (assoc conns k new-conn)]
+                (reset! effects-ref effects)
+                (core-mesh/prune-closed-conn-tombstones updated))))
+     (when execute-effects!
+       (execute-effects! @effects-ref opts))
+     (get @conns-atom k))))
+
+(defn apply-agent-sender-rebind!
+  "Atomically moves an agent connection from `anon-key` to `sender-hex` via
+   `core-mesh/rebind-agent-conn-sender`, executing resulting effects outside `swap!`."
+  ([agent-conns anon-key sender-hex cid now-ms execute-effects!]
+   (apply-agent-sender-rebind! agent-conns anon-key sender-hex cid now-ms execute-effects! nil))
+  ([agent-conns anon-key sender-hex cid now-ms execute-effects! opts]
+   (let [effects-ref (atom [])]
+     (swap! agent-conns
+            (fn [conns]
+              (let [[new-conns effects] (core-mesh/rebind-agent-conn-sender conns anon-key sender-hex cid now-ms)]
+                (reset! effects-ref effects)
+                (core-mesh/prune-closed-conn-tombstones new-conns))))
+     (when execute-effects!
+       (execute-effects! @effects-ref opts))
+     (get @agent-conns sender-hex))))
+
+(defn- derefable-ref?
+  [x]
+  #?(:clj (instance? clojure.lang.IDeref x)
+     :cljs (satisfies? IDeref x)))
+
+(defn reap-idle-anon-agent-conns!
+  "Reaps idle unauthenticated anonymous and stale authenticated agent connections via
+   `core-infra/plan-idle-agent-reap`."
+  [agent-conns anon-max-age-ms auth-max-age-ms now-ms {:keys [apply-event! on-diagnostics!]}]
+  (when agent-conns
+    (let [conns-map (if (derefable-ref? agent-conns) @agent-conns agent-conns)
+          {:keys [reap-keys diagnostics]}
+          (core-infra/plan-idle-agent-reap
+           conns-map now-ms
+           {:anon-idle-ms (long (or anon-max-age-ms core-infra/default-anon-agent-idle-ms))
+            :auth-idle-ms (long (or auth-max-age-ms core-infra/default-auth-agent-idle-ms))})]
+      (doseq [k reap-keys]
+        (apply-event! agent-conns k {:type :reap :now-ms now-ms}))
+      (when (and on-diagnostics! (seq diagnostics))
+        (on-diagnostics! diagnostics))
+      (count reap-keys))))
+
+(defn- ex-msg-or
+  [e fallback]
+  (or #?(:clj (.getMessage ^Throwable e) :cljs (.-message e)) fallback))
+
+(defn- mark-sent-msg!
+  [conn agent-conns conn-key msg-id apply-event!]
+  (when msg-id
+    (if (derefable-ref? (:sent-msg-ids conn))
+      (swap! (:sent-msg-ids conn) conj msg-id)
+      (apply-event! agent-conns conn-key {:type :record-sent-msg :msg-id msg-id}))))
+
+(defn forward-gossip-to-agents!
+  "Forwards a frozen gossip event across authenticated active agent DataChannels,
+   deduplicating by `:sent-msg-ids` and failing loudly on malformed bytes."
+  [agent-conns frozen-evt exclude-sender {:keys [apply-event! require-established?]}]
+  (when agent-conns
+    (if-let [wire-bytes (core-mesh/ensure-fressian-wire-bytes frozen-evt)]
+      (let [msg-id (core-mesh/extract-gossip-msg-id wire-bytes)]
+        (doseq [[pk conn] @agent-conns
+                :when (and (not= pk exclude-sender)
+                           (not (core-mesh/anon-conn-key? pk)))]
+          (let [sent-ids (core-mesh/conn-sent-msg-ids conn)]
+            (when-not (and msg-id (contains? sent-ids msg-id))
+              (when-let [cid (or (core-mesh/conn-channel-id conn) 0)]
+                (if-let [on-msg (:on-message conn)]
+                  (try
+                    (on-msg wire-bytes)
+                    (mark-sent-msg! conn agent-conns pk msg-id apply-event!)
+                    (catch #?(:clj Exception :cljs :default) e
+                      (apply-event! agent-conns pk
+                                    {:type :send-failed :error (ex-msg-or e "send-failed")})
+                      nil))
+                  (when-let [node (:node conn)]
+                    (let [dc-st (when require-established?
+                                  (try (api/get-state node) (catch #?(:clj Exception :cljs :default) _ nil)))]
+                      (if (or (not require-established?) (= :established dc-st))
+                        (try
+                          (api/send! node wire-bytes cid)
+                          (mark-sent-msg! conn agent-conns pk msg-id apply-event!)
+                          (catch #?(:clj Exception :cljs :default) e
+                            (apply-event! agent-conns pk
+                                          {:type :send-failed :error (ex-msg-or e "send-failed")})
+                            nil))
+                        (apply-event! agent-conns pk
+                                      {:type :send-failed
+                                       :reason :agent-gossip-send-not-established
+                                       :error (str "not-established:" (or dc-st "nil"))}))))))))))
+      (doseq [[pk _] @agent-conns
+              :when (not= pk exclude-sender)]
+        (apply-event! agent-conns pk
+                      {:type :invalid-frame :error "garbage-wire-bytes-dropped"})))))
+
+(defn replay-cached-gossip-to-agent!
+  "Replays cached epoch gossip messages from state map `st` to an agent DataChannel."
+  [st agent-conns conn-key {:keys [apply-event!]}]
+  (when st
+    (let [messages-map (or (:messages st) {})
+          epochs-map (or (:message-epochs st) {})
+          sorted-msgs (sort-by (fn [[mid _]] [(long (get epochs-map mid 0)) (str mid)]) messages-map)]
+      (doseq [[mid message] sorted-msgs]
+        (let [conn (when agent-conns (get @agent-conns conn-key))]
+          (when-let [node (:node conn)]
+            (let [sent-ids (core-mesh/conn-sent-msg-ids conn)]
+              (when-not (contains? sent-ids mid)
+                (let [cid (or (core-mesh/conn-channel-id conn) 0)
+                      frozen (fressian/encode-wire {:type :receive-gossip :message message})]
+                  (try
+                    (api/send! node frozen cid)
+                    (mark-sent-msg! conn agent-conns conn-key mid apply-event!)
+                    (catch #?(:clj Exception :cljs :default) e
+                      (when agent-conns
+                        (apply-event! agent-conns conn-key
+                                      {:type :send-failed :error (ex-msg-or e "send-failed")}))
+                      nil)))))))))))
+
+(defn send-peer-keepalives!
+  "Sends a `:keepalive` frame to each connected peer DataChannel."
+  [peer-conns {:keys [apply-event! on-send-error!]}]
+  (when peer-conns
+    (let [keepalive-bytes (fressian/encode-wire {:type :keepalive})]
+      (doseq [[peer-hex conn] @peer-conns
+              :let [cid (core-mesh/conn-channel-id conn)]
+              :when (some? cid)]
+        (try
+          (when-let [node (:node conn)]
+            (api/send! node keepalive-bytes cid))
+          (catch #?(:clj Exception :cljs :default) e
+            (apply-event! peer-conns peer-hex
+                          {:type :send-failed :peer peer-hex :error (ex-msg-or e "send-failed")})
+            (when on-send-error!
+              (on-send-error! peer-hex e))))))))
+
+(defn check-and-reconnect-peers!
+  "Checks peer DataChannel health and reconnects closed, stalled-unconnected, or timed-out peers."
+  [ctx active-peers-map timeout-ms now-ms {:keys [apply-event! init-peer! on-reconnect-error!]}]
+  (let [{:keys [nodes-cfg node-id peer-conns]} ctx
+        enforce-active? (boolean (seq active-peers-map))]
+    (when (and enforce-active? peer-conns)
+      (doseq [[peer-hex conn] @peer-conns
+              :when (and (not (contains? active-peers-map peer-hex))
+                         (not= :down (:phase conn)))]
+        (apply-event! peer-conns peer-hex {:type :shutdown})))
+    (doseq [[pid pcfg] nodes-cfg
+            :when (not= pid node-id)
+            :let [peer-hex (:pubkey pcfg)]
+            :when (or (not enforce-active?) (contains? active-peers-map peer-hex))
+            :let [conn (get @peer-conns peer-hex)
+                  node (:node conn)
+                  st (when node (try (api/get-state node) (catch #?(:clj Exception :cljs :default) _ :closed)))
+                  cid (when conn (core-mesh/conn-channel-id conn))
+                  created-at (long (get conn :created-at 0))
+                  last-rx (long (or (when conn (core-mesh/conn-last-rx-at conn)) now-ms))
+                  stalled-unconnected? (and (nil? cid) (> (- (long now-ms) created-at) 12000))
+                  timed-out-connected? (and (some? cid) (> (- (long now-ms) last-rx) (long timeout-ms)))]]
+      (when (or (nil? conn)
+                (= st :closed)
+                stalled-unconnected?
+                timed-out-connected?)
+        (try
+          (init-peer! ctx pid pcfg)
+          (catch #?(:clj Exception :cljs :default) e
+            (when on-reconnect-error!
+              (on-reconnect-error! pid e))))))))
+
+(defn init-datachannel-peer!
+  "Shared DataChannel peer dialer using single-authority lifecycle transitions and platform `io` hooks."
+  [ctx pid peer-cfg
+   {:keys [apply-event! create-peer-node! get-state-map on-dial-invalid! on-init-error!
+           on-ledger-sync-response! handle-chunk-req! on-chunk-res!
+           dispatch-peer-event! forward-gossip!]}]
+  (try
+    (let [peer-hex (:pubkey peer-cfg)
+          raw-fp (:fingerprint peer-cfg)
+          peer-fp (when (core-mesh/verify-peer-fingerprint? raw-fp raw-fp)
+                    (core-mesh/normalize-fingerprint raw-fp))
+          {:keys [node-id identity node-idx nodes-cfg peer-conns agent-conns]} ctx
+          local-fp (:fingerprint identity)
+          local-ice (or (:ice-creds identity)
+                        (when (and (:ice-ufrag identity) (:ice-pwd identity))
+                          {:ufrag (:ice-ufrag identity) :pwd (:ice-pwd identity)}))
+          remote-ice (or (:ice-creds peer-cfg)
+                         (when (and (:ice-ufrag peer-cfg) (:ice-pwd peer-cfg))
+                           {:ufrag (:ice-ufrag peer-cfg) :pwd (:ice-pwd peer-cfg)}))]
+      (cond
+        (not peer-fp)
+        (do
+          (when peer-hex
+            (apply-event! peer-conns peer-hex
+                          {:type :dial-failed :peer pid :error "invalid-peer-fingerprint"}))
+          (when on-dial-invalid!
+            (on-dial-invalid! :invalid-peer-fingerprint pid raw-fp)))
+
+        (or (nil? (:ufrag local-ice)) (nil? (:pwd local-ice))
+            (nil? (:ufrag remote-ice)) (nil? (:pwd remote-ice)))
+        (do
+          (when peer-hex
+            (apply-event! peer-conns peer-hex
+                          {:type :dial-failed :peer pid :error "missing-ice-credentials"}))
+          (when on-dial-invalid!
+            (on-dial-invalid! :missing-ice-credentials pid {:local-ice local-ice :remote-ice remote-ice})))
+
+        :else
+        (let [next-gen (inc (long (get-in @peer-conns [peer-hex :generation] 0)))
+              peer-ip (or (:ip peer-cfg) (:ip4 peer-cfg) "127.0.0.1")
+              base-peer-port (int (or (:port peer-cfg) 5000))
+              peer-port (+ base-peer-port (int (get node-idx node-id 0)))
+              base-local-port (int (or (get-in nodes-cfg [node-id :port]) 5000))
+              local-port (+ base-local-port (int (get node-idx pid 0)))
+              setup (if (neg? (compare (name node-id) (name pid))) "active" "passive")
+              turn-cfg (or (:turn-config peer-cfg) (get-in ctx [:config :cluster :turn-config]))
+              node (create-peer-node! local-port setup (:cert-data identity) local-ice local-fp turn-cfg)
+              _ (apply-event! peer-conns peer-hex
+                              {:type :dial-started :generation next-gen :node node :peer pid})
+              remote-sdp {:ip peer-ip
+                          :port peer-port
+                          :fingerprint peer-fp
+                          :remote-ice-ufrag (:ufrag remote-ice)
+                          :remote-ice-pwd (:pwd remote-ice)}
+              callbacks
+              {:on-open
+               (fn [evt]
+                 (let [curr-conn (get @peer-conns peer-hex)]
+                   (if (or (< next-gen (long (:generation curr-conn 0)))
+                           (not= node (:node curr-conn)))
+                     (apply-event! peer-conns peer-hex
+                                   {:type :on-open :generation next-gen :node node :peer pid})
+                     (let [cid (or (:channel-id evt)
+                                   (try (api/create-data-channel! node "bitecho" {:ordered true})
+                                        (catch #?(:clj Exception :cljs :default) _ 0)))]
+                       (apply-event! peer-conns peer-hex
+                                     {:type :on-open :generation next-gen :node node :channel-id cid :peer pid})))))
+               :on-message
+               (fn [evt]
+                 (let [updated (apply-event!
+                                peer-conns peer-hex
+                                (cond-> {:type :on-message :generation next-gen :node node :peer pid}
+                                  (:channel-id evt) (assoc :channel-id (:channel-id evt))))]
+                   (when (= node (:node updated))
+                     (let [msg (fressian/decode-wire (:payload evt))]
+                       (if-not (map? msg)
+                         (apply-event! peer-conns peer-hex
+                                       {:type :invalid-frame :generation next-gen :node node :peer pid :error "malformed-peer-frame"})
+                         (case (:type msg)
+                           :keepalive nil
+
+                           :peer-chain-state-query
+                           (try
+                             (let [st (get-state-map)
+                                   tpk (:target-pubkey msg)
+                                   n (:nonce msg)
+                                   snap (when (and (map? st) (seq st) tpk)
+                                          (core-mesh/build-validator-chain-state-snapshot st identity tpk n))
+                                   cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
+                               (when (and (map? snap) (string? (:signature snap)))
+                                 (api/send! node
+                                            (fressian/encode-wire {:type :peer-chain-state-response
+                                                                   :target-pubkey tpk
+                                                                   :nonce (or n "")
+                                                                   :snapshot snap})
+                                            cid)))
+                             (catch #?(:clj Exception :cljs :default) _ nil))
+
+                           :peer-chain-state-response
+                           (try
+                             (when-let [w-atom (:peer-snapshot-waiters ctx)]
+                               (let [k [(:target-pubkey msg) (or (:nonce msg) "")]
+                                     snap (:snapshot msg)]
+                                 (when-let [waiter (and (map? snap) (get @w-atom k))]
+                                   (let [snaps (swap! (:snapshots-atom waiter) conj snap)]
+                                     (when (>= (count snaps) (long (or (:target-count waiter) 5)))
+                                       (when-let [done-fn (:done-fn waiter)]
+                                         (done-fn))
+                                       #?(:clj (when-let [p (:done-promise waiter)]
+                                                 (deliver p true))))))))
+                             (catch #?(:clj Exception :cljs :default) _ nil))
+
+                           :peer-ledger-sync-request
+                           (try
+                             (let [st (get-state-map)
+                                   n (or (:nonce msg) "")
+                                   resp (when (and (map? st) (seq st))
+                                          (core-mesh/build-signed-ledger-sync-response st identity n))
+                                   cid (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)]
+                               (when (and (map? resp) (string? (:signature resp)))
+                                 (api/send! node (fressian/encode-wire resp) cid)))
+                             (catch #?(:clj Exception :cljs :default) _ nil))
+
+                           :peer-ledger-sync-response
+                           (try
+                             (when-let [ls-atom (:ledger-sync-atom ctx)]
+                               (on-ledger-sync-response! ls-atom msg))
+                             (catch #?(:clj Exception :cljs :default) _ nil))
+
+                           :artifact-blob-chunk-req
+                           (let [ch-id (or (:channel-id evt) (core-mesh/conn-channel-id updated) 0)
+                                 st (get-state-map)
+                                 hot-bytes (get-in st [:data :blob-store :entries (str (:cid msg)) :bytes])]
+                             (if (fressian/bytes? hot-bytes)
+                               (try
+                                 (api/send! node (fressian/encode-wire (deploy/serve-mesh-blob-chunk hot-bytes msg)) ch-id)
+                                 (catch #?(:clj Exception :cljs :default) e
+                                   (when on-init-error!
+                                     (on-init-error! :peer-mesh-chunk-send-failed pid e))))
+                               (handle-chunk-req! node ch-id msg)))
+
+                           :artifact-blob-chunk-res
+                           (when on-chunk-res!
+                             (on-chunk-res! msg))
+
+                           (do
+                             (dispatch-peer-event! peer-hex msg)
+                             (when (= :receive-gossip (:type msg))
+                               (forward-gossip! agent-conns (fressian/encode-wire msg) nil)))))))))
+               :on-close
+               (fn [_]
+                 (apply-event! peer-conns peer-hex
+                               {:type :on-close :generation next-gen :node node :peer pid}))}]
+          (try
+            (api/start! node remote-sdp callbacks)
+            (api/set-max-message-size! node)
+            (catch #?(:clj Exception :cljs :default) e
+              (apply-event! peer-conns peer-hex
+                            {:type :dial-failed :generation next-gen :node node :peer pid :error (ex-msg-or e "start-failed")})
+              (throw e))))))
+    (catch #?(:clj Exception :cljs :default) e
+      (when on-init-error!
+        (on-init-error! :peer-init-failed pid e))
+      nil)))

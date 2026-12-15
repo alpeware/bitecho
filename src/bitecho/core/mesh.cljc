@@ -1802,15 +1802,19 @@
 (defn mesh-conn-diagnostics-summary
   "Computes aggregate and per-connection diagnostics for peer and agent connections."
   ([peer-conns-map]
-   (mesh-conn-diagnostics-summary peer-conns-map {}))
+   (mesh-conn-diagnostics-summary peer-conns-map {} nil))
   ([peer-conns-map agent-conns-map]
+   (mesh-conn-diagnostics-summary peer-conns-map agent-conns-map nil))
+  ([peer-conns-map agent-conns-map {:keys [node-dtls-info-fn]}]
    (let [peers (or peer-conns-map {})
          agents (or agent-conns-map {})
          all-conns (concat (vals peers) (vals agents))
          total-dropped (reduce + 0 (map #(long (or (:dropped %) 0)) all-conns))
          total-stale (reduce + 0 (map #(long (or (:ignored-stale %) 0)) all-conns))
          summarize (fn [conn]
-                     (let [diag-count (count (or (:diagnostics conn) []))]
+                     (let [diag-count (count (or (:diagnostics conn) []))
+                           dtls-info (when node-dtls-info-fn
+                                       (node-dtls-info-fn (:node conn)))]
                        (cond-> {:phase (name (or (:phase conn) :down))
                                 :generation (long (or (:generation conn) 0))
                                 :ok? (boolean (:ok? conn))
@@ -1818,8 +1822,8 @@
                                 :dropped (long (or (:dropped conn) 0))
                                 :ignored_stale (long (or (:ignored-stale conn) 0))
                                 :diagnostics_buffered (long diag-count)
-                                :dtls_version (:dtls-version conn)
-                                :dtls_group (:dtls-group conn)}
+                                :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
+                                :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
                          (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn)))))
          peers-summary (into {} (map (fn [[k c]] [k (summarize c)]) peers))
          agents-summary (into {} (map (fn [[k c]] [(if (keyword? k) (name k) (str k)) (summarize c)]) agents))
