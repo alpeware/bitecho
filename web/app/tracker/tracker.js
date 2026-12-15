@@ -307,7 +307,7 @@
 
   function isSafeSnapshotUrl(url) {
     if (typeof url !== "string" || !url) return false;
-    if (url.startsWith("//") || /[\r\n\0]/.test(url)) return false;
+    if (url.startsWith("//") || /[\\\r\n\0]/.test(url)) return false;
     if (url.startsWith("/") || url.startsWith("./")) return true;
     return url.startsWith("https://bitecho.org/");
   }
@@ -476,11 +476,13 @@
       if (seen.has(origin)) continue;
       seen.add(origin);
       try {
-        const ptrUrl = origin + "/artifact/v1/pointer/" + encodeURIComponent(TRACKER_SUBNET) + "/" + TRACKER_PATH;
+        const ptrUrl = origin + "/artifact/v1/pointer?subnet=" + encodeURIComponent(TRACKER_SUBNET) + "&path=" + encodeURIComponent(TRACKER_PATH);
         const pr = await fetch(ptrUrl);
         if (!pr.ok) continue;
-        const ptr = await pr.json();
-        const cid = ptr && (ptr.target || ptr.cid || (ptr.pointer && ptr.pointer.target));
+        const ptrText = await pr.text();
+        let ptr = null;
+        try { ptr = JSON.parse(ptrText); } catch (_) { ptr = parseEdn(ptrText); }
+        const cid = ptr && (ptr.cid || ptr.target || (ptr.pointer && (ptr.pointer["pointer/target"] || ptr.pointer.target)));
         if (!cid) continue;
         const br = await fetch(origin + "/artifact/v1/blob/" + cid);
         if (!br.ok) continue;
@@ -811,7 +813,8 @@
       extractTextFromMcpResponse: extractTextFromMcpResponse,
       isSafeSnapshotUrl: isSafeSnapshotUrl,
       allowedParentOrigin: allowedParentOrigin,
-      verifyCidSha256: verifyCidSha256
+      verifyCidSha256: verifyCidSha256,
+      requestStandaloneReadOnly: requestStandaloneReadOnly
     };
   }
 })();
