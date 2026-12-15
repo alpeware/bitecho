@@ -25,6 +25,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
+            [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.net.relay-pool :as relay-pool]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -3672,6 +3673,8 @@
       (notify-ui-listeners!)
       #js {:ok true :stopped true})))
 
+(declare fetch-remote-artifact-fallback!)
+
 (defn ctl
   "Executes a CLI command string, token vector, or map against the browser node.
    Returns a Promise resolving to the JSON response map (Priority 4)."
@@ -3721,7 +3724,12 @@
                              (dial-browser-p2p-peer! node-atom dial-info))
                            (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
                            (notify-ui-listeners!)))
-                       (resolve (clj->js resp))))]
+                       (if (and (= "artifact-get" eff-verb)
+                                (not (true? (get resp "ok")))
+                                (exists? js/fetch)
+                                (not (get cmd-map "local_only")))
+                         (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
+                         (resolve (clj->js resp)))))]
                ;; BIP-025 F7: Read-through hydration from IDB "bitecho-blob-cache" on storage-get / artifact-get hot miss.
                (if-let [target-cid (and read-blob-cmd?
                                         (cache/resolve-read-target-cid (:light-state @node-atom) eff-verb cmd-map))]
@@ -4239,7 +4247,12 @@
                 (dial-browser-p2p-peer! node-atom dial-info))
               (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
               (notify-ui-listeners!))
-            (resolve (clj->js resp)))))))))
+            (if (and (= "artifact-get" norm-verb)
+                     (not (true? (get resp "ok")))
+                     (exists? js/fetch)
+                     (not (get params-clj "local_only")))
+              (fetch-remote-artifact-fallback! node-atom params-clj resp resolve)
+              (resolve (clj->js resp))))))))))
 
 (defn exec-light-node-cli
   "Executes a CLI string (e.g. \"p2p-channel-state --session-id s1 --connected true\")
@@ -4836,6 +4849,125 @@
                                 "error" nil})
                   (try-url! 0 (name (or (:error rpc-res) :storage-rpc-failed))))))
              (try-url! 0 nil))))))))
+
+(def ^:private trusted-artifact-origins
+  #{"https://bitecho.org"
+    "https://ns1.bitecho.org"
+    "https://ns2.bitecho.org"
+    "https://ns3.bitecho.org"})
+
+(defn- fetch-remote-artifact-fallback!
+  "Remote read-through fallback for Browser `artifact-get` (MCP `bitecho_storage` / `mcpBridge` / `ctl`):
+   validates explicit `base_url` against trusted/loopback origins, resolves `cid` or
+   `/artifact/v1/pointer?subnet=...&path=...` (EDN/JSON, fail-closed mandatory signed pointer
+   verification), fetches verified blob bytes via `get-artifact-v1`, and returns UTF-8 `text`
+   + `cid` matching Node/JVM `artifact-get` output."
+  [node-atom cmd-map orig-resp resolve]
+  (let [node-snap (when node-atom @node-atom)
+        cid (some-> (or (get cmd-map "cid") (:cid cmd-map)) str str/trim not-empty)
+        raw-path (some-> (or (get cmd-map "path") (:path cmd-map)) str str/trim not-empty)
+        clean-path (when raw-path (str/replace raw-path #"^/+" ""))
+        sub (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
+                     (:subnet-id cmd-map) (get-in node-snap [:light-state :subnet-id])
+                     "bitecho.org/dev"))
+        explicit-base (some-> (or (get cmd-map "base_url") (get cmd-map "baseUrl"))
+                              str str/trim not-empty)
+        raw-base (or explicit-base (get cmd-map "relay_url") (:relay-url node-snap))
+        primary-base (when (and raw-base (not (str/blank? (str raw-base))))
+                       (-> (str raw-base)
+                           (str/replace #"/relay/v1/?$" "")
+                           (str/replace #"/+$" "")))
+        self-origin (when (and (exists? js/window) (.-location js/window)
+                               (re-matches #"^https?:.*" (str (.-origin (.-location js/window)))))
+                      (.-origin (.-location js/window)))
+        base-origin-ok? (fn [b]
+                          (when-let [origin (when (string? b)
+                                              (re-find #"^https?://[^/?#]+" (str/trim b)))]
+                            (mcp-bridge/allowed-bridge-origin?
+                             origin
+                             {:self-origin self-origin
+                              :allowed-origins trusted-artifact-origins
+                              :allow-loopback? true})))
+        explicit-rejected? (boolean (and explicit-base (not (base-origin-ok? primary-base))))
+        bases (vec (distinct (remove nil? [(when (and primary-base (base-origin-ok? primary-base))
+                                             primary-base)
+                                           self-origin
+                                           "https://bitecho.org"
+                                           "https://ns1.bitecho.org"
+                                           "https://ns2.bitecho.org"
+                                           "https://ns3.bitecho.org"])))
+        fetch-blob-by-cid!
+        (fn [target-cid resolved-sub resolved-path chosen-base]
+          (-> (get-artifact-v1 {"cid" target-cid
+                                "subnet" resolved-sub
+                                "baseUrl" chosen-base
+                                "nodeAtom" node-atom})
+              (.then (fn [bres]
+                       (if-not (and bres (true? (gobj/get bres "ok")))
+                         (resolve (clj->js orig-resp))
+                         (let [u8 (gobj/get bres "bytes")
+                               blen (if u8 (.-length u8) 0)
+                               txt (when u8 (try (fressian/bytes->utf8 u8) (catch :default _ nil)))
+                               out (cond-> {"ok" true
+                                            "cid" (or (gobj/get bres "cid") target-cid)
+                                            "subnet_id" resolved-sub
+                                            "bytes_length" blen
+                                            "remote" true}
+                                     resolved-path (assoc "path" resolved-path)
+                                     (some? txt) (assoc "text" txt)
+                                     (some? (gobj/get bres "transport"))
+                                     (assoc "transport" (gobj/get bres "transport")))]
+                           (resolve (clj->js out))))))
+              (.catch (fn [_] (resolve (clj->js orig-resp))))))
+        try-pointer-base!
+        (fn try-pointer-base! [idx]
+          (if (>= idx (count bases))
+            (resolve (clj->js orig-resp))
+            (let [b (nth bases idx)
+                  ptr-url (str b "/artifact/v1/pointer?subnet=" (js/encodeURIComponent sub)
+                               "&path=" (js/encodeURIComponent clean-path))]
+              (-> (js/fetch ptr-url #js {"method" "GET"})
+                  (.then (fn [pr]
+                           (if-not (and pr (.-ok pr))
+                             (try-pointer-base! (inc idx))
+                             (-> (.text pr)
+                                 (.then (fn [ptxt]
+                                          (let [raw-ptr (or (try
+                                                              (let [j (.parse js/JSON ptxt)]
+                                                                (when (object? j)
+                                                                  (js->clj j :keywordize-keys true)))
+                                                              (catch :default _ nil))
+                                                            (try
+                                                              (let [e (edn/read-string ptxt)]
+                                                                (when (map? e) e))
+                                                              (catch :default _ nil)))
+                                                ptr-map (or (:pointer raw-ptr) raw-ptr)
+                                                vchk (when (map? ptr-map)
+                                                       (core-infra/verify-fetched-artifact-pointer ptr-map sub clean-path))
+                                                target-cid (when (:ok? vchk)
+                                                             (some-> (or (get-in vchk [:pointer :pointer/target])
+                                                                         (:pointer/target ptr-map)
+                                                                         (:target ptr-map)
+                                                                         (:cid raw-ptr)
+                                                                         (:cid ptr-map))
+                                                                     str str/trim not-empty))]
+                                            (if target-cid
+                                              (fetch-blob-by-cid! target-cid sub clean-path b)
+                                              (try-pointer-base! (inc idx))))))
+                                 (.catch (fn [_] (try-pointer-base! (inc idx))))))))
+                  (.catch (fn [_] (try-pointer-base! (inc idx))))))))]
+    (cond
+      explicit-rejected?
+      (resolve (clj->js {"ok" false "error" "untrusted-artifact-base-url"}))
+
+      (and cid (re-matches #"^[0-9a-fA-F]{64}$" cid))
+      (fetch-blob-by-cid! (str/lower-case cid) sub clean-path (first bases))
+
+      (and clean-path (not (str/includes? clean-path "..")))
+      (try-pointer-base! 0)
+
+      :else
+      (resolve (clj->js orig-resp)))))
 
 (defn list-pending-offers-v11
   "BIP-017a v1.1.0: Returns a Promise resolving to `{ ok: true, pendingOffers: [...] }`."
@@ -5634,9 +5766,301 @@
   "Browser MCP JSON-RPC 2.0 adapter instance shared by BitechoLightNode.mcp and BitechoBrowser.mcp."
   (build-browser-mcp-adapter exec-light-node-verb (gobj/get light-node-api "mcp")))
 
+(defn build-browser-mcp-app-bridge
+  "Builds Browser narrow capability-gated MCP App Bridge for sandboxed iframes (`postMessage`)
+   and same-origin tabs (`BroadcastChannel(\"bitecho-mcp-v1\")`). Defaults to strict `:read-only`
+   policy; mutating tools require explicit `mutationPolicy: \"allow-with-confirm\"` + `confirmFn`;
+   private keys/keystores/passphrases are never exposed and recursively redacted."
+  ([] (build-browser-mcp-app-bridge light-node-mcp-api))
+  ([mcp-adapter]
+   (let [parse-policy
+         (fn [opts]
+           (let [m (cond
+                     (map? opts) opts
+                     (some? opts) (js->clj opts :keywordize-keys true)
+                     :else {})
+                 mut-raw (or (:mutationPolicy m) (:mutation-policy m) (:mutation_policy m))
+                 mut-pol (cond
+                           (= mut-raw "allow-with-confirm") :allow-with-confirm
+                           (= mut-raw :allow-with-confirm) :allow-with-confirm
+                           :else :deny)
+                 tools-raw (or (:allowedTools m) (:allowed-tools m) (:allowed_tools m))
+                 origins-raw (or (:allowedOrigins m) (:allowed-origins m) (:allowed_origins m))
+                 subnets-raw (or (:allowedSubnets m) (:allowed-subnets m) (:allowed_subnets m))]
+             (cond-> {:mutation-policy mut-pol
+                      :allow-sandboxed-null-origin? (boolean (or (:sandboxedNullOrigin m)
+                                                                 (:allowSandboxedNullOrigin m)
+                                                                 (:allow-sandboxed-null-origin? m)))
+                      :allow-same-origin-sandbox? (boolean (or (:allowSameOriginSandbox m)
+                                                               (:allow-same-origin-sandbox? m)))
+                      :allow-broadcast-channel-mutations? (boolean (or (:allowBroadcastChannelMutations m)
+                                                                       (:allow-broadcast-channel-mutations? m)))}
+               (some? tools-raw) (assoc :allowed-tools (set (map str tools-raw)))
+               (some? origins-raw) (assoc :allowed-origins (set (map str origins-raw)))
+               (some? subnets-raw) (assoc :allowed-subnets (set (map str subnets-raw)))
+               (contains? m :allowLoopback) (assoc :allow-loopback? (boolean (:allowLoopback m)))
+               (contains? m :allow-loopback?) (assoc :allow-loopback? (boolean (:allow-loopback? m))))))
+         current-self-origin
+         (fn [opts]
+           (or (when opts (or (:selfOrigin opts) (gobj/get opts "selfOrigin")))
+               (when (and (exists? js/window) (.-location js/window))
+                 (.-origin (.-location js/window)))))
+         record-diags!
+         (fn [stats-atom decision]
+           (swap! stats-atom
+                  (fn [st]
+                    (let [st1 (update st :requests (fnil inc 0))]
+                      (if (:ok? decision)
+                        (update st1 :allowed (fnil inc 0))
+                        (-> st1
+                            (update :denied (fnil inc 0))
+                            (update :diagnostics into (or (:diagnostics decision) []))))))))
+         sanitize-mcp-bridge-payload
+         (fn [resp-clj]
+           (let [s1 (mcp-bridge/sanitize-bridge-response resp-clj)
+                 content (get-in s1 ["result" "content"])]
+             (if-not (sequential? content)
+               s1
+               (assoc-in s1 ["result" "content"]
+                         (mapv (fn [item]
+                                 (if (and (map? item)
+                                          (= "text" (get item "type"))
+                                          (string? (get item "text"))
+                                          (let [t (str/trim (get item "text"))]
+                                            (or (str/starts-with? t "{")
+                                                (str/starts-with? t "["))))
+                                   (try
+                                     (let [parsed (js->clj (.parse js/JSON (get item "text")) :keywordize-keys false)
+                                           cleaned (mcp-bridge/sanitize-bridge-response parsed)]
+                                       (assoc item "text" (.stringify js/JSON (clj->js cleaned))))
+                                     (catch :default _ item))
+                                   item))
+                               content)))))
+         execute-decision!
+         (fn [stats-atom decision confirm-fn reply!]
+           (case (:action decision)
+             (:ignore-notification :ignore-response)
+             nil
+
+             :reject
+             (when-let [err-resp (:rpc-response decision)]
+               (reply! (mcp-bridge/wrap-bridge-envelope (sanitize-mcp-bridge-payload err-resp))))
+
+             :direct-response
+             (when-let [direct-resp (:rpc-response decision)]
+               (reply! (mcp-bridge/wrap-bridge-envelope (sanitize-mcp-bridge-payload direct-resp))))
+
+             :execute-rpc
+             (let [rpc-js (clj->js (:rpc-req decision))]
+               (-> (.request mcp-adapter rpc-js)
+                   (.then (fn [resp-js]
+                            (let [resp-clj (js->clj resp-js :keywordize-keys false)
+                                  sanitized (sanitize-mcp-bridge-payload resp-clj)]
+                              (reply! (mcp-bridge/wrap-bridge-envelope sanitized)))))
+                   (.catch (fn [err]
+                             (let [req-id (get-in decision [:rpc-req "id"])
+                                   err-resp (mcp-bridge/jsonrpc-error-response
+                                             req-id -32603
+                                             (str (or (when err (.-message err)) err "bridge-exec-failed")))]
+                               (reply! (mcp-bridge/wrap-bridge-envelope err-resp)))))))
+
+             :confirm-and-execute
+             (let [req-id (get-in decision [:rpc-req "id"])]
+               (if-not (fn? confirm-fn)
+                 (do
+                   (swap! stats-atom update :denied (fnil inc 0))
+                   (reply! (mcp-bridge/wrap-bridge-envelope
+                            (mcp-bridge/jsonrpc-error-response
+                             req-id -32002 "User confirmation callback required for mutating MCP tool"))))
+                 (-> (js/Promise.resolve
+                      (confirm-fn (clj->js {"tool" (:tool decision)
+                                            "cmd" (:cmd decision)
+                                            "cmdMap" (:cmd-map decision)
+                                            "rpcReq" (:rpc-req decision)})))
+                     (.then (fn [approved?]
+                              (if-not (boolean approved?)
+                                (do
+                                  (swap! stats-atom update :denied (fnil inc 0))
+                                  (reply! (mcp-bridge/wrap-bridge-envelope
+                                           (mcp-bridge/jsonrpc-error-response
+                                            req-id -32002 "User denied mutating MCP tool execution"))))
+                                (-> (.request mcp-adapter (clj->js (:rpc-req decision)))
+                                    (.then (fn [resp-js]
+                                             (let [resp-clj (js->clj resp-js :keywordize-keys false)
+                                                   sanitized (sanitize-mcp-bridge-payload resp-clj)]
+                                               (reply! (mcp-bridge/wrap-bridge-envelope sanitized)))))))))
+                     (.catch (fn [err]
+                               (swap! stats-atom update :denied (fnil inc 0))
+                               (reply! (mcp-bridge/wrap-bridge-envelope
+                                        (mcp-bridge/jsonrpc-error-response
+                                         req-id -32002 (str (or (when err (.-message err)) err "confirmation-error"))))))))))))
+         mount-iframe!
+         (fn [iframe-el & [opts]]
+           (let [pol (parse-policy opts)
+                 self-origin (current-self-origin opts)
+                 win-target (or (when opts (or (:window opts) (gobj/get opts "window")))
+                                (when (exists? js/window) js/window))
+                 iframe-win (when iframe-el (gobj/get iframe-el "contentWindow"))
+                 sandbox-attr (when (and iframe-el (fn? (gobj/get iframe-el "getAttribute")))
+                                (.getAttribute iframe-el "sandbox"))
+                 sb-check (mcp-bridge/validate-sandbox-flags sandbox-attr pol)
+                 confirm-fn (when opts (or (:confirmFn opts) (gobj/get opts "confirmFn")))
+                 stats-atom (atom {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
+             (cond
+               (nil? iframe-win)
+               (clj->js {"ok" false "error" "missing-iframe-content-window"})
+
+               (not (:ok? sb-check))
+               (clj->js {"ok" false "error" (name (:error sb-check))})
+
+               (nil? win-target)
+               (clj->js {"ok" false "error" "missing-host-window"})
+
+               :else
+               (let [on-msg
+                     (fn [ev]
+                       (when (= (gobj/get ev "source") iframe-win)
+                         (let [src-origin (gobj/get ev "origin")
+                               raw-data (gobj/get ev "data")
+                               env-clj (when raw-data (js->clj raw-data :keywordize-keys false))
+                               decision (mcp-bridge/evaluate-bridge-request
+                                         {:transport :post-message
+                                          :source-origin src-origin
+                                          :self-origin self-origin
+                                          :source-matched? true
+                                          :sandboxed-null-origin? (or (:allow-sandboxed-null-origin? pol)
+                                                                      (= "null" src-origin))
+                                          :envelope env-clj
+                                          :policy pol})
+                               reply-origin (mcp-bridge/resolve-reply-target-origin src-origin self-origin)
+                               reply! (fn [msg-map]
+                                        (.postMessage iframe-win (clj->js msg-map) reply-origin))]
+                           (when (or (:ok? decision)
+                                     (and (map? env-clj)
+                                          (= mcp-bridge/mcp-bridge-channel (get env-clj "channel"))))
+                             (record-diags! stats-atom decision)
+                             (execute-decision! stats-atom decision confirm-fn reply!)))))]
+                 (.addEventListener win-target "message" on-msg)
+                 (clj->js {"ok" true
+                           "unmount" (fn [] (.removeEventListener win-target "message" on-msg))
+                           "stats" (fn [] (clj->js @stats-atom))
+                           "diagnostics" (fn [] (clj->js (:diagnostics @stats-atom)))})))))
+         start-bc!
+         (fn [& [opts]]
+           (let [pol (parse-policy opts)
+                 self-origin (current-self-origin opts)
+                 bc-factory (or (when opts (or (:broadcastChannelFactory opts) (gobj/get opts "broadcastChannelFactory")))
+                                (when (exists? js/BroadcastChannel)
+                                  (fn [ch] (js/BroadcastChannel. ch))))
+                 confirm-fn (when opts (or (:confirmFn opts) (gobj/get opts "confirmFn")))
+                 ignore-active? (boolean (when opts (or (:ignoreActiveNodeCheck opts) (gobj/get opts "ignoreActiveNodeCheck"))))
+                 stats-atom (atom {:requests 0 :allowed 0 :denied 0 :diagnostics []})]
+             (if-not (fn? bc-factory)
+               (clj->js {"ok" false "error" "broadcast-channel-unavailable"})
+               (let [bc (bc-factory mcp-bridge/mcp-bridge-channel)
+                     on-bc-msg (fn [ev]
+                                 (when (or ignore-active? (some? @active-node-atom))
+                                   (let [raw-data (gobj/get ev "data")
+                                         src-origin (or (gobj/get ev "origin") self-origin)
+                                         env-clj (when raw-data (js->clj raw-data :keywordize-keys false))
+                                         decision (mcp-bridge/evaluate-bridge-request
+                                                   {:transport :broadcast-channel
+                                                    :source-origin src-origin
+                                                    :self-origin self-origin
+                                                    :source-matched? true
+                                                    :envelope env-clj
+                                                    :policy pol})
+                                         reply! (fn [msg-map]
+                                                  (.postMessage bc (clj->js msg-map)))]
+                                     (when-not (contains? #{:ignore-notification :ignore-response} (:action decision))
+                                       (record-diags! stats-atom decision))
+                                     (execute-decision! stats-atom decision confirm-fn reply!))))]
+                 (gobj/set bc "onmessage" on-bc-msg)
+                 (clj->js {"ok" true
+                           "channel" mcp-bridge/mcp-bridge-channel
+                           "close" (fn [] (.close bc))
+                           "stats" (fn [] (clj->js @stats-atom))
+                           "diagnostics" (fn [] (clj->js (:diagnostics @stats-atom)))})))))
+         launch-app!
+         (fn [container-or-iframe opts]
+           (let [m (cond
+                     (map? opts) opts
+                     (some? opts) (js->clj opts :keywordize-keys true)
+                     :else {})
+                 self-origin (current-self-origin opts)
+                 pol (parse-policy opts)
+                 app-url (str (or (:url m) ""))
+                 url-chk (mcp-bridge/validate-app-url app-url {:self-origin self-origin
+                                                               :allowed-origins (:allowed-origins pol)})
+                 sandbox-str (str (or (:sandbox m) "allow-scripts"))
+                 sb-chk (mcp-bridge/validate-sandbox-flags sandbox-str pol)]
+             (cond
+               (not (:ok? url-chk))
+               (clj->js {"ok" false "error" (name (:error url-chk))})
+
+               (not (:ok? sb-chk))
+               (clj->js {"ok" false "error" (name (:error sb-chk))})
+
+               (nil? container-or-iframe)
+               (clj->js {"ok" false "error" "missing-app-container"})
+
+               :else
+               (let [tag (str/upper-case (str (or (gobj/get container-or-iframe "tagName") "")))
+                     iframe (if (= "IFRAME" tag)
+                              container-or-iframe
+                              (let [el (.createElement js/document "iframe")]
+                                (.appendChild container-or-iframe el)
+                                el))]
+                 (.setAttribute iframe "sandbox" sandbox-str)
+                 (let [mounted (mount-iframe! iframe opts)]
+                   (if-not (boolean (gobj/get mounted "ok"))
+                     mounted
+                     (do
+                       (.setAttribute iframe "src" (:url url-chk))
+                       (clj->js {"ok" true
+                                 "url" (:url url-chk)
+                                 "sandbox" sandbox-str
+                                 "iframe" iframe
+                                 "unmount" (gobj/get mounted "unmount")
+                                 "stats" (gobj/get mounted "stats")
+                                 "diagnostics" (gobj/get mounted "diagnostics")}))))))))]
+     #js {"channel" mcp-bridge/mcp-bridge-channel
+          "mountIframe" mount-iframe!
+          "startBroadcastChannel" start-bc!
+          "launchApp" launch-app!
+          "validateAppUrl" (fn [u & [opts]]
+                             (let [pol (parse-policy opts)
+                                   r (mcp-bridge/validate-app-url u {:self-origin (current-self-origin opts)
+                                                                     :allowed-origins (:allowed-origins pol)})]
+                               (clj->js {"ok" (boolean (:ok? r))
+                                         "url" (:url r)
+                                         "error" (when (:error r) (name (:error r)))})))
+          "allowedTools" (fn [& [opts]]
+                           (clj->js (mcp-bridge/filter-manifest-tools (parse-policy opts))))})))
+
+(def browser-mcp-bridge-api
+  "Browser MCP App Bridge instance shared by BitechoLightNode.mcpBridge and BitechoBrowser.mcpBridge."
+  (build-browser-mcp-app-bridge light-node-mcp-api))
+
+(defonce
+  ^{:doc "Singleton default read-only BroadcastChannel(\"bitecho-mcp-v1\") bridge controller."}
+  default-broadcast-channel-bridge-atom
+  (atom nil))
+
+(defn ensure-default-broadcast-channel-bridge!
+  "Starts singleton read-only `BroadcastChannel(\"bitecho-mcp-v1\")` bridge when running in a Browser context."
+  []
+  (when (and (exists? js/BroadcastChannel) (nil? @default-broadcast-channel-bridge-atom))
+    (let [ctrl ((gobj/get browser-mcp-bridge-api "startBroadcastChannel") #js {"mutationPolicy" "deny"})]
+      (when (boolean (gobj/get ctrl "ok"))
+        (reset! default-broadcast-channel-bridge-atom ctrl)
+        ctrl))))
+
 (gobj/set light-node-api "mcp" light-node-mcp-api)
+(gobj/set light-node-api "mcpBridge" browser-mcp-bridge-api)
 (gobj/set api "lightNode" light-node-api)
 (gobj/set api "mcp" light-node-mcp-api)
+(gobj/set api "mcpBridge" browser-mcp-bridge-api)
 (gobj/set api "exec" exec-light-node-verb)
 (gobj/set api "cli" exec-light-node-cli)
 (gobj/set api "verbs" (fn [] (js/Promise.resolve (clj->js browser-cli/browser-cli-verb-inventory))))
@@ -5674,7 +6098,10 @@
   (gobj/set js/window "BitechoBrowser" api)
   (gobj/set js/window "BitechoLightNode" light-node-api))
 
-;; Wire document visibilitychange listener
+;; Wire default BroadcastChannel bridge & document visibilitychange listener
+(when (and (exists? js/window) (exists? js/BroadcastChannel))
+  (ensure-default-broadcast-channel-bridge!))
+
 (when (and (exists? js/document) (some? (.-addEventListener js/document)))
   (.addEventListener js/document "visibilitychange"
                      (fn [_]

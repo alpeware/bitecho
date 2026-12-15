@@ -77,6 +77,7 @@
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
+            [bitecho.mcp-bridge-test]
             [bitecho.memento-golden-vectors-test]
             [bitecho.murmur.core-test]
             [bitecho.node18-webcrypto-and-daemon-execargv-test]
@@ -217,6 +218,7 @@
              'bitecho.v02322-hotfix-test
              'bitecho.node18-webcrypto-and-daemon-execargv-test
              'bitecho.capability-publish-and-cross-subnet-query-test
-             'bitecho.tracker-dashboard-test))
+             'bitecho.tracker-dashboard-test
+             'bitecho.mcp-bridge-test))
 
 (set! *main-cli-fn* -main)

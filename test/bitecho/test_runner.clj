@@ -141,6 +141,7 @@
             [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.matrix-v3-15-anchor-cold-blob-hydration-test]
             [bitecho.matrix-v3-21-portability-and-ctl-drain-test]
+            [bitecho.mcp-bridge-test]
             [bitecho.memento-golden-vectors-test]
             [bitecho.memento-lumen-wakeup-sim-test]
             [bitecho.murmur.core-test]
