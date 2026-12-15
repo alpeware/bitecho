@@ -803,6 +803,37 @@
   (when (and (string? s) (not (str/blank? s)))
     (str/lower-case (str/trim s))))
 
+(defn- path-acl-pattern-matches?
+  [pattern path]
+  (let [pat (str (or pattern ""))
+        p (str (or path ""))]
+    (cond
+      (= pat "*") true
+      (str/ends-with? pat "/*")
+      (let [prefix (subs pat 0 (dec (count pat)))]
+        (str/starts-with? p prefix))
+      (str/ends-with? pat "*")
+      (let [prefix (subs pat 0 (dec (count pat)))]
+        (str/starts-with? p prefix))
+      :else (= pat p))))
+
+(defn extract-quorum-signers-for-pointer
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A): Purely extracts the ACL-verified signer set
+   from `policy`'s `:subnet/path-acl` matching `(:pointer/path pointer)`.
+   Returns a set of normalized lowercase signer strings (or `#{}` when no matching ACL
+   rule supplies `:signers`). Never reads unverified proof-claimed signers."
+  [policy pointer]
+  (let [path (when (map? pointer) (:pointer/path pointer))
+        rules (when (map? policy) (:subnet/path-acl policy))]
+    (if-not (and (string? path) (not (str/blank? path)) (sequential? rules))
+      #{}
+      (if-let [rule (first (filter #(path-acl-pattern-matches? (:pattern %) path) rules))]
+        (let [principal (:principal rule)
+              signers (or (:signers principal)
+                          (when-let [pk (:pubkey principal)] [pk]))]
+          (into #{} (keep norm-identity-str) signers))
+        #{}))))
+
 (defn pointer-sender-authorized?
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A): Pure fail-closed check verifying that
    the cryptographically verified outer envelope `verified-sender` is authorized to

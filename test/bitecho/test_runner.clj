@@ -5,6 +5,7 @@
             [bitecho.batch2-matrix-v2-fixes-test]
             [bitecho.batch3-faucet-spend-dac-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr1-test]
+            [bitecho.bip-unified-storage-rpc-phase2-pr2-test]
             [bitecho.bip016-shaped-sim-test]
             [bitecho.bip040-wave-a-test]
             [bitecho.bip040-wave-b-test]

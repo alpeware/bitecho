@@ -3280,13 +3280,27 @@
 (defonce ^:private default-voucher-ledger-atom
   (atom (transport-rpc/init-voucher-ledger-state)))
 
+(defonce ^:private default-storage-metering-atom
+  (atom (transport-rpc/init-storage-metering-state)))
+
+(defn- apply-storage-rpc-metering!
+  "Applies pure `transport-rpc/reduce-storage-rpc-metering` against `meter-atom`
+   (default `:metering-mode :shadow`, zero voucher secrets logged)."
+  [meter-atom ev policy]
+  (let [res-box (volatile! nil)]
+    (swap! meter-atom
+           (fn [st]
+             (let [[st' r] (transport-rpc/reduce-storage-rpc-metering st ev policy)]
+               (vreset! res-box r)
+               st')))
+    @res-box))
+
 (defn- build-full-node-rpc-ctx
-  "BIP-039 Wave C/D (H1/H2/L3) + BIP-038 Gate 4 (Axiom H1): Unified 13-op RPC handler
-   context shared identically between HTTP `POST /relay/v1/send` (`:http`) and
-   UDP/DataChannel wire listeners (`:wire`).
-   Populates `:current-epoch`, `:trusted-dac-anchors`, `:revoked-dacs`, and
-   `:voucher-ledger-atom` so cryptographic Spend-DAC verification and server-side
-   spend/nullifier tracking cannot be bypassed live."
+  "BIP-039 Wave C/D (H1/H2/L3) + BIP-038 Gate 4 (Axiom H1) + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 2:
+   Unified RPC handler context shared identically between HTTP `POST /relay/v1/send` (`:http`)
+   and UDP/DataChannel wire listeners (`:wire`).
+   Populates `:current-epoch`, `:trusted-dac-anchors`, `:revoked-dacs`, `:voucher-ledger-atom`,
+   and `:storage-metering-atom` so Spend-DAC verification and storage metering cannot be bypassed."
   [rt relay-atom state-atom]
   (let [now-ms (.now js/Date)
         inst (when-let [sa (or (:subnet-atom rt) state-atom)] @sa)
@@ -3297,7 +3311,11 @@
                     (:trusted-dac-anchors inst))
         revoked (or (get-in inst [:data :revoked-dacs])
                     (:revoked-dacs inst)
-                    #{})]
+                    #{})
+        meter-atom (or (:storage-metering-atom rt) default-storage-metering-atom)
+        meter-policy (merge {:metering-mode :shadow}
+                            (when (map? (get-in rt [:config :storage-metering-policy]))
+                              (get-in rt [:config :storage-metering-policy])))]
     {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
      :current-epoch cur-ep
      :trusted-dac-anchors anchors
@@ -3321,7 +3339,7 @@
           {:ok? true :data payload}))
 
       :blob-get-chunk
-      (fn [{:keys [cid offset length]}]
+      (fn [{:keys [cid offset length subnet]} auth-ctx]
         (let [req-cid (str cid)
               off (long (or offset 0))
               len (long (or length 0))
@@ -3338,35 +3356,105 @@
             {:ok? false :error :not-found}
             (let [total (alength bytes-u8)
                   end (min total (+ off len))
-                  slice (if (< off total) (.subarray bytes-u8 off end) (js/Uint8Array. 0))]
-              {:ok? true
-               :data {:cid req-cid
-                      :offset off
-                      :length (alength slice)
-                      :total_bytes total
-                      :eof (>= end total)
-                      :bytes_hex (fressian/bytes->hex slice)}}))))
+                  slice (if (< off total) (.subarray bytes-u8 off end) (js/Uint8Array. 0))
+                  mres (apply-storage-rpc-metering!
+                        meter-atom
+                        {:op :blob-get-chunk
+                         :sender (or (:sender auth-ctx) "anon")
+                         :cid req-cid
+                         :bytes-count (alength slice)
+                         :subnet (or subnet sid-default)
+                         :public-web-allowlisted? (contains? (or (get-in rt [:config :public-blob-cids]) #{})
+                                                             (str/lower-case req-cid))
+                         :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
+                        meter-policy)]
+              (if-not (:ok? mres)
+                {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
+                {:ok? true
+                 :data {:cid req-cid
+                        :offset off
+                        :length (alength slice)
+                        :total_bytes total
+                        :eof (>= end total)
+                        :bytes slice
+                        :bytes_hex (fressian/bytes->hex slice)}})))))
 
       :blob-put
-      (fn [{:keys [bytes-hex bytes_hex text media-type media_type sender]}]
+      (fn [{:keys [bytes bytes-hex bytes_hex text media-type media_type subnet]} auth-ctx]
         (let [raw-bytes (cond
+                          (fressian/bytes? bytes) bytes
                           (string? (or bytes-hex bytes_hex)) (fressian/hex->bytes (or bytes-hex bytes_hex))
                           (string? text) (buf->u8 (.from js/Buffer text "utf8"))
-                          :else nil)]
-          (if-not raw-bytes
+                          :else nil)
+              verified-sender (:sender auth-ctx)]
+          (cond
+            (not raw-bytes)
             {:ok? false :error :missing-blob-bytes}
+
+            (or (not (string? verified-sender)) (str/blank? verified-sender))
+            {:ok? false :error :rpc-unverified-sender}
+
+            :else
             (let [blob (data/make-blob raw-bytes (or media-type media_type "application/octet-stream"))
-                  sub-res (submit-subnet-event! rt {:type :put-blob
-                                                    :blob blob
-                                                    :sender (or sender (:pubkey rt) "rpc-blob-put")
-                                                    :now-ms now-ms})]
-              (if (:applied? sub-res)
-                {:ok? true
-                 :data {:cid (:blob/cid blob)
-                        :size_bytes (alength raw-bytes)
-                        :persisted true}}
-                {:ok? false
-                 :error (or (:error sub-res) :blob-put-rejected)})))))
+                  mres (apply-storage-rpc-metering!
+                        meter-atom
+                        {:op :blob-put
+                         :sender verified-sender
+                         :cid (:blob/cid blob)
+                         :bytes-count (alength raw-bytes)
+                         :subnet (or subnet sid-default)
+                         :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
+                        meter-policy)]
+              (if-not (:ok? mres)
+                {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
+                (let [sub-res (submit-subnet-event! rt {:type :put-blob
+                                                        :blob blob
+                                                        :sender verified-sender
+                                                        :now-ms now-ms})]
+                  (if (:applied? sub-res)
+                    {:ok? true
+                     :data {:cid (:blob/cid blob)
+                            :size_bytes (alength raw-bytes)
+                            :persisted true}}
+                    {:ok? false
+                     :error (or (:error sub-res) :blob-put-rejected)})))))))
+
+      :blob-put-chunk
+      (fn [{:keys [cid bytes media-type media_type subnet]} auth-ctx]
+        (let [norm-cid (when (string? cid) (str/lower-case cid))
+              verified-sender (:sender auth-ctx)]
+          (cond
+            (not (and (fressian/bytes? bytes) norm-cid))
+            {:ok? false :error :invalid-chunk-bytes}
+
+            (or (not (string? verified-sender)) (str/blank? verified-sender))
+            {:ok? false :error :rpc-unverified-sender}
+
+            :else
+            (let [sz (alength bytes)
+                  mres (apply-storage-rpc-metering!
+                        meter-atom
+                        {:op :blob-put-chunk
+                         :sender verified-sender
+                         :cid norm-cid
+                         :bytes-count sz
+                         :subnet (or subnet sid-default)
+                         :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
+                        meter-policy)]
+              (if-not (:ok? mres)
+                {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
+                (let [blob (data/make-blob bytes (or media-type media_type "application/octet-stream"))
+                      sub-res (submit-subnet-event! rt {:type :put-blob
+                                                        :blob blob
+                                                        :sender verified-sender
+                                                        :now-ms now-ms})]
+                  (if (:applied? sub-res)
+                    {:ok? true
+                     :data {:cid norm-cid
+                            :stored? true
+                            :bytes_received sz}}
+                    {:ok? false
+                     :error (or (:error sub-res) :blob-put-rejected)})))))))
 
       :pointer-get
       (fn [{:keys [subnet-id subnet_id path]}]
@@ -3390,18 +3478,39 @@
           {:ok? true :data {:subnet_id sid :pointers matched}}))
 
       :pointer-put
-      (fn [{:keys [subnet-id subnet_id path pointer sender]}]
-        (let [sid (or subnet-id subnet_id sid-default)]
-          (if-not (and (string? path) (map? pointer))
+      (fn [{:keys [subnet-id subnet_id path pointer]} auth-ctx]
+        (let [sid (or subnet-id subnet_id (:pointer/subnet pointer) sid-default)
+              verified-sender (:sender auth-ctx)]
+          (cond
+            (not (map? pointer))
             {:ok? false :error :invalid-pointer-put}
+
+            (or (not (string? verified-sender)) (str/blank? verified-sender))
+            {:ok? false :error :rpc-unverified-sender}
+
+            :else
             (let [norm-ptr (core-infra/normalize-artifact-pointer pointer)
-                  sub-res (submit-subnet-event! rt {:type :publish-pointer
-                                                    :pointer norm-ptr
-                                                    :sender (or sender (:pointer/authority norm-ptr) (:pubkey rt) "rpc-pointer-put")
-                                                    :now-ms now-ms})]
-              (if (:applied? sub-res)
-                {:ok? true :data {:subnet_id sid :path path :persisted true}}
-                {:ok? false :error (or (:error sub-res) :pointer-put-rejected)})))))
+                  quorum-signers (transport-rpc/extract-quorum-signers-for-pointer (:policy inst) norm-ptr)]
+              (if-not (transport-rpc/pointer-sender-authorized? norm-ptr verified-sender {:quorum-signers quorum-signers})
+                {:ok? false :error :unauthorized-pointer-sender}
+                (let [mres (apply-storage-rpc-metering!
+                            meter-atom
+                            {:op :pointer-put
+                             :sender verified-sender
+                             :cid (str sid "/" (or path (:pointer/path norm-ptr) "") "@" (or (:pointer/seq norm-ptr) 0))
+                             :bytes-count 0
+                             :subnet sid
+                             :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
+                            meter-policy)]
+                  (if-not (:ok? mres)
+                    {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
+                    (let [sub-res (submit-subnet-event! rt {:type :publish-pointer
+                                                            :pointer norm-ptr
+                                                            :sender verified-sender
+                                                            :now-ms now-ms})]
+                      (if (:applied? sub-res)
+                        {:ok? true :data {:subnet_id sid :path (or path (:pointer/path norm-ptr)) :persisted true}}
+                        {:ok? false :error (or (:error sub-res) :pointer-put-rejected)})))))))))
 
       :directory-lookup
       (fn [{:keys [name domain nickname]}]
@@ -5568,7 +5677,9 @@
                                                     :node_id (name (or (:node-id effective-rt) (:node-id ctx) :ns3))}))))))
 
                                           :else
-                                          (let [rpc-ctx (build-full-node-rpc-ctx effective-rt effective-relay state-atom)
+                                          (let [rpc-ctx (-> (build-full-node-rpc-ctx effective-rt effective-relay state-atom)
+                                                            (assoc :verified-sender sender
+                                                                   :require-verified-sender? true))
                                                 rpc-res (transport-rpc/dispatch-rpc-request :wire unwrapped rpc-ctx)]
                                             (send-rpc-res! rpc-res))))
 
