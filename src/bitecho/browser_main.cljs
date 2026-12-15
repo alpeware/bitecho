@@ -27,6 +27,7 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.net.relay-pool :as relay-pool]
             [bitecho.shell.browser :as browser]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -4683,9 +4684,35 @@
                                           "peersTargeted" (+ mesh-peers p2p-peers)
                                           "error" (when-not cmd-ok? (get resp "error"))}))))))))))
 
+(defn browser-http-rpc-sender!
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Browser `js/fetch` sender for signed binary
+   Fressian storage RPC envelopes to `POST /relay/v1/send`, decoding via shared
+   `ln-shared/decode-http-rpc-response`."
+  [relay-endpoint wire-bytes _rpc-req on-done]
+  (if-not (exists? js/fetch)
+    (on-done (ln-shared/decode-http-rpc-response {:error "global-fetch-unavailable"}))
+    (-> (js/fetch relay-endpoint
+                  #js {"method" "POST"
+                       "headers" #js {"Content-Type" "application/octet-stream"}
+                       "body" wire-bytes})
+        (.then (fn [resp]
+                 (let [st (when resp (.-status resp))]
+                   (-> (.text resp)
+                       (.then (fn [txt]
+                                (let [body-map (when (and (string? txt) (not (str/blank? txt)))
+                                                 (try (js->clj (js/JSON.parse txt)) (catch :default _ nil)))]
+                                  (on-done (ln-shared/decode-http-rpc-response {:status st :body-map body-map})))))
+                       (.catch (fn [err]
+                                 (on-done (ln-shared/decode-http-rpc-response {:status st :error (str err)}))))))))
+        (.catch (fn [err]
+                  (on-done (ln-shared/decode-http-rpc-response {:error (str err)})))))))
+
 (defn get-artifact-v1
-  "D40.4 v1.0.0: Fetches an artifact by `{ cid }` or `{ subnet, path }` (plus optional `{ baseUrl }`),
-   verifies SHA-256 == `cid` fail-closed with counted `:diagnose` on mismatch, and returns
+  "D40.4 v1.0.0 + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Fetches an artifact by `{ cid }`
+   or `{ subnet, path }` (plus optional `{ baseUrl }`), preferring signed `:blob-get-chunk`
+   storage RPC when an unlocked browser identity is available (falling back transparently
+   to public-web `GET /artifact/v1/blob/<cid>`), verifies SHA-256 == `cid` fail-closed
+   with counted `:diagnose` on mismatch, and returns
    `Promise<{ ok, cid, bytes: Uint8Array, contentType, error }>`."
   [opts]
   (let [opts-clj (js-params->clj-map opts)
@@ -4720,6 +4747,24 @@
        (fn [resolve _reject]
          (let [urls (:urls plan)
                expected-cid (:cid plan)
+               node-snap (when na @na)
+               id-map (or (:storage-rpc-identity opts-clj)
+                          (:identity node-snap))
+               rpc-pk (or (:pubkey-hex id-map) (:pubkey id-map))
+               rpc-sk (:privkey-bytes id-map)
+               rpc-base (or (:relay-url opts-clj)
+                            (get opts-clj "relayUrl")
+                            (:base-url opts-clj)
+                            (get opts-clj "baseUrl")
+                            (:relay-url node-snap)
+                            (when-let [u (first urls)]
+                              (second (re-matches #"^(https?://[^/]+).*$" (str u)))))
+               prefer-rpc? (and (not= false (:prefer-storage-rpc? opts-clj))
+                                (not= false (get opts-clj "preferStorageRpc"))
+                                (string? expected-cid) (not (str/blank? expected-cid))
+                                (string? rpc-pk) (not (str/blank? rpc-pk))
+                                (some? rpc-sk)
+                                (string? rpc-base) (not (str/blank? rpc-base)))
                try-url!
                (fn try-url! [idx last-err]
                  (if (>= idx (count urls))
@@ -4769,7 +4814,28 @@
                                                                        "error" (:error vres)})))))))))))
                          (.catch (fn [err]
                                    (try-url! (inc idx) (str (or (when err (.-message err)) err "fetch-error")))))))))]
-           (try-url! 0 nil)))))))
+           (if prefer-rpc?
+             (ln-shared/storage-rpc-get-blob!
+              nil
+              {:cid expected-cid :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))}
+              {:pubkey-hex rpc-pk
+               :privkey-bytes rpc-sk
+               :relay-url rpc-base
+               :relay-only? true
+               :wire-available? false}
+              {:send-http-rpc! browser-http-rpc-sender!
+               :emit-diagnose! (fn [diag]
+                                 (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}
+              (fn [rpc-res]
+                (if (:ok? rpc-res)
+                  (resolve #js {"ok" true
+                                "cid" (:cid rpc-res)
+                                "bytes" (:bytes rpc-res)
+                                "contentType" "application/octet-stream"
+                                "transport" (name (or (:transport rpc-res) :http))
+                                "error" nil})
+                  (try-url! 0 (name (or (:error rpc-res) :storage-rpc-failed))))))
+             (try-url! 0 nil))))))))
 
 (defn list-pending-offers-v11
   "BIP-017a v1.1.0: Returns a Promise resolving to `{ ok: true, pendingOffers: [...] }`."

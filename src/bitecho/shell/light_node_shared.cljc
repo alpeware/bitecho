@@ -6,6 +6,7 @@
    behind explicit `io` adapter maps and introducing zero new atoms."
   (:require [bitecho.cache.core :as cache]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
@@ -1791,6 +1792,69 @@
   #?(:clj (alength ^bytes raw-bytes)
      :cljs (.-length raw-bytes)))
 
+(defn- concat-byte-chunks
+  [chunks]
+  #?(:clj (let [total (reduce + 0 (map #(alength ^bytes %) chunks))
+                out (byte-array total)]
+            (loop [rem chunks off 0]
+              (if-let [^bytes c (first rem)]
+                (let [len (alength c)]
+                  (System/arraycopy c 0 out off len)
+                  (recur (rest rem) (+ off len)))
+                out)))
+     :cljs (let [total (reduce + 0 (map #(.-length %) chunks))
+                 out (js/Uint8Array. total)]
+             (loop [rem chunks off 0]
+               (if-let [c (first rem)]
+                 (do
+                   (.set out c off)
+                   (recur (rest rem) (+ off (.-length c))))
+                 out)))))
+
+(defn storage-rpc-relay-endpoint
+  "Normalizes any relay/http base URL (with or without `/relay/v1` or trailing slashes)
+   to canonical `<base>/relay/v1/send`, returning nil if blank."
+  [http-url]
+  (when (and (string? http-url) (not (str/blank? http-url)))
+    (when-let [base (relay/normalize-relay-base-url http-url)]
+      (str base "/relay/v1/send"))))
+
+(defn decode-http-rpc-response
+  "Pure cross-platform decoder for `POST /relay/v1/send` JSON responses carrying
+   binary Fressian `rpc_res_hex` or JSON `:rpc-res` fields. Fails closed on
+   transport errors, non-2xx HTTP status, corrupt hex/Fressian, or invalid `:rpc-res`."
+  [{:keys [status body-map error]}]
+  (cond
+    error
+    {:ok? false :error :http-rpc-transport-error :detail error}
+
+    (and (number? status) (not (<= 200 status 299)))
+    {:ok? false :error :http-rpc-non-2xx :status status}
+
+    (not (map? body-map))
+    {:ok? false :error :invalid-http-rpc-json}
+
+    :else
+    (let [res-hex (or (get body-map "rpc_res_hex") (:rpc_res_hex body-map))
+          decoded (when (and (string? res-hex) (not (str/blank? res-hex)))
+                    (try
+                      (when-let [raw-bytes (fressian/hex->bytes res-hex)]
+                        (fressian/decode-wire raw-bytes))
+                      (catch #?(:clj Throwable :cljs :default) _
+                        nil)))]
+      (cond
+        (and (map? decoded) (:ok? (rpc/validate-rpc-res decoded)))
+        {:ok? true :rpc-res decoded}
+
+        (some? res-hex)
+        {:ok? false :error :invalid-http-rpc-fressian}
+
+        :else
+        (let [norm (rpc/json-map->rpc-res body-map)]
+          (if (:ok? norm)
+            {:ok? true :rpc-res (:res norm)}
+            {:ok? false :error :invalid-http-rpc-res}))))))
+
 (defn split-bytes-into-rpc-chunks
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3: Purely slices `raw-bytes` into stateless
    content-addressed chunks each `<= rpc/max-blob-chunk-bytes` (192 KiB / 196,608 B).
@@ -1861,8 +1925,7 @@
         (on-done {:ok? false :error (:error built) :diagnose (:diagnose built)}))
       (let [wire-bytes (:wire-bytes built)
             http-url (or (:http-url opts) (:relay-url opts))
-            relay-endpoint (when (and (string? http-url) (not (str/blank? http-url)))
-                             (str (str/replace http-url #"/+$" "") "/relay/v1/send"))
+            relay-endpoint (storage-rpc-relay-endpoint http-url)
             wire-available? (boolean (and (fn? (:send-wire-rpc! io))
                                           (if (contains? opts :wire-available?)
                                             (:wire-available? opts)
@@ -1978,6 +2041,168 @@
                                 subnet (assoc :subnet-id subnet))
                               voucher)]
     (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+
+(defn storage-rpc-put-artifact!
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Orchestrates signed `:blob-put-chunk` (for
+   blobs `<= 192 KiB`) followed by `:pointer-put` (when `:pointer` is present) over
+   wire-first storage RPC with transparent `/relay/v1/send` fallback.
+   Blobs `> 192 KiB` fail closed with `:chunk-length-exceeds-mtu`, counted diagnostic,
+   and `:fallback-required? true` so callers can chunk or fall back explicitly."
+  [state-atom {:keys [blob pointer subnet voucher]} opts io on-done]
+  (let [emit-diag! (:emit-diagnose! io)
+        record-diag! (fn [diag]
+                       (when diag
+                         (when (atom-instance? state-atom)
+                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
+                         (when (fn? emit-diag!) (emit-diag! diag))))
+        raw-bytes (when (map? blob) (:blob/bytes blob))
+        cid (when (map? blob) (or (:blob/cid blob) (when raw-bytes (crypto/sha256-hex raw-bytes))))
+        media-type (when (map? blob) (or (:blob/media-type blob) "application/octet-stream"))
+        ptr-subnet (or subnet (:pointer/subnet pointer))
+        ptr-path (:pointer/path pointer)
+        put-pointer! (fn [blob-res]
+                       (if pointer
+                         (storage-rpc-pointer-put!
+                          state-atom
+                          {:pointer pointer
+                           :subnet ptr-subnet
+                           :path ptr-path
+                           :voucher voucher}
+                          opts
+                          io
+                          (fn [ptr-res]
+                            (if (:ok? ptr-res)
+                              (on-done {:ok? true
+                                        :transport (:transport ptr-res)
+                                        :blob-res blob-res
+                                        :pointer-res ptr-res})
+                              (on-done (assoc ptr-res :stage :pointer-put)))))
+                         (on-done {:ok? true
+                                   :transport (:transport blob-res)
+                                   :blob-res blob-res})))]
+    (cond
+      (and blob raw-bytes (> (byte-len raw-bytes) rpc/max-blob-chunk-bytes))
+      (let [diag {:effect :diagnose
+                  :type :diagnose
+                  :reason :chunk-length-exceeds-mtu
+                  :op :blob-put-chunk
+                  :size-bytes (byte-len raw-bytes)
+                  :max-bytes rpc/max-blob-chunk-bytes}]
+        (record-diag! diag)
+        (on-done {:ok? false
+                  :error :chunk-length-exceeds-mtu
+                  :fallback-required? true
+                  :diagnose diag}))
+
+      (and blob raw-bytes)
+      (storage-rpc-put-chunk!
+       state-atom
+       {:cid cid
+        :bytes raw-bytes
+        :media-type media-type
+        :subnet ptr-subnet
+        :voucher voucher}
+       opts
+       io
+       (fn [blob-res]
+         (if (:ok? blob-res)
+           (put-pointer! blob-res)
+           (on-done (assoc blob-res :stage :blob-put-chunk)))))
+
+      :else
+      (put-pointer! nil))))
+
+(defn storage-rpc-get-blob!
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Fetches a content-addressed blob of any size
+   via `<= 192 KiB` `:blob-get-chunk` RPC slices (wire-first, `/relay/v1/send` fallback),
+   reassembles the bytes, and verifies `SHA-256(bytes) == lowercase(cid)` fail-closed
+   (Rule 5)."
+  [state-atom {:keys [cid subnet voucher max-slices]} opts io on-done]
+  (let [emit-diag! (:emit-diagnose! io)
+        record-diag! (fn [diag]
+                       (when diag
+                         (when (atom-instance? state-atom)
+                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
+                         (when (fn? emit-diag!) (emit-diag! diag))))
+        expected-cid (when (string? cid) (str/lower-case (str/trim cid)))
+        slice-limit (long (or max-slices 512))]
+    (if (or (nil? expected-cid) (str/blank? expected-cid))
+      (on-done {:ok? false :error :invalid-cid})
+      (letfn [(fetch-next! [offset chunks slices-seen last-transport]
+                (if (>= slices-seen slice-limit)
+                  (let [diag {:effect :diagnose
+                              :type :diagnose
+                              :reason :blob-slice-limit-exceeded
+                              :cid expected-cid
+                              :slices slices-seen}]
+                    (record-diag! diag)
+                    (on-done {:ok? false :error :blob-slice-limit-exceeded :diagnose diag}))
+                  (storage-rpc-blob-get-chunk!
+                   state-atom
+                   {:cid expected-cid
+                    :offset offset
+                    :length rpc/max-blob-chunk-bytes
+                    :subnet subnet
+                    :voucher voucher}
+                   opts
+                   io
+                   (fn [res]
+                     (if-not (:ok? res)
+                       (on-done res)
+                       (let [data (:data res)
+                             chunk-bytes (:bytes data)
+                             chunk-len (if chunk-bytes (byte-len chunk-bytes) 0)
+                             total-bytes (long (or (:total-bytes data)
+                                                   (+ offset chunk-len)))
+                             next-offset (+ offset chunk-len)
+                             next-chunks (if (pos? chunk-len) (conj chunks chunk-bytes) chunks)
+                             transport (or (:transport res) last-transport)]
+                         (cond
+                           (> chunk-len rpc/max-blob-chunk-bytes)
+                           (let [diag {:effect :diagnose
+                                       :type :diagnose
+                                       :reason :blob-slice-exceeds-mtu
+                                       :cid expected-cid
+                                       :offset offset
+                                       :slice-bytes chunk-len
+                                       :max-bytes rpc/max-blob-chunk-bytes}]
+                             (record-diag! diag)
+                             (on-done {:ok? false :error :blob-slice-exceeds-mtu :diagnose diag}))
+
+                           (and (< next-offset total-bytes) (zero? chunk-len))
+                           (let [diag {:effect :diagnose
+                                       :type :diagnose
+                                       :reason :blob-slice-stalled
+                                       :cid expected-cid
+                                       :offset offset
+                                       :total-bytes total-bytes}]
+                             (record-diag! diag)
+                             (on-done {:ok? false :error :blob-slice-stalled :diagnose diag}))
+
+                           (< next-offset total-bytes)
+                           (fetch-next! next-offset next-chunks (inc slices-seen) transport)
+
+                           :else
+                           (let [assembled (concat-byte-chunks next-chunks)
+                                 actual-cid (crypto/sha256-hex assembled)]
+                             (if (= actual-cid expected-cid)
+                               (on-done {:ok? true
+                                         :cid expected-cid
+                                         :bytes assembled
+                                         :size-bytes (byte-len assembled)
+                                         :transport transport})
+                               (let [diag {:effect :diagnose
+                                           :type :diagnose
+                                           :reason :blob-cid-mismatch
+                                           :expected-cid expected-cid
+                                           :actual-cid actual-cid}]
+                                 (record-diag! diag)
+                                 (on-done {:ok? false
+                                           :error :blob-cid-mismatch
+                                           :expected-cid expected-cid
+                                           :actual-cid actual-cid
+                                           :diagnose diag})))))))))))]
+        (fetch-next! 0 [] 0 nil)))))
 
 (defn connect-validators!
   "Shared cross-platform CPS-capable validator failover dialer."
