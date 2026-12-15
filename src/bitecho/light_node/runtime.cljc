@@ -282,6 +282,18 @@
                  (conj (str/trim (str explicit))))]
     (vec (sort merged))))
 
+(defn build-node-spawn-args
+  "Pure helper constructing Node.js child-process argv (`[...exec-argv script ...subcommand-args]`),
+   forwarding non-blank `process.execArgv` flags (e.g. `--expose-gc`, `--experimental-global-webcrypto`)
+   ahead of `script` so `--daemon` and auto-update spawns inherit runtime flags."
+  [exec-argv script subcommand-args]
+  (let [flags (into []
+                    (comp (remove nil?)
+                          (map str)
+                          (remove str/blank?))
+                    exec-argv)]
+    (into (conj flags (str script)) (or subcommand-args []))))
+
 ;; =============================================================================
 ;; 3. P2P Candidate Filtering, mDNS Query Planning & Envelope Routing (`dial-p2p-peer!` + `route-net-envelope!`)
 ;; =============================================================================

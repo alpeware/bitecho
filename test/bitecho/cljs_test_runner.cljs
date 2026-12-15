@@ -73,6 +73,7 @@
             [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.memento-golden-vectors-test]
             [bitecho.murmur.core-test]
+            [bitecho.node18-webcrypto-and-daemon-execargv-test]
             [bitecho.rendezvous.core-test]
             [bitecho.shell.browser-test]
             [bitecho.state-machine-portability-test]
@@ -201,6 +202,7 @@
              'bitecho.d84-broadcast-burn-enforcement-test
              'bitecho.economy.bootstrap-sunset-test
              'bitecho.ultra-pilot-p1-cli-onboarding-test
-             'bitecho.v02322-hotfix-test))
+             'bitecho.v02322-hotfix-test
+             'bitecho.node18-webcrypto-and-daemon-execargv-test))
 
 (set! *main-cli-fn* -main)

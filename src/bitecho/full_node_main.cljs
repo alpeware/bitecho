@@ -46,6 +46,7 @@
             [bitecho.index.datalog :as read-index]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.core :as light-core]
+            [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
             [bitecho.shell.mesh-shared :as mesh-shared]
@@ -73,6 +74,7 @@
 (def ^:private node-net (js/require "node:net"))
 (def ^:private node-dgram (js/require "node:dgram"))
 (def ^:private node-crypto (js/require "node:crypto"))
+(crypto/ensure-node-webcrypto-global!)
 (def ^:private node-zlib (js/require "node:zlib"))
 
 (def full-node-version
@@ -6409,7 +6411,10 @@
                                      (.then (fn [_]
                                               (.execFile node-child-process
                                                          (.-execPath js/process)
-                                                         #js [tmp-p "--self-test"]
+                                                         (clj->js (light-rt/build-node-spawn-args
+                                                                   (array-seq (.-execArgv js/process))
+                                                                   tmp-p
+                                                                   ["--self-test"]))
                                                          #js {:timeout 15000}
                                                          (fn [err stdout _stderr]
                                                            (let [ok? (and (nil? err)

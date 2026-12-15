@@ -53,6 +53,7 @@
 (def ^:private node-tls (js/require "node:tls"))
 (def ^:private node-readline (js/require "node:readline"))
 (def ^:private node-crypto (js/require "node:crypto"))
+(crypto/ensure-node-webcrypto-global!)
 (def ^:private node-dgram (js/require "node:dgram"))
 (def ^:private node-child-process (js/require "node:child_process"))
 (def ^:private node-v8 (try (js/require "node:v8") (catch :default _ nil)))
@@ -6258,7 +6259,10 @@
                                      (.then (fn [_]
                                               (.execFile node-child-process
                                                          (.-execPath js/process)
-                                                         #js [tmp-p "--help"]
+                                                         (clj->js (light-rt/build-node-spawn-args
+                                                                   (array-seq (.-execArgv js/process))
+                                                                   tmp-p
+                                                                   ["--help"]))
                                                          #js {:timeout 10000}
                                                          (fn [err _stdout _stderr]
                                                            (if err
@@ -7092,7 +7096,10 @@
                           out-fd (.openSync node-fs lf "a")
                           script (aget (.-argv js/process) 1)
                           child (.spawn node-child-process (.-execPath js/process)
-                                        (clj->js (into [script "light-node"] serve-args))
+                                        (clj->js (light-rt/build-node-spawn-args
+                                                  (array-seq (.-execArgv js/process))
+                                                  script
+                                                  (into ["light-node"] serve-args)))
                                         #js {:detached true :stdio #js ["ignore" out-fd out-fd]})
                           pid (.-pid child)]
                       (.unref child)

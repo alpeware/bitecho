@@ -1546,12 +1546,54 @@
        (when subtle
          (.verify subtle (clj->js {:name "Ed25519"}) pub-crypto-key sig-bytes data-bytes)))))
 
+(defn- extract-subtle
+  [crypto-obj]
+  (when (some? crypto-obj)
+    (if (map? crypto-obj)
+      (or (:subtle crypto-obj) (get crypto-obj "subtle"))
+      #?(:clj nil
+         :cljs (.-subtle crypto-obj)))))
+
+(defn select-webcrypto-subtle
+  "Pure helper selecting the first available WebCrypto `subtle` handle with precedence:
+   `global-crypto` > `global-this-crypto` > `node-webcrypto`.
+   Safely handles `nil` inputs (e.g. Node 18 where `globalThis.crypto` is undefined)."
+  [global-crypto global-this-crypto node-webcrypto]
+  (or (extract-subtle global-crypto)
+      (extract-subtle global-this-crypto)
+      (extract-subtle node-webcrypto)))
+
+#?(:cljs
+   (defn- node-webcrypto
+     []
+     (when (exists? js/require)
+       (or (try (some-> (js/require "node:crypto") (.-webcrypto))
+                (catch :default _ nil))
+           (try (some-> (js/require "crypto") (.-webcrypto))
+                (catch :default _ nil))))))
+
+#?(:cljs
+   (defn ensure-node-webcrypto-global!
+     "Polyfills `globalThis.crypto` from `node:crypto.webcrypto` on Node 18 where
+      `globalThis.crypto` is undefined by default, so both `crypto.subtle` and
+      `@noble/post-quantum` (`getRandomValues`) work without `--experimental-global-webcrypto`."
+     []
+     (when (and (exists? js/globalThis)
+                (nil? (.-crypto js/globalThis)))
+       (when-let [wc (node-webcrypto)]
+         (try
+           (set! (.-crypto js/globalThis) wc)
+           (catch :default _ nil))
+         wc))))
+
 (defn make-crypto-boundary
   "Creates an ICryptoBoundary instance for the active runtime (JVM or Node/Browser)."
   []
   #?(:clj  (JVMCryptoBoundary.)
-     :cljs (let [subtle (or (when (exists? js/crypto) (.-subtle js/crypto))
-                            (when (exists? js/globalThis) (.. js/globalThis -crypto -subtle)))]
+     :cljs (let [_ (ensure-node-webcrypto-global!)
+                 g-crypto (when (exists? js/crypto) js/crypto)
+                 gt-crypto (when (exists? js/globalThis) (.-crypto js/globalThis))
+                 subtle (select-webcrypto-subtle g-crypto gt-crypto (node-webcrypto))]
              (WebCryptoBoundary. subtle))))
 
 #?(:cljs
