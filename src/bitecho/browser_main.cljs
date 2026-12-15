@@ -24,6 +24,7 @@
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
+            [bitecho.light-node.mcp :as mcp]
             [bitecho.net.relay-pool :as relay-pool]
             [bitecho.shell.browser :as browser]
             [bitecho.state.root :as state-root]
@@ -5494,7 +5495,82 @@
   "Global BitechoLightNode console CLI parity API object (Rule 6)."
   (build-light-node-api))
 
+(defn build-browser-mcp-adapter
+  "Builds Browser MCP JSON-RPC 2.0 adapter delegating to `mcp/handle-jsonrpc-request-async`
+   and routing `tools/call` through `exec-light-node-verb` (fail-closed on unsupported verbs).
+   Attaches `.tools`, `.request`, and `.requestJson` onto `base-fn` so `BitechoLightNode.mcp`
+   preserves callable CLI verb `fn?` parity alongside MCP JSON-RPC dispatch."
+  ([] (build-browser-mcp-adapter exec-light-node-verb nil))
+  ([exec-verb-fn] (build-browser-mcp-adapter exec-verb-fn nil))
+  ([exec-verb-fn base-fn]
+   (let [parse-req (fn [req-or-json]
+                     (cond
+                       (string? req-or-json)
+                       (let [trimmed (str/trim req-or-json)]
+                         (if (str/blank? trimmed)
+                           ::blank
+                           (try
+                             (let [v (js->clj (.parse js/JSON trimmed) :keywordize-keys false)]
+                               (if (map? v) v ::parse-error))
+                             (catch :default _ ::parse-error))))
+
+                       (map? req-or-json)
+                       req-or-json
+
+                       (some? req-or-json)
+                       (let [v (js->clj req-or-json :keywordize-keys false)]
+                         (if (map? v) v ::parse-error))
+
+                       :else ::parse-error))
+         stringify (fn [m] (.stringify js/JSON (clj->js m)))
+         exec-cmd-async! (fn [cmd-map on-done]
+                           (try
+                             (let [p (exec-verb-fn (get cmd-map "cmd") cmd-map nil)]
+                               (.then p
+                                      (fn [resp]
+                                        (on-done (if (map? resp) resp (js->clj resp :keywordize-keys false))))
+                                      (fn [err]
+                                        (on-done {"ok" false
+                                                  "error" (str (or (when err (.-message err)) err "browser-mcp-exec-failed"))}))))
+                             (catch :default e
+                               (on-done {"ok" false "error" (str (or (.-message e) e "browser-mcp-exec-failed"))}))))
+         dispatch-clj (fn [req-or-json as-json?]
+                        (js/Promise.
+                         (fn [resolve _reject]
+                           (let [parsed (parse-req req-or-json)]
+                             (cond
+                               (= parsed ::blank)
+                               (resolve nil)
+
+                               (= parsed ::parse-error)
+                               (let [err-resp {"jsonrpc" "2.0"
+                                               "id" nil
+                                               "error" {"code" -32700 "message" "Parse error"}}]
+                                 (resolve (if as-json? (stringify err-resp) (clj->js err-resp))))
+
+                               :else
+                               (mcp/handle-jsonrpc-request-async
+                                parsed exec-cmd-async! stringify
+                                (fn [rpc-resp]
+                                  (resolve (when rpc-resp
+                                             (if as-json? (stringify rpc-resp) (clj->js rpc-resp)))))))))))
+         target (or base-fn
+                    (fn [& args]
+                      (let [p (first args)
+                            opts (second args)]
+                        (exec-verb-fn "mcp" p opts))))]
+     (gobj/set target "tools" (fn [] (js/Promise.resolve (clj->js mcp/curated-mcp-tools))))
+     (gobj/set target "request" (fn [req-or-json] (dispatch-clj req-or-json false)))
+     (gobj/set target "requestJson" (fn [req-or-json] (dispatch-clj req-or-json true)))
+     target)))
+
+(def light-node-mcp-api
+  "Browser MCP JSON-RPC 2.0 adapter instance shared by BitechoLightNode.mcp and BitechoBrowser.mcp."
+  (build-browser-mcp-adapter exec-light-node-verb (gobj/get light-node-api "mcp")))
+
+(gobj/set light-node-api "mcp" light-node-mcp-api)
 (gobj/set api "lightNode" light-node-api)
+(gobj/set api "mcp" light-node-mcp-api)
 (gobj/set api "exec" exec-light-node-verb)
 (gobj/set api "cli" exec-light-node-cli)
 (gobj/set api "verbs" (fn [] (js/Promise.resolve (clj->js browser-cli/browser-cli-verb-inventory))))

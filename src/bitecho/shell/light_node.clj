@@ -24,6 +24,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.conn :as conn-core]
             [bitecho.light-node.core :as light-core]
+            [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.discovery :as discovery]
@@ -4345,6 +4346,89 @@
     :ack-relay! ack-relay-envelopes!}
    clojure.core/identity))
 
+(defn- build-light-node-io
+  "Builds shared JVM IO adapter map used across `run-one-shot!`, `run-mcp!`, and `run-mcp-http!`."
+  [opts {:keys [out-writer load-diags-atom]}]
+  (let [writer (or out-writer (PrintWriter. System/out true))
+        submit-envs! (fn [rurl envs cb]
+                       (loop [rem envs]
+                         (if (empty? rem)
+                           (cb {:ok? true})
+                           (let [res (try (submit-relay-envelope! rurl (first rem) {:timeout-ms 5000})
+                                          (catch Exception e {:ok false :error (or (ex-message e) "relay-send-failed")}))
+                                 ok? (and (map? res)
+                                          (or (true? (:ok res)) (true? (get res "ok"))))]
+                             (if ok?
+                               (recur (rest rem))
+                               (cb {:ok? false
+                                    :error (or (:error res) (get res "error") "relay-send-failed")}))))))]
+    {:emit! (fn [p] (emit-json-line! writer p (:events-out opts)))
+     :emit-stderr! (fn [p] (binding [*out* *err*] (println (json/write-str p))))
+     :on-diagnose! (fn [d] (binding [*out* *err*] (println (json/write-str d))))
+     :finish-exit! (fn [resp _code] resp)
+     :try-delegate! (fn [sd rcm o on-done] (on-done (try-delegate-one-shot-to-daemon! sd rcm o)))
+     :try-delegate-to-daemon! (fn [sd cm o cb] (cb (try-delegate-one-shot-to-daemon! sd cm o)))
+     :state-file-path (fn [sd] (str (io/file sd "state.fressian")))
+     :load-identity! load-or-create-light-identity!
+     :load-bootstrap! (fn [bpath on-done]
+                        (try
+                          (on-done {:ok? true
+                                    :descriptor (discovery/load-bootstrap-descriptor!
+                                                 bpath
+                                                 (bootstrap-load-opts opts))})
+                          (catch Exception e
+                            (if (true? (:require-pqc-identity? opts))
+                              (on-done {:ok? false
+                                        :error (or (:error (ex-data e)) (ex-message e) :bootstrap-verification-failed)})
+                              (throw e)))))
+     :load-state! (fn [sf o]
+                    (load-light-state! sf (cond-> (if load-diags-atom {:diagnostics-atom load-diags-atom} {})
+                                            (some? (:min-free-disk-bytes o)) (assoc :min-free-disk-bytes (:min-free-disk-bytes o)))))
+     :on-subnet-blocked! (fn [_]
+                           (throw (ex-info "Cross-network subnet switch blocked (pass --reset-network-state to override)"
+                                           {:error :cross-network-subnet-switch-blocked})))
+     :apply-startup-diagnostics! (fn [st id] (apply-jvm-startup-diagnostics! st id (if load-diags-atom @load-diags-atom [])))
+     :save-state! save-light-state!
+     :save-state-async! save-light-state-async!
+     :make-state-atom atom
+     :resolve-relay-url (fn [o bs]
+                          (light-rt/resolve-effective-relay-url
+                           o bs (or (resolve-relay-url nil #(System/getenv %))
+                                    (infer-bootstrap-relay-url bs o))))
+     :enrich-artifact-cmd-map (fn
+                                ([verb m] (enrich-artifact-cmd-map verb m))
+                                ([verb m _rurl] (enrich-artifact-cmd-map verb m)))
+     :fetch-directory-descriptor! (fn [dom nick o on-done] (on-done (fetch-directory-descriptor! dom nick o)))
+     :sync-account! (fn [sa bs pk sk sopts on-done] (on-done (maybe-sync-account-state! sa bs pk sk sopts)))
+     :poll-relay-once! (fn [rurl id sa sf o on-done] (on-done (poll-and-ingest-relay-once! rurl id sa sf o)))
+     :handle-stage-c-verb! (fn [v m sa id _sf rurl o on-done]
+                             (binding [*out* *err*] (on-done (handle-jvm-stage-c-verb! v m sa id rurl o))))
+     :handle-faucet-claim! (fn [m sa id on-done]
+                             (binding [*out* *err*] (on-done (handle-jvm-faucet-claim! m sa id))))
+     :handle-statusz! (fn [m sa id rurl o on-done]
+                        (binding [*out* *err*] (on-done (handle-jvm-statusz! m sa id rurl o))))
+     :handle-artifact-put-chunked! (fn [m sa id rurl on-done]
+                                     (binding [*out* *err*] (on-done (handle-jvm-artifact-put-chunked! m sa id rurl))))
+     :handle-artifact-get-chunked! (fn [m sa id rurl on-done]
+                                     (binding [*out* *err*] (on-done (handle-jvm-artifact-get-chunked! m sa id rurl))))
+     :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
+                                (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
+     :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
+                                     (on-done (hydrate-pointer-readthrough! sa verb m urls)))
+     :post-artifact! (fn [rurl verb intent on-done] (on-done (post-artifact-to-relay! rurl verb intent)))
+     :post-artifact-fire-and-forget! post-artifact-to-relay!
+     :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
+     :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
+     :execute-planned-effects! (fn [sa verb m res rurl on-done]
+                                 (on-done (execute-planned-effects! sa verb m res rurl)))
+     :connect-validators! (fn [id bs o on-done] (binding [*out* *err*] (on-done (connect-validators! id bs o))))
+     :send-and-close! (fn [conn-res envs on-done]
+                        (let [sent? (send-all-envelopes! (:send-fn conn-res) envs)]
+                          (when-let [n (:node conn-res)] (try (api/close! n) (catch Exception _ nil)))
+                          (on-done sent?)))
+     :submit-relay-envelopes-async! submit-envs!
+     :delay! (fn [ms f] (Thread/sleep (long ms)) (f))}))
+
 (defn run-one-shot!
   "Executes a single one-shot light-node command and outputs JSON response,
    delegating shared orchestration to `bitecho.shell.light-node-shared/run-one-shot!`."
@@ -4353,65 +4437,7 @@
         load-diags-atom (atom [])]
     (ln-shared/run-one-shot!
      opts
-     {:emit! (fn [p] (emit-json-line! out-writer p (:events-out opts)))
-      :emit-stderr! (fn [p] (binding [*out* *err*] (println (json/write-str p))))
-      :finish-exit! (fn [resp _code] resp)
-      :try-delegate! (fn [sd rcm o on-done] (on-done (try-delegate-one-shot-to-daemon! sd rcm o)))
-      :state-file-path (fn [sd] (str (io/file sd "state.fressian")))
-      :load-identity! load-or-create-light-identity!
-      :load-bootstrap! (fn [bpath on-done]
-                         (try
-                           (on-done {:ok? true
-                                     :descriptor (discovery/load-bootstrap-descriptor!
-                                                  bpath
-                                                  (bootstrap-load-opts opts))})
-                           (catch Exception e
-                             (if (true? (:require-pqc-identity? opts))
-                               (on-done {:ok? false
-                                         :error (or (:error (ex-data e)) (ex-message e) :bootstrap-verification-failed)})
-                               (throw e)))))
-      :load-state! (fn [sf o]
-                     (load-light-state! sf (cond-> {:diagnostics-atom load-diags-atom}
-                                             (some? (:min-free-disk-bytes o)) (assoc :min-free-disk-bytes (:min-free-disk-bytes o)))))
-      :on-subnet-blocked! (fn [_]
-                            (throw (ex-info "Cross-network subnet switch blocked (pass --reset-network-state to override)"
-                                            {:error :cross-network-subnet-switch-blocked})))
-      :apply-startup-diagnostics! (fn [st id] (apply-jvm-startup-diagnostics! st id @load-diags-atom))
-      :save-state! save-light-state!
-      :make-state-atom atom
-      :resolve-relay-url (fn [o bs]
-                           (light-rt/resolve-effective-relay-url
-                            o bs (or (resolve-relay-url nil #(System/getenv %))
-                                     (infer-bootstrap-relay-url bs o))))
-      :enrich-artifact-cmd-map enrich-artifact-cmd-map
-      :fetch-directory-descriptor! (fn [dom nick o on-done] (on-done (fetch-directory-descriptor! dom nick o)))
-      :sync-account! (fn [sa bs pk sk sopts on-done] (on-done (maybe-sync-account-state! sa bs pk sk sopts)))
-      :poll-relay-once! (fn [rurl id sa sf o on-done] (on-done (poll-and-ingest-relay-once! rurl id sa sf o)))
-      :handle-stage-c-verb! (fn [v m sa id _sf rurl o on-done]
-                              (binding [*out* *err*] (on-done (handle-jvm-stage-c-verb! v m sa id rurl o))))
-      :handle-faucet-claim! (fn [m sa id on-done]
-                              (binding [*out* *err*] (on-done (handle-jvm-faucet-claim! m sa id))))
-      :handle-statusz! (fn [m sa id rurl o on-done]
-                         (binding [*out* *err*] (on-done (handle-jvm-statusz! m sa id rurl o))))
-      :handle-artifact-put-chunked! (fn [m sa id rurl on-done]
-                                      (binding [*out* *err*] (on-done (handle-jvm-artifact-put-chunked! m sa id rurl))))
-      :handle-artifact-get-chunked! (fn [m sa id rurl on-done]
-                                      (binding [*out* *err*] (on-done (handle-jvm-artifact-get-chunked! m sa id rurl))))
-      :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
-                                 (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls)))
-      :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
-                                      (on-done (hydrate-pointer-readthrough! sa verb m urls)))
-      :post-artifact! (fn [rurl verb intent on-done] (on-done (post-artifact-to-relay! rurl verb intent)))
-      :post-artifact-fire-and-forget! post-artifact-to-relay!
-      :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (or (.getParent (io/file sf)) ".") effs sa))
-      :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
-      :execute-planned-effects! (fn [sa verb m res rurl on-done]
-                                  (on-done (execute-planned-effects! sa verb m res rurl)))
-      :connect-validators! (fn [id bs o on-done] (binding [*out* *err*] (on-done (connect-validators! id bs o))))
-      :send-and-close! (fn [conn-res envs on-done]
-                         (let [sent? (send-all-envelopes! (:send-fn conn-res) envs)]
-                           (when-let [n (:node conn-res)] (try (api/close! n) (catch Exception _ nil)))
-                           (on-done sent?)))})))
+     (build-light-node-io opts {:out-writer out-writer :load-diags-atom load-diags-atom}))))
 
 (defn- check-daemon-status
   "Checks if a daemon is running and responsive via control.json. Returns parsed status map or nil."
@@ -4485,73 +4511,224 @@
       :delay! (fn [ms f] (Thread/sleep (long ms)) (f))}
      clojure.core/identity)))
 
-(defn run-mcp!
-  "Runs the Bitecho MCP JSON-RPC 2.0 server over stdio (`--mcp` / `mcp` mode)."
+(defn- init-jvm-mcp-context
+  "Initializes shared identity, bootstrap, state-atom, relay URL, and IO adapters for JVM MCP modes."
   [opts]
   (let [state-dir (:state-dir opts)
         state-file (str (io/file state-dir "state.fressian"))
-        out-writer (or (:out-writer opts) (PrintWriter. System/out true))
-        in-reader (or (:in-reader opts) (BufferedReader. (InputStreamReader. System/in StandardCharsets/UTF_8)))]
-    (binding [*out* *err*]
-      (let [identity (load-or-create-light-identity! state-dir)
-            bootstrap (try (discovery/load-bootstrap-descriptor!
-                            (:bootstrap opts)
-                            (bootstrap-load-opts opts))
-                           (catch Exception e
-                             (when (true? (:require-pqc-identity? opts))
-                               (throw e))
-                             nil))
-            loaded-state (load-light-state! state-file (cond-> {} (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))
-            hyd (light-rt/hydrate-startup-state loaded-state identity bootstrap opts)
-            base-state (apply-jvm-startup-diagnostics!
-                        (or (:state hyd)
-                            loaded-state
-                            (light-core/init-light-state identity (cond-> {:bootstrap bootstrap}
-                                                                    (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
-                                                                    (:principal-id opts) (assoc :principal-id (:principal-id opts))
-                                                                    (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
-                                                                    (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
-                                                                    (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts))))))
-                        identity [])
-            state-atom (atom base-state)
-            effective-relay-url (light-rt/resolve-effective-relay-url opts bootstrap nil)
-            submit-envs! (fn [rurl envs cb]
-                           (loop [rem envs]
-                             (if (empty? rem)
-                               (cb {:ok? true})
-                               (let [res (try (submit-relay-envelope! rurl (first rem) {:timeout-ms 5000})
-                                              (catch Exception e {:ok false :error (or (ex-message e) "relay-send-failed")}))
-                                     ok? (and (map? res)
-                                              (or (true? (:ok res)) (true? (get res "ok"))))]
-                                 (if ok?
-                                   (recur (rest rem))
-                                   (cb {:ok? false
-                                        :error (or (:error res) (get res "error") "relay-send-failed")}))))))
-            exec-cmd-fn (fn [cmd-map]
-                          (let [p (promise)]
-                            (ln-shared/execute-mcp-command-async!
-                             state-dir state-atom identity bootstrap effective-relay-url
-                             cmd-map opts
-                             {:try-delegate-to-daemon! (fn [sd cm o cb] (cb (try-delegate-one-shot-to-daemon! sd cm o)))
-                              :state-file-path (fn [sd] (str (io/file sd "state.fressian")))
-                              :enrich-artifact-cmd-map enrich-artifact-cmd-map
-                              :save-state-async! save-light-state-async!
-                              :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
-                              :maybe-write-artifact-out-file! maybe-write-artifact-out-file!
-                              :sync-account! (fn [sa bs pk sk sopts cb] (cb (maybe-sync-account-state! sa bs pk sk sopts)))
-                              :hydrate-pointer-readthrough! (fn [sa verb m urls cb] (cb (hydrate-pointer-readthrough! sa verb m urls)))
-                              :poll-relay-once! (fn [rurl id sa sf o on-done] (on-done (poll-and-ingest-relay-once! rurl id sa sf o)))
-                              :delay! (fn [ms f] (Thread/sleep (long ms)) (f))
-                              :on-diagnose! (fn [d] (binding [*out* *err*] (println (json/write-str d))))
-                              :submit-relay-envelopes-async! submit-envs!}
-                             #(deliver p %))
-                            @p))]
-        (loop []
-          (when-let [line (.readLine ^BufferedReader in-reader)]
-            (when-let [rpc-resp (ln-shared/handle-mcp-jsonrpc-line! line #(try (json/read-str %) (catch Exception _ nil)) json/write-str exec-cmd-fn)]
-              (.println ^PrintWriter out-writer (json/write-str rpc-resp))
-              (.flush ^PrintWriter out-writer))
-            (recur)))))))
+        identity (load-or-create-light-identity! state-dir)
+        bootstrap (try (discovery/load-bootstrap-descriptor!
+                        (:bootstrap opts)
+                        (bootstrap-load-opts opts))
+                       (catch Exception e
+                         (when (true? (:require-pqc-identity? opts))
+                           (throw e))
+                         nil))
+        loaded-state (load-light-state! state-file (cond-> {} (some? (:min-free-disk-bytes opts)) (assoc :min-free-disk-bytes (:min-free-disk-bytes opts))))
+        hyd (light-rt/hydrate-startup-state loaded-state identity bootstrap opts)
+        base-state (apply-jvm-startup-diagnostics!
+                    (or (:state hyd)
+                        loaded-state
+                        (light-core/init-light-state identity (cond-> {:bootstrap bootstrap}
+                                                                (:subnet-id opts) (assoc :subnet-id (:subnet-id opts))
+                                                                (:principal-id opts) (assoc :principal-id (:principal-id opts))
+                                                                (:sig-alg opts) (assoc :sig-alg (:sig-alg opts))
+                                                                (contains? opts :require-pqc-identity?) (assoc :require-pqc-identity? (boolean (:require-pqc-identity? opts)))
+                                                                (contains? opts :require-pqc?) (assoc :require-pqc? (boolean (:require-pqc? opts))))))
+                    identity [])
+        state-atom (atom base-state)
+        io-map (build-light-node-io opts {:load-diags-atom (atom [])})
+        effective-relay-url ((:resolve-relay-url io-map) opts bootstrap)]
+    {:state-dir state-dir
+     :identity identity
+     :state-atom state-atom
+     :bootstrap bootstrap
+     :effective-relay-url effective-relay-url
+     :io io-map}))
+
+(defn- read-bounded-http-body
+  "Reads UTF-8 HTTP request body up to `max-bytes`. Returns `{:ok? true :body str}` or `{:ok? false :bytes n}`."
+  [^java.io.InputStream is max-bytes]
+  (let [buf (byte-array 8192)
+        baos (java.io.ByteArrayOutputStream.)]
+    (loop [total 0]
+      (let [n (.read is buf)]
+        (cond
+          (neg? n)
+          {:ok? true :body (String. (.toByteArray baos) StandardCharsets/UTF_8)}
+
+          (> (+ total n) max-bytes)
+          {:ok? false :bytes (+ total n)}
+
+          :else
+          (do
+            (.write baos buf 0 n)
+            (recur (+ total n))))))))
+
+(defn run-mcp-http!
+  "Runs the standalone localhost Streamable HTTP Bitecho MCP JSON-RPC 2.0 server
+   (`--mcp-port <port>`). Strictly loopback-only with Origin DNS-rebinding guard and 1 MiB ceiling."
+  [opts]
+  (let [bind-res (mcp/validate-mcp-http-bind (:mcp-host opts) (:mcp-port opts))]
+    (if-not (:ok? bind-res)
+      (do
+        (binding [*out* *err*]
+          (println (json/write-str {"event" "diagnose"
+                                    "reason" (name (:error bind-res))
+                                    "effects" (:effects bind-res)})))
+        {:ok? false :error (:error bind-res)})
+      (let [{:keys [host port]} bind-res
+            ctx (binding [*out* *err*] (init-jvm-mcp-context opts))
+            {:keys [state-dir identity state-atom bootstrap effective-relay-url io]} ctx
+            server (HttpServer/create (InetSocketAddress. ^String host (int port)) 0)
+            actual-port (.getPort (.getAddress server))
+            executor (Executors/newCachedThreadPool
+                      (reify ThreadFactory
+                        (newThread [_ r]
+                          (doto (Thread. ^Runnable r)
+                            (.setName "bitecho-mcp-http")
+                            (.setDaemon true)))))
+            send-json! (fn [^com.sun.net.httpserver.HttpExchange exchange status payload origin]
+                         (let [resp-headers (.getResponseHeaders exchange)]
+                           (.set resp-headers "Content-Type" "application/json; charset=utf-8")
+                           (.set resp-headers "Cache-Control" "no-store")
+                           (when (and (string? origin) (not (str/blank? origin)))
+                             (.set resp-headers "Access-Control-Allow-Origin" origin)
+                             (.set resp-headers "Access-Control-Allow-Methods" "POST, GET, OPTIONS")
+                             (.set resp-headers "Access-Control-Allow-Headers" "Content-Type, Accept, Mcp-Session-Id"))
+                           (if (some? payload)
+                             (let [bytes (.getBytes (json/write-str payload) StandardCharsets/UTF_8)]
+                               (.sendResponseHeaders exchange (int status) (alength bytes))
+                               (with-open [os (.getResponseBody exchange)]
+                                 (.write os bytes)))
+                             (.sendResponseHeaders exchange (int status) -1))))
+            exec-cmd-async! (fn [cmd-map on-cmd-resp]
+                              (binding [*out* *err*]
+                                (ln-shared/execute-mcp-command-async!
+                                 state-dir state-atom identity bootstrap effective-relay-url
+                                 cmd-map opts io on-cmd-resp)))
+            handler (reify HttpHandler
+                      (handle [_ exchange]
+                        (try
+                          (let [req-headers (.getRequestHeaders exchange)
+                                method (str (or (.getRequestMethod exchange) ""))
+                                uri (.getRequestURI exchange)
+                                url-path (str (or (.getRawPath uri) (.getPath uri) ""))
+                                origin (.getFirst req-headers "Origin")
+                                cl-raw (.getFirst req-headers "Content-Length")
+                                cl-num (when (and (string? cl-raw) (re-matches #"^[0-9]+$" cl-raw))
+                                         (Long/parseLong cl-raw))
+                                pre (mcp/validate-mcp-http-request
+                                     {:method method :path url-path :origin origin :body-bytes (or cl-num 0)})]
+                            (if-not (:ok? pre)
+                              (do
+                                (when (seq (:effects pre))
+                                  (binding [*out* *err*]
+                                    (println (json/write-str {"event" "diagnose"
+                                                              "reason" (name (:error pre))
+                                                              "status" (:status pre)}))))
+                                (send-json! exchange (:status pre) {"ok" false "error" (name (:error pre))} nil))
+                              (case (:route pre)
+                                :healthz
+                                (send-json! exchange 200
+                                            {"ok" true
+                                             "mode" "mcp-http"
+                                             "host" host
+                                             "port" actual-port
+                                             "pubkey" (:pubkey-hex identity)
+                                             "subnet_id" (:subnet-id @state-atom)}
+                                            origin)
+
+                                :cors-preflight
+                                (let [resp-headers (.getResponseHeaders exchange)]
+                                  (.set resp-headers "Access-Control-Allow-Origin" (or origin "*"))
+                                  (.set resp-headers "Access-Control-Allow-Methods" "POST, GET, OPTIONS")
+                                  (.set resp-headers "Access-Control-Allow-Headers" "Content-Type, Accept, Mcp-Session-Id")
+                                  (.sendResponseHeaders exchange 204 -1))
+
+                                :mcp-rpc
+                                (let [body-res (with-open [is (.getRequestBody exchange)]
+                                                 (read-bounded-http-body is mcp/max-mcp-http-body-bytes))]
+                                  (if-not (:ok? body-res)
+                                    (do
+                                      (binding [*out* *err*]
+                                        (println (json/write-str {"event" "diagnose"
+                                                                  "reason" "mcp-http-body-too-large"
+                                                                  "bytes" (:bytes body-res)})))
+                                      (send-json! exchange 413 {"ok" false "error" "mcp-http-body-too-large"} origin))
+                                    (let [p (promise)]
+                                      (mcp/handle-mcp-http-jsonrpc-body-async
+                                       (:body body-res)
+                                       #(try (json/read-str %) (catch Exception _ nil))
+                                       exec-cmd-async!
+                                       json/write-str
+                                       #(deliver p %))
+                                      (let [{:keys [status body]} @p]
+                                        (send-json! exchange status body origin))))))))
+                          (catch Exception e
+                            (binding [*out* *err*]
+                              (println (json/write-str {"event" "diagnose"
+                                                        "reason" "mcp-http-handler-error"
+                                                        "error" (or (.getMessage e) "internal-error")})))
+                            (try
+                              (send-json! exchange 500 {"ok" false "error" "internal-error"} nil)
+                              (catch Exception _ nil))))))
+            snip (mcp/build-claude-mcp-config-snippet {:host host :port actual-port :state-dir state-dir})]
+        (.createContext server "/" handler)
+        (.setExecutor server executor)
+        (.start server)
+        (binding [*out* *err*]
+          (println (json/write-str {"event" "mcp-http-ready"
+                                    "ok" true
+                                    "url" (:url snip)
+                                    "healthz" (str "http://" (if (= host "::1") "[::1]" host) ":" actual-port "/healthz")
+                                    "host" host
+                                    "port" actual-port
+                                    "pubkey" (:pubkey-hex identity)
+                                    "claude_http_config" (:http-config snip)})))
+        (let [stop-fn (fn []
+                        (.stop server 0)
+                        (.shutdownNow executor))]
+          (if (:non-blocking? opts)
+            {:ok? true
+             :host host
+             :port actual-port
+             :url (:url snip)
+             :server server
+             :stop! stop-fn}
+            (do
+              @(or (:stop-promise opts) (promise))
+              (stop-fn)
+              {:ok? true :host host :port actual-port})))))))
+
+(defn run-mcp!
+  "Runs the Bitecho MCP JSON-RPC 2.0 server over stdio (`--mcp` / `mcp` mode),
+   or delegates to `run-mcp-http!` when `--mcp-port` is provided."
+  [opts]
+  (if (some? (:mcp-port opts))
+    (run-mcp-http! opts)
+    (let [out-writer (or (:out-writer opts) (PrintWriter. System/out true))
+          in-reader (or (:in-reader opts) (BufferedReader. (InputStreamReader. System/in StandardCharsets/UTF_8)))]
+      (binding [*out* *err*]
+        (let [{:keys [state-dir identity state-atom bootstrap effective-relay-url io]}
+              (init-jvm-mcp-context opts)
+              exec-cmd-async! (fn [cmd-map on-done]
+                                (ln-shared/execute-mcp-command-async!
+                                 state-dir state-atom identity bootstrap effective-relay-url
+                                 cmd-map opts io on-done))]
+          (loop []
+            (when-let [line (.readLine ^BufferedReader in-reader)]
+              (let [p (promise)]
+                (ln-shared/handle-mcp-jsonrpc-line-async!
+                 line
+                 #(try (json/read-str %) (catch Exception _ nil))
+                 json/write-str
+                 exec-cmd-async!
+                 #(deliver p %))
+                (when-let [rpc-resp @p]
+                  (.println ^PrintWriter out-writer (json/write-str rpc-resp))
+                  (.flush ^PrintWriter out-writer)))
+              (recur))))))))
 
 (defn run-light-node-cli!
   "Dispatches light-node CLI invocation based on parsed arguments."

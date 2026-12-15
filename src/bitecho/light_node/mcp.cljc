@@ -578,7 +578,10 @@
   "Formats a command response map into an MCP CallToolResult map."
   [resp-map json-str-fn]
   (let [norm (if (map? resp-map) resp-map {"ok" false "error" "empty-response"})
-        ok? (not (false? (or (get norm "ok") (:ok norm) true)))
+        ok? (cond
+              (contains? norm "ok") (boolean (get norm "ok"))
+              (contains? norm :ok) (boolean (:ok norm))
+              :else true)
         txt (if (fn? json-str-fn)
               (json-str-fn norm)
               (pr-str norm))]
@@ -587,6 +590,65 @@
      "isError" (not ok?)
      "structuredContent" norm}))
 
+(defn- dispatch-jsonrpc-common
+  "Pure helper resolving invalid, notification, `initialize`, `ping`, `tools/list`,
+   or unknown JSON-RPC 2.0 requests, returning `{:done? true :response resp}` or
+   `{:done? false :id id :cmd-map cmd-map}` for `tools/call`."
+  [req-map]
+  (if-not (map? req-map)
+    {:done? true
+     :response {"jsonrpc" "2.0"
+                "id" nil
+                "error" {"code" -32700
+                         "message" "Parse error: invalid JSON-RPC request"}}}
+    (let [req (stringify-keys req-map)
+          has-id? (contains? req "id")
+          id (get req "id")
+          method (str (or (get req "method") ""))
+          params (stringify-keys (get req "params"))]
+      (if (or (not has-id?) (nil? id) (str/starts-with? method "notifications/"))
+        {:done? true :response nil}
+        (case method
+          "initialize"
+          {:done? true
+           :response {"jsonrpc" "2.0"
+                      "id" id
+                      "result" {"protocolVersion" mcp-protocol-version
+                                "capabilities" {"tools" {"listChanged" false}}
+                                "serverInfo" mcp-server-info}}}
+
+          "ping"
+          {:done? true
+           :response {"jsonrpc" "2.0"
+                      "id" id
+                      "result" {}}}
+
+          "tools/list"
+          {:done? true
+           :response {"jsonrpc" "2.0"
+                      "id" id
+                      "result" {"tools" curated-mcp-tools}}}
+
+          "tools/call"
+          (let [tool-name (or (get params "name") (:name params))
+                tool-args (or (get params "arguments") (:arguments params) {})
+                trans (tool-call->cmd-map tool-name tool-args)]
+            (if-not (:ok? trans)
+              {:done? true
+               :response {"jsonrpc" "2.0"
+                          "id" id
+                          "error" {"code" -32602
+                                   "message" (:error trans)}}}
+              {:done? false
+               :id id
+               :cmd-map (:cmd-map trans)}))
+
+          {:done? true
+           :response {"jsonrpc" "2.0"
+                      "id" id
+                      "error" {"code" -32601
+                               "message" (str "Method not found: " method)}}})))))
+
 (defn handle-jsonrpc-request
   "Pure JSON-RPC 2.0 MCP message reducer.
    - `req-map`: parsed JSON-RPC 2.0 request map.
@@ -594,57 +656,59 @@
    - `json-str-fn`: `(fn [m] json-string)` serializing tool result content.
    Returns a JSON-RPC 2.0 response map, or `nil` for JSON-RPC notifications (when `id` is absent)."
   [req-map exec-cmd-fn json-str-fn]
-  (if-not (map? req-map)
-    {"jsonrpc" "2.0"
-     "id" nil
-     "error" {"code" -32700
-              "message" "Parse error: invalid JSON-RPC request"}}
-    (let [req (stringify-keys req-map)
-          has-id? (contains? req "id")
-          id (get req "id")
-          method (str (or (get req "method") ""))
-          params (stringify-keys (get req "params"))]
-      (if (or (not has-id?) (nil? id) (str/starts-with? method "notifications/"))
-        nil
-        (case method
-          "initialize"
-          {"jsonrpc" "2.0"
-           "id" id
-           "result" {"protocolVersion" mcp-protocol-version
-                     "capabilities" {"tools" {"listChanged" false}}
-                     "serverInfo" mcp-server-info}}
+  (let [d (dispatch-jsonrpc-common req-map)]
+    (if (:done? d)
+      (:response d)
+      (let [cmd-resp (try
+                       (exec-cmd-fn (:cmd-map d))
+                       (catch #?(:clj Exception :cljs :default) e
+                         {"ok" false "error" (or #?(:clj (.getMessage e) :cljs (ex-message e)) "tool-execution-failed")}))]
+        {"jsonrpc" "2.0"
+         "id" (:id d)
+         "result" (format-mcp-tool-result cmd-resp json-str-fn)}))))
 
-          "ping"
-          {"jsonrpc" "2.0"
-           "id" id
-           "result" {}}
+(defn handle-jsonrpc-request-async
+  "Shared cross-platform CPS JSON-RPC 2.0 MCP dispatcher used across JVM, Node.js, and Browser.
+   Calls `(exec-cmd-async-fn cmd-map (fn [resp] ...))` for `tools/call` and delivers the
+   JSON-RPC response map (or `nil` for notifications) to `(on-done resp)`."
+  [req-map exec-cmd-async-fn json-str-fn on-done]
+  (let [d (dispatch-jsonrpc-common req-map)]
+    (if (:done? d)
+      (on-done (:response d))
+      (try
+        (exec-cmd-async-fn
+         (:cmd-map d)
+         (fn [cmd-resp]
+           (on-done {"jsonrpc" "2.0"
+                     "id" (:id d)
+                     "result" (format-mcp-tool-result cmd-resp json-str-fn)})))
+        (catch #?(:clj Throwable :cljs :default) e
+          (on-done {"jsonrpc" "2.0"
+                    "id" (:id d)
+                    "result" (format-mcp-tool-result
+                              {"ok" false
+                               "error" (or #?(:clj (.getMessage e) :cljs (ex-message e)) "tool-execution-failed")}
+                              json-str-fn)}))))))
 
-          "tools/list"
-          {"jsonrpc" "2.0"
-           "id" id
-           "result" {"tools" curated-mcp-tools}}
-
-          "tools/call"
-          (let [tool-name (or (get params "name") (:name params))
-                tool-args (or (get params "arguments") (:arguments params) {})
-                trans (tool-call->cmd-map tool-name tool-args)]
-            (if-not (:ok? trans)
-              {"jsonrpc" "2.0"
-               "id" id
-               "error" {"code" -32602
-                        "message" (:error trans)}}
-              (let [cmd-resp (try
-                               (exec-cmd-fn (:cmd-map trans))
-                               (catch #?(:clj Exception :cljs :default) e
-                                 {"ok" false "error" (or #?(:clj (.getMessage e) :cljs (ex-message e)) "tool-execution-failed")}))]
-                {"jsonrpc" "2.0"
-                 "id" id
-                 "result" (format-mcp-tool-result cmd-resp json-str-fn)})))
-
-          {"jsonrpc" "2.0"
-           "id" id
-           "error" {"code" -32601
-                    "message" (str "Method not found: " method)}})))))
+(defn handle-mcp-http-jsonrpc-body-async
+  "Shared HTTP `/mcp` POST body dispatcher for JVM and Node.js Streamable HTTP MCP servers.
+   Delivers `{:status <int> :body <map-or-nil>}` (`400` on parse error, `200` on JSON-RPC response,
+   `202` with `nil` body on JSON-RPC notifications) to `(on-http-resp res)`."
+  [raw-body-str parse-json-fn exec-cmd-async-fn json-str-fn on-http-resp]
+  (let [req-map (try
+                  (parse-json-fn (str/trim (str (or raw-body-str ""))))
+                  (catch #?(:clj Throwable :cljs :default) _ nil))]
+    (if-not (map? req-map)
+      (on-http-resp {:status 400
+                     :body {"jsonrpc" "2.0"
+                            "id" nil
+                            "error" {"code" -32700 "message" "Parse error"}}})
+      (handle-jsonrpc-request-async
+       req-map exec-cmd-async-fn json-str-fn
+       (fn [rpc-resp]
+         (if rpc-resp
+           (on-http-resp {:status 200 :body rpc-resp})
+           (on-http-resp {:status 202 :body nil})))))))
 
 ;; =============================================================================
 ;; Standalone Streamable HTTP MCP Server Helpers (ONBOARDING-DAVE-BUN-MCP)

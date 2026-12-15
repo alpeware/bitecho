@@ -794,10 +794,327 @@
     1
     0))
 
+(def ^:private mcp-presync-verbs
+  #{"account" "sync-account" "sync" "transfer" "lock-intent" "release-intent" "refund-intent"
+    "settle-intent" "signaling-burn" "bounty-create" "bounty-settle"
+    "spend-dac-spend" "spend-dac-issue" "spend-dac-revoke"
+    "vault-create" "vault-fund" "vault-status"})
+
+(def ^:private mcp-readthrough-verbs
+  #{"verify-subnet-anchor" "capability-resolve" "capability-list"
+    "bip-status" "artifact-list" "artifact-get"})
+
+(defn execute-hydrated-command-async!
+  "Shared cross-platform CPS command execution pipeline used by BOTH `run-one-shot!`
+   and `execute-mcp-command-async!`, ensuring 1:1 verb capability parity (`faucet-claim`,
+   Stage-C verbs, `statusz`, chunked & net artifact/storage verbs, directory lookup, sync,
+   relay poll + bounded `wait` polling, and fail-closed network/rollback semantics)."
+  [_state-dir state-atom state-file identity bootstrap effective-relay-url raw-cmd-map opts io on-done]
+  (let [finish! (fn [resp] (when on-done (on-done resp)))
+        verb (when (map? raw-cmd-map) (get raw-cmd-map "cmd"))
+        cls0 (light-rt/classify-command-execution verb raw-cmd-map opts effective-relay-url)
+        mcp-presync? (boolean (:mcp-presync? opts))
+        mcp-wait-poll? (boolean (:mcp-wait-poll? opts))
+        mcp-safe-poll? (boolean (:mcp-safe-poll? opts))
+        relay-submit-only? (boolean (if (contains? opts :relay-submit-only?)
+                                      (:relay-submit-only? opts)
+                                      (and (nil? (:connect-validators! io))
+                                           (some? (:submit-relay-envelopes-async! io)))))
+        run-cmd-with-map!
+        (fn [dir-cmd-map]
+          (let [enrich-fn (:enrich-artifact-cmd-map io)
+                cmd-map (if enrich-fn
+                          (if (:enrich-3-arity? opts)
+                            (enrich-fn verb dir-cmd-map effective-relay-url)
+                            (enrich-fn verb dir-cmd-map))
+                          dir-cmd-map)
+                cls (light-rt/classify-command-execution verb cmd-map opts effective-relay-url)
+                eff-domain-verb (:eff-domain-verb cls)
+                art-relay (light-rt/extract-cmd-relay-url cmd-map effective-relay-url)
+                art-relay-urls (light-rt/extract-cmd-relay-urls cmd-map effective-relay-url)
+                peek? (boolean (or (:peek? opts) (get cmd-map "peek") (:peek cmd-map)))
+                explicit-sync? (:sync-wanted? cls)
+                sync-needed? (boolean (and (:sync-account! io)
+                                           (or explicit-sync?
+                                               (and mcp-presync? (contains? mcp-presync-verbs verb)))))
+                poll-fn (:poll-relay-once! io)
+                poll-wanted? (boolean (and (:poll-verb? cls) poll-fn))
+                save-state! (fn [st]
+                              (when (and (not peek?) state-file)
+                                (when-let [sf (or (:save-state-async! io) (:save-state! io))]
+                                  (try (sf state-file st)
+                                       (catch #?(:clj Throwable :cljs :default) _ nil)))))
+                safe-poll-once!
+                (fn [on-polled]
+                  (if-not poll-wanted?
+                    (on-polled [])
+                    (let [poll-opts (if mcp-safe-poll?
+                                      (assoc (or opts {})
+                                             :peek? peek?
+                                             :subnets (light-rt/compute-mcp-poll-subnets @state-atom cmd-map)
+                                             :relay-url effective-relay-url)
+                                      opts)]
+                      (if-not mcp-safe-poll?
+                        (poll-fn effective-relay-url identity state-atom state-file poll-opts
+                                 (fn [auto-envs] (on-polled (vec (or auto-envs [])))))
+                        (try
+                          (poll-fn effective-relay-url identity state-atom state-file poll-opts
+                                   (fn [auto-envs] (on-polled (vec (or auto-envs [])))))
+                          (catch #?(:clj Throwable :cljs :default) e
+                            (when-let [diag-fn (:on-diagnose! io)]
+                              (try (diag-fn {:event "diagnose"
+                                             :reason "mcp-standalone-poll-failed"
+                                             :verb (str (or verb ""))
+                                             :error (str (or #?(:clj (.getMessage e) :cljs (.-message e)) e))})
+                                   (catch #?(:clj Throwable :cljs :default) _ nil)))
+                            (on-polled [])))))))
+                after-sync!
+                (fn [sync-res]
+                  (if (and explicit-sync? sync-res (false? (:ok? sync-res)))
+                    (finish! {"ok" false "error" (str (or (:error sync-res) "chain-state-sync-failed"))})
+                    (let [dispatch-once!
+                          (fn [on-dispatched]
+                            (let [prev-state @state-atom
+                                  done-one! (fn [res0]
+                                              (when (:state res0) (reset! state-atom (:state res0)))
+                                              (when (and state-file (seq (:cache-effects res0)) (:execute-cache-effects! io))
+                                                ((:execute-cache-effects! io) state-file (:cache-effects res0) state-atom))
+                                              (let [out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
+                                                                    (mw eff-domain-verb cmd-map (:response res0) state-atom)
+                                                                    {:applied? false})
+                                                    res1 (if (:applied? out-write-res)
+                                                           (assoc res0 :response (:response out-write-res) :state @state-atom)
+                                                           res0)]
+                                                (on-dispatched {:prev-state prev-state :res1 res1})))]
+                              (cond
+                                (:stage-c-verb? cls)
+                                (if-let [h (:handle-stage-c-verb! io)]
+                                  (h verb cmd-map state-atom identity state-file effective-relay-url opts done-one!)
+                                  (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+                                (:faucet-claim-verb? cls)
+                                (if-let [h (:handle-faucet-claim! io)]
+                                  (h cmd-map state-atom identity done-one!)
+                                  (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+                                (:statusz-verb? cls)
+                                (if-let [h (:handle-statusz! io)]
+                                  (h cmd-map state-atom identity effective-relay-url opts done-one!)
+                                  (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+                                (:chunked-artifact-put-verb? cls)
+                                (if-let [h (:handle-artifact-put-chunked! io)]
+                                  (h cmd-map state-atom identity effective-relay-url done-one!)
+                                  (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+                                (:chunked-artifact-get-verb? cls)
+                                (if-let [h (:handle-artifact-get-chunked! io)]
+                                  (h cmd-map state-atom identity effective-relay-url done-one!)
+                                  (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+                                (:storage-put-net? cls)
+                                (if-let [post-fn (:post-artifact! io)]
+                                  (let [st0 @state-atom
+                                        net-urls (vec (remove str/blank? [art-relay]))
+                                        hyd-read? (boolean (and state-file
+                                                                (:hydrate-state-for-read! io)
+                                                                (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map))))
+                                        run-prep!
+                                        (fn [st-for-prep]
+                                          (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global"))
+                                                prep (light-core/prepare-storage-put st-for-prep cmd-map (:privkey-bytes identity) sub-str)]
+                                            (if-not (:ok? prep)
+                                              (done-one! (cond-> (dissoc prep :ok?)
+                                                           (and hyd-read? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
+                                              (post-fn
+                                               art-relay "storage-put" (assoc (:publish-intent prep) :blob-auth-identity identity)
+                                               (fn [net-receipt]
+                                                 (let [committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
+                                                       committed (cond-> committed
+                                                                   (and hyd-read? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
+                                                   (done-one! (assoc (dissoc committed :ok?)
+                                                                     :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))))))]
+                                    (if hyd-read?
+                                      ((:hydrate-state-for-read! io) state-file state-atom "storage-put" cmd-map net-urls run-prep!)
+                                      (run-prep! st0)))
+                                  (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+                                (:artifact-put-net? cls)
+                                (if-let [post-fn (:post-artifact! io)]
+                                  (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "global"))
+                                        prep (light-core/prepare-artifact-put @state-atom cmd-map (:privkey-bytes identity) sub-str)]
+                                    (if-not (:ok? prep)
+                                      (done-one! (dissoc prep :ok?))
+                                      (let [finish-art! (fn [net-receipt]
+                                                          (let [committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
+                                                            (done-one! (assoc (dissoc committed :ok?)
+                                                                              :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))]
+                                        (if art-relay
+                                          (post-fn art-relay "artifact-put" (assoc (:publish-intent prep) :blob-auth-identity identity) finish-art!)
+                                          (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
+                                  (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+                                :else
+                                (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
+                                      hyd-read? (boolean (and read-blob-cmd?
+                                                              state-file
+                                                              (:hydrate-state-for-read! io)
+                                                              (or (= eff-domain-verb "artifact-get")
+                                                                  (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb cmd-map)))))
+                                      run-handle!
+                                      (fn [st-for-cmd]
+                                        (let [cmd-res (light-core/handle-command
+                                                       st-for-cmd cmd-map (:privkey-bytes identity)
+                                                       (identity->pqc-cmd-opts identity))]
+                                          (done-one! (if hyd-read?
+                                                       (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))
+                                                       cmd-res))))]
+                                  (cond
+                                    hyd-read?
+                                    ((:hydrate-state-for-read! io)
+                                     state-file state-atom eff-domain-verb cmd-map art-relay-urls
+                                     (fn [st-hyd]
+                                       (reset! state-atom st-hyd)
+                                       (if (and (= eff-domain-verb "artifact-get")
+                                                (:hydrate-pointer-readthrough! io)
+                                                (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb cmd-map)))
+                                         ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
+                                         (run-handle! st-hyd))))
+
+                                    (and (:hydrate-pointer-readthrough! io)
+                                         (contains? mcp-readthrough-verbs eff-domain-verb))
+                                    ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
+
+                                    :else
+                                    (run-handle! @state-atom))))))
+                          finalize-handle!
+                          (fn [prev-state res1 accumulated-poll-envs]
+                            (let [after-net-prep!
+                                  (fn [res]
+                                    (when (:state res) (reset! state-atom (:state res)))
+                                    (let [new-state (or (:state res) @state-atom)
+                                          all-envs (into (vec (or accumulated-poll-envs []))
+                                                         (:net-envelopes res))
+                                          connect-wanted? (if (contains? opts :connect?)
+                                                            (boolean (:connect? opts))
+                                                            (not (:shuttle-verb? cls)))
+                                          needs-network? (and (seq all-envs) connect-wanted?)]
+                                      (if relay-submit-only?
+                                        (if (empty? all-envs)
+                                          (do
+                                            (save-state! new-state)
+                                            (finish! (:response res)))
+                                          (if-let [submit-fn (:submit-relay-envelopes-async! io)]
+                                            (if (str/blank? (str effective-relay-url))
+                                              (do
+                                                (reset! state-atom prev-state)
+                                                (finish! {"ok" false "error" "missing-relay-url"}))
+                                              (submit-fn
+                                               effective-relay-url all-envs
+                                               (fn [sub-res]
+                                                 (let [ok? (if (map? sub-res)
+                                                             (cond
+                                                               (contains? sub-res :ok?) (true? (:ok? sub-res))
+                                                               (contains? sub-res :ok) (true? (:ok sub-res))
+                                                               (contains? sub-res "ok") (true? (get sub-res "ok"))
+                                                               :else false)
+                                                             (true? sub-res))]
+                                                   (if ok?
+                                                     (do
+                                                       (save-state! new-state)
+                                                       (finish! (:response res)))
+                                                     (do
+                                                       (reset! state-atom prev-state)
+                                                       (finish! {"ok" false
+                                                                 "error" (str (or (when (map? sub-res)
+                                                                                    (or (:error sub-res) (get sub-res "error")))
+                                                                                  "relay-send-failed"))})))))))
+                                            (do
+                                              (save-state! new-state)
+                                              (finish! (:response res)))))
+                                        (if-not needs-network?
+                                          (do
+                                            (save-state! new-state)
+                                            (finish! (:response res)))
+                                          ((:connect-validators! io)
+                                           identity bootstrap opts
+                                           (fn [conn-res]
+                                             (if-not (:ok? conn-res)
+                                               (finish! {"ok" false "error" (or (:error conn-res) "listener-disabled")})
+                                               ((:send-and-close! io)
+                                                conn-res all-envs
+                                                (fn [sent?]
+                                                  (if sent?
+                                                    (do
+                                                      (save-state! new-state)
+                                                      (finish! (:response res)))
+                                                    (finish! {"ok" false "error" "connection-closed"})))))))))))]
+                              (when (and (= "artifact-revoke" eff-domain-verb) art-relay (:post-artifact-fire-and-forget! io))
+                                ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res1)))
+                              (if-let [exec-planned! (:execute-planned-effects! io)]
+                                (exec-planned! state-atom eff-domain-verb cmd-map
+                                               (assoc res1 :blob-auth-identity identity)
+                                               art-relay
+                                               #(after-net-prep! (dissoc % :blob-auth-identity)))
+                                (if (and art-relay (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb) (:replicate-pointer! io))
+                                  ((:replicate-pointer! io) state-atom eff-domain-verb (assoc res1 :blob-auth-identity identity) art-relay #(after-net-prep! res1))
+                                  (after-net-prep! res1)))))]
+                      (safe-poll-once!
+                       (fn [initial-poll-envs]
+                         (let [wait-interval-ms (or (:mcp-wait-poll-interval-ms opts)
+                                                    light-rt/default-mcp-wait-poll-interval-ms)
+                               delay-fn (:delay! io)
+                               has-wait-poller? (boolean (and mcp-wait-poll? poll-wanted? delay-fn))]
+                           (letfn [(step! [rem-ms acc-envs]
+                                     (dispatch-once!
+                                      (fn [{:keys [prev-state res1]}]
+                                        (let [plan (when has-wait-poller?
+                                                     (light-rt/plan-mcp-wait-poll
+                                                      {:verb verb
+                                                       :resp (:response res1)
+                                                       :remaining-ms rem-ms
+                                                       :poll-interval-ms wait-interval-ms
+                                                       :has-poller? has-wait-poller?
+                                                       :peek? peek?}))]
+                                          (if (and plan (:continue? plan))
+                                            (delay-fn (:delay-ms plan)
+                                                      (fn []
+                                                        (safe-poll-once!
+                                                         (fn [more-envs]
+                                                           (step! (:next-remaining-ms plan)
+                                                                  (into acc-envs more-envs))))))
+                                            (finalize-handle! prev-state res1 acc-envs))))))]
+                             (step! (if mcp-wait-poll?
+                                      (light-rt/resolve-mcp-wait-budget-ms cmd-map opts)
+                                      0)
+                                    (vec (or initial-poll-envs []))))))))))]
+            (if sync-needed?
+              ((:sync-account! io)
+               state-atom bootstrap (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity)
+               (cond-> (or opts {})
+                 (and (not (:relay-url opts)) effective-relay-url) (assoc :relay-url effective-relay-url)
+                 true (assoc :identity identity))
+               after-sync!)
+              (after-sync! nil))))]
+    (if (and (:directory-fetch? cls0) (:fetch-directory-descriptor! io))
+      (let [nick (or (get raw-cmd-map "nickname") (:nickname raw-cmd-map)
+                     (get raw-cmd-map "name") (:name raw-cmd-map))
+            dom (or (get raw-cmd-map "domain") (:domain raw-cmd-map) "bitecho.org")]
+        (if (and (string? nick) (not (str/blank? nick)))
+          ((:fetch-directory-descriptor! io)
+           dom nick
+           (assoc (or opts {})
+                  :identity identity
+                  :pubkey (or (:pubkey-hex identity) (:pubkey identity))
+                  :privkey-bytes (:privkey-bytes identity))
+           (fn [desc]
+             (run-cmd-with-map! (cond-> raw-cmd-map desc (assoc "descriptor" desc)))))
+          (run-cmd-with-map! raw-cmd-map)))
+      (run-cmd-with-map! raw-cmd-map))))
+
 (defn run-one-shot!
-  "Shared cross-platform CPS-capable one-shot CLI command orchestrator.
-   Eliminates ~250-350L of duplicated logic across `node_main.cljs` and `shell/light_node.clj`.
-   Uses pure `light-rt/hydrate-startup-state` and `light-rt/classify-command-execution`."
+  "Executes a single CPS-capable one-shot light-node command across `node_main.cljs`
+   and `shell/light_node.clj`, delegating command execution to `execute-hydrated-command-async!`."
   [opts io]
   (let [state-dir (:state-dir opts)
         raw-cmd-map (:cmd-map opts)
@@ -837,188 +1154,13 @@
                               (try ((:save-state! io) state-file initial-state)
                                    (catch #?(:clj Throwable :cljs :default) _ nil)))
                           state-atom ((:make-state-atom io) initial-state)
-                          verb (when (map? raw-cmd-map) (get raw-cmd-map "cmd"))
-                          effective-relay-url ((:resolve-relay-url io) opts bootstrap)
-                          cls0 (light-rt/classify-command-execution verb raw-cmd-map opts effective-relay-url)
-                          run-cmd-with-map!
-                          (fn [dir-cmd-map]
-                            (let [cmd-map ((:enrich-artifact-cmd-map io) verb dir-cmd-map effective-relay-url)
-                                  cls (light-rt/classify-command-execution verb cmd-map opts effective-relay-url)
-                                  eff-domain-verb (:eff-domain-verb cls)
-                                  after-sync!
-                                  (fn []
-                                    (let [after-poll!
-                                          (fn [poll-auto-envs]
-                                            (let [after-cmd!
-                                                  (fn [res0]
-                                                    (when (:state res0) (reset! state-atom (:state res0)))
-                                                    (when (and state-file (seq (:cache-effects res0)))
-                                                      ((:execute-cache-effects! io) state-file (:cache-effects res0) state-atom))
-                                                    (let [out-write-res ((:maybe-write-artifact-out-file! io)
-                                                                         eff-domain-verb cmd-map (:response res0) state-atom)
-                                                          res1 (if (:applied? out-write-res)
-                                                                 (assoc res0 :response (:response out-write-res) :state @state-atom)
-                                                                 res0)
-                                                          art-relay (light-rt/extract-cmd-relay-url cmd-map effective-relay-url)
-                                                          after-net-prep!
-                                                          (fn [res]
-                                                            (when (:state res) (reset! state-atom (:state res)))
-                                                            (let [new-state (or (:state res) @state-atom)
-                                                                  all-envs (into (vec (or poll-auto-envs [])) (:net-envelopes res))
-                                                                  connect-wanted? (if (contains? opts :connect?)
-                                                                                    (boolean (:connect? opts))
-                                                                                    (not (:shuttle-verb? cls)))
-                                                                  needs-network? (and (seq all-envs) connect-wanted?)]
-                                                              (if-not needs-network?
-                                                                (do
-                                                                  (when-not (get cmd-map "peek")
-                                                                    ((:save-state! io) state-file new-state))
-                                                                  (emit! (:response res))
-                                                                  (finish-exit! (:response res) (response->exit-code (:response res))))
-                                                                ((:connect-validators! io)
-                                                                 identity bootstrap opts
-                                                                 (fn [conn-res]
-                                                                   (if-not (:ok? conn-res)
-                                                                     (let [err {"ok" false "error" (or (:error conn-res) "listener-disabled")}]
-                                                                       (emit! err)
-                                                                       (finish-exit! err (response->exit-code err)))
-                                                                     ((:send-and-close! io)
-                                                                      conn-res all-envs
-                                                                      (fn [sent?]
-                                                                        (if sent?
-                                                                          (do
-                                                                            (when-not (get cmd-map "peek")
-                                                                              ((:save-state! io) state-file new-state))
-                                                                            (emit! (:response res))
-                                                                            (finish-exit! (:response res) (response->exit-code (:response res))))
-                                                                          (let [err {"ok" false "error" "connection-closed"}]
-                                                                            (emit! err)
-                                                                            (finish-exit! err (response->exit-code err))))))))))))]
-                                                      (when (and (= "artifact-revoke" eff-domain-verb) art-relay)
-                                                        ((:post-artifact-fire-and-forget! io) art-relay eff-domain-verb (:response res1)))
-                                                      (if-let [exec-planned! (:execute-planned-effects! io)]
-                                                        (exec-planned! state-atom eff-domain-verb cmd-map
-                                                                       (assoc res1 :blob-auth-identity identity)
-                                                                       art-relay
-                                                                       #(after-net-prep! (dissoc % :blob-auth-identity)))
-                                                        (if (and art-relay (contains? #{"anchor-subnet" "capability-publish"} eff-domain-verb) (:replicate-pointer! io))
-                                                          ((:replicate-pointer! io) state-atom eff-domain-verb (assoc res1 :blob-auth-identity identity) art-relay #(after-net-prep! res1))
-                                                          (after-net-prep! res1)))))]
-                                              (cond
-                                                (:stage-c-verb? cls)
-                                                ((:handle-stage-c-verb! io) verb cmd-map state-atom identity state-file effective-relay-url opts after-cmd!)
-
-                                                (and (:faucet-claim-verb? cls) (:handle-faucet-claim! io))
-                                                ((:handle-faucet-claim! io) cmd-map state-atom identity after-cmd!)
-
-                                                (and (:statusz-verb? cls) (:handle-statusz! io))
-                                                ((:handle-statusz! io) cmd-map state-atom identity effective-relay-url opts after-cmd!)
-
-                                                (and (:chunked-artifact-put-verb? cls) (:handle-artifact-put-chunked! io))
-                                                ((:handle-artifact-put-chunked! io) cmd-map state-atom identity effective-relay-url after-cmd!)
-
-                                                (and (:chunked-artifact-get-verb? cls) (:handle-artifact-get-chunked! io))
-                                                ((:handle-artifact-get-chunked! io) cmd-map state-atom identity effective-relay-url after-cmd!)
-
-                                                (:storage-put-net? cls)
-                                                (let [st0 @state-atom
-                                                      art-relay (light-rt/extract-cmd-relay-url cmd-map effective-relay-url)
-                                                      art-relay-urls (vec (remove str/blank? [art-relay]))
-                                                      hyd-read? (boolean (and state-file
-                                                                              (seq (cache/resolve-read-chain-cids st0 "storage-put" cmd-map))))
-                                                      run-prep!
-                                                      (fn [st-for-prep]
-                                                        (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id st-for-prep) "global"))
-                                                              prep (light-core/prepare-storage-put st-for-prep cmd-map (:privkey-bytes identity) sub-str)]
-                                                          (if-not (:ok? prep)
-                                                            (after-cmd! (cond-> (dissoc prep :ok?)
-                                                                          (and hyd-read? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
-                                                            ((:post-artifact! io)
-                                                             art-relay "storage-put" (assoc (:publish-intent prep) :blob-auth-identity identity)
-                                                             (fn [net-receipt]
-                                                               (let [committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
-                                                                     committed (cond-> committed
-                                                                                 (and hyd-read? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
-                                                                 (after-cmd! (assoc (dissoc committed :ok?)
-                                                                                    :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))))))]
-                                                  (if hyd-read?
-                                                    ((:hydrate-state-for-read! io) state-file state-atom "storage-put" cmd-map art-relay-urls run-prep!)
-                                                    (run-prep! st0)))
-
-                                                (:artifact-put-net? cls)
-                                                (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "global"))
-                                                      prep (light-core/prepare-artifact-put @state-atom cmd-map (:privkey-bytes identity) sub-str)]
-                                                  (if-not (:ok? prep)
-                                                    (after-cmd! (dissoc prep :ok?))
-                                                    (let [art-relay (light-rt/extract-cmd-relay-url cmd-map effective-relay-url)
-                                                          finish-art! (fn [net-receipt]
-                                                                        (let [committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
-                                                                          (after-cmd! (assoc (dissoc committed :ok?)
-                                                                                             :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))]
-                                                      (if art-relay
-                                                        ((:post-artifact! io) art-relay "artifact-put" (assoc (:publish-intent prep) :blob-auth-identity identity) finish-art!)
-                                                        (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
-
-                                                :else
-                                                (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
-                                                      art-relay-urls (light-rt/extract-cmd-relay-urls cmd-map effective-relay-url)
-                                                      hyd-read? (boolean (and read-blob-cmd?
-                                                                              state-file
-                                                                              (or (= eff-domain-verb "artifact-get")
-                                                                                  (seq (cache/resolve-read-chain-cids @state-atom eff-domain-verb cmd-map)))))
-                                                      run-handle!
-                                                      (fn [st-for-cmd]
-                                                        (let [cmd-res (light-core/handle-command
-                                                                       st-for-cmd cmd-map (:privkey-bytes identity)
-                                                                       (identity->pqc-cmd-opts identity))]
-                                                          (after-cmd! (if hyd-read?
-                                                                        (assoc cmd-res :state (cache/prune-inline-hot-blobs (:state cmd-res) 0))
-                                                                        cmd-res))))]
-                                                  (cond
-                                                    hyd-read?
-                                                    ((:hydrate-state-for-read! io)
-                                                     state-file state-atom eff-domain-verb cmd-map art-relay-urls
-                                                     (fn [st-hyd]
-                                                       (reset! state-atom st-hyd)
-                                                       (if (and (= eff-domain-verb "artifact-get")
-                                                                (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb cmd-map)))
-                                                         ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
-                                                         (run-handle! st-hyd))))
-
-                                                    (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status" "artifact-list" "artifact-get"} eff-domain-verb)
-                                                    ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
-
-                                                    :else
-                                                    (run-handle! @state-atom))))))]
-                                      (if (:poll-verb? cls)
-                                        ((:poll-relay-once! io) effective-relay-url identity state-atom state-file opts after-poll!)
-                                        (after-poll! []))))]
-                              (if (:sync-wanted? cls)
-                                ((:sync-account! io)
-                                 state-atom bootstrap (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity)
-                                 (assoc opts :identity identity)
-                                 (fn [sync-res]
-                                   (if (false? (:ok? sync-res))
-                                     (let [err {"ok" false "error" (:error sync-res)}]
-                                       (emit! err)
-                                       (finish-exit! err (response->exit-code err)))
-                                     (after-sync!))))
-                                (after-sync!))))]
-                      (if (:directory-fetch? cls0)
-                        (let [nick (or (get raw-cmd-map "nickname") (:nickname raw-cmd-map)
-                                       (get raw-cmd-map "name") (:name raw-cmd-map))
-                              dom (or (get raw-cmd-map "domain") (:domain raw-cmd-map) "bitecho.org")]
-                          (if (and (string? nick) (not (str/blank? nick)))
-                            ((:fetch-directory-descriptor! io)
-                             dom nick
-                             (assoc (or opts {})
-                                    :identity identity
-                                    :pubkey (or (:pubkey-hex identity) (:pubkey identity))
-                                    :privkey-bytes (:privkey-bytes identity))
-                             (fn [desc]
-                               (run-cmd-with-map! (cond-> raw-cmd-map desc (assoc "descriptor" desc)))))
-                            (run-cmd-with-map! raw-cmd-map)))
-                        (run-cmd-with-map! raw-cmd-map))))))))))))))
+                          effective-relay-url ((:resolve-relay-url io) opts bootstrap)]
+                      (execute-hydrated-command-async!
+                       state-dir state-atom state-file identity bootstrap effective-relay-url
+                       raw-cmd-map (assoc (or opts {}) :enrich-3-arity? true) io
+                       (fn [resp]
+                         (emit! resp)
+                         (finish-exit! resp (response->exit-code resp))))))))))))))))
 
 ;; =============================================================================
 ;; 6. Shared Serve-Mode Runtime Helpers (`run-serve!`)
@@ -1950,6 +2092,19 @@
            "id" nil
            "error" {"code" -32700 "message" "Parse error"}})))))
 
+(defn handle-mcp-jsonrpc-line-async!
+  "Async shared single-line MCP JSON-RPC 2.0 dispatcher calling `(on-done resp-map-or-nil)`."
+  [line parse-json write-json exec-cmd-async-fn on-done]
+  (let [trimmed (str/trim (str line))]
+    (if (str/blank? trimmed)
+      (on-done nil)
+      (let [req-map (parse-json trimmed)]
+        (if (map? req-map)
+          (mcp/handle-jsonrpc-request-async req-map exec-cmd-async-fn write-json on-done)
+          (on-done {"jsonrpc" "2.0"
+                    "id" nil
+                    "error" {"code" -32700 "message" "Parse error"}}))))))
+
 ;; =============================================================================
 ;; 9. Shared Validator Dial & Chain-State Query Orchestrators
 ;; =============================================================================
@@ -2382,23 +2537,11 @@
 ;; 14. Shared Standalone MCP Command Execution (`execute-mcp-command-async!`)
 ;; =============================================================================
 
-(def ^:private mcp-presync-verbs
-  #{"transfer" "lock-intent" "release-intent" "refund-intent"
-    "bounty-create" "bounty-settle"
-    "spend-dac-spend" "spend-dac-issue" "spend-dac-revoke"
-    "vault-create" "vault-fund" "vault-status"})
-
-(def ^:private mcp-readthrough-verbs
-  #{"verify-subnet-anchor" "capability-resolve" "capability-list"
-    "bip-status" "artifact-list" "artifact-get"})
-
 (defn execute-mcp-command-async!
   "Shared cross-platform MCP tool execution orchestrator for `--mcp` mode.
    1. Tries daemon delegation via `:try-delegate-to-daemon!` first so attached daemons stay authoritative.
-   2. In standalone mode, syncs chain-state before balance/vault/escrow mutations (and explicit `sync`),
-      polls the HTTP relay for inbound messages/broadcasts on poll verbs (`inbox`, `wait`, etc.)
-      with bounded poll-wait looping for `wait`, runs cold artifact pointer read-through when needed,
-      and awaits real HTTP relay submission fail-closed (rolling back optimistic local mutations on relay error)."
+   2. In standalone mode, delegates to `execute-hydrated-command-async!` with MCP presync,
+      bounded wait polling, safe polling diagnostics, and fail-closed relay submission."
   [state-dir state-atom identity bootstrap effective-relay-url raw-cmd-map opts io on-done]
   (let [delegate-fn (or (:try-delegate-to-daemon! io) (:try-delegate! io))
         finish! (fn [resp] (when on-done (on-done resp)))]
@@ -2408,145 +2551,16 @@
        (fn [delegated]
          (if delegated
            (finish! delegated)
-           (let [verb (when (map? raw-cmd-map) (get raw-cmd-map "cmd"))
-                 state-file (or (:state-file opts)
+           (let [state-file (or (:state-file opts)
                                 (when-let [sfp (:state-file-path io)] (sfp state-dir))
                                 (when state-dir (str state-dir "/state.fressian")))
-                 cls (light-rt/classify-command-execution verb raw-cmd-map opts effective-relay-url)
-                 explicit-sync? (:sync-wanted? cls)
-                 implicit-sync? (contains? mcp-presync-verbs verb)
-                 sync-needed? (and (:sync-account! io) (or explicit-sync? implicit-sync?))
-                 after-sync!
-                 (fn [sync-res]
-                   (if (and explicit-sync? sync-res (false? (:ok? sync-res)))
-                     (finish! {"ok" false "error" (str (or (:error sync-res) "chain-state-sync-failed"))})
-                     (let [enrich-fn (or (:enrich-artifact-cmd-map io) (fn [_ m] m))
-                           enriched (enrich-fn verb raw-cmd-map)
-                           eff-domain-verb (light-rt/effective-artifact-domain-verb verb enriched)
-                           art-relay (light-rt/extract-cmd-relay-url enriched effective-relay-url)
-                           art-relay-urls (vec (remove str/blank? [art-relay]))
-                           readthrough? (and (:hydrate-pointer-readthrough! io)
-                                             (contains? mcp-readthrough-verbs eff-domain-verb))
-                           peek? (boolean (or (:peek? opts) (get enriched "peek") (:peek enriched)))
-                           poll-fn (:poll-relay-once! io)
-                           poll-wanted? (boolean (and (:poll-verb? cls) poll-fn))
-                           safe-poll-once!
-                           (fn [on-polled]
-                             (if-not poll-wanted?
-                               (on-polled [])
-                               (let [poll-opts (assoc (or opts {})
-                                                      :peek? peek?
-                                                      :subnets (light-rt/compute-mcp-poll-subnets @state-atom enriched)
-                                                      :relay-url effective-relay-url)]
-                                 (try
-                                   (poll-fn effective-relay-url identity state-atom state-file poll-opts
-                                            (fn [auto-envs]
-                                              (on-polled (vec (or auto-envs [])))))
-                                   (catch #?(:clj Throwable :cljs :default) e
-                                     (when-let [diag-fn (:on-diagnose! io)]
-                                       (try (diag-fn {:event "diagnose"
-                                                      :reason "mcp-standalone-poll-failed"
-                                                      :verb (str (or verb ""))
-                                                      :error (str (or #?(:clj (.getMessage e) :cljs (.-message e)) e))})
-                                            (catch #?(:clj Throwable :cljs :default) _ nil)))
-                                     (on-polled []))))))
-                           finalize-handle!
-                           (fn [prev-state res1 accumulated-poll-envs]
-                             (let [envs (into (vec (or accumulated-poll-envs []))
-                                              (or (:net-envelopes res1) []))
-                                   save-if-needed! (fn [st]
-                                                     (when (and state-file
-                                                                (not peek?)
-                                                                (:save-state-async! io))
-                                                       (try ((:save-state-async! io) state-file st)
-                                                            (catch #?(:clj Throwable :cljs :default) _ nil))))]
-                               (if (empty? envs)
-                                 (do
-                                   (save-if-needed! @state-atom)
-                                   (finish! (:response res1)))
-                                 (if-let [submit-fn (:submit-relay-envelopes-async! io)]
-                                   (if (str/blank? (str effective-relay-url))
-                                     (do
-                                       (reset! state-atom prev-state)
-                                       (finish! {"ok" false "error" "missing-relay-url"}))
-                                     (submit-fn
-                                      effective-relay-url envs
-                                      (fn [sub-res]
-                                        (let [ok? (if (map? sub-res)
-                                                    (cond
-                                                      (contains? sub-res :ok?) (true? (:ok? sub-res))
-                                                      (contains? sub-res :ok) (true? (:ok sub-res))
-                                                      (contains? sub-res "ok") (true? (get sub-res "ok"))
-                                                      :else false)
-                                                    (true? sub-res))]
-                                          (if ok?
-                                            (do
-                                              (save-if-needed! @state-atom)
-                                              (finish! (:response res1)))
-                                            (do
-                                              (reset! state-atom prev-state)
-                                              (finish! {"ok" false
-                                                        "error" (str (or (when (map? sub-res)
-                                                                           (or (:error sub-res) (get sub-res "error")))
-                                                                         "relay-send-failed"))})))))))
-                                   (do
-                                     (save-if-needed! @state-atom)
-                                     (finish! (:response res1)))))))
-                           exec-once!
-                           (fn []
-                             (let [prev-state @state-atom
-                                   res (light-core/handle-command
-                                        prev-state enriched (:privkey-bytes identity)
-                                        (identity->pqc-cmd-opts identity))
-                                   _ (when (:state res) (reset! state-atom (:state res)))
-                                   _ (when (and state-file (seq (:cache-effects res)) (:execute-cache-effects! io))
-                                       ((:execute-cache-effects! io) state-file (:cache-effects res) state-atom))
-                                   out-write-res (if-let [mw (:maybe-write-artifact-out-file! io)]
-                                                   (mw eff-domain-verb enriched (:response res) state-atom)
-                                                   {:applied? false})
-                                   res1 (if (:applied? out-write-res)
-                                          (assoc res :response (:response out-write-res) :state @state-atom)
-                                          res)]
-                               {:prev-state prev-state :res1 res1}))
-                           run-handle-with-poll!
-                           (fn [initial-poll-envs]
-                             (let [wait-interval-ms (or (:mcp-wait-poll-interval-ms opts)
-                                                        light-rt/default-mcp-wait-poll-interval-ms)
-                                   delay-fn (:delay! io)
-                                   has-wait-poller? (boolean (and poll-wanted? delay-fn))]
-                               (letfn [(step! [rem-ms acc-envs]
-                                         (let [{:keys [prev-state res1]} (exec-once!)
-                                               plan (light-rt/plan-mcp-wait-poll
-                                                     {:verb verb
-                                                      :resp (:response res1)
-                                                      :remaining-ms rem-ms
-                                                      :poll-interval-ms wait-interval-ms
-                                                      :has-poller? has-wait-poller?
-                                                      :peek? peek?})]
-                                           (if (:continue? plan)
-                                             (delay-fn (:delay-ms plan)
-                                                       (fn []
-                                                         (safe-poll-once!
-                                                          (fn [more-envs]
-                                                            (step! (:next-remaining-ms plan)
-                                                                   (into acc-envs more-envs))))))
-                                             (finalize-handle! prev-state res1 acc-envs))))]
-                                 (step! (light-rt/resolve-mcp-wait-budget-ms enriched opts)
-                                        (vec (or initial-poll-envs []))))))]
-                       (safe-poll-once!
-                        (fn [initial-poll-envs]
-                          (if readthrough?
-                            ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb enriched art-relay-urls
-                                                                (fn [_hydrated-state]
-                                                                  (run-handle-with-poll! initial-poll-envs)))
-                            (run-handle-with-poll! initial-poll-envs)))))))]
-             (if sync-needed?
-               ((:sync-account! io)
-                state-atom bootstrap (or (:pubkey-hex identity) (:pubkey identity)) (:privkey-bytes identity)
-                (cond-> (or opts {})
-                  (and (not (:relay-url opts)) effective-relay-url) (assoc :relay-url effective-relay-url)
-                  true (assoc :identity identity))
-                after-sync!)
-               (after-sync! nil))))))
+                 mcp-opts (assoc (or opts {})
+                                 :mcp-presync? true
+                                 :mcp-wait-poll? true
+                                 :mcp-safe-poll? true
+                                 :relay-submit-only? true)]
+             (execute-hydrated-command-async!
+              state-dir state-atom state-file identity bootstrap effective-relay-url
+              raw-cmd-map mcp-opts io finish!)))))
       (finish! {"ok" false "error" "missing-delegate-fn"}))))
 
