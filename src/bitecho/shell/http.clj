@@ -1477,11 +1477,26 @@
 (defonce ^:private default-voucher-ledger-atom
   (atom (transport-rpc/init-voucher-ledger-state)))
 
+(defonce ^:private default-storage-metering-atom
+  (atom (transport-rpc/init-storage-metering-state)))
+
+(defn- apply-storage-rpc-metering!
+  "Applies pure `transport-rpc/reduce-storage-rpc-metering` against `meter-atom`
+   (default `:metering-mode :shadow`, zero voucher secrets logged)."
+  [meter-atom ev policy]
+  (let [res-box (volatile! nil)]
+    (swap! meter-atom
+           (fn [st]
+             (let [[st' r] (transport-rpc/reduce-storage-rpc-metering st ev policy)]
+               (vreset! res-box r)
+               st')))
+    @res-box))
+
 (defn build-jvm-rpc-ctx
-  "BIP-039 Wave E (Axiom H1) + BIP-038 Gate 4 (Axiom H1): Production JVM RPC context builder
-   invoked by `handle-relay-send` (`POST /relay/v1/send`) when `:rpc-ctx` is not overridden.
-   Binds all 13 canonical RPC ops directly to `relay-atom`, `subnet-runtime`, and `config`,
-   and threads `:voucher-ledger-atom` for server-side Spend-DAC spend/nullifier tracking."
+  "BIP-039 Wave E (Axiom H1) + BIP-038 Gate 4 (Axiom H1) + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 2:
+   Production JVM RPC context builder invoked by `handle-relay-send` (`POST /relay/v1/send`)
+   when `:rpc-ctx` is not overridden. Binds all canonical RPC ops directly to `relay-atom`,
+   `subnet-runtime`, and `config`, threading `:voucher-ledger-atom` and `:storage-metering-atom`."
   [relay-atom subnet-runtime config]
   (let [subnet-st (when (and subnet-runtime (:subnet-atom subnet-runtime))
                     @(:subnet-atom subnet-runtime))
@@ -1494,7 +1509,13 @@
         trusted-anchors (set (or (:trusted-dac-anchors config)
                                  (when-let [a (get-in subnet-st [:config :trusted-dac-anchors])] a)
                                  []))
-        revoked-dacs (set (or (:revoked-dacs config) []))]
+        revoked-dacs (set (or (:revoked-dacs config) []))
+        meter-atom (or (:storage-metering-atom config)
+                       (:storage-metering-atom subnet-runtime)
+                       default-storage-metering-atom)
+        meter-policy (merge {:metering-mode :shadow}
+                            (when (map? (:storage-metering-policy config))
+                              (:storage-metering-policy config)))]
     {:paid-reads-enabled? (boolean (:paid-reads-enabled? config))
      :current-epoch cur-ep
      :trusted-dac-anchors trusted-anchors
@@ -1575,24 +1596,85 @@
           {:ok? true :data payload}))
 
       :blob-put
-      (fn [p]
+      (fn [p auth-ctx]
         (let [raw-bytes (or (:bytes p)
-                            (when-let [hx (:bytes-hex p)] (basalt/hex->bytes hx)))]
-          (if-not (and raw-bytes subnet-runtime)
-            {:ok? false :error (if raw-bytes :subnet-runtime-unavailable :missing-blob-bytes)}
+                            (when-let [hx (:bytes-hex p)] (basalt/hex->bytes hx)))
+              verified-sender (:sender auth-ctx)]
+          (cond
+            (not raw-bytes)
+            {:ok? false :error :missing-blob-bytes}
+
+            (not subnet-runtime)
+            {:ok? false :error :subnet-runtime-unavailable}
+
+            (or (not (string? verified-sender)) (str/blank? verified-sender))
+            {:ok? false :error :rpc-unverified-sender}
+
+            :else
             (let [cid (basalt/bytes->hex (crypto/sha256 raw-bytes))
-                  r (infra/submit-event! subnet-runtime
-                                         {:type :publish-blob
-                                          :blob {:blob/cid cid
-                                                 :blob/bytes raw-bytes
-                                                 :blob/media-type (or (:media-type p) "application/octet-stream")}
-                                          :now-ms (System/currentTimeMillis)})]
-              (if (:ok? r)
-                {:ok? true :data {:cid cid :size_bytes (alength ^bytes raw-bytes)}}
-                {:ok? false :error (or (:error r) :blob-put-failed)})))))
+                  mres (apply-storage-rpc-metering!
+                        meter-atom
+                        {:op :blob-put
+                         :sender verified-sender
+                         :cid cid
+                         :bytes-count (alength ^bytes raw-bytes)
+                         :subnet (or (:subnet p) (:subnet-id subnet-st))
+                         :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
+                        meter-policy)]
+              (if-not (:ok? mres)
+                {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
+                (let [r (infra/submit-event! subnet-runtime
+                                             {:type :publish-blob
+                                              :sender verified-sender
+                                              :blob {:blob/cid cid
+                                                     :blob/bytes raw-bytes
+                                                     :blob/media-type (or (:media-type p) "application/octet-stream")}
+                                              :now-ms (System/currentTimeMillis)})]
+                  (if (:ok? r)
+                    {:ok? true :data {:cid cid :size_bytes (alength ^bytes raw-bytes)}}
+                    {:ok? false :error (or (:error r) :blob-put-failed)})))))))
+
+      :blob-put-chunk
+      (fn [p auth-ctx]
+        (let [raw-bytes (:bytes p)
+              cid (when (string? (:cid p)) (str/lower-case (:cid p)))
+              verified-sender (:sender auth-ctx)]
+          (cond
+            (not (and raw-bytes cid))
+            {:ok? false :error :invalid-chunk-bytes}
+
+            (not subnet-runtime)
+            {:ok? false :error :subnet-runtime-unavailable}
+
+            (or (not (string? verified-sender)) (str/blank? verified-sender))
+            {:ok? false :error :rpc-unverified-sender}
+
+            :else
+            (let [sz (alength ^bytes raw-bytes)
+                  mres (apply-storage-rpc-metering!
+                        meter-atom
+                        {:op :blob-put-chunk
+                         :sender verified-sender
+                         :cid cid
+                         :bytes-count sz
+                         :subnet (or (:subnet p) (:subnet-id subnet-st))
+                         :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
+                        meter-policy)]
+              (if-not (:ok? mres)
+                {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
+                (let [r (infra/submit-event! subnet-runtime
+                                             {:type :publish-blob
+                                              :sender verified-sender
+                                              :blob {:blob/cid cid
+                                                     :blob/bytes raw-bytes
+                                                     :blob/media-type (or (:media-type p) "application/octet-stream")}
+                                              :now-ms (System/currentTimeMillis)})]
+                  (if (:ok? r)
+                    {:ok? true :data {:cid cid :stored? true :bytes_received sz}}
+                    {:ok? false :error (or (:error r) :blob-put-failed)})))))))
 
       :blob-get-chunk
-      (fn [p]
+      (fn [p auth-ctx]
         (let [cid (or (:cid p) (get p "cid"))
               offset (long (or (:offset p) 0))
               length (long (or (:length p) transport-rpc/max-blob-chunk-bytes))
@@ -1610,33 +1692,70 @@
             (let [total (alength ^bytes raw-bytes)
                   start (min total (max 0 offset))
                   end (min total (+ start (min length transport-rpc/max-blob-chunk-bytes)))
-                  slice (java.util.Arrays/copyOfRange ^bytes raw-bytes (int start) (int end))]
-              {:ok? true :data {:cid cid :offset start :length (alength slice) :total_bytes total :bytes slice}}))))
+                  slice (java.util.Arrays/copyOfRange ^bytes raw-bytes (int start) (int end))
+                  mres (apply-storage-rpc-metering!
+                        meter-atom
+                        {:op :blob-get-chunk
+                         :sender (or (:sender auth-ctx) "anon")
+                         :cid cid
+                         :bytes-count (alength slice)
+                         :subnet (or (:subnet p) (:subnet-id subnet-st))
+                         :public-web-allowlisted? (contains? (or (:public-blob-cids config) #{})
+                                                             (str/lower-case (str cid)))
+                         :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
+                        meter-policy)]
+              (if-not (:ok? mres)
+                {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
+                {:ok? true :data {:cid cid :offset start :length (alength slice) :total_bytes total :bytes slice}})))))
 
       :pointer-put
-      (fn [p]
-        (if-not (and (map? (:pointer p)) subnet-runtime)
-          {:ok? false :error (if subnet-runtime :invalid-pointer :subnet-runtime-unavailable)}
-          (let [ptr (core-infra/normalize-artifact-pointer (:pointer p))
-                now-ms (System/currentTimeMillis)
-                _ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
-                    (infra/resolve-cid-blob! subnet-runtime (:pointer/target ptr) now-ms)
-                    (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
-                      (let [inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
-                            sid (or (:subnet-id inst) (:pointer/subnet ptr))
-                            prev-ptr (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
-                                         (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
-                            prev-target (:pointer/target prev-ptr)]
-                        (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
-                          (infra/resolve-cid-blob! subnet-runtime prev-target now-ms)))))
-                r (infra/submit-event! subnet-runtime
-                                       {:type :publish-pointer
-                                        :pointer ptr
-                                        :sender (or (:pointer/authority ptr) (:sender p))
-                                        :now-ms now-ms})]
-            (if (:ok? r)
-              {:ok? true :data {:pointer ptr}}
-              {:ok? false :error (or (:error r) :pointer-put-failed)}))))
+      (fn [p auth-ctx]
+        (let [verified-sender (:sender auth-ctx)]
+          (cond
+            (not (map? (:pointer p)))
+            {:ok? false :error :invalid-pointer}
+
+            (not subnet-runtime)
+            {:ok? false :error :subnet-runtime-unavailable}
+
+            (or (not (string? verified-sender)) (str/blank? verified-sender))
+            {:ok? false :error :rpc-unverified-sender}
+
+            :else
+            (let [ptr (core-infra/normalize-artifact-pointer (:pointer p))
+                  quorum-signers (transport-rpc/extract-quorum-signers-for-pointer (:policy subnet-st) ptr)]
+              (if-not (transport-rpc/pointer-sender-authorized? ptr verified-sender {:quorum-signers quorum-signers})
+                {:ok? false :error :unauthorized-pointer-sender}
+                (let [mres (apply-storage-rpc-metering!
+                            meter-atom
+                            {:op :pointer-put
+                             :sender verified-sender
+                             :cid (str (or (:pointer/subnet ptr) "") "/" (or (:pointer/path ptr) "") "@" (or (:pointer/seq ptr) 0))
+                             :bytes-count 0
+                             :subnet (:pointer/subnet ptr)
+                             :voucher-balance (long (or (get-in auth-ctx [:voucher :cap]) 0))}
+                            meter-policy)]
+                  (if-not (:ok? mres)
+                    {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
+                    (let [now-ms (System/currentTimeMillis)
+                          _ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
+                              (infra/resolve-cid-blob! subnet-runtime (:pointer/target ptr) now-ms)
+                              (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
+                                (let [inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
+                                      sid (or (:subnet-id inst) (:pointer/subnet ptr))
+                                      prev-ptr (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
+                                                   (get-in inst [:data :pointers [(:pointer/subnet ptr) (:pointer/path ptr)]]))
+                                      prev-target (:pointer/target prev-ptr)]
+                                  (when (and (string? prev-target) (not= prev-target (:pointer/target ptr)))
+                                    (infra/resolve-cid-blob! subnet-runtime prev-target now-ms)))))
+                          r (infra/submit-event! subnet-runtime
+                                                 {:type :publish-pointer
+                                                  :pointer ptr
+                                                  :sender verified-sender
+                                                  :now-ms now-ms})]
+                      (if (:ok? r)
+                        {:ok? true :data {:pointer ptr}}
+                        {:ok? false :error (or (:error r) :pointer-put-failed)})))))))))
 
       :pointer-get
       (fn [p]
