@@ -499,7 +499,44 @@
             (str/join "/" segs)))))))
 
 (def ^:private public-web-exact-paths
-  #{"" "skill" "healthz" "statusz" "bootstrap.txt" "manifest.json" "favicon.ico"})
+  #{"" "skill" "SKILL.md" "healthz" "statusz" "bootstrap.txt" "manifest.json" "favicon.ico"})
+
+(defn web-subpath-candidates
+  "Pure Sans-IO candidate pointer paths for a sanitized web `subpath` (shared across JVM `shell/http`
+   and Node `full_node_main`).
+   - Empty subpath resolves `web/index.html` then `web/index.md`.
+   - `\"blog\"` resolves `web/blog/index.html` then `web/blog/index.md`.
+   - `\"skill\"` (case-insensitive) aliases canonical `\"web/SKILL.md\"` first so `/skill` always
+     serves the `doc-blog-signers` `web/SKILL.md` pointer ahead of any legacy `skill` pointer.
+   - Pass `{:include-bare? true}` when bare non-`web/` pointer paths (e.g. `config/*`, `devnet/*`)
+     should also be checked."
+  ([subpath]
+   (web-subpath-candidates subpath {}))
+  ([subpath {:keys [include-bare?]}]
+   (let [s (or subpath "")]
+     (cond
+       (str/blank? s)
+       ["web/index.html" "web/index.md"]
+
+       (= s "blog")
+       ["web/blog/index.html" "web/blog/index.md"]
+
+       (= (str/lower-case s) "skill")
+       (if include-bare?
+         ["web/SKILL.md" "web/skill" "skill"]
+         ["web/SKILL.md" "web/skill"])
+
+       :else
+       (if include-bare?
+         [(str "web/" s)
+          s
+          (str "web/" s ".html")
+          (str "web/" s "/index.html")
+          (str "web/" s "/index.md")]
+         [(str "web/" s)
+          (str "web/" s ".html")
+          (str "web/" s "/index.html")
+          (str "web/" s "/index.md")])))))
 
 (def ^:private public-web-prefixes
   ["app/" "dist/" "config/" "devnet/" "skill/" "incidents/" "docs/"])

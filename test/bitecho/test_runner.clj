@@ -178,6 +178,7 @@
             [bitecho.track1-p1-faucet-and-revoke-test]
             [bitecho.ultra-pilot-p1-cli-onboarding-test]
             [bitecho.v02322-hotfix-test]
+            [bitecho.web-skill-alias-parity-test]
             [bitecho.window1-ceremony-prep-test]
             [bitecho.window1-step2-mldsa65-shell-test]
             [bitecho.window1-step2b-fleet-mldsa65-test]

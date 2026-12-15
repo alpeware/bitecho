@@ -2102,14 +2102,7 @@
   "Zero-Sync-IO async web blob resolver: checks subnet pointers first, then falls back to `resolve-safe-content-root-async!`."
   [config rt req-path now-ms cb]
   (if-let [subpath (core-infra/sanitize-web-subpath req-path)]
-    (let [try-paths (cond
-                      (str/blank? subpath) ["web/index.html" "web/index.md"]
-                      (= subpath "blog") ["web/blog/index.html" "web/blog/index.md"]
-                      :else [(str "web/" subpath)
-                             subpath
-                             (str "web/" subpath ".html")
-                             (str "web/" subpath "/index.html")
-                             (str "web/" subpath "/index.md")])
+    (let [try-paths (core-infra/web-subpath-candidates subpath {:include-bare? true})
           ptr-res (loop [ps try-paths]
                     (if-let [p (first ps)]
                       (let [r (resolve-path-blob! rt p now-ms)]

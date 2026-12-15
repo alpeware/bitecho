@@ -605,30 +605,12 @@
 (defn- resolve-web-blob!
   [config rt req-path now-ms]
   (if-let [subpath (sanitize-web-subpath req-path)]
-    (let [ptr-res (cond
-                    (str/blank? subpath)
-                    (let [r1 (infra/resolve-path-blob! rt "web/index.html" now-ms)]
-                      (if (or (:ok? r1) (:denied? r1))
-                        r1
-                        (infra/resolve-path-blob! rt "web/index.md" now-ms)))
-
-                    (= subpath "blog")
-                    (let [r1 (infra/resolve-path-blob! rt "web/blog/index.html" now-ms)]
-                      (if (or (:ok? r1) (:denied? r1))
-                        r1
-                        (infra/resolve-path-blob! rt "web/blog/index.md" now-ms)))
-
-                    :else
-                    (let [r-direct (infra/resolve-path-blob! rt (str "web/" subpath) now-ms)]
-                      (if (or (:ok? r-direct) (:denied? r-direct))
-                        r-direct
-                        (let [r-html (infra/resolve-path-blob! rt (str "web/" subpath ".html") now-ms)]
-                          (if (or (:ok? r-html) (:denied? r-html))
-                            r-html
-                            (let [r-idx (infra/resolve-path-blob! rt (str "web/" subpath "/index.html") now-ms)]
-                              (if (or (:ok? r-idx) (:denied? r-idx))
-                                r-idx
-                                (infra/resolve-path-blob! rt (str "web/" subpath "/index.md") now-ms))))))))]
+    (let [try-paths (core-infra/web-subpath-candidates subpath)
+          ptr-res (loop [ps try-paths]
+                    (if-let [p (first ps)]
+                      (let [r (infra/resolve-path-blob! rt p now-ms)]
+                        (if (or (:ok? r) (:denied? r)) r (recur (rest ps))))
+                      {:ok? false :error :not-found}))]
       (cond
         (:ok? ptr-res) ptr-res
         (:denied? ptr-res) ptr-res
