@@ -4806,6 +4806,41 @@
                               "pending_delivery" true
                               "p2p" (boolean (get-in prep [:fanout-intent :p2p-open?])))))))
 
+(defn- parse-optional-nonneg-seq
+  "Pure parser for optional `since_seq` inbox filter. Returns `{:ok? true :value nil}` when absent,
+   `{:ok? true :value <nonneg-long>}` when valid, or `{:ok? false}` on malformed/negative values."
+  [cmd-map]
+  (let [has-key? (some #(contains? cmd-map %) ["since_seq" "since-seq" :since_seq :since-seq])
+        raw (when has-key?
+              (or (get cmd-map "since_seq") (get cmd-map "since-seq")
+                  (:since_seq cmd-map) (:since-seq cmd-map)))]
+    (cond
+      (or (not has-key?) (nil? raw))
+      {:ok? true :value nil}
+
+      (integer? raw)
+      (if (>= raw 0)
+        {:ok? true :value (long raw)}
+        {:ok? false})
+
+      (and (string? raw) (re-matches #"^[0-9]+$" (str/trim raw)))
+      (let [s (str/trim raw)]
+        (try
+          {:ok? true :value #?(:clj (Long/parseLong s) :cljs (js/parseInt s 10))}
+          (catch #?(:clj Exception :cljs :default) _ {:ok? false})))
+
+      :else
+      {:ok? false})))
+
+(defn- inbox-entry-seq
+  [entry]
+  (let [v (or (:seq entry) (get entry "seq")
+              (:broadcast_seq entry) (:broadcast-seq entry)
+              (get entry "broadcast_seq") (get entry "broadcast-seq")
+              (:relay_seq entry) (:relay-seq entry)
+              (get entry "relay_seq") (get entry "relay-seq"))]
+    (when (number? v) (long v))))
+
 (defn- exec-inbox
   ([state] (exec-inbox state {}))
   ([state cmd-map]
@@ -4813,64 +4848,88 @@
                      (get cmd-map "subnet") (:subnet cmd-map))
          subnet-filter (when (and raw-sub (not (str/blank? (str raw-sub))))
                          (str raw-sub))
-         peek? (boolean (or (get cmd-map "peek") (:peek cmd-map) (true? (get cmd-map :peek))))
-         matches-subnet? (fn [entry]
-                           (if (nil? subnet-filter)
-                             true
-                             (let [entry-sub (str (or (:subnet-id entry) (:subnet_id entry)
-                                                      (get entry "subnet_id") (get entry "subnet-id")
-                                                      ""))]
-                               (or (= subnet-filter entry-sub)
-                                   (config/equivalent-subnet-id? subnet-filter entry-sub (:active-network-uri state))))))
-         inbox-entries (vec (:inbox state))
-         bcast-entries (vec (:broadcast-inbox state))
-         matched-inbox (filterv matches-subnet? inbox-entries)
-         rem-inbox (if subnet-filter (filterv (complement matches-subnet?) inbox-entries) [])
-         matched-bcasts (filterv matches-subnet? bcast-entries)
-         rem-bcasts (if subnet-filter (filterv (complement matches-subnet?) bcast-entries) [])
-         enrich-entry (fn [m]
-                        (let [clean-m (dissoc m :from_petname :from-petname "from_petname" "from-petname")
-                              sender (or (:from clean-m) (get clean-m "from"))
-                              pname (when sender (pubkey->petname state sender))
-                              sub-id (or (:subnet-id clean-m) (:subnet_id clean-m) (get clean-m "subnet_id") (get clean-m "subnet-id"))
-                              msg-id (or (:msg-id clean-m) (:msg_id clean-m) (get clean-m "msg_id") (get clean-m "msg-id"))]
-                          (cond-> clean-m
-                            pname (assoc :from_petname pname "from_petname" pname)
-                            sub-id (assoc :subnet-id (str sub-id) :subnet_id (str sub-id) "subnet_id" (str sub-id))
-                            msg-id (assoc :msg-id (str msg-id) :msg_id (str msg-id) "msg_id" (str msg-id)))))
-         enriched-msgs (mapv enrich-entry matched-inbox)
-         enriched-bcasts (mapv enrich-entry matched-bcasts)
-         all-offers (vec (vals (:pending-offers state)))
-         matched-offers (if subnet-filter (filterv matches-subnet? all-offers) all-offers)
-         enriched-offers (mapv (fn [o]
-                                 (let [clean-o (dissoc o :petname :nickname :caller_petname :caller-petname
-                                                       "petname" "nickname" "caller_petname" "caller-petname")
-                                       caller (or (:caller clean-o) (get clean-o "caller"))
-                                       pname (when caller (pubkey->petname state caller))]
-                                   (cond-> clean-o
-                                     pname (assoc :caller_petname pname "caller_petname" pname))))
-                               matched-offers)
-         all-rendezvous (vec (vals (:pending-rendezvous state)))
-         matched-rendezvous (if subnet-filter (filterv matches-subnet? all-rendezvous) all-rendezvous)
-         enriched-rendezvous (mapv (fn [r]
-                                     (let [clean-r (dissoc r :caller_petname :caller-petname "caller_petname" "caller-petname")
-                                           caller (or (:caller clean-r) (get clean-r "caller"))
+         since-res (parse-optional-nonneg-seq cmd-map)]
+     (if-not (:ok? since-res)
+       (let [st' (update-in state [:diagnostics :inbox-invalid-since-seq] (fnil inc 0))]
+         {:state st'
+          :response {"ok" false
+                     "error" "invalid-since-seq"}
+          :effects [{:effect :diagnose
+                     :type :diagnose
+                     :reason :inbox-invalid-since-seq}]
+          :net-envelopes []
+          :stdout-events []})
+       (let [since-seq (:value since-res)
+             peek? (boolean (or (get cmd-map "peek") (:peek cmd-map) (true? (get cmd-map :peek))))
+             matches-subnet? (fn [entry]
+                               (if (nil? subnet-filter)
+                                 true
+                                 (let [entry-sub (str (or (:subnet-id entry) (:subnet_id entry)
+                                                          (get entry "subnet_id") (get entry "subnet-id")
+                                                          ""))]
+                                   (or (= subnet-filter entry-sub)
+                                       (config/equivalent-subnet-id? subnet-filter entry-sub (:active-network-uri state))))))
+             matches-seq? (fn [entry]
+                            (if (nil? since-seq)
+                              true
+                              (let [s (inbox-entry-seq entry)]
+                                (boolean (and (some? s) (> s since-seq))))))
+             matches-entry? (fn [entry]
+                              (and (matches-subnet? entry) (matches-seq? entry)))
+             inbox-entries (vec (:inbox state))
+             bcast-entries (vec (:broadcast-inbox state))
+             matched-inbox (filterv matches-entry? inbox-entries)
+             rem-inbox (if (or subnet-filter (some? since-seq))
+                         (filterv (complement matches-entry?) inbox-entries)
+                         [])
+             matched-bcasts (filterv matches-entry? bcast-entries)
+             rem-bcasts (if (or subnet-filter (some? since-seq))
+                          (filterv (complement matches-entry?) bcast-entries)
+                          [])
+             enrich-entry (fn [m]
+                            (let [clean-m (dissoc m :from_petname :from-petname "from_petname" "from-petname")
+                                  sender (or (:from clean-m) (get clean-m "from"))
+                                  pname (when sender (pubkey->petname state sender))
+                                  sub-id (or (:subnet-id clean-m) (:subnet_id clean-m) (get clean-m "subnet_id") (get clean-m "subnet-id"))
+                                  msg-id (or (:msg-id clean-m) (:msg_id clean-m) (get clean-m "msg_id") (get clean-m "msg-id"))]
+                              (cond-> clean-m
+                                pname (assoc :from_petname pname "from_petname" pname)
+                                sub-id (assoc :subnet-id (str sub-id) :subnet_id (str sub-id) "subnet_id" (str sub-id))
+                                msg-id (assoc :msg-id (str msg-id) :msg_id (str msg-id) "msg_id" (str msg-id)))))
+             enriched-msgs (mapv enrich-entry matched-inbox)
+             enriched-bcasts (mapv enrich-entry matched-bcasts)
+             all-offers (vec (vals (:pending-offers state)))
+             matched-offers (if subnet-filter (filterv matches-subnet? all-offers) all-offers)
+             enriched-offers (mapv (fn [o]
+                                     (let [clean-o (dissoc o :petname :nickname :caller_petname :caller-petname
+                                                           "petname" "nickname" "caller_petname" "caller-petname")
+                                           caller (or (:caller clean-o) (get clean-o "caller"))
                                            pname (when caller (pubkey->petname state caller))]
-                                       (cond-> clean-r
+                                       (cond-> clean-o
                                          pname (assoc :caller_petname pname "caller_petname" pname))))
-                                   matched-rendezvous)
-         new-state (if peek?
-                     state
-                     (assoc state :inbox rem-inbox :broadcast-inbox rem-bcasts))]
-     {:state new-state
-      :response (cond-> {"ok" true
-                         "messages" enriched-msgs
-                         "broadcasts" enriched-bcasts
-                         "pending_offers" enriched-offers
-                         "pending_rendezvous" enriched-rendezvous}
-                  peek? (assoc "peek" true))
-      :net-envelopes []
-      :stdout-events []})))
+                                   matched-offers)
+             all-rendezvous (vec (vals (:pending-rendezvous state)))
+             matched-rendezvous (if subnet-filter (filterv matches-subnet? all-rendezvous) all-rendezvous)
+             enriched-rendezvous (mapv (fn [r]
+                                         (let [clean-r (dissoc r :caller_petname :caller-petname "caller_petname" "caller-petname")
+                                               caller (or (:caller clean-r) (get clean-r "caller"))
+                                               pname (when caller (pubkey->petname state caller))]
+                                           (cond-> clean-r
+                                             pname (assoc :caller_petname pname "caller_petname" pname))))
+                                       matched-rendezvous)
+             new-state (if peek?
+                         state
+                         (assoc state :inbox rem-inbox :broadcast-inbox rem-bcasts))]
+         {:state new-state
+          :response (cond-> {"ok" true
+                             "messages" enriched-msgs
+                             "broadcasts" enriched-bcasts
+                             "pending_offers" enriched-offers
+                             "pending_rendezvous" enriched-rendezvous}
+                      peek? (assoc "peek" true)
+                      (some? since-seq) (assoc "since_seq" since-seq))
+          :net-envelopes []
+          :stdout-events []})))))
 
 (defn- exec-close [state cmd-map privkey-bytes]
   (let [resolved-sid (resolve-session-id state cmd-map :active)]
@@ -6700,6 +6759,15 @@
                               "inbox_by_subnet" inbox-by-subnet
                               "account" (:account state)
                               "dac" (dac-summary (:dac state))
+                              "faucet_spend_dac_count" (count (:faucet-spend-dacs state {}))
+                              "faucet_spend_dacs" (->> (vals (:faucet-spend-dacs state {}))
+                                                       (sort-by #(str (:dac-id %)))
+                                                       (mapv (fn [d]
+                                                               (cond-> {"dac_id" (:dac-id d)}
+                                                                 (:vault-id d) (assoc "vault_id" (:vault-id d))
+                                                                 (some? (:cap d)) (assoc "cap" (:cap d))
+                                                                 (:network-uri d) (assoc "network_uri" (:network-uri d))
+                                                                 (:faucet-url d) (assoc "faucet_url" (:faucet-url d))))))
                               "revoked_dacs_count" (count (:revoked-dacs state #{}))
                               "directory_cache_count" (count (:directory-cache state {}))
                               "escrows_count" (count (:escrows state {}))

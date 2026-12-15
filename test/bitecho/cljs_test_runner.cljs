@@ -66,6 +66,7 @@
             [bitecho.d80-bip039-wave-d-rpc-hardening-test]
             [bitecho.d84-broadcast-burn-enforcement-test]
             [bitecho.d85-mcp-shared-orchestrator-parity-test]
+            [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.economy.account-test]
             [bitecho.economy.bootstrap-sunset-test]
             [bitecho.economy.burn-test]
@@ -210,6 +211,7 @@
              'bitecho.d80-bip039-wave-d-rpc-hardening-test
              'bitecho.d84-broadcast-burn-enforcement-test
              'bitecho.d85-mcp-shared-orchestrator-parity-test
+             'bitecho.dave-pilot-mcp-ux-and-redaction-test
              'bitecho.economy.bootstrap-sunset-test
              'bitecho.ultra-pilot-p1-cli-onboarding-test
              'bitecho.v02322-hotfix-test

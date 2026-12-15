@@ -574,10 +574,45 @@
         {:ok? true
          :cmd-map (cli/desugar-cli-cmd-map cmd-map)}))))
 
+(def ^:private mcp-redacted-host-keys
+  "Host-local filesystem paths and host network topology keys stripped from MCP tool results
+   so hosted/remote MCP servers never leak server LAN IPs, P2P host candidates, or disk paths
+   (`SEC-HOSTED-MCP-STATUS-REDACTION`)."
+  ["lan_ip" :lan_ip :lan-ip
+   "mdns_hostname" :mdns_hostname :mdns-hostname
+   "default_p2p_candidates" :default_p2p_candidates :default-p2p-candidates
+   "events_out" :events_out :events-out
+   "state_dir" :state_dir :state-dir
+   "state_file" :state_file :state-file
+   "ctl_socket" :ctl_socket :ctl-socket])
+
+(def ^:private mcp-redacted-lock-keys
+  ["lock_id" :lock_id :lock-id
+   "holder_pid" :holder_pid :holder-pid])
+
+(defn redact-mcp-host-sensitive-fields
+  "Purely strips host-local paths, LAN/mDNS/P2P host endpoints, and instance lock path/PID
+   from an MCP command response map while preserving protocol/sync/account/diagnostic state."
+  [resp-map]
+  (if-not (map? resp-map)
+    resp-map
+    (let [base (apply dissoc resp-map mcp-redacted-host-keys)
+          scrub-lock (fn [m k]
+                       (if (map? (get m k))
+                         (update m k #(apply dissoc % mcp-redacted-lock-keys))
+                         m))]
+      (-> base
+          (scrub-lock "instance_lock")
+          (scrub-lock :instance_lock)
+          (scrub-lock :instance-lock)))))
+
 (defn format-mcp-tool-result
-  "Formats a command response map into an MCP CallToolResult map."
+  "Formats a command response map into an MCP CallToolResult map, redacting host-local paths
+   and LAN/P2P host fields (`SEC-HOSTED-MCP-STATUS-REDACTION`)."
   [resp-map json-str-fn]
-  (let [norm (if (map? resp-map) resp-map {"ok" false "error" "empty-response"})
+  (let [norm (if (map? resp-map)
+               (redact-mcp-host-sensitive-fields resp-map)
+               {"ok" false "error" "empty-response"})
         ok? (cond
               (contains? norm "ok") (boolean (get norm "ok"))
               (contains? norm :ok) (boolean (:ok norm))
