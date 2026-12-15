@@ -532,6 +532,10 @@
                                        {:type t :vouchers [ack]})
                     :signaling-burn {:type t :sender pub :burn 100}
                     :reconfigure-membership {:type t :receipt {:epoch 1 :validators [pub] :mesh-nodes #{pub} :signature "deadbeef"}}
+                    :artifact-blob-chunk-req {:type t
+                                              :cid "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                                              :offset 0
+                                              :length 1024}
                     {:type t :sample "data"})
               env (mesh/wrap-agent-event evt pub priv)
               res (mesh/unwrap-authenticated-agent-event env)]
@@ -539,6 +543,9 @@
           (is (= t (:type res)))
           (is (= pub (:sender res)))
           (is (= (vec (:public kp)) (vec (:sender-pubkey-bytes res)))))))
+    (testing "malformed :artifact-blob-chunk-req returns nil fail-closed"
+      (let [env (mesh/wrap-agent-event {:type :artifact-blob-chunk-req :cid "not-64-hex"} pub priv)]
+        (is (nil? (mesh/unwrap-authenticated-agent-event env)))))
     (testing "disallowed consensus events return nil fail-closed"
       (doseq [t [:receive-propose :receive-vote :tick :other-arbitrary]]
         (let [evt {:type t :sample "data"}
