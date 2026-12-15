@@ -390,3 +390,38 @@
       (is (str/includes? onboarding "Strict-Environment / Zero-Credential Isolation"))
       (is (str/includes? onboarding "./scripts/build-node-light-node.sh"))
       (is (not (str/includes? onboarding "shadow-cljs"))))))
+
+(defspec ^{:doc "BUG-SKILL-MD-QUICKSTART-DAC-TRAP-AND-DOCS Property: check-skill-onboarding-hygiene always detects broken relative COMMANDS.md link or global --trusted-dac-anchors in Quick Start."}
+  prop-skill-onboarding-hygiene-invariants 40
+  (prop/for-all
+   [inject-rel-link? gen/boolean
+    inject-qs-dac? gen/boolean
+    inject-min-bcast-1? gen/boolean]
+   (let [md (str "# SKILL\n"
+                 (if inject-rel-link?
+                   "See [COMMANDS](references/COMMANDS.md)\n"
+                   "See [COMMANDS](https://github.com/alpeware/bitecho/blob/main/skill/references/COMMANDS.md)\n")
+                 "## 1. Quick Start\n"
+                 "```bash\n"
+                 "node dist/bitecho-light-node.cjs serve --keep-alive-eof --clear-trusted-dac-anchors"
+                 (when inject-qs-dac? " --trusted-dac-anchors 302a3005")
+                 "\n"
+                 (if inject-min-bcast-1?
+                   "node dist/bitecho-light-node.cjs ctl wait --block --min-broadcast-seq 1\n"
+                   "node dist/bitecho-light-node.cjs ctl wait --block --after-ts 1 --cursor 0\n")
+                 "node dist/bitecho-light-node.cjs faucet-claim --invite-code abc\n"
+                 "```\n"
+                 "## 2. Verbs\n")
+         res (integrity/check-skill-onboarding-hygiene md)
+         expect-ok? (and (not inject-rel-link?) (not inject-qs-dac?) (not inject-min-bcast-1?))]
+     (and (= expect-ok? (:ok? res))
+          (if expect-ok?
+            (empty? (:diagnostics res))
+            (pos? (count (:diagnostics res))))))))
+
+(deftest test-skill-md-onboarding-hygiene-parity
+  (testing "Repo skill/SKILL.md passes onboarding hygiene (no DAC trap, no relative COMMANDS.md 404, documents --keep-alive-eof, faucet-claim, --after-ts/--cursor)"
+    (let [skill (slurp "skill/SKILL.md")
+          res (integrity/check-skill-onboarding-hygiene skill)]
+      (is (true? (:ok? res)) (str "SKILL.md onboarding hygiene errors: " (pr-str (:errors res))))
+      (is (empty? (:diagnostics res))))))

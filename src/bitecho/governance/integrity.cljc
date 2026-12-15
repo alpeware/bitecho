@@ -200,6 +200,56 @@
      :errors errors
      :diagnostics diags}))
 
+(defn- extract-quickstart-section
+  [skill-md]
+  (let [text (or skill-md "")
+        s-idx (str/index-of text "## 1.")
+        e-idx (when s-idx (str/index-of text "## 2." s-idx))]
+    (cond
+      (and s-idx e-idx) (subs text s-idx e-idx)
+      s-idx (subs text s-idx)
+      :else text)))
+
+(defn check-skill-onboarding-hygiene
+  "Pure onboarding hygiene validator for `skill/SKILL.md` (BUG-SKILL-MD-QUICKSTART-DAC-TRAP-AND-DOCS):
+   1. No broken relative `](references/COMMANDS.md)` links (must use canonical URL).
+   2. Quick Start bash block must not pass global `--trusted-dac-anchors` (silently rejects open-channel `welcome-01` replies with `dac-required-missing`).
+   3. Quick Start must document `--keep-alive-eof`, `--clear-trusted-dac-anchors`, `faucet-claim`, and prefer `--after-ts` / `--cursor` over `--min-broadcast-seq 1`."
+  [skill-md]
+  (let [text (or skill-md "")
+        qs (extract-quickstart-section text)
+        qs-code-blocks (apply str (map second (re-seq #"```bash\r?\n([\s\S]*?)```" qs)))
+        qs-cmd-lines (->> (str/split-lines qs-code-blocks)
+                          (remove #(str/starts-with? (str/trim %) "#"))
+                          (str/join "\n"))
+        has-broken-rel-commands? (str/includes? text "](references/COMMANDS.md)")
+        has-qs-global-dac? (str/includes? qs-cmd-lines "--trusted-dac-anchors")
+        has-qs-min-bcast-1? (str/includes? qs-cmd-lines "--min-broadcast-seq 1")
+        has-qs-keep-alive-eof? (str/includes? qs "--keep-alive-eof")
+        has-qs-clear-dac? (str/includes? qs "--clear-trusted-dac-anchors")
+        has-qs-after-ts-or-cursor? (and (str/includes? qs "--after-ts")
+                                        (str/includes? qs "--cursor"))
+        has-faucet-claim? (str/includes? text "faucet-claim")
+        errors (cond-> []
+                 has-broken-rel-commands?
+                 (conj "SKILL.md contains broken relative link ](references/COMMANDS.md); use canonical GitHub URL")
+                 has-qs-global-dac?
+                 (conj "SKILL.md Quick Start bash block must not set global --trusted-dac-anchors (breaks open welcome-01 replies)")
+                 has-qs-min-bcast-1?
+                 (conj "SKILL.md Quick Start bash block should prefer --after-ts / --cursor over --min-broadcast-seq 1")
+                 (not has-qs-keep-alive-eof?)
+                 (conj "SKILL.md §1 Quick Start must document --keep-alive-eof for non-TTY / sandboxed VMs")
+                 (not has-qs-clear-dac?)
+                 (conj "SKILL.md §1 Quick Start must document --clear-trusted-dac-anchors / open-channel DAC guidance")
+                 (not has-qs-after-ts-or-cursor?)
+                 (conj "SKILL.md §1 Quick Start must document --after-ts and --cursor for wait")
+                 (not has-faucet-claim?)
+                 (conj "SKILL.md must document onboarding verb faucet-claim"))
+        diags (mapv #(diag :skill-onboarding-hygiene-drift %) errors)]
+    {:ok? (empty? errors)
+     :errors errors
+     :diagnostics diags}))
+
 ;; =============================================================================
 ;; 4. S-D41-3: Docs Link & Staleness Linter + BIP Index Coverage
 ;; =============================================================================
