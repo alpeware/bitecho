@@ -999,3 +999,48 @@
     {:state new-st
      :recipient recipient
      :relay-seq next-seq}))
+
+(defn plan-upstream-validator-forwards
+  "BUG-OFFER-CONSENSUS-BURN (Rules 2, 5): Pure planner for `:forward-to-validators`
+   effects emitted by `reduce-relay`.
+   - When `:local-validator?` is true, routes locally (`{:mode :local-validator}`).
+   - When `:local-validator?` is false (infra-node without a local validator) and
+     `:upstream-forwarded?` is true, prevents infra-to-infra forwarding loops loudly
+     (`{:mode :skip-loop :diagnose ...}`).
+   - Otherwise resolves normalized, deduplicated `<base>/relay/v1/send` URLs from
+     `[:relay :validator-urls]`, `[:cluster :validator-urls]`, `[:faucet :validator-urls]`,
+     or `[:validator-urls]`, failing loudly with `:relay-validator-forward-unconfigured`
+     diagnostic when no upstream validator URLs are configured."
+  [config eff {:keys [local-validator? upstream-forwarded?]}]
+  (cond
+    (true? local-validator?)
+    {:mode :local-validator}
+
+    (true? upstream-forwarded?)
+    {:mode :skip-loop
+     :diagnose {:effect :diagnose
+                :type :diagnose
+                :reason :relay-validator-forward-loop-skipped
+                :envelope-id (:envelope-id eff)}}
+
+    :else
+    (let [raw (or (get-in config [:relay :validator-urls])
+                  (get-in config [:cluster :validator-urls])
+                  (get-in config [:faucet :validator-urls])
+                  (:validator-urls config))
+          urls (->> (if (sequential? raw) raw [])
+                    (keep #(when (and (string? %) (not (str/blank? %)))
+                             (when-let [base (normalize-relay-base-url %)]
+                               (str base "/relay/v1/send"))))
+                    distinct
+                    vec)]
+      (if (seq urls)
+        {:mode :upstream-http
+         :urls urls
+         :wire-bytes (:wire-bytes eff)
+         :envelope-id (:envelope-id eff)}
+        {:mode :unconfigured
+         :diagnose {:effect :diagnose
+                    :type :diagnose
+                    :reason :relay-validator-forward-unconfigured
+                    :envelope-id (:envelope-id eff)}}))))

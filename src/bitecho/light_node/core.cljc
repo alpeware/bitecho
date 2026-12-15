@@ -2930,7 +2930,7 @@
                                         active-dac (assoc :dac active-dac)
                                         caller-mlkem-ek (assoc :caller-mlkem-ek caller-mlkem-ek
                                                                :caller-mlkem-sig caller-mlkem-sig))
-                        outer-sub (if (and (pos? (long burn-amt)) (config/root-subnet-id? sub-id)) "*" sub-id)
+                        outer-sub (if (pos? (long burn-amt)) "*" sub-id)
                         gossip-env (build-gossip-envelope caller privkey-bytes (freeze-payload offer-payload) burn-amt outer-sub)
                         header-event {:type :receive-offer-header
                                       :subnet-id sub-id

@@ -2760,57 +2760,82 @@
       (catch :default _ nil))))
 
 (defn- forward-relay-to-validator-mesh!
-  [rt eff]
-  (when-let [vnode (:validator-node rt)]
-    (try
-      (let [raw-env (:envelope eff)
-            env (if (fressian/bytes? raw-env)
-                  (try (fressian/decode-wire raw-env) (catch :default _ raw-env))
-                  raw-env)
-            ev-type (when (map? env) (or (get-in env [:event :type]) (:type env)))
-            gossip-msg (when (map? env)
-                         (if (= :receive-gossip ev-type)
-                           (or (get-in env [:event :message]) (:message env))
-                           (or (:message env) (get-in env [:event :message]))))
-            sub-id (or (when (map? env) (:subnet-id env))
-                       (when (map? env) (get-in env [:event :subnet-id]))
-                       "global")]
-        (cond
-          gossip-msg
-          (let [sender-pk (or (when (map? env) (:agent-pubkey env))
-                              (:default-sender rt)
-                              (get-in vnode [:identity :pubkey-hex]))
-                gossip-ev {:type :receive-gossip
-                           :subnet-id sub-id
-                           :message gossip-msg
-                           :sender sender-pk
-                           :rng (crypto/make-random)}]
-            (step-validator-event! vnode gossip-ev false)
-            (when-let [acs (:agent-conns vnode)]
-              (forward-gossip-to-agents!
-               acs
-               (fressian/encode-wire {:type :receive-gossip
-                                      :subnet-id sub-id
-                                      :message gossip-msg})
-               nil)))
+  ([rt eff]
+   (forward-relay-to-validator-mesh! rt eff false))
+  ([rt eff upstream-forwarded?]
+   (let [vnode (:validator-node rt)
+         plan (relay/plan-upstream-validator-forwards
+               (:config rt)
+               eff
+               {:local-validator? (some? vnode)
+                :upstream-forwarded? (boolean upstream-forwarded?)})]
+     (case (:mode plan)
+       :local-validator
+       (try
+         (let [raw-env (:envelope eff)
+               env (if (fressian/bytes? raw-env)
+                     (try (fressian/decode-wire raw-env) (catch :default _ raw-env))
+                     raw-env)
+               ev-type (when (map? env) (or (get-in env [:event :type]) (:type env)))
+               gossip-msg (when (map? env)
+                            (if (= :receive-gossip ev-type)
+                              (or (get-in env [:event :message]) (:message env))
+                              (or (:message env) (get-in env [:event :message]))))
+               sub-id (or (when (map? env) (:subnet-id env))
+                          (when (map? env) (get-in env [:event :subnet-id]))
+                          "global")]
+           (cond
+             gossip-msg
+             (let [sender-pk (or (when (map? env) (:agent-pubkey env))
+                                 (:default-sender rt)
+                                 (get-in vnode [:identity :pubkey-hex]))
+                   gossip-ev {:type :receive-gossip
+                              :subnet-id sub-id
+                              :message gossip-msg
+                              :sender sender-pk
+                              :rng (crypto/make-random)}]
+               (step-validator-event! vnode gossip-ev false)
+               (when-let [acs (:agent-conns vnode)]
+                 (forward-gossip-to-agents!
+                  acs
+                  (fressian/encode-wire {:type :receive-gossip
+                                         :subnet-id sub-id
+                                         :message gossip-msg})
+                  nil)))
 
-          ;; BIP-026 S1.1 (B8): Forward all valid wrap-agent-event receipts (:lock-intent, :release-intent,
-          ;; :refund-intent, :settle-intent, :bounty-*, :transfer, :burn, BIP-024 receipts) into consensus!
-          (and (map? env) (map? (:event env)) (keyword? (get-in env [:event :type])))
-          (let [unwrapped (try (core-mesh/unwrap-authenticated-agent-event env) (catch :default _ nil))
-                inner-ev (if (:signature env) unwrapped (:event env))
-                sender-pk (when (map? inner-ev)
-                            (or (:sender inner-ev)
-                                (:agent-pubkey env)
-                                (:default-sender rt)
-                                (get-in vnode [:identity :pubkey-hex])))]
-            (when (map? inner-ev)
-              (step-validator-event! vnode (assoc inner-ev :sender sender-pk) false)))
+             ;; BIP-026 S1.1 (B8): Forward all valid wrap-agent-event receipts (:lock-intent, :release-intent,
+             ;; :refund-intent, :settle-intent, :bounty-*, :transfer, :burn, BIP-024 receipts) into consensus!
+             (and (map? env) (map? (:event env)) (keyword? (get-in env [:event :type])))
+             (let [unwrapped (try (core-mesh/unwrap-authenticated-agent-event env) (catch :default _ nil))
+                   inner-ev (if (:signature env) unwrapped (:event env))
+                   sender-pk (when (map? inner-ev)
+                               (or (:sender inner-ev)
+                                   (:agent-pubkey env)
+                                   (:default-sender rt)
+                                   (get-in vnode [:identity :pubkey-hex])))]
+               (when (map? inner-ev)
+                 (step-validator-event! vnode (assoc inner-ev :sender sender-pk) false)))
 
-          :else
-          (when-let [ra (:relay-atom rt)]
-            (swap! ra update-in [:diagnostics :relay-forward-unrecognized-envelope] (fnil inc 0)))))
-      (catch :default _ nil))))
+             :else
+             (when-let [ra (:relay-atom rt)]
+               (swap! ra update-in [:diagnostics :relay-forward-unrecognized-envelope] (fnil inc 0)))))
+         (catch :default _ nil))
+
+       :upstream-http
+       (when-let [wb (:wire-bytes plan)]
+         (let [body-buf (.from js/Buffer wb)
+               hdrs {"Content-Type" "application/octet-stream"
+                     "X-Bitecho-Relay-Upstream" "true"}]
+           (doseq [target-url (:urls plan)]
+             (let [base (relay/normalize-relay-base-url target-url)]
+               (when base
+                 (post-to-peer! base "/relay/v1/send" hdrs body-buf (:shell-atom rt) :peer-relay-validator-forward-failed))))))
+
+       (when-let [diag (:diagnose plan)]
+         (when-let [ra (:relay-atom rt)]
+           (swap! ra update-in [:diagnostics (:reason diag)] (fnil inc 0)))
+         (when-let [sa (:shell-atom rt)]
+           (apply-shell-event! sa diag)))))))
 
 (defn- reduce-relay-atom!
   "Applies `relay/reduce-relay` to `relay-atom` and returns the reducer result map
@@ -2894,9 +2919,10 @@
                      (do
                        (maybe-ingest-artifact-envelope! rt env now-ms)
                        (when-not (:replicated? rep-auth)
-                         (doseq [eff (:effects r)]
-                           (when (= :forward-to-validators (:effect eff))
-                             (forward-relay-to-validator-mesh! rt eff))))
+                         (let [upstream-hdr? (= "true" (str/lower-case (str (or (aget (.-headers req) "x-bitecho-relay-upstream") ""))))]
+                           (doseq [eff (:effects r)]
+                             (when (= :forward-to-validators (:effect eff))
+                               (forward-relay-to-validator-mesh! rt eff upstream-hdr?)))))
                        (doseq [eff (:effects r)]
                          (when (= :forward-to-agents (:effect eff))
                            (forward-relay-agent-effect! rt eff)))

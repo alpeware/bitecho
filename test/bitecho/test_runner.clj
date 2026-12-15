@@ -25,6 +25,7 @@
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
             [bitecho.browser-single-transport-test]
+            [bitecho.bug-offer-consensus-burn-test]
             [bitecho.bug-webrtc-asymmetric-p2p-failover-test]
             [bitecho.capability-publish-and-cross-subnet-query-test]
             [bitecho.contagion.core-test]

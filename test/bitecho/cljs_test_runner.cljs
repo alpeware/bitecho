@@ -15,6 +15,7 @@
             [bitecho.bip047-pqc-crypto-agility-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
+            [bitecho.bug-offer-consensus-burn-test]
             [bitecho.capability-publish-and-cross-subnet-query-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
@@ -131,6 +132,7 @@
              'bitecho.bip047-phase2d-shell-pointer-ingress-test
              'bitecho.bip047-phase3c-test
              'bitecho.bip047-pqc-crypto-agility-test
+             'bitecho.bug-offer-consensus-burn-test
              'bitecho.browser-cli-and-webrtc-diagnostics-test
              'bitecho.browser-keystore-locked-and-cli-hygiene-test
              'bitecho.fressian-test

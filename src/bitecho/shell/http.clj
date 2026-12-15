@@ -1884,10 +1884,38 @@
                    (do
                      (maybe-ingest-artifact-envelope! subnet-runtime env now-ms)
                      (when-not replicated?
-                       (when-let [forwarder (:on-relay-forward config)]
+                       (let [forwarder (:on-relay-forward config)
+                             upstream-hdr? (= "true" (str/lower-case (str (or (get-in req [:headers "x-bitecho-relay-upstream"]) ""))))]
                          (doseq [eff (:effects r)]
                            (when (= :forward-to-validators (:effect eff))
-                             (try (forwarder eff) (catch Exception _ nil))))))
+                             (if forwarder
+                               (try (forwarder eff) (catch Exception _ nil))
+                               (let [plan (relay/plan-upstream-validator-forwards
+                                           config
+                                           eff
+                                           {:local-validator? false
+                                            :upstream-forwarded? upstream-hdr?})]
+                                 (case (:mode plan)
+                                   :upstream-http
+                                   (when-let [^bytes wb (:wire-bytes plan)]
+                                     (future
+                                       (let [client (-> (java.net.http.HttpClient/newBuilder)
+                                                        (.connectTimeout (java.time.Duration/ofSeconds 5))
+                                                        (.build))]
+                                         (doseq [u (:urls plan)]
+                                           (try
+                                             (let [hreq (-> (java.net.http.HttpRequest/newBuilder (java.net.URI/create u))
+                                                            (.timeout (java.time.Duration/ofSeconds 10))
+                                                            (.header "Content-Type" "application/octet-stream")
+                                                            (.header "X-Bitecho-Relay-Upstream" "true")
+                                                            (.POST (java.net.http.HttpRequest$BodyPublishers/ofByteArray wb))
+                                                            (.build))]
+                                               (.send client hreq (java.net.http.HttpResponse$BodyHandlers/discarding)))
+                                             (catch Exception _
+                                               (swap! relay-atom update-in [:diagnostics :peer-relay-validator-forward-failed] (fnil inc 0))))))))
+
+                                   (when-let [diag (:diagnose plan)]
+                                     (swap! relay-atom update-in [:diagnostics (:reason diag)] (fnil inc 0))))))))))
                      (when-let [agent-forwarder (:on-agent-forward config)]
                        (doseq [eff (:effects r)]
                          (when (= :forward-to-agents (:effect eff))
