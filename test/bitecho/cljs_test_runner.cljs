@@ -4,6 +4,7 @@
             [bitecho.basalt.core-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr1-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr3-test]
+            [bitecho.bip-unified-storage-rpc-phase2-pr3b-test]
             [bitecho.bip044-replication-backpressure-test]
             [bitecho.bip047-phase1b-hybrid-handshake-test]
             [bitecho.bip047-phase2a-hybrid-signatures-test]
@@ -119,6 +120,7 @@
   (run-tests 'bitecho.anchor-webauthn-test
              'bitecho.bip-unified-storage-rpc-phase2-pr1-test
              'bitecho.bip-unified-storage-rpc-phase2-pr3-test
+             'bitecho.bip-unified-storage-rpc-phase2-pr3b-test
              'bitecho.bip047-phase1b-hybrid-handshake-test
              'bitecho.bip047-phase2a-hybrid-signatures-test
              'bitecho.bip047-phase2b-live-hybrid-wiring-test
