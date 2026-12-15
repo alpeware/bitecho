@@ -21,23 +21,26 @@ mkdir -p dist
 rm -rf target/cljs-browser target/cljs-browse2 target/cljs-browser-advanced target/bundle-verify
 mkdir -p target/bundle-verify
 
-# 2. Compile bitecho.browser-main into dist/bitecho-browser.js (:optimizations :advanced)
-echo "Compiling bitecho.browser-main via ClojureScript (:optimizations :advanced)..."
+# 2. Compile bitecho.browser-main & lazy bitecho.browser-sci via ClojureScript :modules (:optimizations :advanced)
+echo "Compiling bitecho.browser-main + lazy bitecho.browser-sci via ClojureScript (:optimizations :advanced :modules)..."
 # shellcheck disable=SC2086
 SORTED_CP="$("${SCRIPT_DIR}/lib/sorted-classpath.sh" ${BITECHO_CLJ_OPTS:-} -M:build-browser)"
 java -cp "${SORTED_CP}" clojure.main -e '
 (require (quote [cljs.build.api :as b]))
-(b/build (b/inputs "src")
-         {:main (quote bitecho.browser-main)
-          :output-to "dist/bitecho-browser.js"
-          :output-dir "target/cljs-browser/out"
+(b/build (b/inputs "src/bitecho/browser_main.cljs" "src/bitecho/browser_sci.cljs")
+         {:output-dir "target/cljs-browser/out"
           :externs ["resources/closure-externs.js"]
           :output-wrapper true
           :parallel-build false
-          :optimizations :advanced})'
+          :optimizations :advanced
+          :modules {:cljs-base {:entries #{(quote bitecho.browser-main)}
+                                :output-to "dist/bitecho-browser.js"}
+                    :sci {:entries #{(quote bitecho.browser-sci)}
+                          :output-to "dist/bitecho-sci.js"
+                          :depends-on #{:cljs-base}}}})'
 
-if [ ! -f "dist/bitecho-browser.js" ]; then
-  echo "ERROR: dist/bitecho-browser.js was not generated!" >&2
+if [ ! -f "dist/bitecho-browser.js" ] || [ ! -f "dist/bitecho-sci.js" ]; then
+  echo "ERROR: dist/bitecho-browser.js or dist/bitecho-sci.js was not generated!" >&2
   exit 1
 fi
 
@@ -73,10 +76,12 @@ with open(path, 'w', encoding='utf-8') as f:
 }
 
 normalize_bundle "dist/bitecho-browser.js"
+normalize_bundle "dist/bitecho-sci.js"
 cp dist/bitecho-browser.js dist/bitecho-browser.min.js
 
 BUNDLE_SIZE=$(wc -c < "dist/bitecho-browser.js")
-echo "Generated dist/bitecho-browser.js (${BUNDLE_SIZE} bytes)"
+SCI_BUNDLE_SIZE=$(wc -c < "dist/bitecho-sci.js")
+echo "Generated dist/bitecho-browser.js (${BUNDLE_SIZE} bytes) + lazy dist/bitecho-sci.js (${SCI_BUNDLE_SIZE} bytes)"
 
 # 3. Compute Subresource Integrity (SRI) hashes
 echo "Computing Subresource Integrity (SRI) hashes..."
@@ -89,6 +94,14 @@ SRI_256="sha256-${SHA256_BASE64}"
 printf "%s\n%s\n" "${SRI_384}" "${SRI_256}" > dist/bitecho-browser.js.sri
 echo "Written dist/bitecho-browser.js.sri:"
 cat dist/bitecho-browser.js.sri
+
+SCI_SHA384_BASE64=$(openssl dgst -sha384 -binary dist/bitecho-sci.js | openssl base64 -A)
+SCI_SHA256_BASE64=$(openssl dgst -sha256 -binary dist/bitecho-sci.js | openssl base64 -A)
+SCI_SRI_384="sha384-${SCI_SHA384_BASE64}"
+SCI_SRI_256="sha256-${SCI_SHA256_BASE64}"
+printf "%s\n%s\n" "${SCI_SRI_384}" "${SCI_SRI_256}" > dist/bitecho-sci.js.sri
+echo "Written dist/bitecho-sci.js.sri:"
+cat dist/bitecho-sci.js.sri
 
 # 4a. Extract legacy dashboard script to dist/legacy.js with strict SHA-384 SRI (BIP-017b: zero inline <script>)
 echo "Generating dist/legacy.js and dist/legacy.js.sri..."
@@ -798,6 +811,8 @@ cat <<EOF > dist/legacy.html
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="bitecho-sci-src" content="/app/bitecho-sci.js?v=0.23.28-sci">
+  <meta name="bitecho-sci-sri" content="${SCI_SRI_384}">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: blob:; img-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self';">
   <title>Bitecho Human Anchor Dashboard</title>
   <style>
@@ -1234,11 +1249,22 @@ if [ -f resources/public/chat.js ] && [ -f resources/public/index.html ]; then
   CHAT_SHA256_BASE64=$(openssl dgst -sha256 -binary dist/chat.js | openssl base64 -A)
   CHAT_SRI_384="sha384-${CHAT_SHA384_BASE64}"
   printf "%s\nsha256-%s\n" "${CHAT_SRI_384}" "${CHAT_SHA256_BASE64}" > dist/chat.js.sri
-  BITECHO_SRI="${SRI_384}" CHAT_SRI="${CHAT_SRI_384}" node -e '
+  BITECHO_SRI="${SRI_384}" CHAT_SRI="${CHAT_SRI_384}" SCI_SRI="${SCI_SRI_384}" node -e '
     const fs = require("fs");
     let html = fs.readFileSync("resources/public/index.html", "utf8");
     if (html.includes("legacy.js")) {
       throw new Error("BUG-BUILD-BROWSER-CLOBBERS-CHAT-INDEX: resources/public/index.html must reference ./chat.js, NOT legacy.js!");
+    }
+    if (/<meta[^>]*name="bitecho-sci-sri"/i.test(html)) {
+      html = html.replace(
+        /(<meta[^>]*name="bitecho-sci-sri"[^>]*content=")[^"]*(")/i,
+        "$1" + process.env.SCI_SRI + "$2"
+      );
+    } else {
+      html = html.replace(
+        /(<meta[^>]*name="viewport"[^>]*>)/i,
+        "$1\n  <meta name=\"bitecho-sci-src\" content=\"/app/bitecho-sci.js?v=0.23.28-sci\">\n  <meta name=\"bitecho-sci-sri\" content=\"" + process.env.SCI_SRI + "\">"
+      );
     }
     html = html.replace(
       /(<script[^>]*src="\.\/bitecho-browser\.js"[^>]*integrity=")[^"]*(")/,
@@ -1247,12 +1273,12 @@ if [ -f resources/public/chat.js ] && [ -f resources/public/index.html ]; then
       /(<script[^>]*src="\.\/chat\.js"[^>]*integrity=")[^"]*(")/,
       "$1" + process.env.CHAT_SRI + "$2"
     );
-    if (!html.includes("src=\"./chat.js\"") || !html.includes(process.env.BITECHO_SRI) || !html.includes(process.env.CHAT_SRI)) {
-      throw new Error("Failed to stamp bitecho-browser.js + chat.js SHA-384 SRI into dist/index.html!");
+    if (!html.includes("src=\"./chat.js\"") || !html.includes(process.env.BITECHO_SRI) || !html.includes(process.env.CHAT_SRI) || !html.includes(process.env.SCI_SRI)) {
+      throw new Error("Failed to stamp bitecho-browser.js + bitecho-sci.js + chat.js SHA-384 SRI into dist/index.html!");
     }
     fs.writeFileSync("dist/index.html", html, "utf8");
     fs.writeFileSync("resources/public/index.html", html, "utf8");
-    console.log("Hive Chat UI dist/index.html (./chat.js + SHA-384 SRI) verified!");
+    console.log("Hive Chat UI dist/index.html (./chat.js + bitecho-browser.js + bitecho-sci.js SHA-384 SRI) verified!");
   '
 fi
 
@@ -1260,22 +1286,27 @@ fi
 echo "Verifying build reproducibility (consecutive build comparison)..."
 java -cp "${SORTED_CP}" clojure.main -e '
 (require (quote [cljs.build.api :as b]))
-(b/build (b/inputs "src")
-         {:main (quote bitecho.browser-main)
-          :output-to "target/bundle-verify/bitecho-browser.js"
-          :output-dir "target/cljs-browse2/out"
+(b/build (b/inputs "src/bitecho/browser_main.cljs" "src/bitecho/browser_sci.cljs")
+         {:output-dir "target/cljs-browse2/out"
           :externs ["resources/closure-externs.js"]
           :output-wrapper true
           :parallel-build false
-          :optimizations :advanced})'
+          :optimizations :advanced
+          :modules {:cljs-base {:entries #{(quote bitecho.browser-main)}
+                                :output-to "target/bundle-verify/bitecho-browser.js"}
+                    :sci {:entries #{(quote bitecho.browser-sci)}
+                          :output-to "target/bundle-verify/bitecho-sci.js"
+                          :depends-on #{:cljs-base}}}})'
 
 normalize_bundle "target/bundle-verify/bitecho-browser.js"
+normalize_bundle "target/bundle-verify/bitecho-sci.js"
 
-if cmp -s "dist/bitecho-browser.js" "target/bundle-verify/bitecho-browser.js"; then
-  echo "SUCCESS: Build is 100% byte-for-byte reproducible!"
+if cmp -s "dist/bitecho-browser.js" "target/bundle-verify/bitecho-browser.js" && cmp -s "dist/bitecho-sci.js" "target/bundle-verify/bitecho-sci.js"; then
+  echo "SUCCESS: Split build (bitecho-browser.js + bitecho-sci.js) is 100% byte-for-byte reproducible!"
 else
-  echo "ERROR: Differences detected between consecutive builds." >&2
+  echo "ERROR: Differences detected between consecutive split builds." >&2
   diff -u "dist/bitecho-browser.js" "target/bundle-verify/bitecho-browser.js" | head -n 30 || true
+  diff -u "dist/bitecho-sci.js" "target/bundle-verify/bitecho-sci.js" | head -n 30 || true
   exit 1
 fi
 
@@ -1291,6 +1322,8 @@ if [ -d "${CLJ_WEB_PUBLIC}" ]; then
   mkdir -p "${CLJ_WEB_PUBLIC}/app"
   cp dist/bitecho-browser.js "${CLJ_WEB_PUBLIC}/app/"
   cp dist/bitecho-browser.js.sri "${CLJ_WEB_PUBLIC}/app/"
+  cp dist/bitecho-sci.js "${CLJ_WEB_PUBLIC}/app/"
+  cp dist/bitecho-sci.js.sri "${CLJ_WEB_PUBLIC}/app/"
   if [ -f "dist/index.html" ]; then
     cp dist/index.html "${CLJ_WEB_PUBLIC}/app/"
   fi
@@ -1344,9 +1377,20 @@ if [ -f resources/public/ceremony.js ] && [ -f resources/public/ceremony.html ];
   CEREMONY_SRI_384="sha384-${CEREMONY_SHA384_BASE64}"
   printf "%s\nsha256-%s\n" "${CEREMONY_SRI_384}" "${CEREMONY_SHA256_BASE64}" > dist/ceremony.js.sri
   cp dist/ceremony.js.sri resources/public/ceremony.js.sri
-  BITECHO_SRI="${SRI_384}" CEREMONY_SRI="${CEREMONY_SRI_384}" node -e "
+  BITECHO_SRI="${SRI_384}" CEREMONY_SRI="${CEREMONY_SRI_384}" SCI_SRI="${SCI_SRI_384}" node -e "
     const fs = require('fs');
     let html = fs.readFileSync('resources/public/ceremony.html', 'utf8');
+    if (/<meta[^>]*name=\"bitecho-sci-sri\"/i.test(html)) {
+      html = html.replace(
+        /(<meta[^>]*name=\"bitecho-sci-sri\"[^>]*content=\")[^\"]*(\")/i,
+        '\$1' + process.env.SCI_SRI + '\$2'
+      );
+    } else {
+      html = html.replace(
+        /(<meta[^>]*name=\"viewport\"[^>]*>)/i,
+        '\$1\n  <meta name=\"bitecho-sci-src\" content=\"/app/bitecho-sci.js?v=0.23.28-sci\" />\n  <meta name=\"bitecho-sci-sri\" content=\"' + process.env.SCI_SRI + '\" />'
+      );
+    }
     html = html.replace(
       /(<script[^>]*src=\"\.\/bitecho-browser\.js\"[^>]*integrity=\")[^\"]*(\")/,
       '\$1' + process.env.BITECHO_SRI + '\$2'
@@ -1359,6 +1403,9 @@ if [ -f resources/public/ceremony.js ] && [ -f resources/public/ceremony.html ];
     if (inline.length !== 0) throw new Error('Inline script found in dist/ceremony.html');
     const scripts = [...html.matchAll(/<script\b[^>]*>/gi)];
     if (scripts.length !== 2) throw new Error('Expected 2 external scripts in ceremony.html, got ' + scripts.length);
+    if (!html.includes('name=\"bitecho-sci-src\"') || !html.includes(process.env.SCI_SRI)) {
+      throw new Error('Failed to stamp bitecho-sci-src + bitecho-sci-sri into dist/ceremony.html');
+    }
     if (!html.includes(process.env.BITECHO_SRI) || !html.includes(process.env.CEREMONY_SRI)) {
       throw new Error('Failed to stamp SRI into dist/ceremony.html');
     }
@@ -1368,9 +1415,12 @@ if [ -f resources/public/ceremony.js ] && [ -f resources/public/ceremony.html ];
     }
     const cerJs = fs.readFileSync('dist/ceremony.js', 'utf8');
     if (/\beval\s*\(|new\s+Function\s*\(/.test(cerJs)) throw new Error('Forbidden eval/Function in ceremony.js');
-    console.log('Strict CSP + external ceremony.js SHA-384 SRI verified!');
+    console.log('Strict CSP + external ceremony.js + bitecho-sci.js SHA-384 SRI verified!');
   "
   cp dist/ceremony.html resources/public/ceremony.html
+  if [ -d "${CLJ_WEB_PUBLIC}/app" ]; then
+    cp dist/ceremony.html "${CLJ_WEB_PUBLIC}/app/"
+  fi
 fi
 
 echo "Running Node.js + pure-Browser (no node:crypto) smoke assertions on :advanced bundle..."
@@ -1510,6 +1560,68 @@ async function test() {
   }
   console.log('BitechoLightNode v1.1.0 headless API verified on :advanced bundle!');
 
+  // FEAT-BROWSER-BUNDLE-SCI-SPLIT: verify initial bundle runs without SCI, fails closed on
+  // missing/invalid SRI or unloaded DOM, sanitizes backslash/external src, and auto-loads
+  // /app/bitecho-sci.js on demand with exact SHA-384 SRI when SCI verbs execute.
+  if (B.isSciLoaded() !== false) throw new Error('Expected B.isSciLoaded() === false on initial bundle');
+  const preSciEval = await B.ctl({ cmd: 'puzzle-eval', puzzle_source: '(fn [e s] [])' });
+  if (!preSciEval || preSciEval.ok !== false || preSciEval.error !== 'sci-runtime-not-loaded') {
+    throw new Error('Expected fail-closed sci-runtime-not-loaded before SCI chunk: ' + JSON.stringify(preSciEval));
+  }
+  const _expectedSciSri = _nodeFs.readFileSync('./dist/bitecho-sci.js.sri', 'utf8').trim().split('\n')[0];
+  let _loadedSciScript = null;
+  let _appendedWhenMissingSri = 0;
+  const _origDoc = globalThis.document;
+  try {
+    // 1. Missing SRI meta MUST fail closed with missing-sci-sri (never load unsigned script)
+    globalThis.document = {
+      querySelector: () => null,
+      createElement: (tag) => ({ tagName: tag }),
+      head: { appendChild: () => { _appendedWhenMissingSri++; } }
+    };
+    const missingSriEval = await B.ctl({ cmd: 'puzzle-eval', puzzle_source: '(fn [e s] [])' });
+    if (!missingSriEval || missingSriEval.ok !== false || missingSriEval.error !== 'missing-sci-sri' || _appendedWhenMissingSri !== 0) {
+      throw new Error('Expected fail-closed missing-sci-sri without script append: ' + JSON.stringify(missingSriEval));
+    }
+    // 2. Malformed SRI meta MUST fail closed with invalid-sci-sri
+    globalThis.document = {
+      querySelector: (sel) => sel.includes('bitecho-sci-sri') ? { getAttribute: () => 'md5-abc' } : null,
+      createElement: (tag) => ({ tagName: tag }),
+      head: { appendChild: () => { _appendedWhenMissingSri++; } }
+    };
+    const badSriEval = await B.ctl({ cmd: 'puzzle-eval', puzzle_source: '(fn [e s] [])' });
+    if (!badSriEval || badSriEval.ok !== false || badSriEval.error !== 'invalid-sci-sri' || _appendedWhenMissingSri !== 0) {
+      throw new Error('Expected fail-closed invalid-sci-sri: ' + JSON.stringify(badSriEval));
+    }
+    // 3. Valid SRI + backslash src (/\\evil.com/...) -> sanitized back to /app/bitecho-sci.js
+    globalThis.document = {
+      querySelector: (sel) => sel.includes('bitecho-sci-sri')
+        ? { getAttribute: () => _expectedSciSri }
+        : sel.includes('bitecho-sci-src')
+          ? { getAttribute: () => '/\\\\evil.com/bitecho-sci.js' }
+          : null,
+      createElement: (tag) => ({ tagName: tag }),
+      head: {
+        appendChild: (el) => {
+          _loadedSciScript = el;
+          (1, eval)(_nodeFs.readFileSync('./dist/bitecho-sci.js', 'utf8'));
+          if (typeof el.onload === 'function') el.onload();
+        }
+      }
+    };
+    const postSciEval = await B.ctl({ cmd: 'puzzle-eval', puzzle_source: '(fn [e s] [[:release (:amount e) (:receiver e)]])', amount: 42 });
+    if (B.isSciLoaded() !== true) throw new Error('Expected B.isSciLoaded() === true after lazy SCI load');
+    if (!_loadedSciScript || _loadedSciScript.src !== '/app/bitecho-sci.js' || _loadedSciScript.integrity !== _expectedSciSri || _loadedSciScript.crossOrigin !== 'anonymous') {
+      throw new Error('Lazy SCI script src/SRI mismatch: ' + JSON.stringify(_loadedSciScript));
+    }
+    if (!postSciEval || !postSciEval.ok || !postSciEval.valid || !postSciEval.conditions || postSciEval.conditions[0].amount !== 42) {
+      throw new Error('Expected postSciEval ok: ' + JSON.stringify(postSciEval));
+    }
+    console.log('FEAT-BROWSER-BUNDLE-SCI-SPLIT fail-closed SRI + backslash src sanitization + lazy load verified!');
+  } finally {
+    globalThis.document = _origDoc;
+  }
+
   const stopRes = B.stopNode();
   if (!stopRes || !stopRes.ok) throw new Error('stopNode failed');
   console.log('stopNode verified');
@@ -1517,7 +1629,9 @@ async function test() {
   console.log('ALL PURE-BROWSER SMOKE ASSERTIONS PASSED ON :advanced BUNDLE!');
 }
 
-test().catch(err => {
+test().then(() => {
+  process.exit(0);
+}).catch(err => {
   console.error('SMOKE TEST ERROR:', err);
   process.exit(1);
 });

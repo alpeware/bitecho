@@ -38,6 +38,7 @@
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.account :as account]
+            [bitecho.economy.puzzle]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]

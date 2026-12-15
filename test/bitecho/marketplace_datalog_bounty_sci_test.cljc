@@ -8,6 +8,7 @@
                :cljs [clojure.test.check.clojure-test :refer-macros [defspec]])
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
+            [bitecho.economy.puzzle]
             [bitecho.index.datalog :as didx]
             [clojure.string :as str]
             [clojure.test.check.generators :as gen]

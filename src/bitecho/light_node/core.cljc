@@ -26,7 +26,7 @@
             [bitecho.economy.bundle :as bundle]
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle :as puzzle]
+            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.errors.core :as errors]
             [bitecho.fido :as fido]
@@ -5414,7 +5414,8 @@
            expires-epoch (if (some? raw-expires) (parse-long-safe raw-expires :invalid) (+ curr-ep 10))
            has-ph? (and (string? raw-ph) (not (str/blank? raw-ph)))
            has-psrc? (and (string? raw-psrc) (not (str/blank? raw-psrc)))
-           ph-cid (when has-psrc? (puzzle/puzzle-cid (str raw-psrc)))
+           sci-missing? (and has-psrc? (not (puzzle/sci-loaded?)))
+           ph-cid (when (and has-psrc? (not sci-missing?)) (puzzle/puzzle-cid (str raw-psrc)))
            norm-ph (when has-ph? (escrow/normalize-hex (str raw-ph)))
         ;; BIP-039 Wave B (welcome-01 Friction #3): custom SCI puzzles may omit --receiver
         ;; (e.g. bearer invites where receiver is supplied at claim time in solution).
@@ -5427,6 +5428,9 @@
                                   (if (= (str/lower-case (str (:pubkey state))) p1) p2 p1))
                                 raw-receiver)]
        (cond
+         sci-missing?
+         {:state state :response {"ok" false "error" "sci-runtime-not-loaded"} :net-envelopes [] :stdout-events []}
+
          (and has-ph? has-psrc? (not= ph-cid norm-ph))
          {:state state :response {"ok" false "error" "puzzle-hash-mismatch"} :net-envelopes [] :stdout-events []}
 
@@ -5571,17 +5575,18 @@
                d-hash (or (when local-escrow (:deliverable-hash local-escrow))
                           (get cmd-map "deliverable_hash") (get cmd-map "deliverable-hash")
                           (:deliverable_hash cmd-map) (:deliverable-hash cmd-map))
+               p-src? (and (string? raw-psrc) (not (str/blank? raw-psrc)))
+               sci-missing? (and p-src? (not (puzzle/sci-loaded?)))
                p-hash (or (when local-escrow (:puzzle-hash local-escrow))
                           (get cmd-map "puzzle_hash") (get cmd-map "puzzle-hash")
                           (:puzzle_hash cmd-map) (:puzzle-hash cmd-map)
-                          (when (and (string? raw-psrc) (not (str/blank? raw-psrc)))
+                          (when (and p-src? (not sci-missing?))
                             (puzzle/puzzle-cid raw-psrc)))
-               eff-psrc (or (when (and (string? raw-psrc) (not (str/blank? raw-psrc))) raw-psrc)
+               eff-psrc (or (when p-src? raw-psrc)
                             (when local-escrow (:puzzle-source local-escrow))
                             (when (= p-hash (puzzle/standard-htlc-cid))
                               puzzle/standard-htlc-puzzle-source))
-               is-puzzle? (or (and (string? raw-psrc) (not (str/blank? raw-psrc)))
-                              (some? p-hash))
+               is-puzzle? (or p-src? (some? p-hash))
                eff-amount (long (or (when local-escrow (:amount local-escrow))
                                     (get cmd-map "amount") (:amount cmd-map) 0))
                eff-receiver (or (when local-escrow (:receiver local-escrow))
@@ -5594,7 +5599,7 @@
             ;; BIP-026 S1.3 (B8) + D3: Receiver-safe local fail-closed eval-puzzle pre-validation.
             ;; Runs whenever `eff-psrc` is known (both local puzzle escrows, even with missing solution,
             ;; and remote/unseen escrows supplied with `puzzle_source`).
-               local-eval (when eff-psrc
+               local-eval (when (and eff-psrc (not sci-missing?))
                             (executor/eval-puzzle-via-boundary
                              eff-psrc
                              (or solution {})
@@ -5605,10 +5610,12 @@
                               :puzzle-hash p-hash
                               :epoch (effective-chain-epoch state)
                               :escrow-id escrow-id}))]
-           (if (and local-eval (not (:valid? local-eval)))
+           (if (or sci-missing? (and local-eval (not (:valid? local-eval))))
              {:state (update-in state [:diagnostics :release-intent-preeval-rejected] (fnil inc 0))
               :response (cond-> {"ok" false
-                                 "error" (name (or (:error local-eval) :puzzle-eval-failed))}
+                                 "error" (if sci-missing?
+                                           "sci-runtime-not-loaded"
+                                           (name (or (:error local-eval) :puzzle-eval-failed)))}
                           (:message local-eval) (assoc "detail" (:message local-eval)))
               :net-envelopes []
               :stdout-events []}
@@ -7626,8 +7633,14 @@
   [state cmd-map]
   (let [src (or (get cmd-map "puzzle_source") (get cmd-map "puzzle-source")
                 (:puzzle_source cmd-map) (:puzzle-source cmd-map))]
-    (if (or (nil? src) (and (string? src) (str/blank? src)))
+    (cond
+      (or (nil? src) (and (string? src) (str/blank? src)))
       {:state state :response {"ok" false "error" "missing-puzzle-source"} :net-envelopes [] :stdout-events []}
+
+      (not (puzzle/sci-loaded?))
+      {:state state :response {"ok" false "error" "sci-runtime-not-loaded"} :net-envelopes [] :stdout-events []}
+
+      :else
       (let [src-str (str src)
             cid (puzzle/puzzle-cid src-str)
             size-bytes (fressian/count-bytes (fressian/utf8->bytes src-str))]
@@ -7649,8 +7662,14 @@
   [state cmd-map]
   (let [src (or (get cmd-map "puzzle_source") (get cmd-map "puzzle-source")
                 (:puzzle_source cmd-map) (:puzzle-source cmd-map))]
-    (if (or (nil? src) (and (string? src) (str/blank? src)))
+    (cond
+      (or (nil? src) (and (string? src) (str/blank? src)))
       {:state state :response {"ok" false "error" "missing-puzzle-source"} :net-envelopes [] :stdout-events []}
+
+      (not (puzzle/sci-loaded?))
+      {:state state :response {"ok" false "error" "sci-runtime-not-loaded"} :net-envelopes [] :stdout-events []}
+
+      :else
       (let [raw-sol (or (get cmd-map "solution") (:solution cmd-map))
             solution (if (some? raw-sol) (parse-structured-arg raw-sol) {})
             amount (long (or (get cmd-map "amount") (:amount cmd-map) 1000))

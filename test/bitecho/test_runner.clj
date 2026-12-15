@@ -22,6 +22,7 @@
             [bitecho.bip047-phase2d-shell-pointer-ingress-test]
             [bitecho.bip047-phase3c-test]
             [bitecho.bip047-pqc-crypto-agility-test]
+            [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
             [bitecho.browser-single-transport-test]

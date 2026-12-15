@@ -19,6 +19,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.deploy.core :as deploy]
+            [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.index.tracker :as tracker]
@@ -3678,6 +3679,80 @@
 (declare fetch-remote-artifact-fallback!)
 (declare execute-tracker-live-fold!)
 
+(defonce
+  ^{:doc "In-flight Promise atom deduplicating lazy loads of `/app/bitecho-sci.js`."}
+  sci-load-promise-atom
+  (atom nil))
+
+(defn- read-meta-content
+  [meta-name]
+  (when (and (exists? js/document) (some? (.-querySelector js/document)))
+    (when-let [el (.querySelector js/document (str "meta[name=\"" meta-name "\"]"))]
+      (let [v (.getAttribute el "content")]
+        (when (and (string? v) (not (str/blank? v)))
+          (str/trim v))))))
+
+(defn- safe-same-origin-script-src
+  [raw-src]
+  (let [cand (or (some-> raw-src str str/trim not-empty) "/app/bitecho-sci.js")]
+    (if (and (str/starts-with? cand "/")
+             (not (str/starts-with? cand "//"))
+             (not (re-find #"[\\\s\u0000-\u001f\u007f]" cand)))
+      cand
+      "/app/bitecho-sci.js")))
+
+(defn ensure-sci-loaded!
+  "Lazy-loads the split SCI + Edamame module (`/app/bitecho-sci.js`) on demand under
+   strict `'self'` CSP + mandatory SHA-256/384/512 SRI (`<meta name=\"bitecho-sci-sri\">`).
+   Idempotent and fail-closed (`missing-sci-sri`, `invalid-sci-sri`, or
+   `sci-runtime-not-loaded`) when DOM loading is unavailable or SRI metadata is
+   missing/invalid."
+  ([] (ensure-sci-loaded! nil))
+  ([_]
+   (cond
+     (puzzle-ops/sci-loaded?)
+     (js/Promise.resolve #js {"ok" true "loaded" true})
+
+     (or (not (exists? js/document)) (nil? (.-head js/document)))
+     (js/Promise.resolve #js {"ok" false "error" "sci-runtime-not-loaded"})
+
+     :else
+     (let [raw-sri (read-meta-content "bitecho-sci-sri")]
+       (cond
+         (or (nil? raw-sri) (str/blank? raw-sri))
+         (js/Promise.resolve #js {"ok" false "error" "missing-sci-sri"})
+
+         (not (re-matches #"^sha(?:256|384|512)-[A-Za-z0-9+/=]+$" raw-sri))
+         (js/Promise.resolve #js {"ok" false "error" "invalid-sci-sri"})
+
+         :else
+         (or @sci-load-promise-atom
+             (let [src (safe-same-origin-script-src (read-meta-content "bitecho-sci-src"))
+                   p (js/Promise.
+                      (fn [resolve _]
+                        (try
+                          (let [script (.createElement js/document "script")]
+                            (set! (.-src script) src)
+                            (set! (.-crossOrigin script) "anonymous")
+                            (set! (.-integrity script) raw-sri)
+                            (set! (.-onload script)
+                                  (fn []
+                                    (if (puzzle-ops/sci-loaded?)
+                                      (resolve #js {"ok" true "loaded" true})
+                                      (do
+                                        (reset! sci-load-promise-atom nil)
+                                        (resolve #js {"ok" false "error" "sci-runtime-not-loaded"})))))
+                            (set! (.-onerror script)
+                                  (fn [_]
+                                    (reset! sci-load-promise-atom nil)
+                                    (resolve #js {"ok" false "error" "sci-runtime-load-failed"})))
+                            (.appendChild (.-head js/document) script))
+                          (catch :default _
+                            (reset! sci-load-promise-atom nil)
+                            (resolve #js {"ok" false "error" "sci-runtime-load-failed"})))))]
+               (reset! sci-load-promise-atom p)
+               p)))))))
+
 (defn ctl
   "Executes a CLI command string, token vector, or map against the browser node.
    Returns a Promise resolving to the JSON response map (Priority 4)."
@@ -3741,20 +3816,30 @@
                                 (exists? js/fetch)
                                 (not (get cmd-map "local_only")))
                          (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
-                         (resolve (clj->js resp)))))]
-               ;; BIP-025 F7: Read-through hydration from IDB "bitecho-blob-cache" on storage-get / artifact-get hot miss.
-               (if-let [target-cid (and read-blob-cmd?
-                                        (cache/resolve-read-target-cid (:light-state @node-atom) eff-verb cmd-map))]
-                 (browser/hydrate-browser-cache-blob!
-                  target-cid
-                  node-atom
-                  (fn [hyd]
-                    (let [base-snap @node-atom
-                          snap-for-read (if (:ok? hyd)
-                                          (update base-snap :light-state #(cache/inject-hydrated-blob % target-cid (:blob hyd)))
-                                          base-snap)]
-                      (finish-exec! snap-for-read (true? (:ok? hyd))))))
-                 (finish-exec! @node-atom false))))))))))
+                         (resolve (clj->js resp)))))
+                   dispatch-after-sci!
+                   (fn []
+                     ;; BIP-025 F7: Read-through hydration from IDB "bitecho-blob-cache" on storage-get / artifact-get hot miss.
+                     (if-let [target-cid (and read-blob-cmd?
+                                              (cache/resolve-read-target-cid (:light-state @node-atom) eff-verb cmd-map))]
+                       (browser/hydrate-browser-cache-blob!
+                        target-cid
+                        node-atom
+                        (fn [hyd]
+                          (let [base-snap @node-atom
+                                snap-for-read (if (:ok? hyd)
+                                                (update base-snap :light-state #(cache/inject-hydrated-blob % target-cid (:blob hyd)))
+                                                base-snap)]
+                            (finish-exec! snap-for-read (true? (:ok? hyd))))))
+                       (finish-exec! @node-atom false)))]
+               (if (and (puzzle-ops/command-requires-sci? eff-verb cmd-map)
+                        (not (puzzle-ops/sci-loaded?)))
+                 (-> (ensure-sci-loaded!)
+                     (.then (fn [lr]
+                              (if (true? (gobj/get lr "ok"))
+                                (dispatch-after-sci!)
+                                (resolve lr)))))
+                 (dispatch-after-sci!))))))))))
 
 (defn- run-browser-governance-cmd!
   [cmd-map]
@@ -4246,28 +4331,38 @@
           (execute-tracker-live-fold! node-atom params-clj resolve)
 
           :else
-          (let [node-snap @node-atom
-                priv (or (get-in node-snap [:keypair :private-key])
-                         (:privkey-bytes @anchor-state-atom))
-                exec-res (browser-cli/dispatch-browser-cli node-snap norm-verb params-clj priv)
-                resp (browser/annotate-browser-keystore-error
-                      (:response exec-res)
-                      (detect-browser-keystore-tier node-snap))]
-            (when (:state exec-res)
-              (reset! node-atom (:state exec-res))
-              (when (seq (:net-envelopes exec-res))
-                (doseq [env (:net-envelopes exec-res)]
-                  (route-browser-envelope! node-atom env)))
-              (when-let [dial-info (:p2p-dial exec-res)]
-                (dial-browser-p2p-peer! node-atom dial-info))
-              (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
-              (notify-ui-listeners!))
-            (if (and (= "artifact-get" norm-verb)
-                     (not (true? (get resp "ok")))
-                     (exists? js/fetch)
-                     (not (get params-clj "local_only")))
-              (fetch-remote-artifact-fallback! node-atom params-clj resp resolve)
-              (resolve (clj->js resp))))))))))
+          (let [run-verb!
+                (fn []
+                  (let [node-snap @node-atom
+                        priv (or (get-in node-snap [:keypair :private-key])
+                                 (:privkey-bytes @anchor-state-atom))
+                        exec-res (browser-cli/dispatch-browser-cli node-snap norm-verb params-clj priv)
+                        resp (browser/annotate-browser-keystore-error
+                              (:response exec-res)
+                              (detect-browser-keystore-tier node-snap))]
+                    (when (:state exec-res)
+                      (reset! node-atom (:state exec-res))
+                      (when (seq (:net-envelopes exec-res))
+                        (doseq [env (:net-envelopes exec-res)]
+                          (route-browser-envelope! node-atom env)))
+                      (when-let [dial-info (:p2p-dial exec-res)]
+                        (dial-browser-p2p-peer! node-atom dial-info))
+                      (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                      (notify-ui-listeners!))
+                    (if (and (= "artifact-get" norm-verb)
+                             (not (true? (get resp "ok")))
+                             (exists? js/fetch)
+                             (not (get params-clj "local_only")))
+                      (fetch-remote-artifact-fallback! node-atom params-clj resp resolve)
+                      (resolve (clj->js resp)))))]
+            (if (and (puzzle-ops/command-requires-sci? norm-verb params-clj)
+                     (not (puzzle-ops/sci-loaded?)))
+              (-> (ensure-sci-loaded!)
+                  (.then (fn [lr]
+                           (if (true? (gobj/get lr "ok"))
+                             (run-verb!)
+                             (resolve lr)))))
+              (run-verb!)))))))))
 
 (defn exec-light-node-cli
   "Executes a CLI string (e.g. \"p2p-channel-state --session-id s1 --connected true\")
@@ -6157,9 +6252,13 @@
 
 (gobj/set light-node-api "mcp" light-node-mcp-api)
 (gobj/set light-node-api "mcpBridge" browser-mcp-bridge-api)
+(gobj/set light-node-api "isSciLoaded" (fn [] (puzzle-ops/sci-loaded?)))
+(gobj/set light-node-api "loadSciRuntime" ensure-sci-loaded!)
 (gobj/set api "lightNode" light-node-api)
 (gobj/set api "mcp" light-node-mcp-api)
 (gobj/set api "mcpBridge" browser-mcp-bridge-api)
+(gobj/set api "isSciLoaded" (fn [] (puzzle-ops/sci-loaded?)))
+(gobj/set api "loadSciRuntime" ensure-sci-loaded!)
 (gobj/set api "exec" exec-light-node-verb)
 (gobj/set api "cli" exec-light-node-cli)
 (gobj/set api "verbs" (fn [] (js/Promise.resolve (clj->js browser-cli/browser-cli-verb-inventory))))

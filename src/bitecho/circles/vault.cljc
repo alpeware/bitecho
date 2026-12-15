@@ -10,7 +10,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.escrow :as escrow]
-            [bitecho.economy.puzzle :as puzzle]
+            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))

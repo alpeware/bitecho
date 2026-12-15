@@ -154,13 +154,16 @@
   (prop/for-all [prior-seq (gen/choose 1 1000)
                  cid-light gen-cid64
                  cid-browser gen-cid64
+                 cid-sci gen-cid64
                  cid-full gen-cid64
                  cid-index gen-cid64
                  wrong-cid gen-cid64]
                 (let [built {"dist/bitecho-light-node.cjs" cid-light
                              "dist/bitecho-browser.js" cid-browser
+                             "dist/bitecho-sci.js" cid-sci
                              "dist/bitecho-full-node.cjs" cid-full
                              "web/app/bitecho-browser.js" cid-browser
+                             "web/app/bitecho-sci.js" cid-sci
                              "web/app/index.html" cid-index}
                       prior (into {} (map (fn [[k _]] [k {:seq prior-seq}]) built))
                       bumped (into {} (map (fn [[k cid]] [k {:seq (inc prior-seq) :target-cid cid}]) built))

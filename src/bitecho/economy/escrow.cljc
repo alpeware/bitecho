@@ -8,7 +8,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.economy.burn :as burn]
-            [bitecho.economy.puzzle :as puzzle]
+            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
@@ -337,19 +337,22 @@
                  "             head-hash-ok?)\n"
                  "      [[:release gross expected-claimant]]\n"
                  "      false)))")
-            sha256-hex (sha256-utf8-hex pred-src)
-            cid (puzzle/puzzle-cid pred-src)]
-        {:ok? true
-         :predicate-src pred-src
-         :predicate-sha256 sha256-hex
-         :puzzle-cid cid
-         :spec {:bounty-id bid
-                :claimant-pubkey norm-claimant
-                :required-keys norm-req-keys
-                :min-traces (long eff-min-traces)
-                :expires-epoch (long expires-epoch)
-                :take-bps (long eff-take-bps)}
-         :diagnostics []}))))
+            sha256-hex (sha256-utf8-hex pred-src)]
+        (if-not (puzzle/sci-loaded?)
+          {:ok? false
+           :error :sci-runtime-not-loaded
+           :diagnostics [{:effect :diagnose :code :sci-runtime-not-loaded :count 1 :detail {:bounty-id bid}}]}
+          {:ok? true
+           :predicate-src pred-src
+           :predicate-sha256 sha256-hex
+           :puzzle-cid (puzzle/puzzle-cid pred-src)
+           :spec {:bounty-id bid
+                  :claimant-pubkey norm-claimant
+                  :required-keys norm-req-keys
+                  :min-traces (long eff-min-traces)
+                  :expires-epoch (long expires-epoch)
+                  :take-bps (long eff-take-bps)}
+           :diagnostics []})))))
 
 (defn- normalize-traces-for-eval
   [traces]

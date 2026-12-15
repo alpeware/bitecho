@@ -427,8 +427,10 @@
   "Canonical on-network pointers that override local disk and MUST be bumped on release."
   ["dist/bitecho-light-node.cjs"
    "dist/bitecho-browser.js"
+   "dist/bitecho-sci.js"
    "dist/bitecho-full-node.cjs"
    "web/app/bitecho-browser.js"
+   "web/app/bitecho-sci.js"
    "web/app/index.html"])
 
 (defn evaluate-pointer-bump-gate

@@ -13,6 +13,7 @@
             [bitecho.bip047-phase2d-shell-pointer-ingress-test]
             [bitecho.bip047-phase3c-test]
             [bitecho.bip047-pqc-crypto-agility-test]
+            [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
             [bitecho.bug-offer-consensus-burn-test]
@@ -71,6 +72,7 @@
             [bitecho.economy.account-test]
             [bitecho.economy.bootstrap-sunset-test]
             [bitecho.economy.burn-test]
+            [bitecho.economy.puzzle]
             [bitecho.economy.treasury-test]
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
@@ -217,6 +219,7 @@
              'bitecho.d84-broadcast-burn-enforcement-test
              'bitecho.d85-mcp-shared-orchestrator-parity-test
              'bitecho.dave-pilot-mcp-ux-and-redaction-test
+             'bitecho.browser-bundle-sci-split-test
              'bitecho.http-compression-test
              'bitecho.live-tracker-artifact-fold-test
              'bitecho.economy.bootstrap-sunset-test

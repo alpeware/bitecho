@@ -7,6 +7,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]
             [edamame.core :as edamame]
@@ -551,3 +552,10 @@
                  {:valid? false :error :puzzle-eval-error
                   :steps (long @steps)
                   :message #?(:clj (.getMessage ^Throwable e) :cljs (str e))})))))))))
+
+(defonce ^{:doc "Registers the SCI/Edamame puzzle runtime implementations into `bitecho.economy.puzzle-ops` on namespace load."}
+  sci-ops-registered?
+  (puzzle-ops/register-sci-runtime!
+   {:canonicalize-puzzle-ast canonicalize-puzzle-ast
+    :puzzle-cid puzzle-cid
+    :eval-puzzle eval-puzzle}))

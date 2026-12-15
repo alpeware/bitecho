@@ -14,7 +14,7 @@
    - Includes pure small-step tx trace recording and deterministic replay (`record-tx-trace`,
      `replay-tx-trace`)."
   (:require [bitecho.core.data :as data]
-            [bitecho.economy.puzzle :as puzzle]
+            [bitecho.economy.puzzle-ops :as puzzle]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
@@ -189,41 +189,43 @@
             solution (or (:message req) {})]
         (if-not (and (string? src) (not (str/blank? src)))
           (make-error-outcome :missing-behavior-source req-cid budget 0 {})
-          (let [actual-cid (compute-behavior-cid src)
-                cid-check (if req-cid
-                            (verify-behavior-cid req-cid src)
-                            {:ok? true :behavior-cid actual-cid})]
-            (if-not (:ok? cid-check)
-              (make-error-outcome :behavior-cid-mismatch req-cid budget 0
-                                  {:expected (:expected cid-check)
-                                   :actual (:actual cid-check)})
-              (let [ast (puzzle/canonicalize-puzzle-ast src)
-                    forbidden-sym (when ast (find-forbidden-store-write-symbol ast))]
-                (if forbidden-sym
-                  (make-error-outcome :store-write-denied actual-cid budget 0
-                                      {:symbol forbidden-sym
-                                       :detail (str "forbidden-store-write-symbol:" forbidden-sym)})
-                  (let [res (puzzle/eval-puzzle src solution env-ctx {:max-steps budget})]
-                    (if (:valid? res)
-                      {:ok? true
-                       :status :ok
-                       :behavior-cid actual-cid
-                       :fuel-budget budget
-                       :fuel-used (long (or (:steps res) 1))
-                       :proposal {:valid? true
-                                  :conditions (vec (or (:conditions res) []))
-                                  :effects []}
-                       :diagnostics []}
-                      (let [raw-err (:error res)
-                            mapped-err (case raw-err
-                                         :puzzle-budget-exceeded :fuel-exhausted
-                                         :puzzle-hash-mismatch :behavior-cid-mismatch
-                                         (or raw-err :executor-failed))]
-                        (make-error-outcome mapped-err actual-cid budget
-                                            (long (or (:steps res)
-                                                      (if (= :fuel-exhausted mapped-err) budget 1)))
-                                            (cond-> {:raw-error raw-err}
-                                              (:message res) (assoc :message (:message res))))))))))))))))
+          (if-not (puzzle/sci-loaded?)
+            (make-error-outcome :sci-runtime-not-loaded req-cid budget 0 {})
+            (let [actual-cid (compute-behavior-cid src)
+                  cid-check (if req-cid
+                              (verify-behavior-cid req-cid src)
+                              {:ok? true :behavior-cid actual-cid})]
+              (if-not (:ok? cid-check)
+                (make-error-outcome :behavior-cid-mismatch req-cid budget 0
+                                    {:expected (:expected cid-check)
+                                     :actual (:actual cid-check)})
+                (let [ast (puzzle/canonicalize-puzzle-ast src)
+                      forbidden-sym (when ast (find-forbidden-store-write-symbol ast))]
+                  (if forbidden-sym
+                    (make-error-outcome :store-write-denied actual-cid budget 0
+                                        {:symbol forbidden-sym
+                                         :detail (str "forbidden-store-write-symbol:" forbidden-sym)})
+                    (let [res (puzzle/eval-puzzle src solution env-ctx {:max-steps budget})]
+                      (if (:valid? res)
+                        {:ok? true
+                         :status :ok
+                         :behavior-cid actual-cid
+                         :fuel-budget budget
+                         :fuel-used (long (or (:steps res) 1))
+                         :proposal {:valid? true
+                                    :conditions (vec (or (:conditions res) []))
+                                    :effects []}
+                         :diagnostics []}
+                        (let [raw-err (:error res)
+                              mapped-err (case raw-err
+                                           :puzzle-budget-exceeded :fuel-exhausted
+                                           :puzzle-hash-mismatch :behavior-cid-mismatch
+                                           (or raw-err :executor-failed))]
+                          (make-error-outcome mapped-err actual-cid budget
+                                              (long (or (:steps res)
+                                                        (if (= :fuel-exhausted mapped-err) budget 1)))
+                                              (cond-> {:raw-error raw-err}
+                                                (:message res) (assoc :message (:message res)))))))))))))))))
 
 (defn eval-puzzle-via-boundary
   "Evaluates an SCI puzzle source through the `#9` isolated fuel-bounded executor
@@ -237,24 +239,30 @@
   ([puzzle-source solution env-ctx]
    (eval-puzzle-via-boundary puzzle-source solution env-ctx nil))
   ([puzzle-source solution env-ctx opts]
-   (let [req (make-exec-request
-              (cond-> {:behavior-source puzzle-source
-                       :message solution
-                       :env env-ctx
-                       :fuel-budget (long (or (:max-steps opts) (:fuel-budget opts) default-fuel-budget))}
-                (:puzzle-hash env-ctx) (assoc :behavior-cid (:puzzle-hash env-ctx))))
-         out (execute-sci-puzzle req)]
-     (if (:ok? out)
-       {:valid? true
-        :conditions (get-in out [:proposal :conditions] [])
-        :steps (:fuel-used out)
-        :behavior-cid (:behavior-cid out)}
-       (cond-> {:valid? false
-                :error (:error out)
-                :failure-type (:failure-type out)
-                :steps (:fuel-used out)
-                :behavior-cid (:behavior-cid out)}
-         (:message out) (assoc :message (:message out)))))))
+   (if-not (puzzle/sci-loaded?)
+     {:valid? false
+      :error :sci-runtime-not-loaded
+      :failure-type :sci-runtime-not-loaded
+      :steps 0
+      :behavior-cid (:puzzle-hash env-ctx)}
+     (let [req (make-exec-request
+                (cond-> {:behavior-source puzzle-source
+                         :message solution
+                         :env env-ctx
+                         :fuel-budget (long (or (:max-steps opts) (:fuel-budget opts) default-fuel-budget))}
+                  (:puzzle-hash env-ctx) (assoc :behavior-cid (:puzzle-hash env-ctx))))
+           out (execute-sci-puzzle req)]
+       (if (:ok? out)
+         {:valid? true
+          :conditions (get-in out [:proposal :conditions] [])
+          :steps (:fuel-used out)
+          :behavior-cid (:behavior-cid out)}
+         (cond-> {:valid? false
+                  :error (:error out)
+                  :failure-type (:failure-type out)
+                  :steps (:fuel-used out)
+                  :behavior-cid (:behavior-cid out)}
+           (:message out) (assoc :message (:message out))))))))
 
 ;; =============================================================================
 ;; 4. Pure Runtime Commit Reducer (`commit-executor-outcome`)

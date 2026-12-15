@@ -942,6 +942,8 @@ EOF_GIT_INDEX
           "${ROOT_DIR}/dist/bitecho-light-node.cjs" \
           "${ROOT_DIR}/dist/bitecho-browser.js" \
           "${ROOT_DIR}/dist/bitecho-browser.js.sri" \
+          "${ROOT_DIR}/dist/bitecho-sci.js" \
+          "${ROOT_DIR}/dist/bitecho-sci.js.sri" \
           "${ROOT_DIR}/docs/releases/v0.23.5-proof.edn" \
           "${SSH_USER}@${ip}:/var/www/clj-web/public/releases/${rel_dir}/"
         ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i "${SSH_KEY}" "${SSH_USER}@${ip}" \
@@ -950,14 +952,24 @@ EOF_GIT_INDEX
       rsync -az -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i ${SSH_KEY}" \
         "${ROOT_DIR}/dist/bitecho-light-node.cjs" \
         "${ROOT_DIR}/dist/bitecho-browser.js" \
+        "${ROOT_DIR}/dist/bitecho-sci.js" \
         "${SSH_USER}@${ip}:/var/www/clj-web/public/dist/"
     fi
     if [[ ( "${DEPLOY_LIVE:-0}" == "1" || "${1:-}" == "--deploy" ) && -d "${ROOT_DIR}/dist" && -f "${ROOT_DIR}/dist/bitecho-browser.js" ]]; then
       rsync -az -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i ${SSH_KEY}" \
         "${ROOT_DIR}/dist/bitecho-browser.js" \
         "${ROOT_DIR}/dist/bitecho-browser.js.sri" \
+        "${ROOT_DIR}/dist/bitecho-sci.js" \
+        "${ROOT_DIR}/dist/bitecho-sci.js.sri" \
         "${ROOT_DIR}/resources/public/index.html" \
         "${SSH_USER}@${ip}:/var/www/clj-web/public/app/"
+      for extra_html in ceremony.html legacy.html; do
+        if [[ -f "${ROOT_DIR}/resources/public/${extra_html}" ]]; then
+          rsync -az -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i ${SSH_KEY}" \
+            "${ROOT_DIR}/resources/public/${extra_html}" \
+            "${SSH_USER}@${ip}:/var/www/clj-web/public/app/${extra_html}"
+        fi
+      done
       if [[ -f "${ROOT_DIR}/resources/public/relay.html" ]]; then
         rsync -az -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i ${SSH_KEY}" \
           "${ROOT_DIR}/resources/public/relay.html" \
@@ -1012,7 +1024,7 @@ REMOTE_PUBLISH_MIGRATE
       echo "  [OK] ${node} verified --trusted-dac-anchors in SKILL.md, 6-validator /devnet/bootstrap.txt, and /dist/bitecho-light-node.cjs.sha256"
     done
     if [[ -d "/tmp/antigravity-light-node/identity" && -f "${ROOT_DIR}/dist/bitecho-light-node.cjs" ]]; then
-      echo "--> Publishing dist/bitecho-light-node.cjs & dist/bitecho-browser.js Pointers to bitecho.org/infra..."
+      echo "--> Publishing dist/bitecho-light-node.cjs, dist/bitecho-browser.js, & dist/bitecho-sci.js Pointers to bitecho.org/infra..."
       node "${ROOT_DIR}/dist/bitecho-light-node.cjs" put \
         --state-dir /tmp/antigravity-light-node \
         --subnet-id bitecho.org/infra \
@@ -1025,6 +1037,20 @@ REMOTE_PUBLISH_MIGRATE
         --path dist/bitecho-browser.js \
         --file "${ROOT_DIR}/dist/bitecho-browser.js" \
         --relay-url https://ns1.bitecho.org >/dev/null || true
+      if [[ -f "${ROOT_DIR}/dist/bitecho-sci.js" ]]; then
+        node "${ROOT_DIR}/dist/bitecho-light-node.cjs" put \
+          --state-dir /tmp/antigravity-light-node \
+          --subnet-id bitecho.org/infra \
+          --path dist/bitecho-sci.js \
+          --file "${ROOT_DIR}/dist/bitecho-sci.js" \
+          --relay-url https://ns1.bitecho.org >/dev/null || true
+        node "${ROOT_DIR}/dist/bitecho-light-node.cjs" put \
+          --state-dir /tmp/antigravity-light-node \
+          --subnet-id bitecho.org/infra \
+          --path web/app/bitecho-sci.js \
+          --file "${ROOT_DIR}/dist/bitecho-sci.js" \
+          --relay-url https://ns1.bitecho.org >/dev/null || true
+      fi
       curl -fsSL https://ns1.bitecho.org/dist/bitecho-light-node.cjs.sha256 >/dev/null || true
     fi
   else

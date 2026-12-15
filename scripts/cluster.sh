@@ -2174,9 +2174,12 @@ cmd_bump_pointers() {
   local -a pointer_pairs=(
     "dist/bitecho-light-node.cjs:${ROOT_DIR}/dist/bitecho-light-node.cjs"
     "dist/bitecho-browser.js:${ROOT_DIR}/dist/bitecho-browser.js"
+    "dist/bitecho-sci.js:${ROOT_DIR}/dist/bitecho-sci.js"
     "dist/bitecho-full-node.cjs:${ROOT_DIR}/dist/bitecho-full-node.cjs"
     "web/app/bitecho-browser.js:${ROOT_DIR}/dist/bitecho-browser.js"
+    "web/app/bitecho-sci.js:${ROOT_DIR}/dist/bitecho-sci.js"
     "web/app/index.html:${ROOT_DIR}/resources/public/index.html"
+    "web/app/ceremony.html:${ROOT_DIR}/resources/public/ceremony.html"
     "web/app/tracker/index.html:${ROOT_DIR}/web/app/tracker/index.html"
     "web/app/tracker/tracker.js:${ROOT_DIR}/web/app/tracker/tracker.js"
     "web/app/tracker/tracker.css:${ROOT_DIR}/web/app/tracker/tracker.css"
@@ -2215,7 +2218,9 @@ cmd_bump_pointers() {
 
   echo "==> Verifying landing SHAs at ${landing_url} match built artifacts for ${version}..."
   for pair in "dist/bitecho-light-node.cjs:${ROOT_DIR}/dist/bitecho-light-node.cjs" \
-              "dist/bitecho-browser.js:${ROOT_DIR}/dist/bitecho-browser.js"; do
+              "dist/bitecho-browser.js:${ROOT_DIR}/dist/bitecho-browser.js" \
+              "dist/bitecho-sci.js:${ROOT_DIR}/dist/bitecho-sci.js" \
+              "app/bitecho-sci.js:${ROOT_DIR}/dist/bitecho-sci.js"; do
     local ppath="${pair%%:*}"
     local fpath="${pair#*:}"
     local expected_sha actual_sha

@@ -21,6 +21,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
+            [bitecho.economy.puzzle]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
             [bitecho.lifecycle.lock-core :as lock-core]
