@@ -131,6 +131,7 @@
             [bitecho.fractal-federation-test]
             [bitecho.fressian-test]
             [bitecho.governance.core-test]
+            [bitecho.http-compression-test]
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]

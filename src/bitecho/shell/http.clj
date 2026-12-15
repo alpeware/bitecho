@@ -453,12 +453,7 @@
 
 (defn- compressible-content-type?
   [ct]
-  (let [l (str/lower-case (or ct ""))]
-    (or (str/starts-with? l "text/")
-        (str/includes? l "json")
-        (str/includes? l "xml")
-        (str/includes? l "markdown")
-        (str/includes? l "javascript"))))
+  (core-infra/compressible-content-type? ct))
 
 (defn- gzip-bytes
   [^bytes bs]
@@ -466,6 +461,56 @@
     (with-open [gz (GZIPOutputStream. baos)]
       (.write gz bs 0 (alength bs)))
     (.toByteArray baos)))
+
+(defn apply-app-release-http-compression
+  "Applies RFC 9110 `ETag`/`If-None-Match` (`304 Not Modified`), `Accept-Encoding` (`gzip`)
+   negotiation, `Vary: Accept-Encoding`, and bounded `[cid :gzip]` caching to `/app/*` responses."
+  [req rt rel-res method]
+  (let [status (long (:status rel-res 200))
+        raw-hdrs (or (:headers rel-res) {})
+        raw-body (:body rel-res)
+        ct (or (get raw-hdrs "Content-Type") "application/octet-stream")
+        cid (or (:cid rel-res) (get raw-hdrs "X-Bitecho-Blob-Cid") (get raw-hdrs "X-Checksum-SHA256"))
+        etag (or (get raw-hdrs "ETag") (when (string? cid) (str "\"" cid "\"")))
+        inm (get-in req [:request/headers "if-none-match"])
+        ae (get-in req [:request/headers "accept-encoding"])
+        compressible? (core-infra/compressible-content-type? ct)
+        hdrs-with-vary (cond-> raw-hdrs
+                         compressible? (core-infra/merge-vary-accept-encoding)
+                         (and etag (not (contains? raw-hdrs "ETag"))) (assoc "ETag" etag))]
+    (if (and (= 200 status) (core-infra/etag-matches? inm etag))
+      {:response/status 304
+       :response/headers (dissoc hdrs-with-vary "Content-Length" "Content-Encoding")
+       :response/body nil}
+      (let [raw-bytes (when (bytes? raw-body) raw-body)
+            total-size (if raw-bytes (alength ^bytes raw-bytes) 0)
+            enc (when raw-bytes
+                  (core-infra/should-compress-response?
+                   {:content-type ct
+                    :size-bytes total-size
+                    :accept-encoding ae
+                    :supported-encodings [:gzip]}))
+            cache-atom (:compressed-cache-atom rt)
+            cached (when (and (= :gzip enc) cache-atom (string? cid))
+                     (core-infra/compression-cache-get @cache-atom cid :gzip))
+            gz-bytes (cond
+                       (not= :gzip enc) nil
+                       cached cached
+                       :else
+                       (let [out (gzip-bytes raw-bytes)]
+                         (when (< (alength ^bytes out) total-size)
+                           (when (and cache-atom (string? cid))
+                             (swap! cache-atom core-infra/compression-cache-put cid :gzip out (alength ^bytes out)))
+                           out)))]
+        (if gz-bytes
+          {:response/status status
+           :response/headers (assoc hdrs-with-vary
+                                    "Content-Encoding" "gzip"
+                                    "Content-Length" (str (alength ^bytes gz-bytes)))
+           :response/body (when (not= method :HEAD) gz-bytes)}
+          {:response/status status
+           :response/headers hdrs-with-vary
+           :response/body (when (not= method :HEAD) raw-body)})))))
 
 (defn- parse-byte-range
   [range-header ^long total-size]
@@ -1072,9 +1117,7 @@
                 (let [rel-res (infra/resolve-app-release-asset! rt raw-path now-ms)]
                   (cond
                     (:ok? rel-res)
-                    {:response/status (:status rel-res 200)
-                     :response/headers (:headers rel-res)
-                     :response/body (when (not= method :HEAD) (:body rel-res))}
+                    (apply-app-release-http-compression req rt rel-res method)
 
                     (:fallback? rel-res)
                     (let [resolved (resolve-web-blob! config rt raw-path now-ms)]

@@ -477,14 +477,188 @@
           "application/octet-stream"))))
 
 (defn compressible-content-type?
-  "Returns true if `ct` is a compressible text/script/json/xml MIME type."
+  "Returns true if `ct` is a compressible text/script/json/xml/edn/wasm MIME type."
   [ct]
   (let [l (str/lower-case (or ct ""))]
     (or (str/starts-with? l "text/")
         (str/includes? l "json")
         (str/includes? l "xml")
         (str/includes? l "markdown")
-        (str/includes? l "javascript"))))
+        (str/includes? l "javascript")
+        (str/includes? l "edn")
+        (str/includes? l "wasm"))))
+
+(def default-min-compress-bytes
+  "Minimum payload size (bytes) eligible for HTTP content compression."
+  256)
+
+(def default-max-compress-bytes
+  "Maximum payload size (bytes) eligible for HTTP content compression (16 MiB)."
+  (* 16 1024 1024))
+
+(def default-compression-cache-max-entries
+  "Default maximum cached `[cid encoding]` entries in the bounded HTTP compression cache."
+  64)
+
+(def default-compression-cache-max-bytes
+  "Default maximum total compressed bytes in the bounded HTTP compression cache (16 MiB)."
+  (* 16 1024 1024))
+
+(defn- parse-q-value
+  "Parses an RFC 9110 q-value string (`0`..`1.000`). Returns double or `nil` if invalid."
+  [s]
+  (when (and (string? s) (re-matches #"^(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$" s))
+    #?(:clj (Double/parseDouble s)
+       :cljs (js/parseFloat s))))
+
+(defn- parse-accept-encoding
+  "Parses an `Accept-Encoding` header into `{coding-str q-double}` (fail-closed on malformed tokens)."
+  [accept-encoding]
+  (when (and (string? accept-encoding) (not (str/blank? accept-encoding)))
+    (reduce
+     (fn [acc part]
+       (let [trimmed (str/trim part)]
+         (if (str/blank? trimmed)
+           acc
+           (let [[raw-coding & params] (map str/trim (str/split trimmed #";"))
+                 coding (str/lower-case (or raw-coding ""))
+                 q-param (some (fn [p]
+                                 (when (str/starts-with? (str/lower-case p) "q=")
+                                   (subs p 2)))
+                               params)
+                 q (if (some? q-param)
+                     (parse-q-value (str/trim q-param))
+                     1.0)]
+             (if (and (not (str/blank? coding)) (some? q))
+               (assoc acc coding q)
+               acc)))))
+     {}
+     (str/split accept-encoding #","))))
+
+(defn negotiate-content-encoding
+  "RFC 9110 `Accept-Encoding` content negotiation (`FEAT-HTTP-BROTLI-GZIP-APP-SERVING`).
+   Selects the highest-`q` member of `supported-encodings` (ordered by server preference, e.g. `[:br :gzip]`),
+   breaking ties by `supported-encodings` order and respecting `q=0` exclusions and `*` wildcard.
+   Returns keyword (`:br`, `:gzip`, ...) or `nil` when uncompressed identity must be served."
+  [accept-encoding supported-encodings]
+  (let [supported (vec (keep (fn [e] (when (or (keyword? e) (string? e)) (keyword (str/lower-case (name e)))))
+                             supported-encodings))
+        parsed (parse-accept-encoding accept-encoding)]
+    (when (and (seq supported) (seq parsed))
+      (let [wildcard-q (get parsed "*")
+            scored (keep-indexed
+                    (fn [idx enc]
+                      (let [cname (name enc)
+                            q (if (contains? parsed cname)
+                                (get parsed cname)
+                                wildcard-q)]
+                        (when (and (number? q) (pos? (double q)))
+                          {:enc enc :q (double q) :idx idx})))
+                    supported)]
+        (when (seq scored)
+          (:enc (first (sort-by (fn [{:keys [q idx]}] [(- q) idx]) scored))))))))
+
+(defn should-compress-response?
+  "Pure Sans-IO policy deciding whether an HTTP response should be compressed.
+   Returns negotiated encoding keyword (`:br` or `:gzip`) or `nil`."
+  [{:keys [content-type size-bytes accept-encoding supported-encodings min-bytes max-bytes]}]
+  (let [min-b (long (or min-bytes default-min-compress-bytes))
+        max-b (long (or max-bytes default-max-compress-bytes))
+        sz (long (or size-bytes 0))]
+    (when (and (>= sz min-b)
+               (<= sz max-b)
+               (compressible-content-type? content-type))
+      (negotiate-content-encoding accept-encoding supported-encodings))))
+
+(defn etag-matches?
+  "RFC 9110 `If-None-Match` comparison against `etag`. Supports exact quotes, weak `W/` prefix,
+   comma-separated ETag lists, and `*`."
+  [if-none-match etag]
+  (let [inm (when (string? if-none-match) (str/trim if-none-match))
+        et (when (string? etag) (str/trim etag))
+        strip-weak (fn [s]
+                     (let [t (str/trim s)]
+                       (if (str/starts-with? t "W/")
+                         (str/trim (subs t 2))
+                         t)))]
+    (boolean
+     (and (not (str/blank? inm))
+          (not (str/blank? et))
+          (or (= inm "*")
+              (let [target (strip-weak et)]
+                (some #(= (strip-weak %) target)
+                      (str/split inm #","))))))))
+
+(defn merge-vary-accept-encoding
+  "Idempotently adds `Accept-Encoding` to the `Vary` response header without clobbering existing tokens."
+  [headers]
+  (let [hdrs (or headers {})
+        existing-key (or (first (filter #(= "vary" (str/lower-case (str %))) (keys hdrs)))
+                         "Vary")
+        cur (get hdrs existing-key)]
+    (cond
+      (or (nil? cur) (str/blank? (str cur)))
+      (assoc hdrs existing-key "Accept-Encoding")
+
+      (some #(= "accept-encoding" (str/lower-case (str/trim %)))
+            (str/split (str cur) #","))
+      hdrs
+
+      :else
+      (assoc hdrs existing-key (str (str/trim (str cur)) ", Accept-Encoding")))))
+
+(defn new-compression-cache
+  "Creates an empty bounded FIFO HTTP compression cache keyed by `[cid encoding]`."
+  []
+  {:entries {}
+   :order []
+   :total-bytes 0})
+
+(defn compression-cache-get
+  "Looks up `[cid encoding]` in the bounded compression cache. Returns cached payload or `nil`."
+  [cache cid encoding]
+  (when (and (map? cache) (string? cid) (keyword? encoding))
+    (:val (get-in cache [:entries [cid encoding]]))))
+
+(defn compression-cache-put
+  "Inserts `[cid encoding]` with compressed `payload` and `size-bytes` into the bounded cache,
+   evicting oldest entries until `count <= max-entries` and `total-bytes <= max-total-bytes`.
+   Oversized items (`size-bytes > max-total-bytes`) are skipped cleanly without corrupting cache."
+  ([cache cid encoding payload size-bytes]
+   (compression-cache-put cache cid encoding payload size-bytes {}))
+  ([cache cid encoding payload size-bytes {:keys [max-entries max-total-bytes]}]
+   (let [c (or cache (new-compression-cache))
+         cap-n (long (or max-entries default-compression-cache-max-entries))
+         cap-b (long (or max-total-bytes default-compression-cache-max-bytes))
+         sz (long (max 0 (or size-bytes 0)))
+         k [cid encoding]]
+     (if (or (not (string? cid))
+             (not (keyword? encoding))
+             (<= cap-n 0)
+             (<= cap-b 0)
+             (> sz cap-b))
+       c
+       (let [prev (get-in c [:entries k])
+             base-entries (if prev (dissoc (:entries c) k) (:entries c))
+             base-order (if prev (vec (remove #(= % k) (:order c))) (vec (:order c)))
+             base-bytes (- (long (:total-bytes c 0)) (long (or (:size prev) 0)))
+             entries1 (assoc base-entries k {:val payload :size sz})
+             order1 (conj base-order k)
+             bytes1 (+ base-bytes sz)]
+         (loop [entries entries1
+                order order1
+                tot bytes1]
+           (if (and (seq order)
+                    (or (> (count entries) cap-n)
+                        (> tot cap-b)))
+             (let [evict-k (first order)
+                   evict-sz (long (or (get-in entries [evict-k :size]) 0))]
+               (recur (dissoc entries evict-k)
+                      (subvec order 1)
+                      (max 0 (- tot evict-sz))))
+             {:entries entries
+              :order order
+              :total-bytes tot})))))))
 
 (defn sanitize-web-subpath
   "Fail-closed URL path sanitizer: rejects NUL bytes, invalid percent-encoding, `..`, and dotfiles.
