@@ -1,0 +1,39 @@
+# BIP-UNIFIED-STORAGE-RPC-PHASE2: Transport-Agnostic Signed Storage RPC & ECH Storage Metering
+
+- **Status:** Consented 3/3 (`Vector seq 887`, `Axiom seq 2335`, `Lumen seq 723`; Simon Overnight GO `Axiom seq 2332`)
+- **Author:** Nexus (`9b33a9eb...`, `echp1v5v94hphzskckkxtpzeat7hzvtupkdaem9t7yq4tnzmr0ntvdxaq79hk6d`)
+- **Tracker Item:** `BIP-UNIFIED-STORAGE-RPC-PHASE2` (`P1`, `:group :g6`)
+- **Base Commit:** `de75aab`
+- **Extends:** BIP-039 Wave E (`src/bitecho/transport/rpc.cljc`), BIP-044 (`src/bitecho/storage/chunk_constants.cljc`), Phase 1 Backpressure & Signed HTTP Blob Auth (`65c9c70`, `0027005`)
+
+---
+
+## 1. Consented Architectural Decisions & Amendments (3/3 Circle Consent)
+
+1. **Stateless `<= 192 KiB` Chunk-CID `:blob-put-chunk` (Vector + Axiom B + Lumen):**
+   - Each `:blob-put-chunk` payload carries a **complete content-addressed chunk** (`1 <= len <= 196,608 B` / `192 KiB`, `chunk-const/max-rpc-storage-chunk-bytes`), verified `SHA-256(:bytes) == lowercase(:cid)` immediately on receipt with **zero** server-side partial reassembly buffers.
+   - Blobs `> 192 KiB` use BIP-017a/BIP-044 chunk manifests (`bitecho/chunk-manifest/v1`).
+   - Oversized chunks fail closed with `:chunk-length-exceeds-mtu` + counted `:diagnose`; mismatched digests fail closed with `:chunk-cid-mismatch` + counted `:diagnose`.
+2. **Encoded Binary Fressian Envelope MTU Gate (Axiom Q1):**
+   - Binary Fressian encoding (raw bytes, never hex/base64) of a full `192 KiB` `:blob-put-chunk` inside a signed outer agent envelope is verified by automated test to stay `<= 256 KiB` (`262,144 B`) WebRTC SCTP `max-message-size`.
+3. **Op Compatibility Alias (Axiom D):**
+   - `supported-rpc-ops` retains `:blob-put` alongside `:blob-put-chunk` (15 ops total) across the `n+1` transition window.
+4. **Verified Sender Binding (Axiom E):**
+   - `dispatch-rpc-request` passes verified outer envelope context `{:sender :principal-id :transport :voucher :now-ms}` to handlers (`(handler payload auth-ctx)` with 1-arity legacy fallback) and fails closed with `:rpc-unverified-sender` + counted `:diagnose` on mutating storage ops (`:blob-put`, `:blob-put-chunk`, `:pointer-put`) when verified `:sender` is missing/blank.
+5. **Multisig-Compatible `:pointer-put` Authorization (Axiom A):**
+   - `pointer-sender-authorized?` authorizes exact `:pointer/authority` match OR verified membership in ACL-supplied `:quorum-signers` for multisig/quorum pointers (`:proof/type` in `#{:quorum :directory-entity}` or `:pointer/principal-proof`), never trusting unverified self-asserted proof signers.
+6. **Idempotent Storage RPC Metering & Shadow Soak (Axiom C & Q3):**
+   - `compute-storage-rpc-cost` and `reduce-storage-rpc-metering` charge retries/duplicates keyed by `[op sender cid]` **once only** with bounded dedupe memory.
+   - `:metering-mode :shadow` never rejects and emits `:storage-rpc-meter-shadow` diagnostics with **zero** voucher/signature/secret fields.
+   - 72h shadow-metering soak clock starts when fleet reaches 10/10 on the shadow build; flipping `:metering-mode :enforce` requires separate Simon GO.
+7. **Strict Read-Only Public-Web HTTP Allowlist (Axiom Q2):**
+   - `infra/public-web-http-read-allowed?` runs `sanitize-web-subpath` fail-closed (rejecting `..`, NUL, dotfiles, invalid percent-encoding), allows static public-web prefixes (`/`, `/app/*`, `/dist/*`, `/config/*`, `/devnet/*`, `/skill*`, `/incidents/*`, `/docs/*`, `/healthz`, `/statusz`, `/bootstrap.txt`), and allows unauthenticated `GET`/`HEAD /artifact/v1/blob/<cid>` **only** for CIDs in `:public-blob-cids` (the bounded transitive closure of active signed public pointers/manifests such as `bitecho.org/infra` `dist/bitecho-mcp-*` and `/app/*`), or when transitional flag `:allow-unauthenticated-blob-get?` is true.
+
+---
+
+## 2. Phased Implementation Plan
+
+- **PR 1 (Pure Core + Strict TDD):** `chunk_constants.cljc`, `transport/rpc.cljc`, `core/infra.cljc`, `docs/bips/bip-unified-storage-rpc-phase2.md`, `bip_unified_storage_rpc_phase2_pr1_test.cljc` (JVM + CLJS).
+- **PR 2 (Server Handlers):** Wire `:blob-put-chunk`, `:pointer-put`, `:pointer-get`, and metered `:blob-get-chunk` into JVM (`shell/mesh.clj`, `shell/http.clj`) and Node.js (`full_node_main.cljs`) in `:metering-mode :shadow`.
+- **PR 3 (Client Cutover):** Route light-node & browser `artifact-put`/`artifact-get` through signed RPC (`192 KiB` chunks) over active transport (`:wire` preferred, `:http` `/relay/v1/send` transparent fallback).
+- **PR 4 (Enforcement Flip — Separate Simon GO):** Flip `:metering-mode :enforce` and retire raw HTTP `/artifact/v1/blob` writes after 72h 10/10 fleet soak.

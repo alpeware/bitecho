@@ -25,9 +25,9 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(def ^:private expected-14-rpc-ops
+(def ^:private expected-15-rpc-ops
   #{:relay-send :relay-poll :relay-ack :chain-state :statusz
-    :blob-put :blob-get-chunk :pointer-put :pointer-get :pointer-list
+    :blob-put :blob-put-chunk :blob-get-chunk :pointer-put :pointer-get :pointer-list
     :directory-register :directory-lookup :datalog-query :capability-invoke})
 
 (def ^:private sample-cid
@@ -39,17 +39,24 @@
      :privkey-bytes (:private-key kp)}))
 
 (deftest bip039-wave-c-rpc-ops-and-mtu-invariants-test
-  (testing "Exact 14 supported RPC ops (incl. :statusz) and 192 KiB chunk MTU constant"
-    (is (= expected-14-rpc-ops rpc/supported-rpc-ops))
+  (testing "Exact 15 supported RPC ops (incl. :statusz + :blob-put-chunk) and 192 KiB chunk MTU constant"
+    (is (= expected-15-rpc-ops rpc/supported-rpc-ops))
     (is (= 196608 rpc/max-blob-chunk-bytes)))
 
-  (testing "Generative: all 14 ops validate cleanly; unknown ops fail closed with :diagnose"
-    (let [res (tc/quick-check
+  (testing "Generative: all 15 ops validate cleanly; unknown ops fail closed with :diagnose"
+    (let [sample-bytes #?(:clj (byte-array [1 2 3 4]) :cljs (js/Uint8Array. #js [1 2 3 4]))
+          sample-bytes-cid (crypto/sha256-hex sample-bytes)
+          res (tc/quick-check
                50
-               (prop/for-all [op (gen/elements (vec expected-14-rpc-ops))
+               (prop/for-all [op (gen/elements (vec expected-15-rpc-ops))
                               req-id (gen/not-empty gen/string-alphanumeric)]
-                             (let [payload (if (= op :blob-get-chunk)
-                                             {:cid sample-cid :offset 0 :length 4096}
+                             (let [payload (case op
+                                             :blob-get-chunk {:cid sample-cid :offset 0 :length 4096}
+                                             :blob-put-chunk {:cid sample-bytes-cid :bytes sample-bytes}
+                                             :pointer-put {:pointer {:pointer/subnet "bitecho.org/dev"
+                                                                     :pointer/path "plans/test.md"
+                                                                     :pointer/seq 1}}
+                                             :pointer-get {:subnet "bitecho.org/dev" :path "plans/test.md"}
                                              {:subnet-id "bitecho.org/dev"})
                                    req (rpc/make-rpc-req req-id op payload)
                                    v (rpc/validate-rpc-req req)]
@@ -87,7 +94,7 @@
   (testing "Generative: Tier 2 :voucher enforcement is byte-for-byte identical across :wire and :http"
     (let [res (tc/quick-check
                80
-               (prop/for-all [op (gen/elements (vec expected-14-rpc-ops))
+               (prop/for-all [op (gen/elements (vec expected-15-rpc-ops))
                               paid-reads? gen/boolean
                               has-voucher? gen/boolean
                               voucher-valid? gen/boolean]
@@ -129,7 +136,7 @@
   (testing "Model-based test.check command sequence: generation-tagged pending correlation, stale callbacks, timeouts, resets (Rules 1, 4, 5)"
     (let [cmd-gen (gen/one-of
                    [(gen/tuple (gen/return :send)
-                               (gen/elements (vec expected-14-rpc-ops))
+                               (gen/elements (vec expected-15-rpc-ops))
                                (gen/choose 100 5000))
                     (gen/tuple (gen/return :recv-current) gen/boolean)
                     (gen/return [:recv-stale])

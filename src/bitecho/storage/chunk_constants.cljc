@@ -27,6 +27,12 @@
   "Hard ceiling for individual chunk size in bytes (4 MiB)."
   4194304)
 
+(def max-rpc-storage-chunk-bytes
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 / BIP-022 hard ceiling for stateless storage RPC chunks (192 KiB).
+   Leaves >= 64 KiB headroom below the 256 KiB WebRTC DataChannel SCTP max-message-size for
+   Fressian envelope + ML-DSA-65 signature + Spend-DAC voucher."
+  196608)
+
 (def max-chunks-per-manifest
   "Hard ceiling on number of chunks in a single manifest."
   8192)

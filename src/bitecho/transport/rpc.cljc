@@ -11,8 +11,10 @@
      counted `:diagnose` effect."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -20,13 +22,15 @@
 ;; =============================================================================
 
 (def supported-rpc-ops
-  "Exact 14 canonical RPC ops per consented BIP-039 Draft 2 rev 2 §2 Pillar 1 + `:statusz` Tier 1 read."
+  "Exact 15 canonical RPC ops: BIP-039 Draft 2 rev 2 §2 Pillar 1 + `:statusz` Tier 1 read
+   + BIP-UNIFIED-STORAGE-RPC-PHASE2 stateless `:blob-put-chunk` (retaining `:blob-put` n+1 alias)."
   #{:relay-send
     :relay-poll
     :relay-ack
     :chain-state
     :statusz
     :blob-put
+    :blob-put-chunk
     :blob-get-chunk
     :pointer-put
     :pointer-get
@@ -36,9 +40,15 @@
     :datalog-query
     :capability-invoke})
 
+(def mutating-storage-rpc-ops
+  "Mutating storage RPC ops that require a cryptographically verified outer envelope `:sender`."
+  #{:blob-put
+    :blob-put-chunk
+    :pointer-put})
+
 (def ^:const max-blob-chunk-bytes
-  "BIP-022 WebRTC/UDP DataChannel MTU-safe chunk bound (192 KiB)."
-  196608)
+  "BIP-022 / BIP-UNIFIED-STORAGE-RPC-PHASE2 WebRTC/UDP DataChannel MTU-safe chunk bound (192 KiB)."
+  chunk-const/max-rpc-storage-chunk-bytes)
 
 (def ^:const legacy-http-sunset-releases
   "Hard 1-release sunset for transitional legacy HTTP compatibility routes
@@ -98,9 +108,21 @@
      :error error
      :diagnose diag}))
 
+(defn- byte-array?
+  [x]
+  #?(:clj (bytes? x)
+     :cljs (instance? js/Uint8Array x)))
+
+(defn- byte-array-len
+  [b]
+  #?(:clj (alength ^bytes b)
+     :cljs (.-length b)))
+
 (defn validate-rpc-req
-  "Validates a `:rpc-req` frame including op membership and BIP-022 192 KiB
-   `:blob-get-chunk` MTU bounds. Fails closed with counted `:diagnose`."
+  "Validates a `:rpc-req` frame including op membership, BIP-022 192 KiB `:blob-get-chunk`
+   MTU bounds, and BIP-UNIFIED-STORAGE-RPC-PHASE2 stateless `:blob-put-chunk` (1 <= len <= 192 KiB
+   + SHA-256(:bytes) == :cid, zero partial reassembly buffers), `:pointer-put`, and `:pointer-get`.
+   Fails closed with counted `:diagnose`."
   [req]
   (cond
     (not (map? req))
@@ -136,6 +158,42 @@
 
         :else
         {:ok? true :req req}))
+
+    (= :blob-put-chunk (:op req))
+    (let [{:keys [cid bytes]} (:payload req)]
+      (cond
+        (not (hex64? cid))
+        (fail-diagnose :invalid-chunk-cid {:cid cid})
+
+        (or (not (byte-array? bytes)) (<= (byte-array-len bytes) 0))
+        (fail-diagnose :invalid-chunk-bytes {:cid cid})
+
+        (> (byte-array-len bytes) max-blob-chunk-bytes)
+        (fail-diagnose :chunk-length-exceeds-mtu
+                       {:cid cid
+                        :length (byte-array-len bytes)
+                        :max-bytes max-blob-chunk-bytes})
+
+        (not= (str/lower-case cid)
+              (str/lower-case (crypto/sha256-hex bytes)))
+        (fail-diagnose :chunk-cid-mismatch
+                       {:cid (str/lower-case cid)
+                        :length (byte-array-len bytes)})
+
+        :else
+        {:ok? true :req req}))
+
+    (= :pointer-put (:op req))
+    (let [{:keys [pointer]} (:payload req)]
+      (if (map? pointer)
+        {:ok? true :req req}
+        (fail-diagnose :invalid-pointer-payload {:op :pointer-put})))
+
+    (= :pointer-get (:op req))
+    (let [{:keys [path]} (:payload req)]
+      (if (and (string? path) (not (str/blank? path)))
+        {:ok? true :req req}
+        (fail-diagnose :invalid-pointer-query {:op :pointer-get :path path})))
 
     :else
     {:ok? true :req req}))
@@ -737,38 +795,236 @@
          :event-type (:type event)}]])))
 
 ;; =============================================================================
-;; 6. Unified Server-Side RPC Dispatcher (Identical Across `:wire` & `:http`)
+;; 6. Multisig Pointer Sender Authorization & Idempotent Storage Metering (Phase 2)
 ;; =============================================================================
+
+(defn- norm-identity-str
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    (str/lower-case (str/trim s))))
+
+(defn pointer-sender-authorized?
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A): Pure fail-closed check verifying that
+   the cryptographically verified outer envelope `verified-sender` is authorized to
+   submit `pointer` via `:pointer-put`:
+   - Single-authority pointers: `verified-sender` matches normalized `:pointer/authority`.
+   - Multisig/quorum pointers (`:proof/type` in `#{:quorum :directory-entity}` or
+     `:pointer/principal-proof`): `verified-sender` matches `:pointer/authority` OR is
+     a member of ACL-supplied `:quorum-signers` (never trusts unverified proof-claimed signers)."
+  ([pointer verified-sender]
+   (pointer-sender-authorized? pointer verified-sender {}))
+  ([pointer verified-sender {:keys [quorum-signers]}]
+   (let [sender (norm-identity-str verified-sender)
+         authority (when (map? pointer) (norm-identity-str (:pointer/authority pointer)))
+         proof (when (map? pointer) (:pointer/proof pointer))
+         ptype (:proof/type proof)
+         multisig? (or (contains? #{:quorum :directory-entity} ptype)
+                       (map? (:pointer/principal-proof pointer)))
+         acl-set (when (seq quorum-signers)
+                   (into #{} (keep norm-identity-str) quorum-signers))]
+     (boolean
+      (and (map? pointer)
+           sender
+           (or (and authority (= sender authority))
+               (and multisig?
+                    (seq acl-set)
+                    (contains? acl-set sender))))))))
+
+(defn- ceil-kib
+  [bytes-count]
+  (let [n (long (max 0 (long (or bytes-count 0))))]
+    (if (zero? n)
+      0
+      (quot (+ n 1023) 1024))))
+
+(defn compute-storage-rpc-cost
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2: Pure ECH cost calculation for storage RPC ops.
+   Returns non-negative integer ECH units (0 for zero-burn subnets or public-web allowlisted reads)."
+  [op bytes-count {:keys [write-ech-per-kib read-ech-per-kib pointer-write-ech pointer-read-ech
+                          zero-burn-subnets subnet public-web-allowlisted?]}]
+  (let [zero-set (into #{} (map str) (or zero-burn-subnets #{}))
+        in-zero-subnet? (and (some? subnet) (contains? zero-set (str subnet)))
+        kib (ceil-kib bytes-count)]
+    (cond
+      in-zero-subnet? 0
+
+      (or (= op :blob-put-chunk) (= op :blob-put))
+      (* kib (long (max 0 (long (or write-ech-per-kib 0)))))
+
+      (= op :blob-get-chunk)
+      (if (true? public-web-allowlisted?)
+        0
+        (* kib (long (max 0 (long (or read-ech-per-kib 0))))))
+
+      (= op :pointer-put)
+      (long (max 0 (long (or pointer-write-ech 0))))
+
+      (= op :pointer-get)
+      (if (true? public-web-allowlisted?)
+        0
+        (long (max 0 (long (or pointer-read-ech 0)))))
+
+      :else 0)))
+
+(defn init-storage-metering-state
+  "Initializes pure bounded idempotency state for storage RPC metering."
+  []
+  {:seen-keys #{}
+   :seen-order []
+   :diagnostics {:charged 0
+                 :shadow-logged 0
+                 :idempotent-hits 0
+                 :rejected-insufficient 0}})
+
+(defn- sender-prefix
+  [sender]
+  (let [s (str (or sender ""))]
+    (if (> (count s) 16) (subs s 0 16) s)))
+
+(defn- record-dedupe-key
+  [st dedupe-key max-entries]
+  (if (or (nil? dedupe-key) (contains? (:seen-keys st) dedupe-key))
+    st
+    (let [cap (long (max 1 (long (or max-entries 10000))))
+          order' (conj (vec (:seen-order st)) dedupe-key)]
+      (if (> (count order') cap)
+        (let [evicted (first order')
+              trimmed (subvec order' 1)]
+          (-> st
+              (assoc :seen-order trimmed)
+              (update :seen-keys (fn [s] (conj (disj (or s #{}) evicted) dedupe-key)))))
+        (-> st
+            (assoc :seen-order order')
+            (update :seen-keys (fnil conj #{}) dedupe-key))))))
+
+(defn reduce-storage-rpc-metering
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom C): Pure idempotent storage RPC metering reducer.
+   Returns `[new-state result]`.
+   - Retries/duplicates keyed by `[op normalized-sender normalized-cid]` are charged once only.
+   - `:metering-mode :shadow` never rejects and emits `:storage-rpc-meter-shadow` diagnostic
+     with ZERO voucher/signature/secret fields.
+   - `:metering-mode :enforce` fails closed with `:storage-voucher-insufficient` when
+     `(:voucher-balance event 0) < cost`."
+  [meter-state {:keys [op sender cid bytes-count subnet public-web-allowlisted? voucher-balance]} policy]
+  (let [st (or meter-state (init-storage-metering-state))
+        mode (or (:metering-mode policy) :shadow)
+        norm-sender (norm-identity-str sender)
+        norm-cid (norm-identity-str cid)
+        dedupe-key (when (and norm-sender norm-cid) [op norm-sender norm-cid])
+        idempotent-hit? (boolean (and dedupe-key (contains? (:seen-keys st) dedupe-key)))
+        raw-cost (if idempotent-hit?
+                   0
+                   (compute-storage-rpc-cost op bytes-count
+                                             (assoc policy
+                                                    :subnet subnet
+                                                    :public-web-allowlisted? public-web-allowlisted?)))
+        max-entries (:max-dedupe-entries policy)]
+    (cond
+      idempotent-hit?
+      [(update-in st [:diagnostics :idempotent-hits] (fnil inc 0))
+       {:ok? true
+        :mode mode
+        :idempotent-hit? true
+        :charged-ech 0
+        :would-charge-ech 0}]
+
+      (= mode :shadow)
+      (let [diag {:effect :diagnose
+                  :type :diagnose
+                  :reason :storage-rpc-meter-shadow
+                  :op op
+                  :sender-prefix (sender-prefix norm-sender)
+                  :cid norm-cid
+                  :would-charge-ech raw-cost
+                  :idempotent-hit? false}
+            st' (-> (record-dedupe-key st dedupe-key max-entries)
+                    (update-in [:diagnostics :shadow-logged] (fnil inc 0)))]
+        [st' {:ok? true
+              :mode :shadow
+              :idempotent-hit? false
+              :charged-ech 0
+              :would-charge-ech raw-cost
+              :diagnose diag}])
+
+      :else
+      (let [bal (long (or voucher-balance 0))]
+        (if (< bal raw-cost)
+          [(update-in st [:diagnostics :rejected-insufficient] (fnil inc 0))
+           (fail-diagnose :storage-voucher-insufficient
+                          {:op op
+                           :sender-prefix (sender-prefix norm-sender)
+                           :cid norm-cid
+                           :required-ech raw-cost
+                           :balance-ech bal})]
+          [(-> (record-dedupe-key st dedupe-key max-entries)
+               (update-in [:diagnostics :charged] (fnil inc 0)))
+           {:ok? true
+            :mode :enforce
+            :idempotent-hit? false
+            :charged-ech raw-cost
+            :would-charge-ech raw-cost}])))))
+
+;; =============================================================================
+;; 7. Unified Server-Side RPC Dispatcher (Identical Across `:wire` & `:http`)
+;; =============================================================================
+
+(defn- invoke-rpc-handler
+  "Invokes an RPC handler with verified `(handler payload auth-ctx)`, falling back cleanly
+   to legacy 1-arity `(handler payload)` for existing handlers."
+  [handler payload auth-ctx]
+  #?(:clj (try
+            (handler payload auth-ctx)
+            (catch clojure.lang.ArityException _
+              (handler payload)))
+     :cljs (handler payload auth-ctx)))
 
 (defn dispatch-rpc-request
   "Pure unified server-side RPC dispatcher invoked identically by UDP/DataChannel wire
    listeners (`:wire`) and HTTP `POST /relay/v1/send` (`:http`).
-   Runs `validate-rpc-req`, `enforce-rpc-voucher-policy`, and dispatches to `(:handlers ctx)`."
+   Runs `validate-rpc-req`, verified sender binding (Axiom E), `enforce-rpc-voucher-policy`,
+   and dispatches to `(:handlers ctx)` passing `(handler payload auth-ctx)`."
   [transport req ctx]
   (let [v (validate-rpc-req req)]
     (if-not (:ok? v)
       (assoc (make-rpc-res (or (:req-id req) "") false {} (:error v))
              :diagnose (:diagnose v))
-      (let [vp (enforce-rpc-voucher-policy transport req ctx)]
-        (if-not (:ok? vp)
-          (assoc (make-rpc-res (:req-id req) false {} (:error vp))
-                 :diagnose (:diagnose vp))
-          (let [op (:op req)
-                handler (get-in ctx [:handlers op])]
-            (if-not (fn? handler)
-              (assoc (make-rpc-res (:req-id req) false {} :rpc-handler-not-configured)
-                     :diagnose {:effect :diagnose
-                                :type :diagnose
-                                :reason :rpc-handler-not-configured
-                                :op op})
-              (let [hres (handler (:payload req))]
-                (if (:ok? hres)
-                  (make-rpc-res (:req-id req) true (:data hres) nil)
-                  (make-rpc-res (:req-id req) false (or (:data hres) {}) (or (:error hres) :rpc-handler-failed)))))))))))
+      (let [op (:op req)
+            verified-sender (norm-identity-str (or (get-in ctx [:auth-ctx :sender])
+                                                   (:verified-sender ctx)))
+            require-sender? (or (true? (:require-verified-sender? ctx))
+                                (contains? ctx :auth-ctx))
+            auth-ctx {:sender verified-sender
+                      :principal-id (or (get-in ctx [:auth-ctx :principal-id])
+                                        (:verified-principal-id ctx))
+                      :transport transport
+                      :voucher (:voucher req)
+                      :now-ms (or (get-in ctx [:auth-ctx :now-ms])
+                                  (:now-ms ctx))}]
+        (if (and require-sender?
+                 (contains? mutating-storage-rpc-ops op)
+                 (nil? verified-sender))
+          (let [err (fail-diagnose :rpc-unverified-sender {:op op :transport transport})]
+            (assoc (make-rpc-res (:req-id req) false {} (:error err))
+                   :diagnose (:diagnose err)))
+          (let [vp (enforce-rpc-voucher-policy transport req ctx)]
+            (if-not (:ok? vp)
+              (assoc (make-rpc-res (:req-id req) false {} (:error vp))
+                     :diagnose (:diagnose vp))
+              (let [handler (get-in ctx [:handlers op])]
+                (if-not (fn? handler)
+                  (assoc (make-rpc-res (:req-id req) false {} :rpc-handler-not-configured)
+                         :diagnose {:effect :diagnose
+                                    :type :diagnose
+                                    :reason :rpc-handler-not-configured
+                                    :op op})
+                  (let [hres (invoke-rpc-handler handler (:payload req) auth-ctx)]
+                    (if (:ok? hres)
+                      (make-rpc-res (:req-id req) true (:data hres) nil)
+                      (make-rpc-res (:req-id req) false (or (:data hres) {}) (or (:error hres) :rpc-handler-failed)))))))))))))
 
 (defn- normalize-rpc-ctx-handlers
   "Ensures `ctx` has a `:handlers` map, supporting shorthand `:chain-state-fn`,
-   `:directory-lookup-fn`, `:blob-get-chunk-fn`, etc. when `:handlers` is omitted."
+   `:directory-lookup-fn`, `:blob-put-chunk-fn`, `:blob-get-chunk-fn`, etc. when `:handlers` is omitted."
   [ctx]
   (if (map? (:handlers ctx))
     ctx
@@ -796,11 +1052,9 @@
    envelopes submitted to `POST /relay/v1/send`.
    - Returns `{:handled? false}` if `raw-env` is not a valid authenticated `:rpc-req`
      (allowing normal relay messages or 403 invalid-signature rejection to proceed).
-   - When handled, dispatches through `dispatch-rpc-request :http` with:
-     * `:replicate? false` (never fan-out point-to-point RPCs across relays)
-     * Strict `inline` XOR `async /poll` delivery:
-       - Default (`async?` false): `:inline? true`, `:enqueue-poll? false`, `:rpc-res-hex <hex>`
-       - Async (`async?` true): `:inline? false`, `:enqueue-poll? true`, `:rpc-res-hex nil`"
+   - When handled, dispatches through `dispatch-rpc-request :http` with verified outer
+     `:sender` binding, `:replicate? false` (never fan-out point-to-point RPCs across relays),
+     and strict `inline` XOR `async /poll` delivery."
   ([raw-env rpc-ctx]
    (try-dispatch-relay-rpc-envelope raw-env rpc-ctx {}))
   ([raw-env rpc-ctx {:keys [async?]}]
@@ -810,13 +1064,16 @@
      (if-not (and (map? inner) (= :rpc-req (:type inner)))
        {:handled? false}
        (let [sender (or (:sender inner) (:sender outer))
-             norm-ctx (normalize-rpc-ctx-handlers (or rpc-ctx {}))
+             norm-ctx (-> (normalize-rpc-ctx-handlers (or rpc-ctx {}))
+                          (assoc :verified-sender sender
+                                 :require-verified-sender? true))
              rpc-res (dispatch-rpc-request :http inner norm-ctx)
              res-bytes (fressian/encode-wire rpc-res)
              async-mode? (boolean (or async? (:async? inner)))
              status (cond
                       (:ok? rpc-res) 200
                       (= :voucher-required (:error rpc-res)) 402
+                      (= :rpc-unverified-sender (:error rpc-res)) 403
                       (= :not-found (:error rpc-res)) 404
                       :else 400)]
          {:handled? true

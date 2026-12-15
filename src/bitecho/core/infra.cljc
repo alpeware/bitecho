@@ -498,6 +498,75 @@
           (when-not (some #(or (= % "..") (and (str/starts-with? % ".") (not= % "."))) segs)
             (str/join "/" segs)))))))
 
+(def ^:private public-web-exact-paths
+  #{"" "skill" "healthz" "statusz" "bootstrap.txt" "manifest.json" "favicon.ico"})
+
+(def ^:private public-web-prefixes
+  ["app/" "dist/" "config/" "devnet/" "skill/" "incidents/" "docs/"])
+
+(defn public-web-http-read-allowed?
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom Q2): Pure fail-closed predicate for unauthenticated
+   HTTP `GET`/`HEAD` requests.
+   - Sanitizes path via `sanitize-web-subpath` (rejecting NUL, `..`, dotfiles, invalid %-encoding).
+   - Allows static public-web prefixes (`/`, `/app/*`, `/dist/*`, `/config/*`, `/devnet/*`,
+     `/skill*`, `/incidents/*`, `/docs/*`, `/healthz`, `/statusz`, `/bootstrap.txt`).
+   - Allows `/artifact/v1/blob/<64-hex-cid>` ONLY when `<cid>` is in `:public-blob-cids`
+     (the bounded transitive closure of active signed public pointers/manifests such as
+     `bitecho.org/infra` `dist/bitecho-mcp-*` and `/app/*`), or when transitional flag
+     `:allow-unauthenticated-blob-get?` is true.
+   - Fails closed with counted `:diagnose` on all other paths."
+  ([raw-path]
+   (public-web-http-read-allowed? raw-path {}))
+  ([raw-path {:keys [public-blob-cids allow-unauthenticated-blob-get?]}]
+   (let [clean (sanitize-web-subpath raw-path)]
+     (cond
+       (nil? clean)
+       {:allowed? false
+        :reason :invalid-public-web-path
+        :diagnose {:effect :diagnose
+                   :type :diagnose
+                   :reason :invalid-public-web-path
+                   :raw-path (str raw-path)}}
+
+       (or (contains? public-web-exact-paths clean)
+           (boolean (some #(str/starts-with? clean %) public-web-prefixes)))
+       {:allowed? true :clean-path clean :kind :static-public-web}
+
+       (str/starts-with? clean "artifact/v1/blob/")
+       (let [cid (str/lower-case (subs clean (count "artifact/v1/blob/")))
+             valid-cid? (boolean (re-matches #"[0-9a-f]{64}" cid))
+             pub-set (when (seq public-blob-cids)
+                       (into #{} (map #(str/lower-case (str %))) public-blob-cids))]
+         (cond
+           (not valid-cid?)
+           {:allowed? false
+            :reason :invalid-public-web-path
+            :diagnose {:effect :diagnose
+                       :type :diagnose
+                       :reason :invalid-public-web-path
+                       :clean-path clean}}
+
+           (or (true? allow-unauthenticated-blob-get?)
+               (and pub-set (contains? pub-set cid)))
+           {:allowed? true :clean-path clean :kind :public-blob-cid :cid cid}
+
+           :else
+           {:allowed? false
+            :reason :blob-not-in-public-allowlist
+            :cid cid
+            :diagnose {:effect :diagnose
+                       :type :diagnose
+                       :reason :blob-not-in-public-allowlist
+                       :cid cid}}))
+
+       :else
+       {:allowed? false
+        :reason :not-in-public-web-allowlist
+        :diagnose {:effect :diagnose
+                   :type :diagnose
+                   :reason :not-in-public-web-allowlist
+                   :clean-path clean}}))))
+
 (defn parse-query-params
   "Parses URL query string into lowercase key -> decoded value map."
   [raw-query]
