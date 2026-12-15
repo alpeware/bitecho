@@ -726,6 +726,28 @@
   "Maximum JSON-RPC HTTP request body size (1 MiB) for standalone HTTP MCP mode."
   1048576)
 
+(defn parse-mcp-content-length
+  "Pure cross-platform `Content-Length` header parser for standalone HTTP MCP servers.
+   Returns `0` when absent/non-numeric, the parsed integer when within `max-mcp-http-body-bytes`,
+   and `(inc max-mcp-http-body-bytes)` whenever the numeric header overflows `Long/MAX_VALUE`
+   (JVM) or `Number/MAX_SAFE_INTEGER` (JS) so oversized headers deterministically fail closed
+   with HTTP `413` instead of throwing `NumberFormatException` -> `500`."
+  [cl-raw]
+  (let [s (when (string? cl-raw) (str/trim cl-raw))]
+    (if (and (string? s) (re-matches #"^[0-9]+$" s))
+      #?(:clj (try
+                (let [n (Long/parseLong s)]
+                  (min n (inc max-mcp-http-body-bytes)))
+                (catch NumberFormatException _
+                  (inc max-mcp-http-body-bytes)))
+         :cljs (let [n (js/parseInt s 10)]
+                 (if (or (js/isNaN n)
+                         (not (js/Number.isFinite n))
+                         (> n max-mcp-http-body-bytes))
+                   (inc max-mcp-http-body-bytes)
+                   n)))
+      0)))
+
 (def ^:private allowed-loopback-hosts
   #{"127.0.0.1" "::1" "localhost"})
 

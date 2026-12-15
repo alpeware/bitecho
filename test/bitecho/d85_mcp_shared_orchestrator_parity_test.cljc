@@ -17,7 +17,7 @@
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [async deftest is testing]]))
   #?(:clj (:import [java.io BufferedReader StringReader StringWriter PrintWriter]
-                   [java.net URI]
+                   [java.net Socket URI]
                    [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
                    [java.nio.charset StandardCharsets]
                    [java.nio.file Files])))
@@ -181,6 +181,29 @@
        (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8)))))
 
 #?(:clj
+   (defn- raw-http-post
+     [port raw-req]
+     (with-open [sock (Socket. "127.0.0.1" (int port))]
+       (.setSoTimeout sock 3000)
+       (let [os (.getOutputStream sock)]
+         (.write os (.getBytes raw-req StandardCharsets/UTF_8))
+         (.flush os))
+       (let [br (BufferedReader. (java.io.InputStreamReader. (.getInputStream sock) StandardCharsets/UTF_8))
+             status-line (.readLine br)]
+         (loop [headers {}]
+           (let [ln (.readLine br)]
+             (if (or (nil? ln) (str/blank? ln))
+               (let [cl (some-> (get headers "content-length") Long/parseLong)
+                     body (if (and cl (pos? cl))
+                            (let [cbuf (char-array (int (min cl 8192)))
+                                  n (.read br cbuf 0 (alength cbuf))]
+                              (if (pos? n) (String. cbuf 0 n) ""))
+                            "")]
+                 (str status-line "\n" body))
+               (let [[k v] (str/split ln #":" 2)]
+                 (recur (assoc headers (str/lower-case (str/trim k)) (str/trim (or v ""))))))))))))
+
+#?(:clj
    (deftest test-jvm-run-mcp-http-and-stdio-parity
      (testing "run-mcp-http! rejects non-loopback host fail-closed"
        (let [sd (.toFile (Files/createTempDirectory "bitecho-d85-reject" (make-array java.nio.file.attribute.FileAttribute 0)))]
@@ -237,7 +260,51 @@
                    text-json (get-in tc-map ["result" "content" 0 "text"])]
                (is (= 200 (.statusCode tc)))
                (is (= false (get-in tc-map ["result" "isError"])))
-               (is (true? (get (json/read-str text-json) "ok")))))
+               (is (true? (get (json/read-str text-json) "ok"))))
+             (testing "Axiom seq 2345 L2: Content-Length Long/MAX_VALUE returns HTTP 413 and >Long fails closed (400/413, never 500)"
+               (let [resp-max (raw-http-post
+                               port
+                               (str "POST /mcp HTTP/1.1\r\n"
+                                    "Host: 127.0.0.1:" port "\r\n"
+                                    "Content-Length: 9223372036854775807\r\n"
+                                    "Connection: close\r\n\r\n"))
+                     resp-over (raw-http-post
+                                port
+                                (str "POST /mcp HTTP/1.1\r\n"
+                                     "Host: 127.0.0.1:" port "\r\n"
+                                     "Content-Length: 999999999999999999999999999\r\n"
+                                     "Connection: close\r\n\r\n"))]
+                 (is (str/includes? resp-max "413"))
+                 (is (str/includes? resp-max "mcp-http-body-too-large"))
+                 (is (or (str/includes? resp-over "400")
+                         (str/includes? resp-over "413")))
+                 (is (not (str/includes? resp-over "500")))))
+             (testing "Axiom seq 2345 L1: single-thread executor serializes concurrent HTTP tools/call requests"
+               (let [in-flight (atom 0)
+                     max-in-flight (atom 0)
+                     orig-exec ln-shared/execute-mcp-command-async!]
+                 (with-redefs [ln-shared/execute-mcp-command-async!
+                               (fn [sd sa id bs rel cmd o io-map cb]
+                                 (let [cur (swap! in-flight inc)]
+                                   (swap! max-in-flight max cur)
+                                   (try
+                                     (Thread/sleep 40)
+                                     (orig-exec sd sa id bs rel cmd o io-map cb)
+                                     (finally
+                                       (swap! in-flight dec)))))]
+                   (let [body-a (json/write-str {"jsonrpc" "2.0" "id" 21 "method" "tools/call"
+                                                 "params" {"name" "bitecho_identity" "arguments" {"action" "status"}}})
+                         body-b (json/write-str {"jsonrpc" "2.0" "id" 22 "method" "tools/call"
+                                                 "params" {"name" "bitecho_identity" "arguments" {"action" "status"}}})
+                         f1 (future (http-req client "POST" (str base "/mcp") body-a {"Content-Type" "application/json"}))
+                         f2 (future (http-req client "POST" (str base "/mcp") body-b {"Content-Type" "application/json"}))
+                         r1 @f1
+                         r2 @f2]
+                     (is (= 200 (.statusCode r1)))
+                     (is (= 200 (.statusCode r2)))
+                     (is (= false (get-in (json/read-str (.body r1)) ["result" "isError"])))
+                     (is (= false (get-in (json/read-str (.body r2)) ["result" "isError"])))
+                     (is (= 1 @max-in-flight)))))))
            (finally
              (when-let [stop! (:stop! srv)] (stop!))
              (doseq [f (reverse (file-seq sd))] (.delete f))))))
@@ -267,23 +334,47 @@
            (finally
              (doseq [f (reverse (file-seq sd))] (.delete f))))))))
 
+(deftest test-parse-mcp-content-length
+  (testing "parse-mcp-content-length handles missing/invalid/valid and clamps >Long/unsafe integers cleanly to 413"
+    (is (= 0 (mcp/parse-mcp-content-length nil)))
+    (is (= 0 (mcp/parse-mcp-content-length "")))
+    (is (= 0 (mcp/parse-mcp-content-length "abc")))
+    (is (= 0 (mcp/parse-mcp-content-length "-10")))
+    (is (= 256 (mcp/parse-mcp-content-length " 256 ")))
+    (is (= mcp/max-mcp-http-body-bytes
+           (mcp/parse-mcp-content-length (str mcp/max-mcp-http-body-bytes))))
+    (is (> (mcp/parse-mcp-content-length "999999999999999999999999999")
+           mcp/max-mcp-http-body-bytes))
+    (let [pre (mcp/validate-mcp-http-request
+               {:method "POST"
+                :path "/mcp"
+                :body-bytes (mcp/parse-mcp-content-length "999999999999999999999999999")})]
+      (is (false? (:ok? pre)))
+      (is (= 413 (:status pre)))
+      (is (= :mcp-http-body-too-large (:error pre))))))
+
 #?(:clj
    (deftest test-cross-runtime-mcp-orchestrator-wiring-parity
      (testing "Rule 6 structural parity guard across light_node_shared.cljc, light_node.clj, node_main.cljs, and browser_main.cljs"
        (let [shared-src (slurp (io/file "src/bitecho/shell/light_node_shared.cljc"))
              jvm-src (slurp (io/file "src/bitecho/shell/light_node.clj"))
              node-src (slurp (io/file "src/bitecho/node_main.cljs"))
-             browser-src (slurp (io/file "src/bitecho/browser_main.cljs"))]
+             browser-src (slurp (io/file "src/bitecho/browser_main.cljs"))
+             jvm-mcp-http-section (subs jvm-src (.indexOf jvm-src "(defn run-mcp-http!"))]
          (is (str/includes? shared-src "defn execute-hydrated-command-async!"))
          (is (str/includes? shared-src "defn handle-mcp-jsonrpc-line-async!"))
          (is (= 1 (count (re-seq #"\(def \^:private mcp-presync-verbs" shared-src))))
          (is (= 1 (count (re-seq #"\(def \^:private mcp-readthrough-verbs" shared-src))))
          (is (str/includes? jvm-src "defn- build-light-node-io"))
          (is (str/includes? jvm-src "defn run-mcp-http!"))
+         (is (str/includes? jvm-mcp-http-section "Executors/newSingleThreadExecutor"))
+         (is (not (str/includes? jvm-mcp-http-section "newCachedThreadPool")))
+         (is (str/includes? jvm-src "mcp/parse-mcp-content-length"))
          (is (str/includes? jvm-src "mcp/handle-mcp-http-jsonrpc-body-async"))
          (is (str/includes? jvm-src "ln-shared/handle-mcp-jsonrpc-line-async!"))
          (is (str/includes? node-src "defn- build-light-node-io"))
          (is (str/includes? node-src "defn run-mcp-http!"))
+         (is (str/includes? node-src "mcp/parse-mcp-content-length"))
          (is (str/includes? node-src "mcp/handle-mcp-http-jsonrpc-body-async"))
          (is (str/includes? node-src "ln-shared/handle-mcp-jsonrpc-line-async!"))
          (is (str/includes? browser-src "[bitecho.light-node.mcp :as mcp]"))

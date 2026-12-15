@@ -4582,7 +4582,7 @@
             {:keys [state-dir identity state-atom bootstrap effective-relay-url io]} ctx
             server (HttpServer/create (InetSocketAddress. ^String host (int port)) 0)
             actual-port (.getPort (.getAddress server))
-            executor (Executors/newCachedThreadPool
+            executor (Executors/newSingleThreadExecutor
                       (reify ThreadFactory
                         (newThread [_ r]
                           (doto (Thread. ^Runnable r)
@@ -4616,10 +4616,9 @@
                                 url-path (str (or (.getRawPath uri) (.getPath uri) ""))
                                 origin (.getFirst req-headers "Origin")
                                 cl-raw (.getFirst req-headers "Content-Length")
-                                cl-num (when (and (string? cl-raw) (re-matches #"^[0-9]+$" cl-raw))
-                                         (Long/parseLong cl-raw))
+                                cl-num (mcp/parse-mcp-content-length cl-raw)
                                 pre (mcp/validate-mcp-http-request
-                                     {:method method :path url-path :origin origin :body-bytes (or cl-num 0)})]
+                                     {:method method :path url-path :origin origin :body-bytes cl-num})]
                             (if-not (:ok? pre)
                               (do
                                 (when (seq (:effects pre))

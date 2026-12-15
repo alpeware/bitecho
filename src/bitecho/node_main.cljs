@@ -7216,10 +7216,9 @@
                           hdrs (.-headers req)
                           origin (when hdrs (aget hdrs "origin"))
                           cl-raw (when hdrs (aget hdrs "content-length"))
-                          cl-num (when (and (string? cl-raw) (re-matches #"^[0-9]+$" cl-raw))
-                                   (js/parseInt cl-raw 10))
+                          cl-num (mcp/parse-mcp-content-length cl-raw)
                           pre (mcp/validate-mcp-http-request
-                               {:method method :path url-path :origin origin :body-bytes (or cl-num 0)})]
+                               {:method method :path url-path :origin origin :body-bytes cl-num})]
                       (if-not (:ok? pre)
                         (do
                           (when (seq (:effects pre))
