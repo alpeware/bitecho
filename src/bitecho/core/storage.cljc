@@ -560,7 +560,11 @@
     :network/turn-relay
     :network/gateway
     :network/transport
-    :governance/bounty})
+    :governance/bounty
+    :capability/traces
+    :capability/code-review
+    :capability/inference
+    :capability/research})
 
 (def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
 

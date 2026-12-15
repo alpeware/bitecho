@@ -283,10 +283,16 @@
           db2 (:db (idx/transact-map db1 eid attrs tx))]
       (assoc ri1 :db db2))))
 
+(defn- retract-cross-subnet-cap-for-path
+  [db ri sub-s path-s]
+  (if-let [xeid (get-in ri [:capability-meta [sub-s path-s] :cross-eid])]
+    (retract-entity db xeid)
+    db))
+
 (defn tombstone-pointer
   "Atomically retracts any prior live datoms (including `:pointer/target-cid` and optional
    delta scalars) for `[subnet path]` and asserts a tombstoned pointer record.
-   Also revokes any capability record at `[subnet path]`."
+   Also revokes any capability record (legacy and cross-subnet) at `[subnet path]`."
   [ri subnet path kind ptr]
   (let [ri0 (or ri (init-read-index))
         sub-s (or (norm-str subnet) "")
@@ -296,7 +302,8 @@
         [ri1 tx] (next-tx ri0)
         db1 (-> (:db ri1)
                 (retract-entity p-eid)
-                (retract-entity c-eid))
+                (retract-entity c-eid)
+                (retract-cross-subnet-cap-for-path ri0 sub-s path-s))
         attrs (pointer-attrs sub-s path-s kind ptr true)
         db2 (:db (idx/transact-map db1 p-eid attrs tx))]
     (-> ri1
@@ -304,8 +311,8 @@
         (update :capability-meta dissoc [sub-s path-s]))))
 
 (defn revoke-capability
-  "Atomically retracts all capability and pointer datoms for `[subnet path]` and clears
-   cached capability metadata."
+  "Atomically retracts all capability (legacy and cross-subnet) and pointer datoms for
+   `[subnet path]` and clears cached capability metadata."
   [ri subnet path]
   (let [ri0 (or ri (init-read-index))
         sub-s (or (norm-str subnet) "")
@@ -314,16 +321,19 @@
         c-eid (capability-eid sub-s path-s)
         db1 (-> (:db ri0)
                 (retract-entity c-eid)
-                (retract-entity p-eid))]
+                (retract-entity p-eid)
+                (retract-cross-subnet-cap-for-path ri0 sub-s path-s))]
     (-> ri0
         (assoc :db db1)
         (update :capability-meta dissoc [sub-s path-s]))))
 
+(declare project-cross-subnet-capability)
+
 (defn upsert-capability
   "Verifies a capability descriptor ONCE on ingest via `storage/unpack-capability-descriptor`,
    atomically retracts prior datoms for `[subnet path]`, and asserts normalized scalar
-   capability + pointer datoms. Fails closed (retracts BOTH capability AND pointer datoms
-   for `[subnet path]`, closing Axiom M1) if verification fails."
+   capability + pointer datoms. Fails closed (retracts legacy capability, cross-subnet
+   capability, AND pointer datoms for `[subnet path]`, closing Axiom M1) if verification fails."
   ([ri subnet path ptr blob]
    (upsert-capability ri subnet path ptr blob nil))
   ([ri subnet path ptr blob now-ms]
@@ -343,7 +353,8 @@
      (if-not (:ok? verified)
        (let [db1 (-> (:db ri0)
                      (retract-entity c-eid)
-                     (retract-entity p-eid))]
+                     (retract-entity p-eid)
+                     (retract-cross-subnet-cap-for-path ri0 sub-s path-s))]
          (-> ri0
              (assoc :db db1)
              (update :capability-meta dissoc [sub-s path-s])))
@@ -376,14 +387,53 @@
                          (some? target-cid) (assoc :capability/target-cid target-cid))
              ptr-attrs (pointer-attrs sub-s path-s :capability ptr false)
              db2 (:db (idx/transact-map db1 c-eid cap-attrs tx))
-             db3 (:db (idx/transact-map db2 p-eid ptr-attrs tx))]
-         (-> ri1
-             (assoc :db db3)
-             (assoc-in [:capability-meta [sub-s path-s]]
-                       {:metadata (:capability/metadata desc)
-                        :capability desc
-                        :cid (or (:cid verified) blob-cid)
-                        :seq seq-n})))))))
+             db3 (:db (idx/transact-map db2 p-eid ptr-attrs tx))
+             ri2 (-> ri1
+                     (assoc :db db3)
+                     (assoc-in [:capability-meta [sub-s path-s]]
+                               {:metadata (:capability/metadata desc)
+                                :capability desc
+                                :cid (or (:cid verified) blob-cid)
+                                :seq seq-n}))
+             meta-map (when (map? (:capability/metadata desc)) (:capability/metadata desc))
+             raw-scope (cond
+                         (and meta-map (contains? meta-map :cap/scope)) (:cap/scope meta-map)
+                         (and meta-map (contains? meta-map "cap/scope")) (get meta-map "cap/scope")
+                         (and meta-map (contains? meta-map :scope)) (:scope meta-map)
+                         (and meta-map (contains? meta-map "scope")) (get meta-map "scope")
+                         :else :subnet-only)
+             raw-exp (when meta-map
+                       (or (:cap/expires-at-ms meta-map)
+                           (get meta-map "cap/expires-at-ms")
+                           (:expires-at-ms meta-map)
+                           (get meta-map "expires-at-ms")))
+             raw-rev (boolean (when meta-map
+                                (or (:cap/revoked? meta-map)
+                                    (get meta-map "cap/revoked?")
+                                    (:revoked? meta-map)
+                                    (get meta-map "revoked"))))
+             raw-agent-id (or (when meta-map
+                                (or (:agent/id meta-map)
+                                    (get meta-map "agent/id")
+                                    (:agent-id meta-map)
+                                    (get meta-map "agent-id")))
+                              (when-not (str/blank? cap-id) cap-id)
+                              provider)
+             proj-res (project-cross-subnet-capability
+                       ri2
+                       (cond-> {:cap/subnet-id cap-sub
+                                :agent/pubkey provider
+                                :agent/id raw-agent-id
+                                :cap/kind (:capability/type desc)
+                                :cap/scope raw-scope
+                                :cap/price-ech price
+                                :cap/seq seq-n
+                                :cap/revoked? raw-rev}
+                         (some? blob-cid) (assoc :cap/blob-cid blob-cid)
+                         (some? raw-exp) (assoc :cap/expires-at-ms raw-exp)))]
+         (if (:ok? proj-res)
+           (assoc-in (:ri proj-res) [:capability-meta [sub-s path-s] :cross-eid] (:eid proj-res))
+           (update ri2 :projection-diagnostics (fnil into []) (:diagnostics proj-res))))))))
 
 (defn query-subscribed-subnets
   "Returns sorted vector of subscribed subnet IDs from the derived read index."
@@ -1268,6 +1318,7 @@
                                            :existing-revoked? (boolean (:cap/revoked? existing))}}]}
                   (let [[ri1 tx] (next-tx ri0)
                         db1 (retract-entity db0 eid)
+                        blob-cid (some-> (or (:cap/blob-cid cap) (:blob-cid cap)) norm-str str/trim not-empty)
                         attrs (cond-> {:cap/key [sub-s pub-s kind]
                                        :cap/subnet-id sub-s
                                        :cap/kind kind
@@ -1279,10 +1330,13 @@
                                 (integer? raw-seq)
                                 (assoc :cap/seq (long raw-seq))
                                 (integer? raw-exp)
-                                (assoc :cap/expires-at-ms (long raw-exp)))
+                                (assoc :cap/expires-at-ms (long raw-exp))
+                                (some? blob-cid)
+                                (assoc :cap/blob-cid blob-cid))
                         db2 (:db (idx/transact-map db1 eid attrs tx))
                         ri2 (assoc ri1 :db db2)]
                     {:ok? true
+                     :eid eid
                      :db db2
                      :ri ri2
                      :entity attrs

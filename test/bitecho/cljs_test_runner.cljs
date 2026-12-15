@@ -13,6 +13,7 @@
             [bitecho.bip047-pqc-crypto-agility-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
+            [bitecho.capability-publish-and-cross-subnet-query-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
             [bitecho.core.bip043-test]
@@ -205,6 +206,7 @@
              'bitecho.economy.bootstrap-sunset-test
              'bitecho.ultra-pilot-p1-cli-onboarding-test
              'bitecho.v02322-hotfix-test
-             'bitecho.node18-webcrypto-and-daemon-execargv-test))
+             'bitecho.node18-webcrypto-and-daemon-execargv-test
+             'bitecho.capability-publish-and-cross-subnet-query-test))
 
 (set! *main-cli-fn* -main)

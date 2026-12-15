@@ -23,6 +23,7 @@
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
             [bitecho.browser-single-transport-test]
             [bitecho.bug-webrtc-asymmetric-p2p-failover-test]
+            [bitecho.capability-publish-and-cross-subnet-query-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
             [bitecho.core.bip043-test]
