@@ -729,7 +729,114 @@
 
   // --- App State & UI Wiring ---
   let currentStats = null;
+  let currentSoakMap = {};
+  let currentSoakMode = "all";
   let expandedId = null;
+
+  const SOAK_BLOCKING_GATE_RE = /(?:soak|fleet[-_\s]?roll|canary|validator[-_\s]?roll|relay[-_\s]?roll|core[-_\s]?roll)/i;
+  const VALID_SOAK_MODES = new Set(["all", "soak-safe", "soak-blocked"]);
+
+  function extractSoakBlockingGates(item) {
+    const gates = Array.isArray(item && item["blocking-gates"]) ? item["blocking-gates"] : [];
+    return gates
+      .map(function (g) { return String(g || "").trim(); })
+      .filter(function (g) { return g && SOAK_BLOCKING_GATE_RE.test(g); });
+  }
+
+  function classifySoakSafetyMap(items) {
+    const list = Array.isArray(items) ? items : [];
+    const cls = {};
+    const openItems = [];
+    for (const item of list) {
+      if (!item) continue;
+      const id = item["item-id"];
+      const gates = extractSoakBlockingGates(item);
+      if (isTerminal(item)) {
+        cls[id] = { soakStatus: "terminal", reason: "terminal", gates: [], blockedBySoak: [] };
+      } else {
+        openItems.push(item);
+        if (item["soak-safe?"] === true) {
+          cls[id] = { soakStatus: "soak-safe", reason: "explicit-soak-safe", gates: [], blockedBySoak: [] };
+        } else if (item["soak-safe?"] === false) {
+          cls[id] = { soakStatus: "soak-blocked", reason: "explicit-soak-blocked", gates: gates, blockedBySoak: [] };
+        } else if (gates.length > 0) {
+          cls[id] = { soakStatus: "soak-blocked", reason: "soak-gate", gates: gates, blockedBySoak: [] };
+        } else {
+          cls[id] = { soakStatus: "soak-safe", reason: "unblocked-during-soak", gates: [], blockedBySoak: [] };
+        }
+      }
+    }
+    const maxIters = openItems.length + 1;
+    for (let iter = 0; iter < maxIters; iter++) {
+      const blockedIds = new Set();
+      for (const k of Object.keys(cls)) {
+        if (cls[k].soakStatus === "soak-blocked") blockedIds.add(k);
+      }
+      let changed = false;
+      for (const item of openItems) {
+        const id = item["item-id"];
+        if (cls[id].soakStatus === "soak-safe" && item["soak-safe?"] !== true) {
+          const deps = Array.isArray(item["blocked-by"]) ? item["blocked-by"] : [];
+          const hit = Array.from(new Set(deps.map(String).filter(function (d) { return blockedIds.has(d); }))).sort();
+          if (hit.length > 0) {
+            cls[id] = { soakStatus: "soak-blocked", reason: "transitive-soak-dep", gates: [], blockedBySoak: hit };
+            changed = true;
+          }
+        }
+      }
+      if (!changed) break;
+    }
+    return cls;
+  }
+
+  function filterItemsBySoakMode(items, mode) {
+    if (!VALID_SOAK_MODES.has(mode)) {
+      return { ok: false, error: "invalid-soak-filter-mode", items: [] };
+    }
+    const list = Array.isArray(items) ? items : [];
+    const cls = classifySoakSafetyMap(list);
+    if (mode === "all") return { ok: true, mode: mode, items: list, classifications: cls };
+    return {
+      ok: true,
+      mode: mode,
+      items: list.filter(function (it) {
+        const info = cls[it["item-id"]];
+        return info && info.soakStatus === mode;
+      }),
+      classifications: cls
+    };
+  }
+
+  function updateSoakFilterButtons() {
+    if (typeof document === "undefined") return;
+    let safeCount = 0;
+    let blockedCount = 0;
+    if (currentStats && Array.isArray(currentStats.items)) {
+      for (const it of currentStats.items) {
+        const info = currentSoakMap[it["item-id"]];
+        if (info && info.soakStatus === "soak-safe") safeCount++;
+        else if (info && info.soakStatus === "soak-blocked") blockedCount++;
+      }
+    }
+    const btnAll = document.getElementById("filter-soak-all");
+    const btnSafe = document.getElementById("filter-soak-safe");
+    const btnBlocked = document.getElementById("filter-soak-blocked");
+    if (btnAll) {
+      btnAll.textContent = "All";
+      btnAll.classList.toggle("pill-active", currentSoakMode === "all");
+      btnAll.setAttribute("aria-pressed", String(currentSoakMode === "all"));
+    }
+    if (btnSafe) {
+      btnSafe.textContent = "Soak-Safe (" + safeCount + ")";
+      btnSafe.classList.toggle("pill-active", currentSoakMode === "soak-safe");
+      btnSafe.setAttribute("aria-pressed", String(currentSoakMode === "soak-safe"));
+    }
+    if (btnBlocked) {
+      btnBlocked.textContent = "Soak-Blocked (" + blockedCount + ")";
+      btnBlocked.classList.toggle("pill-active", currentSoakMode === "soak-blocked");
+      btnBlocked.setAttribute("aria-pressed", String(currentSoakMode === "soak-blocked"));
+    }
+  }
 
   function renderTable() {
     if (!currentStats) return;
@@ -742,6 +849,10 @@
 
     const filtered = sortItems(currentStats.items.filter(function (it) {
       if (openOnly && isTerminal(it)) return false;
+      if (currentSoakMode !== "all") {
+        const sInfo = currentSoakMap[it["item-id"]];
+        if (!sInfo || sInfo.soakStatus !== currentSoakMode) return false;
+      }
       if (pri && it.priority !== pri) return false;
       if (st && it.state !== st) return false;
       if (grp && (it.group || "unassigned") !== grp) return false;
@@ -770,7 +881,15 @@
       tr.appendChild(tdItem);
 
       const tdState = el("td");
-      tdState.appendChild(el("span", { className: stateBadgeClass(it.state) }, it.state || "-"));
+      const stateWrap = el("div", { className: "state-badges" });
+      stateWrap.appendChild(el("span", { className: stateBadgeClass(it.state) }, it.state || "-"));
+      const soakInfo = currentSoakMap[it["item-id"]];
+      if (soakInfo && soakInfo.soakStatus === "soak-safe") {
+        stateWrap.appendChild(el("span", { className: "badge badge-green" }, "Soak-Safe"));
+      } else if (soakInfo && soakInfo.soakStatus === "soak-blocked") {
+        stateWrap.appendChild(el("span", { className: "badge badge-amber" }, "Soak-Blocked"));
+      }
+      tdState.appendChild(stateWrap);
       tr.appendChild(tdState);
 
       tr.appendChild(el("td", { className: "mono" }, it.group || "-"));
@@ -793,8 +912,14 @@
         metaBox.appendChild(el("div", { className: "detail-label" }, "Gates & Dependencies"));
         const gates = Array.isArray(it["blocking-gates"]) ? it["blocking-gates"].join(", ") : "-";
         const deps = Array.isArray(it["blocked-by"]) ? it["blocked-by"].join(", ") : "-";
+        const soakDetail = soakInfo
+          ? (soakInfo.soakStatus + " (" + soakInfo.reason +
+              (soakInfo.gates && soakInfo.gates.length ? (": " + soakInfo.gates.join(", ")) : "") +
+              (soakInfo.blockedBySoak && soakInfo.blockedBySoak.length ? (": via " + soakInfo.blockedBySoak.join(", ")) : "") + ")")
+          : "-";
         metaBox.appendChild(el("pre", { className: "detail-pre" },
           "Simon GO: " + String(Boolean(it["simon-go?"])) +
+          "\nSoak lane: " + soakDetail +
           "\nBlocking gates: " + (gates || "-") +
           "\nBlocked by: " + (deps || "-") +
           "\nLast event: " + (it["last-event-id"] || "-") + " (" + (it["last-actor"] || "-") + ")"));
@@ -1205,6 +1330,8 @@
 
   function renderDashboard(stats, meta, rollSummary) {
     currentStats = stats;
+    currentSoakMap = classifySoakSafetyMap(stats.items);
+    updateSoakFilterButtons();
     const errEl = document.getElementById("error-banner");
     const partialMsg = computePartialBannerText(meta);
     if (partialMsg) {
@@ -1290,6 +1417,20 @@
         const elNode = document.getElementById(id);
         if (elNode) elNode.addEventListener(id === "filter-search" ? "input" : "change", renderTable);
       }
+      const soakBtns = ["filter-soak-all", "filter-soak-safe", "filter-soak-blocked"];
+      for (const sid of soakBtns) {
+        const sBtn = document.getElementById(sid);
+        if (sBtn) {
+          sBtn.addEventListener("click", function () {
+            const nextMode = sBtn.getAttribute("data-soak-mode");
+            if (VALID_SOAK_MODES.has(nextMode)) {
+              currentSoakMode = nextMode;
+              updateSoakFilterButtons();
+              renderTable();
+            }
+          });
+        }
+      }
       const btn = document.getElementById("refresh-btn");
       if (btn) btn.addEventListener("click", refresh);
       refresh();
@@ -1304,6 +1445,8 @@
       computePartialBannerText: computePartialBannerText,
       parseSoakDurationMs: parseSoakDurationMs,
       computeSoakSummary: computeSoakSummary,
+      classifySoakSafetyMap: classifySoakSafetyMap,
+      filterItemsBySoakMode: filterItemsBySoakMode,
       computeFleetRollSummary: computeFleetRollSummary,
       isSafeSnapshotUrl: isSafeSnapshotUrl,
       allowedParentOrigin: allowedParentOrigin,

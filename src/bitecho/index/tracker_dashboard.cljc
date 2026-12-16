@@ -62,6 +62,134 @@
           {}
           coll))
 
+(defn- gate-name-str
+  [g]
+  (cond
+    (keyword? g) (name g)
+    (string? g) (str/trim g)
+    (some? g) (str g)
+    :else ""))
+
+(def soak-blocking-gate-pattern
+  "Matches blocking gates indicating a soak window or core/validator/relay/canary fleet roll."
+  #"(?i)(?:soak|fleet[-_\s]?roll|canary|validator[-_\s]?roll|relay[-_\s]?roll|core[-_\s]?roll)")
+
+(def valid-soak-filter-modes
+  "Allowed soak-safety filter modes for `filter-items-by-soak-mode`."
+  #{:all :soak-safe :soak-blocked})
+
+(defn extract-soak-blocking-gates
+  "Returns vector of normalized blocking-gate strings that mark an item soak- or fleet-roll-blocked."
+  [item]
+  (let [gates (or (:blocking-gates item) [])]
+    (->> gates
+         (map gate-name-str)
+         (filter #(and (not (str/blank? %))
+                       (re-find soak-blocking-gate-pattern %)))
+         vec)))
+
+(defn classify-soak-safety-map
+  "Purely classifies each tracker item by `:item-id` into `:terminal`, `:soak-safe`, or `:soak-blocked`
+   (`FEAT-TRACKER-SOAK-SAFE-FILTER`). Uses explicit `:soak-safe?`, `:blocking-gates`, and bounded
+   fixed-point propagation over `:blocked-by` (never matching `:title` or `:item-id` to avoid false positives)."
+  [items]
+  (let [item-vec (vec (or items []))
+        init-cls (reduce
+                  (fn [acc item]
+                    (let [id (:item-id item)
+                          gates (extract-soak-blocking-gates item)
+                          entry (cond
+                                  (contains? terminal-states (:state item))
+                                  {:soak-status :terminal
+                                   :reason :terminal
+                                   :gates []
+                                   :blocked-by-soak []}
+
+                                  (true? (:soak-safe? item))
+                                  {:soak-status :soak-safe
+                                   :reason :explicit-soak-safe
+                                   :gates []
+                                   :blocked-by-soak []}
+
+                                  (false? (:soak-safe? item))
+                                  {:soak-status :soak-blocked
+                                   :reason :explicit-soak-blocked
+                                   :gates gates
+                                   :blocked-by-soak []}
+
+                                  (seq gates)
+                                  {:soak-status :soak-blocked
+                                   :reason :soak-gate
+                                   :gates gates
+                                   :blocked-by-soak []}
+
+                                  :else
+                                  {:soak-status :soak-safe
+                                   :reason :unblocked-during-soak
+                                   :gates []
+                                   :blocked-by-soak []})]
+                      (assoc acc id entry)))
+                  {}
+                  item-vec)
+        open-items (vec (remove #(contains? terminal-states (:state %)) item-vec))
+        max-iters (inc (count open-items))]
+    (loop [cls init-cls
+           iters 0]
+      (if (>= iters max-iters)
+        cls
+        (let [blocked-ids (into #{}
+                                (keep (fn [[id info]]
+                                        (when (= :soak-blocked (:soak-status info)) id)))
+                                cls)
+              [next-cls changed?]
+              (reduce
+               (fn [[acc ch?] item]
+                 (let [id (:item-id item)
+                       cur (get acc id)]
+                   (if (and (= :soak-safe (:soak-status cur))
+                            (not (true? (:soak-safe? item))))
+                     (let [hit-deps (->> (or (:blocked-by item) [])
+                                         (map str)
+                                         (filter blocked-ids)
+                                         distinct
+                                         sort
+                                         vec)]
+                       (if (seq hit-deps)
+                         [(assoc acc id {:soak-status :soak-blocked
+                                         :reason :transitive-soak-dep
+                                         :gates []
+                                         :blocked-by-soak hit-deps})
+                          true]
+                         [acc ch?]))
+                     [acc ch?])))
+               [cls false]
+               open-items)]
+          (if changed?
+            (recur next-cls (inc iters))
+            next-cls))))))
+
+(defn filter-items-by-soak-mode
+  "Purely filters tracker `items` by `mode` (`:all`, `:soak-safe`, `:soak-blocked`).
+   Fails closed with a counted `:diagnose` effect on invalid `mode`."
+  [items mode]
+  (if-not (contains? valid-soak-filter-modes mode)
+    {:ok? false
+     :error :invalid-soak-filter-mode
+     :diagnostics [{:effect :diagnose
+                    :reason :invalid-soak-filter-mode
+                    :mode mode}]}
+    (let [item-vec (vec (or items []))
+          cls (classify-soak-safety-map item-vec)
+          filtered (case mode
+                     :all item-vec
+                     :soak-safe (vec (filter #(= :soak-safe (get-in cls [(:item-id %) :soak-status])) item-vec))
+                     :soak-blocked (vec (filter #(= :soak-blocked (get-in cls [(:item-id %) :soak-status])) item-vec)))]
+      {:ok? true
+       :mode mode
+       :items filtered
+       :classifications cls
+       :diagnostics []})))
+
 (defn compute-dashboard-stats
   "Purely computes open/terminal counts, group/priority/owner breakdowns, waiting-on-Simon
    queue, blocked items, and N-day closed velocity from a folded `bitecho/tracker-v1` snapshot.
@@ -89,6 +217,9 @@
            active-items (vec (filter #(contains? active-states (:state %)) open-items))
            blocked-items (sort-items-priority (filter item-blocked? open-items))
            waiting-simon (sort-items-priority (filter item-waiting-on-simon? open-items))
+           soak-cls (classify-soak-safety-map items)
+           soak-safe-count (count (filter #(= :soak-safe (get-in soak-cls [(:item-id %) :soak-status])) open-items))
+           soak-blocked-count (count (filter #(= :soak-blocked (get-in soak-cls [(:item-id %) :soak-status])) open-items))
            closed-24h (count (filter (fn [it]
                                        (when-let [ts (item-closed-ms it)]
                                          (and (>= ts day-24h-start) (<= ts eff-now))))
@@ -130,6 +261,8 @@
         :closed-count (count closed-items)
         :active-count (count active-items)
         :blocked-count (count blocked-items)
+        :soak-safe-count soak-safe-count
+        :soak-blocked-count soak-blocked-count
         :waiting-on-simon-count (count waiting-simon)
         :simon-go-count (count (filter :simon-go? open-items))
         :by-state (freq-map (map :state items))
@@ -393,14 +526,6 @@
             (str/starts-with? u "h") (* n 3600000)
             (str/starts-with? u "m") (* n 60000)
             :else nil))))))
-
-(defn- gate-name-str
-  [g]
-  (cond
-    (keyword? g) (name g)
-    (string? g) (str/trim g)
-    (some? g) (str g)
-    :else ""))
 
 (defn extract-soak-gates
   "Returns vector of normalized soak-related blocking gate strings from tracker `item`."

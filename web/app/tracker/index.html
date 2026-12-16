@@ -108,6 +108,11 @@
         <span id="filtered-count" class="badge badge-muted">0 shown</span>
       </div>
       <div class="filters-bar">
+        <div class="soak-filter-group" role="group" aria-label="Filter by soak lane safety">
+          <button id="filter-soak-all" class="pill-btn pill-active" type="button" data-soak-mode="all" aria-pressed="true">All</button>
+          <button id="filter-soak-safe" class="pill-btn pill-safe" type="button" data-soak-mode="soak-safe" aria-pressed="false">Soak-Safe</button>
+          <button id="filter-soak-blocked" class="pill-btn pill-blocked" type="button" data-soak-mode="soak-blocked" aria-pressed="false">Soak-Blocked</button>
+        </div>
         <input id="filter-search" type="search" placeholder="Search item ID, title, next action..." aria-label="Search tracker items">
         <select id="filter-priority" aria-label="Filter by priority">
           <option value="">All priorities</option>

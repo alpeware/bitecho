@@ -1,5 +1,6 @@
 (ns bitecho.tracker-dashboard-test
   (:require [bitecho.index.tracker-dashboard :as td]
+            [clojure.set :as set]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -215,3 +216,122 @@
         (is (false? (:ok? bad)))
         (is (= :invalid-tracker-snapshot (:error bad)))
         (is (= :diagnose (:effect (first (:diagnostics bad)))))))))
+
+(deftest prop-soak-safe-filter-invariants-test
+  (testing "FEAT-TRACKER-SOAK-SAFE-FILTER: conservation, transitive dependency propagation, title non-false-positive, and fail-closed mode validation"
+    (let [gen-gate (gen/elements ["72h-shadow-soak" "fleet-roll" "canary-bake" "stage-2-3-of-3" "simon-go" "ci-green"])
+          gen-soak-flag (gen/elements [nil true false])
+          gen-items (gen/let [n (gen/choose 0 18)]
+                      (let [ids (mapv #(str "IT-" %) (range 1 (inc n)))]
+                        (apply gen/tuple
+                               (map-indexed
+                                (fn [idx id]
+                                  (gen/let [state gen-state
+                                            priority gen-priority
+                                            gates (gen/vector gen-gate 0 2)
+                                            soak-flag gen-soak-flag
+                                            title-has-soak? gen/boolean
+                                            deps (if (seq ids)
+                                                   (gen/set (gen/elements ids) {:max-elements 2})
+                                                   (gen/return #{}))]
+                                    (cond-> {:item-id id
+                                             :title (if title-has-soak?
+                                                      (str "Soak-safe UI dashboard " idx)
+                                                      (str "Task " idx))
+                                             :state state
+                                             :priority priority
+                                             :owner :vector
+                                             :blocking-gates gates
+                                             :blocked-by (disj deps id)
+                                             :last-ts-ms base-now-ms}
+                                      (some? soak-flag) (assoc :soak-safe? soak-flag))))
+                                ids))))
+          res (tc/quick-check
+               60
+               (prop/for-all [items gen-items]
+                             (let [snap {:schema "bitecho/tracker-v1"
+                                         :updated-at-ms base-now-ms
+                                         :items (vec items)}
+                                   stats (td/compute-dashboard-stats snap {:now-ms base-now-ms})
+                                   cls-map (td/classify-soak-safety-map items)
+                                   safe-res (td/filter-items-by-soak-mode items :soak-safe)
+                                   blocked-res (td/filter-items-by-soak-mode items :soak-blocked)
+                                   all-res (td/filter-items-by-soak-mode items :all)
+                                   open-items (remove #(contains? td/terminal-states (:state %)) items)
+                                   safe-ids (set (map :item-id (:items safe-res)))
+                                   blocked-ids (set (map :item-id (:items blocked-res)))]
+                               (and (true? (:ok? stats))
+                                    (true? (:ok? safe-res))
+                                    (true? (:ok? blocked-res))
+                                    (true? (:ok? all-res))
+                                    (= (count items) (count (:items all-res)))
+                                    (= (:open-count stats)
+                                       (+ (:soak-safe-count stats) (:soak-blocked-count stats)))
+                                    (= (:soak-safe-count stats) (count safe-ids))
+                                    (= (:soak-blocked-count stats) (count blocked-ids))
+                                    (empty? (set/intersection safe-ids blocked-ids))
+                                    (= (set (map :item-id open-items))
+                                       (set/union safe-ids blocked-ids))
+                                    ;; Every terminal item is classified :terminal
+                                    (every? (fn [it]
+                                              (if (contains? td/terminal-states (:state it))
+                                                (= :terminal (get-in cls-map [(:item-id it) :soak-status]))
+                                                (contains? #{:soak-safe :soak-blocked}
+                                                           (get-in cls-map [(:item-id it) :soak-status]))))
+                                            items)
+                                    ;; Transitive propagation: open item without :soak-safe? true that is blocked-by
+                                    ;; a :soak-blocked item must also be :soak-blocked
+                                    (every? (fn [it]
+                                              (let [id (:item-id it)
+                                                    st (get-in cls-map [id :soak-status])
+                                                    has-blocked-dep? (some #(= :soak-blocked (get-in cls-map [% :soak-status]))
+                                                                           (:blocked-by it))]
+                                                (if (and has-blocked-dep? (not (true? (:soak-safe? it))))
+                                                  (= :soak-blocked st)
+                                                  true)))
+                                            open-items)))))]
+      (is (:pass? res) (pr-str res))))
+  (testing "title mentioning soak/fleet-roll does NOT falsely mark item soak-blocked; cycles terminate; invalid mode fails closed"
+    (let [items [{:item-id "FEAT-TRACKER-SOAK-SAFE-FILTER"
+                  :title "1-click Soak-Safe / Fleet-Roll filter"
+                  :state :implementing
+                  :priority :p1
+                  :blocking-gates ["stage-2-3-of-3"]
+                  :blocked-by []}
+                 {:item-id "BIP-SOAK"
+                  :title "72h shadow soak"
+                  :state :verifying
+                  :priority :p0
+                  :blocking-gates ["72h-shadow-soak"]
+                  :blocked-by []}
+                 {:item-id "DOWNSTREAM-A"
+                  :title "Waits on soak"
+                  :state :queued
+                  :priority :p2
+                  :blocking-gates []
+                  :blocked-by ["BIP-SOAK"]}
+                 {:item-id "CYCLE-1"
+                  :title "Cycle 1"
+                  :state :queued
+                  :priority :p2
+                  :blocking-gates []
+                  :blocked-by ["CYCLE-2"]}
+                 {:item-id "CYCLE-2"
+                  :title "Cycle 2"
+                  :state :queued
+                  :priority :p2
+                  :blocking-gates []
+                  :blocked-by ["CYCLE-1"]}]
+          cls (td/classify-soak-safety-map items)
+          bad-mode (td/filter-items-by-soak-mode items :bogus-mode)]
+      (is (= :soak-safe (get-in cls ["FEAT-TRACKER-SOAK-SAFE-FILTER" :soak-status])))
+      (is (= :soak-blocked (get-in cls ["BIP-SOAK" :soak-status])))
+      (is (= :soak-gate (get-in cls ["BIP-SOAK" :reason])))
+      (is (= :soak-blocked (get-in cls ["DOWNSTREAM-A" :soak-status])))
+      (is (= :transitive-soak-dep (get-in cls ["DOWNSTREAM-A" :reason])))
+      (is (= ["BIP-SOAK"] (get-in cls ["DOWNSTREAM-A" :blocked-by-soak])))
+      (is (= :soak-safe (get-in cls ["CYCLE-1" :soak-status])))
+      (is (= :soak-safe (get-in cls ["CYCLE-2" :soak-status])))
+      (is (false? (:ok? bad-mode)))
+      (is (= :invalid-soak-filter-mode (:error bad-mode)))
+      (is (= :diagnose (:effect (first (:diagnostics bad-mode))))))))
