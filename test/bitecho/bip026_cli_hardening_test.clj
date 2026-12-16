@@ -496,13 +496,18 @@
       (is (true? (get-in local-res [:response "ok"]))
           "S4.2: explicit --local-only MUST succeed offline")
       ;; F-WS3-1: Node.js CLI & serve paths both use 2-phase prepare-artifact-put + commit-artifact-put-outcome
+      ;; (directly in node_main.cljs or via shared light_node_shared.cljc orchestrator).
       (let [node-src (slurp "src/bitecho/node_main.cljs")
-            prep-hits (count (re-seq #"light-core/prepare-artifact-put" node-src))
-            commit-hits (count (re-seq #"light-core/commit-artifact-put-outcome" node-src))]
+            shared-src (slurp "src/bitecho/shell/light_node_shared.cljc")
+            combined-src (str node-src "\n" shared-src)
+            prep-hits (count (re-seq #"light-core/prepare-artifact-put" combined-src))
+            commit-hits (count (re-seq #"light-core/commit-artifact-put-outcome" combined-src))]
+        (is (str/includes? node-src "ln-shared/handle-serve-line!")
+            "F-WS3-1: node_main.cljs MUST delegate serve artifact-put through ln-shared/handle-serve-line!")
         (is (>= prep-hits 2)
-            "F-WS3-1: node_main.cljs MUST route both serve and one-shot CLI artifact-put through light-core/prepare-artifact-put")
+            "F-WS3-1: serve and one-shot CLI artifact-put MUST route through light-core/prepare-artifact-put")
         (is (>= commit-hits 2)
-            "F-WS3-1: node_main.cljs MUST commit both serve and one-shot CLI artifact-put via light-core/commit-artifact-put-outcome")))))
+            "F-WS3-1: serve and one-shot CLI artifact-put MUST commit via light-core/commit-artifact-put-outcome")))))
 
 (deftest scen-b10-s5-2-and-s5-3-bounty-and-dac-validation-test
   (testing "B10-d (S5.2): bounty-create rejects blank bounty-id and gross <= 0; bounty-settle rejects 0{64}/non-64-hex patch-cid with zero burn"
