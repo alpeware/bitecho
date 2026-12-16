@@ -1536,8 +1536,10 @@
     (catch Exception e
       {:ok? false :error :backup-fetch-failed :detail (.getMessage e)})))
 
+(declare submit-relay-envelope!)
+
 (defn- handle-jvm-stage-c-verb!
-  "Handles Stage C verbs (`backup-put`, `backup-restore`, `identity-migrate`) on JVM."
+  "Handles Stage C verbs (`backup-put`, `backup-restore`, `identity-migrate`, `rotate-principal`) on JVM."
   [verb cmd-map state-atom identity relay-url opts]
   (let [state @state-atom
         kp (or (:key-provider identity)
@@ -1646,6 +1648,149 @@
            :response {"ok" false
                       "cmd" "identity-migrate"
                       "error" (name (or (:error mig) :passphrase-required))}}))
+
+      "rotate-principal"
+      (let [state-dir (or (:state-dir opts) (str (io/file (System/getProperty "user.home") ".bitecho-light")))
+            pw-file (or (get cmd-map "keystore_passphrase_file")
+                        (get cmd-map "keystore-passphrase-file")
+                        (get cmd-map "passphrase_file")
+                        (get cmd-map "passphrase-file")
+                        (:keystore-passphrase-file opts)
+                        (:passphrase-file opts))
+            {:keys [passphrase]} (identity/resolve-keystore-passphrase!
+                                  {:passphrase (or (get cmd-map "passphrase") (:passphrase cmd-map) (:passphrase opts))
+                                   :passphrase-file pw-file})]
+        (if (str/blank? (str passphrase))
+          {:state state
+           :response {"ok" false
+                      "cmd" "rotate-principal"
+                      "error" "keystore-unlock-failed"
+                      "detail" "missing-passphrase"}}
+          (let [identity-dir (io/file state-dir "identity")
+                _ (.mkdirs identity-dir)
+                enc-file (io/file identity-dir "keystore.enc.edn")
+                existing-open (when (.exists enc-file)
+                                (try (kp/open-keystore-edn (edn/read-string (slurp enc-file)) passphrase)
+                                     (catch Exception _ nil)))
+                existing-meta (when (:ok? existing-open) (:metadata existing-open))
+                existing-mldsa (when (:ok? existing-open) (kp/open-keystore-mldsa65 existing-open))
+                ed-pub (or (:pubkey-hex identity) (kp/public-key kp))
+                ed-priv (or (:privkey-bytes identity) (get-in identity [:keypair :private]))
+                epoch (long (or (get cmd-map "epoch") (:epoch cmd-map) (:epoch state) 0))
+                sub-target (or (:subnet-id state) "devnet.bitecho.org")]
+            (cond
+              (and (.exists enc-file) (not (:ok? existing-open)))
+              {:state state
+               :response {"ok" false
+                          "cmd" "rotate-principal"
+                          "error" "keystore-unlock-failed"
+                          "detail" "existing-keystore-unlock-failed"}}
+
+              (and (some? existing-mldsa) (not (:ok? existing-mldsa)))
+              {:state state
+               :response {"ok" false
+                          "cmd" "rotate-principal"
+                          "error" "keystore-unlock-failed"
+                          "detail" (name (or (:error existing-mldsa) :invalid-mldsa65-seed))}}
+
+              (and (:ok? existing-mldsa) (:present? existing-mldsa))
+              (let [rebuilt (kp/rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
+                             existing-open
+                             {:ed25519-pubkey-hex ed-pub
+                              :ed25519-privkey-bytes ed-priv
+                              :epoch epoch})]
+                (if-not (:ok? rebuilt)
+                  {:state state
+                   :response {"ok" false
+                              "cmd" "rotate-principal"
+                              "error" (name (or (:error rebuilt) :principal-rotation-resubmit-failed))
+                              "principal_id" (:principal-id existing-mldsa)}}
+                  (let [rot-env (light-core/build-principal-rotate-envelope
+                                 ed-pub ed-priv sub-target (:record rebuilt))
+                        submitted? (boolean
+                                    (when (and (string? relay-url) (not (str/blank? relay-url)))
+                                      (let [r (try (submit-relay-envelope! relay-url rot-env {:timeout-ms 5000})
+                                                   (catch Exception _ nil))]
+                                        (and (map? r) (or (true? (:ok r)) (true? (get r "ok")))))))]
+                    (when-let [la (:live-mldsa65-atom identity)]
+                      (reset! la {:principal-id (:principal-id existing-mldsa)
+                                  :sig-alg (:sig-alg existing-mldsa)
+                                  :mldsa65-pk-hex (:pk-hex existing-mldsa)
+                                  :mldsa65-privkey-bytes (:private-key existing-mldsa)}))
+                    {:state (assoc state
+                                   :principal-id (:principal-id rebuilt)
+                                   :sig-alg (:sig-alg rebuilt)
+                                   :keystore-security-tier :encrypted-keystore-0600)
+                     :response {"ok" true
+                                "cmd" "rotate-principal"
+                                "already_rotated" true
+                                "resubmitted" submitted?
+                                "prev_principal_id" (:prev-principal-id rebuilt)
+                                "principal_id" (:principal-id rebuilt)
+                                "sig_alg" (:sig-alg rebuilt)
+                                "epoch" epoch
+                                "mesh_submitted" submitted?
+                                "keystore_security_tier" "encrypted-keystore-0600"
+                                "path" (.getAbsolutePath enc-file)}})))
+
+              :else
+              (let [bundle (kp/build-v0-to-mldsa65-rotation-bundle
+                            {:ed25519-pubkey-hex ed-pub
+                             :ed25519-privkey-bytes ed-priv
+                             :epoch epoch})]
+                (if-not (:ok? bundle)
+                  {:state state
+                   :response {"ok" false
+                              "cmd" "rotate-principal"
+                              "error" (name (or (:error bundle) :principal-rotation-failed))}}
+                  (let [seed (or (:seed-bytes existing-open)
+                                 (kp/extract-ed25519-seed ed-priv))
+                        new-meta (merge (or existing-meta {}) (:metadata-patch bundle))
+                        sealed-ks (kp/seal-keystore-edn
+                                   {:pubkey ed-pub
+                                    :seed-bytes seed
+                                    :passphrase passphrase
+                                    :iterations (long (or (:kdf-iterations opts) kp/min-kdf-iterations))
+                                    :created-ms (long (or (:created-ms existing-open) (System/currentTimeMillis)))
+                                    :metadata new-meta})
+                        _ (write-state-bytes-atomic! enc-file (.getBytes (pr-str sealed-ks) "UTF-8"))
+                        verify-open (try (kp/open-keystore-edn (edn/read-string (slurp enc-file)) passphrase)
+                                         (catch Exception _ nil))
+                        verify-mldsa (when (:ok? verify-open) (kp/open-keystore-mldsa65 verify-open))]
+                    (if-not (and (:ok? verify-open)
+                                 (:ok? verify-mldsa)
+                                 (:present? verify-mldsa)
+                                 (= (:principal-id bundle) (:principal-id verify-mldsa)))
+                      {:state state
+                       :response {"ok" false
+                                  "cmd" "rotate-principal"
+                                  "error" "keystore-rotation-verify-failed"}}
+                      (let [rot-env (light-core/build-principal-rotate-envelope
+                                     ed-pub ed-priv sub-target (:record bundle))
+                            submitted? (boolean
+                                        (when (and (string? relay-url) (not (str/blank? relay-url)))
+                                          (let [r (try (submit-relay-envelope! relay-url rot-env {:timeout-ms 5000})
+                                                       (catch Exception _ nil))]
+                                            (and (map? r) (or (true? (:ok r)) (true? (get r "ok")))))))]
+                        (when-let [la (:live-mldsa65-atom identity)]
+                          (reset! la {:principal-id (:principal-id verify-mldsa)
+                                      :sig-alg (:sig-alg verify-mldsa)
+                                      :mldsa65-pk-hex (:pk-hex verify-mldsa)
+                                      :mldsa65-privkey-bytes (:private-key verify-mldsa)}))
+                        {:state (assoc state
+                                       :principal-id (:principal-id bundle)
+                                       :sig-alg (:sig-alg bundle)
+                                       :keystore-security-tier :encrypted-keystore-0600)
+                         :response {"ok" true
+                                    "cmd" "rotate-principal"
+                                    "already_rotated" false
+                                    "prev_principal_id" (:prev-principal-id bundle)
+                                    "principal_id" (:principal-id bundle)
+                                    "sig_alg" (:sig-alg bundle)
+                                    "epoch" epoch
+                                    "mesh_submitted" submitted?
+                                    "keystore_security_tier" "encrypted-keystore-0600"
+                                    "path" (.getAbsolutePath enc-file)}})))))))))
       nil)))
 
 (defn- apply-jvm-startup-diagnostics!

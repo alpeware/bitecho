@@ -308,6 +308,44 @@
                     :pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))
                     :kdesc {:alg :mldsa65 :pk-bytes (:public-key dsa-kp)}}))))))))))
 
+(defn generate-fresh-mldsa65-metadata
+  "Pure Sans-IO helper (`FOLLOWUP-PQC-IDENTITY-AT-BIRTH`) that generates an independent
+   32-byte ML-DSA-65 seed (NEVER derived from the Ed25519 seed), derives its `echp1...`
+   Principal ID, and returns `{:ok? true :principal-id :sig-alg :pk-hex :public-key
+   :private-key :seed-hex :metadata-patch}` for embedding into a newly created encrypted
+   `keystore.enc.edn` at birth. Fails closed with counted `:diagnose` on keygen failure."
+  ([]
+   (generate-fresh-mldsa65-metadata {}))
+  ([{:keys [mldsa65-seed-bytes]}]
+   (let [dsa-seed (or mldsa65-seed-bytes (crypto/random-bytes 32))]
+     (if (not= 32 (fressian/count-bytes dsa-seed))
+       {:ok? false
+        :error :invalid-mldsa65-seed
+        :diagnose {:effect :diagnose :reason :invalid-mldsa65-seed}}
+       (let [dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
+         (if-not (:ok? dsa-kp)
+           {:ok? false
+            :error :mldsa65-keygen-failed
+            :diagnose {:effect :diagnose :reason :mldsa65-keygen-failed}}
+           (let [derived (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))]
+             (if-not (:ok? derived)
+               {:ok? false
+                :error :principal-derivation-failed
+                :diagnose {:effect :diagnose :reason :principal-derivation-failed}}
+               (let [pid (:principal-id derived)
+                     pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))
+                     seed-hex (str/lower-case (fressian/bytes->hex dsa-seed))]
+                 {:ok? true
+                  :principal-id pid
+                  :sig-alg "mldsa65"
+                  :pk-hex pk-hex
+                  :public-key (:public-key dsa-kp)
+                  :private-key (:private-key dsa-kp)
+                  :seed-hex seed-hex
+                  :metadata-patch {:mldsa65-seed-hex seed-hex
+                                   :principal-id pid
+                                   :sig-alg "mldsa65"}})))))))))
+
 (defn provision-keystore-mldsa65
   "Pure Sans-IO idempotent ML-DSA-65 provisioning for `bitecho.keystore/v1` (Step 3 Ceremony Step 2b).
    - Opens `keystore-map` with `passphrase` (fail-closed on wrong passphrase or corrupt format).

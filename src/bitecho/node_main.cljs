@@ -3056,30 +3056,47 @@
              pub-hex (basalt/bytes->hex (:public kp-map))
              priv-hex (basalt/bytes->hex (:private kp-map))]
          (if-not (str/blank? (str passphrase))
-           (let [sealed-ks (kp/seal-keystore-edn {:pubkey pub-hex
-                                                  :seed-bytes seed
-                                                  :passphrase passphrase
-                                                  :iterations kdf-iters
-                                                  :created-ms (.now js/Date)
-                                                  :metadata {:cert-pem cert-pem
-                                                             :key-pem key-pem
-                                                             :fingerprint fp
-                                                             :ice-creds ice-creds}})
-                 _ (write-bytes-atomic! enc-file (js/Buffer.from (pr-str sealed-ks) "utf8"))
-                 provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)]
-             {:node-id :light-node
-              :key-provider provider
-              :keystore-security-tier :encrypted-keystore-0600
-              :raw-pubkey-hex (kp/public-key provider)
-              :pubkey-hex pub-hex
-              :privkey-hex priv-hex
-              :privkey-bytes (:private kp-map)
-              :keypair kp-map
-              :fingerprint fp
-              :ice-creds ice-creds
-              :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
-              :live-mldsa65-atom (make-io-cell nil)
-              :diagnostics (vec diagnostics)})
+           (let [fresh-pqc (kp/generate-fresh-mldsa65-metadata)]
+             (when-not (:ok? fresh-pqc)
+               (throw (ex-info "ML-DSA-65 key generation failed during fresh encrypted keystore birth"
+                               {:error (or (:error fresh-pqc) :mldsa65-keygen-failed)
+                                :diagnostics (conj (vec diagnostics)
+                                                   (or (:diagnose fresh-pqc)
+                                                       {:effect :diagnose :reason :mldsa65-keygen-failed}))})))
+             (let [meta-m (merge {:cert-pem cert-pem
+                                  :key-pem key-pem
+                                  :fingerprint fp
+                                  :ice-creds ice-creds}
+                                 (:metadata-patch fresh-pqc))
+                   sealed-ks (kp/seal-keystore-edn {:pubkey pub-hex
+                                                    :seed-bytes seed
+                                                    :passphrase passphrase
+                                                    :iterations kdf-iters
+                                                    :created-ms (.now js/Date)
+                                                    :metadata meta-m})
+                   _ (write-bytes-atomic! enc-file (js/Buffer.from (pr-str sealed-ks) "utf8"))
+                   provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+                   pqc-live {:principal-id (:principal-id fresh-pqc)
+                             :sig-alg (:sig-alg fresh-pqc)
+                             :mldsa65-pk-hex (:pk-hex fresh-pqc)
+                             :mldsa65-privkey-bytes (:private-key fresh-pqc)}]
+               {:node-id :light-node
+                :key-provider provider
+                :keystore-security-tier :encrypted-keystore-0600
+                :raw-pubkey-hex (kp/public-key provider)
+                :pubkey-hex pub-hex
+                :privkey-hex priv-hex
+                :privkey-bytes (:private kp-map)
+                :keypair kp-map
+                :fingerprint fp
+                :ice-creds ice-creds
+                :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
+                :principal-id (:principal-id fresh-pqc)
+                :sig-alg (:sig-alg fresh-pqc)
+                :mldsa65-pk-hex (:pk-hex fresh-pqc)
+                :mldsa65-privkey-bytes (:private-key fresh-pqc)
+                :live-mldsa65-atom (make-io-cell pqc-live)
+                :diagnostics (vec diagnostics)}))
            (let [data-to-save {:pubkey-hex pub-hex
                                :privkey-hex priv-hex
                                :cert-pem cert-pem

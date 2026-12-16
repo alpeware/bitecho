@@ -416,6 +416,11 @@
                           :fingerprint fp
                           :ice-creds ice-creds
                           :cert-data cert-data
+                          :live-mldsa65-atom (atom (when (:present? mldsa-res)
+                                                     {:principal-id (:principal-id mldsa-res)
+                                                      :sig-alg (:sig-alg mldsa-res)
+                                                      :mldsa65-pk-hex (:pk-hex mldsa-res)
+                                                      :mldsa65-privkey-bytes (:private-key mldsa-res)}))
                           :diagnostics (vec diagnostics)}
                    (:present? mldsa-res)
                    (assoc :principal-id (:principal-id mldsa-res)
@@ -455,6 +460,7 @@
                         :key-provider provider
                         :keystore-security-tier :encrypted-keystore-0600
                         :raw-pubkey-hex (kp/public-key provider)
+                        :live-mldsa65-atom (atom nil)
                         :diagnostics (conj (vec diagnostics)
                                            {:effect :diagnose
                                             :reason :keystore-migrated-to-encrypted
@@ -465,6 +471,7 @@
                     :key-provider provider
                     :keystore-security-tier :legacy-file-0600
                     :raw-pubkey-hex (kp/public-key provider)
+                    :live-mldsa65-atom (atom nil)
                     :diagnostics (conj (vec diagnostics)
                                        {:effect :diagnose
                                         :reason :legacy-plaintext-keystore-in-use
@@ -473,41 +480,59 @@
        ;; Case 3: Fresh state-dir
        :else
        (if-not (str/blank? (str passphrase))
-         (let [seed (crypto/random-bytes 32)
-               provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
-               kp-map (crypto/pure-ed25519-keypair seed)
-               cert-data (dtls/generate-cert)
-               fp (normalize-fingerprint (:fingerprint cert-data))
-               ice-creds (generate-random-ice-creds node-id fp)
-               meta-m {:cert-pem (encode-cert-pem (:cert cert-data))
-                       :key-pem (encode-private-key-pem (:key cert-data))
-                       :fingerprint fp
-                       :ice-creds ice-creds}
-               sealed-ks (kp/seal-keystore-edn {:pubkey (kp/public-key provider)
-                                                :seed-bytes seed
-                                                :passphrase passphrase
-                                                :iterations kdf-iters
-                                                :created-ms (System/currentTimeMillis)
-                                                :metadata meta-m})
-               _ (write-atomic-0600-edn! identity-dir enc-file sealed-ks)]
-           {:ok? true
-            :node-id node-id
-            :key-provider provider
-            :keystore-security-tier :encrypted-keystore-0600
-            :raw-pubkey-hex (kp/public-key provider)
-            :pubkey-hex (basalt/bytes->hex (:public kp-map))
-            :privkey-hex (basalt/bytes->hex (:private kp-map))
-            :keypair kp-map
-            :fingerprint fp
-            :ice-creds ice-creds
-            :cert-data cert-data
-            :diagnostics (vec diagnostics)})
+         (let [fresh-pqc (kp/generate-fresh-mldsa65-metadata)]
+           (if-not (:ok? fresh-pqc)
+             {:ok? false
+              :error (or (:error fresh-pqc) :mldsa65-keygen-failed)
+              :diagnostics (conj (vec diagnostics)
+                                 (or (:diagnose fresh-pqc)
+                                     {:effect :diagnose :reason :mldsa65-keygen-failed}))}
+             (let [seed (crypto/random-bytes 32)
+                   provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+                   kp-map (crypto/pure-ed25519-keypair seed)
+                   cert-data (dtls/generate-cert)
+                   fp (normalize-fingerprint (:fingerprint cert-data))
+                   ice-creds (generate-random-ice-creds node-id fp)
+                   meta-m (merge {:cert-pem (encode-cert-pem (:cert cert-data))
+                                  :key-pem (encode-private-key-pem (:key cert-data))
+                                  :fingerprint fp
+                                  :ice-creds ice-creds}
+                                 (:metadata-patch fresh-pqc))
+                   sealed-ks (kp/seal-keystore-edn {:pubkey (kp/public-key provider)
+                                                    :seed-bytes seed
+                                                    :passphrase passphrase
+                                                    :iterations kdf-iters
+                                                    :created-ms (System/currentTimeMillis)
+                                                    :metadata meta-m})
+                   _ (write-atomic-0600-edn! identity-dir enc-file sealed-ks)
+                   pqc-live {:principal-id (:principal-id fresh-pqc)
+                             :sig-alg (:sig-alg fresh-pqc)
+                             :mldsa65-pk-hex (:pk-hex fresh-pqc)
+                             :mldsa65-privkey-bytes (:private-key fresh-pqc)}]
+               {:ok? true
+                :node-id node-id
+                :key-provider provider
+                :keystore-security-tier :encrypted-keystore-0600
+                :raw-pubkey-hex (kp/public-key provider)
+                :pubkey-hex (basalt/bytes->hex (:public kp-map))
+                :privkey-hex (basalt/bytes->hex (:private kp-map))
+                :keypair kp-map
+                :fingerprint fp
+                :ice-creds ice-creds
+                :cert-data cert-data
+                :principal-id (:principal-id fresh-pqc)
+                :sig-alg (:sig-alg fresh-pqc)
+                :mldsa65-pk-hex (:pk-hex fresh-pqc)
+                :mldsa65-privkey-bytes (:private-key fresh-pqc)
+                :live-mldsa65-atom (atom pqc-live)
+                :diagnostics (vec diagnostics)})))
          (let [legacy (load-or-create-node-identity! state-dir node-id)
                seed (kp/extract-ed25519-seed (get-in legacy [:keypair :private]))
                provider (kp/make-memory-key-provider seed :legacy-file-0600)]
            (assoc legacy
                   :ok? true
                   :key-provider provider
+                  :live-mldsa65-atom (atom nil)
                   :keystore-security-tier :legacy-file-0600
                   :raw-pubkey-hex (kp/public-key provider)
                   :diagnostics (conj (vec diagnostics)

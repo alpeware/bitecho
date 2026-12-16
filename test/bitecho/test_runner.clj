@@ -123,6 +123,7 @@
             [bitecho.d85-mcp-shared-orchestrator-parity-test]
             [bitecho.d86-bip037-wave8-shared-helpers-test]
             [bitecho.d87-chain-state-vdac-snapshot-test]
+            [bitecho.d88-pqc-at-birth-and-jvm-rotate-test]
             [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]
