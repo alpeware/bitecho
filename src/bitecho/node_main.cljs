@@ -3755,16 +3755,19 @@
   [state-atom conn-atom]
   (when (and state-atom conn-atom)
     (let [c @conn-atom
-          diag (conn-diagnostics-summary c)]
+          diag (conn-diagnostics-summary c)
+          mesh-summary (status-core/derive-node-mesh-summary {:conn c})
+          open? (boolean (or (true? (:ok? c)) (#{:open :connected} (:phase c))))]
       (swap! state-atom (fn [st]
                           (-> st
-                              (assoc :connected? (boolean (:ok? c))
-                                     :connection-error (:error c)
+                              (assoc :connected? open?
+                                     :connection-error (when-not open? (:error c))
                                      :conn-diagnostics diag)
                               (update :runtime-ctx merge
                                       {:runtime :nodejs
                                        :conn (assoc c :diagnostics diag)
-                                       :connected? (boolean (:ok? c))})))))))
+                                       :mesh-summary mesh-summary
+                                       :connected? open?})))))))
 
 (defn- record-conn-diagnostic!
   "Records a connection-level diagnostic failure into state-atom under :diagnostics."
@@ -5661,7 +5664,18 @@
       :build-runtime-ctx (fn []
                            (let [base (build-light-runtime-ctx)]
                              (if-let [ra (:runtime-atom ctx)]
-                               (assoc base :runtime-root (light-rt/runtime-atom-summary @ra))
+                               (let [rt-val @ra
+                                     c (:conn rt-val)
+                                     mesh-summary (status-core/derive-node-mesh-summary
+                                                   {:conn c
+                                                    :p2p-peers (get-in rt-val [:p2p :peers])
+                                                    :ingress-peers (get-in rt-val [:p2p :ingress])})]
+                                 (cond-> (assoc base
+                                                :runtime-root (light-rt/runtime-atom-summary rt-val)
+                                                :mesh-summary mesh-summary)
+                                   c (assoc :conn (assoc c :diagnostics (conn-diagnostics-summary c))
+                                            :connected? (boolean (or (true? (:ok? c))
+                                                                     (#{:open :connected} (:phase c)))))))
                                base)))
       :post-artifact! (fn [rurl verb intent on-done]
                         (post-artifact-to-relay!

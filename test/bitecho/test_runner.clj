@@ -151,6 +151,7 @@
             [bitecho.memento-lumen-wakeup-sim-test]
             [bitecho.murmur.core-test]
             [bitecho.node-bundle-test]
+            [bitecho.node-mesh-open-peers-test]
             [bitecho.node18-webcrypto-and-daemon-execargv-test]
             [bitecho.post-gate-matrix-pqc-unwrap-test]
             [bitecho.post-rotation-unified-test]

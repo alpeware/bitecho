@@ -86,6 +86,7 @@
             [bitecho.mcp-bridge-test]
             [bitecho.memento-golden-vectors-test]
             [bitecho.murmur.core-test]
+            [bitecho.node-mesh-open-peers-test]
             [bitecho.node18-webcrypto-and-daemon-execargv-test]
             [bitecho.rendezvous.core-test]
             [bitecho.shell.browser-test]
@@ -228,6 +229,7 @@
              'bitecho.economy.bootstrap-sunset-test
              'bitecho.ultra-pilot-p1-cli-onboarding-test
              'bitecho.v02322-hotfix-test
+             'bitecho.node-mesh-open-peers-test
              'bitecho.node18-webcrypto-and-daemon-execargv-test
              'bitecho.capability-publish-and-cross-subnet-query-test
              'bitecho.tracker-dashboard-test

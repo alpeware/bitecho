@@ -319,6 +319,83 @@
      "last_error" last-err
      "disabled_reason" disabled-reason}))
 
+(defn- extract-open-peer-ids
+  "Pure helper extracting live peer ID strings from a peer map (`p2p-peers` / `ingress-peers`),
+   using `safe-map-get` to remain safe on CLJS string-keyed `sorted-map`s."
+  [peers-map]
+  (if (map? peers-map)
+    (vec (keep (fn [[k v]]
+                 (let [pid (kw-or-str->name k nil)
+                       v-phase (when (map? v) (safe-map-get v :phase))
+                       open-flag (if (map? v) (safe-map-get v :open? ::missing) ::missing)
+                       v-open? (if (not= ::missing open-flag)
+                                 (boolean open-flag)
+                                 (or (nil? v-phase)
+                                     (contains? #{:open :connected "open" "connected"} v-phase)))]
+                   (when (and (string? pid) (not (str/blank? pid)) v-open?)
+                     pid)))
+               peers-map))
+    []))
+
+(defn derive-node-mesh-summary
+  "Pure projection deriving canonical `:mesh-summary` for Node.js (and non-browser) light-nodes
+   from single-authority `conn` state plus live `p2p-peers` / `ingress-peers` maps.
+   Counts both connected validator / HTTP-relay legs and open direct P2P / ingress peers
+   (deduplicated) so `mesh_open_peers` and `peers` match the canonical browser status schema,
+   while preserving historical `:last-error` for Rule 5 diagnostics."
+  [{:keys [conn p2p-peers ingress-peers]}]
+  (let [c (when (map? conn) conn)
+        raw-phase (safe-map-get c :phase)
+        conn-open? (boolean (or (true? (safe-map-get c :ok?))
+                                (= :open raw-phase)
+                                (= :connected raw-phase)
+                                (= "open" raw-phase)
+                                (= "connected" raw-phase)))
+        vid-raw (safe-map-get c :validator-id)
+        tr-raw (safe-map-get c :transport)
+        vid-str (or (kw-or-str->name vid-raw nil)
+                    (kw-or-str->name tr-raw nil))
+        relay-conn? (boolean (and conn-open?
+                                  (or (= :http-relay vid-raw)
+                                      (= :http-relay tr-raw)
+                                      (= "http-relay" vid-str))))
+        conn-peer (when conn-open?
+                    (if (and (string? vid-str) (not (str/blank? vid-str)))
+                      vid-str
+                      "validator"))
+        p2p-ids (extract-open-peer-ids p2p-peers)
+        ingress-ids (extract-open-peer-ids ingress-peers)
+        open-peers (vec (distinct (concat (when conn-peer [conn-peer])
+                                          p2p-ids
+                                          ingress-ids)))
+        dialing-peers (if (and (not conn-open?)
+                               (contains? #{:dialing "dialing"} raw-phase)
+                               (string? vid-str)
+                               (not (str/blank? vid-str)))
+                        [vid-str]
+                        [])
+        closed-peers (if (and (not conn-open?)
+                              (contains? #{:down :failed :closed "down" "failed" "closed"} raw-phase)
+                              (string? vid-str)
+                              (not (str/blank? vid-str)))
+                       [vid-str]
+                       [])
+        diag (safe-map-get c :diagnostics)
+        last-err (or (safe-map-get c :last-error)
+                     (safe-map-get diag :last-error)
+                     (safe-map-get diag :last_error))
+        eff-phase (or raw-phase (if (seq open-peers) :open :down))]
+    {:phase eff-phase
+     :generation (max 0 (long (or (safe-map-get c :generation) 0)))
+     :last-error last-err
+     :dropped (max 0 (long (or (safe-map-get c :dropped) 0)))
+     :ignored-stale (max 0 (long (or (safe-map-get c :ignored-stale) 0)))
+     :open-peers open-peers
+     :dialing-peers dialing-peers
+     :closed-peers closed-peers
+     :relay-fallback-active? relay-conn?
+     :degraded? (contains? #{:degraded "degraded"} raw-phase)}))
+
 (defn render-status
   "Single canonical Sans-IO status renderer shared by Browser, Node.js Light,
    and JVM Light nodes (plus canonical observability projection for Full Node).
@@ -331,7 +408,11 @@
         runtime-str (kw-or-str->name (safe-map-get rctx :runtime) "nodejs")
         now-ms (long (or (safe-map-get rctx :now-ms) (safe-map-get st :now-ms) 0))
         conn (safe-map-get rctx :conn)
-        mesh-summary (safe-map-get rctx :mesh-summary)
+        mesh-summary (or (safe-map-get rctx :mesh-summary)
+                         (when (and conn (not= "browser" runtime-str))
+                           (derive-node-mesh-summary {:conn conn
+                                                      :p2p-peers (safe-map-get rctx :p2p-peers)
+                                                      :ingress-peers (safe-map-get rctx :ingress-peers)})))
         lock-state (safe-map-get rctx :lock-state)
         sync-state (safe-map-get rctx :sync-state)
         lock-wire (normalize-lock-status lock-state)
@@ -384,11 +465,12 @@
                                  (safe-map-get conn :generation)
                                  (get lock-wire "generation")
                                  0)))
-        conn-err (if has-live-ctx?
-                   (or (safe-map-get mesh-summary :last-error)
-                       (safe-map-get (safe-map-get conn :diagnostics) :last-error)
-                       (safe-map-get conn :last-error))
-                   (safe-map-get st :connection-error))
+        diag-last-err (if has-live-ctx?
+                        (or (safe-map-get mesh-summary :last-error)
+                            (safe-map-get (safe-map-get conn :diagnostics) :last-error)
+                            (safe-map-get (safe-map-get conn :diagnostics) :last_error)
+                            (safe-map-get conn :last-error))
+                        (safe-map-get st :connection-error))
         connected? (cond
                      is-secondary? false
                      (contains? rctx :connected?) (boolean (safe-map-get rctx :connected?))
@@ -398,6 +480,13 @@
                                                 (= :open raw-phase)
                                                 (= :connected raw-phase)))
                      :else (boolean (safe-map-get st :connected? false)))
+        conn-err (if has-live-ctx?
+                   (if (and (not degraded?)
+                            (or connected? (= :open raw-phase) (= :connected raw-phase)))
+                     nil
+                     (or (safe-map-get conn :error)
+                         diag-last-err))
+                   (safe-map-get st :connection-error))
         sync-stalled? (boolean (get sync-wire "stalled"))
         transport-healthy? (cond
                              is-secondary? false
@@ -412,7 +501,7 @@
                              :else (if (contains? st :transport-healthy?)
                                      (boolean (safe-map-get st :transport-healthy?))
                                      (and connected? (nil? conn-err))))
-        diagnostics (normalize-diagnostics st rctx phase-str eff-gen conn-err)
+        diagnostics (normalize-diagnostics st rctx phase-str eff-gen diag-last-err)
         inbox-items (or (safe-map-get st :inbox) [])
         sessions-summary (vec (for [[_ s] sessions-map
                                     :let [peer (safe-map-get s :peer)
