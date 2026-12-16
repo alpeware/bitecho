@@ -467,7 +467,8 @@
           :else
           (recur (rest rem-tokens) opts (conj args tok)))))))
 
-(defn- extract-relay-urls
+(defn extract-relay-urls
+  "Extracts comma-separated or sequential `--relay-urls` tokens into a vector of trimmed non-blank strings."
   [tokens]
   (let [raw (extract-flag-value tokens "--relay-urls" nil)]
     (cond
@@ -494,7 +495,7 @@
 
 (def pre-verb-valued-flags
   "Canonical set of valued CLI flags that may appear before a subverb across all Bitecho shells."
-  #{"--state-dir" "--control-port" "--mcp-port" "--mcp-host" "--bootstrap" "--relay-url"
+  #{"--state-dir" "--control-port" "--mcp-port" "--mcp-host" "--bootstrap" "--relay-url" "--relay-urls" "--quorum"
     "--subnet-id" "--subnet" "--subscribe-subnets" "--subnets"
     "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
     "--cmd-file" "--events-out" "--session-id" "--session"
@@ -2425,7 +2426,24 @@
    {"summary" "Claim an onboarding Spend-DAC from the devnet faucet using a single-use invite code."
     "usage" "bitecho-light-node faucet-claim --state-dir <dir> --invite-code <code> [--faucet-url <url>] [--subnet-id <s>]"
     "key_flags" ["--state-dir" "--invite-code" "--faucet-url" "--subnet-id" "--bootstrap"]
-    "example" "bitecho-light-node faucet-claim --state-dir /tmp/ln --invite-code TRIAL-XXXX --faucet-url https://faucet.ingress.bitecho.org"}})
+    "example" "bitecho-light-node faucet-claim --state-dir /tmp/ln --invite-code TRIAL-XXXX --faucet-url https://faucet.ingress.bitecho.org"}
+   "rotate-principal"
+   {"summary" "Provision or verify the node's ML-DSA-65 (echp1...) post-quantum principal identity in the encrypted keystore and submit the rotation record."
+    "usage" "bitecho-light-node ctl --state-dir <dir> rotate-principal --keystore-passphrase-file <path> [--epoch <n>] [--subnet-id <s>]"
+    "key_flags" ["--state-dir" "--keystore-passphrase-file" "--epoch" "--subnet-id" "--relay-url"]
+    "canonical_verb" "ctl"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln rotate-principal --keystore-passphrase-file /tmp/bitecho-passphrase"}})
+
+(defn- domain-subverb-entry
+  "Looks up non-deprecated domain/Stage-C/runner verb mappings for `help <verb>`."
+  [v]
+  (or (get runner-alias-desugar-table v)
+      (get memento-verb-desugar-table v)
+      (get chunked-artifact-verb-desugar-table v)
+      (get web-release-verb-desugar-table v)
+      (get backup-identity-verb-desugar-table v)
+      (get faucet-verb-desugar-table v)
+      (get statusz-verb-desugar-table v)))
 
 (defn public-help-payload
   "BIP-039 Wave B: Canonical public `--help` payload exposing strictly the 13 canonical
@@ -2448,21 +2466,30 @@
            direct (get verb-help-catalog v)]
        (if direct
          (merge {"ok" true "help" true "verb" v} direct)
-         (if-let [legacy-entry (get legacy-verb-desugar-table v)]
-           (let [canon (:canonical legacy-entry)
+         (if-let [dom-entry (domain-subverb-entry v)]
+           (let [canon (:canonical dom-entry)
                  canon-help (get verb-help-catalog canon)]
              (merge {"ok" true
                      "help" true
                      "verb" v
-                     "deprecated" true
                      "canonical_verb" canon}
                     canon-help))
-           {"ok" false
-            "help" true
-            "verb" v
-            "error" "unknown-help-verb"
-            "verbs" canonical-cli-verbs
-            "onboarding_verbs" ["faucet-claim"]}))))))
+           (if-let [legacy-entry (get legacy-verb-desugar-table v)]
+             (let [canon (:canonical legacy-entry)
+                   canon-help (get verb-help-catalog canon)
+                   non-deprecated-domain? (= "storage-put" v)]
+               (cond-> (merge {"ok" true
+                               "help" true
+                               "verb" v
+                               "canonical_verb" canon}
+                              canon-help)
+                 (not non-deprecated-domain?) (assoc "deprecated" true)))
+             {"ok" false
+              "help" true
+              "verb" v
+              "error" "unknown-help-verb"
+              "verbs" canonical-cli-verbs
+              "onboarding_verbs" ["faucet-claim"]})))))))
 
 (defn legacy-verb-diagnostics
   "BIP-039 Wave B (Rule 5): Returns `{:deprecated? bool :diagnostics [...]}` when `verb`

@@ -73,6 +73,7 @@
             [bitecho.d86-bip037-wave8-shared-helpers-test]
             [bitecho.d87-chain-state-vdac-snapshot-test]
             [bitecho.d88-pqc-at-birth-and-jvm-rotate-test]
+            [bitecho.d89-prism-dx-cli-followups-test]
             [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.economy.account-test]
             [bitecho.economy.bootstrap-sunset-test]
@@ -230,6 +231,7 @@
              'bitecho.d86-bip037-wave8-shared-helpers-test
              'bitecho.d87-chain-state-vdac-snapshot-test
              'bitecho.d88-pqc-at-birth-and-jvm-rotate-test
+             'bitecho.d89-prism-dx-cli-followups-test
              'bitecho.dave-pilot-mcp-ux-and-redaction-test
              'bitecho.browser-bundle-sci-split-test
              'bitecho.http-compression-test

@@ -8351,8 +8351,20 @@
         (let [status-code (or (parse-long-safe (or (:status net-receipt) (get net-receipt "status")) nil)
                               (some #(parse-long-safe (or (:status %) (get % "status")) nil)
                                     (or (:replica-errors net-receipt) (:failures net-receipt))))
-              hint (if (= 401 status-code)
+              path-str (str (or path ""))
+              self-storage-path? (boolean (re-find #"(?i)^storage/[0-9a-f]{64,}(?:/|$)" path-str))
+              hint (cond
+                     (= 401 status-code)
                      "Relay rejected artifact pointer upload (HTTP 401 Unauthorized). Check principal credentials or relay auth configuration."
+
+                     self-storage-path?
+                     (str "Relay rejected plaintext 'put' on self-storage path '" path-str
+                          "' (HTTP 403): allowlist subnets only admit encrypted self-storage blobs "
+                          "(media-type application/x-bitecho-e2ee-fressian) on :self-path-owner paths. "
+                          "Use encrypted 'storage-put' instead (e.g. ctl --state-dir <dir> storage-put --subnet-id "
+                          subnet " --slot <name> --file <f> | --text <str>).")
+
+                     :else
                      "Relay rejected artifact pointer upload (HTTP 403 Forbidden: subnet/path ACL or unauthorized authority). Publish to a subnet/path you own or have write authorization for.")
               diag (cond-> {"reason" "artifact-pointer-upload-rejected"
                             "confirmed_replicas" confirmed
@@ -8368,6 +8380,7 @@
                       "subnet_id" subnet
                       "path" path
                       "cid" cid
+                      "hint" hint
                       "confirmed_replicas" confirmed
                       "diagnose" diag}
            :net-envelopes []

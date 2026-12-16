@@ -2307,57 +2307,61 @@
 (defn connect-validators!
   "Shared cross-platform CPS-capable validator failover dialer."
   [identity bootstrap-descriptor opts io on-done]
-  (if (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
-    (on-done {:ok? true
-              :node nil
-              :validator-id :http-relay
-              :transport :http-relay
-              :failover-attempts 0
-              :failed-nodes []
-              :send-fn ((:make-relay-send-fn io) (:relay-url opts) opts)})
-    (if-let [err ((:validate-node-fingerprints io) bootstrap-descriptor)]
-      (on-done err)
-      (if-let [dialer (:dialer-fn opts)]
-        ((:invoke-custom-dialer! io) dialer identity bootstrap-descriptor opts on-done)
-        (let [home-set (or (:home-set opts)
-                           (when-let [sa (:state-atom opts)] (:home-set @sa)))
-              cursor (or (:validator-cursor opts)
-                         (when-let [ca (:conn-atom opts)] (:validator-cursor @ca 0))
-                         0)
-              candidates ((:ordered-validator-candidates io) bootstrap-descriptor home-set cursor)]
-          (if (empty? candidates)
-            (on-done {:ok? false :error "no-nodes-in-descriptor"})
-            (let [try-next!
-                  (fn try-next! [rem-cands failed-nodes]
-                    (if-let [node (first rem-cands)]
-                      ((:dial-single-node! io)
-                       identity node opts
-                       (fn [res]
-                         (if (:ok? res)
-                           (on-done (assoc res
-                                           :validator-id (:node-id node)
-                                           :failover-attempts (count failed-nodes)
-                                           :failed-nodes failed-nodes))
-                           (try-next! (rest rem-cands)
-                                      (conj failed-nodes {:validator-id (:node-id node)
-                                                          :error (or (:error res) "listener-disabled")})))))
-                      (let [bad-fp? (boolean (some #(= (:error %) "bad-fingerprint") failed-nodes))
-                            fallback-url (when (and (not bad-fp?)
-                                                    (or (:auto-relay-fallback? opts)
-                                                        (:relay-url bootstrap-descriptor)
-                                                        (get-in bootstrap-descriptor [:relay :url])))
-                                           (or (:relay-url opts)
-                                               (:relay-url bootstrap-descriptor)
-                                               (get-in bootstrap-descriptor [:relay :url])
-                                               "https://bitecho.org/relay/v1"))]
-                        (if fallback-url
-                          (connect-validators! identity bootstrap-descriptor (assoc opts :relay-url fallback-url) io on-done)
-                          (on-done {:ok? false
-                                    :error (if bad-fp?
-                                             "bad-fingerprint"
-                                             "listener-disabled")
-                                    :failed-nodes failed-nodes})))))]
-              (try-next! candidates []))))))))
+  (let [explicit-relay (or (when (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
+                             (:relay-url opts))
+                           (some #(when (and (string? %) (not (str/blank? %))) %)
+                                 (or (:relay-urls opts) (:relay_urls opts))))]
+    (if explicit-relay
+      (on-done {:ok? true
+                :node nil
+                :validator-id :http-relay
+                :transport :http-relay
+                :failover-attempts 0
+                :failed-nodes []
+                :send-fn ((:make-relay-send-fn io) explicit-relay opts)})
+      (if-let [err ((:validate-node-fingerprints io) bootstrap-descriptor)]
+        (on-done err)
+        (if-let [dialer (:dialer-fn opts)]
+          ((:invoke-custom-dialer! io) dialer identity bootstrap-descriptor opts on-done)
+          (let [home-set (or (:home-set opts)
+                             (when-let [sa (:state-atom opts)] (:home-set @sa)))
+                cursor (or (:validator-cursor opts)
+                           (when-let [ca (:conn-atom opts)] (:validator-cursor @ca 0))
+                           0)
+                candidates ((:ordered-validator-candidates io) bootstrap-descriptor home-set cursor)]
+            (if (empty? candidates)
+              (on-done {:ok? false :error "no-nodes-in-descriptor"})
+              (let [try-next!
+                    (fn try-next! [rem-cands failed-nodes]
+                      (if-let [node (first rem-cands)]
+                        ((:dial-single-node! io)
+                         identity node opts
+                         (fn [res]
+                           (if (:ok? res)
+                             (on-done (assoc res
+                                             :validator-id (:node-id node)
+                                             :failover-attempts (count failed-nodes)
+                                             :failed-nodes failed-nodes))
+                             (try-next! (rest rem-cands)
+                                        (conj failed-nodes {:validator-id (:node-id node)
+                                                            :error (or (:error res) "listener-disabled")})))))
+                        (let [bad-fp? (boolean (some #(= (:error %) "bad-fingerprint") failed-nodes))
+                              fallback-url (when (and (not bad-fp?)
+                                                      (or (:auto-relay-fallback? opts)
+                                                          (:relay-url bootstrap-descriptor)
+                                                          (get-in bootstrap-descriptor [:relay :url])))
+                                             (or (:relay-url opts)
+                                                 (:relay-url bootstrap-descriptor)
+                                                 (get-in bootstrap-descriptor [:relay :url])
+                                                 "https://bitecho.org/relay/v1"))]
+                          (if fallback-url
+                            (connect-validators! identity bootstrap-descriptor (assoc opts :relay-url fallback-url) io on-done)
+                            (on-done {:ok? false
+                                      :error (if bad-fp?
+                                               "bad-fingerprint"
+                                               "listener-disabled")
+                                      :failed-nodes failed-nodes})))))]
+                (try-next! candidates [])))))))))
 
 (defn build-daemon-serve-args
   "Pure helper computing the `serve` argument vector for `run-daemon!` start/ensure."

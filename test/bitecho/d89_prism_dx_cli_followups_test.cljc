@@ -1,0 +1,160 @@
+(ns bitecho.d89-prism-dx-cli-followups-test
+  "Prism Day-1 Onboarding DX/CLI Follow-ups (Strict TDD Rules 1, 2, 5, 6):
+   1. `BUG-CLI-RELAY-URLS-WITHOUT-RELAY-URL`: `--relay-urls <u1,u2,...>` without `--relay-url`
+      registers `--relay-urls` in `cli/pre-verb-valued-flags`, parses `:relay-urls`, falls back to
+      the first URL in `args/parse-light-node-args` & `light-rt/resolve-effective-relay-url`, and
+      opens `:http-relay` immediately in `ln-shared/connect-validators!` instead of hanging in dialing.
+   2. `FOLLOWUP-PRISM-DX-HELP-ROTATE-PRINCIPAL`: `help rotate-principal` and `rotate-principal --help`
+      return `ok: true` usage/key_flags/example with `canonical_verb: \"ctl\"` (without marking it
+      deprecated) while `public-help-payload` preserves strictly the 13 canonical verbs.
+   3. `FOLLOWUP-PRISM-DX-SELF-PATH-STORAGE-PUT-HINT`: HTTP 403 upload rejection on a self-storage
+      path (`storage/<pubkey>/...`) surfaces an actionable hint recommending encrypted `storage-put`
+      (`application/x-bitecho-e2ee-fressian`) at both top-level `hint` and `diagnose.hint`."
+  (:require #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.light-node.args :as args]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.core :as light-core]
+            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [clojure.string :as str]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(defn- make-id [seed]
+  (let [kp (crypto/generate-keypair seed)
+        pk (str/lower-case (fressian/bytes->hex (:public kp)))]
+    {:pubkey-hex pk :pubkey pk :privkey-bytes (:private kp)}))
+
+(def ^:private gen-relay-host
+  (gen/elements ["ns1.bitecho.org" "ns2.bitecho.org" "ns3.bitecho.org" "relay-a.example.org" "relay-b.example.org"]))
+
+(def ^:private gen-relay-suffix
+  (gen/elements ["" "/" "/relay/v1" "/relay/v1/"]))
+
+(def ^:private gen-relay-url-str
+  (gen/fmap (fn [[host suffix]] (str "https://" host suffix))
+            (gen/tuple gen-relay-host gen-relay-suffix)))
+
+(deftest prop-relay-urls-without-relay-url-fallback-test
+  (testing "Generative (Rule 1): --relay-urls without --relay-url falls back to first URL across parse-args, resolve-effective-relay-url, and connect-validators!"
+    (let [id (make-id "d89-relay-urls-test")
+          res (tc/quick-check
+               40
+               (prop/for-all [urls (gen/vector gen-relay-url-str 1 3)
+                              pre-verb? gen/boolean
+                              env-url (gen/one-of [(gen/return nil) (gen/return "https://env-fallback.example.org")])]
+                             (let [csv (str/join "," urls)
+                                   argv (if pre-verb?
+                                          ["--state-dir" "/tmp/ln-test" "--relay-urls" csv "serve"]
+                                          ["serve" "--state-dir" "/tmp/ln-test" "--relay-urls" csv])
+                                   parsed (args/parse-light-node-args
+                                           argv
+                                           {:default-state-dir "/tmp/ln-test"
+                                            :getenv (fn [k] (when (= k "BITECHO_RELAY_URL") env-url))})
+                                   expected-first (light-rt/resolve-effective-relay-url
+                                                   {:relay-url (first urls)} {} nil)
+                                   rt-resolved (light-rt/resolve-effective-relay-url
+                                                {:relay-urls urls} {} env-url)
+                                   conn-box (atom nil)
+                                   _ (ln-shared/connect-validators!
+                                      id
+                                      {:nodes [{:node-id :v1 :host "127.0.0.1" :port 5010}]}
+                                      (select-keys parsed [:relay-url :relay-urls])
+                                      {:make-relay-send-fn (fn [u _opts] (fn [_ _cb] {:url u}))}
+                                      #(reset! conn-box %))
+                                   conn @conn-box]
+                               (and (= :serve (:mode parsed))
+                                    (= "serve" (:verb parsed))
+                                    (= expected-first (:relay-url parsed))
+                                    (= (count urls) (count (:relay-urls parsed)))
+                                    (= expected-first (first (:relay-urls parsed)))
+                                    (= expected-first rt-resolved)
+                                    (true? (:ok? conn))
+                                    (= :http-relay (:transport conn))
+                                    (= :http-relay (:validator-id conn))))))]
+      (is (true? (:pass? res)) (pr-str res))))
+
+  (testing "Explicit --relay-url always takes precedence over --relay-urls when both are supplied"
+    (let [parsed (args/parse-light-node-args
+                  ["serve" "--state-dir" "/tmp/ln-test"
+                   "--relay-url" "https://ns3.bitecho.org/relay/v1"
+                   "--relay-urls" "https://ns1.bitecho.org,https://ns2.bitecho.org"]
+                  {:default-state-dir "/tmp/ln-test"})]
+      (is (= "https://ns3.bitecho.org" (:relay-url parsed)))
+      (is (= ["https://ns1.bitecho.org" "https://ns2.bitecho.org"] (:relay-urls parsed))))))
+
+(deftest help-rotate-principal-and-domain-verbs-test
+  (testing "help rotate-principal and rotate-principal --help return ok=true usage/flags/examples without expanding canonical-cli-verbs"
+    (let [top (cli/public-help-payload)
+          hp-direct (cli/public-help-payload "rotate-principal")
+          hp-parsed (args/parse-light-node-args ["help" "rotate-principal"] {:default-state-dir "/tmp/ln"})
+          hp-flag (args/parse-light-node-args ["rotate-principal" "--help"] {:default-state-dir "/tmp/ln"})
+          unknown (cli/public-help-payload "definitely-unknown-verb-xyz")]
+      (is (= 13 (count (get top "verbs"))))
+      (is (true? (get hp-direct "ok")))
+      (is (true? (get hp-direct "help")))
+      (is (= "rotate-principal" (get hp-direct "verb")))
+      (is (= "ctl" (get hp-direct "canonical_verb")))
+      (is (nil? (get hp-direct "deprecated")))
+      (is (some #{"--keystore-passphrase-file"} (get hp-direct "key_flags")))
+      (is (str/includes? (str (get hp-direct "usage")) "rotate-principal"))
+      (is (str/includes? (str (get hp-direct "example")) "rotate-principal"))
+      (is (= :help (:mode hp-parsed)))
+      (is (= "rotate-principal" (:help-verb hp-parsed)))
+      (is (= :help (:mode hp-flag)))
+      (is (= "rotate-principal" (:help-verb hp-flag)))
+      (is (false? (get unknown "ok")))
+      (is (= "unknown-help-verb" (get unknown "error")))))
+
+  (testing "Active non-deprecated domain/Stage-C verbs also return ok=true help without deprecated=true"
+    (doseq [v ["backup-put" "backup-restore" "identity-migrate" "statusz" "storage-put"]]
+      (let [hp (cli/public-help-payload v)]
+        (is (true? (get hp "ok")) (str "Expected ok=true for help " v))
+        (is (nil? (get hp "deprecated")) (str "Expected non-deprecated help for " v))))))
+
+(deftest prop-self-path-403-storage-put-hint-test
+  (testing "Generative (Rule 1): HTTP 403 on storage/<pubkey>/... surfaces actionable storage-put hint at top-level and diagnose.hint"
+    (let [id (make-id "d89-self-path-403")
+          st0 (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+          res (tc/quick-check
+               30
+               (prop/for-all [fname (gen/elements ["hello.md" "notes/a.txt" "backup.json"])
+                              self-path? gen/boolean
+                              status (gen/elements [403 401])
+                              upload-err (gen/elements ["artifact-blob-upload-failed" "artifact-pointer-upload-failed"])]
+                             (let [path (if self-path?
+                                          (str "storage/" (:pubkey-hex id) "/" fname)
+                                          (str "plans/" fname))
+                                   prep (light-core/prepare-artifact-put
+                                         st0
+                                         {"cmd" "artifact-put"
+                                          "subnet_id" "devnet.bitecho.org"
+                                          "path" path
+                                          "text" "plaintext-payload"}
+                                         (:privkey-bytes id)
+                                         "devnet.bitecho.org")
+                                   out (light-core/commit-artifact-put-outcome
+                                        st0
+                                        (:publish-intent prep)
+                                        {:ok? false
+                                         :error upload-err
+                                         :status status
+                                         :detail "not-in-allowlist"
+                                         :confirmed-replicas []})
+                                   resp (:response out)
+                                   hint (get resp "hint")
+                                   diag-hint (get-in resp ["diagnose" "hint"])]
+                               (and (false? (:ok? out))
+                                    (= "artifact-pointer-upload-rejected" (get resp "error"))
+                                    (= status (get resp "status"))
+                                    (= hint diag-hint)
+                                    (string? hint)
+                                    (if (and (= 403 status) self-path?)
+                                      (and (str/includes? hint "storage-put")
+                                           (str/includes? hint "application/x-bitecho-e2ee-fressian"))
+                                      (not (str/includes? hint "storage-put")))))))]
+      (is (true? (:pass? res)) (pr-str res)))))
