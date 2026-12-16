@@ -61,21 +61,36 @@
                               :event {:type :tick}}
                  unroutable-res (light-core/route-multiplexed-envelope (:mux routed-a) env-unknown (:private kp-a))
 
-          ;; 3. Dispatch command to sub-b tags outbound envelopes with sub-b
+          ;; 3. Dispatch burned offer to sub-b: :receive-offer-header is strictly tagged sub-b
+          ;;    while burned :receive-gossip routes via "*" for validator consensus burn debit
+          ;;    (bug_offer_consensus_burn_test); zero-burn offer tags every envelope with sub-b.
                  cmd-res (light-core/dispatch-multiplexed-command
                           (:mux unroutable-res)
                           sub-b
                           {"cmd" "offer" "peer" pub-a "price" 10 "burn" 500}
                           (:private kp-b))
-                 out-envs (:net-envelopes cmd-res)]
+                 out-envs (:net-envelopes cmd-res)
+                 zero-burn-node (light-core/init-light-state {:pubkey-hex pub-b} {:subnet-id sub-b :economy-enabled? false})
+                 zero-burn-mux (light-core/register-subnet-instance (light-core/init-multi-subnet-multiplexer {}) sub-b zero-burn-node)
+                 zero-burn-res (light-core/dispatch-multiplexed-command
+                                zero-burn-mux
+                                sub-b
+                                {"cmd" "offer" "peer" pub-a "price" 0 "burn" 0}
+                                (:private kp-b))
+                 zero-burn-envs (:net-envelopes zero-burn-res)]
              (and (= 1 (:epoch st-a))
                   (= 0 (:epoch st-b))
                   (= 1 (get-in unroutable-res [:mux :diagnostics :unroutable-dropped]))
                   (= 1 (count (:stdout-events unroutable-res)))
                   (= "unroutable-subnet-dropped" (get (first (:stdout-events unroutable-res)) "event"))
-                  (if (seq out-envs)
-                    (every? #(= sub-b (:subnet-id %)) out-envs)
-                    true)))))
+                  (seq out-envs)
+                  (every? (fn [e]
+                            (if (= :receive-gossip (get-in e [:event :type]))
+                              (= "*" (:subnet-id e))
+                              (= sub-b (:subnet-id e))))
+                          out-envs)
+                  (seq zero-burn-envs)
+                  (every? #(= sub-b (:subnet-id %)) zero-burn-envs)))))
 
 (deftest test-per-instance-economy-and-zero-burn-team-subnet
   (testing "Zero-burn team subnet processes offers and messaging without ECH balance or fees"
