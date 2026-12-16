@@ -8,7 +8,6 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.cache.core :as cache]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -3532,26 +3531,7 @@
 (defn ordered-validator-candidates
   "Builds a deterministic, failover-prioritized list of validator candidate nodes."
   [bootstrap-descriptor home-set validator-cursor]
-  (let [nodes-map (get bootstrap-descriptor :nodes {})
-        norm-node-id (fn norm-id [item]
-                       (cond
-                         (keyword? item) item
-                         (string? item) (keyword item)
-                         (map? item) (norm-id (or (:node-id item) (:id item) (:node item)))
-                         :else nil))
-        normalized-home (vec (distinct (keep norm-node-id home-set)))
-        all-node-keys (vec (sort-by name (keys nodes-map)))
-        home-in-desc (filterv #(contains? nodes-map %) normalized-home)
-        remainder-keys (remove (set home-in-desc) all-node-keys)
-        ordered-keys (into (vec home-in-desc) remainder-keys)
-        base-candidates (mapv (fn [k] (assoc (get nodes-map k) :node-id k)) ordered-keys)]
-    (if (empty? base-candidates)
-      []
-      (let [n (count base-candidates)
-            cursor (max 0 (or validator-cursor 0))
-            rot (mod cursor n)]
-        (into (subvec base-candidates rot)
-              (subvec base-candidates 0 rot))))))
+  (ln-shared/ordered-validator-candidates bootstrap-descriptor home-set validator-cursor))
 
 (defn init-conn-state
   "Delegates to shared pure `.cljc` `bitecho.light-node.conn/init-conn-state` (`BIP-037` Wave 4 §A4)."
@@ -3596,29 +3576,21 @@
   "BIP-042 §2.4: Loads persisted generation-tagged anti-rollback floor snapshot
    (`transport-floor.edn`) into `conn-atom` via `:disco/floor-loaded` (never liveness)."
   [conn-atom state-dir opts]
-  (let [gen (:generation @conn-atom 0)
-        floor-path (when state-dir (.join node-path state-dir "transport-floor.edn"))
-        snap (when (and floor-path (.existsSync node-fs floor-path))
-               (try (edn/read-string (.readFileSync node-fs floor-path "utf8"))
-                    (catch :default _ {:corrupt true})))]
-    (apply-conn-event! conn-atom
-                       (if (some? snap)
-                         {:type :disco/floor-loaded :generation gen :snapshot snap}
-                         {:type :disco/floor-loaded :generation gen :cold? true})
-                       opts)))
+  (ln-shared/load-transport-floor!
+   conn-atom state-dir opts
+   {:apply-conn-event! apply-conn-event!
+    :floor-file-path #(.join node-path % "transport-floor.edn")
+    :file-exists? #(.existsSync node-fs %)
+    :read-utf8! #(.readFileSync node-fs % "utf8")}))
 
 (defn save-transport-floor!
   "BIP-042 §2.4: Persists ONLY the generation-tagged anti-rollback floor snapshot
    (`disco/build-floor-snapshot`) to `transport-floor.edn`."
   [conn-atom state-dir]
-  (when state-dir
-    (let [conn @conn-atom
-          snap (disco/build-floor-snapshot (:disco conn) (:generation conn 0))
-          floor-path (.join node-path state-dir "transport-floor.edn")]
-      (try
-        (.writeFileSync node-fs floor-path (pr-str snap) "utf8")
-        {:ok? true :path floor-path}
-        (catch :default e {:ok? false :error (.-message e)})))))
+  (ln-shared/save-transport-floor!
+   conn-atom state-dir
+   {:floor-file-path #(.join node-path % "transport-floor.edn")
+    :write-utf8! #(.writeFileSync node-fs %1 %2 "utf8")}))
 
 (defn select-node-transports
   "BIP-042 §2.4: Selects peer transports for the Node.js runtime via pure `disco/select-transports`."
@@ -3674,31 +3646,10 @@
                          [{:pointer ptr :blob {:blob/cid cid :blob/bytes bs} :seed-id base}]
                          (.now js/Date) opts))))))))))))))
 
-(defn- node-dtls-info
-  "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node."
-  [node]
-  (when-let [eng (some-> node :state-atom deref :dtls/engine)]
-    {:dtls-version (dtls/negotiated-version eng)
-     :dtls-group (dtls/negotiated-group eng)}))
-
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
   [conn]
-  (let [diag-count (count (or (:diagnostics conn) []))
-        dtls-info (node-dtls-info (:node conn))]
-    (cond-> {:phase (name (or (:phase conn) :down))
-             :generation (:generation conn 0)
-             :last_error (:last-error conn)
-             :dropped (:dropped conn 0)
-             :ignored_stale (:ignored-stale conn 0)
-             :consecutive_send_failures (:consecutive-send-failures conn 0)
-             :validator_id (when-let [vid (:validator-id conn)] (name vid))
-             :validator_cursor (:validator-cursor conn 0)
-             :failover_count (:failover-count conn 0)
-             :diagnostics_buffered diag-count
-             :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
-             :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
-      (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn)))))
+  (ln-shared/conn-diagnostics-summary conn))
 
 (def ^:private mesh-chunk-handlers-atom (cursor process-runtime-atom [:mesh-chunk-handlers]))
 
@@ -3816,36 +3767,11 @@
 (defn build-reconnect-recovery-envelopes
   "Pure helper to build recovery envelopes upon reconnection."
   [state privkey-bytes]
-  (if-not privkey-bytes
-    []
-    (let [home-set (:home-set state)
-          home-set-envs (if (seq home-set)
-                          (let [price (or (get-in state [:rendezvous-policy :price]) 10)
-                                pub (:pubkey state)
-                                curr-epoch (:epoch state)
-                                ice-ufrag (get-in state [:ice-creds :ufrag])
-                                ice-pwd (get-in state [:ice-creds :pwd])
-                                env-curr (light-core/build-home-set-envelope pub privkey-bytes home-set price curr-epoch ice-ufrag ice-pwd)
-                                env-nil (light-core/build-home-set-envelope pub privkey-bytes home-set price nil ice-ufrag ice-pwd)]
-                            [env-curr env-nil])
-                          [])
-          replay-envs (light-core/build-unacked-replay-envelopes state privkey-bytes)]
-      (into (vec home-set-envs) replay-envs))))
+  (ln-shared/build-reconnect-recovery-envelopes state privkey-bytes))
 
 ;; =============================================================================
 ;; 5. Async DataChannel Dialing, Validator Quorum Sync, & Directory Fetching
 ;; =============================================================================
-
-(defn- validate-node-fingerprints
-  [descriptor]
-  (let [nodes (vals (get descriptor :nodes {}))]
-    (when (some (fn [node]
-                  (let [raw-fp (:fingerprint node)]
-                    (not (and (string? raw-fp)
-                              (try (boolean (normalize-fingerprint raw-fp))
-                                   (catch :default _ false))))))
-                nodes)
-      {:ok? false :error "bad-fingerprint"})))
 
 (defn- dispatch-auto-reply!
   [envelopes send-fn-atom state-atom conn-atom event-out reconnect-fn conn-opts]
@@ -3964,7 +3890,7 @@
           (swap! queue-atom conj [env send-cb])
           (when (cas! in-flight? false true) (drain!))
           true)))
-    :validate-node-fingerprints validate-node-fingerprints
+    :validate-node-fingerprints ln-shared/validate-node-fingerprints
     :invoke-custom-dialer! (fn [dialer id bs o on-res] (dialer id bs o on-res))
     :ordered-validator-candidates ordered-validator-candidates
     :dial-single-node! dial-single-node!}
@@ -5031,91 +4957,27 @@
       (when (and resp emit!) (emit! resp))
       (done-cb resp))))
 
-(defn- artifact-endpoint-base-url
-  [raw-url]
-  (when (and (string? raw-url) (not (str/blank? raw-url)))
-    (-> (str/trim raw-url)
-        (str/replace #"/+$" "")
-        (str/replace #"/relay/v1$" "")
-        (str/replace #"/artifact/v1$" ""))))
-
-(defn- effective-artifact-domain-verb
-  [verb cmd-map]
-  (let [v (str (or verb (get cmd-map "cmd") (:cmd cmd-map) ""))]
-    (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "wait-event"} v)
-      (str (get (cli/desugar-cli-cmd-map (assoc (or cmd-map {}) "cmd" v)) "cmd" v))
-      v)))
+(def ^:private node-artifact-io
+  {:file-exists? #(.existsSync node-fs %)
+   :read-hex! #(.toString (.readFileSync node-fs %) "hex")
+   :read-utf8! #(.readFileSync node-fs % "utf8")
+   :hex->bytes #(.from (.-Buffer js/globalThis) % "hex")
+   :sha256-hex #(-> (.createHash node-crypto "sha256")
+                    (.update %)
+                    (.digest "hex")
+                    str/lower-case)
+   :write-bytes-atomic! write-bytes-atomic!})
 
 (defn- enrich-artifact-cmd-map
   [verb cmd-map]
-  (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
-        m1 (if (and (= eff-verb "artifact-put")
-                    (nil? (get cmd-map "hex"))
-                    (nil? (get cmd-map "data_hex"))
-                    (nil? (get cmd-map "text"))
-                    (nil? (get cmd-map "data"))
-                    (string? (get cmd-map "file"))
-                    (not (str/blank? (get cmd-map "file"))))
-             (let [f (get cmd-map "file")]
-               (if (.existsSync node-fs f)
-                 (let [h (.toString (.readFileSync node-fs f) "hex")]
-                   (assoc cmd-map "hex" h "data_hex" h))
-                 cmd-map))
-             cmd-map)
-        m2 (if (and (nil? (get m1 "dac"))
-                    (string? (get m1 "dac_file"))
-                    (not (str/blank? (get m1 "dac_file"))))
-             (let [f (get m1 "dac_file")]
-               (if (.existsSync node-fs f)
-                 (assoc m1 "dac" (.readFileSync node-fs f "utf8"))
-                 (assoc m1 "dac" "")))
-             m1)]
-    (if (and (nil? (get m2 "revocation"))
-             (string? (get m2 "revocation_file"))
-             (not (str/blank? (get m2 "revocation_file"))))
-      (let [f (get m2 "revocation_file")]
-        (if (.existsSync node-fs f)
-          (assoc m2 "revocation" (.readFileSync node-fs f "utf8"))
-          (assoc m2 "revocation" "")))
-      m2)))
+  (ln-shared/enrich-artifact-cmd-map verb cmd-map nil node-artifact-io))
 
 (defn- maybe-write-artifact-out-file!
   "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
    (`write-bytes-atomic!`) and returns `{:applied? true :ok? true :response <compact-receipt>}`.
    On error, fails closed with canonical `:artifact-out-write-failed` + counted Rule 5 `:diagnose`."
   [verb cmd-map resp state-atom]
-  (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
-        out-file (or (get cmd-map "out_file") (get cmd-map "out"))]
-    (if (and (= eff-verb "artifact-get")
-             (map? resp)
-             (true? (or (get resp "ok") (:ok resp)))
-             (string? out-file)
-             (not (str/blank? out-file))
-             (string? (get resp "hex")))
-      (try
-        (let [buf (.from (.-Buffer js/globalThis) (get resp "hex") "hex")
-              expected-cid (or (get resp "cid") (:cid resp))
-              actual-cid (when (and (string? expected-cid) (not (str/blank? expected-cid)))
-                           (-> (.createHash node-crypto "sha256")
-                               (.update buf)
-                               (.digest "hex")
-                               str/lower-case))]
-          (if (and actual-cid (not= (str/lower-case expected-cid) actual-cid))
-            (let [err (errors/canonical-error :artifact-out-write-failed
-                                              {:out-file out-file :reason "cid-mismatch"})]
-              (when state-atom (swap! state-atom errors/record-error-diagnostic err))
-              {:applied? true :ok? false :response (errors/canonical-error->wire err)})
-            (do
-              (write-bytes-atomic! out-file buf)
-              {:applied? true
-               :ok? true
-               :response (flags/format-artifact-get-out-receipt resp out-file (.-length buf))})))
-        (catch :default e
-          (let [err (errors/canonical-error :artifact-out-write-failed
-                                            {:out-file out-file :message (or (.-message e) (str e))})]
-            (when state-atom (swap! state-atom errors/record-error-diagnostic err))
-            {:applied? true :ok? false :response (errors/canonical-error->wire err)})))
-      {:applied? false :ok? true :response resp})))
+  (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom node-artifact-io))
 
 (defn- post-artifact-to-relay!
   "Uploads raw binary blob bytes (`X-Bitecho-Blob-Cid`) and pointer to `raw-relay-url`.
@@ -5124,7 +4986,7 @@
    transport/5xx errors, failing closed (`{:ok? false ...}`) if either upload fails so callers
    never report `ok=true` after a failed upload (Rule 5, SOAK-F3/F4)."
   [raw-relay-url verb resp cb]
-  (let [base-url (artifact-endpoint-base-url raw-relay-url)
+  (let [base-url (ln-shared/artifact-endpoint-base-url raw-relay-url)
         resp-ok? (and (map? resp) (true? (or (get resp "ok") (:ok resp))))
         is-put? (contains? #{"artifact-put" "put" "storage-put"} (str verb))]
     (cond

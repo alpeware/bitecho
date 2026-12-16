@@ -4,19 +4,27 @@
    Eliminates duplicated orchestration across `bitecho.node-main` (Node.js) and
    `bitecho.shell.light-node` (JVM) while keeping platform-specific IO isolated
    behind explicit `io` adapter maps and introducing zero new atoms."
-  (:require [bitecho.cache.core :as cache]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cache.core :as cache]
+            [bitecho.config.flags :as flags]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
+            [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.state.root :as state-root]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as rpc]
-            [clojure.string :as str]))
+            #?(:clj [clojure.edn :as edn]
+               :cljs [cljs.reader :as edn])
+            [clojure.string :as str]
+            [datachannel.dtls :as dtls]))
 
 (defn- now-ms []
   #?(:clj (System/currentTimeMillis)
@@ -2879,4 +2887,237 @@
               state-dir state-atom state-file identity bootstrap effective-relay-url
               raw-cmd-map mcp-opts io finish!)))))
       (finish! {"ok" false "error" "missing-delegate-fn"}))))
+
+;; =============================================================================
+;; 15. Shared Connection, Transport Floor, Recovery & Artifact CLI Helpers
+;;     (`BIP-037` Wave 8)
+;; =============================================================================
+
+(defn ordered-validator-candidates
+  "Builds a deterministic, failover-prioritized list of validator candidate nodes.
+   Prioritizes active home-set candidates, followed by the remaining bootstrap nodes
+   sorted deterministically by name, and rotates the candidate list by validator-cursor."
+  [bootstrap-descriptor home-set validator-cursor]
+  (let [nodes-map (get bootstrap-descriptor :nodes {})
+        norm-node-id (fn norm-id [item]
+                       (cond
+                         (keyword? item) item
+                         (string? item) (keyword item)
+                         (map? item) (norm-id (or (:node-id item) (:id item) (:node item)))
+                         :else nil))
+        normalized-home (vec (distinct (keep norm-node-id home-set)))
+        all-node-keys (vec (sort-by name (keys nodes-map)))
+        home-in-desc (filterv #(contains? nodes-map %) normalized-home)
+        remainder-keys (remove (set home-in-desc) all-node-keys)
+        ordered-keys (into (vec home-in-desc) remainder-keys)
+        base-candidates (mapv (fn [k] (assoc (get nodes-map k) :node-id k)) ordered-keys)]
+    (if (empty? base-candidates)
+      []
+      (let [n (count base-candidates)
+            cursor #?(:clj (long (max 0 (or validator-cursor 0)))
+                      :cljs (max 0 (or validator-cursor 0)))
+            rot (mod cursor n)]
+        (into (subvec base-candidates rot)
+              (subvec base-candidates 0 rot))))))
+
+(defn validate-node-fingerprints
+  "Verifies DTLS fingerprints for all nodes in `descriptor`.
+   Returns nil if valid, or `{:ok? false :error \"bad-fingerprint\"}` on mismatch."
+  [descriptor]
+  (let [nodes (vals (get descriptor :nodes {}))]
+    (when (some (fn [node]
+                  (let [raw-fp (:fingerprint node)]
+                    (not (and (string? raw-fp)
+                              (try (boolean (core-mesh/normalize-fingerprint raw-fp))
+                                   (catch #?(:clj Exception :cljs :default) _ false))))))
+                nodes)
+      {:ok? false :error "bad-fingerprint"})))
+
+(defn build-reconnect-recovery-envelopes
+  "Pure helper to build recovery envelopes upon reconnection: re-registers home-set
+   if present and replays unacknowledged session outbox gossip envelopes."
+  [state privkey-bytes]
+  (if-not privkey-bytes
+    []
+    (let [home-set (:home-set state)
+          home-set-envs (if (seq home-set)
+                          (let [price #?(:clj (long (or (get-in state [:rendezvous-policy :price]) 10))
+                                         :cljs (or (get-in state [:rendezvous-policy :price]) 10))
+                                pub (:pubkey state)
+                                curr-epoch (:epoch state)
+                                ice-ufrag (get-in state [:ice-creds :ufrag])
+                                ice-pwd (get-in state [:ice-creds :pwd])
+                                env-curr (light-core/build-home-set-envelope pub privkey-bytes home-set price curr-epoch ice-ufrag ice-pwd)
+                                env-nil (light-core/build-home-set-envelope pub privkey-bytes home-set price nil ice-ufrag ice-pwd)]
+                            [env-curr env-nil])
+                          [])
+          replay-envs (light-core/build-unacked-replay-envelopes state privkey-bytes)]
+      (into (vec home-set-envs) replay-envs))))
+
+(defn node-dtls-info
+  "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node."
+  [node]
+  (when-let [eng (some-> node :state-atom deref :dtls/engine)]
+    {:dtls-version (dtls/negotiated-version eng)
+     :dtls-group (dtls/negotiated-group eng)}))
+
+(defn conn-diagnostics-summary
+  "Constructs diagnostic summary map from a connection state map."
+  [conn]
+  (let [diag-count (count (or (:diagnostics conn) []))
+        dtls-info (node-dtls-info (:node conn))]
+    (cond-> {:phase (name (or (:phase conn) :down))
+             :generation (:generation conn 0)
+             :last_error (:last-error conn)
+             :dropped (:dropped conn 0)
+             :ignored_stale (:ignored-stale conn 0)
+             :consecutive_send_failures (:consecutive-send-failures conn 0)
+             :validator_id (when-let [vid (:validator-id conn)] (name vid))
+             :validator_cursor (:validator-cursor conn 0)
+             :failover_count (:failover-count conn 0)
+             :diagnostics_buffered #?(:clj (long diag-count) :cljs diag-count)
+             :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
+             :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
+      (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn)))))
+
+(defn load-transport-floor!
+  "BIP-042 §2.4: Loads persisted generation-tagged anti-rollback floor snapshot
+   (`transport-floor.edn`) into `conn-atom` via `:disco/floor-loaded` (never liveness)."
+  [conn-atom state-dir opts {:keys [apply-conn-event! floor-file-path file-exists? read-utf8!]}]
+  (let [gen (:generation @conn-atom 0)
+        floor-path (when (and state-dir floor-file-path)
+                     (floor-file-path state-dir))
+        snap (when (and floor-path file-exists? read-utf8! (file-exists? floor-path))
+               (try (edn/read-string (read-utf8! floor-path))
+                    (catch #?(:clj Exception :cljs :default) _ {:corrupt true})))]
+    (apply-conn-event! conn-atom
+                       (if (some? snap)
+                         {:type :disco/floor-loaded :generation gen :snapshot snap}
+                         {:type :disco/floor-loaded :generation gen :cold? true})
+                       opts)))
+
+(defn save-transport-floor!
+  "BIP-042 §2.4: Persists ONLY the generation-tagged anti-rollback floor snapshot
+   (`disco/build-floor-snapshot`) to `transport-floor.edn`."
+  [conn-atom state-dir {:keys [floor-file-path write-utf8!]}]
+  (when (and state-dir floor-file-path write-utf8!)
+    (let [conn @conn-atom
+          snap (disco/build-floor-snapshot (:disco conn) (:generation conn 0))
+          floor-path (floor-file-path state-dir)]
+      (try
+        (write-utf8! floor-path (pr-str snap))
+        {:ok? true :path floor-path}
+        (catch #?(:clj Throwable :cljs :default) e
+          {:ok? false :error #?(:clj (.getMessage ^Throwable e)
+                                :cljs (or (.-message e) (str e)))})))))
+
+(defn artifact-endpoint-base-url
+  "Normalizes an artifact/relay base URL by stripping trailing slashes and `/relay/v1` or `/artifact/v1`."
+  [raw-url]
+  (when (and (string? raw-url) (not (str/blank? raw-url)))
+    (-> (str/trim raw-url)
+        (str/replace #"/+$" "")
+        (str/replace #"/relay/v1$" "")
+        (str/replace #"/artifact/v1$" ""))))
+
+(defn effective-artifact-domain-verb
+  "Resolves CLI alias verbs (`put`/`get`/`list`/`lock`/`spend`/`connect`/`wait-event`)
+   to their effective domain verb via `cli/desugar-cli-cmd-map`."
+  [verb cmd-map]
+  (let [v (str (or verb (get cmd-map "cmd") (:cmd cmd-map) ""))]
+    (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "wait-event"} v)
+      (str (get (cli/desugar-cli-cmd-map (assoc (or cmd-map {}) "cmd" v)) "cmd" v))
+      v)))
+
+(defn enrich-artifact-cmd-map
+  "Enriches artifact / DAC CLI command maps by hydrating `--file` (`hex`/`data_hex`),
+   `--dac-file` (`dac`), `--revocation-file` (`revocation`), and optional relay pointer seq
+   lookups via platform `io` callbacks."
+  ([verb cmd-map io]
+   (enrich-artifact-cmd-map verb cmd-map nil io))
+  ([verb cmd-map default-relay-url {:keys [file-exists? read-hex! read-utf8! fetch-relay-pointer-seq]}]
+   (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
+         m1 (if (and (= eff-verb "artifact-put")
+                     (nil? (get cmd-map "hex"))
+                     (nil? (get cmd-map "data_hex"))
+                     (nil? (get cmd-map "text"))
+                     (nil? (get cmd-map "data"))
+                     (string? (get cmd-map "file"))
+                     (not (str/blank? (get cmd-map "file"))))
+              (let [f (get cmd-map "file")]
+                (if (and file-exists? read-hex! (file-exists? f))
+                  (let [h (read-hex! f)]
+                    (assoc cmd-map "hex" h "data_hex" h))
+                  cmd-map))
+              cmd-map)
+         m2 (if (and (nil? (get m1 "dac"))
+                     (string? (get m1 "dac_file"))
+                     (not (str/blank? (get m1 "dac_file"))))
+              (let [f (get m1 "dac_file")]
+                (if (and file-exists? read-utf8! (file-exists? f))
+                  (assoc m1 "dac" (read-utf8! f))
+                  (assoc m1 "dac" "")))
+              m1)
+         m3 (if (and (nil? (get m2 "revocation"))
+                     (string? (get m2 "revocation_file"))
+                     (not (str/blank? (get m2 "revocation_file"))))
+              (let [f (get m2 "revocation_file")]
+                (if (and file-exists? read-utf8! (file-exists? f))
+                  (assoc m2 "revocation" (read-utf8! f))
+                  (assoc m2 "revocation" "")))
+              m2)
+         art-relay (or (get m3 "relay_url") (get m3 "relay-url") (:relay-url m3) default-relay-url)]
+     (if (and fetch-relay-pointer-seq
+              (contains? #{"artifact-put" "artifact-revoke"} eff-verb)
+              (nil? (get m3 "seq"))
+              (nil? (:seq m3))
+              (string? art-relay)
+              (not (str/blank? art-relay)))
+       (if-let [r-seq (fetch-relay-pointer-seq art-relay (or (get m3 "path") (:path m3)))]
+         (assoc m3 "min_remote_seq" r-seq)
+         m3)
+       m3))))
+
+(defn maybe-write-artifact-out-file!
+  "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
+   via `(:write-bytes-atomic! io)` and returns `{:applied? true :ok? true :response <compact-receipt>}`.
+   On any write or verification error, fails closed with canonical `:artifact-out-write-failed`
+   and counted Rule 5 `:diagnose` (zero silent catch)."
+  [verb cmd-map resp state-atom io]
+  (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
+        out-file (or (get cmd-map "out_file") (get cmd-map "out"))]
+    (if (and (= eff-verb "artifact-get")
+             (map? resp)
+             (true? (or (get resp "ok") (:ok resp)))
+             (string? out-file)
+             (not (str/blank? out-file))
+             (string? (get resp "hex")))
+      (try
+        (let [hex->bytes-fn (or (:hex->bytes io) basalt/hex->bytes)
+              raw-bytes (hex->bytes-fn (get resp "hex"))
+              expected-cid (or (get resp "cid") (:cid resp))
+              actual-cid (when (and (string? expected-cid) (not (str/blank? expected-cid)))
+                           (str/lower-case (or (when-let [sha-fn (:sha256-hex io)]
+                                                 (sha-fn raw-bytes))
+                                               (basalt/bytes->hex (crypto/sha256 raw-bytes)))))]
+          (if (and actual-cid (not= (str/lower-case expected-cid) actual-cid))
+            (let [err (errors/canonical-error :artifact-out-write-failed
+                                              {:out-file out-file :reason "cid-mismatch"})]
+              (when state-atom (swap! state-atom errors/record-error-diagnostic err))
+              {:applied? true :ok? false :response (errors/canonical-error->wire err)})
+            (do
+              ((:write-bytes-atomic! io) out-file raw-bytes)
+              {:applied? true
+               :ok? true
+               :response (flags/format-artifact-get-out-receipt
+                          resp out-file (basalt/count-bytes raw-bytes))})))
+        (catch #?(:clj Throwable :cljs :default) e
+          (let [msg #?(:clj (.getMessage ^Throwable e)
+                       :cljs (or (.-message e) (str e)))
+                err (errors/canonical-error :artifact-out-write-failed
+                                            {:out-file out-file :message msg})]
+            (when state-atom (swap! state-atom errors/record-error-diagnostic err))
+            {:applied? true :ok? false :response (errors/canonical-error->wire err)})))
+      {:applied? false :ok? true :response resp})))
+
 

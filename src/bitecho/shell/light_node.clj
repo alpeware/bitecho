@@ -6,7 +6,6 @@
             [bitecho.basalt.core :as basalt]
             [bitecho.cache.core :as cache]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
@@ -26,7 +25,6 @@
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
-            [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -41,7 +39,6 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.api :as api]
-            [datachannel.dtls :as dtls]
             [datachannel.mdns :as mdns])
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
            [java.io BufferedReader InputStreamReader PrintWriter RandomAccessFile]
@@ -1743,26 +1740,7 @@
    Prioritizes active home-set candidates, followed by the remaining bootstrap nodes
    sorted deterministically by name, and rotates the candidate list by validator-cursor."
   [bootstrap-descriptor home-set validator-cursor]
-  (let [nodes-map (get bootstrap-descriptor :nodes {})
-        norm-node-id (fn [item]
-                       (cond
-                         (keyword? item) item
-                         (string? item) (keyword item)
-                         (map? item) (recur (or (:node-id item) (:id item) (:node item)))
-                         :else nil))
-        normalized-home (vec (distinct (keep norm-node-id home-set)))
-        all-node-keys (vec (sort-by name (keys nodes-map)))
-        home-in-desc (filterv #(contains? nodes-map %) normalized-home)
-        remainder-keys (remove (set home-in-desc) all-node-keys)
-        ordered-keys (into (vec home-in-desc) remainder-keys)
-        base-candidates (mapv (fn [k] (assoc (get nodes-map k) :node-id k)) ordered-keys)]
-    (if (empty? base-candidates)
-      []
-      (let [n (count base-candidates)
-            cursor (long (max 0 (or validator-cursor 0)))
-            rot (mod cursor n)]
-        (into (subvec base-candidates rot)
-              (subvec base-candidates 0 rot))))))
+  (ln-shared/ordered-validator-candidates bootstrap-descriptor home-set validator-cursor))
 
 (defn fetch-validator-accountz!
   "Fetches accountz info from a validator node via HTTP GET or :accountz-fetcher.
@@ -2250,30 +2228,24 @@
   "BIP-042 §2.4: Loads persisted generation-tagged anti-rollback floor snapshot
    (`transport-floor.edn`) into `conn-atom` via `:disco/floor-loaded` (never liveness)."
   [conn-atom state-dir opts]
-  (let [gen (:generation @conn-atom 0)
-        f (when state-dir (io/file state-dir "transport-floor.edn"))
-        snap (when (and f (.exists f))
-               (try (edn/read-string (slurp f))
-                    (catch Exception _ {:corrupt true})))]
-    (apply-conn-event! conn-atom
-                       (if (some? snap)
-                         {:type :disco/floor-loaded :generation gen :snapshot snap}
-                         {:type :disco/floor-loaded :generation gen :cold? true})
-                       opts)))
+  (ln-shared/load-transport-floor!
+   conn-atom state-dir opts
+   {:apply-conn-event! apply-conn-event!
+    :floor-file-path #(.getPath (io/file % "transport-floor.edn"))
+    :file-exists? #(.exists (io/file %))
+    :read-utf8! slurp}))
 
 (defn save-transport-floor!
   "BIP-042 §2.4: Persists ONLY the generation-tagged anti-rollback floor snapshot
    (`disco/build-floor-snapshot`) to `transport-floor.edn`."
   [conn-atom state-dir]
-  (when state-dir
-    (let [conn @conn-atom
-          snap (disco/build-floor-snapshot (:disco conn) (:generation conn 0))
-          f (io/file state-dir "transport-floor.edn")]
-      (try
-        (.mkdirs (.getParentFile f))
-        (spit f (pr-str snap))
-        {:ok? true :path (.getPath f)}
-        (catch Exception e {:ok? false :error (.getMessage e)})))))
+  (ln-shared/save-transport-floor!
+   conn-atom state-dir
+   {:floor-file-path #(.getPath (io/file % "transport-floor.edn"))
+    :write-utf8! (fn [p s]
+                   (let [f (io/file p)]
+                     (.mkdirs (.getParentFile f))
+                     (spit f s)))}))
 
 (defn select-jvm-transports
   "BIP-042 §2.4: Selects peer transports for the JVM runtime via pure `disco/select-transports`."
@@ -2339,31 +2311,10 @@
      opts))
   (:disco @conn-atom))
 
-(defn- node-dtls-info
-  "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node."
-  [node]
-  (when-let [eng (some-> node :state-atom deref :dtls/engine)]
-    {:dtls-version (dtls/negotiated-version eng)
-     :dtls-group (dtls/negotiated-group eng)}))
-
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
   [conn]
-  (let [diag-count (count (or (:diagnostics conn) []))
-        dtls-info (node-dtls-info (:node conn))]
-    (cond-> {:phase (name (or (:phase conn) :down))
-             :generation (:generation conn 0)
-             :last_error (:last-error conn)
-             :dropped (:dropped conn 0)
-             :ignored_stale (:ignored-stale conn 0)
-             :consecutive_send_failures (:consecutive-send-failures conn 0)
-             :validator_id (when-let [vid (:validator-id conn)] (name vid))
-             :validator_cursor (:validator-cursor conn 0)
-             :failover_count (:failover-count conn 0)
-             :diagnostics_buffered (long diag-count)
-             :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
-             :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
-      (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn)))))
+  (ln-shared/conn-diagnostics-summary conn))
 
 (defn record-jvm-runtime-root-telemetry!
   "BIP-039 Wave D (L1): Records live JVM connection phase, generation, and in-flight
@@ -2404,19 +2355,6 @@
                         (-> st
                             (update-in [:diagnostics tag] (fnil inc 0))
                             (assoc-in [:diagnostics :last-diagnostic] {:effect :diagnose :tag tag :info info}))))))
-
-(defn- validate-node-fingerprints
-  "Verifies DTLS fingerprints for all nodes in descriptor.
-   Returns nil if valid, or {:ok? false :error \"bad-fingerprint\"} on mismatch."
-  [descriptor]
-  (let [nodes (vals (get descriptor :nodes {}))]
-    (when (some (fn [node]
-                  (let [raw-fp (:fingerprint node)]
-                    (not (and (string? raw-fp)
-                              (try (boolean (identity/normalize-fingerprint raw-fp))
-                                   (catch Exception _ false))))))
-                nodes)
-      {:ok? false :error "bad-fingerprint"})))
 
 (defn connection-live?
   "Checks if connection is marked ok and open, channel-id is present, and state is connected."
@@ -2507,21 +2445,7 @@
   "Pure helper to build recovery envelopes upon reconnection: re-registers home-set
    if present and replays unacknowledged session outbox gossip envelopes."
   [state privkey-bytes]
-  (if-not privkey-bytes
-    []
-    (let [home-set (:home-set state)
-          home-set-envs (if (seq home-set)
-                          (let [price (long (or (get-in state [:rendezvous-policy :price]) 10))
-                                pub (:pubkey state)
-                                curr-epoch (:epoch state)
-                                ice-ufrag (get-in state [:ice-creds :ufrag])
-                                ice-pwd (get-in state [:ice-creds :pwd])
-                                env-curr (agent-sim/build-home-set-envelope pub privkey-bytes home-set price curr-epoch ice-ufrag ice-pwd)
-                                env-nil (agent-sim/build-home-set-envelope pub privkey-bytes home-set price nil ice-ufrag ice-pwd)]
-                            [env-curr env-nil])
-                          [])
-          replay-envs (light-core/build-unacked-replay-envelopes state privkey-bytes)]
-      (into (vec home-set-envs) replay-envs))))
+  (ln-shared/build-reconnect-recovery-envelopes state privkey-bytes))
 
 (defn attempt-proactive-reconnect!
   "Attempts reconnect-fn up to max-attempts times with bounded exponential backoff until successful or exhausted."
@@ -2618,7 +2542,7 @@
                                    (swap! sa update-in [:diagnostics :validator-relay-send-failed] (fnil inc 0)))
                                  (when send-cb (send-cb classified))
                                  (:ok? classified))))))
-    :validate-node-fingerprints validate-node-fingerprints
+    :validate-node-fingerprints ln-shared/validate-node-fingerprints
     :invoke-custom-dialer! (fn [dialer id bs o on-res] (on-res (dialer id bs o)))
     :ordered-validator-candidates ordered-validator-candidates
     :dial-single-node! (fn [id node o on-res] (on-res (dial-single-node! id node o)))}
@@ -3080,24 +3004,9 @@
       (when (and resp emit!) (emit! resp))
       resp)))
 
-(defn- artifact-endpoint-base-url
-  [raw-url]
-  (when (and (string? raw-url) (not (str/blank? raw-url)))
-    (-> (str/trim raw-url)
-        (str/replace #"/+$" "")
-        (str/replace #"/relay/v1$" "")
-        (str/replace #"/artifact/v1$" ""))))
-
-(defn- effective-artifact-domain-verb
-  [verb cmd-map]
-  (let [v (str (or verb (get cmd-map "cmd") (:cmd cmd-map) ""))]
-    (if (contains? #{"put" "get" "list" "lock" "spend" "connect" "wait-event"} v)
-      (str (get (cli/desugar-cli-cmd-map (assoc (or cmd-map {}) "cmd" v)) "cmd" v))
-      v)))
-
 (defn- fetch-relay-pointer-seq
   [raw-relay-url raw-path]
-  (when-let [base-url (artifact-endpoint-base-url raw-relay-url)]
+  (when-let [base-url (ln-shared/artifact-endpoint-base-url raw-relay-url)]
     (when (and (string? raw-path) (not (str/blank? raw-path)))
       (let [clean-path (str/replace (str/trim raw-path) #"^/+" "")]
         (try
@@ -3119,58 +3028,31 @@
               (Long/parseLong (str matched))))
           (catch Exception _ nil))))))
 
+(def ^:private jvm-artifact-io
+  {:file-exists? #(.exists (io/file %))
+   :read-hex! #(basalt/bytes->hex (Files/readAllBytes (.toPath (io/file %))))
+   :read-utf8! slurp
+   :fetch-relay-pointer-seq fetch-relay-pointer-seq
+   :hex->bytes basalt/hex->bytes
+   :sha256-hex #(str/lower-case (basalt/bytes->hex (crypto/sha256 %)))
+   :write-bytes-atomic! (fn [out-file ^bytes raw-bytes]
+                          (let [f (io/file out-file)]
+                            (when (.isDirectory f)
+                              (throw (ex-info "Target --out path is a directory" {:out-file out-file})))
+                            (write-state-bytes-atomic! f raw-bytes)))})
+
 (defn- enrich-artifact-cmd-map
   ([verb cmd-map]
    (enrich-artifact-cmd-map verb cmd-map nil))
   ([verb cmd-map default-relay-url]
-   (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
-         m1 (if (and (= eff-verb "artifact-put")
-                     (nil? (get cmd-map "hex"))
-                     (nil? (get cmd-map "data_hex"))
-                     (nil? (get cmd-map "text"))
-                     (nil? (get cmd-map "data"))
-                     (string? (get cmd-map "file"))
-                     (not (str/blank? (get cmd-map "file"))))
-              (let [f (io/file (get cmd-map "file"))]
-                (if (.exists f)
-                  (let [bs (Files/readAllBytes (.toPath f))
-                        h (basalt/bytes->hex bs)]
-                    (assoc cmd-map "hex" h "data_hex" h))
-                  cmd-map))
-              cmd-map)
-         m1 (if (and (nil? (get m1 "dac"))
-                     (string? (get m1 "dac_file"))
-                     (not (str/blank? (get m1 "dac_file"))))
-              (let [f (io/file (get m1 "dac_file"))]
-                (if (.exists f)
-                  (assoc m1 "dac" (slurp f))
-                  (assoc m1 "dac" "")))
-              m1)
-         m1 (if (and (nil? (get m1 "revocation"))
-                     (string? (get m1 "revocation_file"))
-                     (not (str/blank? (get m1 "revocation_file"))))
-              (let [f (io/file (get m1 "revocation_file"))]
-                (if (.exists f)
-                  (assoc m1 "revocation" (slurp f))
-                  (assoc m1 "revocation" "")))
-              m1)
-         art-relay (or (get m1 "relay_url") (get m1 "relay-url") (:relay-url m1) default-relay-url)]
-     (if (and (contains? #{"artifact-put" "artifact-revoke"} eff-verb)
-              (nil? (get m1 "seq"))
-              (nil? (:seq m1))
-              (string? art-relay)
-              (not (str/blank? art-relay)))
-       (if-let [r-seq (fetch-relay-pointer-seq art-relay (or (get m1 "path") (:path m1)))]
-         (assoc m1 "min_remote_seq" r-seq)
-         m1)
-       m1))))
+   (ln-shared/enrich-artifact-cmd-map verb cmd-map default-relay-url jvm-artifact-io)))
 
 (defn- post-artifact-to-relay!
   "Uploads blob + pointer to `raw-relay-url` and returns a structured receipt
    `{:ok? true :endpoints [base-url]}` on HTTP 2xx or `{:ok? false :status ... :error ...}`
    on failure (fail-closed, Rule 5)."
   [raw-relay-url verb resp]
-  (let [base-url (artifact-endpoint-base-url raw-relay-url)]
+  (let [base-url (ln-shared/artifact-endpoint-base-url raw-relay-url)]
     (cond
       (nil? base-url)
       {:ok? false :error "missing-relay-url" :detail {:relay-url raw-relay-url}}
@@ -3297,54 +3179,7 @@
    On any write or verification error, fails closed with canonical `:artifact-out-write-failed`
    and counted Rule 5 `:diagnose` (zero silent catch)."
   [verb cmd-map resp state-atom]
-  (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
-        out-file (or (get cmd-map "out_file") (get cmd-map "out"))]
-    (if (and (= eff-verb "artifact-get")
-             (map? resp)
-             (true? (or (get resp "ok") (:ok resp)))
-             (string? out-file)
-             (not (str/blank? out-file))
-             (string? (get resp "hex")))
-      (try
-        (let [raw-bytes ^bytes (basalt/hex->bytes (get resp "hex"))
-              expected-cid (or (get resp "cid") (:cid resp))
-              actual-cid (when (and (string? expected-cid) (not (str/blank? expected-cid)))
-                           (str/lower-case (basalt/bytes->hex (crypto/sha256 raw-bytes))))]
-          (if (and actual-cid (not= (str/lower-case expected-cid) actual-cid))
-            (let [err (errors/canonical-error :artifact-out-write-failed
-                                              {:out-file out-file :reason "cid-mismatch"})]
-              (when state-atom (swap! state-atom errors/record-error-diagnostic err))
-              {:applied? true :ok? false :response (errors/canonical-error->wire err)})
-            (let [f (io/file out-file)
-                  _ (when (.isDirectory f)
-                      (throw (ex-info "Target --out path is a directory" {:out-file out-file})))
-                  parent (.getParentFile f)
-                  _ (when parent (.mkdirs parent))
-                  tmp-f (io/file (or parent (io/file "."))
-                                 (str ".bitecho-art-" (System/nanoTime) ".tmp"))]
-              (Files/write (.toPath tmp-f)
-                           raw-bytes
-                           (into-array java.nio.file.OpenOption [StandardOpenOption/CREATE
-                                                                 StandardOpenOption/TRUNCATE_EXISTING
-                                                                 StandardOpenOption/WRITE]))
-              (try
-                (Files/move (.toPath tmp-f)
-                            (.toPath f)
-                            (into-array java.nio.file.CopyOption [StandardCopyOption/ATOMIC_MOVE
-                                                                  StandardCopyOption/REPLACE_EXISTING]))
-                (catch Exception _
-                  (Files/move (.toPath tmp-f)
-                              (.toPath f)
-                              (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
-              {:applied? true
-               :ok? true
-               :response (flags/format-artifact-get-out-receipt resp out-file (alength raw-bytes))})))
-        (catch Exception e
-          (let [err (errors/canonical-error :artifact-out-write-failed
-                                            {:out-file out-file :message (.getMessage e)})]
-            (when state-atom (swap! state-atom errors/record-error-diagnostic err))
-            {:applied? true :ok? false :response (errors/canonical-error->wire err)})))
-      {:applied? false :ok? true :response resp})))
+  (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom jvm-artifact-io))
 
 (defn- jvm-upload-blob-with-retry!
   ([^HttpClient client base-url ^bytes raw-bytes content-type expected-cid max-retries]
