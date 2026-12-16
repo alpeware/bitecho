@@ -279,14 +279,14 @@
                                                    :mesh-conns {:peers {}}
                                                    :light-state {:pubkey ed-spki-hex
                                                                  :subnet-id "devnet.bitecho.org"
-                                                                 :current-epoch 88
+                                                                 :finalized-epoch 286797
                                                                  :diagnostics {}}})]
                                (browser-main/rotate-principal! #js {:nodeAtom na-async :prfAssertion {:prfOutput prf-out}}))))
                     (.then (fn [res-async]
                              (is (true? (gobj/get res-async "ok")) (js/JSON.stringify res-async))
                              (is (= (:principal-id expected-prf) (gobj/get res-async "principal_id")))
                              (is (= "mldsa65" (gobj/get res-async "sig_alg")))
-                             (is (= 88 (gobj/get res-async "epoch")))
+                             (is (= 286797 (gobj/get res-async "epoch")))
                              (done)))
                     (.catch (fn [err]
                               (is false (str "Unexpected rejection: " err))

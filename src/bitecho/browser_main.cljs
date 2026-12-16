@@ -3431,7 +3431,15 @@
                                             (and @anchor-state-atom
                                                  (= :yubikey-discoverable (:key-mode @anchor-state-atom))
                                                  (some? ed-priv))))
-             eff-epoch (let [e (or override-epoch (:current-epoch light-st))]
+             eff-epoch (let [e (or override-epoch
+                                   (let [candidates (keep #(when (and (number? %) (pos? %)) (long %))
+                                                          [(:finalized-epoch light-st)
+                                                           (:epoch light-st)
+                                                           (get-in light-st [:account :finalized-epoch])
+                                                           (get-in light-st [:account :epoch])
+                                                           (:current-epoch light-st)])]
+                                     (when (seq candidates)
+                                       (apply max candidates))))]
                          (when (number? e) (long e)))
              pre (kp/validate-browser-mldsa65-rotation-preconditions
                   {:ed25519-pubkey-hex ed-pub
