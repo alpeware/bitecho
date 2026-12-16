@@ -39,6 +39,7 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.api :as api]
+            [datachannel.dtls :as dtls]
             [datachannel.mdns :as mdns])
   (:import [com.sun.net.httpserver HttpHandler HttpServer]
            [java.io BufferedReader InputStreamReader PrintWriter RandomAccessFile]
@@ -2459,7 +2460,11 @@
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
   [conn]
-  (ln-shared/conn-diagnostics-summary conn))
+  (ln-shared/conn-diagnostics-summary
+   conn
+   (fn [eng]
+     {:dtls-version (dtls/negotiated-version eng)
+      :dtls-group (dtls/negotiated-group eng)})))
 
 (defn record-jvm-runtime-root-telemetry!
   "BIP-039 Wave D (L1): Records live JVM connection phase, generation, and in-flight

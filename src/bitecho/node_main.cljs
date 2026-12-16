@@ -3666,7 +3666,11 @@
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
   [conn]
-  (ln-shared/conn-diagnostics-summary conn))
+  (ln-shared/conn-diagnostics-summary
+   conn
+   (fn [eng]
+     {:dtls-version (dtls/negotiated-version eng)
+      :dtls-group (dtls/negotiated-group eng)})))
 
 (def ^:private mesh-chunk-handlers-atom (cursor process-runtime-atom [:mesh-chunk-handlers]))
 

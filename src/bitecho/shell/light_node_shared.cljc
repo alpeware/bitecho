@@ -23,8 +23,7 @@
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
-            [clojure.string :as str]
-            [datachannel.dtls :as dtls]))
+            [clojure.string :as str]))
 
 (defn- now-ms []
   #?(:clj (System/currentTimeMillis)
@@ -2960,30 +2959,39 @@
       (into (vec home-set-envs) replay-envs))))
 
 (defn node-dtls-info
-  "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node."
-  [node]
-  (when-let [eng (some-> node :state-atom deref :dtls/engine)]
-    {:dtls-version (dtls/negotiated-version eng)
-     :dtls-group (dtls/negotiated-group eng)}))
+  "Reads live negotiated DTLS version and key-exchange group from a `datachannel.api` node
+   via optional `dtls-info-fn` (keeping `light_node_shared` free of `datachannel.dtls` so
+   browser bundles never pull in Node-only `node:crypto`)."
+  ([node]
+   (node-dtls-info node nil))
+  ([node dtls-info-fn]
+   (when-let [eng (some-> node :state-atom deref :dtls/engine)]
+     (cond
+       (fn? dtls-info-fn) (dtls-info-fn eng)
+       (map? eng) {:dtls-version (:dtls-version eng)
+                   :dtls-group (:dtls-group eng)}
+       :else nil))))
 
 (defn conn-diagnostics-summary
   "Constructs diagnostic summary map from a connection state map."
-  [conn]
-  (let [diag-count (count (or (:diagnostics conn) []))
-        dtls-info (node-dtls-info (:node conn))]
-    (cond-> {:phase (name (or (:phase conn) :down))
-             :generation (:generation conn 0)
-             :last_error (:last-error conn)
-             :dropped (:dropped conn 0)
-             :ignored_stale (:ignored-stale conn 0)
-             :consecutive_send_failures (:consecutive-send-failures conn 0)
-             :validator_id (when-let [vid (:validator-id conn)] (name vid))
-             :validator_cursor (:validator-cursor conn 0)
-             :failover_count (:failover-count conn 0)
-             :diagnostics_buffered #?(:clj (long diag-count) :cljs diag-count)
-             :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
-             :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
-      (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn)))))
+  ([conn]
+   (conn-diagnostics-summary conn nil))
+  ([conn dtls-info-fn]
+   (let [diag-count (count (or (:diagnostics conn) []))
+         dtls-info (node-dtls-info (:node conn) dtls-info-fn)]
+     (cond-> {:phase (name (or (:phase conn) :down))
+              :generation (:generation conn 0)
+              :last_error (:last-error conn)
+              :dropped (:dropped conn 0)
+              :ignored_stale (:ignored-stale conn 0)
+              :consecutive_send_failures (:consecutive-send-failures conn 0)
+              :validator_id (when-let [vid (:validator-id conn)] (name vid))
+              :validator_cursor (:validator-cursor conn 0)
+              :failover_count (:failover-count conn 0)
+              :diagnostics_buffered #?(:clj (long diag-count) :cljs diag-count)
+              :dtls_version (or (:dtls-version conn) (:dtls-version dtls-info))
+              :dtls_group (or (:dtls-group conn) (:dtls-group dtls-info))}
+       (:last-diagnostic conn) (assoc :last_diagnostic (:last-diagnostic conn))))))
 
 (defn load-transport-floor!
   "BIP-042 §2.4: Loads persisted generation-tagged anti-rollback floor snapshot

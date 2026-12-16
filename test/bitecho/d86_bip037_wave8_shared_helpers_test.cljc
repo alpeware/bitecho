@@ -79,8 +79,12 @@
          (let [cert (dtls/generate-cert)
                ctx (dtls/create-ssl-context (:cert cert) (:key cert))
                eng (dtls/create-engine ctx true {:dtls-version :auto})
-               eng-diag (ln-shared/conn-diagnostics-summary {:phase :open
-                                                             :node {:state-atom (atom {:dtls/engine eng})}})]
+               eng-diag (ln-shared/conn-diagnostics-summary
+                         {:phase :open
+                          :node {:state-atom (atom {:dtls/engine eng})}}
+                         (fn [e]
+                           {:dtls-version (dtls/negotiated-version e)
+                            :dtls-group (dtls/negotiated-group e)}))]
            (is (= (dtls/negotiated-version eng) (:dtls_version eng-diag)))
            (is (= (dtls/negotiated-group eng) (:dtls_group eng-diag))))))))
 
