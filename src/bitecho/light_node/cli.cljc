@@ -2677,13 +2677,15 @@
                                                nil)
                                0))]
     (cond
-      (= v "wait")
+      (contains? #{"wait" "wait-event"} v)
       (if block?
         0
-        (+ 5000 (long (or (parse-ctl-long (or (get cmd-map "timeout_ms")
-                                              (get cmd-map "timeout-ms"))
-                                          nil)
-                          30000))))
+        (+ 5000 (max 0 (long (or (parse-ctl-long (or (get cmd-map "timeout_ms")
+                                                     (get cmd-map "timeout-ms")
+                                                     (:timeout_ms cmd-map)
+                                                     (:timeout-ms cmd-map))
+                                                 nil)
+                                 30000)))))
 
       (and (contains? #{"offer" "connect" "rendezvous-offer"} v)
            (pos? wait-open-ms))

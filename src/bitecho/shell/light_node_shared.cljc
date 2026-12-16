@@ -1494,13 +1494,20 @@
 (defn compute-ctl-timeout-ms
   "Pure timeout calculator for `run-ctl!` requests."
   [subverb cmd-map]
-  (let [block? (boolean (or (get cmd-map "block") (get cmd-map :block)
-                            (get cmd-map "until_event") (get cmd-map "until-event")))]
+  (let [eff-verb (if (contains? #{"wait" "wait-event"} (or (get cmd-map "cmd") (:cmd cmd-map)))
+                   (or (get cmd-map "cmd") (:cmd cmd-map))
+                   subverb)
+        block? (boolean (or (get cmd-map "block") (get cmd-map :block)
+                            (get cmd-map "until_event") (get cmd-map "until-event")
+                            (get cmd-map :until-event)))
+        raw-timeout (or (get cmd-map "timeout_ms") (get cmd-map "timeout-ms")
+                        (:timeout_ms cmd-map) (:timeout-ms cmd-map))]
     (cond
-      (= subverb "wait")
+      (or (contains? #{"wait" "wait-event"} subverb)
+          (contains? #{"wait" "wait-event"} eff-verb))
       (if block?
         (* 365 24 3600 1000)
-        (+ 5000 (long (or (get cmd-map "timeout_ms") (get cmd-map "timeout-ms") 30000))))
+        (+ 5000 (max 0 (long (or raw-timeout 30000)))))
       (contains? #{"put" "artifact-put"} subverb)
       60000
       (contains? #{"export-state" "import-state"} subverb)

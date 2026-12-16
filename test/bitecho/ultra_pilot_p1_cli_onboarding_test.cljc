@@ -316,3 +316,57 @@
         :on-subnet-blocked! (fn [_] (swap! exit-codes conj 1))})
       (is (= [1] @exit-codes))
       (is (false? (get (last @emitted) "ok"))))))
+
+;; =============================================================================
+;; 5. ctl wait-event HTTP timeout parity with ctl wait (BUG-CTL-WAIT-EVENT-HTTP-TIMEOUT)
+;; =============================================================================
+
+(deftest prop-ctl-wait-and-wait-event-timeout-parity-test
+  (testing "Generative (Rule 1): compute-ctl-timeout-ms and compute-ctl-request-timeout-ms treat wait and wait-event identically across --timeout-ms and --block"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [subverb (gen/elements ["wait" "wait-event"])
+                              timeout-ms (gen/choose 0 600000)
+                              block? gen/boolean]
+                             (let [cm (cond-> {"cmd" subverb "timeout_ms" timeout-ms}
+                                        block? (assoc "block" true))
+                                   t-wait (ln-shared/compute-ctl-timeout-ms "wait" (assoc cm "cmd" "wait"))
+                                   t-we (ln-shared/compute-ctl-timeout-ms subverb cm)
+                                   t-cmd (ln-shared/compute-ctl-timeout-ms nil cm)
+                                   r-wait (cli/compute-ctl-request-timeout-ms "wait" (assoc cm "cmd" "wait"))
+                                   r-we (cli/compute-ctl-request-timeout-ms subverb cm)]
+                               (and (= t-wait t-we t-cmd)
+                                    (= r-wait r-we)
+                                    (if block?
+                                      (and (= (* 365 24 3600 1000) t-we)
+                                           (= 0 r-we))
+                                      (and (= (+ 5000 timeout-ms) t-we)
+                                           (= (+ 5000 timeout-ms) r-we)))))))]
+      (is (true? (:pass? res)) (pr-str res))))
+
+  (testing "run-ctl! passes 485000ms (not default 10000ms) for `ctl wait-event --timeout-ms 480000` and 365d for `--block`"
+    (let [seen-timeouts (atom [])
+          make-io (fn []
+                    {:emit! (fn [_] nil)
+                     :emit-raw! (fn [_] nil)
+                     :finish! (fn [r _code] r)
+                     :control-exists? (fn [_] true)
+                     :read-control-json (fn [_] {"port" 5020 "token" "tok"})
+                     :build-cmd-map (fn [sv sa] (cli/build-cmd-map sv sa))
+                     :parse-json-or-raw (fn [s] s)
+                     :http-post-ctl! (fn [_port _token _cm timeout-ms on-res]
+                                       (swap! seen-timeouts conj timeout-ms)
+                                       (on-res {:ok? true :status 200 :body {"ok" true}}))})]
+      (ln-shared/run-ctl! {:state-dir "/tmp/ctl-we-test"
+                           :ctl-subverb "wait-event"
+                           :ctl-args ["--after-ts" "1000" "--timeout-ms" "480000"]}
+                          (make-io))
+      (ln-shared/run-ctl! {:state-dir "/tmp/ctl-we-test"
+                           :ctl-subverb "wait-event"
+                           :ctl-args ["--block"]}
+                          (make-io))
+      (ln-shared/run-ctl! {:state-dir "/tmp/ctl-we-test"
+                           :ctl-subverb nil
+                           :ctl-cmd-map {"cmd" "wait-event" "timeout_ms" 45000}}
+                          (make-io))
+      (is (= [485000 (* 365 24 3600 1000) 50000] @seen-timeouts)))))

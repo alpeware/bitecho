@@ -3718,7 +3718,7 @@
                                   (.write os resp-bytes)))
                               (let [ctl-t0 (System/currentTimeMillis)
                                     cmd-lock (or (:cmd-lock ctx) (:serve-cmd-lock ctx) (Object.))
-                                    res (if (= (get cmd-map "cmd") "wait")
+                                    res (if (contains? #{"wait" "wait-event"} (get cmd-map "cmd"))
                                           (let [peek? (or (true? (get cmd-map "peek"))
                                                           (true? (:peek cmd-map))
                                                           (= (get cmd-map "peek") "true"))]

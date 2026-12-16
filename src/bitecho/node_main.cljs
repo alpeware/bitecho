@@ -5860,7 +5860,7 @@
                                                      (when-not (status-core/ctl-latency-excluded-cmd? cmd-name)
                                                        (record-ctl-latency! (monotonic-elapsed-ms ctl-t0-ns) (:state-atom ctx)))
                                                      (safe-send-json! res 200 (or result {"ok" true})))]
-                                       (if (= cmd-name "wait")
+                                       (if (contains? #{"wait" "wait-event"} cmd-name)
                                          (handle-ctl-wait! cmd-map ctx done-fn)
                                          (handle-serve-line! cmd-map ctx done-fn))))))))
 
@@ -5868,6 +5868,7 @@
                         (safe-send-json! res 404 {"ok" false "error" "not-found"})))
                     (catch :default _
                       (safe-send-json! res 500 {"ok" false "error" "internal-server-error"})))))]
+    (try (set! (.-requestTimeout server) 0) (catch :default _ nil))
     (.on server "connection"
          (fn [sock]
            (when sock
