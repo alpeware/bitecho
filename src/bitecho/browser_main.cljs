@@ -228,7 +228,9 @@
                      (cond-> (-> node
                                  (assoc :keypair {:public-key (:public-key recovered)
                                                   :private-key eff-priv})
-                                 (assoc-in [:light-state :pubkey] new-pub))
+                                 (assoc-in [:light-state :pubkey] new-pub)
+                                 (update :webauthn merge {:hardware-unlocked? true
+                                                          :recovery-source (or (:recovery-source raw-recovered) :yubikey)}))
                        pub-changed?
                        (-> (assoc-in [:light-state :chain-state-snapshots] {})
                            (assoc-in [:light-state :account] {:balance 0 :spendable 0 :seq 0 :deps []}))
@@ -1215,7 +1217,9 @@
                             :trusted-deploy-authorities (:trusted-deploy-authorities light-st)
                             :pin-version (:pin-version light-st)
                             :auto-update-pointer (:auto-update-pointer light-st)
-                            :keystore-security-tier (detect-browser-keystore-tier node)})
+                            :keystore-security-tier (detect-browser-keystore-tier node)
+                            :principal-id (:principal-id light-st)
+                            :sig-alg (:sig-alg light-st)})
            st-for-render (assoc (or light-st {})
                                 :pubkey pubkey-hex
                                 :subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
@@ -1270,6 +1274,8 @@
                                        "sessions" (redact-for-js (or (:sessions light-st) {})))
            browser-extras {"peerId" (:peer-id node)
                            "address" (when pubkey-hex (bech32m/pubkey->bech32m pubkey-hex "ech"))
+                           "principal_id" (:principal-id light-st)
+                           "sig_alg" (or (:sig-alg light-st) "ed25519")
                            "hardwareLocked" (nil? (get-in node [:keypair :private-key]))
                            "transport" tr-str
                            "visibilityState" (or (:visibility-state mesh-summary) (:visibility-state conn) "visible")
@@ -3375,6 +3381,176 @@
                   (finally
                     (zeroize-u8! (:private-key derived)))))))))))))
 
+(defn- record-rotation-failure!
+  "Records a counted diagnostic on `node-atom` (Rule 5) and returns a JS error payload."
+  [node-atom err-kw message]
+  (let [reason (or err-kw :rotation-failed)
+        reason-str (name reason)]
+    (when (and node-atom @node-atom)
+      (swap! node-atom update-in [:light-state :diagnostics reason] (fnil inc 0)))
+    #js {"ok" false
+         "error" reason-str
+         "message" (or message reason-str)
+         "diagnose" #js {"effect" "diagnose" "reason" reason-str}}))
+
+(defn rotate-principal!
+  "Upgrades the active browser YubiKey Ed25519 identity to FIPS 204 ML-DSA-65 (`echp1...`)
+   in 1 YubiKey tap via WebAuthn PRF (`SHA-256('bitecho-mldsa65-prf-v1')`).
+   Supports BOTH raw Ed25519 privkey bytes and async `IAsyncKeyProvider` signing, fails closed
+   with counted `:diagnose` on locked / non-YubiKey / unsynced-epoch states (never throwing
+   raw `null.length`), submits `:principal-rotate` over the active browser mesh/relay transport,
+   and updates live in-memory ML-DSA-65 signer state without ever persisting raw ML-DSA-65
+   private keys to localStorage or IndexedDB."
+  ([] (rotate-principal! nil))
+  ([opts]
+   (let [opt-get (fn [k js-k]
+                   (when opts
+                     (if (map? opts) (get opts k) (gobj/get opts js-k))))
+         na (or (opt-get :node-atom "nodeAtom") @active-node-atom)
+         rp-id (or (opt-get :rp-id "rpId")
+                   (if (exists? js/window) js/window.location.hostname "bitecho.org"))
+         override-epoch (opt-get :epoch "epoch")
+         prf-assertion-opt (opt-get :prf-assertion "prfAssertion")]
+     (if-not (and na @na)
+       (js/Promise.resolve
+        (record-rotation-failure! nil :node-not-initialized "Browser light node is not initialized yet."))
+       (let [node @na
+             light-st (:light-state node)
+             ed-pub (or (:pubkey light-st)
+                        (when-let [pk (get-in node [:keypair :public-key])]
+                          (fressian/bytes->hex pk)))
+             ed-priv (get-in node [:keypair :private-key])
+             provider (active-browser-key-provider node)
+             tier (kp/security-tier provider)
+             async-signer? (boolean (and (nil? ed-priv)
+                                         (satisfies? kp/IAsyncKeyProvider provider)
+                                         (contains? #{:webauthn-prf-non-extractable :webcrypto-non-extractable} tier)))
+             yubikey-unlocked? (boolean (or (= :webauthn-prf-non-extractable tier)
+                                            (true? (get-in node [:webauthn :hardware-unlocked?]))
+                                            (true? (get-in node [:webauthn :prf-active?]))
+                                            (and @anchor-state-atom
+                                                 (= :yubikey-discoverable (:key-mode @anchor-state-atom))
+                                                 (some? ed-priv))))
+             eff-epoch (let [e (or override-epoch (:current-epoch light-st))]
+                         (when (number? e) (long e)))
+             pre (kp/validate-browser-mldsa65-rotation-preconditions
+                  {:ed25519-pubkey-hex ed-pub
+                   :ed25519-privkey-bytes ed-priv
+                   :async-signer? async-signer?
+                   :keystore-tier tier
+                   :yubikey-unlocked? yubikey-unlocked?
+                   :epoch eff-epoch})]
+         (if-not (:ok? pre)
+           (js/Promise.resolve (record-rotation-failure! na (:error pre) (:message pre)))
+           (let [subnet-id (or (:subnet-id light-st) (:subnet-id node) config/default-network-uri)
+                 finish-bundle! (fn [bundle rot-env]
+                                  (let [send-res (send-to-all-channels! na rot-env)
+                                        mesh-submitted? (boolean (:mesh-submitted? send-res))]
+                                    (swap! na
+                                           (fn [st]
+                                             (-> st
+                                                 (assoc-in [:light-state :principal-id] (:principal-id bundle))
+                                                 (assoc-in [:light-state :sig-alg] "mldsa65")
+                                                 (update-in [:light-state :diagnostics :principal-rotated] (fnil inc 0))
+                                                 (assoc :live-mldsa65 {:principal-id (:principal-id bundle)
+                                                                       :sig-alg "mldsa65"
+                                                                       :mldsa65-pk-hex (:mldsa65-pk-hex bundle)
+                                                                       :mldsa65-privkey-bytes (:private-key bundle)}))))
+                                    ;; Persist sanitized public state ONLY (:principal-id + :sig-alg);
+                                    ;; sanitize-state-for-persistence strips :live-mldsa65 & :keypair.
+                                    (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+                                    (notify-ui-listeners!)
+                                    #js {"ok" true
+                                         "principal_id" (:principal-id bundle)
+                                         "prev_principal_id" (:prev-principal-id bundle)
+                                         "sig_alg" "mldsa65"
+                                         "epoch" (:epoch bundle)
+                                         "mesh_submitted" mesh-submitted?}))
+                 process-assertion! (fn [assertion]
+                                      (let [prf-derived (webauthn/derive-mldsa65-from-prf assertion)]
+                                        (if-not (:ok? prf-derived)
+                                          (js/Promise.resolve
+                                           (record-rotation-failure!
+                                            na
+                                            (or (:error prf-derived) :prf-output-missing)
+                                            "YubiKey did not return WebAuthn PRF output; ensure your YubiKey supports PRF (FIDO2/CTAP2 hmac-secret)."))
+                                          (if (= :raw-ed25519 (:signing-mode pre))
+                                            (let [bundle (kp/build-prf-mldsa65-rotation-bundle
+                                                          {:ed25519-pubkey-hex (:prev-principal-id pre)
+                                                           :ed25519-privkey-bytes ed-priv
+                                                           :prf-derived prf-derived
+                                                           :keystore-tier tier
+                                                           :yubikey-unlocked? yubikey-unlocked?
+                                                           :epoch (:epoch pre)})]
+                                              (if-not (:ok? bundle)
+                                                (js/Promise.resolve
+                                                 (record-rotation-failure! na (:error bundle) (:message bundle)))
+                                                (let [rot-env (light-core/build-principal-rotate-envelope
+                                                               (:prev-principal-id pre)
+                                                               ed-priv
+                                                               subnet-id
+                                                               (:record bundle))]
+                                                  (js/Promise.resolve (finish-bundle! bundle rot-env)))))
+                                            ;; Async IAsyncKeyProvider path (non-extractable WebAuthn PRF WebCrypto key)
+                                            (let [rot-msg (principal/rotation-signing-bytes
+                                                           (:prev-principal-id pre)
+                                                           (:principal-id prf-derived)
+                                                           (:epoch pre))]
+                                              (-> (kp/sign-async provider rot-msg)
+                                                  (.then (fn [sig-or-err]
+                                                           (if (or (nil? sig-or-err)
+                                                                   (and (map? sig-or-err) (false? (:ok? sig-or-err))))
+                                                             (record-rotation-failure!
+                                                              na
+                                                              (or (when (map? sig-or-err) (:error sig-or-err)) :async-sign-failed)
+                                                              "Failed to sign rotation record with active async key provider.")
+                                                             (let [bundle (kp/build-prf-mldsa65-rotation-bundle
+                                                                           {:ed25519-pubkey-hex (:prev-principal-id pre)
+                                                                            :prev-sig-bytes sig-or-err
+                                                                            :prf-derived prf-derived
+                                                                            :keystore-tier tier
+                                                                            :yubikey-unlocked? yubikey-unlocked?
+                                                                            :epoch (:epoch pre)})]
+                                                               (if-not (:ok? bundle)
+                                                                 (record-rotation-failure! na (:error bundle) (:message bundle))
+                                                                 (let [unsigned (light-core/build-principal-rotate-envelope
+                                                                                 (:prev-principal-id pre)
+                                                                                 :defer-crypto
+                                                                                 subnet-id
+                                                                                 (:record bundle))
+                                                                       env-sb (crypto/canonical-signing-bytes
+                                                                               (get-in unsigned [:crypto-effect :signing-payload]))]
+                                                                   (-> (kp/sign-async provider env-sb)
+                                                                       (.then (fn [env-sig]
+                                                                                (if (or (nil? env-sig)
+                                                                                        (and (map? env-sig) (false? (:ok? env-sig))))
+                                                                                  (record-rotation-failure!
+                                                                                   na
+                                                                                   (or (when (map? env-sig) (:error env-sig)) :async-sign-failed)
+                                                                                   "Failed to sign :principal-rotate envelope with active async key provider.")
+                                                                                  (let [signed-env (assoc (get-in unsigned [:crypto-effect :envelope])
+                                                                                                          :signature (fressian/bytes->hex env-sig))]
+                                                                                    (finish-bundle! bundle signed-env))))))))))))))))))]
+             (if (some? prf-assertion-opt)
+               (process-assertion! prf-assertion-opt)
+               (js/Promise.
+                (fn [resolve _reject]
+                  (webauthn/get-prf-mldsa65-assertion!
+                   {:rp-id rp-id}
+                   (fn [err assertion]
+                     (if err
+                       (resolve (record-rotation-failure!
+                                 na
+                                 :prf-assertion-failed
+                                 (str "YubiKey WebAuthn PRF tap failed: " (or (:error err) "prf-assertion-failed"))))
+                       (-> (process-assertion! assertion)
+                           (.then resolve)
+                           (.catch (fn [e]
+                                     (resolve (record-rotation-failure!
+                                               na
+                                               :rotation-failed
+                                               (or (when e (gobj/get e "message")) (str e))))))))))))))))))))
+
 ;; =============================================================================
 ;; HTTP Gateway Relay Client Helpers (/relay/v1/*)
 ;; =============================================================================
@@ -4310,6 +4486,7 @@
        "getDiscoverableCredential" get-discoverable-credential
        "derivePrfMldsa65Seat" derive-prf-mldsa65-seat
        "signPrfMldsa65Proof" sign-prf-mldsa65-proof
+       "rotatePrincipal" rotate-principal!
        "queueOffer" queue-offer
        "generateNonExtractableKey" generate-non-extractable-key
        "approveOffer" approve-offer-cmd
@@ -5885,6 +6062,7 @@
     (gobj/set obj "listPendingOffers" list-pending-offers-v11)
     (gobj/set obj "registerYubiKey" register-yubikey-v11)
     (gobj/set obj "recoverYubiKey" recover-yubikey-v11)
+    (gobj/set obj "rotatePrincipal" rotate-principal!)
     (gobj/set obj "saveIdentity" save-identity-v11)
     (gobj/set obj "getChunkedArtifact" get-chunked-artifact-v11)
     ;; Wire-first per-relay statusz RPC (Axiom seq 1717 facade parity)

@@ -365,12 +365,14 @@
     <div>
       <h2>Anchor Identity &amp; Hardware YubiKey</h2>
       <div class="rolodex-box">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;flex-wrap:wrap;">
           <span id="hw-locked-badge" class="pill warn">LOCKED — Tap Recover</span>
           <span id="fido-badge" class="pill">YubiKey</span>
+          <span id="pqc-sig-alg-badge" class="pill">sig_alg: ed25519</span>
         </div>
         <div>Addr: <code id="anchor-address">ech1...</code></div>
         <div>Pubkey: <code id="anchor-pubkey">...</code></div>
+        <div id="pqc-principal-row" style="display:none;">Principal: <code id="anchor-principal-id">echp1...</code></div>
         <select id="key-mode-select" style="width:100%;">
           <option value="yubikey-discoverable">YubiKey Discoverable (Resident Key Seed)</option>
           <option value="yubikey-prf">YubiKey PRF Extension</option>
@@ -379,6 +381,9 @@
         <div style="display:flex;gap:5px;flex-wrap:wrap;">
           <button id="btn-yk-register" style="flex:1;font-size:0.74rem;padding:5px 7px;">🔑 Register YubiKey</button>
           <button id="btn-yk-recover" class="primary" style="flex:1;font-size:0.74rem;padding:5px 7px;">🔓 Recover YubiKey</button>
+        </div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          <button id="btn-yk-upgrade-mldsa65" style="flex:1;font-size:0.74rem;padding:5px 7px;">🛡️ Upgrade to ML-DSA-65 (YubiKey)</button>
         </div>
         <div style="display:flex;gap:5px;">
           <button id="btn-yk-save" style="flex:1;font-size:0.74rem;padding:5px 7px;">💾 Save Identity</button>

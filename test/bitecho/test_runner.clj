@@ -125,6 +125,7 @@
             [bitecho.d87-chain-state-vdac-snapshot-test]
             [bitecho.d88-pqc-at-birth-and-jvm-rotate-test]
             [bitecho.d89-prism-dx-cli-followups-test]
+            [bitecho.d89-browser-yubikey-mldsa65-upgrade-test]
             [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]

@@ -628,11 +628,25 @@
        :else
        (let [msg (rotation-signing-bytes (:principal-id norm-prev) (:principal-id norm-new) epoch)
              prev-p (if (= :v0 (:version norm-prev))
-                      {:ok? true
-                       :proof {:principal-id (:principal-id norm-prev)
-                               :signer-alg :ed25519
-                               :signer-pk (:signer-pk prev-signer)
-                               :sig (crypto/sign (:signer-sk prev-signer) msg)}}
+                      (let [pre-sig (:precomputed-sig prev-signer)
+                            sk (:signer-sk prev-signer)]
+                        (cond
+                          (and (some? pre-sig) (fressian/bytes? pre-sig))
+                          {:ok? true
+                           :proof {:principal-id (:principal-id norm-prev)
+                                   :signer-alg :ed25519
+                                   :signer-pk (:signer-pk prev-signer)
+                                   :sig pre-sig}}
+
+                          (some? sk)
+                          {:ok? true
+                           :proof {:principal-id (:principal-id norm-prev)
+                                   :signer-alg :ed25519
+                                   :signer-pk (:signer-pk prev-signer)
+                                   :sig (crypto/sign sk msg)}}
+
+                          :else
+                          (fail-diag :missing-prev-signer)))
                       (sign-principal-proof prev-signer msg dsa-provider))
              new-p (sign-principal-proof new-signer msg dsa-provider)]
          (cond

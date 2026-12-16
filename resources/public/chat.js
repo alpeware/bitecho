@@ -2168,6 +2168,77 @@ function refreshAnchorUI(dashArg) {
   if (fido["verification-status"]) {
     $("fido-badge").textContent = fido["verification-status"];
   }
+  refreshPqcIdentityUI();
+}
+
+async function refreshPqcIdentityUI(statusArg) {
+  const badge = $("pqc-sig-alg-badge");
+  const row = $("pqc-principal-row");
+  const pidEl = $("anchor-principal-id");
+  const upgradeBtn = $("btn-yk-upgrade-mldsa65");
+  if (!badge && !pidEl) return;
+  let st = statusArg;
+  if (!st) {
+    const api = window.BitechoLightNode;
+    if (api && typeof api.getStatus === "function") {
+      try { st = await api.getStatus(); } catch (_) {}
+    }
+  }
+  const sec = (st && st.security_flags) || {};
+  const pid = (st && st.principal_id) || sec.principal_id || null;
+  const sigAlg = (st && st.sig_alg) || sec.sig_alg || (pid ? "mldsa65" : "ed25519");
+  if (badge) {
+    badge.textContent = `sig_alg: ${sigAlg}`;
+    badge.className = sigAlg === "mldsa65" ? "pill ok" : "pill";
+  }
+  if (pid && row && pidEl) {
+    row.style.display = "block";
+    pidEl.textContent = pid.length > 28 ? `${pid.slice(0, 16)}…${pid.slice(-8)}` : pid;
+    pidEl.title = pid;
+  } else if (row) {
+    row.style.display = "none";
+  }
+  if (upgradeBtn && sigAlg === "mldsa65") {
+    upgradeBtn.textContent = "🛡️ Re-submit ML-DSA-65 (YubiKey)";
+  }
+}
+
+async function handleUpgradeMldsa65() {
+  const api = window.BitechoLightNode;
+  const browser = globalThis.BitechoBrowser;
+  const rotateFn = (api && typeof api.rotatePrincipal === "function")
+    ? api.rotatePrincipal
+    : (browser && typeof browser.rotatePrincipal === "function" ? browser.rotatePrincipal : null);
+  const statusEl = $("yubikey-status");
+  const btn = $("btn-yk-upgrade-mldsa65");
+  if (!rotateFn) {
+    if (statusEl) statusEl.textContent = "BitechoLightNode.rotatePrincipal not loaded";
+    return;
+  }
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = "Tap your YubiKey to derive ML-DSA-65 identity (WebAuthn PRF)...";
+  try {
+    const res = await rotateFn();
+    if (!res || res.ok !== true) {
+      const msg = (res && (res.message || res.error)) || "mldsa65-upgrade-failed";
+      if (statusEl) statusEl.textContent = `ML-DSA-65 upgrade blocked: ${msg}`;
+      return;
+    }
+    const pid = String(res.principal_id || "");
+    const submitted = Boolean(res.mesh_submitted);
+    const epoch = res.epoch != null ? res.epoch : "?";
+    await refreshPqcIdentityUI({ principal_id: pid, sig_alg: res.sig_alg || "mldsa65" });
+    refreshAnchorUI();
+    await refreshNodeBadge();
+    if (statusEl) {
+      const shortPid = pid.length > 28 ? `${pid.slice(0, 16)}…${pid.slice(-8)}` : pid;
+      statusEl.textContent = `ML-DSA-65 active: ${shortPid} (epoch ${epoch}, mesh_submitted=${submitted})`;
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `ML-DSA-65 upgrade error: ${(err && err.message) || String(err)}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function handleRegisterYubiKey() {
@@ -2279,6 +2350,9 @@ async function handleSaveIdentity() {
 
 $("btn-yk-register").addEventListener("click", handleRegisterYubiKey);
 $("btn-yk-recover").addEventListener("click", handleRecoverYubiKey);
+if ($("btn-yk-upgrade-mldsa65")) {
+  $("btn-yk-upgrade-mldsa65").addEventListener("click", handleUpgradeMldsa65);
+}
 $("btn-yk-save").addEventListener("click", handleSaveIdentity);
 $("key-mode-select").addEventListener("change", async (e) => {
   const api = window.BitechoLightNode;

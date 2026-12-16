@@ -425,52 +425,193 @@
 
 (defn build-v0-to-mldsa65-rotation-bundle
   "Pure Sans-IO helper generating an independent ML-DSA-65 keypair from `mldsa65-seed-bytes`
-   (or fresh 32-byte random entropy, NEVER derived from the retired Ed25519 seed), deriving its
-   canonical `echp1...` principal ID, dual-signing a §2.4 `principal/sign-rotation-record` linking
-   the v0 Ed25519 identity to the new ML-DSA-65 principal ID, and verifying the record fail-closed."
+   (or a pre-derived `:mldsa65-keypair` from WebAuthn PRF, or fresh 32-byte random entropy,
+   NEVER derived from the retired Ed25519 seed), deriving its canonical `echp1...` principal ID,
+   dual-signing a §2.4 `principal/sign-rotation-record` linking the v0 Ed25519 identity to the
+   new ML-DSA-65 principal ID (supporting BOTH raw `:ed25519-privkey-bytes` AND async
+   `IAsyncKeyProvider` `:prev-sig-bytes`), and verifying the record fail-closed."
   ([opts]
    (build-v0-to-mldsa65-rotation-bundle opts (pqc/default-mldsa65-provider)))
-  ([{:keys [ed25519-pubkey-hex ed25519-privkey-bytes mldsa65-seed-bytes epoch]} dsa-provider]
-   (let [dsa-seed (or mldsa65-seed-bytes (crypto/random-bytes 32))
-         dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
-     (if-not (:ok? dsa-kp)
-       {:ok? false :error :mldsa65-keygen-failed}
-       (let [derived (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))
-             new-pid (:principal-id derived)
-             ed-pub-bytes (if (fressian/bytes? ed25519-pubkey-hex)
-                            ed25519-pubkey-hex
-                            (fressian/hex->bytes (str ed25519-pubkey-hex)))
-             ed-pub-str (if (string? ed25519-pubkey-hex)
-                          (str/lower-case ed25519-pubkey-hex)
-                          (str/lower-case (fressian/bytes->hex ed-pub-bytes)))
-             rot (principal/sign-rotation-record
-                  {:prev-principal-id ed-pub-str
-                   :prev-signer {:signer-pk ed-pub-bytes
-                                 :signer-sk ed25519-privkey-bytes}
-                   :new-principal-id new-pid
-                   :new-signer {:signer-alg :mldsa65
-                                :signer-pk (:public-key dsa-kp)
-                                :signer-sk (:private-key dsa-kp)}
-                   :epoch (long (or epoch 0))}
-                  dsa-provider)]
-         (if-not (:ok? rot)
-           rot
-           (let [ver (principal/verify-rotation-record (:record rot) dsa-provider)]
-             (if-not (:ok? ver)
-               ver
-               (let [seed-hex (str/lower-case (fressian/bytes->hex dsa-seed))
-                     pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))]
-                 {:ok? true
-                  :prev-principal-id (get-in rot [:record :prev-principal-id])
-                  :principal-id new-pid
-                  :sig-alg "mldsa65"
-                  :mldsa65-pk-hex pk-hex
-                  :mldsa65-seed-hex seed-hex
-                  :record (:record rot)
-                  :metadata-patch {:mldsa65-seed-hex seed-hex
-                                   :mldsa65-pk-hex pk-hex
-                                   :principal-id new-pid
-                                   :sig-alg "mldsa65"}})))))))))
+  ([{:keys [ed25519-pubkey-hex ed25519-privkey-bytes prev-sig-bytes
+            mldsa65-seed-bytes mldsa65-keypair epoch]} dsa-provider]
+   (let [ed-spki-hex (pubkey-hex->spki-hex ed25519-pubkey-hex)
+         has-raw-sk? (some? (extract-ed25519-seed ed25519-privkey-bytes))
+         has-pre-sig? (and (some? prev-sig-bytes)
+                           (fressian/bytes? prev-sig-bytes)
+                           (= 64 (fressian/count-bytes prev-sig-bytes)))]
+     (cond
+       (or (nil? ed-spki-hex) (not= 88 (count ed-spki-hex)))
+       {:ok? false
+        :error :identity-not-unlocked
+        :message "Identity public key is missing or invalid; unlock your identity first."
+        :diagnose {:effect :diagnose :reason :identity-not-unlocked}}
+
+       (not (or has-raw-sk? has-pre-sig?))
+       {:ok? false
+        :error :identity-not-unlocked
+        :message "Identity is locked (missing Ed25519 signer); unlock your identity before rotating to ML-DSA-65."
+        :diagnose {:effect :diagnose :reason :identity-not-unlocked}}
+
+       :else
+       (let [use-kp? (and (map? mldsa65-keypair)
+                          (fressian/bytes? (:public-key mldsa65-keypair))
+                          (fressian/bytes? (:private-key mldsa65-keypair)))
+             dsa-seed (when-not use-kp?
+                        (or mldsa65-seed-bytes (crypto/random-bytes 32)))
+             dsa-kp (if use-kp?
+                      {:ok? true
+                       :public-key (:public-key mldsa65-keypair)
+                       :private-key (:private-key mldsa65-keypair)}
+                      (pqc/mldsa65-keygen-deterministic dsa-seed))]
+         (if-not (:ok? dsa-kp)
+           {:ok? false
+            :error :mldsa65-keygen-failed
+            :diagnose {:effect :diagnose :reason :mldsa65-keygen-failed}}
+           (let [derived (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))
+                 new-pid (:principal-id derived)
+                 ed-pub-bytes (fressian/hex->bytes ed-spki-hex)
+                 prev-signer (if has-pre-sig?
+                               {:signer-pk ed-pub-bytes
+                                :precomputed-sig prev-sig-bytes}
+                               {:signer-pk ed-pub-bytes
+                                :signer-sk ed25519-privkey-bytes})
+                 eff-epoch (long (or epoch 0))
+                 rot (principal/sign-rotation-record
+                      {:prev-principal-id ed-spki-hex
+                       :prev-signer prev-signer
+                       :new-principal-id new-pid
+                       :new-signer {:signer-alg :mldsa65
+                                    :signer-pk (:public-key dsa-kp)
+                                    :signer-sk (:private-key dsa-kp)}
+                       :epoch eff-epoch}
+                      dsa-provider)]
+             (if-not (:ok? rot)
+               rot
+               (let [ver (principal/verify-rotation-record (:record rot) dsa-provider)]
+                 (if-not (:ok? ver)
+                   ver
+                   (let [seed-hex (when dsa-seed (str/lower-case (fressian/bytes->hex dsa-seed)))
+                         pk-hex (str/lower-case (fressian/bytes->hex (:public-key dsa-kp)))]
+                     (cond-> {:ok? true
+                              :prev-principal-id (get-in rot [:record :prev-principal-id])
+                              :principal-id new-pid
+                              :sig-alg "mldsa65"
+                              :epoch eff-epoch
+                              :mldsa65-pk-hex pk-hex
+                              :public-key (:public-key dsa-kp)
+                              :private-key (:private-key dsa-kp)
+                              :record (:record rot)}
+                       seed-hex
+                       (assoc :mldsa65-seed-hex seed-hex
+                              :metadata-patch {:mldsa65-seed-hex seed-hex
+                                               :mldsa65-pk-hex pk-hex
+                                               :principal-id new-pid
+                                               :sig-alg "mldsa65"})))))))))))))
+
+(defn validate-browser-mldsa65-rotation-preconditions
+  "Pure Sans-IO fail-closed precondition guard for Browser YubiKey PRF ML-DSA-65 upgrades
+   (FEAT-BROWSER-YUBIKEY-MLDSA65-UPGRADE, Rules 2 & 5).
+   Rejects locked identities (`:identity-not-unlocked`), non-YubiKey / ephemeral WebCrypto
+   sessions (`:yubikey-prf-required`), and unsynced epochs (`:epoch-not-synced`) with
+   structured human-readable messages and counted `:diagnose` effects — never throwing raw
+   `null.length` exceptions."
+  [{:keys [ed25519-pubkey-hex ed25519-privkey-bytes async-signer?
+           keystore-tier yubikey-unlocked? epoch]}]
+  (let [spki-hex (pubkey-hex->spki-hex ed25519-pubkey-hex)
+        has-raw-sk? (some? (extract-ed25519-seed ed25519-privkey-bytes))
+        unlocked? (or has-raw-sk? (true? async-signer?))
+        yubikey-backed? (or (= :webauthn-prf-non-extractable keystore-tier)
+                            (true? yubikey-unlocked?))]
+    (cond
+      (or (nil? spki-hex) (not= 88 (count spki-hex)))
+      {:ok? false
+       :error :identity-not-unlocked
+       :message "Unlock your YubiKey identity first (click Recover YubiKey)."
+       :diagnose {:effect :diagnose :reason :identity-not-unlocked}}
+
+      (or (not unlocked?)
+          (= :webauthn-locked keystore-tier)
+          (= :ephemeral-readonly-orphaned keystore-tier))
+      {:ok? false
+       :error :identity-not-unlocked
+       :message "Identity is locked. Click Recover YubiKey to unlock before upgrading to ML-DSA-65."
+       :diagnose {:effect :diagnose :reason :identity-not-unlocked}}
+
+      (not yubikey-backed?)
+      {:ok? false
+       :error :yubikey-prf-required
+       :message "YubiKey hardware identity is required for ML-DSA-65 upgrade (ephemeral/WebCrypto-only sessions cannot upgrade without YubiKey PRF)."
+       :diagnose {:effect :diagnose
+                  :reason :yubikey-prf-required
+                  :tier keystore-tier}}
+
+      (or (not (integer? epoch)) (not (pos? (long epoch))))
+      {:ok? false
+       :error :epoch-not-synced
+       :message "Light node epoch is not synced yet (epoch <= 0). Connect to the network and wait for epoch sync before upgrading."
+       :diagnose {:effect :diagnose
+                  :reason :epoch-not-synced
+                  :epoch epoch}}
+
+      :else
+      {:ok? true
+       :prev-principal-id spki-hex
+       :epoch (long epoch)
+       :signing-mode (if has-raw-sk? :raw-ed25519 :async-key-provider)})))
+
+(defn build-prf-mldsa65-rotation-bundle
+  "Pure Sans-IO helper for deterministic WebAuthn PRF-backed v0 -> ML-DSA-65 rotation bundle
+   construction. Validates browser YubiKey preconditions fail-closed, accepts either raw
+   `:ed25519-privkey-bytes` or async `IAsyncKeyProvider` `:prev-sig-bytes`, and dual-signs +
+   verifies the §2.4 rotation record using the deterministic PRF-derived ML-DSA-65 keypair
+   (or explicit `:mldsa65-seed-bytes`)."
+  ([opts]
+   (build-prf-mldsa65-rotation-bundle opts (pqc/default-mldsa65-provider)))
+  ([{:keys [ed25519-pubkey-hex ed25519-privkey-bytes prev-sig-bytes
+            prf-derived mldsa65-seed-bytes keystore-tier yubikey-unlocked? epoch]} dsa-provider]
+   (let [has-pre-sig? (and (some? prev-sig-bytes)
+                           (fressian/bytes? prev-sig-bytes)
+                           (= 64 (fressian/count-bytes prev-sig-bytes)))
+         pre (validate-browser-mldsa65-rotation-preconditions
+              {:ed25519-pubkey-hex ed25519-pubkey-hex
+               :ed25519-privkey-bytes ed25519-privkey-bytes
+               :async-signer? has-pre-sig?
+               :keystore-tier keystore-tier
+               :yubikey-unlocked? yubikey-unlocked?
+               :epoch epoch})]
+     (if-not (:ok? pre)
+       pre
+       (let [has-prf-kp? (and (map? prf-derived)
+                              (true? (:ok? prf-derived))
+                              (fressian/bytes? (:public-key prf-derived))
+                              (fressian/bytes? (:private-key prf-derived)))
+             has-seed? (and (some? mldsa65-seed-bytes)
+                            (fressian/bytes? mldsa65-seed-bytes)
+                            (= 32 (fressian/count-bytes mldsa65-seed-bytes)))]
+         (if-not (or has-prf-kp? has-seed?)
+           {:ok? false
+            :error :prf-output-missing
+            :message "YubiKey PRF output missing or invalid; ensure your YubiKey supports WebAuthn PRF."
+            :diagnose {:effect :diagnose :reason :prf-output-missing}}
+           (let [bundle (build-v0-to-mldsa65-rotation-bundle
+                         (cond-> {:ed25519-pubkey-hex (:prev-principal-id pre)
+                                  :ed25519-privkey-bytes ed25519-privkey-bytes
+                                  :prev-sig-bytes prev-sig-bytes
+                                  :epoch (:epoch pre)}
+                           has-prf-kp? (assoc :mldsa65-keypair {:public-key (:public-key prf-derived)
+                                                                :private-key (:private-key prf-derived)})
+                           (and (not has-prf-kp?) has-seed?) (assoc :mldsa65-seed-bytes mldsa65-seed-bytes))
+                         dsa-provider)]
+             (if-not (:ok? bundle)
+               bundle
+               (if (and has-prf-kp?
+                        (string? (:principal-id prf-derived))
+                        (not= (:principal-id prf-derived) (:principal-id bundle)))
+                 {:ok? false
+                  :error :mldsa65-principal-mismatch
+                  :message "Derived ML-DSA-65 principal ID mismatch."
+                  :diagnose {:effect :diagnose :reason :mldsa65-principal-mismatch}}
+                 bundle)))))))))
 
 (defn rebuild-v0-to-mldsa65-rotation-bundle-from-keystore
   "Pure Sans-IO helper (Axiom `seq 1997` M1 + L3) that deterministically rebuilds
