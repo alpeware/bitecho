@@ -122,6 +122,7 @@
             [bitecho.d84-broadcast-burn-enforcement-test]
             [bitecho.d85-mcp-shared-orchestrator-parity-test]
             [bitecho.d86-bip037-wave8-shared-helpers-test]
+            [bitecho.d87-chain-state-vdac-snapshot-test]
             [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]

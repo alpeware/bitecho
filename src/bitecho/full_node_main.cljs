@@ -7001,33 +7001,7 @@
 
 (defn- normalize-http-chain-state-snapshot
   [s]
-  (when (map? s)
-    (let [val-pub (or (:validator-pubkey s) (get s "validator_pubkey") (get s "validator-pubkey") (:validator s) (get s "validator"))
-          pk (or (:pubkey s) (get s "pubkey"))
-          fin-ep (long (or (:finalized-epoch s) (get s "finalized_epoch") (get s "finalized-epoch") 0))
-          bal (long (or (:balance s) (get s "balance") 0))
-          spd (long (or (:spendable s) (get s "spendable") bal 0))
-          sq (long (or (:seq s) (get s "seq") 0))
-          deps (vec (or (:deps s) (get s "deps") []))
-          escrows (vec (or (:escrows s) (get s "escrows") []))
-          nonce (str (or (:nonce s) (get s "nonce") ""))
-          sig (or (:signature s) (get s "signature"))
-          snap {:bitecho/type :chain-state-snapshot
-                :type :chain-state-snapshot
-                :validator-pubkey val-pub
-                :validator_pubkey val-pub
-                :pubkey pk
-                :finalized-epoch fin-ep
-                :finalized_epoch fin-ep
-                :balance bal
-                :spendable spd
-                :seq sq
-                :deps deps
-                :escrows escrows
-                :nonce nonce
-                :signature sig}]
-      (when (relay/verify-chain-state-snapshot-signature snap)
-        snap))))
+  (relay/normalize-verified-chain-state-snapshot s))
 
 (defn- query-peer-http-local-snapshot!
   [node target-pubkey nonce cb]

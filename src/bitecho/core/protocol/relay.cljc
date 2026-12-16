@@ -338,7 +338,8 @@
         escrows-vec (if (map? raw-escrows) (vals raw-escrows) (vec raw-escrows))
         sorted-escrows (sort-by (fn [e] (str (or (:escrow-id e) (get e "escrow-id") (:escrow_id e) (get e "escrow_id") ""))) escrows-vec)
         escrows-str (str/join ";" (map canonical-escrow-entry-str sorted-escrows))
-        raw-vdacs (or (:vault-spend-dacs snapshot) (get snapshot "vault-spend-dacs") (get snapshot "vault_spend_dacs") [])
+        raw-vdacs (or (:vault-spend-dacs snapshot) (get snapshot "vault-spend-dacs")
+                      (:vault_spend_dacs snapshot) (get snapshot "vault_spend_dacs") [])
         vdacs-vec (if (map? raw-vdacs) (vals raw-vdacs) (vec raw-vdacs))
         sorted-vdacs (sort-by (fn [d] (str (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id") ""))) vdacs-vec)
         vdacs-str (when (seq sorted-vdacs)
@@ -377,6 +378,94 @@
              (and val-pub-bytes sig-bytes
                   (crypto/verify val-pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes))))
           (catch #?(:clj Exception :cljs :default) _ false))))))
+
+(defn- normalize-vault-spend-dac-entry
+  "Normalizes a single `:vault-spend-dac` entry (EDN keyword-keyed or JSON string-keyed)
+   into a canonical keyword-keyed map while preserving `:epoch-spent` when present."
+  [d]
+  (when (map? d)
+    (let [dac-id (str (or (:dac-id d) (get d "dac-id") (:dac_id d) (get d "dac_id") ""))
+          vault-id (str (or (:vault-id d) (get d "vault-id") (:vault_id d) (get d "vault_id") ""))
+          holder (str (or (:holder-pubkey d) (get d "holder-pubkey") (:holder_pubkey d) (get d "holder_pubkey")
+                          (:holder d) (get d "holder") ""))
+          bps (long (or (:max-per-epoch-bps d) (get d "max-per-epoch-bps")
+                        (:max_per_epoch_bps d) (get d "max_per_epoch_bps") 0))
+          issued-ep (long (or (:issued-epoch d) (get d "issued-epoch")
+                              (:issued_epoch d) (get d "issued_epoch") 0))
+          exp-ep (long (or (:expires-epoch d) (get d "expires-epoch")
+                           (:expires_epoch d) (get d "expires_epoch") 0))
+          revoked? (boolean (or (:revoked? d) (get d "revoked?") (:revoked d) (get d "revoked")
+                                (= :revoked (:status d)) (= "revoked" (get d "status"))))
+          raw-epoch-spent (or (:epoch-spent d) (get d "epoch-spent")
+                              (:epoch_spent d) (get d "epoch_spent"))
+          epoch-spent (when (map? raw-epoch-spent)
+                        (reduce-kv (fn [acc k v]
+                                     (let [ek (cond
+                                                (integer? k) (long k)
+                                                (and (string? k) (re-matches #"-?\d+" k))
+                                                #?(:clj (Long/parseLong k)
+                                                   :cljs (js/parseInt k 10))
+                                                :else k)]
+                                       (assoc acc ek (long (or v 0)))))
+                                   {}
+                                   raw-epoch-spent))]
+      (cond-> {:dac-id dac-id
+               :vault-id vault-id
+               :holder-pubkey holder
+               :max-per-epoch-bps bps
+               :issued-epoch issued-ep
+               :expires-epoch exp-ep
+               :revoked? revoked?}
+        (some? epoch-spent)
+        (assoc :epoch-spent epoch-spent)))))
+
+(defn normalize-verified-chain-state-snapshot
+  "Pure canonical normalizer and Ed25519 signature verifier for a `:chain-state-snapshot`
+   received over mesh (Fressian/EDN) or peer HTTP fallback (JSON string-keyed maps).
+   Preserves `:vault-spend-dacs` (handling keyword/string kebab-case and snake_case keys)
+   and returns the normalized snapshot map iff `verify-chain-state-snapshot-signature` passes,
+   else `nil`."
+  [s]
+  (when (map? s)
+    (let [val-pub (or (:validator-pubkey s) (get s "validator_pubkey") (get s "validator-pubkey")
+                      (:validator_pubkey s) (:validator s) (get s "validator"))
+          pk (or (:pubkey s) (get s "pubkey"))
+          fin-ep (long (or (:finalized-epoch s) (get s "finalized_epoch") (get s "finalized-epoch")
+                           (:finalized_epoch s) 0))
+          bal (long (or (:balance s) (get s "balance") 0))
+          spd (long (or (:spendable s) (get s "spendable") bal 0))
+          sq (long (or (:seq s) (get s "seq") 0))
+          deps (vec (or (:deps s) (get s "deps") []))
+          raw-escrows (or (:escrows s) (get s "escrows") [])
+          escrows (vec (if (map? raw-escrows) (vals raw-escrows) raw-escrows))
+          raw-vdacs (or (:vault-spend-dacs s) (get s "vault-spend-dacs")
+                        (:vault_spend_dacs s) (get s "vault_spend_dacs"))
+          vdacs-vec (cond
+                      (map? raw-vdacs) (vals raw-vdacs)
+                      (sequential? raw-vdacs) raw-vdacs
+                      :else nil)
+          normalized-vdacs (when (seq vdacs-vec)
+                             (vec (keep normalize-vault-spend-dac-entry vdacs-vec)))
+          nonce (str (or (:nonce s) (get s "nonce") ""))
+          sig (or (:signature s) (get s "signature"))
+          snap (cond-> {:bitecho/type :chain-state-snapshot
+                        :type :chain-state-snapshot
+                        :validator-pubkey val-pub
+                        :validator_pubkey val-pub
+                        :pubkey pk
+                        :finalized-epoch fin-ep
+                        :finalized_epoch fin-ep
+                        :balance bal
+                        :spendable spd
+                        :seq sq
+                        :deps deps
+                        :escrows escrows
+                        :nonce nonce
+                        :signature sig}
+                 (seq normalized-vdacs)
+                 (assoc :vault-spend-dacs normalized-vdacs))]
+      (when (verify-chain-state-snapshot-signature snap)
+        snap))))
 
 (defn- verify-envelope-signature
   [env]
