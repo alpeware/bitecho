@@ -22,17 +22,27 @@
       #{"active-node-atom"
         "anchor-state-atom"
         "browser-updater-atom"
+        "default-broadcast-channel-bridge-atom"
         "ui-listeners-atom"
         "event-listeners-atom"
         "event-listener-next-id-atom"
         "event-seq-atom"
         "keepalive-timers-atom"
+        "pending-wire-rpcs-atom"
         "redial-timer-atom"
         "auto-sync-runtime-atom"
+        "sci-load-promise-atom"
         "tab-lock-runtime-atom"}
       "src/bitecho/full_node_main.cljs"
       #{"obs-router-atom"
+        "attr-gap-hysteresis-high-atom"
+        "default-storage-metering-atom"
+        "default-voucher-ledger-atom"
         "defense-state-atom"
+        "node-runtime-baseline-ab-atom"
+        "peer-replication-queue-atom"
+        "post-gc-anchor-atom"
+        "snapshot-scratch-guard-atom"
         "status-rate-limiter-atom"
         "status-snapshot-cache-atom"
         "poll-telemetry-atom"
@@ -47,17 +57,15 @@
         "validator-writer-atoms"
         "anon-agent-id-seq"}
       "src/bitecho/node_main.cljs"
-      #{"light-state-writers-atom"
-        "light-state-barrier-chains-atom"
-        "light-runtime-telemetry-atom"
-        "last-load-diagnostics-atom"
-        "mesh-chunk-handlers-atom"
-        "events-out-error-count-atom"}
+      #{"process-runtime-atom"}
       "src/bitecho/shell/browser.cljc"
       #{"*browser-cache-diagnostics*"
         "*browser-cache-index*"
         "*in-memory-idb-blob-cache*"
         "*in-memory-idb-store*"}
+      "src/bitecho/shell/http.clj"
+      #{"default-storage-metering-atom"
+        "default-voucher-ledger-atom"}
       "src/bitecho/shell/light_node.clj"
       #{"jvm-mesh-chunk-handlers-atom"
         "light-state-writers-atom"
@@ -217,10 +225,13 @@
          (is (str/includes? src "state-root/admit-bounded-waiter"))
          (is (str/includes? src "BufferPoolMXBean"))))
 
-     (testing "shell/light_node.clj migrates to Registered State Root, bounds p2p/ingress peers & peer-ice-pwds, and sanitizes persistence"
-       (let [src (slurp (io/file "src/bitecho/shell/light_node.clj"))]
+     (testing "shell/light_node.clj migrates to Registered State Root (via shared init-light-state-root), bounds p2p/ingress peers & peer-ice-pwds, and sanitizes persistence"
+       (let [src (slurp (io/file "src/bitecho/shell/light_node.clj"))
+             shared-src (slurp (io/file "src/bitecho/shell/light_node_shared.cljc"))]
          (is (str/includes? src "bitecho.state.root"))
-         (is (str/includes? src "state-root/init-state-root"))
+         (is (or (str/includes? src "state-root/init-state-root")
+                 (and (str/includes? src "ln-shared/init-light-state-root")
+                      (str/includes? shared-src "state-root/init-state-root"))))
          (is (str/includes? src "state-root/admit-bounded-peer"))
          (is (str/includes? src "core-infra/put-bounded-peer-ice-pwd"))
          (is (str/includes? src "state-root/sanitize-state-root-for-persistence"))))))

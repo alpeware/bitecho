@@ -337,10 +337,10 @@
          r0 (relay/init-relay-state {:relay-id "ns1"})
          sub1 (relay/reduce-relay r0 {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001000})
          sub2 (relay/reduce-relay (:state sub1) {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001100})
-         ;; Bob receives broadcast and tags :type :broadcast + emits broadcast_seq
+         ;; Bob receives broadcast in :broadcast-inbox and emits broadcast_seq
          rx-bob (light-core/handle-wire-payload bob-state env (:privkey-bytes bob-id))
          bob-evt (first (:stdout-events rx-bob))
-         bob-inbox-item (first (:inbox (:state rx-bob)))]
+         bob-inbox-item (first (:broadcast-inbox (:state rx-bob)))]
      (and no-route-meta?
           sig-ok?
           (:ok? sub1)
@@ -350,7 +350,8 @@
           (= (:envelope-id sub1) (:envelope-id sub2))
           (= "broadcast-received" (get bob-evt "event"))
           (= (:seq inner) (get bob-evt "broadcast_seq"))
-          (= :broadcast (:type bob-inbox-item))))))
+          (= :broadcast (:type bob-inbox-item))
+          (empty? (:inbox (:state rx-bob)))))))
 
 (deftest test-relay-poll-filters-inner-subnet-when-burn-positive
   (testing "burn > 0 wraps outer subnet-id as '*', relay poll still filters on inner :subnet-id"

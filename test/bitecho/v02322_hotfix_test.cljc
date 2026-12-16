@@ -72,11 +72,16 @@
                                                            {:subnet-id persisted-sub})
                               (assoc :petnames {"nexus" "302a300506032b65700321000000000000000000000000000000000000000000000000000000000000000001"}
                                      :sessions {"sess-1" {:state "open" :peer-pubkey "aa"}}))
+                      actual-persisted (:subnet-id st0)
                       res (light-core/reconcile-startup-subnet-id st0 explicit-sub [extra-sub])
                       st1 (:state res)
                       trimmed (when (and (string? explicit-sub) (not (str/blank? explicit-sub)))
                                 (str/trim explicit-sub))
-                      override? (and (some? trimmed) (not= trimmed persisted-sub))
+                      explicit-compat (when trimmed
+                                        (config/resolve-legacy-global-subnet trimmed "devnet.bitecho.org"))
+                      eff-explicit (:subnet-id explicit-compat)
+                      explicit-compat? (boolean (:compat-applied? explicit-compat))
+                      override? (and (some? eff-explicit) (not= eff-explicit actual-persisted))
                       status-res (light-core/handle-command st1 {"cmd" "status"} (:private kp))
                       resp (:response status-res)]
                   (and (true? (:ok? res))
@@ -86,18 +91,22 @@
                        (= config/version (get resp "version"))
                        (if override?
                          (and (true? (:reconciled? res))
-                              (= trimmed (:subnet-id st1))
-                              (= trimmed (get resp "subnet_id"))
-                              (contains? (:subscribed-subnets st1) trimmed)
+                              (= eff-explicit (:subnet-id st1))
+                              (= eff-explicit (get resp "subnet_id"))
+                              (contains? (:subscribed-subnets st1) eff-explicit)
                               (= 1 (get-in st1 [:diagnostics :subnet-id-reconciled]))
                               (some #(and (= :diagnose (:effect %))
                                           (= :subnet-id-reconciled (:reason %)))
                                     (:effects res)))
-                         (and (false? (:reconciled? res))
-                              (= persisted-sub (:subnet-id st1))
-                              (= persisted-sub (get resp "subnet_id"))
+                         (and (= explicit-compat? (:reconciled? res))
+                              (= actual-persisted (:subnet-id st1))
+                              (= actual-persisted (get resp "subnet_id"))
                               (zero? (long (or (get-in st1 [:diagnostics :subnet-id-reconciled]) 0)))
-                              (empty? (:effects res))))))))
+                              (if explicit-compat?
+                                (some #(and (= :diagnose (:effect %))
+                                            (= :legacy-global-subnet-compat (:reason %)))
+                                      (:effects res))
+                                (empty? (:effects res)))))))))
 
 ;; =============================================================================
 ;; 2. Subscribed-Subnet Admission (Directed + Broadcast)
