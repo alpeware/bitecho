@@ -1,0 +1,306 @@
+(ns bitecho.bip-unified-storage-rpc-phase2-pr4-test
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4 — Strict TDD (Rules 1, 2, 5, 6):
+   Portable JVM + CLJS generative and unit tests for:
+   - Pure `/statusz` storage RPC metering telemetry projection (`storage-metering-status-summary`,
+     `normalize-storage-rpc-metering-wire`, `merge-full-node-statusz-contract`), bounded,
+     deterministic, zero secrets, CLJS `sorted-map`-safe.
+   - Safe `:shadow` default vs explicit `:enforce` toggle (`resolve-storage-metering-policy`,
+     `parse-storage-rpc-cli-flags`, `storage-rpc-cli-flags`).
+   - Shadow vs Enforce invariants on `reduce-storage-rpc-metering` (cumulative ECH counters,
+     idempotent dedupe, fail-closed `:storage-voucher-insufficient` + `:diagnose`).
+   - Fail-closed HTTP `/artifact/v1/blob` enforcement gate (`evaluate-http-artifact-enforcement`),
+     keeping peer replication and exempt public-web/bootstrap/health/public-app GET paths intact."
+  (:require [bitecho.core.infra :as infra]
+            [bitecho.status.core :as status-core]
+            [bitecho.transport.rpc :as rpc]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+;; =============================================================================
+;; 1. Pure /statusz Metering Telemetry Projection (Bounded, Deterministic, Safe)
+;; =============================================================================
+
+(def ^:private expected-summary-keys
+  #{:mode :enforce_enabled :total_requests :would_charge_count :charged_count
+    :rejected_unpaid_count :dedupe_hits :dedupe_entries
+    :voucher_auth_ok :voucher_auth_failed
+    :total_would_charge_ech :total_charged_ech :total_ech_metered})
+
+(deftest storage-metering-status-summary-prop-test
+  (testing "storage-metering-status-summary is bounded, deterministic, non-negative, and leaks zero secrets"
+    (let [gen-nonneg (gen/choose 0 50000)
+          res (tc/quick-check
+               50
+               (prop/for-all [mode (gen/elements [:shadow :enforce "shadow" "enforce" nil :unknown])
+                              charged gen-nonneg
+                              shadow-logged gen-nonneg
+                              idem gen-nonneg
+                              rejected gen-nonneg
+                              would-ech gen-nonneg
+                              charged-ech gen-nonneg
+                              v-ok gen-nonneg
+                              v-inv gen-nonneg
+                              v-rep gen-nonneg
+                              v-cap gen-nonneg
+                              n-seen (gen/choose 0 20)]
+                             (let [seen (set (for [i (range n-seen)] [:blob-put-chunk (str "s" i) (str "c" i)]))
+                                   st {:seen-keys seen
+                                       :seen-order (vec seen)
+                                       :diagnostics {:charged charged
+                                                     :shadow-logged shadow-logged
+                                                     :idempotent-hits idem
+                                                     :rejected-insufficient rejected
+                                                     :total-would-charge-ech would-ech
+                                                     :total-charged-ech charged-ech}}
+                                   v-st {:spent {"dac-secret" 99}
+                                         :seen-nullifiers-by-epoch {1 #{["dac-secret" "n1"]}}
+                                         :diagnostics {:charged v-ok
+                                                       :invalid-voucher v-inv
+                                                       :replayed v-rep
+                                                       :cap-exceeded v-cap}}
+                                   policy {:metering-mode mode}
+                                   s1 (rpc/storage-metering-status-summary st policy v-st)
+                                   s2 (rpc/storage-metering-status-summary st policy v-st)
+                                   expected-mode (if (or (= mode :enforce) (= mode "enforce")) "enforce" "shadow")]
+                               (and (= s1 s2)
+                                    (= expected-summary-keys (set (keys s1)))
+                                    (= expected-mode (:mode s1))
+                                    (= (= expected-mode "enforce") (:enforce_enabled s1))
+                                    (= (+ charged shadow-logged idem rejected) (:total_requests s1))
+                                    (= shadow-logged (:would_charge_count s1))
+                                    (= charged (:charged_count s1))
+                                    (= rejected (:rejected_unpaid_count s1))
+                                    (= idem (:dedupe_hits s1))
+                                    (= n-seen (:dedupe_entries s1))
+                                    (= v-ok (:voucher_auth_ok s1))
+                                    (= (+ v-inv v-rep v-cap) (:voucher_auth_failed s1))
+                                    (= (if (= expected-mode "enforce") charged-ech would-ech)
+                                       (:total_ech_metered s1))
+                                    (not (str/includes? (pr-str s1) "dac-secret"))))))]
+      (is (:pass? res) (pr-str res))))
+
+  (testing "CLJS sorted-map safety: string-keyed sorted-map inputs never throw CompareError"
+    (let [sm (sorted-map "a" 1 "b" 2)
+          s (rpc/storage-metering-status-summary sm sm sm)
+          w (status-core/normalize-storage-rpc-metering-wire sm)]
+      (is (= "shadow" (:mode s)))
+      (is (false? (:enforce_enabled s)))
+      (is (= 0 (:total_requests s)))
+      (is (= "shadow" (get w "mode")))
+      (is (= 0 (get w "total_requests"))))))
+
+;; =============================================================================
+;; 2. Policy Resolution & CLI Flag Parsing (Safe :shadow Default)
+;; =============================================================================
+
+(deftest storage-metering-policy-and-cli-flags-prop-test
+  (testing "resolve-storage-metering-policy defaults safely to :shadow when omitted, honors explicit :enforce, and fails closed on invalid modes (Axiom M1)"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [write-cost (gen/choose 0 50)
+                              read-cost (gen/choose 0 50)
+                              mode-arg (gen/elements [nil :shadow "shadow" :enforce "enforce"])
+                              enforce-flag? gen/boolean]
+                             (let [cfg (cond-> {:storage-metering-policy {:write-ech-per-kib write-cost
+                                                                          :read-ech-per-kib read-cost}}
+                                         (some? mode-arg) (assoc :storage-rpc-metering-mode mode-arg)
+                                         enforce-flag? (assoc :storage-rpc-enforce? true))
+                                   pol (rpc/resolve-storage-metering-policy cfg)
+                                   expected (if (or enforce-flag? (= mode-arg :enforce) (= mode-arg "enforce"))
+                                              :enforce
+                                              :shadow)]
+                               (and (= expected (:metering-mode pol))
+                                    (= write-cost (:write-ech-per-kib pol))
+                                    (= read-cost (:read-ech-per-kib pol))))))]
+      (is (:pass? res) (pr-str res)))
+
+    ;; Axiom M1: Invalid/typo explicit mode in config MUST throw ex-info instead of failing open to :shadow
+    (doseq [bad-cfg [{:storage-rpc-metering-mode :enforse}
+                     {:storage-rpc-metering-mode "enforse"}
+                     {:storage-rpc-metering-mode :bogus}
+                     {:storage-metering-policy {:metering-mode "enforse"}}]]
+      (let [thrown (try
+                     (rpc/resolve-storage-metering-policy bad-cfg)
+                     nil
+                     (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                       (ex-data e)))]
+        (is (= :invalid-storage-rpc-metering-mode (:error thrown))
+            (str "Expected fail-closed ex-info for " (pr-str bad-cfg))))))
+
+  (testing "parse-storage-rpc-cli-flags handles --storage-rpc-enforce and --storage-rpc-metering-mode with last-flag-wins precedence (L1) and fails closed on typos (M1)"
+    (is (= {} (rpc/parse-storage-rpc-cli-flags ["infra-node" "cfg.edn"])))
+    (is (= {:storage-rpc-enforce? true :storage-rpc-metering-mode :enforce}
+           (rpc/parse-storage-rpc-cli-flags ["infra-node" "cfg.edn" "--storage-rpc-enforce"])))
+    (is (= {:storage-rpc-enforce? true :storage-rpc-metering-mode :enforce}
+           (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode" "enforce"])))
+    (is (= {:storage-rpc-enforce? true :storage-rpc-metering-mode :enforce}
+           (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode=enforce"])))
+    (is (= {:storage-rpc-enforce? false :storage-rpc-metering-mode :shadow}
+           (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode" "shadow"])))
+    ;; L1: last-flag-wins ordering
+    (is (= {:storage-rpc-enforce? false :storage-rpc-metering-mode :shadow}
+           (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-enforce" "--storage-rpc-metering-mode" "shadow"])))
+    (is (= {:storage-rpc-enforce? false :storage-rpc-metering-mode :shadow}
+           (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-enforce" "--storage-rpc-metering-mode=shadow"])))
+    (is (= {:storage-rpc-enforce? true :storage-rpc-metering-mode :enforce}
+           (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode" "shadow" "--storage-rpc-enforce"])))
+    (is (= {:storage-rpc-enforce? true :storage-rpc-metering-mode :enforce}
+           (rpc/parse-storage-rpc-cli-flags ["run" "cfg.edn" "--storage-rpc-metering-mode=shadow" "--storage-rpc-enforce"])))
+    ;; Axiom M1: typo/unknown or missing --storage-rpc-metering-mode value fails closed with ex-info
+    (doseq [bad-argv [["run" "cfg.edn" "--storage-rpc-metering-mode" "enforse"]
+                      ["run" "cfg.edn" "--storage-rpc-metering-mode=enforse"]
+                      ["run" "cfg.edn" "--storage-rpc-metering-mode" "unknown"]
+                      ["run" "cfg.edn" "--storage-rpc-metering-mode"]]]
+      (let [thrown (try
+                     (rpc/parse-storage-rpc-cli-flags bad-argv)
+                     nil
+                     (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+                       (ex-data e)))]
+        (is (= :invalid-storage-rpc-metering-mode (:error thrown))
+            (str "Expected fail-closed ex-info for argv " (pr-str bad-argv)))))
+    (is (contains? rpc/storage-rpc-cli-flags "--storage-rpc-enforce"))
+    (is (contains? rpc/storage-rpc-cli-flags "--storage-rpc-metering-mode"))))
+
+;; =============================================================================
+;; 3. Shadow vs Enforce Metering Reducer + Cumulative ECH Invariants
+;; =============================================================================
+
+(deftest shadow-vs-enforce-metering-invariants-prop-test
+  (testing "unpaid requests allowed+counted in :shadow, rejected fail-closed in :enforce; paid succeeds & dedupes in both"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [bytes-count (gen/choose 1 65536)
+                              rate (gen/choose 1 10)]
+                             (let [cid (apply str (repeat 64 "a"))
+                                   cost (rpc/compute-storage-rpc-cost :blob-put-chunk bytes-count {:write-ech-per-kib rate})
+                                   unpaid-ev {:op :blob-put-chunk :sender "alice" :cid cid :bytes-count bytes-count :voucher-balance 0}
+                                   paid-ev (assoc unpaid-ev :voucher-balance cost)
+                                   shadow-pol {:metering-mode :shadow :write-ech-per-kib rate}
+                                   enforce-pol {:metering-mode :enforce :write-ech-per-kib rate}
+                       ;; Shadow mode: unpaid allowed + counted + deduped on retry
+                                   [s1 sr1] (rpc/reduce-storage-rpc-metering (rpc/init-storage-metering-state) unpaid-ev shadow-pol)
+                                   [s2 sr2] (rpc/reduce-storage-rpc-metering s1 unpaid-ev shadow-pol)
+                                   ssum (rpc/storage-metering-status-summary s2 shadow-pol)
+                       ;; Enforce mode: unpaid rejected fail-closed + counted :diagnose
+                                   [e1 er1] (rpc/reduce-storage-rpc-metering (rpc/init-storage-metering-state) unpaid-ev enforce-pol)
+                       ;; Enforce mode: paid succeeds + retry dedupes
+                                   [e2 er2] (rpc/reduce-storage-rpc-metering e1 paid-ev enforce-pol)
+                                   [e3 er3] (rpc/reduce-storage-rpc-metering e2 unpaid-ev enforce-pol)
+                                   esum (rpc/storage-metering-status-summary e3 enforce-pol)]
+                               (and (true? (:ok? sr1))
+                                    (true? (:ok? sr2))
+                                    (true? (:idempotent-hit? sr2))
+                                    (= 1 (:would_charge_count ssum))
+                                    (= 1 (:dedupe_hits ssum))
+                                    (= cost (:total_ech_metered ssum))
+                                    (false? (:ok? er1))
+                                    (= :storage-voucher-insufficient (:error er1))
+                                    (= :diagnose (get-in er1 [:diagnose :effect]))
+                                    (true? (:ok? er2))
+                                    (= cost (:charged-ech er2))
+                                    (true? (:ok? er3))
+                                    (true? (:idempotent-hit? er3))
+                                    (= 1 (:rejected_unpaid_count esum))
+                                    (= 1 (:charged_count esum))
+                                    (= 1 (:dedupe_hits esum))
+                                    (= cost (:total_ech_metered esum))))))]
+      (is (:pass? res) (pr-str res)))))
+
+;; =============================================================================
+;; 4. HTTP /artifact/v1/blob Enforcement Gate (Exempt Paths Preserved)
+;; =============================================================================
+
+(deftest http-artifact-enforcement-gate-prop-test
+  (testing "shadow mode admits all; enforce mode rejects client POST & private GET with 402 + :diagnose, keeping replication & public paths intact"
+    (let [pub-cid (apply str (repeat 64 "1"))
+          priv-cid (apply str (repeat 64 "2"))]
+      ;; Shadow mode admits POST and private GET
+      (is (true? (:admitted? (infra/evaluate-http-artifact-enforcement
+                              {:method :POST :path "/artifact/v1/blob" :metering-mode :shadow}))))
+      (is (true? (:admitted? (infra/evaluate-http-artifact-enforcement
+                              {:method :GET :path (str "/artifact/v1/blob/" priv-cid) :metering-mode :shadow}))))
+
+      ;; Enforce mode admits peer replication POST ONLY when peer HMAC is verified (H1)
+      (is (true? (:admitted? (infra/evaluate-http-artifact-enforcement
+                              {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce
+                               :replicated? true :peer-auth-verified? true}))))
+
+      ;; H1: Spoofed :replicated? true without :peer-auth-verified? true fails closed with 402 on POST
+      (let [r (infra/evaluate-http-artifact-enforcement
+               {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce
+                :replicated? true :peer-auth-verified? false})]
+        (is (false? (:admitted? r)))
+        (is (= 402 (:status r)))
+        (is (= :storage-rpc-enforcement-required (:error r)))
+        (is (= :diagnose (get-in r [:diagnose :effect]))))
+
+      ;; H1: Spoofed :replicated? true on GET/HEAD NEVER bypasses :enforce private blob check
+      (doseq [m [:GET :HEAD]]
+        (let [r (infra/evaluate-http-artifact-enforcement
+                 {:method m
+                  :path (str "/artifact/v1/blob/" priv-cid)
+                  :metering-mode :enforce
+                  :replicated? true
+                  :peer-auth-verified? false
+                  :public-blob-cids #{pub-cid}})]
+          (is (false? (:admitted? r)))
+          (is (= 402 (:status r)))
+          (is (= :blob-not-in-public-allowlist (:error r)))
+          (is (= :diagnose (get-in r [:diagnose :effect])))))
+
+      ;; Enforce mode rejects client POST fail-closed with 402 + :diagnose
+      (let [r (infra/evaluate-http-artifact-enforcement
+               {:method :POST :path "/artifact/v1/blob" :metering-mode :enforce :replicated? false})]
+        (is (false? (:admitted? r)))
+        (is (= 402 (:status r)))
+        (is (= :storage-rpc-enforcement-required (:error r)))
+        (is (= :diagnose (get-in r [:diagnose :effect]))))
+
+      ;; Enforce mode rejects private GET /artifact/v1/blob/<cid> fail-closed with 402 + :diagnose
+      (let [r (infra/evaluate-http-artifact-enforcement
+               {:method :GET
+                :path (str "/artifact/v1/blob/" priv-cid)
+                :metering-mode :enforce
+                :public-blob-cids #{pub-cid}})]
+        (is (false? (:admitted? r)))
+        (is (= 402 (:status r)))
+        (is (= :blob-not-in-public-allowlist (:error r)))
+        (is (= :diagnose (get-in r [:diagnose :effect]))))
+
+      ;; Enforce mode allows allowlisted public CID and exempt static public-web/bootstrap/health paths
+      (doseq [p [(str "/artifact/v1/blob/" pub-cid)
+                 "/" "/app/index.html" "/dist/install.sh"
+                 "/healthz" "/statusz" "/bootstrap.txt" "/skill"]]
+        (is (true? (:admitted? (infra/evaluate-http-artifact-enforcement
+                                {:method :GET
+                                 :path p
+                                 :metering-mode :enforce
+                                 :public-blob-cids #{pub-cid}})))
+            (str "Expected exempt/allowlisted GET to be admitted: " p))))))
+
+;; =============================================================================
+;; 5. Full-Node /statusz Contract Merge (Keyword + String Keys)
+;; =============================================================================
+
+(deftest statusz-contract-merges-storage-rpc-metering-test
+  (testing "merge-full-node-statusz-contract surfaces storage_rpc_metering in both keyword and string key modes"
+    (let [summary (rpc/storage-metering-status-summary
+                   (-> (rpc/init-storage-metering-state)
+                       (assoc-in [:diagnostics :shadow-logged] 7)
+                       (assoc-in [:diagnostics :total-would-charge-ech] 42))
+                   {:metering-mode :shadow})
+          kw-out (status-core/merge-full-node-statusz-contract
+                  {:node_id "ns3" :role "validator"}
+                  {:storage-rpc-metering summary})
+          str-out (status-core/merge-full-node-statusz-contract
+                   {"node_id" "ns3" "role" "validator"}
+                   {:storage-rpc-metering summary})]
+      (is (= "shadow" (get-in kw-out [:storage_rpc_metering "mode"])))
+      (is (= 7 (get-in kw-out [:storage_rpc_metering "would_charge_count"])))
+      (is (= 42 (get-in kw-out [:storage_rpc_metering "total_ech_metered"])))
+      (is (= "shadow" (get-in str-out ["storage_rpc_metering" "mode"])))
+      (is (= 7 (get-in str-out ["storage_rpc_metering" "would_charge_count"])))
+      (is (= 42 (get-in str-out ["storage_rpc_metering" "total_ech_metered"]))))))

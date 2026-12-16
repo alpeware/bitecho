@@ -8,6 +8,8 @@
             [bitecho.bip-unified-storage-rpc-phase2-pr2-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr3-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr3b-test]
+            [bitecho.bip-unified-storage-rpc-phase2-pr4-jvm-test]
+            [bitecho.bip-unified-storage-rpc-phase2-pr4-test]
             [bitecho.bip016-shaped-sim-test]
             [bitecho.bip026-cli-hardening-test]
             [bitecho.bip026-gate-test]

@@ -938,7 +938,142 @@
    :diagnostics {:charged 0
                  :shadow-logged 0
                  :idempotent-hits 0
-                 :rejected-insufficient 0}})
+                 :rejected-insufficient 0
+                 :total-would-charge-ech 0
+                 :total-charged-ech 0}})
+
+(defn- safe-map-get
+  "CLJS `sorted-map`-safe map lookup (avoids CompareError on string-keyed sorted-maps)."
+  [m k]
+  (when (map? m)
+    (try
+      (get m k)
+      (catch #?(:clj Exception :cljs :default) _
+        nil))))
+
+(defn normalize-storage-metering-mode
+  "Normalizes `:metering-mode` / `:storage-rpc-metering-mode` to `:shadow` (safe default
+   when omitted/`nil`) or `:enforce`. Fails closed (throws `ex-info` with
+   `:error :invalid-storage-rpc-metering-mode`) on any unrecognized explicit value (Axiom M1)."
+  [mode]
+  (cond
+    (nil? mode) :shadow
+    (or (= mode :shadow) (= mode "shadow")) :shadow
+    (or (= mode :enforce) (= mode "enforce")) :enforce
+    :else (throw (ex-info (str "Invalid storage RPC metering mode: " (pr-str mode)
+                               " (expected :shadow or :enforce)")
+                          {:error :invalid-storage-rpc-metering-mode
+                           :mode mode}))))
+
+(defn resolve-storage-metering-policy
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4: Pure policy resolver merging
+   `:storage-metering-policy`, `:storage-rpc-metering-mode`, and `:storage-rpc-enforce?`.
+   Defaults safely to `{:metering-mode :shadow}` when omitted, and fails closed
+   (`ex-info`) if an explicit `:storage-rpc-metering-mode` or `:metering-mode` is invalid."
+  [config]
+  (let [cfg (when (map? config) config)
+        base (let [p (safe-map-get cfg :storage-metering-policy)]
+               (if (map? p) p {}))
+        base-mode (safe-map-get base :metering-mode)
+        cfg-mode (safe-map-get cfg :storage-rpc-metering-mode)
+        _ (when (some? base-mode) (normalize-storage-metering-mode base-mode))
+        _ (when (some? cfg-mode) (normalize-storage-metering-mode cfg-mode))
+        explicit-mode (or (when (true? (safe-map-get cfg :storage-rpc-enforce?)) :enforce)
+                          cfg-mode
+                          base-mode)
+        mode (normalize-storage-metering-mode explicit-mode)]
+    (assoc base :metering-mode mode)))
+
+(def storage-rpc-cli-flags
+  "Canonical CLI flags for BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4 enforcement gate."
+  #{"--storage-rpc-enforce" "--storage-rpc-metering-mode"})
+
+(defn parse-storage-rpc-cli-flags
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4: Pure portable CLI flag parser extracting
+   `--storage-rpc-enforce` and `--storage-rpc-metering-mode <shadow|enforce>` from `argv`
+   with last-flag-wins precedence (sequential scan).
+   Returns `{}` when omitted so default config safely preserves `:shadow` mode.
+   Fails closed (`ex-info`) on missing or invalid `--storage-rpc-metering-mode` values (Axiom M1)."
+  [argv]
+  (let [v (vec (or argv []))
+        n (count v)]
+    (loop [i 0
+           result {}]
+      (if (>= i n)
+        result
+        (let [arg (str (nth v i))]
+          (cond
+            (= arg "--storage-rpc-enforce")
+            (recur (inc i)
+                   {:storage-rpc-enforce? true
+                    :storage-rpc-metering-mode :enforce})
+
+            (= arg "--storage-rpc-metering-mode")
+            (if (>= (inc i) n)
+              (throw (ex-info "Missing value for --storage-rpc-metering-mode (expected shadow or enforce)"
+                              {:error :invalid-storage-rpc-metering-mode
+                               :flag "--storage-rpc-metering-mode"}))
+              (let [raw (str/lower-case (str/trim (str (nth v (inc i)))))
+                    m (normalize-storage-metering-mode raw)]
+                (recur (+ i 2)
+                       {:storage-rpc-enforce? (= m :enforce)
+                        :storage-rpc-metering-mode m})))
+
+            (str/starts-with? arg "--storage-rpc-metering-mode=")
+            (let [raw (str/lower-case (str/trim (subs arg (count "--storage-rpc-metering-mode="))))
+                  m (normalize-storage-metering-mode raw)]
+              (recur (inc i)
+                     {:storage-rpc-enforce? (= m :enforce)
+                      :storage-rpc-metering-mode m}))
+
+            :else
+            (recur (inc i) result)))))))
+
+(defn storage-metering-status-summary
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4: Pure, bounded, CLJS `sorted-map`-safe projection
+   of storage RPC metering state (and optional voucher ledger state) for `/statusz`
+   telemetry export (Node + JVM parity). Emits zero voucher/signature/secret fields."
+  ([meter-state]
+   (storage-metering-status-summary meter-state nil nil))
+  ([meter-state policy]
+   (storage-metering-status-summary meter-state policy nil))
+  ([meter-state policy voucher-ledger-state]
+   (let [st (when (map? meter-state) meter-state)
+         diag (when (map? st) (safe-map-get st :diagnostics))
+         vdiag (when (map? voucher-ledger-state) (safe-map-get voucher-ledger-state :diagnostics))
+         raw-mode (when (map? policy)
+                    (or (when (true? (safe-map-get policy :storage-rpc-enforce?)) :enforce)
+                        (safe-map-get policy :metering-mode)
+                        (safe-map-get policy :storage-rpc-metering-mode)))
+         mode (if (or (= raw-mode :enforce) (= raw-mode "enforce")) :enforce :shadow)
+         nn (fn [v] (long (max 0 (long (if (number? v) v 0)))))
+         charged (nn (safe-map-get diag :charged))
+         shadow-logged (nn (safe-map-get diag :shadow-logged))
+         idempotent-hits (nn (safe-map-get diag :idempotent-hits))
+         rejected-unpaid (nn (safe-map-get diag :rejected-insufficient))
+         total-requests (+ charged shadow-logged idempotent-hits rejected-unpaid)
+         dedupe-entries (long (if-let [sk (safe-map-get st :seen-keys)]
+                                (if (counted? sk) (count sk) 0)
+                                0))
+         voucher-ok (nn (safe-map-get vdiag :charged))
+         voucher-failed (+ (nn (safe-map-get vdiag :invalid-voucher))
+                           (nn (safe-map-get vdiag :replayed))
+                           (nn (safe-map-get vdiag :cap-exceeded)))
+         total-would-charge-ech (nn (safe-map-get diag :total-would-charge-ech))
+         total-charged-ech (nn (safe-map-get diag :total-charged-ech))]
+     {:mode (name mode)
+      :enforce_enabled (= mode :enforce)
+      :total_requests total-requests
+      :would_charge_count shadow-logged
+      :charged_count charged
+      :rejected_unpaid_count rejected-unpaid
+      :dedupe_hits idempotent-hits
+      :dedupe_entries dedupe-entries
+      :voucher_auth_ok voucher-ok
+      :voucher_auth_failed voucher-failed
+      :total_would_charge_ech total-would-charge-ech
+      :total_charged_ech total-charged-ech
+      :total_ech_metered (if (= mode :enforce) total-charged-ech total-would-charge-ech)})))
 
 (defn- sender-prefix
   [sender]
@@ -1008,7 +1143,8 @@
                   :idempotent-hit? false}
             st' (if commit?
                   (-> (record-dedupe-key st dedupe-key max-entries)
-                      (update-in [:diagnostics :shadow-logged] (fnil inc 0)))
+                      (update-in [:diagnostics :shadow-logged] (fnil inc 0))
+                      (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost))
                   st)]
         [st' {:ok? true
               :mode :shadow
@@ -1029,7 +1165,9 @@
                            :balance-ech bal})]
           [(if commit?
              (-> (record-dedupe-key st dedupe-key max-entries)
-                 (update-in [:diagnostics :charged] (fnil inc 0)))
+                 (update-in [:diagnostics :charged] (fnil inc 0))
+                 (update-in [:diagnostics :total-charged-ech] (fnil + 0) raw-cost)
+                 (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost))
              st)
            {:ok? true
             :mode :enforce
@@ -1093,7 +1231,8 @@
                   (let [hres (invoke-rpc-handler handler (:payload req) auth-ctx)]
                     (if (:ok? hres)
                       (make-rpc-res (:req-id req) true (:data hres) nil)
-                      (make-rpc-res (:req-id req) false (or (:data hres) {}) (or (:error hres) :rpc-handler-failed)))))))))))))
+                      (cond-> (make-rpc-res (:req-id req) false (or (:data hres) {}) (or (:error hres) :rpc-handler-failed))
+                        (:diagnose hres) (assoc :diagnose (:diagnose hres))))))))))))))
 
 (defn- normalize-rpc-ctx-handlers
   "Ensures `ctx` has a `:handlers` map, supporting shorthand `:chain-state-fn`,
@@ -1145,7 +1284,7 @@
              async-mode? (boolean (or async? (:async? inner)))
              status (cond
                       (:ok? rpc-res) 200
-                      (= :voucher-required (:error rpc-res)) 402
+                      (contains? #{:voucher-required :storage-voucher-insufficient} (:error rpc-res)) 402
                       (= :rpc-unverified-sender (:error rpc-res)) 403
                       (= :not-found (:error rpc-res)) 404
                       :else 400)]

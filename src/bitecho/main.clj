@@ -15,6 +15,7 @@
             [bitecho.shell.smtp :as smtp-shell]
             [bitecho.shell.updater :as updater]
             [bitecho.shell.upnp :as upnp]
+            [bitecho.transport.rpc :as transport-rpc]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -43,7 +44,7 @@
   (println "Bitecho Node CLI")
   (println "Usage:")
   (println "  bitecho run <config.edn>")
-  (println "  bitecho infra-node <config.edn>")
+  (println "  bitecho infra-node <config.edn> [--storage-rpc-enforce] [--storage-rpc-metering-mode shadow|enforce]")
   (println "  bitecho migrate-infra <config.edn>")
   (println "  bitecho print-fingerprint <config.edn>")
   (println "  bitecho list-mail <config.edn>")
@@ -506,26 +507,36 @@
 
 (defn- cmd-infra-node
   "Runs a unified Bitecho edge/infra node stack given a config EDN file."
-  [config-file]
-  (let [f (io/file config-file)]
-    (when-not (.exists f)
-      (binding [*out* *err*]
-        (println (str "Error: config file not found: " config-file)))
-      (System/exit 1))
-    (let [cfg (edn/read-string (slurp f))
-          stack (start-infra-node! cfg)]
-      (println (format "Bitecho infra-node started: id=%s pubkey=%s dns=:%s https=:%s"
-                       (name (:node-id stack))
-                       (:pubkey stack)
-                       (str (or (get-in stack [:dns :udp-port]) "off"))
-                       (str (or (get-in stack [:http :https-port]) "off"))))
-      (.addShutdownHook (Runtime/getRuntime)
-                        (Thread. ^Runnable (fn []
-                                             (println "Shutting down Bitecho infra-node...")
-                                             ((:stop! stack)))))
-      (let [lock (Object.)]
-        (locking lock
-          (.wait lock))))))
+  ([config-file]
+   (cmd-infra-node config-file nil))
+  ([config-file extra-args]
+   (let [f (io/file config-file)]
+     (when-not (.exists f)
+       (binding [*out* *err*]
+         (println (str "Error: config file not found: " config-file)))
+       (System/exit 1))
+     (let [cfg (try
+                 (let [merged (merge (edn/read-string (slurp f))
+                                     (transport-rpc/parse-storage-rpc-cli-flags extra-args))]
+                   (transport-rpc/resolve-storage-metering-policy merged)
+                   merged)
+                 (catch clojure.lang.ExceptionInfo e
+                   (binding [*out* *err*]
+                     (println (str "Error: " (.getMessage e))))
+                   (System/exit 1)))
+           stack (start-infra-node! cfg)]
+       (println (format "Bitecho infra-node started: id=%s pubkey=%s dns=:%s https=:%s"
+                        (name (:node-id stack))
+                        (:pubkey stack)
+                        (str (or (get-in stack [:dns :udp-port]) "off"))
+                        (str (or (get-in stack [:http :https-port]) "off"))))
+       (.addShutdownHook (Runtime/getRuntime)
+                         (Thread. ^Runnable (fn []
+                                              (println "Shutting down Bitecho infra-node...")
+                                              ((:stop! stack)))))
+       (let [lock (Object.)]
+         (locking lock
+           (.wait lock)))))))
 
 (defn- load-edn-config-or-exit
   [config-file]
@@ -618,7 +629,7 @@
 
       "infra-node"
       (if (first rest-args)
-        (cmd-infra-node (first rest-args))
+        (cmd-infra-node (first rest-args) (rest rest-args))
         (do (print-usage) (System/exit 1)))
 
       "migrate-infra"

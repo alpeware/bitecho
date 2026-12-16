@@ -778,6 +778,62 @@
                    :reason :not-in-public-web-allowlist
                    :clean-path clean}}))))
 
+(defn evaluate-http-artifact-enforcement
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4: Pure fail-closed enforcement gate for raw HTTP
+   `/artifact/v1/blob` endpoints when storage RPC metering enforcement is enabled.
+   - In `:shadow` mode (default), permits legacy HTTP requests so rolling binaries with
+     default config preserves shadow mode until explicit operator GO.
+   - Peer-to-peer replication (`POST` only) is exempt ONLY when BOTH `:replicated? true`
+     AND `:peer-auth-verified? true` (cryptographically verified via `X-Bitecho-Artifact-Auth`
+     HMAC). Raw unverified `X-Bitecho-Artifact-Replicated: true` headers are NEVER trusted.
+   - In `:enforce` mode:
+     * `POST /artifact/v1/blob` (unverified / client write) fails closed with HTTP 402
+       + `:storage-rpc-enforcement-required` + counted `:diagnose`.
+     * `GET`/`HEAD /artifact/v1/blob/<cid>` delegates to `public-web-http-read-allowed?`,
+       rejecting non-allowlisted private CIDs fail-closed with HTTP 402 + counted `:diagnose`
+       while keeping static public-web/bootstrap/health/public-app/allowlisted CIDs served."
+  [{:keys [method path metering-mode replicated? peer-auth-verified? public-blob-cids allow-unauthenticated-blob-get?]}]
+  (let [mode (if (or (= metering-mode :enforce) (= metering-mode "enforce")) :enforce :shadow)
+        m-str (str/upper-case (if (keyword? method) (name method) (str (or method ""))))]
+    (cond
+      (not= mode :enforce)
+      {:admitted? true :mode :shadow}
+
+      (and (= m-str "POST") (true? replicated?) (true? peer-auth-verified?))
+      {:admitted? true :mode :enforce :exempt :replicated}
+
+      (= m-str "POST")
+      {:admitted? false
+       :mode :enforce
+       :status 402
+       :error :storage-rpc-enforcement-required
+       :diagnose {:effect :diagnose
+                  :type :diagnose
+                  :reason :storage-rpc-enforcement-required
+                  :method m-str
+                  :path (str path)}}
+
+      (contains? #{"GET" "HEAD"} m-str)
+      (let [res (public-web-http-read-allowed?
+                 path
+                 {:public-blob-cids public-blob-cids
+                  :allow-unauthenticated-blob-get? (boolean allow-unauthenticated-blob-get?)})]
+        (if (:allowed? res)
+          {:admitted? true :mode :enforce :kind (:kind res)}
+          {:admitted? false
+           :mode :enforce
+           :status 402
+           :error (or (:reason res) :blob-not-in-public-allowlist)
+           :diagnose (or (:diagnose res)
+                         {:effect :diagnose
+                          :type :diagnose
+                          :reason :blob-not-in-public-allowlist
+                          :method m-str
+                          :path (str path)})}))
+
+      :else
+      {:admitted? true :mode :enforce})))
+
 (defn parse-query-params
   "Parses URL query string into lowercase key -> decoded value map."
   [raw-query]

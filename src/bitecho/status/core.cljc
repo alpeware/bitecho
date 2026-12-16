@@ -1162,6 +1162,31 @@
         (seq missing)
         (assoc "missing_sources" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) missing))))))
 
+(defn normalize-storage-rpc-metering-wire
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4: Normalizes a `storage-metering-status-summary`
+   map into canonical bounded snake_case wire format for Full Node `/statusz` (Node + JVM).
+   CLJS `sorted-map`-safe via `safe-map-get`."
+  [m]
+  (when (map? m)
+    (let [raw-mode (or (safe-map-get m :mode) (safe-map-get m "mode"))
+          mode-str (if (or (= raw-mode :enforce) (= raw-mode "enforce")) "enforce" "shadow")
+          nn (fn [k1 k2]
+               (let [v (or (safe-map-get m k1) (safe-map-get m k2))]
+                 (max 0 (long (if (number? v) v 0)))))]
+      {"mode" mode-str
+       "enforce_enabled" (= mode-str "enforce")
+       "total_requests" (nn :total_requests "total_requests")
+       "would_charge_count" (nn :would_charge_count "would_charge_count")
+       "charged_count" (nn :charged_count "charged_count")
+       "rejected_unpaid_count" (nn :rejected_unpaid_count "rejected_unpaid_count")
+       "dedupe_hits" (nn :dedupe_hits "dedupe_hits")
+       "dedupe_entries" (nn :dedupe_entries "dedupe_entries")
+       "voucher_auth_ok" (nn :voucher_auth_ok "voucher_auth_ok")
+       "voucher_auth_failed" (nn :voucher_auth_failed "voucher_auth_failed")
+       "total_would_charge_ech" (nn :total_would_charge_ech "total_would_charge_ech")
+       "total_charged_ech" (nn :total_charged_ech "total_charged_ech")
+       "total_ech_metered" (nn :total_ech_metered "total_ech_metered")})))
+
 (defn merge-full-node-statusz-contract
   "Merges canonical Stage B observability keys (`schema_version`, `security_flags`,
    `instance_lock`, normalized `diagnostics`, BIP-027 `:os`, off-heap `memory` detail,
@@ -1255,7 +1280,11 @@
         defense-wire (normalize-defense-summary-wire
                       (or (safe-map-get rctx :defense)
                           (safe-map-get base :defense)
-                          (safe-map-get base "defense")))]
+                          (safe-map-get base "defense")))
+        metering-wire (normalize-storage-rpc-metering-wire
+                       (or (safe-map-get rctx :storage-rpc-metering)
+                           (safe-map-get base :storage_rpc_metering)
+                           (safe-map-get base "storage_rpc_metering")))]
     (if kw-keys?
       (cond-> (assoc base
                      :schema_version status-schema-version
@@ -1267,7 +1296,8 @@
         (some? enriched-mem) (assoc :memory enriched-mem)
         (some? os-wire) (assoc :os os-wire)
         (some? off-heap-wire) (assoc :off_heap_attribution off-heap-wire)
-        (some? defense-wire) (assoc :defense defense-wire))
+        (some? defense-wire) (assoc :defense defense-wire)
+        (some? metering-wire) (assoc :storage_rpc_metering metering-wire))
       (cond-> (assoc base
                      "schema_version" status-schema-version
                      "security_flags" sec-flags-norm
@@ -1278,4 +1308,5 @@
         (some? enriched-mem) (assoc "memory" enriched-mem)
         (some? os-wire) (assoc "os" os-wire)
         (some? off-heap-wire) (assoc "off_heap_attribution" off-heap-wire)
-        (some? defense-wire) (assoc "defense" defense-wire)))))
+        (some? defense-wire) (assoc "defense" defense-wire)
+        (some? metering-wire) (assoc "storage_rpc_metering" metering-wire)))))
