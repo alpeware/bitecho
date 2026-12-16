@@ -721,7 +721,7 @@
 
 (defn verify-subnet-anchor
   "Non-circular parent-side verification of a child subnet's anchor `Blob` + `Pointer`:
-   1. Verifies `blob` CID integrity (`compute-cid == :blob/cid == :pointer/target`).
+   1. Verifies `blob` CID integrity (`compute-cid == (:blob/cid or :cid) == :pointer/target`).
    2. Verifies `pointer` signature, path `\"anchor/<child-subnet-id>\"`, and proof (`:anchor` or `:quorum`) against `parent-ctx`.
    3. Decodes `blob` and verifies `:child-epoch` freshness (`> prev-child-epoch` from parent's stored latest anchor)
       and `:prev-anchor-cid` hash-chain continuity."
@@ -729,7 +729,7 @@
    (verify-subnet-anchor pointer blob parent-ctx nil))
   ([pointer blob parent-ctx prev-anchor-entry]
    (let [target (normalize-hex (:pointer/target pointer))
-         blob-cid (when (map? blob) (normalize-hex (:blob/cid blob)))
+         blob-cid (when (map? blob) (normalize-hex (or (:blob/cid blob) (:cid blob))))
          blob-bs (when (map? blob) (or (:bytes blob) (:blob/bytes blob)))]
      (cond
        (or (nil? target) (nil? blob-cid) (not (bytes? blob-bs))

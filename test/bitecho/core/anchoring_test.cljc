@@ -530,3 +530,145 @@
                                                      {"cmd" "p2p-answer" "session_id" sid "candidates" [gateway-cand]}
                                                      (:private kp-remote))]
         (is (nil? (:p2p-dial ans-res-empty)) "exec-p2p-answer returns nil p2p-dial when raw remote candidates are empty")))))
+
+;; -----------------------------------------------------------------------------
+;; 7. FOLLOWUP-MATRIX-V3-15-VERIFY-BLOB-CID: :blob/cid / :cid Fallback & Fail-Closed
+;; -----------------------------------------------------------------------------
+
+(defn- flip-first-hex-char
+  [hex-str]
+  (let [c (subs hex-str 0 1)]
+    (str (if (= c "0") "1" "0") (subs hex-str 1))))
+
+(defn- make-anchor-fixture
+  [kp-parent pub-parent child-sid child-epoch anchor-seq]
+  (let [parent-sid "global"
+        parent-policy {:subnet/id parent-sid
+                       :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{pub-parent}}
+                       :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
+                       :subnet/path-acl [{:pattern "anchor/*" :principal {:type :allowlist :signers #{pub-parent}}}]
+                       :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
+        child-policy {:subnet/id child-sid
+                      :subnet/parent-id parent-sid
+                      :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{pub-parent}}
+                      :subnet/economy {:economy/mode :none :economy/burn-floor 0 :economy/settlement-take-bps 0}
+                      :subnet/path-acl [{:pattern "head/*" :principal {:type :allowlist :signers #{pub-parent}}}]
+                      :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}
+        parent-inst (:instance (subnet/init-subnet-instance parent-policy))
+        child-inst (:instance (subnet/init-subnet-instance child-policy))
+        parent-ctx (subnet/pointer-verify-ctx parent-inst pub-parent 1000)
+        anc (subnet/build-subnet-anchor child-inst {:authority-privkey (:private kp-parent)
+                                                    :authority-pubkey pub-parent
+                                                    :parent-subnet parent-sid
+                                                    :child-epoch child-epoch
+                                                    :anchor-seq anchor-seq
+                                                    :now-ms 1000})]
+    {:parent-ctx parent-ctx
+     :anchor anc}))
+
+(defspec ^{:doc "FOLLOWUP-MATRIX-V3-15: verify-subnet-anchor accepts {:blob/cid :blob/bytes}, {:cid :bytes}, and mixed key shapes when sha256(bytes)==cid==target, and fails closed on missing, mismatched, or tampered blob CID/bytes."}
+  prop-verify-subnet-anchor-blob-cid-shapes
+  25
+  (let [kp-parent (crypto/generate-keypair)
+        pub-parent (basalt/bytes->hex (:public kp-parent))]
+    (for-all [child-suffix (gen/not-empty gen/string-alphanumeric)
+              child-epoch (gen/choose 1 1000)
+              anchor-seq (gen/choose 1 1000)
+              cid-shape (gen/elements [:blob/cid :cid :both])
+              bytes-shape (gen/elements [:blob/bytes :bytes :both])
+              upper-cid? gen/boolean]
+             (let [child-sid (str "sub/" child-suffix)
+                   {:keys [parent-ctx anchor]} (make-anchor-fixture kp-parent pub-parent child-sid child-epoch anchor-seq)
+                   ptr (:pointer anchor)
+                   orig-blob (:blob anchor)
+                   cid (:blob/cid orig-blob)
+                   cid-val (if upper-cid? (str/upper-case cid) cid)
+                   bs (:blob/bytes orig-blob)
+                   shaped-blob (cond-> {}
+                                 (or (= cid-shape :blob/cid) (= cid-shape :both)) (assoc :blob/cid cid-val)
+                                 (or (= cid-shape :cid) (= cid-shape :both)) (assoc :cid cid-val)
+                                 (or (= bytes-shape :blob/bytes) (= bytes-shape :both)) (assoc :blob/bytes bs)
+                                 (or (= bytes-shape :bytes) (= bytes-shape :both)) (assoc :bytes bs))
+                   ok-res (subnet/verify-subnet-anchor ptr shaped-blob parent-ctx nil)
+                   missing-cid-res (subnet/verify-subnet-anchor ptr (dissoc shaped-blob :blob/cid :cid) parent-ctx nil)
+                   bad-cid (flip-first-hex-char cid)
+                   bad-cid-blob (cond-> shaped-blob
+                                  (contains? shaped-blob :blob/cid) (assoc :blob/cid bad-cid)
+                                  (contains? shaped-blob :cid) (assoc :cid bad-cid))
+                   bad-cid-res (subnet/verify-subnet-anchor ptr bad-cid-blob parent-ctx nil)
+                   tampered-bs (fressian/utf8->bytes (str "tampered-" child-suffix "-" child-epoch))
+                   tampered-blob (cond-> shaped-blob
+                                   (contains? shaped-blob :blob/bytes) (assoc :blob/bytes tampered-bs)
+                                   (contains? shaped-blob :bytes) (assoc :bytes tampered-bs))
+                   tampered-res (subnet/verify-subnet-anchor ptr tampered-blob parent-ctx nil)]
+               (and (true? (:ok? ok-res))
+                    (= child-sid (:child-subnet ok-res))
+                    (= (:merkle-root anchor) (:merkle-root ok-res))
+                    (= child-epoch (:child-epoch ok-res))
+                    (false? (:ok? missing-cid-res))
+                    (= :invalid-blob-cid (:error missing-cid-res))
+                    (false? (:ok? bad-cid-res))
+                    (= :invalid-blob-cid (:error bad-cid-res))
+                    (false? (:ok? tampered-res))
+                    (= :invalid-blob-cid (:error tampered-res)))))))
+
+(deftest test-verify-subnet-anchor-local-store-blob-cid-fallback
+  (testing "verify-subnet-anchor accepts all valid :blob/cid / :cid + :blob/bytes / :bytes shapes and fails closed on invalid CIDs"
+    (let [kp-parent (crypto/generate-keypair)
+          pub-parent (basalt/bytes->hex (:public kp-parent))
+          {:keys [parent-ctx anchor]} (make-anchor-fixture kp-parent pub-parent "sub/blob-cid-unit" 7 1)
+          ptr (:pointer anchor)
+          cid (:blob/cid (:blob anchor))
+          bs (:blob/bytes (:blob anchor))
+          bad-cid (flip-first-hex-char cid)]
+      (doseq [[label blob] [["canonical :blob/cid + :blob/bytes" {:blob/cid cid :blob/bytes bs :blob/media-type "application/fressian"}]
+                            ["local-store :cid + :bytes" {:cid cid :bytes bs :media-type "application/fressian"}]
+                            ["mixed :blob/cid + :bytes" {:blob/cid cid :bytes bs}]
+                            ["mixed :cid + :blob/bytes" {:cid cid :blob/bytes bs}]]]
+        (let [res (subnet/verify-subnet-anchor ptr blob parent-ctx nil)]
+          (is (true? (:ok? res)) (str label " should verify cleanly (got: " res ")"))
+          (is (= "sub/blob-cid-unit" (:child-subnet res)))
+          (is (= 7 (:child-epoch res)))))
+      (doseq [[label blob] [["missing CID" {:bytes bs}]
+                            ["nil blob" nil]
+                            ["mismatched :cid" {:cid bad-cid :bytes bs}]
+                            ["mismatched :blob/cid" {:blob/cid bad-cid :blob/bytes bs}]
+                            ["blank :blob/cid with valid :cid" {:blob/cid "" :cid cid :bytes bs}]
+                            ["tampered bytes" {:cid cid :bytes (fressian/utf8->bytes "corrupted")}]]]
+        (let [res (subnet/verify-subnet-anchor ptr blob parent-ctx nil)]
+          (is (false? (:ok? res)) (str label " must fail closed"))
+          (is (= :invalid-blob-cid (:error res)) (str label " must return :invalid-blob-cid"))))))
+
+  (testing "light-node verify-subnet-anchor auto-resolves local artifact-blobs / data-store {:cid :bytes} entries without :blob/cid"
+    (let [kp (crypto/generate-keypair)
+          pub-hex (basalt/bytes->hex (:public kp))
+          parent-sid "devnet.bitecho.org"
+          child-sid "devnet.bitecho.org/sub-cid-fallback"
+          st0 (-> (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id parent-sid})
+                  (assoc :epoch 3))
+          anch-res (light-core/handle-command st0
+                                              {"cmd" "anchor-subnet"
+                                               "subnet_id" child-sid}
+                                              (:private kp))
+          _ (is (true? (get-in anch-res [:response "ok"])) "anchor-subnet baseline succeeds")
+          st1 (:state anch-res)
+          ptr (or (get-in st1 [:subnets parent-sid :data :pointers [parent-sid (str "anchor/" child-sid)]])
+                  (get-in st1 [:artifact-pointers [parent-sid (str "anchor/" child-sid)]]))
+          target-cid (:pointer/target ptr)
+          orig-blob (or (get-in st1 [:subnets parent-sid :data :blobs :entries target-cid])
+                        (get-in st1 [:artifact-blobs target-cid]))
+          store-only-blob {:cid target-cid
+                           :bytes (or (:bytes orig-blob) (:blob/bytes orig-blob))
+                           :media-type "application/fressian"}
+          ;; Force local stores to contain ONLY {:cid :bytes} shape (no :blob/cid key)
+          st-store-only (-> st1
+                            (assoc-in [:subnets parent-sid :data :blobs :entries target-cid] store-only-blob)
+                            (assoc-in [:artifact-blobs target-cid] store-only-blob))
+          ver-res (light-core/handle-command st-store-only
+                                             {"cmd" "verify-subnet-anchor"
+                                              "subnet_id" child-sid
+                                              "parent_subnet" parent-sid}
+                                             (:private kp))]
+      (is (true? (get-in ver-res [:response "ok"]))
+          (str "verify-subnet-anchor must succeed on {:cid :bytes} local store entry (got: " (:response ver-res) ")"))
+      (is (true? (get-in ver-res [:response "verified"]))))))
