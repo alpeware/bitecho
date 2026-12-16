@@ -995,8 +995,11 @@
                                                   (.build))
                                           resp (.send ^HttpClient @shared-http11-client req (HttpResponse$BodyHandlers/ofString))]
                                       (if-not (= 200 (.statusCode resp))
-                                        (when (and try-fallback? (string? fallback-path) (not (str/blank? fallback-path)))
-                                          (fetch-pointer-path! fallback-path false))
+                                        (if (and try-fallback? (string? fallback-path) (not (str/blank? fallback-path)))
+                                          (fetch-pointer-path! fallback-path false)
+                                          (do
+                                            (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+                                            nil))
                                         (let [body (.body resp)
                                               parsed (or (try (edn/read-string body) (catch Exception _ nil))
                                                          (try (json/read-str body) (catch Exception _ nil)))
@@ -1014,7 +1017,10 @@
                                                             (.GET)
                                                             (.build))
                                                   b-resp (.send ^HttpClient @shared-http11-client b-req (HttpResponse$BodyHandlers/ofByteArray))]
-                                              (when (= 200 (.statusCode b-resp))
+                                              (if-not (= 200 (.statusCode b-resp))
+                                                (do
+                                                  (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
+                                                  nil)
                                                 (let [^bytes bs (.body b-resp)
                                                       hyd (light-core/hydrate-fetched-pointer-and-blob
                                                            @state-atom kind sub target-path raw-ptr bs)]

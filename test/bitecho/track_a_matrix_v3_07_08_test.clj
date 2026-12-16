@@ -352,3 +352,64 @@
                 sa (atom (:state consumer))]
             (jvm-ln/hydrate-pointer-readthrough! sa "capability-list" {"cmd" "capability-list" "subnet_id" "bitecho.org/infra"} [relay-url])
             (is (pos? (long (get-in @sa [:diagnostics :remote-capability-blob-failed] 0))))))))))
+
+(defspec ^{:doc "FOLLOWUP-MATRIX-V3-07: JVM single-pointer hydrate-pointer-readthrough! honors :fallback-path on primary 404 and fails closed with Rule 5 counted diagnostics on missing pointers, HTTP blob failures, and tampered blobs."}
+  prop-jvm-hydrate-pointer-readthrough-fail-closed-and-fallback 16
+  (prop/for-all [cap-seg (gen/not-empty gen/string-alphanumeric)
+                 mode (gen/elements [:ok-fallback :missing-pointer :blob-http-502 :tampered-blob])
+                 idx (gen/choose 1 100)]
+                (let [sub "bitecho.org/infra"
+                      cap-id (str "cap-" cap-seg)
+                      provider (make-node (str "jvm-prop-prov-" idx "-" cap-seg) {:subnet-id sub})
+                      consumer (make-node (str "jvm-prop-cons-" idx "-" cap-seg) {:subnet-id sub})
+                      packed (storage/pack-capability-descriptor {:privkey (:privkey provider)
+                                                                  :pubkey (:pubkey provider)
+                                                                  :subnet-id sub
+                                                                  :capability-id cap-id
+                                                                  :capability-type :network/turn-relay
+                                                                  :seq 1})
+                      fb-path (str "capability/" (:pubkey provider) "/" cap-id)
+                      fb-cid (:cid packed)
+                      fb-ptr (data/sign-pointer (:privkey provider)
+                                                (dissoc (assoc (:pointer packed) :pointer/path fb-path) :pointer/sig))
+                      good-bytes (get-in packed [:blob :blob/bytes])
+                      srv-opts (case mode
+                                 :ok-fallback {:pointers {[sub fb-path] fb-ptr}
+                                               :blobs {fb-cid good-bytes}}
+                                 :missing-pointer {:pointers {}
+                                                   :blobs {}}
+                                 :blob-http-502 {:pointers {[sub fb-path] fb-ptr}
+                                                 :blobs {fb-cid good-bytes}
+                                                 :fail-blob? true}
+                                 :tampered-blob {:pointers {[sub fb-path] fb-ptr}
+                                                 :blobs {fb-cid (fressian/utf8->bytes "tampered-cap-blob")}})
+                      cmd {"cmd" "capability-resolve"
+                           "subnet_id" sub
+                           "capability_id" cap-id
+                           "authority" (:pubkey provider)}
+                      sa (atom (:state consumer))
+                      plan (ln/plan-pointer-readthrough @sa "capability-resolve" cmd)]
+                  (with-mock-artifact-server srv-opts
+                    (fn [relay-url]
+                      (jvm-ln/hydrate-pointer-readthrough! sa "capability-resolve" cmd [relay-url])
+                      (let [res (ln/handle-command @sa cmd (:privkey consumer))
+                            diags (:diagnostics @sa)]
+                        (and (= :capability (:kind plan))
+                             (= fb-path (:fallback-path plan))
+                             (case mode
+                               :ok-fallback
+                               (and (true? (get-in res [:response "ok"]))
+                                    (= fb-cid (get-in res [:response "cid"]))
+                                    (= fb-path (get-in res [:response "path"])))
+
+                               :missing-pointer
+                               (and (false? (get-in res [:response "ok"]))
+                                    (pos? (long (get diags :remote-pointer-verify-failed 0))))
+
+                               :blob-http-502
+                               (and (false? (get-in res [:response "ok"]))
+                                    (pos? (long (get diags :remote-capability-blob-failed 0))))
+
+                               :tampered-blob
+                               (and (false? (get-in res [:response "ok"]))
+                                    (pos? (long (get diags :remote-blob-cid-mismatch 0))))))))))))
