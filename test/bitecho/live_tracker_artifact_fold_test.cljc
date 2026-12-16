@@ -228,15 +228,39 @@
       (is (some #(and (= :error (:severity %))
                       (= :optional-actor-tolerance-expired (:reason %))
                       (= :prism (:actor %)))
-                (:diagnostics steward-expired)))))
+                (:diagnostics steward-expired)))
+      (let [res-nil-now (td/live-fold-pinned-actor-logs entries {:pinned-pubkeys pinned-pks})
+            steward-nil-now (tracker/build-steward-snapshot
+                             [(-> (first entries) :log)]
+                             {:axiom (-> (first entries) :cid)}
+                             {:steward :lumen :optional-absent-actors #{:prism}})]
+        (is (false? (tracker/optional-actor-tolerated? :prism)))
+        (is (false? (tracker/optional-actor-tolerated? :prism nil false)))
+        (is (= :optional-actor-tolerance-expired
+               (get-in res-nil-now [:actor-freshness :prism :error])))
+        (is (some #(= :optional-actor-tolerance-expired (:reason %)) (:diagnostics res-nil-now)))
+        (is (some #(and (= :error (:severity %))
+                        (= :optional-actor-tolerance-expired (:reason %))
+                        (= :prism (:actor %)))
+                  (:diagnostics steward-nil-now))))))
 
   #?(:clj
      (testing "tracker-fold/fetch-actor-log! enforces optional expiry & prior-cids ratchet on 404, and browser_main scopes not_found to strict HTTP 404"
        (let [throw-404 (fn [_url] (throw (java.io.FileNotFoundException. "HTTP 404")))
+             throw-500 (fn [_url] (throw (java.io.IOException. "HTTP 500")))
+             snap-bytes (.getBytes (pr-str {:actor-log-cids {:prism (apply str (repeat 64 "b"))}}) "UTF-8")
+             snap-cid (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+                        (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md snap-bytes))))
+             snap-ptr (.getBytes (pr-str {:cid snap-cid}) "UTF-8")
+             ok-snap-fn (fn [u] (if (.contains u "/pointer?") snap-ptr snap-bytes))
+             bad-sha-fn (fn [u] (if (.contains u "/pointer?") snap-ptr (.getBytes "corrupt" "UTF-8")))
              browser-src (slurp "src/bitecho/browser_main.cljs")]
          (is (= {:actor :prism :optional-absent? true}
                 (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "prism" "plans/tracker/actors/prism.edn"
                                                {:get-bytes-fn throw-404 :now-ms 1797350000100})))
+         (is (thrown? java.io.FileNotFoundException
+                      (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "prism" "plans/tracker/actors/prism.edn"
+                                                     {:get-bytes-fn throw-404 :now-ms nil})))
          (is (thrown? java.io.FileNotFoundException
                       (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "prism" "plans/tracker/actors/prism.edn"
                                                      {:get-bytes-fn throw-404 :now-ms tracker/optional-actor-expiry-ms})))
@@ -247,6 +271,13 @@
                                                       :prior-cids {:prism (apply str (repeat 64 "a"))}})))
          (is (thrown? java.io.FileNotFoundException
                       (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "lumen" "plans/tracker/actors/lumen.edn" throw-404)))
+         (is (= {} (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" throw-404)))
+         (is (= {:prism (apply str (repeat 64 "b"))}
+                (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" ok-snap-fn)))
+         (is (thrown? java.io.IOException
+                      (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" throw-500)))
+         (is (thrown? clojure.lang.ExceptionInfo
+                      (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" bad-sha-fn)))
          (is (.contains browser-src "\"not_found\" true"))
          (is (.contains browser-src "saw-404?"))
          (is (.contains browser-src "(true? (get m \"not_found\"))"))))))

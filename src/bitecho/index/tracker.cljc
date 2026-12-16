@@ -77,15 +77,16 @@
 
 (defn optional-actor-tolerated?
   "True iff `actor` is in `optional-actor-paths`, has not previously been seen
-   (`prior-seen?` false), and `(or (nil? now-ms) (< (long now-ms) optional-actor-expiry-ms))`."
+   (`prior-seen?` false), and `now-ms` is an explicit finite number strictly
+   before `optional-actor-expiry-ms`. Omitted or `nil` `now-ms` fails closed."
   ([actor] (optional-actor-tolerated? actor nil false))
   ([actor now-ms prior-seen?]
    (boolean
     (and actor
          (contains? optional-actor-paths (name actor))
          (not prior-seen?)
-         (or (nil? now-ms)
-             (< (long now-ms) optional-actor-expiry-ms))))))
+         (number? now-ms)
+         (< (long now-ms) optional-actor-expiry-ms)))))
 
 (def tracker-datalog-schema
   "Scalar + cardinality-many `clj-datalog` schema for folded tracker snapshots."

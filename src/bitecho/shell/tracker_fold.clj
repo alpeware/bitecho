@@ -33,6 +33,36 @@
     (with-open [in (.getInputStream conn)]
       (.readAllBytes in))))
 
+(defn fetch-prior-actor-cids
+  "Fetches `:actor-log-cids` from the published canonical snapshot
+   (`plans/tracker.edn`). Returns `{}` only when the snapshot pointer returns
+   HTTP 404 (`FileNotFoundException`, never published yet); network errors,
+   corrupt pointers/EDN, or SHA-256 mismatches fail closed."
+  ([relay-url subnet]
+   (fetch-prior-actor-cids relay-url subnet http-get-bytes!))
+  ([relay-url subnet get-bytes-fn]
+   (let [base (str/replace (str relay-url) #"/+$" "")
+         ptr-url (str base "/artifact/v1/pointer?subnet="
+                      (URLEncoder/encode (str subnet) "UTF-8")
+                      "&path="
+                      (URLEncoder/encode tracker/canonical-snapshot-edn-path "UTF-8"))
+         ptr-bytes (try
+                     (get-bytes-fn ptr-url)
+                     (catch java.io.FileNotFoundException _ nil))]
+     (if-not ptr-bytes
+       {}
+       (let [ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
+             cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
+         (when-not (and (string? cid) (= 64 (count cid)))
+           (throw (ex-info "Missing or invalid pointer CID for canonical tracker snapshot"
+                           {:path tracker/canonical-snapshot-edn-path :pointer-response ptr-edn})))
+         (let [bs (get-bytes-fn (str base "/artifact/v1/blob/" cid))
+               actual (sha256-hex bs)]
+           (when (not= actual cid)
+             (throw (ex-info (str "SHA-256 mismatch for canonical tracker snapshot: expected " cid ", got " actual)
+                             {:expected cid :actual actual})))
+           (or (:actor-log-cids (edn/read-string (String. ^bytes bs "UTF-8"))) {})))))))
+
 (defn fetch-actor-log!
   "Fetches the latest pointer & blob for `actor` from `relay-url`, verifying `SHA-256 == CID`.
    For optional actors tolerated by `tracker/optional-actor-tolerated?`, an HTTP 404
@@ -40,7 +70,9 @@
    `{:actor <kw> :optional-absent? true}` cleanly instead of throwing; if previously seen,
    expired, or published, full verification or `FileNotFoundException` applies fail-closed."
   ([relay-url subnet actor path]
-   (fetch-actor-log! relay-url subnet actor path {}))
+   (fetch-actor-log! relay-url subnet actor path
+                     {:prior-cids (fetch-prior-actor-cids relay-url subnet)
+                      :now-ms (System/currentTimeMillis)}))
   ([relay-url subnet actor path opts-or-fn]
    (let [opts (if (map? opts-or-fn)
                 opts-or-fn
@@ -80,28 +112,6 @@
             :cid cid
             :seq (or (:seq ptr-edn) (get-in ptr-edn [:pointer :pointer/seq]))
             :log (edn/read-string (String. ^bytes bs "UTF-8"))}))))))
-
-(defn fetch-prior-actor-cids
-  "Best-effort fetch of `:actor-log-cids` from the published canonical snapshot
-   (`plans/tracker.edn`), returning `{}` when no prior snapshot exists."
-  ([relay-url subnet]
-   (fetch-prior-actor-cids relay-url subnet http-get-bytes!))
-  ([relay-url subnet get-bytes-fn]
-   (try
-     (let [base (str/replace (str relay-url) #"/+$" "")
-           ptr-url (str base "/artifact/v1/pointer?subnet="
-                        (URLEncoder/encode (str subnet) "UTF-8")
-                        "&path="
-                        (URLEncoder/encode tracker/canonical-snapshot-edn-path "UTF-8"))
-           ptr-bytes (get-bytes-fn ptr-url)
-           ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
-           cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
-       (when (and (string? cid) (= 64 (count cid)))
-         (let [bs (get-bytes-fn (str base "/artifact/v1/blob/" cid))]
-           (when (= (sha256-hex bs) cid)
-             (or (:actor-log-cids (edn/read-string (String. ^bytes bs "UTF-8"))) {})))))
-     (catch java.io.FileNotFoundException _ {})
-     (catch Exception _ {}))))
 
 (defn- parse-args
   [args]
