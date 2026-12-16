@@ -1199,7 +1199,8 @@
                           effective-relay-url ((:resolve-relay-url io) opts bootstrap)]
                       (execute-hydrated-command-async!
                        state-dir state-atom state-file identity bootstrap effective-relay-url
-                       raw-cmd-map (assoc (or opts {}) :enrich-3-arity? true) io
+                       raw-cmd-map (assoc (or opts {}) :enrich-3-arity? true)
+                       (cond-> io (:save-state! io) (dissoc :save-state-async!))
                        (fn [resp]
                          (emit! resp)
                          (finish-exit! resp (response->exit-code resp))))))))))))))))
@@ -3080,7 +3081,8 @@
 
 (defn maybe-write-artifact-out-file!
   "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
-   via `(:write-bytes-atomic! io)` and returns `{:applied? true :ok? true :response <compact-receipt>}`.
+   via `(:write-bytes-atomic! io)` (`0600` + `fsync` + `.tmp` rename on POSIX shells) and
+   returns `{:applied? true :ok? true :response <compact-receipt>}`.
    On any write or verification error, fails closed with canonical `:artifact-out-write-failed`
    and counted Rule 5 `:diagnose` (zero silent catch)."
   [verb cmd-map resp state-atom io]

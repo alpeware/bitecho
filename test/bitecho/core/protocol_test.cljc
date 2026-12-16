@@ -217,12 +217,12 @@
                   :subnet/replication {:replication/pointers :leader-election
                                        :replication/blobs :eager-push}}
           inst0 (:instance (subnet/init-subnet-instance policy {:node-id :ns1 :all-nodes #{:ns1} :now-ms 1000}))
-          ns-blob (data/make-blob (fressian/encode-canonical {:ns "ns1.nexus.ingress.bitecho.org"
-                                                              :ip4 "136.62.15.220"
+          ns-blob (data/make-blob (fressian/encode-canonical {:records ["ns1.nexus.ingress.bitecho.org"]
+                                                              :glue {"ns1.nexus.ingress.bitecho.org" "136.62.15.220"}
                                                               :ttl 60})
                                   "application/fressian")
-          bech-blob (data/make-blob (fressian/encode-canonical {:ns (str "ns1." bech-sub ".bitecho.org")
-                                                                :ip4 "136.62.15.220"
+          bech-blob (data/make-blob (fressian/encode-canonical {:records [(str "ns1." bech-sub ".bitecho.org")]
+                                                                :glue {(str "ns1." bech-sub ".bitecho.org") "136.62.15.220"}
                                                                 :ttl 60})
                                     "application/fressian")
           inst1 (:state (subnet/reduce-subnet inst0 {:type :put-blob :sender domain-pub :blob ns-blob :now-ms 1100}))

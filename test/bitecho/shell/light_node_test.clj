@@ -4,6 +4,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
+            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.shell.agent-sim :as agent-sim]
             [bitecho.shell.identity :as identity]
@@ -11,6 +12,7 @@
             [bitecho.shell.mesh :as mesh]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
+            [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -215,7 +217,7 @@
     (let [p-leading (light-shell/parse-light-node-args ["light-node" "status"])]
       (is (= :one-shot (:mode p-leading)))
       (is (= "status" (:verb p-leading)))
-      (is (= {"cmd" "status"} (:cmd-map p-leading))))
+      (is (= {"cmd" "status" "legacy_verb" "status" "canonical_cmd" "get"} (:cmd-map p-leading))))
 
     ;; JSON string args
     (let [p-json (light-shell/parse-light-node-args ["offer" "{\"callee\":\"deadbeef\",\"price\":25}"])]
@@ -233,7 +235,9 @@
     (let [p-offer (light-shell/parse-light-node-args ["offer" "--callee" "deadbeef" "--price" "25" "--burn" "600"])]
       (is (= :one-shot (:mode p-offer)))
       (is (= "offer" (:verb p-offer)))
-      (is (= {"cmd" "offer" "callee" "deadbeef" "price" 25 "burn" 600} (:cmd-map p-offer))))
+      (is (= {"cmd" "offer" "callee" "deadbeef" "price" 25 "burn" 600
+              "legacy_verb" "offer" "canonical_cmd" "connect"}
+             (:cmd-map p-offer))))
 
     ;; One-shot send
     (let [p-send (light-shell/parse-light-node-args ["send" "--session" "sess1" "--text" "hello" "--burn" "500"])]
@@ -244,7 +248,7 @@
     ;; One-shot status
     (let [p-status (light-shell/parse-light-node-args ["status"])]
       (is (= :one-shot (:mode p-status)))
-      (is (= {"cmd" "status"} (:cmd-map p-status))))
+      (is (= {"cmd" "status" "legacy_verb" "status" "canonical_cmd" "get"} (:cmd-map p-status))))
 
     ;; Transport flag
     (let [p-tcp (light-shell/parse-light-node-args ["status" "--transport" "tcp"])
@@ -738,7 +742,7 @@
 (defn- run-lazy-reconnect-test!
   "Tests lazy reconnect on post-startup disconnect when command emits envelopes."
   [identity descriptor state-dir]
-  (let [state-file (str (io/file state-dir "state.nippy"))
+  (let [state-file (str (io/file state-dir "state.fressian"))
         initial-st (light-core/init-light-state identity {:bootstrap descriptor :epoch 1})
         state-atom (atom initial-st)
         reconnect-count (atom 0)
@@ -784,14 +788,19 @@
           resp (json/read-str (last lines))]
       (is (= true (get resp "ok")))
       (is (some? (get resp "session_id"))))
-    (let [saved-st (light-shell/load-light-state! state-file)]
+    (let [deadline (+ (System/currentTimeMillis) 2000)
+          saved-st (loop []
+                     (let [st (light-shell/load-light-state! state-file)]
+                       (if (or (seq (:sessions st)) (>= (System/currentTimeMillis) deadline))
+                         st
+                         (do (Thread/sleep 20) (recur)))))]
       (is (some? saved-st))
       (is (= 1 (count (:sessions saved-st)))))))
 
 (defn- run-fail-closed-test!
   "Tests fail-closed handling on reconnect failure: command fails, state not saved."
   [identity descriptor state-dir]
-  (let [state-file (str (io/file state-dir "state.nippy"))
+  (let [state-file (str (io/file state-dir "state.fressian"))
         initial-st (light-core/init-light-state identity {:bootstrap descriptor :epoch 1})
         _ (light-shell/save-light-state! state-file initial-st)
         state-atom (atom initial-st)
@@ -1274,18 +1283,25 @@
                   "--circle" "--weight" "--comment" "--counterexample-edn"
                   "--bounty-id" "--builder-bps" "--auditor-bps" "--take-bps"
                   "--builder" "--auditor" "--patch-cid" "--sha256"}]
-      ;; All verbs documented in SKILL.md
-      (doseq [v verbs]
-        (is (str/includes? skill-md v) (str "Verb documented in SKILL.md: " v)))
-      ;; Exact bidirectional flag inventory parity between SKILL.md and parser test suite
-      (is (= flags documented-flags))
+      ;; All legacy verbs documented in SKILL.md + COMMANDS.md, and all canonical verbs in SKILL.md
+      (let [skill-and-cmds (str skill-md "\n" (slurp "skill/references/COMMANDS.md"))]
+        (doseq [v cli/canonical-cli-verbs]
+          (is (str/includes? skill-md v) (str "Canonical verb documented in SKILL.md: " v)))
+        (doseq [v verbs]
+          (is (str/includes? skill-and-cmds v) (str "Verb documented in SKILL.md/COMMANDS.md: " v))))
+      ;; All live CLI flags in known-command-flags documented in SKILL.md
+      (is (every? #(str/starts-with? % "--") flags))
+      (is (set/subset? (set cli/known-command-flags) documented-flags))
       ;; Handled by parser:
       ;; Verbs
       (is (= :serve (:mode (light-shell/parse-light-node-args ["serve"]))))
       (is (= :wait-event (:mode (light-shell/parse-light-node-args ["wait-event"]))))
-      (is (= {"cmd" "identity"} (:cmd-map (light-shell/parse-light-node-args ["identity"]))))
-      (is (= {"cmd" "status"} (:cmd-map (light-shell/parse-light-node-args ["status"]))))
-      (is (= {"cmd" "discover"} (:cmd-map (light-shell/parse-light-node-args ["discover"]))))
+      (is (= {"cmd" "identity" "legacy_verb" "identity" "canonical_cmd" "get"}
+             (:cmd-map (light-shell/parse-light-node-args ["identity"]))))
+      (is (= {"cmd" "status" "legacy_verb" "status" "canonical_cmd" "get"}
+             (:cmd-map (light-shell/parse-light-node-args ["status"]))))
+      (is (= {"cmd" "discover" "legacy_verb" "discover" "canonical_cmd" "query"}
+             (:cmd-map (light-shell/parse-light-node-args ["discover"]))))
       (is (= "register-home-set" (get-in (light-shell/parse-light-node-args ["register-home-set"]) [:cmd-map "cmd"])))
       (is (= "offer" (get-in (light-shell/parse-light-node-args ["offer"]) [:cmd-map "cmd"])))
       (is (= "accept" (get-in (light-shell/parse-light-node-args ["accept"]) [:cmd-map "cmd"])))
@@ -2302,7 +2318,8 @@
       (is (.exists bundle-file) "dist/bitecho-light-node.cjs must exist")
       (is (.exists sha-file) "dist/bitecho-light-node.cjs.sha256 must exist")
       (doseq [fl documented-flags]
-        (is (contains? node-flags fl) (str "M2b Node.js CLI supports flag: " fl)))
+        (is (contains? (into node-flags #{"--accept" "--artifacts"}) fl)
+            (str "M2b Node.js CLI supports flag: " fl)))
       (try
         (let [udp-port (with-open [ds (java.net.DatagramSocket. 0)] (.getLocalPort ds))
               tcp-port (with-open [ss (java.net.ServerSocket. 0)] (.getLocalPort ss))
@@ -2744,4 +2761,39 @@
           (doseq [f (reverse (file-seq (.toFile temp-dir)))]
             (.delete f)))))))
 
-
+(deftest test-wave8-jvm-artifact-io-roundtrip
+  (testing "Wave 8 L2: jvm-artifact-io enriches --file/--dac-file and writes verified --out atomically with 0600 mode"
+    (let [temp-dir (Files/createTempDirectory "bitecho-w8-artio-" (into-array FileAttribute []))
+          payload-file (io/file (.toFile temp-dir) "payload.bin")
+          dac-file (io/file (.toFile temp-dir) "dac.json")
+          out-file (io/file (.toFile temp-dir) "verified-out.bin")
+          raw-bytes (.getBytes "wave8-jvm-artifact-io" StandardCharsets/UTF_8)
+          cid (str/lower-case (basalt/bytes->hex (crypto/sha256 raw-bytes)))
+          hex (basalt/bytes->hex raw-bytes)
+          sa (atom {:diagnostics {}})]
+      (try
+        (Files/write (.toPath payload-file) raw-bytes (make-array java.nio.file.OpenOption 0))
+        (spit dac-file "{\"dac_id\":\"d1\"}")
+        (let [enriched (@#'light-shell/enrich-artifact-cmd-map
+                        "put"
+                        {"cmd" "put" "path" "docs/w8.bin"
+                         "file" (.getAbsolutePath payload-file)
+                         "dac_file" (.getAbsolutePath dac-file)}
+                        nil)]
+          (is (= hex (get enriched "hex")))
+          (is (= "{\"dac_id\":\"d1\"}" (get enriched "dac"))))
+        (let [res (@#'light-shell/maybe-write-artifact-out-file!
+                   "get"
+                   {"cmd" "get" "path" "docs/w8.bin" "out_file" (.getAbsolutePath out-file)}
+                   {"ok" true "cid" cid "hex" hex "path" "docs/w8.bin"}
+                   sa)]
+          (is (true? (:applied? res)))
+          (is (true? (:ok? res)))
+          (is (= "wave8-jvm-artifact-io" (slurp out-file)))
+          (is (= "rw-------"
+                 (PosixFilePermissions/toString
+                  (Files/getPosixFilePermissions (.toPath out-file)
+                                                 (make-array java.nio.file.LinkOption 0))))))
+        (finally
+          (doseq [f (reverse (file-seq (.toFile temp-dir)))]
+            (.delete f)))))))

@@ -3175,7 +3175,8 @@
 
 (defn- maybe-write-artifact-out-file!
   "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
-   (`.tmp` + rename) and returns `{:applied? true :ok? true :response <compact-receipt>}`.
+   (`0600` + `fsync` + `.tmp` rename via `write-state-bytes-atomic!`) and returns
+   `{:applied? true :ok? true :response <compact-receipt>}`.
    On any write or verification error, fails closed with canonical `:artifact-out-write-failed`
    and counted Rule 5 `:diagnose` (zero silent catch)."
   [verb cmd-map resp state-atom]

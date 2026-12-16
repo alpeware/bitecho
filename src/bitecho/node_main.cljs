@@ -2972,11 +2972,11 @@
                       :cert-data {:cert cert-pem
                                   :key key-pem
                                   :fingerprint fp}
-                      :live-mldsa65-atom (atom (when (:present? mldsa-res)
-                                                 {:principal-id (:principal-id mldsa-res)
-                                                  :sig-alg (:sig-alg mldsa-res)
-                                                  :mldsa65-pk-hex (:pk-hex mldsa-res)
-                                                  :mldsa65-privkey-bytes (:private-key mldsa-res)}))
+                      :live-mldsa65-atom (make-io-cell (when (:present? mldsa-res)
+                                                         {:principal-id (:principal-id mldsa-res)
+                                                          :sig-alg (:sig-alg mldsa-res)
+                                                          :mldsa65-pk-hex (:pk-hex mldsa-res)
+                                                          :mldsa65-privkey-bytes (:private-key mldsa-res)}))
                       :diagnostics (vec diagnostics)}
                (:present? mldsa-res)
                (assoc :principal-id (:principal-id mldsa-res)
@@ -3030,7 +3030,7 @@
                         :key-provider provider
                         :keystore-security-tier :encrypted-keystore-0600
                         :raw-pubkey-hex (kp/public-key provider)
-                        :live-mldsa65-atom (atom nil)
+                        :live-mldsa65-atom (make-io-cell nil)
                         :diagnostics (conj (vec diagnostics)
                                            {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file}))))
              (let [provider (kp/make-memory-key-provider seed :legacy-file-0600)]
@@ -3038,7 +3038,7 @@
                       :key-provider provider
                       :keystore-security-tier :legacy-file-0600
                       :raw-pubkey-hex (kp/public-key provider)
-                      :live-mldsa65-atom (atom nil)
+                      :live-mldsa65-atom (make-io-cell nil)
                       :diagnostics (conj (vec diagnostics)
                                          {:effect :diagnose
                                           :reason :legacy-plaintext-keystore-in-use
@@ -3078,7 +3078,7 @@
               :fingerprint fp
               :ice-creds ice-creds
               :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
-              :live-mldsa65-atom (atom nil)
+              :live-mldsa65-atom (make-io-cell nil)
               :diagnostics (vec diagnostics)})
            (let [data-to-save {:pubkey-hex pub-hex
                                :privkey-hex priv-hex
@@ -5218,10 +5218,10 @@
             (if (and (map? chunk-metas) (:read-error chunk-metas))
               (fail! "file-read-failed" (:read-error chunk-metas))
               (let [total-sha256 (.digest total-hasher "hex")
-                    next-idx (atom 0)
-                    in-flight (atom 0)
-                    failed? (atom false)
-                    done-count (atom 0)
+                    next-idx (make-io-cell 0)
+                    in-flight (make-io-cell 0)
+                    failed? (make-io-cell false)
+                    done-count (make-io-cell 0)
                     total-chunks (count chunk-metas)
                     close-fd! (fn [] (try (.closeSync node-fs fd) (catch :default _ nil)))
                     on-all-chunks-uploaded!
@@ -5383,16 +5383,16 @@
                              conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb req-conc)
                              max-conc (max 1 (long (:value conc-clamp)))
                              results-arr (js/Array. total-chunks)
-                             next-idx (atom 0)
-                             in-flight (atom 0)
-                             done-count (atom 0)
-                             failed? (atom false)
+                             next-idx (make-io-cell 0)
+                             in-flight (make-io-cell 0)
+                             done-count (make-io-cell 0)
+                             failed? (make-io-cell false)
                              finish-assembly!
                              (fn []
                                (let [hasher (.createHash node-crypto "sha256")
                                      write-out? (and (string? out-file) (not (str/blank? out-file)))
                                      tmp-out (when write-out? (str out-file ".tmp." (.now js/Date)))
-                                     fd-ref (atom nil)]
+                                     fd-ref (make-io-cell nil)]
                                  (try
                                    (when tmp-out
                                      (reset! fd-ref (.openSync node-fs tmp-out "w")))
