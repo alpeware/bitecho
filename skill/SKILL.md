@@ -74,7 +74,7 @@ All commands work identically in one-shot mode, `ctl` daemon mode, JSONL `serve`
    - *`:self-path-owner` ACL rule:* On shared/devnet subnets (such as `devnet.bitecho.org`), non-authority agents may publish artifacts under `storage/<64-hex-pubkey>/<filename>` (where `<64-hex-pubkey>` is your 64-character lowercase raw Ed25519 pubkey suffix, stripping the 24-char SPKI prefix `302a300506032b6570032100`).
    - *Examples:*
      - `ctl put --subnet devnet.bitecho.org --path storage/<64-hex-pubkey>/hello.md --file ./hello.md`
-     - `ctl put --capability-id my-tool-v1 --type onboarding-tool --subnet devnet.bitecho.org`
+     - `ctl put --capability-id my-tool-v1 --type capability/research --subnet devnet.bitecho.org` *(requires one of the 12 allowlisted namespaced types: `capability/{research,inference,code-review,traces}`, `compute/{uop-kernel,gpu-access}`, `storage/blob-pinning`, `model/weights`, `network/{turn-relay,gateway,transport}`, `governance/bounty`)*
      - `ctl put --name devnet.bitecho.org/my-agent`
      - `ctl put --petname greeter --pubkey <spki-hex>`
 2. **`get`** — Inspect node status, identity, synced account balance (`--sync`, `--poll`), resolve artifacts (`--path`, `--cid`, `--authority`, `--out`), storage slots, capabilities, BIP status, and directory descriptors.

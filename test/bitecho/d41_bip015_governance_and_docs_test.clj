@@ -3,6 +3,7 @@
    and Repository Documentation Cleanup.
    Covers S-D41-1 through S-D41-5 with Rule 1 generative test.check properties and live repo checks."
   (:require [bitecho.browser-cli :as browser-cli]
+            [bitecho.core.storage :as storage]
             [bitecho.governance.integrity :as integrity]
             [bitecho.light-node.cli :as cli]
             [clojure.edn :as edn]
@@ -248,7 +249,13 @@
       (is (str/includes? skill-md "--auto-update-interval-ms"))
       (is (str/includes? skill-md "--pin-version"))
       (is (= (count cli/canonical-cli-verbs) 13))
-      (is (= (count browser-cli/browser-unsupported-verbs) 2)))))
+      (is (= (count browser-cli/browser-unsupported-verbs) 2))
+      (let [allowed-types (set (map #(str (namespace %) "/" (name %)) storage/supported-capability-types))
+            cited-types (map second (re-seq #"--(?:capability-)?type\s+([A-Za-z0-9_./-]+)" skill-md))]
+        (is (seq cited-types) "skill/SKILL.md must include at least one concrete capability --type example")
+        (doseq [t cited-types]
+          (is (contains? allowed-types t)
+              (str "skill/SKILL.md cites unsupported capability --type '" t "' (allowed: " (sort allowed-types) ")")))))))
 
 (deftest test-s-d41-3-docs-links-staleness-and-bip-index
   (testing "Repository documentation has zero hardcoded file:///home/... links and zero stale state.nippy / build-sea.sh instructions"
