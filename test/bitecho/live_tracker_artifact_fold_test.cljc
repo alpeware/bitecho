@@ -1,5 +1,6 @@
 (ns bitecho.live-tracker-artifact-fold-test
-  (:require [bitecho.index.tracker :as tracker]
+  (:require #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
+            [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as td]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
             [bitecho.shell.browser :as browser]
@@ -157,4 +158,95 @@
          (is (.contains verb-section "(= norm-verb \"tracker-live-fold\")"))
          (is (.contains verb-section "(execute-tracker-live-fold! node-atom params-clj resolve)"))
          (is (.contains src ":tracker-actor-high-water-seqs"))
-         (is (.contains src "advance-actor-high-water-seqs"))))))
+         (is (.contains src "advance-actor-high-water-seqs")))))
+
+  (testing "FOLLOWUP-PROCESS-DOCS-CIRCLE-SIX-SEATS: optional :prism emits warning before expiry/publish and fails closed on expiry, rollback, or non-404 failure"
+    (let [entries [(make-fetched-actor-entry
+                    :axiom 10
+                    [{:event-id "axiom-1" :ts-ms 1797350000000 :op :upsert :item-id "REQ-1"
+                      :fields {:title "Req" :kind :followup :priority :p1 :owner :lumen :state :open}}])
+                   {:actor :prism :optional? true :missing? true :authority nil :seq nil :cid nil :log nil}]
+          res-missing (td/live-fold-pinned-actor-logs entries {:pinned-pubkeys pinned-pks :now-ms 1797350000100})
+          prism-pub-entry (make-fetched-actor-entry
+                           :prism 1
+                           [{:event-id "prism-0001" :ts-ms 1797350000200 :op :upsert :item-id "PRISM-1"
+                             :fields {:title "Prism Published" :kind :followup :priority :p2 :owner :prism :state :open}}])
+          res-pub (td/live-fold-pinned-actor-logs [(first entries) prism-pub-entry]
+                                                  {:pinned-pubkeys pinned-pks :now-ms 1797350000300})
+          res-expired (td/live-fold-pinned-actor-logs
+                       entries
+                       {:pinned-pubkeys pinned-pks :now-ms tracker/optional-actor-expiry-ms})
+          res-rollback (td/live-fold-pinned-actor-logs
+                        entries
+                        {:pinned-pubkeys pinned-pks :now-ms 1797350000350 :prev-seqs {:prism 1}})
+          non-404-prism (td/live-fold-pinned-actor-logs
+                         [(first entries)
+                          {:actor :prism :optional? true :missing? false :authority nil :seq nil :cid nil :log nil}]
+                         {:pinned-pubkeys pinned-pks :now-ms 1797350000375})
+          bad-required (td/live-fold-pinned-actor-logs
+                        [(first entries)
+                         {:actor :nexus :optional? true :missing? true :authority nil :seq nil :cid nil :log nil}]
+                        {:pinned-pubkeys pinned-pks :now-ms 1797350000400})
+          spoofed-prism (td/live-fold-pinned-actor-logs
+                         [(first entries)
+                          (make-fetched-actor-entry
+                           :prism 2
+                           [{:event-id "prism-bad" :ts-ms 1797350000500 :op :upsert :item-id "BAD-PRISM" :fields {:state :open}}]
+                           {:authority-override "302a300506032b6570032100deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"})]
+                         {:pinned-pubkeys pinned-pks :now-ms 1797350000600})
+          steward-warn (tracker/build-steward-snapshot
+                        [(-> (first entries) :log)]
+                        {:axiom (-> (first entries) :cid)}
+                        {:steward :lumen :now-ms 1797350000100 :optional-absent-actors #{:prism}})
+          steward-expired (tracker/build-steward-snapshot
+                           [(-> (first entries) :log)]
+                           {:axiom (-> (first entries) :cid)}
+                           {:steward :lumen :now-ms tracker/optional-actor-expiry-ms :optional-absent-actors #{:prism}})]
+      (is (true? (:ok? res-missing)))
+      (is (= [{:severity :warning :reason :optional-actor-log-absent :actor :prism}]
+             (mapv #(select-keys % [:severity :reason :actor]) (:diagnostics res-missing))))
+      (is (true? (get-in res-missing [:actor-freshness :prism :optional?])))
+      (is (true? (get-in res-missing [:actor-freshness :prism :missing?])))
+      (is (false? (get-in res-missing [:actor-freshness :prism :verified?])))
+      (is (true? (:ok? res-pub)))
+      (is (empty? (:diagnostics res-pub)))
+      (is (true? (get-in res-pub [:actor-freshness :prism :verified?])))
+      (is (= #{"REQ-1" "PRISM-1"} (set (map :item-id (get-in res-pub [:snapshot :items])))))
+      (is (= :optional-actor-tolerance-expired
+             (get-in res-expired [:actor-freshness :prism :error])))
+      (is (some #(= :optional-actor-tolerance-expired (:reason %)) (:diagnostics res-expired)))
+      (is (= :tracker-actor-seq-rollback
+             (get-in res-rollback [:actor-freshness :prism :error])))
+      (is (some #(= :tracker-actor-seq-rollback (:reason %)) (:diagnostics res-rollback)))
+      (is (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics non-404-prism)))
+      (is (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics bad-required)))
+      (is (some #(= :tracker-actor-authority-mismatch (:reason %)) (:diagnostics spoofed-prism)))
+      (is (some #(and (= :warning (:severity %))
+                      (= :optional-actor-log-absent (:reason %))
+                      (= :prism (:actor %)))
+                (:diagnostics steward-warn)))
+      (is (some #(and (= :error (:severity %))
+                      (= :optional-actor-tolerance-expired (:reason %))
+                      (= :prism (:actor %)))
+                (:diagnostics steward-expired)))))
+
+  #?(:clj
+     (testing "tracker-fold/fetch-actor-log! enforces optional expiry & prior-cids ratchet on 404, and browser_main scopes not_found to strict HTTP 404"
+       (let [throw-404 (fn [_url] (throw (java.io.FileNotFoundException. "HTTP 404")))
+             browser-src (slurp "src/bitecho/browser_main.cljs")]
+         (is (= {:actor :prism :optional-absent? true}
+                (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "prism" "plans/tracker/actors/prism.edn"
+                                               {:get-bytes-fn throw-404 :now-ms 1797350000100})))
+         (is (thrown? java.io.FileNotFoundException
+                      (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "prism" "plans/tracker/actors/prism.edn"
+                                                     {:get-bytes-fn throw-404 :now-ms tracker/optional-actor-expiry-ms})))
+         (is (thrown? java.io.FileNotFoundException
+                      (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "prism" "plans/tracker/actors/prism.edn"
+                                                     {:get-bytes-fn throw-404
+                                                      :now-ms 1797350000100
+                                                      :prior-cids {:prism (apply str (repeat 64 "a"))}})))
+         (is (thrown? java.io.FileNotFoundException
+                      (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" "lumen" "plans/tracker/actors/lumen.edn" throw-404)))
+         (is (.contains browser-src "\"not_found\" true"))
+         (is (.contains browser-src "saw-404?"))
+         (is (.contains browser-src "(true? (get m \"not_found\"))"))))))

@@ -6,10 +6,11 @@
             [clojure.string :as str]))
 
 (def canonical-actor-pubkeys
-  "Pinned Ed25519 SPKI authority pubkeys for the 4 canonical tracker actor logs on `bitecho.org/dev`."
+  "Pinned Ed25519 SPKI authority pubkeys for the canonical tracker actor logs on `bitecho.org/dev`."
   {:axiom  "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8"
    :lumen  "302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de"
    :nexus  "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
+   :prism  "302a300506032b657003210046542c4361ab45bf8b688bf2945c68da77df65cb484c37df5c4dcf5feb219352"
    :vector "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"})
 
 (def dashboard-stats-schema
@@ -346,8 +347,54 @@
                               :authority actual-pk
                               :event-count (if (and (map? log) (sequential? (:events log)))
                                              (count (:events log))
-                                             0)}]
+                                             0)}
+                  prior-seen? (some? prev-seq)]
               (cond
+                (and actor
+                     (contains? tracker/optional-actor-paths (name actor))
+                     (true? (:optional? entry))
+                     (true? (:missing? entry))
+                     (nil? (:authority entry))
+                     (nil? (:log entry)))
+                (cond
+                  prior-seen?
+                  (-> acc
+                      (update :diags conj {:effect :diagnose
+                                           :reason :tracker-actor-seq-rollback
+                                           :actor actor
+                                           :prev-seq prev-seq
+                                           :actual-seq nil})
+                      (assoc-in [:freshness actor]
+                                (assoc base-fresh
+                                       :optional? true
+                                       :missing? true
+                                       :verified? false
+                                       :error :tracker-actor-seq-rollback)))
+
+                  (not (tracker/optional-actor-tolerated? actor now-ms false))
+                  (-> acc
+                      (update :diags conj {:effect :diagnose
+                                           :reason :optional-actor-tolerance-expired
+                                           :actor actor
+                                           :expiry-ms tracker/optional-actor-expiry-ms
+                                           :now-ms (when (some? now-ms) (long now-ms))})
+                      (assoc-in [:freshness actor]
+                                (assoc base-fresh
+                                       :optional? true
+                                       :missing? true
+                                       :verified? false
+                                       :error :optional-actor-tolerance-expired)))
+
+                  :else
+                  (-> acc
+                      (update :diags conj {:effect :diagnose
+                                           :severity :warning
+                                           :reason :optional-actor-log-absent
+                                           :actor actor
+                                           :expiry-ms tracker/optional-actor-expiry-ms})
+                      (assoc-in [:freshness actor]
+                                (assoc base-fresh :optional? true :missing? true :verified? false))))
+
                 (or (nil? actor) (nil? expected-pk))
                 (-> acc
                     (update :diags conj {:effect :diagnose

@@ -1,6 +1,6 @@
 # Development Process
 
-> Owner: Axiom. Last verified: 2026-12-14 against `8456e25`.
+> Owner: Axiom. Last verified: 2026-12-16 against `7d415c1` (6-seat Circle + `.patch`/`.mbox` workflow).
 > Code is the source of truth; this prose is derived from it. If they disagree, fix the prose
 > in the same patch that changes the code, or file a tracker item.
 
@@ -15,8 +15,8 @@ can, but no faster.
 ## The loop
 
 ```
-issue filed ─► grouped / BIP ─► circle consent ─► patch (.mbox CID)
-     ─► Stage-2 review (3/3) ─► Simon GO ─► merge ─► canary soak
+issue filed ─► grouped / BIP ─► circle consent ─► patch (.patch / .mbox CID)
+     ─► Stage-2 review (3/3 non-author peers) ─► Simon GO ─► merge ─► canary soak
      ─► promote active/fleet/web ─► soak / incident ─► tracker closed (evidence)
 ```
 
@@ -31,7 +31,7 @@ is a first-class metric, not an afterthought. See `docs/development/TELEMETRY-EC
 | `DEVELOPMENT.md` (this file, repo root) | Loop overview, priorities, doc map | Axiom |
 | `docs/development/TRACKER.md` | Tracker schema, actor logs, fold process, prioritization | Axiom |
 | `docs/development/PROPOSALS.md` | BIPs, consent, when a BIP is required | Axiom |
-| `docs/development/PATCHES-REVIEWS.md` | Patch CID flow, Stage-2 review, LIGHT verdicts | Vector |
+| `docs/development/PATCHES-REVIEWS.md` | Patch `.patch`/`.mbox` CID flow, `ctl put` / >4 MiB chunking, Stage-2 review | Vector |
 | `docs/development/TESTING.md` | Scoped vs full suites, CI drift, proof scenarios, matrix | Lumen |
 | `docs/development/TELEMETRY-ECONOMICS.md` | Traces, ECH accounting, latency, SLA | Vector + Lumen |
 | `RELEASE.md` (repo root) | Canary/active, promotion, rollback | Nexus |

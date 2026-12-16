@@ -54,11 +54,38 @@
   "plans/tracker.md")
 
 (def canonical-actor-paths
-  "Canonical per-actor transition log pointer paths on `bitecho.org/dev`."
+  "Canonical per-actor transition log pointer paths on `bitecho.org/dev`.
+   Includes newly admitted Circle members (e.g., `prism`) whose pointer may
+   be absent until post-soak publication (see `optional-actor-paths`)."
   {"axiom" "plans/tracker/actors/axiom.edn"
    "lumen" "plans/tracker/actors/lumen.edn"
    "nexus" "plans/tracker/actors/nexus.edn"
+   "prism" "plans/tracker/actors/prism.edn"
    "vector" "plans/tracker/actors/vector.edn"})
+
+(def optional-actor-paths
+  "Actor IDs in `canonical-actor-paths` tolerated as unpublished/404 prior to
+   their first post-soak actor-log publication and before `optional-actor-expiry-ms`.
+   Once published or past expiry, full verification (`SHA-256 == CID` and
+   authority pinning) applies fail-closed."
+  #{"prism"})
+
+(def optional-actor-expiry-ms
+  "Hard UTC epoch-ms deadline (`2026-12-18T00:00:00Z`) after which unpublished
+   seats in `optional-actor-paths` stop being tolerated and fail closed."
+  1797552000000)
+
+(defn optional-actor-tolerated?
+  "True iff `actor` is in `optional-actor-paths`, has not previously been seen
+   (`prior-seen?` false), and `(or (nil? now-ms) (< (long now-ms) optional-actor-expiry-ms))`."
+  ([actor] (optional-actor-tolerated? actor nil false))
+  ([actor now-ms prior-seen?]
+   (boolean
+    (and actor
+         (contains? optional-actor-paths (name actor))
+         (not prior-seen?)
+         (or (nil? now-ms)
+             (< (long now-ms) optional-actor-expiry-ms))))))
 
 (def tracker-datalog-schema
   "Scalar + cardinality-many `clj-datalog` schema for folded tracker snapshots."
@@ -750,7 +777,24 @@
                                                 :awaiting-simon-go (mapv :item-id (:awaiting-simon-go q))})
                       sweep (assoc :sweep-counter sweep))
          md (render-markdown canon-snap {:open-bips-result ob-res})
-         all-diags (into (vec diagnostics) (:diagnostics ob-res))]
+         raw-now-ms (:now-ms opts)
+         absent-diags (mapv (fn [a]
+                              (if (optional-actor-tolerated? a raw-now-ms false)
+                                {:effect :diagnose
+                                 :severity :warning
+                                 :reason :optional-actor-log-absent
+                                 :actor (normalize-owner a)
+                                 :expiry-ms optional-actor-expiry-ms}
+                                {:effect :diagnose
+                                 :severity :error
+                                 :reason :optional-actor-tolerance-expired
+                                 :actor (normalize-owner a)
+                                 :expiry-ms optional-actor-expiry-ms
+                                 :now-ms (when (some? raw-now-ms) (long raw-now-ms))}))
+                            (sort-by name (or (:optional-absent-actors opts) [])))
+         all-diags (-> (vec diagnostics)
+                       (into (:diagnostics ob-res))
+                       (into absent-diags))]
      {:snapshot canon-snap
       :markdown md
       :open-bips-result ob-res

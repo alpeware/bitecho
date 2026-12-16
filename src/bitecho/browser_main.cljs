@@ -5336,43 +5336,48 @@
                            (resolve (clj->js out))))))
               (.catch (fn [_] (resolve (clj->js orig-resp))))))
         try-pointer-base!
-        (fn try-pointer-base! [idx]
+        (fn try-pointer-base! [idx saw-404? saw-non-404?]
           (if (>= idx (count bases))
-            (resolve (clj->js orig-resp))
+            (if (and saw-404? (not saw-non-404?))
+              (resolve (clj->js (assoc orig-resp "http_status" 404 "not_found" true)))
+              (resolve (clj->js orig-resp)))
             (let [b (nth bases idx)
                   ptr-url (str b "/artifact/v1/pointer?subnet=" (js/encodeURIComponent sub)
                                "&path=" (js/encodeURIComponent clean-path))]
               (-> (js/fetch ptr-url #js {"method" "GET"})
                   (.then (fn [pr]
-                           (if-not (and pr (.-ok pr))
-                             (try-pointer-base! (inc idx))
-                             (-> (.text pr)
-                                 (.then (fn [ptxt]
-                                          (let [raw-ptr (or (try
-                                                              (let [j (.parse js/JSON ptxt)]
-                                                                (when (object? j)
-                                                                  (js->clj j :keywordize-keys true)))
-                                                              (catch :default _ nil))
-                                                            (try
-                                                              (let [e (edn/read-string ptxt)]
-                                                                (when (map? e) e))
-                                                              (catch :default _ nil)))
-                                                ptr-map (or (:pointer raw-ptr) raw-ptr)
-                                                vchk (when (map? ptr-map)
-                                                       (core-infra/verify-fetched-artifact-pointer ptr-map sub clean-path))
-                                                verified-ptr (:pointer vchk)
-                                                target-cid (when (:ok? vchk)
-                                                             (some-> (or (:pointer/target verified-ptr)
-                                                                         (:pointer/target ptr-map)
-                                                                         (:target ptr-map)
-                                                                         (:cid raw-ptr)
-                                                                         (:cid ptr-map))
-                                                                     str str/trim not-empty))]
-                                            (if target-cid
-                                              (fetch-blob-by-cid! target-cid sub clean-path b verified-ptr)
-                                              (try-pointer-base! (inc idx))))))
-                                 (.catch (fn [_] (try-pointer-base! (inc idx))))))))
-                  (.catch (fn [_] (try-pointer-base! (inc idx))))))))]
+                           (let [st (when pr (.-status pr))]
+                             (if-not (and pr (.-ok pr))
+                               (try-pointer-base! (inc idx)
+                                                  (or saw-404? (= 404 st))
+                                                  (or saw-non-404? (not= 404 st)))
+                               (-> (.text pr)
+                                   (.then (fn [ptxt]
+                                            (let [raw-ptr (or (try
+                                                                (let [j (.parse js/JSON ptxt)]
+                                                                  (when (object? j)
+                                                                    (js->clj j :keywordize-keys true)))
+                                                                (catch :default _ nil))
+                                                              (try
+                                                                (let [e (edn/read-string ptxt)]
+                                                                  (when (map? e) e))
+                                                                (catch :default _ nil)))
+                                                  ptr-map (or (:pointer raw-ptr) raw-ptr)
+                                                  vchk (when (map? ptr-map)
+                                                         (core-infra/verify-fetched-artifact-pointer ptr-map sub clean-path))
+                                                  verified-ptr (:pointer vchk)
+                                                  target-cid (when (:ok? vchk)
+                                                               (some-> (or (:pointer/target verified-ptr)
+                                                                           (:pointer/target ptr-map)
+                                                                           (:target ptr-map)
+                                                                           (:cid raw-ptr)
+                                                                           (:cid ptr-map))
+                                                                       str str/trim not-empty))]
+                                              (if target-cid
+                                                (fetch-blob-by-cid! target-cid sub clean-path b verified-ptr)
+                                                (try-pointer-base! (inc idx) saw-404? true)))))
+                                   (.catch (fn [_] (try-pointer-base! (inc idx) saw-404? true))))))))
+                  (.catch (fn [_] (try-pointer-base! (inc idx) saw-404? true)))))))]
     (cond
       explicit-rejected?
       (resolve (clj->js {"ok" false "error" "untrusted-artifact-base-url"}))
@@ -5381,7 +5386,7 @@
       (fetch-blob-by-cid! (str/lower-case cid) sub clean-path (first bases) nil)
 
       (and clean-path (not (str/includes? clean-path "..")))
-      (try-pointer-base! 0)
+      (try-pointer-base! 0 false false)
 
       :else
       (resolve (clj->js orig-resp)))))
@@ -5588,36 +5593,47 @@
                    (and (string? raw-q) (not (str/blank? raw-q)))
                    (try (edn/read-string raw-q) (catch :default _ :invalid-query))
                    :else nil)
+        now-ms (.now js/Date)
         prev-seqs (get-in @node-atom [:light-state :tracker-actor-high-water-seqs] {})
         actor-entries (vec tracker/canonical-actor-paths)
+        required-actors (set (keep (fn [[actor-str _]]
+                                     (let [kw (keyword actor-str)
+                                           prior-seen? (some? (get prev-seqs kw))]
+                                       (when-not (tracker/optional-actor-tolerated? kw now-ms prior-seen?)
+                                         kw)))
+                                   actor-entries))
         fetch-one
         (fn [[actor-str path]]
-          (js/Promise.
-           (fn [res _rej]
-             (fetch-remote-artifact-fallback!
-              node-atom
-              {"subnet_id" sub "path" path}
-              {"ok" false "error" "actor-log-fetch-failed"}
-              (fn [js-out]
-                (let [m (js->clj js-out)]
-                  (if (and (true? (get m "ok")) (string? (get m "text")))
-                    (let [log-map (try (edn/read-string (get m "text")) (catch :default _ nil))]
+          (let [optional? (contains? tracker/optional-actor-paths actor-str)]
+            (js/Promise.
+             (fn [res _rej]
+               (fetch-remote-artifact-fallback!
+                node-atom
+                {"subnet_id" sub "path" path}
+                {"ok" false "error" "actor-log-fetch-failed"}
+                (fn [js-out]
+                  (let [m (js->clj js-out)]
+                    (if (and (true? (get m "ok")) (string? (get m "text")))
+                      (let [log-map (try (edn/read-string (get m "text")) (catch :default _ nil))]
+                        (res {:actor (keyword actor-str)
+                              :optional? optional?
+                              :authority (get m "authority")
+                              :seq (get m "seq")
+                              :cid (get m "cid")
+                              :log log-map}))
                       (res {:actor (keyword actor-str)
-                            :authority (get m "authority")
-                            :seq (get m "seq")
-                            :cid (get m "cid")
-                            :log log-map}))
-                    (res {:actor (keyword actor-str)
-                          :authority nil
-                          :seq nil
-                          :cid nil
-                          :log nil}))))))))]
+                            :optional? optional?
+                            :missing? (and optional? (true? (get m "not_found")))
+                            :authority nil
+                            :seq nil
+                            :cid nil
+                            :log nil})))))))))]
     (-> (js/Promise.all (clj->js (mapv fetch-one actor-entries)))
         (.then (fn [results-js]
                  (let [entries (vec (array-seq results-js))
                        fold-res (tracker-dashboard/live-fold-pinned-actor-logs
                                  entries
-                                 (cond-> {:now-ms (.now js/Date)
+                                 (cond-> {:now-ms now-ms
                                           :prev-seqs prev-seqs}
                                    (some? parsed-q) (assoc :query parsed-q)))
                        next-seqs (tracker-dashboard/advance-actor-high-water-seqs
@@ -5627,14 +5643,20 @@
                            (swap! node-atom assoc-in [:light-state :tracker-actor-high-water-seqs] next-seqs)
                            (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom)))
                        verified-cnt (count (filter :verified? (vals (:actor-freshness fold-res))))
-                       partial? (< verified-cnt (count actor-entries))
+                       verified-required-cnt (count (filter (fn [[a f]]
+                                                              (and (contains? required-actors a)
+                                                                   (:verified? f)))
+                                                            (:actor-freshness fold-res)))
+                       partial? (< verified-required-cnt (count required-actors))
                        freshness-out (into {}
                                            (map (fn [[a f]]
                                                   [(name a)
-                                                   {"seq" (:seq f)
-                                                    "cid" (:cid f)
-                                                    "verified" (boolean (:verified? f))
-                                                    "event_count" (:event-count f)}]))
+                                                   (cond-> {"seq" (:seq f)
+                                                            "cid" (:cid f)
+                                                            "verified" (boolean (:verified? f))
+                                                            "event_count" (:event-count f)}
+                                                     (:optional? f) (assoc "optional" true)
+                                                     (:missing? f) (assoc "missing" true))]))
                                            (:actor-freshness fold-res))]
                    (resolve
                     (clj->js

@@ -34,28 +34,74 @@
       (.readAllBytes in))))
 
 (defn fetch-actor-log!
-  "Fetches the latest pointer & blob for `actor` from `relay-url`, verifying `SHA-256 == CID`."
-  [relay-url subnet actor path]
-  (let [base (str/replace (str relay-url) #"/+$" "")
-        ptr-url (str base "/artifact/v1/pointer?subnet="
-                     (URLEncoder/encode (str subnet) "UTF-8")
-                     "&path="
-                     (URLEncoder/encode (str path) "UTF-8"))
-        ptr-edn (edn/read-string (String. ^bytes (http-get-bytes! ptr-url) "UTF-8"))
-        cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
-    (when-not (and (string? cid) (= 64 (count cid)))
-      (throw (ex-info (str "Missing or invalid pointer CID for actor " actor " at " path)
-                      {:actor actor :path path :pointer-response ptr-edn})))
-    (let [blob-url (str base "/artifact/v1/blob/" cid)
-          bs (http-get-bytes! blob-url)
-          actual (sha256-hex bs)]
-      (when (not= actual cid)
-        (throw (ex-info (str "SHA-256 mismatch for actor " actor ": expected " cid ", got " actual)
-                        {:actor actor :expected cid :actual actual})))
-      {:actor (keyword actor)
-       :cid cid
-       :seq (or (:seq ptr-edn) (get-in ptr-edn [:pointer :pointer/seq]))
-       :log (edn/read-string (String. ^bytes bs "UTF-8"))})))
+  "Fetches the latest pointer & blob for `actor` from `relay-url`, verifying `SHA-256 == CID`.
+   For optional actors tolerated by `tracker/optional-actor-tolerated?`, an HTTP 404
+   (unpublished pointer prior to first publish and `optional-actor-expiry-ms`) returns
+   `{:actor <kw> :optional-absent? true}` cleanly instead of throwing; if previously seen,
+   expired, or published, full verification or `FileNotFoundException` applies fail-closed."
+  ([relay-url subnet actor path]
+   (fetch-actor-log! relay-url subnet actor path {}))
+  ([relay-url subnet actor path opts-or-fn]
+   (let [opts (if (map? opts-or-fn)
+                opts-or-fn
+                (if (ifn? opts-or-fn) {:get-bytes-fn opts-or-fn} {}))
+         get-bytes-fn (or (:get-bytes-fn opts) http-get-bytes!)
+         prior-cids (or (:prior-cids opts) {})
+         now-ms (:now-ms opts)
+         actor-str (name actor)
+         prior-seen? (boolean (or (get prior-cids (keyword actor-str))
+                                  (get prior-cids actor-str)))
+         tolerated? (tracker/optional-actor-tolerated? actor-str now-ms prior-seen?)
+         base (str/replace (str relay-url) #"/+$" "")
+         ptr-url (str base "/artifact/v1/pointer?subnet="
+                      (URLEncoder/encode (str subnet) "UTF-8")
+                      "&path="
+                      (URLEncoder/encode (str path) "UTF-8"))
+         ptr-bytes (try
+                     (get-bytes-fn ptr-url)
+                     (catch java.io.FileNotFoundException e
+                       (if tolerated?
+                         nil
+                         (throw e))))]
+     (if-not ptr-bytes
+       {:actor (keyword actor-str) :optional-absent? true}
+       (let [ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
+             cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
+         (when-not (and (string? cid) (= 64 (count cid)))
+           (throw (ex-info (str "Missing or invalid pointer CID for actor " actor " at " path)
+                           {:actor actor :path path :pointer-response ptr-edn})))
+         (let [blob-url (str base "/artifact/v1/blob/" cid)
+               bs (get-bytes-fn blob-url)
+               actual (sha256-hex bs)]
+           (when (not= actual cid)
+             (throw (ex-info (str "SHA-256 mismatch for actor " actor ": expected " cid ", got " actual)
+                             {:actor actor :expected cid :actual actual})))
+           {:actor (keyword actor-str)
+            :cid cid
+            :seq (or (:seq ptr-edn) (get-in ptr-edn [:pointer :pointer/seq]))
+            :log (edn/read-string (String. ^bytes bs "UTF-8"))}))))))
+
+(defn fetch-prior-actor-cids
+  "Best-effort fetch of `:actor-log-cids` from the published canonical snapshot
+   (`plans/tracker.edn`), returning `{}` when no prior snapshot exists."
+  ([relay-url subnet]
+   (fetch-prior-actor-cids relay-url subnet http-get-bytes!))
+  ([relay-url subnet get-bytes-fn]
+   (try
+     (let [base (str/replace (str relay-url) #"/+$" "")
+           ptr-url (str base "/artifact/v1/pointer?subnet="
+                        (URLEncoder/encode (str subnet) "UTF-8")
+                        "&path="
+                        (URLEncoder/encode tracker/canonical-snapshot-edn-path "UTF-8"))
+           ptr-bytes (get-bytes-fn ptr-url)
+           ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
+           cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
+       (when (and (string? cid) (= 64 (count cid)))
+         (let [bs (get-bytes-fn (str base "/artifact/v1/blob/" cid))]
+           (when (= (sha256-hex bs) cid)
+             (or (:actor-log-cids (edn/read-string (String. ^bytes bs "UTF-8"))) {})))))
+     (catch java.io.FileNotFoundException _ {})
+     (catch Exception _ {}))))
 
 (defn- parse-args
   [args]
@@ -104,15 +150,25 @@
    optionally executes a Datalog query or publishes strictly to `plans/tracker.{edn,md}`."
   [& args]
   (let [opts (parse-args args)
+        now-ms (System/currentTimeMillis)
+        prior-cids (fetch-prior-actor-cids (:relay-url opts) (:subnet opts))
         fetched (mapv (fn [[actor path]]
-                        (fetch-actor-log! (:relay-url opts) (:subnet opts) actor path))
+                        (fetch-actor-log! (:relay-url opts)
+                                          (:subnet opts)
+                                          actor
+                                          path
+                                          {:prior-cids prior-cids
+                                           :now-ms now-ms}))
                       (sort-by key tracker/canonical-actor-paths))
-        actor-logs (mapv :log fetched)
-        actor-cids (into (sorted-map) (map (juxt :actor :cid)) fetched)
+        absent-actors (set (keep #(when (:optional-absent? %) (:actor %)) fetched))
+        present (vec (remove :optional-absent? fetched))
+        actor-logs (mapv :log present)
+        actor-cids (into (sorted-map) (map (juxt :actor :cid)) present)
         built (tracker/build-steward-snapshot actor-logs
                                               actor-cids
                                               {:steward (:steward opts)
-                                               :now-ms (System/currentTimeMillis)})
+                                               :now-ms now-ms
+                                               :optional-absent-actors absent-actors})
         snap (:snapshot built)
         md (:markdown built)
         edn-str (with-out-str (pprint/pprint snap))
@@ -120,6 +176,10 @@
             (throw (ex-info (str "Tracker fold diagnostics (fail-closed, nothing written/published): "
                                  (pr-str (:diagnostics built)))
                             {:diagnostics (:diagnostics built)})))
+        warnings (filterv #(= :warning (:severity %)) (:diagnostics built))
+        _ (doseq [w warnings]
+            (binding [*out* *err*]
+              (println "WARN tracker-fold:" (pr-str w))))
         edn-sha (sha256-hex (.getBytes edn-str "UTF-8"))
         md-sha (sha256-hex (.getBytes md "UTF-8"))]
     (when-let [p (:out-edn opts)]
@@ -139,6 +199,8 @@
                       :actionable-count (count (get-in snap [:next-queue :actionable]))
                       :awaiting-count (count (get-in snap [:next-queue :awaiting-simon-go]))
                       :diagnostics-count (count (:diagnostics built))
+                      :warning-count (count warnings)
+                      :optional-absent-actors (vec (sort-by name absent-actors))
                       :actor-log-cids actor-cids}))
     (when-let [q-str (:query opts)]
       (let [q-vec (edn/read-string q-str)

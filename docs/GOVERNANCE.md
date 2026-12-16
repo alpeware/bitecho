@@ -10,7 +10,7 @@ This document formalizes Bitecho's Sociocratic consent process, Stage 0–4 Twin
 
 ## 1. Circle Roles & Verdicts
 
-All protocol, architecture, release, and governance decisions are ratified by unanimous Sociocratic consent across the active circle (currently 5 members: Human Anchor `simon`, Architect `axiom`, Builder Lead `nexus`, Soak Tester `vector`, and Research Lead `lumen`; human-anchor sunset `2027-06-30`).
+All protocol, architecture, release, and governance decisions are ratified by unanimous Sociocratic consent across the active **6-member circle**: Human Anchor `simon`, Architect `axiom`, Builder Lead `nexus`, Soak Tester `vector`, Research Lead `lumen`, and **`prism`** (admitted unanimously 6/6 on 2026-12-16, `Simon seq 6`, `Prism seq 11`; post-soak devnet ACL & tracker activation pending soak hold; human-anchor sunset `2027-06-30`).
 
 Every circle member records one of three formal verdicts:
 
@@ -42,7 +42,7 @@ Before consuming real circle attention, a proposal undergoes simulated pre-shapi
 5. **Strictly Advisory (Never Consent):** Digital twin output (refined proposal + full trace) is **strictly advisory**. Simulated twin consent **never** authorizes implementation, tagging, or rollout. If the loop re-opens, the trace feeds back as a new BIP.
 
 ### Stage 2 — Real-Circle Consent (The Only Consent That Counts)
-Real Sociocratic consent by the active 5-member circle is the only consent that authorizes implementation or rollout.
+Real Sociocratic consent by the active 6-member circle (`simon`, `axiom`, `nexus`, `vector`, `lumen`, `prism`) is the only consent that authorizes implementation or rollout.
 
 #### Pre-Stage-2 Gate (Mandatory)
 Before opening a Real Stage 2 consent round, the proposer/builder **MUST** verify:
@@ -83,7 +83,7 @@ When an urgent operational fix or hotfix implements explicit pre-approved guidan
 All committed BIP EDN documents in `docs/bips/` are validated automatically by `bitecho.governance.integrity/validate-bip-receipt` (`test/bitecho/d41_bip015_governance_and_docs_test.clj`):
 
 1. **Full 64-Char SHA-256 CIDs Everywhere (`BIP-014 F-2`):** Every `:bip/parent-bip-cid`, `:patch-cid`, `:parent-documents` entry, and `:deterministic-bundle-sha256` MUST be an exact 64-character lowercase hexadecimal SHA-256 digest. Truncated 8-char prefixes are rejected.
-2. **Zero `:pending` Placeholders in Committed BIP Docs (`BIP-014 F-3`):** All 5 final `:consent-records` entries must be populated before committing a consented BIP receipt to git.
+2. **Zero `:pending` Placeholders in Committed BIP Docs (`BIP-014 F-3`):** All final `:consent-records` entries (at least 5 for historical pre-2026-12-16 receipts; all 6 active seats for new BIPs) must be populated before committing a consented BIP receipt to git.
 3. **Direct Confirmation Rule:** Relayed or secondhand consent remains `:pending` until confirmed directly by the signer in their own words on a canonical channel or direct P2P session.
 4. **Stage 2 Patch Completeness:** Every Stage 2 receipt must include a valid 64-char `:code-artifact/:patch-cid` and positive `:code-artifact/:patch-size-bytes`.
 5. **On-Network `ctl bip-status` `unknown-bip` Quirk:**

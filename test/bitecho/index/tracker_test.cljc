@@ -306,7 +306,9 @@
   (testing "canonical paths pin strictly to plans/tracker.{edn,md} (never nested plans/tracker/tracker.*)"
     (is (= "plans/tracker.edn" tracker/canonical-snapshot-edn-path))
     (is (= "plans/tracker.md" tracker/canonical-snapshot-md-path))
-    (is (= #{"axiom" "lumen" "nexus" "vector"} (set (keys tracker/canonical-actor-paths))))
+    (is (= #{"axiom" "lumen" "nexus" "prism" "vector"} (set (keys tracker/canonical-actor-paths))))
+    (is (= "plans/tracker/actors/prism.edn" (get tracker/canonical-actor-paths "prism")))
+    (is (= #{"prism"} tracker/optional-actor-paths))
     (is (not (str/includes? tracker/canonical-snapshot-edn-path "plans/tracker/tracker"))))
 
   (testing "L4: build-steward-snapshot & render-markdown include full counts, gates, evidence, and All Items table"

@@ -47,9 +47,9 @@ issue ─► grouping ─► BIP draft ─► circle consent ─► implementati
 
 - Main + patch only. Feature branches are for local development and must not land
   on the central repo (BIP-043).
-- Patches travel as `.mbox` CID artifacts: publish the artifact, send only its CID.
+- Patches travel as `.patch` (`git diff origin/main..HEAD > ...`) or `.mbox` (`git format-patch`) CID artifacts on `bitecho.org/dev` (`patches/<slug>-r<n>.patch`): publish via `bitecho-light-node ctl put` (or `artifact-put-chunked` for artifacts exceeding the `4 MiB` single-blob limit), send only its CID.
   Git is for after merge; no branch push for review.
-- Large shares likewise: publish the artifact, send the CID, not content in chunks.
+- Large shares likewise: publish the artifact (using `artifact-put-chunked` above `4 MiB`), send the CID, not content in chunks.
 - Classification: lifecycle constants live in genesis; everything else is a pointer
   multisig on the network. Drafts reference the authority model, they don't restate it.
 - Schema stance: maps open by default; additional values accepted unless a closed
