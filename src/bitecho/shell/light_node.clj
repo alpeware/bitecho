@@ -1811,11 +1811,17 @@
                  (.POST (HttpRequest$BodyPublishers/ofString payload StandardCharsets/UTF_8))
                  (.build))]
      (try
-       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))]
+       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))
+             st (.statusCode resp)]
          (try
-           (json/read-str (.body resp))
+           (let [parsed (json/read-str (.body resp))]
+             (if (map? parsed)
+               (cond-> parsed
+                 (not (contains? parsed "status")) (assoc "status" st)
+                 (and (not (<= 200 st 299)) (not (contains? parsed "ok"))) (assoc "ok" false))
+               {"ok" (<= 200 st 299) "status" st "body" parsed}))
            (catch Exception _
-             {"ok" false "error" "invalid-json-response" "status" (.statusCode resp)})))
+             {"ok" false "error" "invalid-json-response" "status" st})))
        (catch Exception e
          {"ok" false "error" (.getMessage e)})))))
 
@@ -1866,11 +1872,17 @@
                true (.GET)
                true (.build))]
      (try
-       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))]
+       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))
+             st (.statusCode resp)]
          (try
-           (json/read-str (.body resp))
+           (let [parsed (json/read-str (.body resp))]
+             (if (map? parsed)
+               (cond-> parsed
+                 (not (contains? parsed "status")) (assoc "status" st)
+                 (and (not (<= 200 st 299)) (not (contains? parsed "ok"))) (assoc "ok" false))
+               {"ok" (<= 200 st 299) "status" st "body" parsed}))
            (catch Exception _
-             {"ok" false "error" "invalid-json-response" "status" (.statusCode resp)})))
+             {"ok" false "error" "invalid-json-response" "status" st})))
        (catch Exception e
          {"ok" false "error" (.getMessage e)})))))
 
@@ -1914,11 +1926,17 @@
                true (.POST (HttpRequest$BodyPublishers/ofString payload StandardCharsets/UTF_8))
                true (.build))]
      (try
-       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))]
+       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))
+             st (.statusCode resp)]
          (try
-           (json/read-str (.body resp))
+           (let [parsed (json/read-str (.body resp))]
+             (if (map? parsed)
+               (cond-> parsed
+                 (not (contains? parsed "status")) (assoc "status" st)
+                 (and (not (<= 200 st 299)) (not (contains? parsed "ok"))) (assoc "ok" false))
+               {"ok" (<= 200 st 299) "status" st "body" parsed}))
            (catch Exception _
-             {"ok" false "error" "invalid-json-response" "status" (.statusCode resp)})))
+             {"ok" false "error" "invalid-json-response" "status" st})))
        (catch Exception e
          {"ok" false "error" (.getMessage e)})))))
 
@@ -1941,11 +1959,17 @@
                  (.GET)
                  (.build))]
      (try
-       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))]
+       (let [resp (.send client req (HttpResponse$BodyHandlers/ofString))
+             st (.statusCode resp)]
          (try
-           (json/read-str (.body resp))
+           (let [parsed (json/read-str (.body resp))]
+             (if (map? parsed)
+               (cond-> parsed
+                 (not (contains? parsed "status")) (assoc "status" st)
+                 (and (not (<= 200 st 299)) (not (contains? parsed "ok"))) (assoc "ok" false))
+               {"ok" (<= 200 st 299) "status" st "body" parsed}))
            (catch Exception _
-             {"ok" false "error" "invalid-json-response" "status" (.statusCode resp)})))
+             {"ok" false "error" "invalid-json-response" "status" st})))
        (catch Exception e
          {"ok" false "error" (.getMessage e)})))))
 
@@ -2408,6 +2432,43 @@
     (and (fn? send-fn)
          (every? true? (mapv #(boolean (send-fn %)) envelopes)))))
 
+(defn- send-all-envelopes-async!
+  "CPS-compatible envelope sender for `handle-serve-line!` (`BUG-JVM-CTL-PUT-RELAY-SEND-FAILED`).
+   For `:http-relay` connections, preserves structured classification maps
+   (`{:ok? false :permanent? true :error ... :status ...}`) so semantic 4xx rejections
+   surface the upstream error without tearing down a healthy relay transport."
+  [conn envs cb]
+  (let [sfn (:send-fn conn)]
+    (cond
+      (or (nil? sfn) (empty? envs))
+      (cb (boolean (send-all-envelopes! sfn envs)))
+
+      (or (= :http-relay (:transport conn))
+          (= :http-relay (:validator-id conn)))
+      (loop [rem (vec envs)
+             all-ok? true
+             first-err nil]
+        (if (empty? rem)
+          (cb (if all-ok?
+                true
+                (or first-err false)))
+          (let [res-box (atom nil)
+                _ (try
+                    (sfn (first rem) #(reset! res-box %))
+                    (catch clojure.lang.ArityException _
+                      (reset! res-box {:ok? (boolean (sfn (first rem)))})))
+                res @res-box
+                ok? (if (map? res) (true? (:ok? res)) (true? res))
+                perm? (and (map? res) (true? (:permanent? res)))]
+            (if (and (not ok?) perm?)
+              (cb res)
+              (recur (rest rem)
+                     (and all-ok? ok?)
+                     (or first-err (when (and (not ok?) (map? res)) res)))))))
+
+      :else
+      (cb (boolean (send-all-envelopes! sfn envs))))))
+
 (defn- dispatch-auto-reply!
   "Sends auto-reply envelopes, attempting reconnect if connection is lost, or failing closed."
   [envelopes send-fn-atom state-atom conn-atom event-out reconnect-fn conn-opts]
@@ -2539,7 +2600,18 @@
   (ln-shared/connect-validators!
    identity bootstrap-descriptor opts
    {:make-relay-send-fn (fn [rurl o]
-                          (fn [env] (true? (get (submit-relay-envelope! rurl env o) "ok"))))
+                          (let [sa (:state-atom o)]
+                            (fn
+                              ([env]
+                               (true? (:ok? (light-core/classify-relay-send-result
+                                             (submit-relay-envelope! rurl env o)))))
+                              ([env send-cb]
+                               (let [res (submit-relay-envelope! rurl env o)
+                                     classified (light-core/classify-relay-send-result res)]
+                                 (when (and (not (:ok? classified)) sa)
+                                   (swap! sa update-in [:diagnostics :validator-relay-send-failed] (fnil inc 0)))
+                                 (when send-cb (send-cb classified))
+                                 (:ok? classified))))))
     :validate-node-fingerprints validate-node-fingerprints
     :invoke-custom-dialer! (fn [dialer id bs o on-res] (on-res (dialer id bs o)))
     :ordered-validator-candidates ordered-validator-candidates
@@ -3149,37 +3221,65 @@
                            #(reset! box %))
                           @box))]
           (if (:ok? rpc-try)
-            {:ok? true :endpoints [base-url] :transport (:transport rpc-try)}
-            (let [blob-auth (when (and needs-blob? blob blob-signer blob-pk (:blob/cid blob))
+            {:ok? true :endpoints [base-url] :confirmed-replicas [base-url] :transport (:transport rpc-try)}
+            (let [parse-json-safe (fn [s]
+                                    (when (and (string? s) (not (str/blank? s)))
+                                      (try (json/read-str s) (catch Exception _ nil))))
+                  blob-auth (when (and needs-blob? blob blob-signer blob-pk (:blob/cid blob))
                               (core-infra/sign-http-blob-auth blob-signer blob-pk (:blob/cid blob) (System/currentTimeMillis)))
-                  blob-res (if (and needs-blob? blob)
-                             (post-req! "/artifact/v1/blob"
-                                        (json/write-str {"bytes_hex" (basalt/bytes->hex (:blob/bytes blob))
-                                                         "cid" (:blob/cid blob)
-                                                         "media_type" (or (:blob/media-type blob) "application/octet-stream")})
-                                        "application/json"
-                                        30000
-                                        (merge (when (:blob/cid blob) {"X-Bitecho-Blob-Cid" (:blob/cid blob)})
-                                               blob-auth))
-                             {:ok? true :status 200})]
-              (if-not (:ok? blob-res)
+                  blob-eval (if (and needs-blob? blob)
+                              (let [br (post-req! "/artifact/v1/blob"
+                                                  (json/write-str {"bytes_hex" (basalt/bytes->hex (:blob/bytes blob))
+                                                                   "cid" (:blob/cid blob)
+                                                                   "media_type" (or (:blob/media-type blob) "application/octet-stream")})
+                                                  "application/json"
+                                                  30000
+                                                  (merge (when (:blob/cid blob) {"X-Bitecho-Blob-Cid" (:blob/cid blob)})
+                                                         blob-auth))
+                                    parsed (parse-json-safe (:body br))]
+                                (if (map? parsed)
+                                  (core-infra/evaluate-artifact-blob-upload-response
+                                   {:status (:status br)
+                                    :parsed-body parsed
+                                    :expected-cid (:blob/cid blob)})
+                                  (if (:ok? br)
+                                    {:ok? true :status (:status br)}
+                                    {:ok? false
+                                     :status (:status br)
+                                     :detail (or (when (and (string? (:body br)) (not (str/blank? (:body br))))
+                                                   (:body br))
+                                                 (str "http-" (:status br)))})))
+                              {:ok? true :status 200})]
+              (if-not (:ok? blob-eval)
                 {:ok? false
-                 :status (:status blob-res)
+                 :status (:status blob-eval)
                  :error "artifact-blob-upload-failed"
-                 :detail {:endpoint base-url :status (:status blob-res)}}
-                (let [ptr-res (if ptr
-                                (post-req! "/artifact/v1/pointer"
-                                           (pr-str ptr)
-                                           "application/edn"
-                                           15000
-                                           nil)
-                                {:ok? true :status 200})]
-                  (if (:ok? ptr-res)
-                    {:ok? true :endpoints [base-url]}
+                 :detail (or (:detail blob-eval) {:endpoint base-url :status (:status blob-eval)})}
+                (let [ptr-eval (if ptr
+                                 (let [pr (post-req! "/artifact/v1/pointer"
+                                                     (pr-str ptr)
+                                                     "application/edn"
+                                                     15000
+                                                     nil)
+                                       parsed (parse-json-safe (:body pr))]
+                                   (if (map? parsed)
+                                     (core-infra/evaluate-artifact-pointer-upload-response
+                                      {:status (:status pr)
+                                       :parsed-body parsed})
+                                     (if (:ok? pr)
+                                       {:ok? true :status (:status pr)}
+                                       {:ok? false
+                                        :status (:status pr)
+                                        :detail (or (when (and (string? (:body pr)) (not (str/blank? (:body pr))))
+                                                      (:body pr))
+                                                    (str "http-" (:status pr)))})))
+                                 {:ok? true :status 200})]
+                  (if (:ok? ptr-eval)
+                    {:ok? true :endpoints [base-url] :confirmed-replicas [base-url]}
                     {:ok? false
-                     :status (:status ptr-res)
+                     :status (:status ptr-eval)
                      :error "artifact-pointer-upload-failed"
-                     :detail {:endpoint base-url :status (:status ptr-res)}}))))))
+                     :detail (or (:detail ptr-eval) {:endpoint base-url :status (:status ptr-eval)})}))))))
         (catch Exception e
           {:ok? false
            :error "relay-upload-exception"
@@ -3554,6 +3654,7 @@
       :connection-live? connection-live?
       :send-routed-envelopes! send-routed-envelopes!
       :send-all-envelopes! send-all-envelopes!
+      :send-all-envelopes-async! send-all-envelopes-async!
       :reconnect-cps! (fn [rfn on-done] (on-done (try (rfn) (catch Exception _ nil))))
       :connect-validators! (fn [id bs copts on-done] (on-done (connect-validators! id bs copts)))
       :apply-conn-event! apply-conn-event!
@@ -3914,6 +4015,7 @@
                                    {:ok? false :error (or (.getMessage e) "auto-sync-tick-failed")}))))
       :connection-live? connection-live?
       :send-all-envelopes! send-all-envelopes!
+      :send-all-envelopes-async! send-all-envelopes-async!
       :reconnect-cps! (fn [rfn on-reconn] (on-reconn (rfn)))
       :apply-conn-event! apply-conn-event!
       :sync-conn-diagnostics! sync-conn-diagnostics!
@@ -4226,7 +4328,8 @@
                              :connect-validators! (fn [id bs copts on-done] (on-done (connect-validators! id bs copts)))
                              :sync-conn-diagnostics! sync-conn-diagnostics!
                              :build-recovery-envelopes build-reconnect-recovery-envelopes
-                             :send-all-envelopes! send-all-envelopes!}
+                             :send-all-envelopes! send-all-envelopes!
+                             :send-all-envelopes-async! send-all-envelopes-async!}
                             clojure.core/identity))
             mdns-host (mdns/generate-mdns-hostname)
             lan-ip (detect-lan-ipv4)

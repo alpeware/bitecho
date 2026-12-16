@@ -87,6 +87,7 @@
                                   :send-fn (:send-fn event)
                                   :node (:node event)
                                   :validator-id (:validator-id event)
+                                  :transport (:transport event)
                                   :failover-count (+ (:failover-count conn 0) failover-attempts)
                                   :dropped (+ (:dropped conn 0) failed-drop-count)
                                   :consecutive-send-failures 0
@@ -142,6 +143,18 @@
                            (assoc :last-error err
                                   :dropped (inc (:dropped conn 0))
                                   :consecutive-send-failures (inc (:consecutive-send-failures conn 0)))
+                           (push-diagnostic diag-eff))]
+          [new-conn [diag-eff]])
+
+        :send-rejected
+        (let [err (or (:error event) "send-rejected")
+              diag-eff (cond-> {:effect :diagnose
+                                :reason :send-rejected
+                                :error err}
+                         (some? (:status event)) (assoc :status (:status event)))
+              new-conn (-> conn
+                           (assoc :last-error err
+                                  :dropped (inc (long (:dropped conn 0))))
                            (push-diagnostic diag-eff))]
           [new-conn [diag-eff]])
 

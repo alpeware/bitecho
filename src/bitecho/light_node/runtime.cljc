@@ -499,18 +499,25 @@
 
 (defn merge-p2p-sessions-on-rollback
   "Rolls back light-node state to `prev-state` while preserving any `:p2p` sub-maps
-   established in `curr-state`, marking `:connected? false` and `:connection-error err`."
-  [prev-state curr-state err]
-  (let [p2p-sess (into {}
-                       (keep (fn [[k s]]
-                               (when-let [p (:p2p s)]
-                                 [k {:p2p p}])))
-                       (:sessions curr-state))]
-    (assoc (merge prev-state
-                  (when (seq p2p-sess)
-                    {:sessions (merge-with merge (:sessions prev-state) p2p-sess)}))
-           :connected? false
-           :connection-error err)))
+   established in `curr-state`. Marks `:connected? false` and `:connection-error err`
+   by default (`:mark-disconnected? true`); pass `{:mark-disconnected? false}` on
+   application-level semantic rejections so a healthy transport stays connected."
+  ([prev-state curr-state err]
+   (merge-p2p-sessions-on-rollback prev-state curr-state err {:mark-disconnected? true}))
+  ([prev-state curr-state err {:keys [mark-disconnected?] :or {mark-disconnected? true}}]
+   (let [p2p-sess (into {}
+                        (keep (fn [[k s]]
+                                (when-let [p (:p2p s)]
+                                  [k {:p2p p}])))
+                        (:sessions curr-state))
+         base (merge prev-state
+                     (when (seq p2p-sess)
+                       {:sessions (merge-with merge (:sessions prev-state) p2p-sess)}))]
+     (if mark-disconnected?
+       (assoc base
+              :connected? false
+              :connection-error err)
+       base))))
 
 (defn build-control-plane-failure-channels
   "Builds the failed transport channel descriptors for `deploy/route-control-plane-envelope`."

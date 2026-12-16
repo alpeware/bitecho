@@ -8372,10 +8372,11 @@
                       "diagnose" diag}
            :net-envelopes []
            :stdout-events []})
-        (let [diag {"reason" "artifact-replica-quorum-unmet"
-                    "confirmed_replicas" confirmed
-                    "upload_error" (or (:error net-receipt) "upload-failed")
-                    "status" (:status net-receipt)}]
+        (let [diag (cond-> {"reason" "artifact-replica-quorum-unmet"
+                            "confirmed_replicas" confirmed
+                            "upload_error" (or (:error net-receipt) "upload-failed")
+                            "status" (:status net-receipt)}
+                     (:detail net-receipt) (assoc "detail" (:detail net-receipt)))]
           {:ok? false
            :state (update-in state [:diagnostics :artifact-replica-quorum-unmet] (fnil inc 0))
            :response {"ok" false
@@ -9654,6 +9655,8 @@
   #{"not-found" "forbidden" "unauthorized" "bad-request"
     "invalid-envelope" "invalid-signature" "payload-too-large"
     "rate-limited" "policy-denied" "insufficient-burn"
+    "insufficient-balance" "stale-pointer-seq" "pointer-conflict"
+    "invalid-nonce" "duplicate-tx" "conflict" "unprocessable-entity"
     "invalid-dac" "invalid-dac-id" "invalid-dac-signature" "dac-required"})
 
 (defn permanent-relay-send-error?
@@ -9666,6 +9669,68 @@
             (string? err) (str/lower-case (str/trim err))
             :else nil)]
     (boolean (and s (contains? permanent-relay-send-errors s)))))
+
+(defn classify-relay-send-result
+  "Pure Sans-IO classifier for HTTP relay `/relay/v1/send` responses (`BUG-JVM-CTL-PUT-RELAY-SEND-FAILED`).
+   Distinguishes:
+   - `:ok` (`{:ok? true :kind :ok}`) — requires explicit ok AND non-error HTTP status (never lets `:ok true`
+     override a non-2xx HTTP status `>= 400`).
+   - `:semantic-rejection` (`{:ok? false :kind :semantic-rejection :permanent? true :error ... :status ...}`)
+     for application/validator 4xx rejections (excluding HTTP `408` timeout and `429` backpressure) or known
+     permanent error codes (e.g., `insufficient-burn`, `invalid-signature`, `stale-pointer-seq`). Must NOT tear
+     down a healthy light-node relay transport.
+   - `:transport-failure` (`{:ok? false :kind :transport-failure :permanent? false :error ... :status ...}`)
+     for network errors, timeouts (`408`), backpressure (`429`, preserving `:retry-after-ms`), or `5xx` responses."
+  [resp]
+  (let [raw-status (when (map? resp)
+                     (or (:status resp) (get resp "status")))
+        status (when (integer? raw-status) (long raw-status))
+        http-error-status? (boolean (and status (not (<= 200 status 299))))
+        ok? (and (not http-error-status?)
+                 (cond
+                   (map? resp) (boolean (or (true? (:ok? resp))
+                                            (true? (:ok resp))
+                                            (true? (get resp "ok"))))
+                   (true? resp) true
+                   :else false))]
+    (if ok?
+      {:ok? true :kind :ok}
+      (let [raw-err (when (map? resp)
+                      (or (:error resp) (get resp "error")))
+            err-str (let [s (cond
+                              (keyword? raw-err) (name raw-err)
+                              (string? raw-err) (str/trim raw-err)
+                              (some? raw-err) (str raw-err)
+                              :else nil)]
+                      (if (and s (not (str/blank? s)))
+                        s
+                        (if status
+                          (str "http-" status)
+                          "relay-send-failed")))
+            raw-retry (when (map? resp)
+                        (or (:retry-after-ms resp)
+                            (:retry_after_ms resp)
+                            (get resp "retry_after_ms")
+                            (get resp "retry-after-ms")))
+            retry-after-ms (when (and (number? raw-retry) (not (neg? raw-retry)))
+                             (long raw-retry))
+            http-transient-status? (boolean (and status
+                                                 (or (= 408 status)
+                                                     (= 429 status)
+                                                     (>= status 500))))
+            http-4xx-semantic? (boolean (and status
+                                             (<= 400 status 499)
+                                             (not= 408 status)
+                                             (not= 429 status)))
+            semantic? (boolean (and (not http-transient-status?)
+                                    (or (permanent-relay-send-error? err-str)
+                                        http-4xx-semantic?)))]
+        (cond-> {:ok? false
+                 :kind (if semantic? :semantic-rejection :transport-failure)
+                 :permanent? semantic?
+                 :error err-str
+                 :status status}
+          (some? retry-after-ms) (assoc :retry-after-ms retry-after-ms))))))
 
 (defn hydrate-fetched-artifact-blob
   "Pure Sans-IO (#6 cold-start `artifact-get --cid`): verifies `sha256(blob-bytes) == cid`
