@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://bitecho.org https://ns1.bitecho.org https://ns2.bitecho.org https://ns3.bitecho.org; base-uri 'none'; form-action 'none';">
+  <title>BitEcho Statusz Telemetry</title>
+  <link rel="stylesheet" href="./statusz.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">SZ</div>
+      <div>
+        <h1>BitEcho Fleet &amp; Node Statusz</h1>
+        <p class="subtitle">Network-hosted read-only telemetry &middot; <code>ns1..ns3 /statusz</code> + <code>bitecho-mcp-v1</code></p>
+      </div>
+    </div>
+    <nav class="topbar-meta" aria-label="Dashboard controls and links">
+      <a class="nav-link" href="../">Hive Chat</a>
+      <a class="nav-link" href="../tracker/">Tracker</a>
+      <span id="transport-badge" class="badge badge-muted">Connecting...</span>
+      <span id="updated-meta" class="meta-text">Loading telemetry...</span>
+      <label class="select-label" for="poll-interval">Auto
+        <select id="poll-interval" aria-label="Auto refresh interval">
+          <option value="0">Off</option>
+          <option value="5000">5s</option>
+          <option value="15000" selected>15s</option>
+          <option value="30000">30s</option>
+        </select>
+      </label>
+      <button id="refresh-btn" class="btn" type="button">Refresh</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section id="alert-banner" class="banner banner-warn hidden" role="status"></section>
+    <section id="error-banner" class="banner banner-error hidden" role="alert"></section>
+
+    <section class="kpi-grid" aria-label="Fleet summary metrics">
+      <article class="kpi-card">
+        <div class="kpi-label">Consensus Epoch</div>
+        <div id="kpi-epoch" class="kpi-value accent-blue">--</div>
+        <div id="kpi-epoch-sub" class="kpi-sub">spread -- &middot; leader --</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Relays Online</div>
+        <div id="kpi-online" class="kpi-value accent-green">-- / 3</div>
+        <div id="kpi-online-sub" class="kpi-sub">quorum pending</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Peak Event-Loop p95</div>
+        <div id="kpi-lag" class="kpi-value">-- ms</div>
+        <div id="kpi-lag-sub" class="kpi-sub">peak max -- ms</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Sockets &amp; CLOSE_WAIT</div>
+        <div id="kpi-close-wait" class="kpi-value">--</div>
+        <div id="kpi-sockets-sub" class="kpi-sub">estab -- &middot; fds --</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Active Connections</div>
+        <div id="kpi-conns" class="kpi-value accent-purple">--</div>
+        <div id="kpi-conns-sub" class="kpi-sub">passthrough pairs: --</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">PQC &amp; Defense</div>
+        <div id="kpi-pqc" class="kpi-value accent-green">--</div>
+        <div id="kpi-defense-sub" class="kpi-sub">pressure: --</div>
+      </article>
+    </section>
+
+    <section class="panel" aria-label="Fleet telemetry">
+      <div class="panel-header">
+        <h2>Infra Relay Fleet Telemetry</h2>
+        <span id="fleet-quorum-badge" class="badge badge-muted">Checking quorum...</span>
+      </div>
+      <div class="table-wrap">
+        <table class="telemetry-table">
+          <thead>
+            <tr>
+              <th>Node</th>
+              <th>Role &amp; Transport</th>
+              <th>Finalized Epoch</th>
+              <th>Loop Lag (last/p95/max)</th>
+              <th>Snapshot p95</th>
+              <th>RSS / Heap / Unattr AB</th>
+              <th>CPU / Steal</th>
+              <th>CLOSE_WAIT / ESTAB / FDs</th>
+              <th>Conns / PT Pairs</th>
+              <th>PQC / Pressure</th>
+            </tr>
+          </thead>
+          <tbody id="fleet-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" aria-label="Local browser light node telemetry">
+      <div class="panel-header">
+        <h2>Local Browser Light Node (via Read-Only MCP Bridge)</h2>
+        <span id="local-node-badge" class="badge badge-muted">Detecting MCP host...</span>
+      </div>
+      <div id="local-node-empty" class="empty-note">
+        Waiting for read-only MCP bridge (<code>bitecho-mcp-v1</code>)... Open Hive Chat (<code>/app/</code>) in another tab or embed via <code>launchApp</code> for local browser light-node metrics and WebRTC wire <code>/statusz</code>.
+      </div>
+      <div id="local-node-grid" class="local-grid hidden">
+        <div class="local-card">
+          <div class="detail-label">Identity &amp; Runtime</div>
+          <div id="local-identity" class="kv-list"></div>
+        </div>
+        <div class="local-card">
+          <div class="detail-label">Chain, Balance &amp; Peers</div>
+          <div id="local-chain" class="kv-list"></div>
+        </div>
+        <div class="local-card">
+          <div class="detail-label">Memory, Latency &amp; Storage</div>
+          <div id="local-perf" class="kv-list"></div>
+        </div>
+        <div class="local-card">
+          <div class="detail-label">Subscribed Subnets</div>
+          <div id="local-subnets" class="chip-wrap"></div>
+        </div>
+      </div>
+      <div id="local-diags-wrap" class="local-diags hidden">
+        <div class="detail-label">Non-Zero Local Diagnostics (Read-Only Sanitized)</div>
+        <div id="local-diags" class="chip-wrap"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>BitEcho &middot; Zero-CDN, Strict-CSP Network-Hosted App &middot; Read-only MCP bridge (zero private keys exposed)</span>
+    <span id="schema-footer" class="mono">bitecho/statusz-dashboard-v1</span>
+  </footer>
+
+  <script src="./statusz.js" defer></script>
+</body>
+</html>

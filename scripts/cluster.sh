@@ -2183,6 +2183,9 @@ cmd_bump_pointers() {
     "web/app/tracker/index.html:${ROOT_DIR}/web/app/tracker/index.html"
     "web/app/tracker/tracker.js:${ROOT_DIR}/web/app/tracker/tracker.js"
     "web/app/tracker/tracker.css:${ROOT_DIR}/web/app/tracker/tracker.css"
+    "web/app/statusz/index.html:${ROOT_DIR}/web/app/statusz/index.html"
+    "web/app/statusz/statusz.js:${ROOT_DIR}/web/app/statusz/statusz.js"
+    "web/app/statusz/statusz.css:${ROOT_DIR}/web/app/statusz/statusz.css"
   )
 
   echo "==> [S-D41-5] Release Pointer-Bump Gate for ${version} (subnet=${subnet_id})"

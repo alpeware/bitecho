@@ -22,6 +22,7 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.index.statusz-dashboard :as statusz-dashboard]
             [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as tracker-dashboard]
             [bitecho.lifecycle.lock-core :as lock-core]
@@ -3753,6 +3754,82 @@
                (reset! sci-load-promise-atom p)
                p)))))))
 
+(def ^:private allowed-statusz-peers
+  #{"ns1" "ns2" "ns3" "node1" "node2" "node3"})
+
+(defn- execute-ctl-statusz!
+  [input-clj resolve]
+  (let [parsed-cli (cli/parse-cli-command input-clj)
+        cm (cond
+             (map? input-clj) input-clj
+             (:ok? parsed-cli) (:cmd-map parsed-cli)
+             :else {})
+        bad-url-val (some (fn [k]
+                            (let [v (or (get cm k) (get cm (keyword k)))]
+                              (when (and (some? v) (not (str/blank? (str v))))
+                                (str v))))
+                          ["url" "relay_url" "relay-url" "relay"])
+        peer-arg (or (get cm "peer") (:peer cm) "ns1")
+        peer-norm (str/lower-case (str/trim (str peer-arg)))
+        raw-tms (or (get cm "timeout_ms") (:timeout_ms cm) (:timeout-ms cm))
+        clamped-tms (statusz-dashboard/clamp-statusz-timeout-ms raw-tms)
+        q-opts (cond-> {:timeout-ms clamped-tms}
+                 (or (true? (get cm "relay_only"))
+                     (true? (:relay_only cm))
+                     (true? (:relay-only cm)))
+                 (assoc :relay-only? true))]
+    (cond
+      (or (some? bad-url-val)
+          (not (or (contains? allowed-statusz-peers peer-norm)
+                   (contains? #{"all" "fleet"} peer-norm))))
+      (resolve (clj->js {:ok false
+                         :cmd "statusz"
+                         :peer (or bad-url-val (str peer-arg))
+                         :error "invalid-statusz-peer"}))
+
+      (contains? #{"all" "fleet"} peer-norm)
+      (let [targets ["ns1" "ns2" "ns3"]]
+        (-> (js/Promise.all
+             (clj->js (mapv #(query-statusz! % q-opts) targets)))
+            (.then (fn [arr]
+                     (let [nodes (mapv (fn [idx r]
+                                         (let [peer (nth targets idx)
+                                               rj (js->clj r :keywordize-keys false)
+                                               ok? (true? (get rj "ok"))
+                                               cause (get rj "fallback_cause")]
+                                           (cond-> {:ok ok?
+                                                    :peer peer
+                                                    :transport (get rj "transport")
+                                                    :fallback (boolean (get rj "fallback"))}
+                                             (some? cause) (assoc :fallback_cause cause)
+                                             ok? (assoc :statusz rj)
+                                             (not ok?) (assoc :error (or (get rj "error") "statusz-failed")))))
+                                       (range (count targets))
+                                       (array-seq arr))
+                           fleet-sum (statusz-dashboard/summarize-fleet-telemetry
+                                      (mapv (fn [n] [(:peer n) n]) nodes))]
+                       (resolve (clj->js {:ok true
+                                          :cmd "statusz"
+                                          :fleet true
+                                          :nodes nodes
+                                          :summary (:summary fleet-sum)
+                                          :alerts (:alerts fleet-sum)})))))))
+
+      :else
+      (-> (query-statusz! peer-norm q-opts)
+          (.then (fn [res-js]
+                   (let [rj (js->clj res-js :keywordize-keys false)
+                         ok? (true? (get rj "ok"))
+                         cause (get rj "fallback_cause")]
+                     (resolve (clj->js (cond-> {:ok ok?
+                                                :cmd "statusz"
+                                                :peer peer-norm
+                                                :transport (get rj "transport")
+                                                :fallback (boolean (get rj "fallback"))}
+                                         (some? cause) (assoc :fallback_cause cause)
+                                         ok? (assoc :statusz rj)
+                                         (not ok?) (assoc :error (or (get rj "error") "statusz-failed"))))))))))))
+
 (defn ctl
   "Executes a CLI command string, token vector, or map against the browser node.
    Returns a Promise resolving to the JSON response map (Priority 4)."
@@ -3776,12 +3853,20 @@
                                (= (:cmd input-clj) "status")
                                (let [p (cli/parse-cli-command input-clj)]
                                  (and (:ok? p) (= "status" (:verb p)))))
+               statusz-cmd? (or (= input-clj "statusz")
+                                (= (get input-clj "cmd") "statusz")
+                                (= (:cmd input-clj) "statusz")
+                                (let [p (cli/parse-cli-command input-clj)]
+                                  (and (:ok? p) (= "statusz" (:verb p)))))
                live-fold-cmd? (or (= input-clj "tracker-live-fold")
                                   (= (get input-clj "cmd") "tracker-live-fold")
                                   (= (:cmd input-clj) "tracker-live-fold"))]
            (cond
              status-cmd?
              (resolve (get-status node-atom))
+
+             statusz-cmd?
+             (execute-ctl-statusz! input-clj resolve)
 
              live-fold-cmd?
              (execute-tracker-live-fold! node-atom input-clj resolve)
@@ -4326,6 +4411,9 @@
 
           (= norm-verb "status")
           (resolve (get-status node-atom))
+
+          (= norm-verb "statusz")
+          (execute-ctl-statusz! params-clj resolve)
 
           (= norm-verb "tracker-live-fold")
           (execute-tracker-live-fold! node-atom params-clj resolve)

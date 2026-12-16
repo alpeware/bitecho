@@ -22,7 +22,7 @@
 
 (def read-only-ctl-cmds
   "Explicit allowlist of `bitecho_ctl` commands permitted under read-only mode."
-  #{"status" "identity" "account" "peers" "discover" "directory-lookup"
+  #{"status" "statusz" "identity" "account" "peers" "discover" "directory-lookup"
     "capability-list" "capability-resolve" "inbox" "wait" "wait-event"
     "storage-get" "storage-list" "artifact-get" "artifact-list"
     "escrows" "bounties" "spend-dac-list" "vault-status"
@@ -236,18 +236,38 @@
               [:mutating cmd-map0]
 
               (= tname "bitecho_ctl")
-              (cond
-                (contains? forbidden-bridge-cmds cmd)
-                [:forbidden cmd-map0]
+              (let [nested (when (map? (get args "args")) (stringify-keys-shallow (get args "args")))]
+                (cond
+                  (contains? forbidden-bridge-cmds cmd)
+                  [:forbidden cmd-map0]
 
-                (contains? #{"inbox" "wait" "wait-event"} cmd)
-                (peek-safety-check args cmd-map0)
+                  (= cmd "statusz")
+                  (let [url-keys ["url" "relay_url" "relay-url" "relay"]
+                        has-url? (some (fn [m]
+                                         (some #(when (map? m)
+                                                  (let [v (get m %)]
+                                                    (and (some? v) (not (str/blank? (str v))))))
+                                               url-keys))
+                                       [cmd-map0 args nested])
+                        raw-peer (some (fn [m]
+                                         (when (map? m)
+                                           (get m "peer")))
+                                       [cmd-map0 args nested])
+                        peer-ok? (or (nil? raw-peer)
+                                     (contains? #{"ns1" "ns2" "ns3" "node1" "node2" "node3" "all" "fleet"}
+                                                (str/lower-case (str/trim (str raw-peer)))))]
+                    (if (or has-url? (not peer-ok?))
+                      [:forbidden cmd-map0]
+                      [:read-only cmd-map0]))
 
-                (contains? read-only-ctl-cmds cmd)
-                [:read-only cmd-map0]
+                  (contains? #{"inbox" "wait" "wait-event"} cmd)
+                  (peek-safety-check args cmd-map0)
 
-                :else
-                [:mutating cmd-map0])
+                  (contains? read-only-ctl-cmds cmd)
+                  [:read-only cmd-map0]
+
+                  :else
+                  [:mutating cmd-map0]))
 
               :else
               [:mutating cmd-map0])]
