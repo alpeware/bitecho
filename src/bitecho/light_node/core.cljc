@@ -6493,7 +6493,7 @@
          :net-envelopes []
          :stdout-events []}))))
 
-(defn- split-qualified-directory-name
+(defn split-qualified-directory-name
   "Splits a possibly domain-qualified `<domain>/<path...>` string into `[domain-or-nil path]`
    while preserving BIP-024 hierarchical slash paths (e.g. `root/protocol/dev/nexus`) and
    legacy flat nicknames (`P-SOAK-2` + `BIP-024`)."

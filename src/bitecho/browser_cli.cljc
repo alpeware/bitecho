@@ -329,6 +329,7 @@
                                 next-light)]
             {:ok? (boolean (get enriched-resp "ok" true))
              :verb verb
+             :cmd (get cmd-map "cmd")
              :state updated-state
              :response enriched-resp
              :net-envelopes (vec (or (:net-envelopes res) []))

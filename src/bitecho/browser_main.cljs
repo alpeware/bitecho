@@ -3862,6 +3862,8 @@
       #js {:ok true :stopped true})))
 
 (declare fetch-remote-artifact-fallback!)
+(declare execute-http-post-directory!)
+(declare fetch-remote-directory-fallback!)
 (declare execute-tracker-live-fold!)
 
 (defonce
@@ -4080,12 +4082,29 @@
                              (dial-browser-p2p-peer! node-atom dial-info))
                            (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
                            (notify-ui-listeners!)))
-                       (if (and (= "artifact-get" eff-verb)
+                       (let [dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects exec-res)))]
+                         (cond
+                           dir-eff
+                           (execute-http-post-directory! node-atom dir-eff exec-res cmd-map resolve)
+
+                           (and (= "directory-lookup" (:cmd exec-res))
+                                (not (true? (get resp "ok")))
+                                (exists? js/fetch)
+                                (not (or (get cmd-map "local_only")
+                                         (get cmd-map "local-only")
+                                         (:local-only (:opts parsed-cli))
+                                         (get-in parsed-cli [:opts "local-only"])
+                                         (get-in parsed-cli [:opts "local_only"]))))
+                           (fetch-remote-directory-fallback! node-atom cmd-map resp resolve)
+
+                           (and (= "artifact-get" eff-verb)
                                 (not (true? (get resp "ok")))
                                 (exists? js/fetch)
                                 (not (get cmd-map "local_only")))
-                         (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
-                         (resolve (clj->js resp)))))
+                           (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
+
+                           :else
+                           (resolve (clj->js resp))))))
                    dispatch-after-sci!
                    (fn []
                      ;; BIP-025 F7: Read-through hydration from IDB "bitecho-blob-cache" on storage-get / artifact-get hot miss.
@@ -4622,12 +4641,27 @@
                         (dial-browser-p2p-peer! node-atom dial-info))
                       (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
                       (notify-ui-listeners!))
-                    (if (and (= "artifact-get" norm-verb)
+                    (let [dir-eff (first (filter #(= :http/post-directory (:effect %)) (:effects exec-res)))]
+                      (cond
+                        dir-eff
+                        (execute-http-post-directory! node-atom dir-eff exec-res params-clj resolve)
+
+                        (and (= "directory-lookup" (:cmd exec-res))
+                             (not (true? (get resp "ok")))
+                             (exists? js/fetch)
+                             (not (or (get params-clj "local_only")
+                                      (get params-clj "local-only")
+                                      (get params-clj "localOnly"))))
+                        (fetch-remote-directory-fallback! node-atom params-clj resp resolve)
+
+                        (and (= "artifact-get" norm-verb)
                              (not (true? (get resp "ok")))
                              (exists? js/fetch)
                              (not (get params-clj "local_only")))
-                      (fetch-remote-artifact-fallback! node-atom params-clj resp resolve)
-                      (resolve (clj->js resp)))))]
+                        (fetch-remote-artifact-fallback! node-atom params-clj resp resolve)
+
+                        :else
+                        (resolve (clj->js resp))))))]
             (if (and (puzzle-ops/command-requires-sci? norm-verb params-clj)
                      (not (puzzle-ops/sci-loaded?)))
               (-> (ensure-sci-loaded!)
@@ -5351,6 +5385,188 @@
 
       :else
       (resolve (clj->js orig-resp)))))
+
+(defn- browser-self-origin
+  []
+  (when (and (exists? js/window) (.-location js/window)
+             (re-matches #"^https?:.*" (str (.-origin (.-location js/window)))))
+    (.-origin (.-location js/window))))
+
+(defn- fetch-with-timeout!
+  "Bounded `fetch` wrapper using `AbortController` when available (Axiom L2)."
+  [url init timeout-ms]
+  (if (and (exists? js/AbortController) (pos? (long (or timeout-ms 0))))
+    (let [ctrl (js/AbortController.)
+          timer (js/setTimeout #(.abort ctrl) (long timeout-ms))
+          eff-init (js/Object.assign #js {} (or init #js {}) #js {:signal (.-signal ctrl)})]
+      (-> (.fetch js/globalThis url eff-init)
+          (.then (fn [res]
+                   (js/clearTimeout timer)
+                   res)
+                 (fn [err]
+                   (js/clearTimeout timer)
+                   (js/Promise.reject err)))))
+    (.fetch js/globalThis url init)))
+
+(defn- execute-http-post-directory!
+  "BUG-BROWSER-DIRECTORY-HTTP-PARITY: Executes `:http/post-directory` effect against
+   `POST /directory/v1/<domain>/<nickname>`, committing the signed descriptor or error
+   strictly via `light-core/commit-directory-register-outcome` (Rules 2 & 5)."
+  [node-atom dir-eff exec-res cmd-map resolve]
+  (let [node-snap (when node-atom @node-atom)
+        explicit-base (some-> (or (get cmd-map "base_url") (get cmd-map "baseUrl")
+                                  (get cmd-map "relay_url") (get cmd-map "relay-url"))
+                              str str/trim not-empty)
+        relay-raw (or explicit-base (:relay-url node-snap))
+        plan (browser/build-directory-http-post-request
+              dir-eff relay-raw
+              {:self-origin (browser-self-origin)
+               :explicit-base? (some? explicit-base)})
+        commit-outcome!
+        (fn [outcome]
+          (let [cur-light (:light-state @node-atom)
+                committed (light-core/commit-directory-register-outcome cur-light exec-res outcome)]
+            (when (:state committed)
+              (swap! node-atom assoc :light-state (:state committed))
+              (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+              (notify-ui-listeners!))
+            (resolve (clj->js (:response committed)))))]
+    (cond
+      (not (:ok? plan))
+      (commit-outcome! {:ok? false
+                        :error (name (or (:error plan) :missing-relay-url-or-pop))})
+
+      (not (exists? js/fetch))
+      (commit-outcome! {:ok? false
+                        :error "fetch-unavailable"})
+
+      :else
+      (let [urls (:urls plan)
+            body-str (.stringify js/JSON (clj->js (:body-map plan)))
+            try-url!
+            (fn try-url! [idx last-outcome]
+              (if (>= idx (count urls))
+                (commit-outcome! (or last-outcome {:ok? false :error "directory-register-failed"}))
+                (let [url (nth urls idx)]
+                  (-> (fetch-with-timeout! url #js {:method "POST"
+                                                    :headers #js {"Content-Type" "application/json"}
+                                                    :body body-str}
+                                           15000)
+                      (.then (fn [res]
+                               (let [status (.-status res)]
+                                 (-> (.text res)
+                                     (.then (fn [body-text]
+                                              (let [parsed (when (and (string? body-text) (not (str/blank? body-text)))
+                                                             (try (js->clj (.parse js/JSON body-text))
+                                                                  (catch :default _ nil)))]
+                                                (cond
+                                                  (and status (<= 200 status 299))
+                                                  (commit-outcome!
+                                                   {:ok? true
+                                                    :status status
+                                                    :descriptor (when (map? parsed)
+                                                                  (or (get parsed "descriptor")
+                                                                      (:descriptor parsed)
+                                                                      (when (or (get parsed "directory_signature")
+                                                                                (get parsed "directory-signature"))
+                                                                        parsed)))})
+
+                                                  ;; Authoritative 4xx client/ACL rejections fail closed immediately;
+                                                  ;; transient 408/429 retry remaining mirrors (Nexus/Axiom/Lumen L1).
+                                                  (and status (<= 400 status 499) (not (contains? #{408 429} status)))
+                                                  (commit-outcome!
+                                                   {:ok? false
+                                                    :status status
+                                                    :error (or (when (map? parsed) (get parsed "error"))
+                                                               "directory-register-failed")
+                                                    :body body-text})
+
+                                                  :else
+                                                  (try-url! (inc idx)
+                                                            {:ok? false
+                                                             :status status
+                                                             :error (or (when (map? parsed) (get parsed "error"))
+                                                                        "directory-register-failed")
+                                                             :body body-text})))))
+                                     (.catch (fn [_]
+                                               (try-url! (inc idx)
+                                                         {:ok? false :status status :error "directory-register-failed"})))))))
+                      (.catch (fn [err]
+                                (try-url! (inc idx)
+                                          {:ok? false
+                                           :error (or (when err (gobj/get err "message"))
+                                                      "directory-register-network-error")})))))))]
+        (try-url! 0 nil)))))
+
+(defn- fetch-remote-directory-fallback!
+  "BUG-BROWSER-DIRECTORY-HTTP-PARITY: HTTP `GET /directory/v1/<domain>/<nickname>`
+   read-through fallback for Browser `directory-lookup` / `get --name ...`.
+   Verifies fetched descriptors strictly via `browser/commit-directory-lookup-http-outcome`
+   (never weakening `verify-directory-descriptor`) and caches verified entries."
+  [node-atom cmd-map orig-resp resolve]
+  (let [node-snap (when node-atom @node-atom)
+        plan (browser/build-directory-http-get-candidates
+              cmd-map node-snap {:self-origin (browser-self-origin)})
+        commit-outcome!
+        (fn [outcome]
+          (let [cur-light (:light-state @node-atom)
+                committed (browser/commit-directory-lookup-http-outcome cur-light cmd-map outcome)]
+            (when (:state committed)
+              (swap! node-atom assoc :light-state (:state committed))
+              (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+              (notify-ui-listeners!))
+            (resolve (clj->js (or (:response committed) orig-resp)))))]
+    (if-not (:ok? plan)
+      (commit-outcome! {:ok? false :error (name (or (:error plan) :invalid-nickname))})
+      (let [urls (:urls plan)
+            try-url!
+            (fn try-url! [idx last-outcome]
+              (if (>= idx (count urls))
+                (commit-outcome! (or last-outcome {:ok? false :error "directory-entry-not-found"}))
+                (let [url (nth urls idx)]
+                  (-> (fetch-with-timeout! url #js {:method "GET"} 8000)
+                      (.then (fn [res]
+                               (let [status (.-status res)]
+                                 (if (and status (<= 200 status 299))
+                                   (-> (.text res)
+                                       (.then (fn [body-text]
+                                                ;; Axiom/Lumen M1: verify 2xx descriptor before stopping; on bad/unverified
+                                                ;; mirror response, record counted diagnostic and fail over to next mirror.
+                                                (let [cur-light (:light-state @node-atom)
+                                                      candidate (browser/commit-directory-lookup-http-outcome
+                                                                 cur-light cmd-map
+                                                                 {:ok? true
+                                                                  :status status
+                                                                  :body-text body-text
+                                                                  :url url})]
+                                                  (if (:ok? candidate)
+                                                    (do
+                                                      (when (:state candidate)
+                                                        (swap! node-atom assoc :light-state (:state candidate))
+                                                        (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                                                        (notify-ui-listeners!))
+                                                      (resolve (clj->js (:response candidate))))
+                                                    (do
+                                                      (when (:state candidate)
+                                                        (swap! node-atom assoc :light-state (:state candidate)))
+                                                      (try-url! (inc idx)
+                                                                {:ok? false
+                                                                 :status status
+                                                                 :error (or (get-in candidate [:response "error"])
+                                                                            "directory-descriptor-invalid")}))))))
+                                       (.catch (fn [_]
+                                                 (try-url! (inc idx)
+                                                           {:ok? false :status status :error "directory-lookup-read-failed"}))))
+                                   (try-url! (inc idx)
+                                             {:ok? false
+                                              :status status
+                                              :error (if (= 404 status)
+                                                       "directory-entry-not-found"
+                                                       "directory-lookup-http-failed")})))))
+                      (.catch (fn [_]
+                                (try-url! (inc idx)
+                                          {:ok? false :error "directory-lookup-network-error"})))))))]
+        (try-url! 0 nil)))))
 
 (defn- execute-tracker-live-fold!
   "ARTIFACT-DATALOG-QUERY live multi-actor tracker fold for Browser MCP bridge (`bitecho_ctl`

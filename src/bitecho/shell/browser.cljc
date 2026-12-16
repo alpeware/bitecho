@@ -12,6 +12,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.cache.core :as cache]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.sealed :as sealed]
@@ -2244,10 +2245,13 @@
             {:ok? (boolean (get-in res [:response "ok"] true))
              :state updated-state
              :verb (:verb parse-res)
+             :cmd (get (:cmd-map parse-res) "cmd")
              :response (:response res)
              :net-envelopes (or (:net-envelopes res) [])
+             :p2p-dial (:p2p-dial res)
              :stdout-events (or (:stdout-events res) [])
-             :cache-effects (or (:cache-effects res) [])}))))))
+             :cache-effects (or (:cache-effects res) [])
+             :effects (vec (or (:effects res) []))}))))))
 
 (defn- parse-semver-tuple
   [v]
@@ -2880,3 +2884,205 @@
        (:peers st0))
 
       [st0 []])))
+
+;; =============================================================================
+;; Browser Directory HTTP Parity (BUG-BROWSER-DIRECTORY-HTTP-PARITY, Rules 2 & 5)
+;; =============================================================================
+
+(def trusted-directory-origins
+  "Canonical trusted directory HTTP origins for browser POST/GET parity."
+  #{"https://bitecho.org"
+    "https://ns1.bitecho.org"
+    "https://ns2.bitecho.org"
+    "https://ns3.bitecho.org"})
+
+(defn- normalize-valid-http-base-url
+  [base-url]
+  (when-let [norm (relay/normalize-relay-base-url base-url)]
+    (when (re-matches #"(?i)^https?://[^\s/]+(?:/[^\s]*)?$" norm)
+      norm)))
+
+(defn allowed-directory-base-url?
+  "Pure origin allowlist validator for browser directory HTTP requests.
+   Accepts trusted Bitecho origins, `self-origin`, and loopback (`localhost`/`127.0.0.1`/`[::1]`)."
+  [base-url {:keys [self-origin allowed-origins]}]
+  (when-let [norm (normalize-valid-http-base-url base-url)]
+    (let [origin (when-let [[_ m] (re-find #"^(https?://[^/?#]+)" norm)]
+                   (str/lower-case m))
+          eff-allowed (into (or allowed-origins trusted-directory-origins)
+                            (when (and (string? self-origin) (not (str/blank? self-origin)))
+                              [(str/lower-case (str/replace (str/trim self-origin) #"/+$" ""))]))]
+      (boolean
+       (and origin
+            (or (contains? eff-allowed origin)
+                (boolean (re-matches #"^https?://(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$" origin))))))))
+
+(defn- ordered-directory-bases
+  [primary-raw {:keys [self-origin allowed-origins]}]
+  (let [norm-primary (normalize-valid-http-base-url primary-raw)
+        norm-self (when (and (string? self-origin) (not (str/blank? self-origin)))
+                    (normalize-valid-http-base-url self-origin))
+        cands [norm-primary
+               norm-self
+               "https://bitecho.org"
+               "https://ns1.bitecho.org"
+               "https://ns2.bitecho.org"
+               "https://ns3.bitecho.org"]]
+    (vec (distinct (filter #(and (some? %)
+                                 (allowed-directory-base-url? % {:self-origin norm-self
+                                                                 :allowed-origins allowed-origins}))
+                           cands)))))
+
+(defn build-directory-http-post-request
+  "Pure Sans-IO planner for browser `:http/post-directory` effects (`POST /directory/v1/<domain>/<nick>`).
+   Validates `pop`, normalizes path, enforces trusted-origin allowlist when `:explicit-base?` is set,
+   and returns `{:ok? true :path :urls :body-map}` or fail-closed `{:ok? false :error :diagnose}`."
+  [dir-eff relay-url opts]
+  (let [pop-map (:pop dir-eff)
+        domain (some-> (:domain dir-eff) str str/trim str/lower-case not-empty)
+        nick (some-> (:nickname dir-eff) str str/trim not-empty)
+        path (or (when (and (string? (:path dir-eff)) (str/starts-with? (:path dir-eff) "/directory/v1/"))
+                   (:path dir-eff))
+                 (when (and domain nick)
+                   (str "/directory/v1/" domain "/" nick)))
+        explicit-base? (true? (:explicit-base? opts))
+        norm-relay (normalize-valid-http-base-url relay-url)]
+    (cond
+      (or (not (map? pop-map))
+          (empty? pop-map)
+          (nil? path)
+          (str/includes? path ".."))
+      {:ok? false
+       :error :missing-relay-url-or-pop
+       :diagnose {:effect :diagnose :reason :missing-relay-url-or-pop}}
+
+      (and explicit-base?
+           (some? relay-url)
+           (not (str/blank? (str relay-url)))
+           (not (allowed-directory-base-url? norm-relay opts)))
+      {:ok? false
+       :error :untrusted-directory-origin
+       :diagnose {:effect :diagnose
+                  :reason :untrusted-directory-origin
+                  :relay-url (str relay-url)}}
+
+      :else
+      (let [bases (ordered-directory-bases norm-relay opts)]
+        (if (empty? bases)
+          {:ok? false
+           :error :missing-relay-url-or-pop
+           :diagnose {:effect :diagnose :reason :missing-relay-url-or-pop}}
+          {:ok? true
+           :path path
+           :urls (mapv #(str % path) bases)
+           :body-map {"pop" pop-map}})))))
+
+(defn build-directory-http-get-candidates
+  "Pure Sans-IO planner for browser `GET /directory/v1/<domain>/<nick>` read-through fallback.
+   Parses qualified (`<domain>/<nick>`) or unqualified (`nickname` + `domain`) names via
+   `light-node/split-qualified-directory-name`, validates nickname fail-closed, and returns
+   ordered trusted candidate URLs."
+  [cmd-map node-snap opts]
+  (let [raw-nick (or (get cmd-map "nickname") (:nickname cmd-map)
+                     (get cmd-map "name") (:name cmd-map))
+        raw-domain (or (get cmd-map "domain") (:domain cmd-map))
+        [parsed-dom parsed-nick] (light-node/split-qualified-directory-name raw-nick raw-domain)]
+    (if (or (nil? raw-nick)
+            (str/includes? (str raw-nick) "..")
+            (not (light-node/valid-directory-path? parsed-nick)))
+      {:ok? false
+       :error :invalid-nickname
+       :diagnose {:effect :diagnose
+                  :reason :invalid-nickname
+                  :nickname (str raw-nick)}}
+      (let [norm-nick (light-node/normalize-directory-path parsed-nick)
+            norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))
+            path (str "/directory/v1/" norm-dom "/" norm-nick)
+            explicit-base (some-> (or (get cmd-map "base_url") (get cmd-map "baseUrl")
+                                      (:base-url cmd-map)
+                                      (get cmd-map "relay_url") (get cmd-map "relay-url")
+                                      (:relay-url cmd-map))
+                                  str str/trim not-empty)
+            primary-raw (or explicit-base
+                            (:relay-url node-snap))]
+        (if (and explicit-base (not (allowed-directory-base-url? explicit-base opts)))
+          {:ok? false
+           :error :untrusted-directory-origin
+           :diagnose {:effect :diagnose
+                      :reason :untrusted-directory-origin
+                      :base-url explicit-base}}
+          (let [bases (ordered-directory-bases primary-raw opts)]
+            {:ok? true
+             :domain norm-dom
+             :nickname norm-nick
+             :path path
+             :urls (mapv #(str % path) bases)}))))))
+
+(defn commit-directory-lookup-http-outcome
+  "Pure Sans-IO outcome reducer for browser `GET /directory/v1/<domain>/<nick>` read-through.
+   Parses text/map descriptors and verifies them strictly via `light-node/handle-command`
+   (`verify-directory-descriptor` — never weakens verification). Caches only verified descriptors
+   and emits counted diagnostics on verification or HTTP failures (Rule 5)."
+  [light-state cmd-map outcome]
+  (let [raw-nick (or (get cmd-map "nickname") (:nickname cmd-map)
+                     (get cmd-map "name") (:name cmd-map))
+        raw-domain (or (get cmd-map "domain") (:domain cmd-map))
+        [parsed-dom parsed-nick] (light-node/split-qualified-directory-name raw-nick raw-domain)
+        norm-nick (when (light-node/valid-directory-path? parsed-nick)
+                    (light-node/normalize-directory-path parsed-nick))
+        norm-dom (str/lower-case (str/trim (or parsed-dom "bitecho.org")))]
+    (if-not (true? (:ok? outcome))
+      (let [st' (update-in light-state [:diagnostics :directory-lookup-http-failed] (fnil inc 0))
+            err (or (:error outcome) "directory-entry-not-found")]
+        {:ok? false
+         :state st'
+         :response (cond-> {"ok" false
+                            "error" (if (keyword? err) (name err) (str err))}
+                     (:status outcome) (assoc "http_status" (:status outcome)))
+         :effects [{:effect :diagnose
+                    :reason :directory-lookup-http-failed
+                    :status (:status outcome)}]})
+      (let [raw-desc (or (:descriptor outcome)
+                         (get outcome "descriptor")
+                         (when (string? (:body-text outcome))
+                           (let [parsed (light-node/parse-directory-descriptor-text (:body-text outcome))]
+                             (if (and (map? parsed) (or (:descriptor parsed) (get parsed "descriptor")))
+                               (or (:descriptor parsed) (get parsed "descriptor"))
+                               parsed))))]
+        (if-not (and (map? raw-desc) (seq raw-desc) norm-nick)
+          (let [st' (update-in light-state [:diagnostics :directory-lookup-verify-failed] (fnil inc 0))]
+            {:ok? false
+             :state st'
+             :response {"ok" false
+                        "error" "directory-descriptor-invalid"
+                        "failure_type" "protocol-mismatch"}
+             :effects [{:effect :diagnose
+                        :reason :directory-lookup-verify-failed}]})
+          (let [dir-pk (or (get cmd-map "directory_pubkey")
+                           (get cmd-map "directory-pubkey")
+                           (:directory-pubkey cmd-map)
+                           (:directory_pubkey cmd-map))
+                verify-cmd (cond-> {"cmd" "directory-lookup"
+                                    "domain" norm-dom
+                                    "nickname" norm-nick
+                                    "descriptor" raw-desc}
+                             dir-pk
+                             (assoc "directory_pubkey" dir-pk))
+                v-res (light-node/handle-command light-state verify-cmd nil)]
+            (if (true? (get-in v-res [:response "ok"]))
+              {:ok? true
+               :state (:state v-res)
+               :response (cond-> (assoc (:response v-res)
+                                        "remote" true
+                                        "verified" true)
+                           (:url outcome) (assoc "source_url" (:url outcome)))
+               :effects []}
+              (let [st' (update-in light-state [:diagnostics :directory-lookup-verify-failed] (fnil inc 0))]
+                {:ok? false
+                 :state st'
+                 :response (assoc (or (:response v-res) {})
+                                  "ok" false
+                                  "error" (or (get-in v-res [:response "error"]) "directory-descriptor-invalid")
+                                  "failure_type" "protocol-mismatch")
+                 :effects [{:effect :diagnose
+                            :reason :directory-lookup-verify-failed}]}))))))))
