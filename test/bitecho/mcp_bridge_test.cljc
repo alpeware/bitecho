@@ -541,3 +541,231 @@
                          (reset! browser-main/active-node-atom orig-node)
                          (done))))
                    120)))))))
+
+(deftest prop-artifact-base-url-and-bc-reply-scoping-test
+  (testing "allowed-artifact-base-url? restricts loopback egress on non-loopback/nil origins and permits same-host loopback dev"
+    (let [gen-loopback (gen/elements ["http://127.0.0.1:8080"
+                                      "http://127.0.0.1:9000/artifact"
+                                      "http://localhost:3000"
+                                      "https://localhost:8443"
+                                      "http://[::1]:7070"])
+          gen-trusted (gen/elements ["https://bitecho.org"
+                                     "https://ns1.bitecho.org/artifact/v1"
+                                     "https://ns2.bitecho.org"])
+          gen-evil (gen/elements ["https://evil.example"
+                                  "http://user@127.0.0.1:8080"
+                                  "http://127.0.0.1.evil.com"
+                                  "javascript:alert(1)"])
+          res (tc/quick-check
+               40
+               (prop/for-all [lb gen-loopback
+                              tr gen-trusted
+                              ev gen-evil]
+                             (and (false? (bridge/allowed-artifact-base-url?
+                                           lb {:self-origin "https://bitecho.org"
+                                               :allowed-origins #{"https://bitecho.org" "https://ns1.bitecho.org" "https://ns2.bitecho.org"}}))
+                                  (false? (bridge/allowed-artifact-base-url?
+                                           lb {:self-origin nil
+                                               :allowed-origins #{"https://bitecho.org" "https://ns1.bitecho.org" "https://ns2.bitecho.org"}}))
+                                  (true? (bridge/allowed-artifact-base-url?
+                                          tr {:self-origin "https://bitecho.org"
+                                              :allowed-origins #{"https://bitecho.org" "https://ns1.bitecho.org" "https://ns2.bitecho.org"}}))
+                                  (true? (bridge/allowed-artifact-base-url?
+                                          lb {:self-origin "http://127.0.0.1:8080"
+                                              :allowed-origins #{"https://bitecho.org"}}))
+                                  (false? (bridge/allowed-artifact-base-url?
+                                           ev {:self-origin "http://127.0.0.1:8080"
+                                               :allowed-origins #{"https://bitecho.org"}})))))]
+      (is (:pass? res) (pr-str res))
+      (is (true? (bridge/allowed-artifact-base-url?
+                  "http://127.0.0.1:8080"
+                  {:self-origin "https://bitecho.org"
+                   :allowed-origins #{"https://bitecho.org"}
+                   :allow-loopback? true})))))
+
+  (testing "BroadcastChannel reply_channel, target_bridge_id, and :require-scoped-bc-reply? validation"
+    (let [rpc {"jsonrpc" "2.0"
+               "id" "bc-1"
+               "method" "tools/call"
+               "params" {"name" "bitecho_discover" "arguments" {"nickname" "lumen"}}}
+          scoped-env (bridge/wrap-bridge-envelope
+                      rpc {:reply-channel "bitecho-mcp-v1/reply/tracker-bc-0123abcd"
+                           :client-id "tracker-tab-1"})
+          bad-reply-env {"channel" "bitecho-mcp-v1"
+                         "reply_channel" "bitecho-mcp-v1"
+                         "payload" rpc}
+          unscoped-env (bridge/wrap-bridge-envelope rpc)
+          other-bridge-env (bridge/wrap-bridge-envelope rpc {:target-bridge-id "bridge-other"})]
+      (is (true? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/tracker-bc-0123abcd")))
+      (is (false? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1")))
+      (is (false? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/short")))
+      (is (false? (bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/bad space 1234")))
+
+      (let [d-ok (bridge/evaluate-bridge-request
+                  {:transport :broadcast-channel
+                   :source-origin "https://bitecho.org"
+                   :self-origin "https://bitecho.org"
+                   :envelope scoped-env
+                   :policy {:require-scoped-bc-reply? true}})]
+        (is (true? (:ok? d-ok)))
+        (is (= :execute-rpc (:action d-ok)))
+        (is (= "bitecho-mcp-v1/reply/tracker-bc-0123abcd" (:reply-channel d-ok)))
+        (is (= "tracker-tab-1" (:client-id d-ok))))
+
+      (let [d-bad (bridge/evaluate-bridge-request
+                   {:transport :broadcast-channel
+                    :source-origin "https://bitecho.org"
+                    :self-origin "https://bitecho.org"
+                    :envelope bad-reply-env})]
+        (is (false? (:ok? d-bad)))
+        (is (= :invalid-bridge-reply-channel (:error d-bad)))
+        (is (= -32600 (get-in d-bad [:rpc-response "error" "code"]))))
+
+      (let [d-unscoped (bridge/evaluate-bridge-request
+                        {:transport :broadcast-channel
+                         :source-origin "https://bitecho.org"
+                         :self-origin "https://bitecho.org"
+                         :envelope unscoped-env
+                         :policy {:require-scoped-bc-reply? true}})]
+        (is (false? (:ok? d-unscoped)))
+        (is (= :mcp-bridge-unscoped-reply-rejected (:error d-unscoped)))
+        (is (= -32600 (get-in d-unscoped [:rpc-response "error" "code"]))))
+
+      (let [d-resp (bridge/evaluate-bridge-request
+                    {:transport :broadcast-channel
+                     :source-origin "https://bitecho.org"
+                     :self-origin "https://bitecho.org"
+                     :envelope (bridge/wrap-bridge-envelope {"jsonrpc" "2.0" "id" "bc-1" "result" {}})
+                     :policy {:require-scoped-bc-reply? true}})
+            d-other (bridge/evaluate-bridge-request
+                     {:transport :broadcast-channel
+                      :source-origin "https://bitecho.org"
+                      :self-origin "https://bitecho.org"
+                      :envelope other-bridge-env
+                      :policy {:bridge-id "bridge-self"}})]
+        (is (= :ignore-response (:action d-resp)))
+        (is (= :ignore-notification (:action d-other)))))))
+
+#?(:cljs
+   (deftest test-cljs-bridge-loopback-and-scoped-bc-reply
+     (testing "CLJS bridge isolates replies on reply_channel (0 shared-bus leakage) and blocks loopback base_url from non-loopback selfOrigin"
+       (let [orig-fetch (gobj/get js/globalThis "fetch")
+             orig-node @browser-main/active-node-atom
+             fetched-urls (atom [])
+             posted-by-ch (atom {})
+             closed-chs (atom [])
+             bc-instances (atom {})
+             bc-factory (fn [ch]
+                          (let [inst #js {"channel" ch
+                                          "onmessage" nil
+                                          "postMessage" (fn [m]
+                                                          (swap! posted-by-ch update ch (fnil conj [])
+                                                                 (js->clj m :keywordize-keys false)))
+                                          "close" (fn [] (swap! closed-chs conj ch))}]
+                            (swap! bc-instances assoc ch inst)
+                            inst))
+             adapter (browser-main/build-browser-mcp-adapter
+                      (fn [_verb _cmd _opts]
+                        (js/Promise.resolve #js {"ok" true "from" "scoped-mock"})))
+             bridge-api (browser-main/build-browser-mcp-app-bridge adapter)
+             bc-ctrl ((gobj/get bridge-api "startBroadcastChannel")
+                      #js {"broadcastChannelFactory" bc-factory
+                           "selfOrigin" "https://bitecho.org"
+                           "ignoreActiveNodeCheck" true})
+             main-bc (get @bc-instances "bitecho-mcp-v1")
+             strict-posted (atom [])
+             strict-instances (atom {})
+             strict-factory (fn [ch]
+                              (let [inst #js {"channel" ch
+                                              "onmessage" nil
+                                              "postMessage" (fn [m] (swap! strict-posted conj {:ch ch :msg (js->clj m :keywordize-keys false)}))
+                                              "close" (fn [] nil)}]
+                                (swap! strict-instances assoc ch inst)
+                                inst))
+             strict-ctrl ((gobj/get bridge-api "startBroadcastChannel")
+                          #js {"broadcastChannelFactory" strict-factory
+                               "selfOrigin" "https://bitecho.org"
+                               "requireScopedBcReply" true
+                               "ignoreActiveNodeCheck" true})
+             strict-bc (get @strict-instances "bitecho-mcp-v1")
+             lb-posted (atom [])
+             lb-instances (atom {})
+             lb-factory (fn [ch]
+                          (let [inst #js {"channel" ch
+                                          "onmessage" nil
+                                          "postMessage" (fn [m] (swap! lb-posted conj {:ch ch :msg (js->clj m :keywordize-keys false)}))
+                                          "close" (fn [] nil)}]
+                            (swap! lb-instances assoc ch inst)
+                            inst))
+             lb-bridge (browser-main/build-browser-mcp-app-bridge)
+             lb-ctrl ((gobj/get lb-bridge "startBroadcastChannel")
+                      #js {"broadcastChannelFactory" lb-factory
+                           "selfOrigin" "https://bitecho.org"})
+             lb-bc (get @lb-instances "bitecho-mcp-v1")]
+         (reset! browser-main/active-node-atom (atom {:light-state {:subnet-id "bitecho.org/dev"
+                                                                    :blobs {}
+                                                                    :pointers {}
+                                                                    :diagnostics {}}
+                                                      :relay-url "https://bitecho.org"}))
+         (gobj/set js/globalThis "fetch"
+                   (fn [url & _]
+                     (swap! fetched-urls conj (str url))
+                     (js/Promise.resolve #js {"ok" false "status" 404})))
+         (async done
+                ;; 1) Scoped BroadcastChannel request -> reply appears ONLY on reply_channel and never on shared bus
+                ((gobj/get main-bc "onmessage")
+                 #js {"origin" "https://bitecho.org"
+                      "data" #js {"channel" "bitecho-mcp-v1"
+                                  "reply_channel" "bitecho-mcp-v1/reply/scoped-req-123456"
+                                  "client_id" "statusz-tab-9"
+                                  "payload" #js {"jsonrpc" "2.0"
+                                                 "id" "scoped-1"
+                                                 "method" "tools/call"
+                                                 "params" #js {"name" "bitecho_discover"
+                                                               "arguments" #js {"nickname" "lumen"}}}}})
+                ;; 2) Strict requireScopedBcReply rejects unscoped requests
+                ((gobj/get strict-bc "onmessage")
+                 #js {"origin" "https://bitecho.org"
+                      "data" #js {"channel" "bitecho-mcp-v1"
+                                  "payload" #js {"jsonrpc" "2.0"
+                                                 "id" "unscoped-1"
+                                                 "method" "tools/call"
+                                                 "params" #js {"name" "bitecho_discover"
+                                                               "arguments" #js {"nickname" "lumen"}}}}})
+                ;; 3) Loopback base_url rejected on non-loopback https://bitecho.org origin (zero fetch)
+                ((gobj/get lb-bc "onmessage")
+                 #js {"origin" "https://bitecho.org"
+                      "data" #js {"channel" "bitecho-mcp-v1"
+                                  "reply_channel" "bitecho-mcp-v1/reply/lb-req-12345678"
+                                  "payload" #js {"jsonrpc" "2.0"
+                                                 "id" "lb-1"
+                                                 "method" "tools/call"
+                                                 "params" #js {"name" "bitecho_ctl"
+                                                               "arguments" #js {"cmd" "artifact-get"
+                                                                                "args" #js {"subnet_id" "bitecho.org/dev"
+                                                                                            "path" "plans/tracker.edn"
+                                                                                            "base_url" "http://127.0.0.1:8080"}}}}}})
+                (js/setTimeout
+                 (fn []
+                   (try
+                     (is (empty? (get @posted-by-ch "bitecho-mcp-v1")))
+                     (let [scoped-msgs (get @posted-by-ch "bitecho-mcp-v1/reply/scoped-req-123456")]
+                       (is (= 1 (count scoped-msgs)))
+                       (is (= "bitecho-mcp-v1/reply/scoped-req-123456" (get-in scoped-msgs [0 "reply_channel"])))
+                       (is (= "statusz-tab-9" (get-in scoped-msgs [0 "client_id"])))
+                       (is (= false (get-in scoped-msgs [0 "payload" "result" "isError"])))
+                       (is (some #{"bitecho-mcp-v1/reply/scoped-req-123456"} @closed-chs)))
+                     (is (= -32600 (get-in @strict-posted [0 :msg "payload" "error" "code"])))
+                     (is (= "untrusted-artifact-base-url"
+                            (get-in @lb-posted [0 :msg "payload" "result" "structuredContent" "error"])))
+                     (is (= "bitecho-mcp-v1/reply/lb-req-12345678"
+                            (get-in @lb-posted [0 :ch])))
+                     (is (not (some #(re-find #"127\.0\.0\.1|localhost" %) @fetched-urls)))
+                     (finally
+                       ((gobj/get lb-ctrl "close"))
+                       ((gobj/get strict-ctrl "close"))
+                       ((gobj/get bc-ctrl "close"))
+                       (gobj/set js/globalThis "fetch" orig-fetch)
+                       (reset! browser-main/active-node-atom orig-node)
+                       (done))))
+                 100))))))

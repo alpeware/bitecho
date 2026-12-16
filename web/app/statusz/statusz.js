@@ -194,34 +194,53 @@
         return;
       }
       const reqId = randomHexId("statusz-bc");
+      const replyChannel = MCP_CHANNEL_NAME + "/reply/" + reqId;
       let bc;
+      let replyBc = null;
       try {
         bc = new BroadcastChannel(MCP_CHANNEL_NAME);
       } catch (_) {
         resolve(null);
         return;
       }
+      try {
+        replyBc = new BroadcastChannel(replyChannel);
+      } catch (_) {
+        replyBc = null;
+      }
       let done = false;
+      function closeAll() {
+        try { bc.close(); } catch (_) {}
+        if (replyBc) { try { replyBc.close(); } catch (_) {} }
+      }
       const timer = setTimeout(function () {
         if (!done) {
           done = true;
-          bc.close();
+          closeAll();
           resolve(null);
         }
       }, timeoutMs);
 
-      bc.onmessage = function (ev) {
+      function onReplyMsg(ev) {
+        if (done) return;
         const raw = ev && ev.data;
         const msg = raw && raw.channel === MCP_CHANNEL_NAME && raw.payload ? raw.payload : raw;
         if (!msg || msg.id !== reqId) return;
         done = true;
         clearTimeout(timer);
-        bc.close();
+        closeAll();
         const data = extractJsonFromMcpResponse(msg);
         resolve(data ? { transport: transportLabel || "MCP BroadcastChannel", data: data } : null);
-      };
+      }
 
-      bc.postMessage({ channel: MCP_CHANNEL_NAME, payload: rpcBuilder(reqId) });
+      bc.onmessage = onReplyMsg;
+      if (replyBc) replyBc.onmessage = onReplyMsg;
+
+      bc.postMessage({
+        channel: MCP_CHANNEL_NAME,
+        reply_channel: replyChannel,
+        payload: rpcBuilder(reqId)
+      });
     });
   }
 

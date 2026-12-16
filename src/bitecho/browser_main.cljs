@@ -5079,13 +5079,10 @@
                                (re-matches #"^https?:.*" (str (.-origin (.-location js/window)))))
                       (.-origin (.-location js/window)))
         base-origin-ok? (fn [b]
-                          (when-let [origin (when (string? b)
-                                              (re-find #"^https?://[^/?#]+" (str/trim b)))]
-                            (mcp-bridge/allowed-bridge-origin?
-                             origin
-                             {:self-origin self-origin
-                              :allowed-origins trusted-artifact-origins
-                              :allow-loopback? true})))
+                          (mcp-bridge/allowed-artifact-base-url?
+                           b
+                           {:self-origin self-origin
+                            :allowed-origins trusted-artifact-origins}))
         explicit-rejected? (boolean (and explicit-base (not (base-origin-ok? primary-base))))
         bases (vec (distinct (remove nil? [(when (and primary-base (base-origin-ok? primary-base))
                                              primary-base)
@@ -6081,7 +6078,11 @@
                (some? origins-raw) (assoc :allowed-origins (set (map str origins-raw)))
                (some? subnets-raw) (assoc :allowed-subnets (set (map str subnets-raw)))
                (contains? m :allowLoopback) (assoc :allow-loopback? (boolean (:allowLoopback m)))
-               (contains? m :allow-loopback?) (assoc :allow-loopback? (boolean (:allow-loopback? m))))))
+               (contains? m :allow-loopback?) (assoc :allow-loopback? (boolean (:allow-loopback? m)))
+               (contains? m :requireScopedBcReply) (assoc :require-scoped-bc-reply? (boolean (:requireScopedBcReply m)))
+               (contains? m :require-scoped-bc-reply?) (assoc :require-scoped-bc-reply? (boolean (:require-scoped-bc-reply? m)))
+               (contains? m :bridgeId) (assoc :bridge-id (some-> (:bridgeId m) str str/trim not-empty))
+               (contains? m :bridge-id) (assoc :bridge-id (some-> (:bridge-id m) str str/trim not-empty)))))
          current-self-origin
          (fn [opts]
            (or (when opts (or (:selfOrigin opts) (gobj/get opts "selfOrigin")))
@@ -6252,8 +6253,20 @@
                                                     :source-matched? true
                                                     :envelope env-clj
                                                     :policy pol})
+                                         reply-ch (:reply-channel decision)
+                                         client-id (:client-id decision)
                                          reply! (fn [msg-map]
-                                                  (.postMessage bc (clj->js msg-map)))]
+                                                  (let [scoped-msg (cond-> msg-map
+                                                                     reply-ch (assoc "reply_channel" reply-ch)
+                                                                     client-id (assoc "client_id" client-id))]
+                                                    (if reply-ch
+                                                      (let [rbc (bc-factory reply-ch)]
+                                                        (try
+                                                          (.postMessage rbc (clj->js scoped-msg))
+                                                          (finally
+                                                            (when-let [close-fn (gobj/get rbc "close")]
+                                                              (.call close-fn rbc)))))
+                                                      (.postMessage bc (clj->js scoped-msg)))))]
                                      (when-not (contains? #{:ignore-notification :ignore-response} (:action decision))
                                        (record-diags! stats-atom decision))
                                      (execute-decision! stats-atom decision confirm-fn reply!))))]

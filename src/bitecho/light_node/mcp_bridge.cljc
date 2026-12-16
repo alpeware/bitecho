@@ -126,6 +126,44 @@
       (and slf (re-matches #"^https?://[^\s/]+$" slf)) slf
       :else "https://bitecho.org")))
 
+(defn allowed-artifact-base-url?
+  "Validates remote artifact `base_url` against `allowed-origins` and `self-origin`.
+   Restricts loopback HTTP(S) `base_url` egress unless `self-origin` itself is loopback
+   (prevents non-loopback hosted pages/apps from probing host loopback ports) or
+   `:allow-loopback?` is explicitly specified."
+  [base-url {:keys [self-origin allowed-origins allow-loopback?]}]
+  (boolean
+   (when-let [origin (when (string? base-url)
+                       (re-find #"^https?://[^/?#]+" (str/trim base-url)))]
+     (let [self-loopback? (boolean (loopback-http-origin? (normalize-origin self-origin)))
+           eff-loopback? (if (some? allow-loopback?)
+                           (boolean allow-loopback?)
+                           self-loopback?)]
+       (allowed-bridge-origin?
+        origin
+        {:self-origin self-origin
+         :allowed-origins allowed-origins
+         :allow-loopback? eff-loopback?})))))
+
+(def ^:private scoped-bc-reply-channel-pattern
+  #"^bitecho-mcp-v1/reply/[A-Za-z0-9._-]{8,128}$")
+
+(defn valid-bc-reply-channel?
+  "True if `ch` is a valid ephemeral per-request BroadcastChannel reply channel name
+   (`bitecho-mcp-v1/reply/<token>`)."
+  [ch]
+  (and (string? ch)
+       (<= (count ch) 160)
+       (boolean (re-matches scoped-bc-reply-channel-pattern ch))))
+
+(defn normalize-bc-client-id
+  "Validates an optional opaque `client_id` / `target_bridge_id` tag."
+  [v]
+  (when (string? v)
+    (let [s (str/trim v)]
+      (when (re-matches #"^[A-Za-z0-9._:-]{1,128}$" s)
+        s))))
+
 (defn jsonrpc-error-response
   "Constructs a canonical JSON-RPC 2.0 error response."
   [id code message & [data]]
@@ -136,13 +174,20 @@
 
 (defn wrap-bridge-envelope
   "Wraps a JSON-RPC payload in the canonical `bitecho-mcp-v1` bridge envelope."
-  [payload]
-  {"channel" mcp-bridge-channel
-   "payload" payload})
+  ([payload]
+   {"channel" mcp-bridge-channel
+    "payload" payload})
+  ([payload {:keys [reply-channel client-id target-bridge-id]}]
+   (cond-> {"channel" mcp-bridge-channel
+            "payload" payload}
+     (some? reply-channel) (assoc "reply_channel" reply-channel)
+     (some? client-id) (assoc "client_id" client-id)
+     (some? target-bridge-id) (assoc "target_bridge_id" target-bridge-id))))
 
 (defn unwrap-bridge-envelope
   "Validates and unwraps `{:channel \"bitecho-mcp-v1\" :payload {...}}` envelopes.
-   Fails closed unless `:channel` matches `mcp-bridge-channel` and `:payload` is a map."
+   Fails closed unless `:channel` matches `mcp-bridge-channel`, `:payload` is a map,
+   and optional `:reply_channel` / `:client_id` / `:target_bridge_id` fields are valid."
   ([raw-envelope]
    (unwrap-bridge-envelope raw-envelope nil))
   ([raw-envelope {:keys [allow-unwrapped-jsonrpc?]}]
@@ -150,12 +195,31 @@
      {:ok? false :error :invalid-bridge-envelope}
      (let [m (stringify-keys-shallow raw-envelope)
            ch (get m "channel")
-           payload (get m "payload")]
+           payload (get m "payload")
+           has-reply-ch? (some? (get m "reply_channel"))
+           reply-ch (when has-reply-ch? (get m "reply_channel"))
+           has-client-id? (some? (get m "client_id"))
+           client-id (when has-client-id? (normalize-bc-client-id (get m "client_id")))
+           has-target-id? (some? (get m "target_bridge_id"))
+           target-id (when has-target-id? (normalize-bc-client-id (get m "target_bridge_id")))]
        (cond
          (some? ch)
-         (if (and (= mcp-bridge-channel ch) (map? payload))
-           {:ok? true :rpc-req (stringify-keys-shallow payload)}
-           {:ok? false :error :invalid-bridge-envelope})
+         (cond
+           (or (not= mcp-bridge-channel ch) (not (map? payload)))
+           {:ok? false :error :invalid-bridge-envelope}
+
+           (and has-reply-ch? (not (valid-bc-reply-channel? reply-ch)))
+           {:ok? false :error :invalid-bridge-reply-channel}
+
+           (or (and has-client-id? (nil? client-id))
+               (and has-target-id? (nil? target-id)))
+           {:ok? false :error :invalid-bridge-envelope}
+
+           :else
+           (cond-> {:ok? true :rpc-req (stringify-keys-shallow payload)}
+             reply-ch (assoc :reply-channel reply-ch)
+             client-id (assoc :client-id client-id)
+             target-id (assoc :target-bridge-id target-id)))
 
          (and allow-unwrapped-jsonrpc? (= "2.0" (get m "jsonrpc")) (string? (get m "method")))
          {:ok? true :rpc-req m}
@@ -397,6 +461,14 @@
    :diagnostics [(cond-> {:effect :diagnose :reason reason}
                    detail (assoc :detail detail))]})
 
+(defn- attach-bc-scope
+  [decision t-mode env-res]
+  (if (= t-mode :broadcast-channel)
+    (cond-> decision
+      (:reply-channel env-res) (assoc :reply-channel (:reply-channel env-res))
+      (:client-id env-res) (assoc :client-id (:client-id env-res)))
+    decision))
+
 (defn evaluate-bridge-request
   "Pure Sans-IO authorization + policy reducer for Browser MCP App Bridge requests.
    Takes `{:transport (:post-message | :broadcast-channel),
@@ -434,23 +506,38 @@
            (not (allowed-bridge-origin? source-origin
                                         {:self-origin self-origin
                                          :allowed-origins (:allowed-origins pol)
-                                         :allow-loopback? true})))
-      (reject-decision req-id :mcp-bridge-origin-rejected -32001
-                       "BroadcastChannel origin not permitted" :mcp-bridge-origin-rejected
-                       {:origin source-origin})
+                                         :allow-loopback? (if (contains? pol :allow-loopback?) (:allow-loopback? pol) true)})))
+      (attach-bc-scope
+       (reject-decision req-id :mcp-bridge-origin-rejected -32001
+                        "BroadcastChannel origin not permitted" :mcp-bridge-origin-rejected
+                        {:origin source-origin})
+       t-mode env-res)
 
       (and (= t-mode :post-message) (not origin-ok?))
       (reject-decision req-id :mcp-bridge-origin-rejected -32001
                        "Bridge postMessage origin not permitted" :mcp-bridge-origin-rejected
                        {:origin source-origin})
 
+      (and (not (:ok? env-res))
+           (= :invalid-bridge-reply-channel (:error env-res)))
+      (reject-decision req-id :invalid-bridge-reply-channel -32600
+                       "Invalid BroadcastChannel reply_channel" :invalid-bridge-reply-channel)
+
       (not (:ok? env-res))
       (reject-decision nil :invalid-bridge-envelope -32600
                        "Invalid bitecho-mcp-v1 bridge envelope" :invalid-bridge-envelope)
 
+      (and (= t-mode :broadcast-channel)
+           (:target-bridge-id env-res)
+           (:bridge-id pol)
+           (not= (:target-bridge-id env-res) (:bridge-id pol)))
+      {:ok? true :action :ignore-notification :diagnostics []}
+
       (not= "2.0" (get raw-req "jsonrpc"))
-      (reject-decision req-id :invalid-jsonrpc-version -32600
-                       "Invalid JSON-RPC version (expected 2.0)" :invalid-jsonrpc-version)
+      (attach-bc-scope
+       (reject-decision req-id :invalid-jsonrpc-version -32600
+                        "Invalid JSON-RPC version (expected 2.0)" :invalid-jsonrpc-version)
+       t-mode env-res)
 
       (and (nil? (get raw-req "method"))
            (or (contains? raw-req "result") (contains? raw-req "error")))
@@ -459,102 +546,111 @@
       (or (nil? req-id) (str/starts-with? (str (get raw-req "method")) "notifications/"))
       {:ok? true :action :ignore-notification :diagnostics []}
 
+      (and (= t-mode :broadcast-channel)
+           (true? (:require-scoped-bc-reply? pol))
+           (nil? (:reply-channel env-res)))
+      (reject-decision req-id :mcp-bridge-unscoped-reply-rejected -32600
+                       "BroadcastChannel request requires a scoped reply_channel"
+                       :mcp-bridge-unscoped-reply-rejected)
+
       :else
       (let [method (str (or (get raw-req "method") ""))]
-        (if-not (contains? bridge-allowed-rpc-methods method)
-          (reject-decision req-id :mcp-bridge-method-not-allowed -32601
-                           (str "Method not permitted across app bridge: " method)
-                           :mcp-bridge-method-not-allowed
-                           {:method method})
-          (cond
-            (= "tools/list" method)
-            {:ok? true
-             :action :direct-response
-             :safety :read-only
-             :rpc-response {"jsonrpc" "2.0"
-                            "id" req-id
-                            "result" {"tools" (filter-manifest-tools pol)}}
-             :diagnostics []}
+        (attach-bc-scope
+         (if-not (contains? bridge-allowed-rpc-methods method)
+           (reject-decision req-id :mcp-bridge-method-not-allowed -32601
+                            (str "Method not permitted across app bridge: " method)
+                            :mcp-bridge-method-not-allowed
+                            {:method method})
+           (cond
+             (= "tools/list" method)
+             {:ok? true
+              :action :direct-response
+              :safety :read-only
+              :rpc-response {"jsonrpc" "2.0"
+                             "id" req-id
+                             "result" {"tools" (filter-manifest-tools pol)}}
+              :diagnostics []}
 
-            (not= "tools/call" method)
-            {:ok? true
-             :action :execute-rpc
-             :safety :read-only
-             :rpc-req raw-req
-             :diagnostics []}
+             (not= "tools/call" method)
+             {:ok? true
+              :action :execute-rpc
+              :safety :read-only
+              :rpc-req raw-req
+              :diagnostics []}
 
-            :else
-            (let [params (stringify-keys-shallow (get raw-req "params"))
-                  tool-name (str (or (get params "name") ""))
-                  raw-args (stringify-keys-shallow (get params "arguments"))
-                  cls (classify-tool-call tool-name raw-args)
-                  cmd-map (:cmd-map cls)
-                  target-subnet (or (get raw-args "subnet_id")
-                                    (get cmd-map "subnet_id")
-                                    (get raw-args "subnet"))
-                  force-peek? (or (contains? #{"bitecho_inbox" "bitecho_wait"} tool-name)
-                                  (and (= tool-name "bitecho_ctl")
-                                       (contains? #{"inbox" "wait" "wait-event"} (:cmd cls))))]
-              (cond
-                (not (:ok? cls))
-                (reject-decision req-id :unknown-mcp-tool -32602
-                                 (or (:error cls) "Unknown MCP tool")
-                                 :unknown-mcp-tool
-                                 {:tool tool-name})
+             :else
+             (let [params (stringify-keys-shallow (get raw-req "params"))
+                   tool-name (str (or (get params "name") ""))
+                   raw-args (stringify-keys-shallow (get params "arguments"))
+                   cls (classify-tool-call tool-name raw-args)
+                   cmd-map (:cmd-map cls)
+                   target-subnet (or (get raw-args "subnet_id")
+                                     (get cmd-map "subnet_id")
+                                     (get raw-args "subnet"))
+                   force-peek? (or (contains? #{"bitecho_inbox" "bitecho_wait"} tool-name)
+                                   (and (= tool-name "bitecho_ctl")
+                                        (contains? #{"inbox" "wait" "wait-event"} (:cmd cls))))]
+               (cond
+                 (not (:ok? cls))
+                 (reject-decision req-id :unknown-mcp-tool -32602
+                                  (or (:error cls) "Unknown MCP tool")
+                                  :unknown-mcp-tool
+                                  {:tool tool-name})
 
-                (= :forbidden (:safety cls))
-                (reject-decision req-id :mcp-bridge-forbidden-command -32003
-                                 (str "Command forbidden in app bridge: " (:cmd cls))
-                                 :mcp-bridge-forbidden-command
-                                 {:tool tool-name :cmd (:cmd cls)})
+                 (= :forbidden (:safety cls))
+                 (reject-decision req-id :mcp-bridge-forbidden-command -32003
+                                  (str "Command forbidden in app bridge: " (:cmd cls))
+                                  :mcp-bridge-forbidden-command
+                                  {:tool tool-name :cmd (:cmd cls)})
 
-                (and allowed-tools (not (contains? allowed-tools tool-name)))
-                (reject-decision req-id :mcp-bridge-tool-not-permitted -32001
-                                 (str "Tool not in app manifest allowlist: " tool-name)
-                                 :mcp-bridge-tool-not-permitted
-                                 {:tool tool-name})
+                 (and allowed-tools (not (contains? allowed-tools tool-name)))
+                 (reject-decision req-id :mcp-bridge-tool-not-permitted -32001
+                                  (str "Tool not in app manifest allowlist: " tool-name)
+                                  :mcp-bridge-tool-not-permitted
+                                  {:tool tool-name})
 
-                (and allowed-subnets
-                     (string? target-subnet)
-                     (not (str/blank? target-subnet))
-                     (not (contains? allowed-subnets target-subnet)))
-                (reject-decision req-id :mcp-bridge-subnet-not-permitted -32001
-                                 (str "Subnet not permitted by app manifest: " target-subnet)
-                                 :mcp-bridge-subnet-not-permitted
-                                 {:subnet-id target-subnet})
+                 (and allowed-subnets
+                      (string? target-subnet)
+                      (not (str/blank? target-subnet))
+                      (not (contains? allowed-subnets target-subnet)))
+                 (reject-decision req-id :mcp-bridge-subnet-not-permitted -32001
+                                  (str "Subnet not permitted by app manifest: " target-subnet)
+                                  :mcp-bridge-subnet-not-permitted
+                                  {:subnet-id target-subnet})
 
-                (= :read-only (:safety cls))
-                (let [patched-req (assoc-in raw-req ["params" "arguments"]
-                                            (cond-> raw-args
-                                              force-peek?
-                                              (assoc "peek" true)
+                 (= :read-only (:safety cls))
+                 (let [patched-req (assoc-in raw-req ["params" "arguments"]
+                                             (cond-> raw-args
+                                               force-peek?
+                                               (assoc "peek" true)
 
-                                              (and force-peek? (= tool-name "bitecho_ctl"))
-                                              (assoc "args" (assoc (stringify-keys-shallow (get raw-args "args"))
-                                                                   "peek" true))))]
-                  {:ok? true
-                   :action :execute-rpc
-                   :safety :read-only
-                   :tool tool-name
-                   :cmd (:cmd cls)
-                   :cmd-map cmd-map
-                   :rpc-req patched-req
-                   :diagnostics []})
+                                               (and force-peek? (= tool-name "bitecho_ctl"))
+                                               (assoc "args" (assoc (stringify-keys-shallow (get raw-args "args"))
+                                                                    "peek" true))))]
+                   {:ok? true
+                    :action :execute-rpc
+                    :safety :read-only
+                    :tool tool-name
+                    :cmd (:cmd cls)
+                    :cmd-map cmd-map
+                    :rpc-req patched-req
+                    :diagnostics []})
 
-                (and (= :allow-with-confirm mutation-policy)
-                     (or (not= t-mode :broadcast-channel)
-                         (boolean (:allow-broadcast-channel-mutations? pol))))
-                {:ok? true
-                 :action :confirm-and-execute
-                 :safety :mutating
-                 :tool tool-name
-                 :cmd (:cmd cls)
-                 :cmd-map cmd-map
-                 :rpc-req raw-req
-                 :diagnostics []}
+                 (and (= :allow-with-confirm mutation-policy)
+                      (or (not= t-mode :broadcast-channel)
+                          (boolean (:allow-broadcast-channel-mutations? pol))))
+                 {:ok? true
+                  :action :confirm-and-execute
+                  :safety :mutating
+                  :tool tool-name
+                  :cmd (:cmd cls)
+                  :cmd-map cmd-map
+                  :rpc-req raw-req
+                  :diagnostics []}
 
-                :else
-                (reject-decision req-id :mcp-bridge-mutation-denied -32001
-                                 (str "Mutating tool blocked in read-only app bridge: " tool-name " (" (:cmd cls) ")")
-                                 :mcp-bridge-mutation-denied
-                                 {:tool tool-name :cmd (:cmd cls)})))))))))
+                 :else
+                 (reject-decision req-id :mcp-bridge-mutation-denied -32001
+                                  (str "Mutating tool blocked in read-only app bridge: " tool-name " (" (:cmd cls) ")")
+                                  :mcp-bridge-mutation-denied
+                                  {:tool tool-name :cmd (:cmd cls)})))))
+         t-mode env-res)))))
