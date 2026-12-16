@@ -3825,8 +3825,7 @@
                                                           (= (get cmd-map "peek") "true"))]
                                             (if peek?
                                               (locking cmd-lock (handle-serve-line! cmd-map ctx))
-                                              (let [_block? (boolean (or (get cmd-map "block") (get cmd-map :block) (get cmd-map "until_event") (get cmd-map "until-event")))
-                                                    timeout-ms (long (or (get cmd-map "timeout_ms") (get cmd-map "timeout-ms") 30000))
+                                              (let [timeout-ms (ln-shared/compute-ctl-wait-server-timeout-ms cmd-map)
                                                     min-seq (when-let [ms (or (get cmd-map "min_seq") (get cmd-map "min-seq") (:min-seq cmd-map))]
                                                               (long ms))
                                                     cursor (when-let [c (or (get cmd-map "cursor") (:cursor cmd-map))]

@@ -1548,6 +1548,57 @@
       :else
       10000)))
 
+(defn- parse-optional-timeout-ms
+  [raw]
+  (cond
+    (number? raw)
+    #?(:clj (max 0 (long raw))
+       :cljs (when (js/isFinite raw)
+               (max 0 (long raw))))
+
+    (string? raw)
+    (let [s (str/trim raw)]
+      (when-not (str/blank? s)
+        #?(:clj (try
+                  (max 0 (Long/parseLong s))
+                  (catch NumberFormatException _
+                    nil))
+           :cljs (let [n (js/Number s)]
+                   (when (and (not (js/isNaN n)) (js/isFinite n))
+                     (max 0 (long n)))))))
+
+    :else nil))
+
+(defn compute-ctl-wait-server-timeout-ms
+  "Pure server-side timeout calculator for `/ctl` `wait` / `wait-event` handlers
+   (BUG-CTL-WAIT-BLOCK-DEFAULT-TIMEOUT).
+   - Explicit `timeout_ms` / `timeout-ms` (numeric or numeric string) is always honored (clamped >= 0).
+   - When omitted, `--block` (true / \"true\") or non-blank `--until-event` defaults to 365 days
+     (matching `compute-ctl-timeout-ms`).
+   - Otherwise defaults to 30000ms."
+  [cmd-map]
+  (let [m (when (map? cmd-map) cmd-map)
+        raw-timeout (or (get m "timeout_ms")
+                        (get m "timeout-ms")
+                        (:timeout_ms m)
+                        (:timeout-ms m))
+        explicit-ms (parse-optional-timeout-ms raw-timeout)]
+    (if (some? explicit-ms)
+      explicit-ms
+      (let [raw-block (or (get m "block") (:block m))
+            block-flag? (or (true? raw-block)
+                            (= "true" raw-block))
+            raw-until (or (get m "until_event")
+                          (get m "until-event")
+                          (:until_event m)
+                          (:until-event m))
+            until-flag? (if (string? raw-until)
+                          (not (str/blank? raw-until))
+                          (boolean raw-until))]
+        (if (or block-flag? until-flag?)
+          (* 365 24 3600 1000)
+          30000)))))
+
 (defn run-ctl!
   "Shared cross-platform CPS-capable `ctl` client orchestrator."
   [opts io]

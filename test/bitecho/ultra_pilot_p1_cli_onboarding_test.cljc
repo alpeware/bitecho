@@ -370,3 +370,66 @@
                            :ctl-cmd-map {"cmd" "wait-event" "timeout_ms" 45000}}
                           (make-io))
       (is (= [485000 (* 365 24 3600 1000) 50000] @seen-timeouts)))))
+
+;; =============================================================================
+;; 6. ctl wait / wait-event server default timeout with --block (BUG-CTL-WAIT-BLOCK-DEFAULT-TIMEOUT)
+;; =============================================================================
+
+(deftest prop-ctl-wait-server-timeout-ms-test
+  (testing "Generative (Rule 1): explicit timeout_ms (numeric or string, any key spelling) is always honored and clamped to >= 0 regardless of --block/--until-event"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [timeout-val (gen/choose -5000 600000)
+                              as-str? gen/boolean
+                              t-key (gen/elements ["timeout_ms" "timeout-ms" :timeout_ms :timeout-ms])
+                              block? gen/boolean
+                              until-ev (gen/elements [nil "" "broadcast-received" "message-received"])]
+                             (let [cm (cond-> {"cmd" "wait"
+                                               t-key (if as-str? (str timeout-val) timeout-val)}
+                                        block? (assoc "block" true)
+                                        (some? until-ev) (assoc "until_event" until-ev))
+                                   expected (max 0 (long timeout-val))]
+                               (= expected (ln-shared/compute-ctl-wait-server-timeout-ms cm)))))]
+      (is (true? (:pass? res)) (pr-str res))))
+
+  (testing "Generative (Rule 1): omitted timeout_ms returns 365d when --block or non-blank --until-event is set, else 30000ms"
+    (let [year-ms (* 365 24 3600 1000)
+          res (tc/quick-check
+               60
+               (prop/for-all [subverb (gen/elements ["wait" "wait-event"])
+                              block-key (gen/elements ["block" :block])
+                              block-val (gen/elements [nil false true "true" "false"])
+                              until-key (gen/elements ["until_event" "until-event" :until-event :until_event])
+                              until-val (gen/elements [nil "" "   " "broadcast-received" "message-received"])]
+                             (let [cm (cond-> {"cmd" subverb}
+                                        (some? block-val) (assoc block-key block-val)
+                                        (some? until-val) (assoc until-key until-val))
+                                   eff-block? (or (true? block-val)
+                                                  (= "true" block-val)
+                                                  (and (string? until-val) (not (str/blank? until-val))))
+                                   expected (if eff-block? year-ms 30000)]
+                               (= expected (ln-shared/compute-ctl-wait-server-timeout-ms cm)))))]
+      (is (true? (:pass? res)) (pr-str res)))))
+
+(deftest ctl-wait-server-timeout-unit-and-wiring-test
+  (let [year-ms (* 365 24 3600 1000)]
+    (testing "Unit edge cases for compute-ctl-wait-server-timeout-ms"
+      (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true})))
+      (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait-event" "until_event" "broadcast-received"})))
+      (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" :until-event "message-received"})))
+      (is (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait"})))
+      (is (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" false})))
+      (is (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "until_event" "   "})))
+      (is (= 30000 (ln-shared/compute-ctl-wait-server-timeout-ms nil)))
+      (is (= 15000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 15000})))
+      (is (= 0 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" 0})))
+      (is (= 0 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" -50})))
+      (is (= 45000 (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "timeout_ms" "45000"})))
+      (is (= year-ms (ln-shared/compute-ctl-wait-server-timeout-ms {"cmd" "wait" "block" true "timeout_ms" "not-a-num"})))))
+
+  #?(:clj
+     (testing "Both JVM light_node.clj and Node node_main.cljs wire ln-shared/compute-ctl-wait-server-timeout-ms"
+       (let [clj-src (slurp "src/bitecho/shell/light_node.clj")
+             cljs-src (slurp "src/bitecho/node_main.cljs")]
+         (is (str/includes? clj-src "ln-shared/compute-ctl-wait-server-timeout-ms"))
+         (is (str/includes? cljs-src "ln-shared/compute-ctl-wait-server-timeout-ms"))))))
