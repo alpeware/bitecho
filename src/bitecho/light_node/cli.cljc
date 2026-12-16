@@ -2432,7 +2432,49 @@
     "usage" "bitecho-light-node ctl --state-dir <dir> rotate-principal --keystore-passphrase-file <path> [--epoch <n>] [--subnet-id <s>]"
     "key_flags" ["--state-dir" "--keystore-passphrase-file" "--epoch" "--subnet-id" "--relay-url"]
     "canonical_verb" "ctl"
-    "example" "bitecho-light-node ctl --state-dir /tmp/ln rotate-principal --keystore-passphrase-file /tmp/bitecho-passphrase"}})
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln rotate-principal --keystore-passphrase-file /tmp/bitecho-passphrase"}
+   "backup-put"
+   {"summary" "Encrypt and upload an authenticated bitecho.backup/v1 state snapshot to relay self-storage."
+    "usage" "bitecho-light-node ctl --state-dir <dir> backup-put [--slot <name>] [--subnet-id <s>]"
+    "key_flags" ["--state-dir" "--slot" "--subnet-id" "--relay-url"]
+    "canonical_verb" "put"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln backup-put --slot default --subnet-id devnet.bitecho.org"}
+   "backup-restore"
+   {"summary" "Fetch, verify, and decrypt a bitecho.backup/v1 state snapshot into a local state directory."
+    "usage" "bitecho-light-node ctl --state-dir <dir> backup-restore [--slot <name>] [--subnet-id <s>]"
+    "key_flags" ["--state-dir" "--slot" "--subnet-id" "--relay-url"]
+    "canonical_verb" "get"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln backup-restore --slot default --subnet-id devnet.bitecho.org"}
+   "identity-migrate"
+   {"summary" "Migrate a legacy plaintext Ed25519 identity file to an encrypted 0600 keystore.enc.edn."
+    "usage" "bitecho-light-node ctl --state-dir <dir> identity-migrate --keystore-passphrase-file <path>"
+    "key_flags" ["--state-dir" "--keystore-passphrase-file"]
+    "canonical_verb" "ctl"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln identity-migrate --keystore-passphrase-file /tmp/bitecho-passphrase"}
+   "statusz"
+   {"summary" "Query wire-first telemetry, RSS/off-heap memory, and consensus health from a validator/relay."
+    "usage" "bitecho-light-node ctl --state-dir <dir> statusz [--relay-url <url>]"
+    "key_flags" ["--state-dir" "--relay-url" "--relay-only" "--timeout-ms"]
+    "canonical_verb" "get"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln statusz --relay-url https://ns1.bitecho.org/relay/v1"}
+   "storage-put"
+   {"summary" "Encrypt and publish personal E2EE storage blobs (application/x-bitecho-e2ee-fressian) under :self-path-owner."
+    "usage" "bitecho-light-node ctl --state-dir <dir> storage-put --subnet-id <s> [--slot <name>] (--text <str> | --file <f>)"
+    "key_flags" ["--state-dir" "--subnet-id" "--slot" "--text" "--file" "--relay-url"]
+    "canonical_verb" "put"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln storage-put --subnet-id devnet.bitecho.org --slot hello --file hello.md"}
+   "storage-get"
+   {"summary" "Fetch and decrypt a personal E2EE storage slot from local state or relay self-storage."
+    "usage" "bitecho-light-node ctl --state-dir <dir> storage-get --subnet-id <s> [--slot <name>] [--out <file>]"
+    "key_flags" ["--state-dir" "--subnet-id" "--slot" "--out" "--relay-url"]
+    "canonical_verb" "get"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln storage-get --subnet-id devnet.bitecho.org --slot hello"}
+   "storage-list"
+   {"summary" "List local and known encrypted self-storage slots."
+    "usage" "bitecho-light-node ctl --state-dir <dir> storage-list [--subnet-id <s>]"
+    "key_flags" ["--state-dir" "--subnet-id"]
+    "canonical_verb" "list"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln storage-list --subnet-id devnet.bitecho.org"}})
 
 (defn- domain-subverb-entry
   "Looks up non-deprecated domain/Stage-C/runner verb mappings for `help <verb>`."

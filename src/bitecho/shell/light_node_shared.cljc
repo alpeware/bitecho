@@ -2308,7 +2308,7 @@
   [identity bootstrap-descriptor opts io on-done]
   (let [explicit-relay (or (when (and (string? (:relay-url opts)) (not (str/blank? (:relay-url opts))))
                              (:relay-url opts))
-                           (some #(when (and (string? %) (not (str/blank? %))) %)
+                           (some relay/normalize-valid-relay-url
                                  (or (:relay-urls opts) (:relay_urls opts))))]
     (if explicit-relay
       (on-done {:ok? true

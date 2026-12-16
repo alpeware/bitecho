@@ -131,11 +131,11 @@
 ;; =============================================================================
 
 (defn resolve-effective-relay-url
-  "Resolves the effective normalized relay base URL from CLI opts, `--relay-urls` pool
-   (first non-blank URL when `--relay-url` is omitted), environment, bootstrap descriptor,
+  "Resolves the effective normalized relay base URL from CLI opts, validated `--relay-urls` pool
+   (first valid `http(s)://` URL when `--relay-url` is omitted), environment, bootstrap descriptor,
    or canonical `bitecho.org` default."
   [opts bootstrap env-relay-url]
-  (let [pool-first (some #(when (and (string? %) (not (str/blank? %))) %)
+  (let [pool-first (some relay/normalize-valid-relay-url
                          (or (:relay-urls opts) (:relay_urls opts)))
         raw (or (:relay-url opts)
                 (:relay_url opts)

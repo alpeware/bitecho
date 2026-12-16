@@ -52,6 +52,14 @@
         (str/replace #"/relay/v1(/+.*)?$" "")
         (str/replace #"/+$" ""))))
 
+(defn normalize-valid-relay-url
+  "Validates that `relay-url` is a non-blank `http://` or `https://` URL with a non-empty host/authority
+   (no whitespace) and returns `(normalize-relay-base-url relay-url)`, or nil when invalid."
+  [relay-url]
+  (when-let [norm (normalize-relay-base-url relay-url)]
+    (when (re-matches #"(?i)^https?://[^\s/]+(?:/[^\s]*)?$" norm)
+      norm)))
+
 ;; =============================================================================
 ;; 1. Relay State Initialization & Global Capacity
 ;; =============================================================================

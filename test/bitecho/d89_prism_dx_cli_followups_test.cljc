@@ -85,7 +85,32 @@
                    "--relay-urls" "https://ns1.bitecho.org,https://ns2.bitecho.org"]
                   {:default-state-dir "/tmp/ln-test"})]
       (is (= "https://ns3.bitecho.org" (:relay-url parsed)))
-      (is (= ["https://ns1.bitecho.org" "https://ns2.bitecho.org"] (:relay-urls parsed))))))
+      (is (= ["https://ns1.bitecho.org" "https://ns2.bitecho.org"] (:relay-urls parsed)))))
+
+  (testing "L1: --relay-urls rejects invalid schemes/garbage tokens and picks first valid http(s) URL"
+    (let [id (make-id "d89-relay-pool-validation")
+          parsed-mixed (args/parse-light-node-args
+                        ["serve" "--state-dir" "/tmp/ln-test"
+                         "--relay-urls" "ftp://bad.org,not-a-url,https://ns2.bitecho.org/relay/v1,javascript:alert(1)"]
+                        {:default-state-dir "/tmp/ln-test"})
+          parsed-all-bad (args/parse-light-node-args
+                          ["serve" "--state-dir" "/tmp/ln-test"
+                           "--relay-urls" "ftp://bad.org,not a url,"]
+                          {:default-state-dir "/tmp/ln-test"})
+          conn-bad (atom nil)
+          _ (ln-shared/connect-validators!
+             id
+             {:nodes []}
+             {:relay-urls ["ftp://bad.org" "not-a-url"]}
+             {:validate-node-fingerprints (fn [_] nil)
+              :ordered-validator-candidates (fn [_ _ _] [])}
+             #(reset! conn-bad %))]
+      (is (= "https://ns2.bitecho.org" (:relay-url parsed-mixed)))
+      (is (= ["https://ns2.bitecho.org"] (:relay-urls parsed-mixed)))
+      (is (nil? (:relay-url parsed-all-bad)))
+      (is (nil? (:relay-urls parsed-all-bad)))
+      (is (nil? (light-rt/resolve-effective-relay-url {:relay-urls ["ftp://bad.org" "not-a-url"]} {} nil)))
+      (is (false? (:ok? @conn-bad))))))
 
 (deftest help-rotate-principal-and-domain-verbs-test
   (testing "help rotate-principal and rotate-principal --help return ok=true usage/flags/examples without expanding canonical-cli-verbs"
@@ -110,25 +135,29 @@
       (is (false? (get unknown "ok")))
       (is (= "unknown-help-verb" (get unknown "error")))))
 
-  (testing "Active non-deprecated domain/Stage-C verbs also return ok=true help without deprecated=true"
-    (doseq [v ["backup-put" "backup-restore" "identity-migrate" "statusz" "storage-put"]]
+  (testing "L2: Active non-deprecated domain/Stage-C verbs return subverb-specific summaries without deprecated=true"
+    (doseq [v ["backup-put" "backup-restore" "identity-migrate" "statusz" "storage-put" "storage-get" "storage-list"]]
       (let [hp (cli/public-help-payload v)]
         (is (true? (get hp "ok")) (str "Expected ok=true for help " v))
-        (is (nil? (get hp "deprecated")) (str "Expected non-deprecated help for " v))))))
+        (is (nil? (get hp "deprecated")) (str "Expected non-deprecated help for " v))
+        (is (str/includes? (str (get hp "usage")) v) (str "Expected subverb usage for " v))
+        (is (str/includes? (str (get hp "example")) v) (str "Expected subverb example for " v))))))
 
 (deftest prop-self-path-403-storage-put-hint-test
-  (testing "Generative (Rule 1): HTTP 403 on storage/<pubkey>/... surfaces actionable storage-put hint at top-level and diagnose.hint"
+  (testing "Generative (Rule 1) + M1: HTTP 403 on own storage/<pubkey>/... surfaces actionable storage-put hint at top-level and diagnose.hint; 401 and cross-owner 403 do not"
     (let [id (make-id "d89-self-path-403")
+          other-id (make-id "d89-other-owner")
           st0 (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
           res (tc/quick-check
                30
                (prop/for-all [fname (gen/elements ["hello.md" "notes/a.txt" "backup.json"])
-                              self-path? gen/boolean
+                              path-kind (gen/elements [:self :other :plans])
                               status (gen/elements [403 401])
                               upload-err (gen/elements ["artifact-blob-upload-failed" "artifact-pointer-upload-failed"])]
-                             (let [path (if self-path?
-                                          (str "storage/" (:pubkey-hex id) "/" fname)
-                                          (str "plans/" fname))
+                             (let [path (case path-kind
+                                          :self (str "storage/" (:pubkey-hex id) "/" fname)
+                                          :other (str "storage/" (:pubkey-hex other-id) "/" fname)
+                                          :plans (str "plans/" fname))
                                    prep (light-core/prepare-artifact-put
                                          st0
                                          {"cmd" "artifact-put"
@@ -143,18 +172,20 @@
                                         {:ok? false
                                          :error upload-err
                                          :status status
-                                         :detail "not-in-allowlist"
+                                         :detail (if (= :other path-kind) "unauthorized-pointer-authority" "not-in-allowlist")
                                          :confirmed-replicas []})
                                    resp (:response out)
-                                   hint (get resp "hint")
-                                   diag-hint (get-in resp ["diagnose" "hint"])]
+                                   top-hint (get resp "hint")
+                                   diag-hint (get-in resp ["diagnose" "hint"])
+                                   expect-storage-hint? (and (= 403 status) (= :self path-kind))]
                                (and (false? (:ok? out))
                                     (= "artifact-pointer-upload-rejected" (get resp "error"))
                                     (= status (get resp "status"))
-                                    (= hint diag-hint)
-                                    (string? hint)
-                                    (if (and (= 403 status) self-path?)
-                                      (and (str/includes? hint "storage-put")
-                                           (str/includes? hint "application/x-bitecho-e2ee-fressian"))
-                                      (not (str/includes? hint "storage-put")))))))]
+                                    (string? diag-hint)
+                                    (if expect-storage-hint?
+                                      (and (= top-hint diag-hint)
+                                           (str/includes? top-hint "storage-put")
+                                           (str/includes? top-hint "application/x-bitecho-e2ee-fressian"))
+                                      (and (nil? top-hint)
+                                           (not (str/includes? diag-hint "storage-put"))))))))]
       (is (true? (:pass? res)) (pr-str res)))))

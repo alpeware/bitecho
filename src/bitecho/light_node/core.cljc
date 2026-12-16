@@ -8352,7 +8352,15 @@
                               (some #(parse-long-safe (or (:status %) (get % "status")) nil)
                                     (or (:replica-errors net-receipt) (:failures net-receipt))))
               path-str (str (or path ""))
-              self-storage-path? (boolean (re-find #"(?i)^storage/[0-9a-f]{64,}(?:/|$)" path-str))
+              detail-str (str (or (:detail net-receipt) ""))
+              self-storage-path? (boolean
+                                  (and (= 403 status-code)
+                                       (not= "unauthorized-pointer-authority" detail-str)
+                                       (when-let [[_ path-owner] (re-find #"(?i)^storage/([0-9a-f]{64,})(?:/|$)" path-str)]
+                                         (let [my-norm (normalize-pubkey-hex (:pubkey state))
+                                               owner-norm (normalize-pubkey-hex path-owner)]
+                                           (or (str/blank? my-norm)
+                                               (= my-norm owner-norm))))))
               hint (cond
                      (= 401 status-code)
                      "Relay rejected artifact pointer upload (HTTP 401 Unauthorized). Check principal credentials or relay auth configuration."
@@ -8374,15 +8382,15 @@
                      (:detail net-receipt) (assoc "detail" (:detail net-receipt)))]
           {:ok? false
            :state (update-in state [:diagnostics :artifact-pointer-upload-rejected] (fnil inc 0))
-           :response {"ok" false
-                      "error" "artifact-pointer-upload-rejected"
-                      "status" status-code
-                      "subnet_id" subnet
-                      "path" path
-                      "cid" cid
-                      "hint" hint
-                      "confirmed_replicas" confirmed
-                      "diagnose" diag}
+           :response (cond-> {"ok" false
+                              "error" "artifact-pointer-upload-rejected"
+                              "status" status-code
+                              "subnet_id" subnet
+                              "path" path
+                              "cid" cid
+                              "confirmed_replicas" confirmed
+                              "diagnose" diag}
+                       self-storage-path? (assoc "hint" hint))
            :net-envelopes []
            :stdout-events []})
         (let [diag (cond-> {"reason" "artifact-replica-quorum-unmet"

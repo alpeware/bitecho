@@ -269,7 +269,7 @@
         dir-pubkeys (parse-csv-pubkey-set-flag clean-args "--trusted-directory-pubkeys")
         relay-urls-raw (cli/extract-relay-urls clean-args)
         relay-urls (when (seq relay-urls-raw)
-                     (vec (keep relay/normalize-relay-base-url relay-urls-raw)))
+                     (vec (keep relay/normalize-valid-relay-url relay-urls-raw)))
         relay-cli (or (extract-flag-value clean-args "--relay-url" nil)
                       (first relay-urls))
         relay-url (resolve-relay-url relay-cli getenv)
