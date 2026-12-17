@@ -6,6 +6,7 @@
    string-keyed maps (such as `:petnames`)."
   (:require [bitecho.config :as config]
             [bitecho.config.flags :as flags]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.sync.core :as sync-core]
             [clojure.string :as str]))
 
@@ -566,7 +567,12 @@
                       (or (safe-map-get rctx :defense)
                           (safe-map-get st :defense-summary)))
         os-wire (build-os-telemetry (or (safe-map-get rctx :os)
-                                        (safe-map-get st :os)))]
+                                        (safe-map-get st :os)))
+        wire-kem (when-let [rk (or (safe-map-get st :kem-keys)
+                                   (safe-map-get st "kem_keys")
+                                   (safe-map-get rctx :kem-keys)
+                                   (safe-map-get rctx "kem_keys"))]
+                   (sb/kem-keys->wire-map rk))]
     (cond-> (merge
              {"ok" true
               "schema_version" status-schema-version
@@ -593,6 +599,7 @@
               "sessions_detail" sessions-detail
               "petnames_count" (count petnames-sorted)
               "security_flags" (normalize-security-flags st rctx)
+              "kem_keys" wire-kem
               "sync" sync-wire
               "instance_lock" lock-wire
               "delivery_telemetry" delivery-telemetry-resp
@@ -793,6 +800,7 @@
                                             "fanout" (or (get dt "fanout") {})
                                             "ringBufferCount" (long (or (get dt "ring_buffer_count") 0))}
                        "securityFlags" (get canon "security_flags")
+                       "kemKeys" (get canon "kem_keys")
                        "instanceLock" (get canon "instance_lock")
                        "autoSync" (get canon "sync")}]
     (merge camel-aliases

@@ -433,6 +433,9 @@
                                                       :sig-alg (:sig-alg mldsa-res)
                                                       :mldsa65-pk-hex (:pk-hex mldsa-res)
                                                       :mldsa65-privkey-bytes (:private-key mldsa-res)}))
+                          :live-kem-keys-atom (atom (when (:present? kem-res)
+                                                      {:kem-keys (:kem-keys kem-res)
+                                                       :kem-member-keys (:member-keys kem-res)}))
                           :diagnostics (vec diagnostics)}
                    (:present? mldsa-res)
                    (assoc :principal-id (:principal-id mldsa-res)
@@ -477,6 +480,7 @@
                         :keystore-security-tier :encrypted-keystore-0600
                         :raw-pubkey-hex (kp/public-key provider)
                         :live-mldsa65-atom (atom nil)
+                        :live-kem-keys-atom (atom nil)
                         :diagnostics (conj (vec diagnostics)
                                            {:effect :diagnose
                                             :reason :keystore-migrated-to-encrypted
@@ -488,6 +492,7 @@
                     :keystore-security-tier :legacy-file-0600
                     :raw-pubkey-hex (kp/public-key provider)
                     :live-mldsa65-atom (atom nil)
+                    :live-kem-keys-atom (atom nil)
                     :diagnostics (conj (vec diagnostics)
                                        {:effect :diagnose
                                         :reason :legacy-plaintext-keystore-in-use
@@ -555,6 +560,9 @@
                 :kem-keys (:kem-keys fresh-kem)
                 :kem-member-keys (:member-keys fresh-kem)
                 :live-mldsa65-atom (atom pqc-live)
+                :live-kem-keys-atom (atom (when (:ok? fresh-kem)
+                                            {:kem-keys (:kem-keys fresh-kem)
+                                             :kem-member-keys (:member-keys fresh-kem)}))
                 :diagnostics (vec diagnostics)})))
          (let [legacy (load-or-create-node-identity! state-dir node-id)
                seed (kp/extract-ed25519-seed (get-in legacy [:keypair :private]))
@@ -563,6 +571,7 @@
                   :ok? true
                   :key-provider provider
                   :live-mldsa65-atom (atom nil)
+                  :live-kem-keys-atom (atom nil)
                   :keystore-security-tier :legacy-file-0600
                   :raw-pubkey-hex (kp/public-key provider)
                   :diagnostics (conj (vec diagnostics)

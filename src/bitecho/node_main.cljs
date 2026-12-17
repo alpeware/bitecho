@@ -18,6 +18,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.principal :as principal]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.puzzle]
@@ -3041,6 +3042,9 @@
                                                           :sig-alg (:sig-alg mldsa-res)
                                                           :mldsa65-pk-hex (:pk-hex mldsa-res)
                                                           :mldsa65-privkey-bytes (:private-key mldsa-res)}))
+                      :live-kem-keys-atom (make-io-cell (when (:present? kem-res)
+                                                          {:kem-keys (:kem-keys kem-res)
+                                                           :kem-member-keys (:member-keys kem-res)}))
                       :diagnostics (vec diagnostics)}
                (:present? mldsa-res)
                (assoc :principal-id (:principal-id mldsa-res)
@@ -3099,6 +3103,7 @@
                         :keystore-security-tier :encrypted-keystore-0600
                         :raw-pubkey-hex (kp/public-key provider)
                         :live-mldsa65-atom (make-io-cell nil)
+                        :live-kem-keys-atom (make-io-cell nil)
                         :diagnostics (conj (vec diagnostics)
                                            {:effect :diagnose :reason :keystore-migrated-to-encrypted :path enc-file}))))
              (let [provider (kp/make-memory-key-provider seed :legacy-file-0600)]
@@ -3107,6 +3112,7 @@
                       :keystore-security-tier :legacy-file-0600
                       :raw-pubkey-hex (kp/public-key provider)
                       :live-mldsa65-atom (make-io-cell nil)
+                      :live-kem-keys-atom (make-io-cell nil)
                       :diagnostics (conj (vec diagnostics)
                                          {:effect :diagnose
                                           :reason :legacy-plaintext-keystore-in-use
@@ -3166,6 +3172,9 @@
                         :mldsa65-pk-hex (:pk-hex fresh-pqc)
                         :mldsa65-privkey-bytes (:private-key fresh-pqc)
                         :live-mldsa65-atom (make-io-cell pqc-live)
+                        :live-kem-keys-atom (make-io-cell (when (:ok? fresh-kem)
+                                                            {:kem-keys (:kem-keys fresh-kem)
+                                                             :kem-member-keys (:member-keys fresh-kem)}))
                         :diagnostics (vec diagnostics)}
                  (:ok? fresh-kem)
                  (assoc :kem-keys (:kem-keys fresh-kem)
@@ -3189,6 +3198,8 @@
               :fingerprint fp
               :ice-creds ice-creds
               :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
+              :live-mldsa65-atom (make-io-cell nil)
+              :live-kem-keys-atom (make-io-cell nil)
               :diagnostics (conj (vec diagnostics)
                                  {:effect :diagnose
                                   :reason :legacy-plaintext-keystore-in-use
@@ -3586,7 +3597,122 @@
                       (if (and (string? relay-url) (not (str/blank? relay-url)))
                         (submit-relay-envelope! relay-url rot-env {:timeout-ms 5000}
                                                 (fn [r] (finish! (boolean (and (map? r) (or (true? (:ok r)) (true? (get r "ok"))))))))
-                        (finish! false)))))))))))))
+                        (finish! false)))))))))))
+
+    ("provision-kem-keys" "rotate-kem-keys")
+    (let [rotate? (boolean (or (= verb "rotate-kem-keys")
+                               (true? (get cmd-map "rotate"))
+                               (true? (:rotate cmd-map))))
+          eff-state-dir (or state-dir (:state-dir opts) (.join node-path (.homedir node-os) ".bitecho-light"))
+          identity-dir (.join node-path (str eff-state-dir) "identity")
+          enc-file (.join node-path identity-dir "keystore.enc.edn")
+          pw-file (or (get cmd-map "keystore_passphrase_file")
+                      (get cmd-map "keystore-passphrase-file")
+                      (get cmd-map "passphrase_file")
+                      (get cmd-map "passphrase-file")
+                      (:keystore-passphrase-file opts)
+                      (:passphrase-file opts))
+          {:keys [passphrase diagnostics]} (resolve-node-keystore-passphrase!
+                                            {:passphrase (or (get cmd-map "passphrase") (:passphrase cmd-map) (:passphrase opts))
+                                             :passphrase-file pw-file})
+          st @state-atom]
+      (doseq [d diagnostics] (emit-stderr-diagnose! d))
+      (cond
+        (not (.existsSync node-fs enc-file))
+        (cb {:ok? false
+             :state st
+             :response {"ok" false
+                        "cmd" verb
+                        "error" "encrypted-keystore-required"
+                        "detail" "keystore.enc.edn does not exist; run identity-migrate first"
+                        "path" enc-file}})
+
+        (str/blank? (str passphrase))
+        (cb {:ok? false
+             :state st
+             :response {"ok" false
+                        "cmd" verb
+                        "error" "keystore-unlock-failed"
+                        "detail" "missing-passphrase"}})
+
+        :else
+        (let [existing-ks (try (edn/read-string (.readFileSync node-fs enc-file "utf8"))
+                               (catch :default _ nil))
+              kem-seq-raw (or (get cmd-map "kem_seq")
+                              (get cmd-map "kem-seq")
+                              (:kem-seq cmd-map)
+                              (:kem_seq cmd-map))
+              kem-seq-num (when (some? kem-seq-raw)
+                            (let [parsed (cond
+                                           (integer? kem-seq-raw) (long kem-seq-raw)
+                                           (and (string? kem-seq-raw) (re-matches #"[0-9]+" (str/trim kem-seq-raw)))
+                                           (js/parseInt (str/trim kem-seq-raw) 10)
+                                           :else nil)]
+                              (if (and (some? parsed) (pos? parsed))
+                                parsed
+                                :invalid)))
+              prov (cond
+                     (= kem-seq-num :invalid)
+                     {:ok? false :error :invalid-kem-seq}
+
+                     (not (map? existing-ks))
+                     {:ok? false :error :keystore-unlock-failed}
+
+                     :else
+                     (kp/provision-keystore-kem-keys
+                      (cond-> {:keystore-map existing-ks
+                               :passphrase passphrase
+                               :iterations (long (or (:kdf-iterations opts) kp/min-kdf-iterations))
+                               :rotate? rotate?
+                               :now-ms (.now js/Date)}
+                        (some? kem-seq-num) (assoc :kem-seq kem-seq-num))))]
+          (if-not (:ok? prov)
+            (cb {:ok? false
+                 :state st
+                 :response {"ok" false
+                            "cmd" verb
+                            "error" (name (or (:error prov) :kem-provision-failed))}})
+            (let [persist-ok?
+                  (if-not (:modified? prov)
+                    true
+                    (do
+                      (write-bytes-atomic! enc-file (js/Buffer.from (pr-str (:keystore-map prov)) "utf8"))
+                      (let [reopen (try (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8")) passphrase)
+                                        (catch :default _ nil))
+                            rekem (when (:ok? reopen) (kp/open-keystore-kem-keys reopen))]
+                        (boolean (and (:ok? reopen)
+                                      (:ok? rekem)
+                                      (:present? rekem)
+                                      (= (:kem-keys prov) (:kem-keys rekem)))))))]
+              (if-not persist-ok?
+                (cb {:ok? false
+                     :state st
+                     :response {"ok" false
+                                "cmd" verb
+                                "error" "keystore-kem-verify-failed"}})
+                (let [kem-pub (:kem-keys prov)
+                      mkeys (:member-keys prov)
+                      st' (assoc st
+                                 :kem-keys kem-pub
+                                 :keystore-security-tier :encrypted-keystore-0600)]
+                  (when-let [ka (:live-kem-keys-atom identity)]
+                    (reset! ka {:kem-keys kem-pub
+                                :kem-member-keys mkeys}))
+                  (reset! state-atom st')
+                  (when state-file
+                    (try (save-light-state-async! state-file st') (catch :default _ nil)))
+                  (cb {:ok? true
+                       :state st'
+                       :response {"ok" true
+                                  "cmd" verb
+                                  "provisioned" true
+                                  "modified" (boolean (:modified? prov))
+                                  "already_provisioned" (boolean (:already-provisioned? prov))
+                                  "rotated" (boolean (and (:modified? prov) rotate?))
+                                  "kem_keys" (sb/kem-keys->wire-map kem-pub)
+                                  "keystore_security_tier" "encrypted-keystore-0600"
+                                  "path" enc-file}}))))))))
+    nil))
 
 (defn pack-node-encrypted-backup
   "Node.js Light encrypted backup packer backed by `bitecho.backup.core` (Row 6)."
@@ -7045,7 +7171,8 @@
 (defn- fetch-keybox-bundle-node!
   "Bounded runtime executor for `:http/fetch-keybox-bundle` on Node.js when unlocked `:kem-member-keys` exist."
   [eff identity state-atom state-file event-out relay-url]
-  (let [mkeys (:kem-member-keys identity)
+  (let [mkeys (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys)
+                  (:kem-member-keys identity))
         base (when (and (map? mkeys) relay-url (not (str/blank? (str relay-url))))
                (relay/normalize-relay-base-url relay-url))
         sub (:subnet-id eff)

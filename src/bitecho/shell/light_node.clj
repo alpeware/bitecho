@@ -14,6 +14,7 @@
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.errors.core :as errors]
@@ -623,7 +624,8 @@
 (defn- fetch-keybox-bundle-jvm!
   "Bounded runtime executor for `:http/fetch-keybox-bundle` on JVM when unlocked `:kem-member-keys` exist."
   [eff identity state-atom state-file event-out relay-url]
-  (when-let [mkeys (:kem-member-keys identity)]
+  (when-let [mkeys (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys)
+                       (:kem-member-keys identity))]
     (when (and (map? mkeys) relay-url (not (str/blank? (str relay-url))))
       (let [sub (:subnet-id eff)
             path (:path eff)
@@ -1867,6 +1869,107 @@
                                     "mesh_submitted" submitted?
                                     "keystore_security_tier" "encrypted-keystore-0600"
                                     "path" (.getAbsolutePath enc-file)}})))))))))
+
+      ("provision-kem-keys" "rotate-kem-keys")
+      (let [rotate? (boolean (or (= verb "rotate-kem-keys")
+                                 (true? (get cmd-map "rotate"))
+                                 (true? (:rotate cmd-map))))
+            state-dir (or (:state-dir opts) (str (io/file (System/getProperty "user.home") ".bitecho-light")))
+            identity-dir (io/file state-dir "identity")
+            enc-file (io/file identity-dir "keystore.enc.edn")
+            pw-file (or (get cmd-map "keystore_passphrase_file")
+                        (get cmd-map "keystore-passphrase-file")
+                        (get cmd-map "passphrase_file")
+                        (get cmd-map "passphrase-file")
+                        (:keystore-passphrase-file opts)
+                        (:passphrase-file opts))
+            {:keys [passphrase]} (identity/resolve-keystore-passphrase!
+                                  {:passphrase (or (get cmd-map "passphrase") (:passphrase cmd-map) (:passphrase opts))
+                                   :passphrase-file pw-file})]
+        (cond
+          (not (.exists enc-file))
+          {:state state
+           :response {"ok" false
+                      "cmd" verb
+                      "error" "encrypted-keystore-required"
+                      "detail" "keystore.enc.edn does not exist; run identity-migrate first"
+                      "path" (.getAbsolutePath enc-file)}}
+
+          (str/blank? (str passphrase))
+          {:state state
+           :response {"ok" false
+                      "cmd" verb
+                      "error" "keystore-unlock-failed"
+                      "detail" "missing-passphrase"}}
+
+          :else
+          (let [existing-ks (try (edn/read-string (slurp enc-file))
+                                 (catch Exception _ nil))
+                kem-seq-raw (or (get cmd-map "kem_seq")
+                                (get cmd-map "kem-seq")
+                                (:kem-seq cmd-map)
+                                (:kem_seq cmd-map))
+                kem-seq-num (when (some? kem-seq-raw)
+                              (try (let [n (Long/parseLong (str/trim (str kem-seq-raw)))]
+                                     (if (pos? n) n :invalid))
+                                   (catch Exception _ :invalid)))
+                prov (cond
+                       (= kem-seq-num :invalid)
+                       {:ok? false :error :invalid-kem-seq}
+
+                       (not (map? existing-ks))
+                       {:ok? false :error :keystore-unlock-failed}
+
+                       :else
+                       (kp/provision-keystore-kem-keys
+                        (cond-> {:keystore-map existing-ks
+                                 :passphrase passphrase
+                                 :iterations (long (or (:kdf-iterations opts) kp/min-kdf-iterations))
+                                 :rotate? rotate?
+                                 :now-ms (System/currentTimeMillis)}
+                          (some? kem-seq-num) (assoc :kem-seq kem-seq-num))))]
+            (if-not (:ok? prov)
+              {:state state
+               :response {"ok" false
+                          "cmd" verb
+                          "error" (name (or (:error prov) :kem-provision-failed))}}
+              (let [persist-ok?
+                    (if-not (:modified? prov)
+                      true
+                      (do
+                        (write-state-bytes-atomic! enc-file (.getBytes (pr-str (:keystore-map prov)) "UTF-8"))
+                        (let [reopen (try (kp/open-keystore-edn (edn/read-string (slurp enc-file)) passphrase)
+                                          (catch Exception _ nil))
+                              rekem (when (:ok? reopen) (kp/open-keystore-kem-keys reopen))]
+                          (boolean (and (:ok? reopen)
+                                        (:ok? rekem)
+                                        (:present? rekem)
+                                        (= (:kem-keys prov) (:kem-keys rekem)))))))]
+                (if-not persist-ok?
+                  {:state state
+                   :response {"ok" false
+                              "cmd" verb
+                              "error" "keystore-kem-verify-failed"}}
+                  (let [kem-pub (:kem-keys prov)
+                        mkeys (:member-keys prov)
+                        st' (assoc state
+                                   :kem-keys kem-pub
+                                   :keystore-security-tier :encrypted-keystore-0600)]
+                    (when-let [ka (:live-kem-keys-atom identity)]
+                      (reset! ka {:kem-keys kem-pub
+                                  :kem-member-keys mkeys}))
+                    (when state-atom
+                      (reset! state-atom st'))
+                    {:state st'
+                     :response {"ok" true
+                                "cmd" verb
+                                "provisioned" true
+                                "modified" (boolean (:modified? prov))
+                                "already_provisioned" (boolean (:already-provisioned? prov))
+                                "rotated" (boolean (and (:modified? prov) rotate?))
+                                "kem_keys" (sb/kem-keys->wire-map kem-pub)
+                                "keystore_security_tier" "encrypted-keystore-0600"
+                                "path" (.getAbsolutePath enc-file)}})))))))
       nil)))
 
 (defn- apply-jvm-startup-diagnostics!

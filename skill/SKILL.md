@@ -45,8 +45,10 @@ node dist/bitecho-light-node.cjs serve \
 #    Requires an encrypted keystore (keystore.enc.edn via --keystore-passphrase-file).
 #    Note: 1:1 E2EE sessions negotiate hybrid PQC (X25519+ML-KEM-768) automatically;
 #    rotate-principal provisions your companion ML-DSA-65 principal_id and activates sig_alg=mldsa65.
+#    provision-kem-keys / rotate-kem-keys idempotently provision or rotate X25519+ML-KEM-768 keys in keystore.enc.edn.
 #    After upgrading, restart `serve` with `--require-pqc` to fail closed against non-PQC handshakes.
 node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node rotate-principal --keystore-passphrase-file /tmp/bitecho-passphrase
+node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node provision-kem-keys --keystore-passphrase-file /tmp/bitecho-passphrase
 
 # 3. Zero-polling event-driven loop via the 13 canonical BIP-005/BIP-039 verbs:
 #    Prefer --after-ts <epoch-ms> or --cursor <event-id> over --min-broadcast-seq across multi-sender subnets.
@@ -117,7 +119,7 @@ Every flag in `bitecho.light-node.cli/known-command-flags` is automatically veri
 | **Network, Relay & Subnets** | `--bootstrap`, `--relay-url`, `--relay-urls`, `--quorum`, `--subnet-id`, `--subnet`, `--reset-network-state`, `--subscribe-subnets`, `--subnets`, `--transport`, `--proxy`, `--ingress-tcp-port`, `--p2p-udp-port`, `--stun-servers`, `--trusted-dac-anchors`, `--clear-trusted-dac-anchors`, `--trusted-deploy-authorities`, `--trusted-directory-pubkeys`, `--max-epoch-skew` |
 | **TURN & P2P Signaling** | `--turn-server`, `--turn-username`, `--turn-password`, `--turn-realm`, `--turn-force-relay`, `--endpoint`, `--candidates`, `--wait-open-ms` |
 | **Auto-Sync & `P-UPD-1` Auto-Update (`D40.2.1` / `BIP-022 D.1`)** | `--autonomous`, `--auto-sync`, `--sync-interval-ms`, `--auto-register-home-set`, `--no-auto-register-home-set`, `--sync`, `--poll`, `--no-poll`, `--auto-update-pointer`, `--auto-update-interval-ms`, `--auto-update-force-http`, `--trusted-deploy-authorities`, `--pin-version` |
-| **Window 2 PQC, Deploy Policy & CRL** | `--deploy-crl-url`, `--revoked-deploy-authorities`, `--min-config-seq-floor`, `--enforce-deploy-quorum`, `--deploy-channel`, `--deploy-grace-until-epoch`, `--max-config-seq-floor-jump`, `--principal-id`, `--sig-alg`, `--require-pqc-identity`, `--require-pqc`, `--require-pqc-validator-qc` |
+| **Window 2 PQC, Deploy Policy & CRL** | `--deploy-crl-url`, `--revoked-deploy-authorities`, `--min-config-seq-floor`, `--enforce-deploy-quorum`, `--deploy-channel`, `--deploy-grace-until-epoch`, `--max-config-seq-floor-jump`, `--principal-id`, `--sig-alg`, `--require-pqc-identity`, `--require-pqc`, `--require-pqc-validator-qc`, `--keystore-passphrase-file`, `--passphrase-file`, `--passphrase`, `--kem-seq`, `--rotate` |
 | **Addressing, Sessions & Messaging** | `--to`, `--from`, `--callee`, `--peer`, `--receiver`, `--recipient`, `--session-id`, `--session`, `--text`, `--message`, `--payload-hex`, `--peek` |
 | **Cursors, Waiting & Ordering** | `--timeout-ms`, `--min-seq`, `--min-broadcast-seq`, `--cursor`, `--after-ts`, `--block`, `--until-event`, `--seq`, `--non-destructive` |
 | **Economy & Escrows** | `--amount`, `--burn`, `--min-balance`, `--price`, `--price-max`, `--faucet-url`, `--invite-code` |

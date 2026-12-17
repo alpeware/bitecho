@@ -226,13 +226,15 @@
 
 (def backup-identity-verb-desugar-table
   "BIP-022 Stage C encrypted state backup/restore and keystore migration verbs (Rule 6)."
-  {"backup-put"       {:canonical "put" :domain-cmd "backup-put"}
-   "backup-restore"   {:canonical "get" :domain-cmd "backup-restore"}
-   "backup-status"    {:canonical "get" :domain-cmd "backup-status"}
-   "export-state"     {:canonical "get" :domain-cmd "export-state"}
-   "import-state"     {:canonical "put" :domain-cmd "import-state"}
-   "identity-migrate" {:canonical "ctl" :domain-cmd "identity-migrate"}
-   "rotate-principal" {:canonical "ctl" :domain-cmd "rotate-principal"}})
+  {"backup-put"         {:canonical "put" :domain-cmd "backup-put"}
+   "backup-restore"     {:canonical "get" :domain-cmd "backup-restore"}
+   "backup-status"      {:canonical "get" :domain-cmd "backup-status"}
+   "export-state"       {:canonical "get" :domain-cmd "export-state"}
+   "import-state"       {:canonical "put" :domain-cmd "import-state"}
+   "identity-migrate"   {:canonical "ctl" :domain-cmd "identity-migrate"}
+   "rotate-principal"   {:canonical "ctl" :domain-cmd "rotate-principal"}
+   "provision-kem-keys" {:canonical "ctl" :domain-cmd "provision-kem-keys"}
+   "rotate-kem-keys"    {:canonical "ctl" :domain-cmd "rotate-kem-keys"}})
 
 (def faucet-verb-desugar-table
   "BIP-038 onboarding DX faucet-claim verb desugaring table."
@@ -292,6 +294,7 @@
    "--pointer-file" "--blob-file" "--anchor-file" "--mode"
    "--state-hex" "--sha256" "--in"
    "--faucet-url" "--invite-code"
+   "--passphrase-file" "--passphrase" "--kem-seq" "--rotate"
    "--keep-alive-eof" "--foreground" "--no-stdio"])
 
 ;; =============================================================================
@@ -517,7 +520,8 @@
     "--deploy-channel" "--deploy-grace-until-epoch" "--max-config-seq-floor-jump"
     "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
     "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
-    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"})
+    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
+    "--keystore-passphrase-file" "--passphrase-file" "--passphrase" "--kem-seq"})
 
 (def runner-valued-flags
   "Valued runner flags stripped from subargs after subverb extraction."
@@ -2181,6 +2185,33 @@
       "wait-event"
       (assoc (build-cmd-map-inner "wait" clean-tokens) "canonical_cmd" "wait")
 
+      "provision-kem-keys"
+      (let [ks-pw-file (extract-flag-value clean-tokens "--keystore-passphrase-file" nil)
+            pw-file (extract-flag-value clean-tokens "--passphrase-file" nil)
+            pw (extract-flag-value clean-tokens "--passphrase" nil)
+            kem-seq-raw (or (extract-flag-value clean-tokens "--kem-seq" nil)
+                            (extract-flag-value clean-tokens "--seq" nil))
+            kem-seq-num (or (extract-long-flag clean-tokens "--kem-seq" nil)
+                            (extract-long-flag clean-tokens "--seq" nil))
+            kem-seq (or kem-seq-num kem-seq-raw)
+            rotate? (has-flag? clean-tokens "--rotate")
+            sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                    (extract-flag-value clean-tokens "--subnet" nil))
+            rurl (extract-flag-value clean-tokens "--relay-url" nil)]
+        (cond-> {"cmd" "provision-kem-keys"
+                 "canonical_cmd" "ctl"
+                 "rotate" (boolean rotate?)}
+          ks-pw-file (assoc "keystore_passphrase_file" ks-pw-file)
+          pw-file (assoc "passphrase_file" pw-file)
+          pw (assoc "passphrase" pw)
+          (some? kem-seq) (assoc "kem_seq" (if (integer? kem-seq) (long kem-seq) (str kem-seq)))
+          sub (assoc "subnet_id" sub)
+          rurl (assoc "relay_url" rurl)))
+
+      "rotate-kem-keys"
+      (-> (build-cmd-map-inner "provision-kem-keys" clean-tokens)
+          (assoc "cmd" "rotate-kem-keys" "rotate" true))
+
       (if-let [spec (get command-specs verb)]
         (build-cmd-map-from-spec spec clean-tokens)
         {"cmd" verb}))))
@@ -2451,6 +2482,18 @@
     "key_flags" ["--state-dir" "--keystore-passphrase-file"]
     "canonical_verb" "ctl"
     "example" "bitecho-light-node ctl --state-dir /tmp/ln identity-migrate --keystore-passphrase-file /tmp/bitecho-passphrase"}
+   "provision-kem-keys"
+   {"summary" "Idempotently provision static hybrid X25519+ML-KEM-768 keys in an encrypted keystore.enc.edn (use --rotate for new kem_seq)."
+    "usage" "bitecho-light-node ctl --state-dir <dir> provision-kem-keys --keystore-passphrase-file <path> [--rotate] [--kem-seq <n>]"
+    "key_flags" ["--state-dir" "--keystore-passphrase-file" "--passphrase-file" "--passphrase" "--rotate" "--kem-seq"]
+    "canonical_verb" "ctl"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln provision-kem-keys --keystore-passphrase-file /tmp/bitecho-passphrase"}
+   "rotate-kem-keys"
+   {"summary" "Rotate static hybrid X25519+ML-KEM-768 keys in an encrypted keystore.enc.edn to the next monotonic kem_seq."
+    "usage" "bitecho-light-node ctl --state-dir <dir> rotate-kem-keys --keystore-passphrase-file <path> [--kem-seq <n>]"
+    "key_flags" ["--state-dir" "--keystore-passphrase-file" "--passphrase-file" "--passphrase" "--kem-seq"]
+    "canonical_verb" "ctl"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln rotate-kem-keys --keystore-passphrase-file /tmp/bitecho-passphrase"}
    "statusz"
    {"summary" "Query wire-first telemetry, RSS/off-heap memory, and consensus health from a validator/relay."
     "usage" "bitecho-light-node ctl --state-dir <dir> statusz [--relay-url <url>]"

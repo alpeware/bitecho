@@ -9,20 +9,29 @@
       and preserved cleartext compatibility (`reject-cleartext?` stays false in Phase 1b)."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            #?(:clj [bitecho.shell.identity :as identity])
+            #?(:clj [bitecho.shell.light-node :as jvm-ln])
+            #?(:clj [clojure.java.io :as io])
             [bitecho.basalt.core :as basalt]
+            [bitecho.browser-cli :as browser-cli]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
+            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
+            [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.status.core :as status-core]
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop])
+  #?(:clj (:import [java.nio.file Files]
+                   [java.nio.file.attribute FileAttribute])))
 
 (defn- make-ed-id [seed-str]
   (let [kp (crypto/generate-keypair seed-str)
@@ -485,3 +494,194 @@
       (is (= 1 (count @dispatched-atom)))
       (is (= "dispatch-ok" (get-in @st-atom [:broadcast-inbox 0 :text])))
       (is (= "broadcast-received" (get-in @ev-atom [0 "event"]))))))
+
+;; =============================================================================
+;; 4. FOLLOWUP-BIP-B-PROVISION-KEM-KEYS-CTL (Flip #3 Prep)
+;; =============================================================================
+
+(deftest test-followup-kem-status-and-cli-desugar
+  (testing "status.kem_keys renders null when absent and canonical snake_case wire map when present without leaking secret keys"
+    (let [ed (make-ed-id "kem-status-ed")
+          st-empty (light-core/init-light-state {:pubkey (:pubkey-hex ed)} {:subnet-id "devnet.bitecho.org"})
+          r-empty (status-core/render-status st-empty {:runtime :nodejs})
+          e-empty (light-core/exec-status st-empty 1000)
+          fresh (kp/generate-fresh-kem-keys-metadata)
+          _ (is (true? (:ok? fresh)))
+          st-with-kem (assoc st-empty
+                             :kem-keys (:kem-keys fresh)
+                             :kem-member-keys (:member-keys fresh))
+          r-with-kem (status-core/render-status st-with-kem {:runtime :nodejs})
+          e-with-kem (light-core/exec-status st-with-kem 1000)
+          b-with-kem (status-core/project-browser-status r-with-kem {})
+          wire-kem (sb/kem-keys->wire-map (:kem-keys fresh))]
+      (is (contains? r-empty "kem_keys"))
+      (is (nil? (get r-empty "kem_keys")))
+      (is (contains? (:response e-empty) "kem_keys"))
+      (is (nil? (get-in e-empty [:response "kem_keys"])))
+      (is (= wire-kem (get r-with-kem "kem_keys")))
+      (is (= wire-kem (get-in e-with-kem [:response "kem_keys"])))
+      (is (= wire-kem (get b-with-kem "kem_keys")))
+      (is (= wire-kem (get b-with-kem "kemKeys")))
+      (is (not (contains? (set (keys (get r-with-kem "kem_keys"))) "x25519_priv")))
+      (is (not (contains? (set (keys (get r-with-kem "kem_keys"))) "mlkem768_dk")))))
+
+  (testing "provision-kem-keys and rotate-kem-keys register in CLI/runtime/browser-cli and parse Stage C flags"
+    (doseq [v ["provision-kem-keys" "rotate-kem-keys"]]
+      (is (contains? cli/all-recognized-cli-verbs-set v))
+      (is (contains? light-rt/stage-c-verbs v))
+      (let [desugared (cli/desugar-cli-cmd-map {"cmd" v})]
+        (is (= "ctl" (get desugared "canonical_cmd")))
+        (is (= v (get desugared "cmd"))))
+      (is (contains? browser-cli/browser-cli-verb-inventory v))
+      (is (= "ctl" (get-in browser-cli/browser-cli-verb-inventory [v :canonical]))))
+    (let [m-prov (cli/build-cmd-map "provision-kem-keys" ["--keystore-passphrase-file" "/tmp/pass" "--rotate" "--kem-seq" "3" "--subnet-id" "bitecho.org/dev"])
+          m-rot (cli/build-cmd-map "rotate-kem-keys" ["--passphrase-file" "/tmp/pass2" "--seq" "4"])]
+      (is (= "provision-kem-keys" (get m-prov "cmd")))
+      (is (= "/tmp/pass" (get m-prov "keystore_passphrase_file")))
+      (is (true? (get m-prov "rotate")))
+      (is (= 3 (get m-prov "kem_seq")))
+      (is (= "bitecho.org/dev" (get m-prov "subnet_id")))
+      (is (= "rotate-kem-keys" (get m-rot "cmd")))
+      (is (= "/tmp/pass2" (get m-rot "passphrase_file")))
+      (is (= 4 (get m-rot "kem_seq"))))))
+
+#?(:clj
+   (defn- delete-dir-tree!
+     [^java.io.File root]
+     (when (.exists root)
+       (doseq [f (reverse (file-seq root))]
+         (.delete f)))))
+
+#?(:clj
+   (deftest jvm-followup-provision-kem-keys-and-rotate-kem-keys-ctl-test
+     (testing "provision-kem-keys backfills Case 1 keystores idempotently, updates status.kem_keys & :live-kem-keys-atom, rotates monotonically, and fails closed"
+       (let [tmp-dir (.toFile (Files/createTempDirectory "bitecho-kem-ctl-" (into-array FileAttribute [])))
+             missing-dir (.toFile (Files/createTempDirectory "bitecho-kem-missing-" (into-array FileAttribute [])))
+             pass "kem-ctl-secret-2026"
+             id-dir (io/file tmp-dir "identity")
+             enc-file (io/file id-dir "keystore.enc.edn")
+             ed-seed (crypto/sha256 (fressian/utf8->bytes "kem-ctl-ed-seed"))
+             ed-prov (kp/make-memory-key-provider ed-seed :encrypted-keystore-0600)
+             mldsa-fresh (kp/generate-fresh-mldsa65-metadata)
+             _ (is (true? (:ok? mldsa-fresh)))
+             ;; Seed existing Case 1 keystore WITH ML-DSA-65 + metadata, WITHOUT :kem-keys
+             sealed-case1 (kp/seal-keystore-edn {:pubkey (kp/public-key ed-prov)
+                                                 :seed-bytes ed-seed
+                                                 :passphrase pass
+                                                 :iterations 100
+                                                 :created-ms 1797500000000
+                                                 :metadata (merge {:fingerprint "cc:dd:ee"}
+                                                                  (:metadata-patch mldsa-fresh))})]
+         (try
+           (.mkdirs id-dir)
+           (spit enc-file (pr-str sealed-case1))
+           (let [loaded (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})
+                 _ (is (true? (:ok? loaded)))
+                 _ (is (nil? (:kem-keys loaded)) "existing Case 1 keystore starts with kem-keys absent")
+                 _ (is (some? (:live-kem-keys-atom loaded)))
+                 _ (is (nil? @(:live-kem-keys-atom loaded)))
+                 st0 (light-core/init-light-state loaded {:subnet-id "bitecho.org/dev" :epoch 500})
+                 _ (is (nil? (get-in (light-core/exec-status st0 1000) [:response "kem_keys"])))
+                 sa (atom st0)
+                 ;; Fail-closed negative guards
+                 missing-pw (@#'jvm-ln/handle-jvm-stage-c-verb!
+                             "provision-kem-keys" {"cmd" "provision-kem-keys"} sa loaded nil
+                             {:state-dir (.getAbsolutePath tmp-dir)})
+                 wrong-pw (@#'jvm-ln/handle-jvm-stage-c-verb!
+                           "provision-kem-keys" {"cmd" "provision-kem-keys" "passphrase" "wrong-pass"} sa loaded nil
+                           {:state-dir (.getAbsolutePath tmp-dir)})
+                 no-enc-ks (@#'jvm-ln/handle-jvm-stage-c-verb!
+                            "provision-kem-keys" {"cmd" "provision-kem-keys" "passphrase" pass} (atom st0)
+                            (dissoc loaded :live-kem-keys-atom) nil
+                            {:state-dir (.getAbsolutePath missing-dir)})
+                 ;; Positive first-time backfill
+                 prov1 (@#'jvm-ln/handle-jvm-stage-c-verb!
+                        "provision-kem-keys" {"cmd" "provision-kem-keys" "passphrase" pass} sa loaded nil
+                        {:state-dir (.getAbsolutePath tmp-dir)})
+                 kem1-wire (get-in prov1 [:response "kem_keys"])
+                 kem1-norm (get-in prov1 [:state :kem-keys])]
+             (is (false? (get-in missing-pw [:response "ok"])))
+             (is (= "keystore-unlock-failed" (get-in missing-pw [:response "error"])))
+             (is (false? (get-in wrong-pw [:response "ok"])))
+             (is (= "keystore-unlock-failed" (get-in wrong-pw [:response "error"])))
+             (is (false? (get-in no-enc-ks [:response "ok"])))
+             (is (= "encrypted-keystore-required" (get-in no-enc-ks [:response "error"])))
+             (is (true? (get-in prov1 [:response "ok"])) (pr-str prov1))
+             (is (true? (get-in prov1 [:response "provisioned"])))
+             (is (true? (get-in prov1 [:response "modified"])))
+             (is (false? (get-in prov1 [:response "already_provisioned"])))
+             (is (= 1 (get kem1-wire "kem_seq")))
+             (is (= sb/hybrid-kem-keys-alg (get kem1-wire "kem_alg")))
+             (is (= kem1-wire (get-in (light-core/exec-status (:state prov1) 1000) [:response "kem_keys"])))
+             ;; directory-register picks up newly provisioned :kem-keys automatically
+             (let [dir-res (light-core/handle-command (:state prov1)
+                                                      {"cmd" "directory-register" "nickname" "kemctl" "domain" "bitecho.org"}
+                                                      (:privkey-bytes (assoc loaded :privkey-bytes (get-in loaded [:keypair :private]))))]
+               (is (= kem1-wire (get-in dir-res [:response "pop" "kem_keys"]))))
+             ;; :live-kem-keys-atom updated immediately for in-process keybox decapsulation without restart
+             (let [live-val @(:live-kem-keys-atom loaded)
+                   _ (is (= kem1-norm (:kem-keys live-val)))
+                   _ (is (some? (:kem-member-keys live-val)))
+                   steward (make-mldsa65-id "live-stew")
+                   mk (crypto/sha256 (fressian/utf8->bytes "live-mk-1"))
+                   bundle-res (sb/seal-epoch-keybox-bundle
+                               {:subnet-id "bitecho.org/dev"
+                                :key-epoch 1
+                                :min-key-epoch 1
+                                :reason :scheduled
+                                :epoch-master-key mk
+                                :stewards [steward]
+                                :members [(assoc kem1-norm :member-id (:pubkey-hex loaded))]})
+                   open-box (sb/open-epoch-keybox-bundle
+                             (:bundle bundle-res)
+                             (assoc (:kem-member-keys live-val) :member-id (:pubkey-hex loaded))
+                             {:subnet-id "bitecho.org/dev"
+                              :trusted-stewards [(:principal-id steward)]
+                              :threshold 1
+                              :require-pqc? true})]
+               (is (true? (:ok? open-box)))
+               (is (= (basalt/bytes->hex mk) (basalt/bytes->hex (:epoch-master-key open-box)))))
+             ;; Idempotent repeat leaves keystore & seq=1 unchanged
+             (reset! sa (:state prov1))
+             (let [idem (@#'jvm-ln/handle-jvm-stage-c-verb!
+                         "provision-kem-keys" {"cmd" "provision-kem-keys" "passphrase" pass} sa loaded nil
+                         {:state-dir (.getAbsolutePath tmp-dir)})]
+               (is (true? (get-in idem [:response "ok"])))
+               (is (true? (get-in idem [:response "already_provisioned"])))
+               (is (false? (get-in idem [:response "modified"])))
+               (is (= kem1-wire (get-in idem [:response "kem_keys"]))))
+             ;; Monotonic rotation via rotate-kem-keys -> seq=2, reject non-monotonic --kem-seq
+             (let [bad-seq (@#'jvm-ln/handle-jvm-stage-c-verb!
+                            "rotate-kem-keys" {"cmd" "rotate-kem-keys" "passphrase" pass "kem_seq" 1} sa loaded nil
+                            {:state-dir (.getAbsolutePath tmp-dir)})
+                   rot2 (@#'jvm-ln/handle-jvm-stage-c-verb!
+                         "rotate-kem-keys" {"cmd" "rotate-kem-keys" "passphrase" pass} sa loaded nil
+                         {:state-dir (.getAbsolutePath tmp-dir)})
+                   _ (reset! sa (:state rot2))
+                   rot3 (@#'jvm-ln/handle-jvm-stage-c-verb!
+                         "provision-kem-keys" {"cmd" "provision-kem-keys" "passphrase" pass "rotate" true} sa loaded nil
+                         {:state-dir (.getAbsolutePath tmp-dir)})
+                   reloaded (identity/load-key-provider-identity! (.getAbsolutePath tmp-dir) :light-node {:passphrase pass})]
+               (is (false? (get-in bad-seq [:response "ok"])))
+               (is (= "invalid-kem-seq" (get-in bad-seq [:response "error"])))
+               (is (true? (get-in rot2 [:response "ok"])))
+               (is (true? (get-in rot2 [:response "rotated"])))
+               (is (= 2 (get-in rot2 [:response "kem_keys" "kem_seq"])))
+               (is (not= (get kem1-wire "mlkem768_ek") (get-in rot2 [:response "kem_keys" "mlkem768_ek"])))
+               (is (true? (get-in rot3 [:response "ok"])))
+               (is (= 3 (get-in rot3 [:response "kem_keys" "kem_seq"])))
+               (is (= (:pubkey-hex loaded) (:pubkey-hex reloaded)))
+               (is (= (:principal-id loaded) (:principal-id reloaded)))
+               (is (= "cc:dd:ee" (:fingerprint reloaded)))
+               (is (= 3 (get-in reloaded [:kem-keys :kem/seq])))
+               (is (= (get-in rot3 [:state :kem-keys]) (:kem-keys reloaded)))))
+           (finally
+             (delete-dir-tree! tmp-dir)
+             (delete-dir-tree! missing-dir)))))
+
+     (testing "Node.js node_main.cljs and CLI docs wire provision-kem-keys, rotate-kem-keys, and :live-kem-keys-atom"
+       (let [node-src (slurp "src/bitecho/node_main.cljs")]
+         (is (str/includes? node-src "\"provision-kem-keys\""))
+         (is (str/includes? node-src "\"rotate-kem-keys\""))
+         (is (str/includes? node-src "kp/provision-keystore-kem-keys"))
+         (is (str/includes? node-src ":live-kem-keys-atom"))))))

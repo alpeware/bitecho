@@ -102,7 +102,7 @@ All **68 legacy domain verbs** (`cli/supported-cli-verbs`) and **8 runner/shell 
 
 ---
 
-## 3. Complete `9/9` Runner & Shell Alias Desugaring Table (`F-U1`)
+## 3. Complete `11/11` Runner & Shell Alias Desugaring Table (`F-U1`)
 
 | # | Shell / Runner Alias | Canonical Verb | Description |
 | :--- | :--- | :--- | :--- |
@@ -115,3 +115,5 @@ All **68 legacy domain verbs** (`cli/supported-cli-verbs`) and **8 runner/shell 
 | 7 | `export-reveal` | `connect` | Air-gapped rendezvous reveal export |
 | 8 | `import-envelope` | `inbox` | Air-gapped raw Fressian hex envelope import |
 | 9 | `rotate-principal` | `ctl` | Upgrade encrypted `keystore.enc.edn` identity to ML-DSA-65 (`echp1...`) and emit signed `v0 -> mldsa65` rotation bundle |
+| 10 | `provision-kem-keys` | `ctl` | Idempotently provision static hybrid X25519+ML-KEM-768 keys in encrypted `keystore.enc.edn` (use `--rotate` for new `kem_seq`) |
+| 11 | `rotate-kem-keys` | `ctl` | Rotate static hybrid X25519+ML-KEM-768 keys in encrypted `keystore.enc.edn` to next monotonic `kem_seq` |

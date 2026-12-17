@@ -917,51 +917,63 @@
             :error (:error existing)
             :diagnose {:effect :diagnose
                        :reason (:error existing)}}
-           (if (and (:present? existing) (not rotate?))
-             {:ok? true
-              :modified? false
-              :already-provisioned? true
-              :ed25519-pubkey-hex (:pubkey opened)
-              :kem-keys (:kem-keys existing)
-              :member-keys (:member-keys existing)
-              :keystore-map keystore-map}
-             (let [next-seq (if (:present? existing)
-                              (inc (long (get-in existing [:kem-keys :kem/seq] 0)))
-                              (long (or kem-seq 1)))
-                   fresh (generate-fresh-kem-keys-metadata
-                          {:x25519-seed-bytes x25519-seed-bytes
-                           :mlkem768-seed-bytes mlkem768-seed-bytes
-                           :kem-seq next-seq
-                           :kem-provider kem-provider})]
-               (if-not (:ok? fresh)
-                 {:ok? false
-                  :error (:error fresh)
-                  :diagnose (or (:diagnose fresh) {:effect :diagnose :reason (:error fresh)})}
-                 (let [iters (long (or iterations
-                                       (get-in keystore-map [:kdf :iterations])
-                                       min-kdf-iterations))
-                       eff-meta (merge (or (:metadata opened) {}) (:metadata-patch fresh))
-                       new-ks (seal-keystore-edn
-                               {:pubkey (:pubkey opened)
-                                :seed-bytes (:seed-bytes opened)
-                                :passphrase passphrase
-                                :iterations iters
-                                :created-ms (or (:created-ms opened) now-ms 0)
-                                :metadata eff-meta})
-                       verify-open (open-keystore-edn new-ks passphrase)
-                       verify-kem (when (:ok? verify-open)
-                                    (open-keystore-kem-keys verify-open kem-provider))]
-                   (if-not (and (:ok? verify-open)
-                                (:ok? verify-kem)
-                                (:present? verify-kem)
-                                (= (:kem-keys fresh) (:kem-keys verify-kem)))
-                     {:ok? false
-                      :error :keystore-kem-verify-failed
-                      :diagnose {:effect :diagnose :reason :keystore-kem-verify-failed}}
-                     {:ok? true
-                      :modified? true
-                      :already-provisioned? false
-                      :ed25519-pubkey-hex (:pubkey opened)
-                      :kem-keys (:kem-keys fresh)
-                      :member-keys (:member-keys fresh)
-                      :keystore-map new-ks})))))))))))
+           (if (and (some? kem-seq) (or (not (integer? kem-seq)) (not (pos? (long kem-seq)))))
+             {:ok? false
+              :error :invalid-kem-seq}
+             (if (and (:present? existing) (not rotate?))
+               {:ok? true
+                :modified? false
+                :already-provisioned? true
+                :ed25519-pubkey-hex (:pubkey opened)
+                :kem-keys (:kem-keys existing)
+                :member-keys (:member-keys existing)
+                :keystore-map keystore-map}
+               (let [cur-seq (when (:present? existing)
+                               (long (get-in existing [:kem-keys :kem/seq] 0)))]
+                 (if (and (:present? existing)
+                          (some? kem-seq)
+                          (<= (long kem-seq) cur-seq))
+                   {:ok? false
+                    :error :invalid-kem-seq}
+                   (let [next-seq (if (some? kem-seq)
+                                    (long kem-seq)
+                                    (if (:present? existing)
+                                      (inc cur-seq)
+                                      1))
+                         fresh (generate-fresh-kem-keys-metadata
+                                {:x25519-seed-bytes x25519-seed-bytes
+                                 :mlkem768-seed-bytes mlkem768-seed-bytes
+                                 :kem-seq next-seq
+                                 :kem-provider kem-provider})]
+                     (if-not (:ok? fresh)
+                       {:ok? false
+                        :error (:error fresh)
+                        :diagnose (or (:diagnose fresh) {:effect :diagnose :reason (:error fresh)})}
+                       (let [iters (long (or iterations
+                                             (get-in keystore-map [:kdf :iterations])
+                                             min-kdf-iterations))
+                             eff-meta (merge (or (:metadata opened) {}) (:metadata-patch fresh))
+                             new-ks (seal-keystore-edn
+                                     {:pubkey (:pubkey opened)
+                                      :seed-bytes (:seed-bytes opened)
+                                      :passphrase passphrase
+                                      :iterations iters
+                                      :created-ms (or (:created-ms opened) now-ms 0)
+                                      :metadata eff-meta})
+                             verify-open (open-keystore-edn new-ks passphrase)
+                             verify-kem (when (:ok? verify-open)
+                                          (open-keystore-kem-keys verify-open kem-provider))]
+                         (if-not (and (:ok? verify-open)
+                                      (:ok? verify-kem)
+                                      (:present? verify-kem)
+                                      (= (:kem-keys fresh) (:kem-keys verify-kem)))
+                           {:ok? false
+                            :error :keystore-kem-verify-failed
+                            :diagnose {:effect :diagnose :reason :keystore-kem-verify-failed}}
+                           {:ok? true
+                            :modified? true
+                            :already-provisioned? false
+                            :ed25519-pubkey-hex (:pubkey opened)
+                            :kem-keys (:kem-keys fresh)
+                            :member-keys (:member-keys fresh)
+                            :keystore-map new-ks}))))))))))))))

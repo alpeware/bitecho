@@ -170,7 +170,8 @@
 
 (def stage-c-verbs
   "Set of BIP-022 Stage C backup/identity verbs."
-  #{"backup-put" "backup-restore" "identity-migrate" "rotate-principal"})
+  #{"backup-put" "backup-restore" "identity-migrate" "rotate-principal"
+    "provision-kem-keys" "rotate-kem-keys"})
 
 (def relay-poll-verbs
   "Set of CLI verbs that trigger an immediate relay poll in one-shot mode."
