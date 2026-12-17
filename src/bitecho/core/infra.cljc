@@ -739,7 +739,7 @@
    - Fails closed with counted `:diagnose` on all other paths."
   ([raw-path]
    (public-web-http-read-allowed? raw-path {}))
-  ([raw-path {:keys [public-blob-cids allow-unauthenticated-blob-get?]}]
+  ([raw-path {:keys [public-blob-cids allow-unauthenticated-blob-get? public-web-pointer-target?]}]
    (let [clean (sanitize-web-subpath raw-path)]
      (cond
        (nil? clean)
@@ -772,6 +772,9 @@
                (and pub-set (contains? pub-set cid)))
            {:allowed? true :clean-path clean :kind :public-blob-cid :cid cid}
 
+           (true? public-web-pointer-target?)
+           {:allowed? true :clean-path clean :kind :public-web-pointer-target :cid cid}
+
            :else
            {:allowed? false
             :reason :blob-not-in-public-allowlist
@@ -803,7 +806,8 @@
      * `GET`/`HEAD /artifact/v1/blob/<cid>` delegates to `public-web-http-read-allowed?`,
        rejecting non-allowlisted private CIDs fail-closed with HTTP 402 + counted `:diagnose`
        while keeping static public-web/bootstrap/health/public-app/allowlisted CIDs served."
-  [{:keys [method path metering-mode replicated? peer-auth-verified? public-blob-cids allow-unauthenticated-blob-get?]}]
+  [{:keys [method path metering-mode replicated? peer-auth-verified? public-blob-cids
+           public-web-pointer-target? allow-unauthenticated-blob-get?]}]
   (let [mode (if (or (= metering-mode :enforce) (= metering-mode "enforce")) :enforce :shadow)
         m-str (str/upper-case (if (keyword? method) (name method) (str (or method ""))))]
     (cond
@@ -828,6 +832,7 @@
       (let [res (public-web-http-read-allowed?
                  path
                  {:public-blob-cids public-blob-cids
+                  :public-web-pointer-target? (boolean public-web-pointer-target?)
                   :allow-unauthenticated-blob-get? (boolean allow-unauthenticated-blob-get?)})]
         (if (:allowed? res)
           {:admitted? true :mode :enforce :kind (:kind res)}
@@ -1960,6 +1965,31 @@
                 (and (some? norm-sub) (not (config/private-by-default-subnet? norm-sub))))
             (or (contains? public-web-artifact-exact-paths clean)
                 (boolean (some #(str/starts-with? clean %) public-web-artifact-prefixes))))))))
+
+(defn matching-hosted-pointers-for-cid
+  "Pure helper extracting all hosted pointers `[{:subnet s :path p} ...]` in `inst`
+   whose normalized `:pointer/target` equals normalized `cid`."
+  [inst cid]
+  (when-let [ncid (normalize-cid cid)]
+    (let [raw-ptrs (merge (get-in inst [:data :pointers] {}) (:pointers inst {}))]
+      (into []
+            (keep (fn [[k ptr]]
+                    (when (= (normalize-cid (:pointer/target ptr)) ncid)
+                      {:subnet (or (:pointer/subnet ptr)
+                                   (when (vector? k) (str (first k)))
+                                   (:subnet-id inst))
+                       :path (or (:pointer/path ptr)
+                                 (if (vector? k) (str (second k)) (str k)))})))
+            raw-ptrs))))
+
+(defn public-web-pointer-target-cid?
+  "Pure predicate returning true iff `cid` is targeted by at least one hosted pointer in
+   `inst` whose `(subnet, path)` satisfies `public-web-artifact-path?` (e.g. `dist/*`,
+   `config/*`, `web/app/*`, `docs/*`, `incidents/*` on `bitecho.org/infra`)."
+  [inst cid]
+  (boolean
+   (some #(public-web-artifact-path? (:subnet %) (:path %))
+         (matching-hosted-pointers-for-cid inst cid))))
 
 (defn http-read-auth-signing-payload
   "Canonical Fressian signing payload for signed HTTP `/artifact/v1/*` read requests (`X-Bitecho-Read-Sig`)."

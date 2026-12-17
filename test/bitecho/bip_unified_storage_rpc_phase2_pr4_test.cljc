@@ -279,7 +279,85 @@
                                  :path p
                                  :metering-mode :enforce
                                  :public-blob-cids #{pub-cid}})))
-            (str "Expected exempt/allowlisted GET to be admitted: " p))))))
+            (str "Expected exempt/allowlisted GET to be admitted: " p)))
+
+      ;; Enforce mode admits GET/HEAD /artifact/v1/blob/<cid> when dynamically pointed to by a
+      ;; public web artifact pointer (e.g. dist/*, config/*, web/app/*), while rejecting
+      ;; invalid CIDs and private/unpointed CIDs fail-closed with 402.
+      (doseq [m [:GET :HEAD]]
+        (let [r-pub (infra/evaluate-http-artifact-enforcement
+                     {:method m
+                      :path (str "/artifact/v1/blob/" priv-cid)
+                      :metering-mode :enforce
+                      :public-web-pointer-target? true})
+              r-bad (infra/evaluate-http-artifact-enforcement
+                     {:method m
+                      :path "/artifact/v1/blob/not-a-valid-cid"
+                      :metering-mode :enforce
+                      :public-web-pointer-target? true})
+              r-priv (infra/evaluate-http-artifact-enforcement
+                      {:method m
+                       :path (str "/artifact/v1/blob/" priv-cid)
+                       :metering-mode :enforce
+                       :public-web-pointer-target? false})]
+          (is (true? (:admitted? r-pub)))
+          (is (= :public-web-pointer-target (:kind r-pub)))
+          (is (false? (:admitted? r-bad)))
+          (is (= 402 (:status r-bad)))
+          (is (= :invalid-public-web-path (:error r-bad)))
+          (is (false? (:admitted? r-priv)))
+          (is (= 402 (:status r-priv)))
+          (is (= :blob-not-in-public-allowlist (:error r-priv))))))))
+
+(deftest public-web-pointer-target-cid-prop-test
+  (testing "public-web-pointer-target-cid? admits ONLY valid CIDs targeted by public-web-artifact-path? pointers"
+    (let [gen-hex64 (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "0123456789abcdef")) 64))
+          gen-pub-path (gen/elements ["dist/bitecho-light-node.cjs"
+                                      "dist/bitecho-light-node.cjs.sha256"
+                                      "config/devnet/active.edn"
+                                      "config/devnet/canary.edn"
+                                      "web/app/release"
+                                      "docs/index.html"
+                                      "incidents/index.edn"])
+          gen-priv-case (gen/elements [["bitecho.org/infra" "users/abc/backup.enc"]
+                                       ["bitecho.org/dev" "dist/bitecho-light-node.cjs"]
+                                       ["chat/simon-nexus-axiom" "config/devnet/active.edn"]
+                                       ["bitecho.org/ops" "docs/internal.md"]])
+          prop (prop/for-all [pub-cid gen-hex64
+                              priv-cid gen-hex64
+                              unpointed-cid gen-hex64
+                              pub-path gen-pub-path
+                              [priv-sub priv-path] gen-priv-case]
+                             (if (or (= pub-cid priv-cid) (= pub-cid unpointed-cid))
+                               true
+                               (let [inst {:subnet-id "bitecho.org/infra"
+                                           :pointers {["bitecho.org/infra" pub-path]
+                                                      {:pointer/subnet "bitecho.org/infra"
+                                                       :pointer/path pub-path
+                                                       :pointer/target pub-cid}
+                                                      [priv-sub priv-path]
+                                                      {:pointer/subnet priv-sub
+                                                       :pointer/path priv-path
+                                                       :pointer/target priv-cid}}}]
+                                 (and (true? (infra/public-web-pointer-target-cid? inst pub-cid))
+                                      (false? (infra/public-web-pointer-target-cid? inst priv-cid))
+                                      (false? (infra/public-web-pointer-target-cid? inst unpointed-cid))
+                                      (true? (:admitted? (infra/evaluate-http-artifact-enforcement
+                                                          {:method :GET
+                                                           :path (str "/artifact/v1/blob/" pub-cid)
+                                                           :metering-mode :enforce
+                                                           :public-web-pointer-target? (infra/public-web-pointer-target-cid? inst pub-cid)})))
+                                      (false? (:admitted? (infra/evaluate-http-artifact-enforcement
+                                                           {:method :GET
+                                                            :path (str "/artifact/v1/blob/" priv-cid)
+                                                            :metering-mode :enforce
+                                                            :public-web-pointer-target? (infra/public-web-pointer-target-cid? inst priv-cid)})))
+                                      (false? (:admitted? (infra/evaluate-http-artifact-enforcement
+                                                           {:method :GET
+                                                            :path (str "/artifact/v1/blob/" unpointed-cid)
+                                                            :metering-mode :enforce
+                                                            :public-web-pointer-target? (infra/public-web-pointer-target-cid? inst unpointed-cid)})))))))]
+      (is (:pass? (tc/quick-check 50 prop))))))
 
 ;; =============================================================================
 ;; 5. Full-Node /statusz Contract Merge (Keyword + String Keys)

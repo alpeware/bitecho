@@ -2545,14 +2545,7 @@
               cid (subs clean-path (count "/artifact/v1/blob/"))
               ncid (core-infra/normalize-cid cid)
               inst @(:subnet-atom rt)
-              raw-ptrs (merge (get-in inst [:data :pointers] {}) (:pointers inst {}))
-              matching-ptrs (when ncid
-                              (into []
-                                    (keep (fn [[k ptr]]
-                                            (when (= (core-infra/normalize-cid (:pointer/target ptr)) ncid)
-                                              {:subnet (or (:pointer/subnet ptr) (when (vector? k) (str (first k))) (:subnet-id inst))
-                                               :path (or (:pointer/path ptr) (if (vector? k) (str (second k)) (str k)))})))
-                                    raw-ptrs))
+              matching-ptrs (core-infra/matching-hosted-pointers-for-cid inst ncid)
               q-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
               read-auth (core-infra/verify-http-read-auth
                          {:pubkey (get-header req "x-bitecho-pubkey")
@@ -2588,6 +2581,7 @@
                              :peer-auth-verified? false
                              :public-blob-cids (or (get-in rt [:config :public-blob-cids])
                                                    (:public-blob-cids meter-policy))
+                             :public-web-pointer-target? (= :public-web (:policy read-acl))
                              :allow-unauthenticated-blob-get? (or (get-in rt [:config :allow-unauthenticated-blob-get?])
                                                                   (:allow-unauthenticated-blob-get? meter-policy))})]
               (if-not (:admitted? enf-gate)

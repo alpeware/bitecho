@@ -269,6 +269,8 @@
       (is (str/includes? node-src "storage-metering-status-summary"))
       (is (str/includes? node-src ":storage-rpc-metering"))
       (is (str/includes? node-src "evaluate-http-artifact-enforcement"))
+      (is (str/includes? node-src ":public-web-pointer-target?"))
+      (is (str/includes? (slurp "src/bitecho/shell/http.clj") ":public-web-pointer-target?"))
       (is (str/includes? node-src ":peer-auth-verified?"))
       (is (str/includes? jvm-main-src "parse-storage-rpc-cli-flags"))
       (is (str/includes? jvm-main-src "--storage-rpc-enforce"))

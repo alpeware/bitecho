@@ -3099,7 +3099,9 @@
                            {:response/status 405
                             :response/headers {"Allow" "GET, HEAD" "Content-Type" "application/json; charset=utf-8"}
                             :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
-            (let [enf-gate (core-infra/evaluate-http-artifact-enforcement
+            (let [req-cid (subs clean-path (count "/artifact/v1/blob/"))
+                  inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
+                  enf-gate (core-infra/evaluate-http-artifact-enforcement
                             {:method method
                              :path clean-path
                              :metering-mode (:metering-mode meter-policy)
@@ -3107,6 +3109,7 @@
                              :peer-auth-verified? false
                              :public-blob-cids (or (:public-blob-cids config)
                                                    (:public-blob-cids meter-policy))
+                             :public-web-pointer-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
                              :allow-unauthenticated-blob-get? (or (:allow-unauthenticated-blob-get? config)
                                                                   (:allow-unauthenticated-blob-get? meter-policy))})]
               (if-not (:admitted? enf-gate)
