@@ -279,6 +279,7 @@
                     :insufficient-burn 0
                     :insufficient-balance 0
                     :subnet-speak-denied 0
+                    :subnet-read-denied 0
                     :unsupported-event-type 0
                     :unsolicited-p2p-limited 0
                     :unsolicited-p2p-senders-evicted 0
@@ -342,6 +343,74 @@
 
       ;; Fail closed on any unrecognized speak-policy
       {:admitted? false :policy mode :reason :subnet-speak-denied})))
+
+(defn check-subnet-read-admission
+  "Pure Sans-IO BIP A Wave 2 (U2/U3/U5) server-side `:read-policy` admission check for
+   broadcast polling, DataChannel fanout, and private artifact reads.
+   - Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id`.
+   - On cold boot (no explicit policy entry), `config/private-by-default-subnet?` subnets
+     (`chat/*` and `bitecho.org/{team,dev,ops,infra,observability}`) fail closed to `:allowlist`
+     pre-admitting all 6 `config/default-circle-member-pubkeys` (and valid `\"read\"`/`\"broadcast\"`
+     DACs signed by those anchors).
+   - If an explicit policy omits `:read-policy` / `:subnet/read-policy`, private-by-default subnets
+     still fail closed to `:allowlist` (inheriting `:allowlist`/`:trust-anchors`), while public
+     subnets default to `:public`.
+   - Unknown policy modes fail closed."
+  [state subnet-id reader-pubkey dac current-epoch]
+  (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+                   (str/lower-case (str/trim subnet-id)))
+        norm-reader (normalize-pubkey-hex reader-pubkey)
+        policies (get state :subnet-policies {})
+        explicit-policy (when norm-sub
+                          (or (get policies subnet-id)
+                              (get policies norm-sub)))
+        private-default? (boolean (and norm-sub (config/private-by-default-subnet? norm-sub)))
+        eff-policy (cond
+                     (map? explicit-policy) explicit-policy
+                     private-default?
+                     (let [circle-keys (set (vals config/default-circle-member-pubkeys))]
+                       {:read-policy :allowlist
+                        :allowlist circle-keys
+                        :trust-anchors circle-keys})
+                     :else {:read-policy :public})
+        mode (or (:read-policy eff-policy)
+                 (:subnet/read-policy eff-policy)
+                 (if private-default? :allowlist :public))]
+    (case mode
+      :public
+      {:admitted? true :policy :public}
+
+      (:allowlist :dac)
+      (let [allowlist (into #{}
+                            (keep normalize-pubkey-hex)
+                            (concat (or (:read-allowlist eff-policy) #{})
+                                    (or (:allowlist eff-policy) #{})))
+            trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
+            eff-epoch (long (or current-epoch (:current-epoch state) 0))
+            revoked (or (:revoked-dac-ids state) #{})
+            allowlisted? (boolean (and norm-reader (contains? allowlist norm-reader)))
+            dac-ok? (boolean
+                     (and (not allowlisted?)
+                          norm-reader
+                          (pos? eff-epoch)
+                          (map? dac)
+                          (seq trust-anchors)
+                          (or (:ok? (data/verify-dac dac {:expected-agent-pubkey norm-reader
+                                                          :trust-anchors trust-anchors
+                                                          :current-epoch eff-epoch
+                                                          :revoked-dac-ids revoked
+                                                          :required-scope "read"}))
+                              (:ok? (data/verify-dac dac {:expected-agent-pubkey norm-reader
+                                                          :trust-anchors trust-anchors
+                                                          :current-epoch eff-epoch
+                                                          :revoked-dac-ids revoked
+                                                          :required-scope "broadcast"})))))]
+        (if (or allowlisted? dac-ok?)
+          {:admitted? true :policy mode}
+          {:admitted? false :policy mode :reason :subnet-read-denied}))
+
+      ;; Fail closed on any unrecognized read-policy
+      {:admitted? false :policy mode :reason :subnet-read-denied})))
 
 ;; =============================================================================
 ;; 2. Canonical Poll Proof-of-Possession (PoP)
@@ -1397,26 +1466,60 @@
                                                    (contains? sub-filter-set "*"))))
                                            all-bcasts)
                                   all-bcasts)
+                poll-dac (or (:dac event) (get event "dac"))
+                poll-epoch (:current-epoch event)
+                {:keys [admitted-bcasts denied-bcast-count denied-subnets]}
+                (reduce (fn [acc e]
+                          (let [esub (str (or (:subnet-id e) (:subnet_id e) (get e "subnet_id") "global"))
+                                adm (check-subnet-read-admission state esub norm-pk poll-dac poll-epoch)]
+                            (if (:admitted? adm)
+                              (update acc :admitted-bcasts conj e)
+                              (-> acc
+                                  (update :denied-bcast-count inc)
+                                  (update :denied-subnets conj esub)))))
+                        {:admitted-bcasts [] :denied-bcast-count 0 :denied-subnets #{}}
+                        filtered-bcasts)
+                explicit-denied-subs
+                (if sub-filter-set
+                  (into #{}
+                        (filter (fn [s]
+                                  (and (not= s "*")
+                                       (not (:admitted? (check-subnet-read-admission state s norm-pk poll-dac poll-epoch))))))
+                        sub-filter-set)
+                  #{})
+                all-denied-subs (into denied-subnets explicit-denied-subs)
+                denied-count (if (pos? denied-bcast-count)
+                               denied-bcast-count
+                               (count explicit-denied-subs))
                 watermark-reset? (or reset-seq? reset-bseq?)
                 new-st (cond-> (update-in state-with-nonce [:diagnostics :polled] (fnil inc 0))
                          watermark-reset?
-                         (update-in [:diagnostics :watermark-reset] (fnil inc 0)))
-                effs (if watermark-reset?
-                       [{:effect :diagnose
-                         :reason :relay-watermark-reset
-                         :pubkey norm-pk
-                         :since-seq raw-since-seq
-                         :max-inbox-seq max-inbox-seq
-                         :since-broadcast-seq raw-since-bseq
-                         :max-broadcast-seq max-bcast-seq}]
-                       [])]
+                         (update-in [:diagnostics :watermark-reset] (fnil inc 0))
+                         (pos? denied-count)
+                         (update-in [:diagnostics :subnet-read-denied] (fnil + 0) denied-count))
+                effs (cond-> []
+                       watermark-reset?
+                       (conj {:effect :diagnose
+                              :reason :relay-watermark-reset
+                              :pubkey norm-pk
+                              :since-seq raw-since-seq
+                              :max-inbox-seq max-inbox-seq
+                              :since-broadcast-seq raw-since-bseq
+                              :max-broadcast-seq max-bcast-seq})
+                       (pos? denied-count)
+                       (conj {:effect :diagnose
+                              :reason :subnet-read-denied
+                              :pubkey norm-pk
+                              :denied-count denied-count
+                              :subnets (vec (sort all-denied-subs))
+                              :now-ms now-ms}))]
             {:state new-st
              :ok? true
              :response {"ok" true
                         "pubkey" norm-pk
                         "relay_id" (str (or (:relay-id state) "relay-default"))
                         "messages" inbox
-                        "broadcasts" filtered-bcasts
+                        "broadcasts" admitted-bcasts
                         "last_broadcast_seq" max-bseq
                         "min_available_broadcast_seq" min-avail-bseq}
              :effects effs})))

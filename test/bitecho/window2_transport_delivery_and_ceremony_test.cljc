@@ -136,14 +136,16 @@
                 carol-pk {:channel-id 3 :sent-msg-ids #{}}
                 [:anon 99] {:channel-id 4 :sent-msg-ids #{}}
                 :colocated-bridge-ns1 {:channel-id 0 :sent-msg-ids #{}}}
-         plan1 (core-mesh/plan-relay-agent-forward conns eff)
+         plan-opts {:subnet-policies {"chat/simon-nexus-axiom" {:read-policy :allowlist
+                                                                :allowlist #{alice-pk bob-pk carol-pk}}}}
+         plan1 (core-mesh/plan-relay-agent-forward conns eff plan-opts)
          mid (:msg-id plan1)
          conns-after (reduce (fn [m pk]
                                (assoc-in m [pk :sent-msg-ids] (cond-> #{mid}
                                                                 (:envelope-id plan1) (conj (:envelope-id plan1)))))
                              conns
                              (:targets plan1))
-         plan2 (core-mesh/plan-relay-agent-forward conns-after eff)]
+         plan2 (core-mesh/plan-relay-agent-forward conns-after eff plan-opts)]
      (and (some? (:wire-bytes plan1))
           (some? mid)
           (if bcast?

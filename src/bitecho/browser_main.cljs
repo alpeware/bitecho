@@ -5137,6 +5137,49 @@
         (.catch (fn [err]
                   (on-done (ln-shared/decode-http-rpc-response {:error (str err)})))))))
 
+(defn browser-read-auth-fetch-opts
+  "Builds `fetch` init options with signed BIP A Wave 2 (U5) `X-Bitecho-Read-Sig` headers
+   when `na` has an unlocked browser identity/keypair (supporting live `create-browser-node`
+   shape `:light-state` + `:keypair {:public-key :private-key}` and `active-browser-key-provider`);
+   falls back to unsigned `{\"method\" method}` when locked or uninitialized."
+  [na method path subnet]
+  (let [base #js {"method" (str (or method "GET"))}
+        snap (when (and na @na) @na)
+        id (:identity snap)
+        kp-map (:keypair snap)
+        provider (when (map? snap)
+                   (or (:key-provider id)
+                       (:key-provider snap)
+                       (try (active-browser-key-provider snap) (catch :default _ nil))))
+        locked? (boolean (and provider (= :webauthn-locked (try (kp/security-tier provider) (catch :default _ nil)))))
+        pk (or (:pubkey-hex id)
+               (:pubkey id)
+               (get-in snap [:light-state :pubkey])
+               (:pubkey-hex kp-map)
+               (:pubkey kp-map)
+               (when-let [pub-bytes (:public-key kp-map)]
+                 (try (fressian/bytes->hex pub-bytes) (catch :default _ nil)))
+               (when provider (try (kp/public-key provider) (catch :default _ nil))))
+        sk (or (:privkey-bytes id)
+               (:privkey-bytes kp-map)
+               (:private-key kp-map))]
+    (if (and (string? pk) (not (str/blank? pk)) (or sk (and provider (not locked?))))
+      (try
+        (let [signer (if sk sk #(kp/sign provider %))
+              ts (.now js/Date)
+              nonce (str ts "-" (js/Math.random))
+              hdrs (core-infra/sign-http-read-auth
+                    signer pk
+                    {:method (str (or method "GET"))
+                     :path (str (or path ""))
+                     :subnet (str (or subnet ""))
+                     :timestamp-ms ts
+                     :nonce nonce})]
+          (gobj/set base "headers" (clj->js hdrs))
+          base)
+        (catch :default _ base))
+      base)))
+
 (defn get-artifact-v1
   "D40.4 v1.0.0 + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Fetches an artifact by `{ cid }`
    or `{ subnet, path }` (plus optional `{ baseUrl }`), preferring signed `:blob-get-chunk`
@@ -5180,8 +5223,13 @@
                node-snap (when na @na)
                id-map (or (:storage-rpc-identity opts-clj)
                           (:identity node-snap))
-               rpc-pk (or (:pubkey-hex id-map) (:pubkey id-map))
-               rpc-sk (:privkey-bytes id-map)
+               rpc-pk (or (:pubkey-hex id-map)
+                          (:pubkey id-map)
+                          (get-in node-snap [:light-state :pubkey])
+                          (when-let [pub-bytes (get-in node-snap [:keypair :public-key])]
+                            (try (fressian/bytes->hex pub-bytes) (catch :default _ nil))))
+               rpc-sk (or (:privkey-bytes id-map)
+                          (get-in node-snap [:keypair :private-key]))
                rpc-base (or (:relay-url opts-clj)
                             (get opts-clj "relayUrl")
                             (:base-url opts-clj)
@@ -5209,8 +5257,13 @@
                                    "contentType" nil
                                    "error" "artifact-fetch-failed"
                                    "reason" (or last-err "artifact-fetch-failed")}))
-                   (let [u (nth urls idx)]
-                     (-> (js/fetch u #js {"method" "GET"})
+                   (let [u (nth urls idx)
+                         u-path (or (try (.-pathname (js/URL. u)) (catch :default _ nil))
+                                    (str "/artifact/v1/blob/" expected-cid))
+                         u-sub (or (try (.get (.-searchParams (js/URL. u)) "subnet") (catch :default _ nil))
+                                   "")
+                         fetch-opts (browser-read-auth-fetch-opts na "GET" u-path u-sub)]
+                     (-> (js/fetch u fetch-opts)
                          (.then (fn [resp]
                                   (if-not (and resp (.-ok resp))
                                     (try-url! (inc idx) (str "http-" (when resp (.-status resp))))
@@ -5349,8 +5402,9 @@
               (resolve (clj->js orig-resp)))
             (let [b (nth bases idx)
                   ptr-url (str b "/artifact/v1/pointer?subnet=" (js/encodeURIComponent sub)
-                               "&path=" (js/encodeURIComponent clean-path))]
-              (-> (js/fetch ptr-url #js {"method" "GET"})
+                               "&path=" (js/encodeURIComponent clean-path))
+                  ptr-opts (browser-read-auth-fetch-opts node-atom "GET" "/artifact/v1/pointer" sub)]
+              (-> (js/fetch ptr-url ptr-opts)
                   (.then (fn [pr]
                            (let [st (when pr (.-status pr))]
                              (if-not (and pr (.-ok pr))
@@ -5821,8 +5875,10 @@
                     (letfn [(try-m [idx last-err]
                               (if (>= idx (count mirrors))
                                 (resolve {:ok? false :error (or last-err "manifest-fetch-failed")})
-                                (let [url (str (str/replace (nth mirrors idx) #"/+$" "") "/artifact/v1/blob/" raw-cid)]
-                                  (-> (fetch-fn url)
+                                (let [m-path (str "/artifact/v1/blob/" raw-cid)
+                                      url (str (str/replace (nth mirrors idx) #"/+$" "") m-path)
+                                      m-opts (browser-read-auth-fetch-opts na "GET" m-path "")]
+                                  (-> (fetch-fn url m-opts)
                                       (.then (fn [resp]
                                                (if (and resp (.-ok resp))
                                                  (-> (.json resp)
@@ -5930,8 +5986,10 @@
                                                             (:mirror eff))
                                                  gen (:generation eff)
                                                  pool-gen (:generation @pool-atom)
-                                                 url (str (str/replace mirror #"/+$" "") "/artifact/v1/blob/" cid)]
-                                             (-> (fetch-fn url)
+                                                 c-path (str "/artifact/v1/blob/" cid)
+                                                 url (str (str/replace mirror #"/+$" "") c-path)
+                                                 c-opts (browser-read-auth-fetch-opts na "GET" c-path "")]
+                                             (-> (fetch-fn url c-opts)
                                                  (.then (fn [resp]
                                                           (if (and resp (.-ok resp))
                                                             (-> (.arrayBuffer resp)
@@ -6202,12 +6260,29 @@
                     path (backup/backup-pointer-path own-pk slot)
                     sub-id (or (:subnet-id opts) (:subnet_id opts) (:subnetId opts) "bitecho.org/infra")
                     relay-base (browser-artifact-base-url (or (:relay-url opts) (:relay_url opts) (:relayUrl opts) (:relay-url node)))
-                    list-url (str relay-base "/artifact/v1/list?prefix=" (js/encodeURIComponent path))]
+                    list-url (str relay-base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str sub-id))
+                                  "&prefix=" (js/encodeURIComponent path))
+                    read-auth-opts (fn [p]
+                                     (try
+                                       (let [ts (.now js/Date)
+                                             nonce (str ts "-" (js/Math.random))
+                                             hdrs (core-infra/sign-http-read-auth
+                                                   #(kp/sign provider %)
+                                                   own-pk
+                                                   {:method "GET"
+                                                    :path p
+                                                    :subnet (str sub-id)
+                                                    :timestamp-ms ts
+                                                    :nonce nonce})]
+                                         #js {:headers (clj->js hdrs)})
+                                       (catch :default _ nil)))]
                 (if-not (fn? fetch-fn)
                   (do
                     (record-browser-backup-diag! na :backup-restore-fetch-unavailable {:stage :backup-restore})
                     (js/Promise.resolve (clj->js {"ok" false "error" "fetch-unavailable"})))
-                  (-> (fetch-fn list-url)
+                  (-> (if-let [l-opts (read-auth-opts "/artifact/v1/list")]
+                        (fetch-fn list-url l-opts)
+                        (fetch-fn list-url))
                       (.then (fn [resp]
                                (if-not (boolean (gobj/get resp "ok"))
                                  (let [status (gobj/get resp "status")]
@@ -6236,8 +6311,11 @@
                                                                :pointer/target cid
                                                                :pointer/proof {:proof/type :self}
                                                                :pointer/sig (gobj/get matched "sig")}
-                                                      blob-url (str relay-base "/artifact/v1/blob/" cid)]
-                                                  (-> (fetch-fn blob-url)
+                                                      blob-path (str "/artifact/v1/blob/" cid)
+                                                      blob-url (str relay-base blob-path "?subnet=" (js/encodeURIComponent (str sub-id)))]
+                                                  (-> (if-let [b-opts (read-auth-opts blob-path)]
+                                                        (fetch-fn blob-url b-opts)
+                                                        (fetch-fn blob-url))
                                                       (.then (fn [b-resp]
                                                                (if-not (boolean (gobj/get b-resp "ok"))
                                                                  (let [st-code (gobj/get b-resp "status")]

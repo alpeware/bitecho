@@ -372,7 +372,9 @@
           _ (is (= "*" (:subnet-id env-cafe)))
           r0 (relay/init-relay-state {:relay-id "ns1"
                                       :subnet-policies {"bitecho.org/dev" {:speak-policy :allowlist
-                                                                           :allowlist #{(:pubkey-hex alice-id)}}}})
+                                                                           :read-policy :allowlist
+                                                                           :allowlist #{(:pubkey-hex alice-id)
+                                                                                        (:pubkey-hex bob-id)}}}})
           r1 (:state (relay/reduce-relay r0 {:type :relay-submit :wire-bytes (fressian/encode-wire env-dev) :now-ms 1795000002000}))
           r2 (:state (relay/reduce-relay r1 {:type :relay-submit :wire-bytes (fressian/encode-wire env-cafe) :now-ms 1795000003000}))
           poll-dev (relay/reduce-relay r2 (make-relay-poll-event bob-id {:subnets ["bitecho.org/dev"] :now-ms 1795000004000}))

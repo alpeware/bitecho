@@ -701,35 +701,40 @@
            :descriptor desc)))
 
 (defn- http-get-string!
-  "Fetches `url-str` over HTTP/HTTPS with a timeout, invoking `(cb body-or-nil)`."
-  [url-str timeout-ms cb]
-  (let [settled? (make-io-cell false)
-        done! (fn [res]
-                (when (cas! settled? false true)
-                  (cb res)))]
-    (try
-      (let [client (if (str/starts-with? (str/lower-case url-str) "https://")
-                     node-https
-                     node-http)
-            req (.get client url-str #js {:timeout (or timeout-ms 4000)}
-                      (fn [res]
-                        (if (not= 200 (.-statusCode res))
-                          (do (.resume res) (done! nil))
-                          (let [chunks #js []]
-                            (.on res "data" (fn [c] (.push chunks c)))
-                            (.on res "end" (fn []
-                                             (let [buf (js/Buffer.concat chunks)]
-                                               (done! (.toString buf "utf8")))))
-                            (.on res "error" (fn [_] (done! nil)))))))]
-        (.on req "timeout" (fn [] (.destroy req) (done! nil)))
-        (.on req "error" (fn [_] (done! nil)))
+  "Fetches `url-str` over HTTP/HTTPS with a timeout and optional headers map, invoking `(cb body-or-nil)`."
+  ([url-str timeout-ms cb]
+   (http-get-string! url-str timeout-ms nil cb))
+  ([url-str timeout-ms headers cb]
+   (let [settled? (make-io-cell false)
+         done! (fn [res]
+                 (when (cas! settled? false true)
+                   (cb res)))]
+     (try
+       (let [client (if (str/starts-with? (str/lower-case url-str) "https://")
+                      node-https
+                      node-http)
+             req-opts (if (seq headers)
+                        #js {:timeout (or timeout-ms 4000) :headers (clj->js headers)}
+                        #js {:timeout (or timeout-ms 4000)})
+             req (.get client url-str req-opts
+                       (fn [res]
+                         (if (not= 200 (.-statusCode res))
+                           (do (.resume res) (done! nil))
+                           (let [chunks #js []]
+                             (.on res "data" (fn [c] (.push chunks c)))
+                             (.on res "end" (fn []
+                                              (let [buf (js/Buffer.concat chunks)]
+                                                (done! (.toString buf "utf8")))))
+                             (.on res "error" (fn [_] (done! nil)))))))]
+         (.on req "timeout" (fn [] (.destroy req) (done! nil)))
+         (.on req "error" (fn [_] (done! nil)))
         ;; BIP-026 S6.3 (B11): Defensive .once socket ECONNRESET guard (no keep-alive listener leak)
-        (.once req "socket"
-               (fn [sock]
-                 (when sock
-                   (.once sock "error" (fn [_] (done! nil)))))))
-      (catch :default _
-        (done! nil)))))
+         (.once req "socket"
+                (fn [sock]
+                  (when sock
+                    (.once sock "error" (fn [_] (done! nil)))))))
+       (catch :default _
+         (done! nil))))))
 
 (defn- open-https-proxy-tls-socket!
   "Opens an HTTP CONNECT tunnel through `proxy-url-str` to `target-host`:`target-port`
@@ -930,6 +935,10 @@
                         (try
                           (let [^js client (if https? node-https node-http)
                                 hdrs #js {"Accept-Encoding" "identity"}
+                                _ (when (map? (:headers extra-opts))
+                                    (doseq [[k v] (:headers extra-opts)]
+                                      (when (and (some? k) (some? v))
+                                        (gobj/set hdrs (name k) (str v)))))
                                 _ (when (and (vector? range-vec) (= 2 (count range-vec)))
                                     (gobj/set hdrs "Range" (str "bytes=" (first range-vec) "-" (second range-vec))))
                                 opts-obj #js {:protocol (.-protocol url-obj)
@@ -2356,6 +2365,26 @@
                                                        :body-map body-map
                                                        :error error})))))))
 
+(defn- node-read-auth-headers
+  "Signs BIP A Wave 2 (U5) `X-Bitecho-Read-Sig` headers when signing credentials are available."
+  [pubkey-hex privkey-or-provider method path subnet]
+  (when (and (string? pubkey-hex) (not (str/blank? pubkey-hex)) (some? privkey-or-provider))
+    (let [signer (cond
+                   (fn? privkey-or-provider) privkey-or-provider
+                   (instance? js/Uint8Array privkey-or-provider) privkey-or-provider
+                   :else #(kp/sign privkey-or-provider %))
+          ts (.now js/Date)
+          nonce (str ts "-" (.toString (.randomBytes node-crypto 8) "hex"))]
+      (try
+        (core-infra/sign-http-read-auth
+         signer pubkey-hex
+         {:method method
+          :path path
+          :subnet subnet
+          :timestamp-ms ts
+          :nonce nonce})
+        (catch :default _ nil)))))
+
 (defn hydrate-artifact-get-async!
   "P0 Pointer-Layer Read-Through + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b (Node.js):
    For `artifact-get`, checks local hot/disk cache first. On local miss with `relay-url`:
@@ -2385,22 +2414,27 @@
                   (cb (:state hyd))
                   (let [legacy-blob-get!
                         (fn []
-                          (http-get-bytes!
-                           (str base "/artifact/v1/blob/" cid)
-                           nil 15000
-                           (fn [res]
-                             (if-not (:ok? res)
-                               (cb @state-atom)
-                               (let [u8 (crypto/compact-u8 (:bytes res))
-                                     actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
-                                 (if (not= actual-cid cid)
-                                   (do
-                                     (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
-                                     (cb @state-atom))
-                                   (do
-                                     (when state-dir
-                                       (try (write-cache-blob! state-dir cid u8) (catch :default _ nil)))
-                                     (cb (cache/inject-hydrated-blob @state-atom cid u8)))))))))]
+                          (let [sub-for-auth (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
+                                blob-path (str "/artifact/v1/blob/" cid)
+                                hdrs (when has-rpc-creds?
+                                       (node-read-auth-headers rpc-pk rpc-sk "GET" blob-path sub-for-auth))]
+                            (http-get-bytes!
+                             (str base blob-path (when (and sub-for-auth (not (str/blank? (str sub-for-auth))))
+                                                   (str "?subnet=" (js/encodeURIComponent (str sub-for-auth)))))
+                             nil 15000 (when hdrs {:headers hdrs})
+                             (fn [res]
+                               (if-not (:ok? res)
+                                 (cb @state-atom)
+                                 (let [u8 (crypto/compact-u8 (:bytes res))
+                                       actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
+                                   (if (not= actual-cid cid)
+                                     (do
+                                       (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                                       (cb @state-atom))
+                                     (do
+                                       (when state-dir
+                                         (try (write-cache-blob! state-dir cid u8) (catch :default _ nil)))
+                                       (cb (cache/inject-hydrated-blob @state-atom cid u8))))))))))]
                     (if has-rpc-creds?
                       (ln-shared/storage-rpc-get-blob!
                        state-atom
@@ -2433,9 +2467,11 @@
           (let [legacy-ptr-get!
                 (fn []
                   (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str req-sub))
-                                 "&path=" (js/encodeURIComponent norm-path))]
+                                 "&path=" (js/encodeURIComponent norm-path))
+                        hdrs (when has-rpc-creds?
+                               (node-read-auth-headers rpc-pk rpc-sk "GET" "/artifact/v1/pointer" (str req-sub)))]
                     (http-get-string!
-                     url 10000
+                     url 10000 hdrs
                      (fn [body]
                        (if-not (and (string? body) (not (str/blank? body)))
                          (cb @state-atom)
@@ -2485,169 +2521,187 @@
   "D2 / BIP-037 Wave 4 (Node.js): Fail-closed HTTP pointer-layer read-through on local cache miss for
    `verify-subnet-anchor`, `capability-resolve`, and `capability-list`. Uses pure
    `light-core/plan-pointer-readthrough`, `relay/normalize-relay-base-url` (strips `/relay/v1`),
-   and `light-core/hydrate-fetched-pointer-and-blob`, counting any failures in `:diagnostics` (Rule 5)."
-  [state-atom eff-verb cmd-map relay-url cb]
-  (let [plan (light-core/plan-pointer-readthrough @state-atom eff-verb cmd-map)
-        base (relay/normalize-relay-base-url relay-url)]
-    (if-not (and (:needed? plan) base)
-      (cb @state-atom)
-      (let [kind (:kind plan)
-            sub (:subnet plan)]
-        (cond
-          (or (= :capability-list kind) (= :capability-resolve kind))
-          (let [subs (vec (distinct (remove str/blank? (or (:subnets plan) (when sub [(str sub)]) []))))
-                prefixes (vec (distinct (remove str/blank? (or (:prefixes plan) (when-let [p (:prefix plan)] [p]) ["capability/"]))))
-                queries (vec (for [s subs p prefixes] [s p]))
-                cap-id (:capability-id plan)
-                req-provider (:provider plan)
-                hydrate-matching!
-                (fn [q-sub entries done-cb]
-                  (letfn [(step [rem]
-                            (if (empty? rem)
-                              (done-cb)
-                              (let [e (first rem)
-                                    raw-ptr (or (get e "pointer") (:pointer e) e)
-                                    norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-                                    p-path (when norm-ptr (:pointer/path norm-ptr))
-                                    cid (when norm-ptr (:pointer/target norm-ptr))
-                                    matches? (and cid p-path
-                                                  (or (= :capability-list kind)
-                                                      (light-core/matching-capability-entry? norm-ptr cap-id req-provider)))]
-                                (if-not matches?
-                                  (step (rest rem))
-                                  (let [cached-ptr (get-in @state-atom [:capabilities [q-sub p-path]])
-                                        cached-blob (get-in @state-atom [:capability-blobs cid])]
-                                    (cond
-                                      (and cached-ptr cached-blob)
-                                      (step (rest rem))
+   and `light-core/hydrate-fetched-pointer-and-blob`, counting any failures in `:diagnostics` (Rule 5).
+   Attaches BIP A Wave 2 (U5) `X-Bitecho-Read-Sig` headers when `opts` supplies signing credentials."
+  ([state-atom eff-verb cmd-map relay-url cb]
+   (hydrate-pointer-readthrough-async! state-atom eff-verb cmd-map relay-url nil cb))
+  ([state-atom eff-verb cmd-map relay-url opts cb]
+   (let [plan (light-core/plan-pointer-readthrough @state-atom eff-verb cmd-map)
+         base (relay/normalize-relay-base-url relay-url)
+         id (:identity opts)
+         rpc-pk (or (:pubkey-hex opts) (:pubkey opts) (:pubkey-hex id) (:pubkey id))
+         rpc-sk (or (:privkey-bytes opts) (:privkey-bytes id) (:key-provider id))
+         auth-hdrs (fn [path sub]
+                     (node-read-auth-headers rpc-pk rpc-sk "GET" path sub))]
+     (if-not (and (:needed? plan) base)
+       (cb @state-atom)
+       (let [kind (:kind plan)
+             sub (:subnet plan)]
+         (cond
+           (or (= :capability-list kind) (= :capability-resolve kind))
+           (let [subs (vec (distinct (remove str/blank? (or (:subnets plan) (when sub [(str sub)]) []))))
+                 prefixes (vec (distinct (remove str/blank? (or (:prefixes plan) (when-let [p (:prefix plan)] [p]) ["capability/"]))))
+                 queries (vec (for [s subs p prefixes] [s p]))
+                 cap-id (:capability-id plan)
+                 req-provider (:provider plan)
+                 hydrate-matching!
+                 (fn [q-sub entries done-cb]
+                   (letfn [(step [rem]
+                             (if (empty? rem)
+                               (done-cb)
+                               (let [e (first rem)
+                                     raw-ptr (or (get e "pointer") (:pointer e) e)
+                                     norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                     p-path (when norm-ptr (:pointer/path norm-ptr))
+                                     cid (when norm-ptr (:pointer/target norm-ptr))
+                                     matches? (and cid p-path
+                                                   (or (= :capability-list kind)
+                                                       (light-core/matching-capability-entry? norm-ptr cap-id req-provider)))]
+                                 (if-not matches?
+                                   (step (rest rem))
+                                   (let [cached-ptr (get-in @state-atom [:capabilities [q-sub p-path]])
+                                         cached-blob (get-in @state-atom [:capability-blobs cid])]
+                                     (cond
+                                       (and cached-ptr cached-blob)
+                                       (step (rest rem))
 
-                                      (and cached-blob (bytes? (:blob/bytes cached-blob)))
-                                      (let [hyd (light-core/hydrate-fetched-pointer-and-blob
-                                                 @state-atom :capability q-sub p-path raw-ptr (:blob/bytes cached-blob))]
-                                        (if (:ok? hyd)
-                                          (reset! state-atom (:state hyd))
-                                          (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
-                                            (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))))
-                                        (step (rest rem)))
+                                       (and cached-blob (bytes? (:blob/bytes cached-blob)))
+                                       (let [hyd (light-core/hydrate-fetched-pointer-and-blob
+                                                  @state-atom :capability q-sub p-path raw-ptr (:blob/bytes cached-blob))]
+                                         (if (:ok? hyd)
+                                           (reset! state-atom (:state hyd))
+                                           (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                                             (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))))
+                                         (step (rest rem)))
 
-                                      :else
-                                      (http-get-bytes!
-                                       (str base "/artifact/v1/blob/" cid)
-                                       nil 15000
-                                       (fn [res]
-                                         (if-not (:ok? res)
-                                           (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
-                                           (let [u8 (crypto/compact-u8 (:bytes res))
-                                                 hyd (light-core/hydrate-fetched-pointer-and-blob
-                                                      @state-atom :capability q-sub p-path raw-ptr u8)]
-                                             (if (:ok? hyd)
-                                               (reset! state-atom (:state hyd))
-                                               (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
-                                                 (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))))))
-                                         (step (rest rem))))))))))]
-                    (step entries)))]
-            (letfn [(run-queries [rem-q]
-                      (if (empty? rem-q)
-                        (cb @state-atom)
-                        (let [[q-sub q-prefix] (first rem-q)
-                              list-url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str q-sub))
-                                            "&prefix=" (js/encodeURIComponent (str q-prefix)))]
-                          (http-get-string!
-                           list-url 10000
-                           (fn [body]
-                             (let [parsed (when (and (string? body) (not (str/blank? body)))
-                                            (or (try (js->clj (js/JSON.parse body)) (catch :default _ nil))
-                                                (try (edn/read-string body) (catch :default _ nil))))]
-                               (if-not (or (map? parsed) (sequential? parsed))
-                                 (do
-                                   (swap! state-atom update-in [:diagnostics :remote-capability-list-failed] (fnil inc 0))
-                                   (run-queries (rest rem-q)))
-                                 (let [raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
-                                                       (when (sequential? parsed) parsed)
-                                                       [])
-                                       planned (light-core/plan-capability-list-readthrough-entries @state-atom q-sub raw-entries)
-                                       _ (reset! state-atom (:state planned))
-                                       entries (:entries planned)]
-                                   (if (seq entries)
-                                     (hydrate-matching! q-sub entries #(run-queries (rest rem-q)))
-                                     (run-queries (rest rem-q)))))))))))]
-              (run-queries queries)))
+                                       :else
+                                       (let [b-path (str "/artifact/v1/blob/" cid)
+                                             b-hdrs (auth-hdrs b-path (str q-sub))]
+                                         (http-get-bytes!
+                                          (str base b-path "?subnet=" (js/encodeURIComponent (str q-sub)))
+                                          nil 15000 (when b-hdrs {:headers b-hdrs})
+                                          (fn [res]
+                                            (if-not (:ok? res)
+                                              (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
+                                              (let [u8 (crypto/compact-u8 (:bytes res))
+                                                    hyd (light-core/hydrate-fetched-pointer-and-blob
+                                                         @state-atom :capability q-sub p-path raw-ptr u8)]
+                                                (if (:ok? hyd)
+                                                  (reset! state-atom (:state hyd))
+                                                  (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                                                    (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))))))
+                                            (step (rest rem)))))))))))]
+                     (step entries)))]
+             (letfn [(run-queries [rem-q]
+                       (if (empty? rem-q)
+                         (cb @state-atom)
+                         (let [[q-sub q-prefix] (first rem-q)
+                               list-url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str q-sub))
+                                             "&prefix=" (js/encodeURIComponent (str q-prefix)))
+                               list-hdrs (auth-hdrs "/artifact/v1/list" (str q-sub))]
+                           (http-get-string!
+                            list-url 10000 list-hdrs
+                            (fn [body]
+                              (let [parsed (when (and (string? body) (not (str/blank? body)))
+                                             (or (try (js->clj (js/JSON.parse body)) (catch :default _ nil))
+                                                 (try (edn/read-string body) (catch :default _ nil))))]
+                                (if-not (or (map? parsed) (sequential? parsed))
+                                  (do
+                                    (swap! state-atom update-in [:diagnostics :remote-capability-list-failed] (fnil inc 0))
+                                    (run-queries (rest rem-q)))
+                                  (let [raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
+                                                        (when (sequential? parsed) parsed)
+                                                        [])
+                                        planned (light-core/plan-capability-list-readthrough-entries @state-atom q-sub raw-entries)
+                                        _ (reset! state-atom (:state planned))
+                                        entries (:entries planned)]
+                                    (if (seq entries)
+                                      (hydrate-matching! q-sub entries #(run-queries (rest rem-q)))
+                                      (run-queries (rest rem-q)))))))))))]
+               (run-queries queries)))
 
-          (= :artifact-list kind)
-          (let [prefix (str (or (:prefix plan) ""))
-                list-url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str sub))
-                              "&prefix=" (js/encodeURIComponent prefix))]
-            (http-get-string!
-             list-url 10000
-             (fn [body]
-               (let [parsed (when (and (string? body) (not (str/blank? body)))
-                              (or (try (js->clj (js/JSON.parse body)) (catch :default _ nil))
-                                  (try (edn/read-string body) (catch :default _ nil))))
-                     raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
-                                     (when (sequential? parsed) parsed)
-                                     [])
-                     hyd-list (light-core/hydrate-fetched-artifact-list @state-atom sub raw-entries)]
-                 (reset! state-atom (:state hyd-list))
-                 (cb @state-atom)))))
+           (= :artifact-list kind)
+           (let [prefix (str (or (:prefix plan) ""))
+                 list-url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str sub))
+                               "&prefix=" (js/encodeURIComponent prefix))
+                 list-hdrs (auth-hdrs "/artifact/v1/list" (str sub))]
+             (http-get-string!
+              list-url 10000 list-hdrs
+              (fn [body]
+                (let [parsed (when (and (string? body) (not (str/blank? body)))
+                               (or (try (js->clj (js/JSON.parse body)) (catch :default _ nil))
+                                   (try (edn/read-string body) (catch :default _ nil))))
+                      raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
+                                      (when (sequential? parsed) parsed)
+                                      [])
+                      hyd-list (light-core/hydrate-fetched-artifact-list @state-atom sub raw-entries)]
+                  (reset! state-atom (:state hyd-list))
+                  (cb @state-atom)))))
 
-          (= :artifact-cid kind)
-          (let [cid (:cid plan)]
-            (http-get-bytes!
-             (str base "/artifact/v1/blob/" cid)
-             nil 15000
-             (fn [res]
-               (if-not (:ok? res)
-                 (cb @state-atom)
-                 (let [u8 (crypto/compact-u8 (:bytes res))
-                       hyd (light-core/hydrate-fetched-artifact-blob @state-atom cid u8)]
-                   (if (:ok? hyd)
-                     (do
-                       (reset! state-atom (:state hyd))
-                       (cb @state-atom))
-                     (do
-                       (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
-                       (cb @state-atom))))))))
+           (= :artifact-cid kind)
+           (let [cid (:cid plan)
+                 b-path (str "/artifact/v1/blob/" cid)
+                 b-hdrs (auth-hdrs b-path (str (or sub "")))]
+             (http-get-bytes!
+              (str base b-path (when (and sub (not (str/blank? (str sub))))
+                                 (str "?subnet=" (js/encodeURIComponent (str sub)))))
+              nil 15000 (when b-hdrs {:headers b-hdrs})
+              (fn [res]
+                (if-not (:ok? res)
+                  (cb @state-atom)
+                  (let [u8 (crypto/compact-u8 (:bytes res))
+                        hyd (light-core/hydrate-fetched-artifact-blob @state-atom cid u8)]
+                    (if (:ok? hyd)
+                      (do
+                        (reset! state-atom (:state hyd))
+                        (cb @state-atom))
+                      (do
+                        (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                        (cb @state-atom))))))))
 
-          :else
-          (let [primary-path (:path plan)
-                fallback-path (:fallback-path plan)]
-            (letfn [(fetch-pointer-path! [target-path try-fallback?]
-                      (let [ptr-url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
-                                         "&path=" (js/encodeURIComponent (str target-path)))]
-                        (http-get-string!
-                         ptr-url 10000
-                         (fn [body]
-                           (let [parsed (when (and (string? body) (not (str/blank? body)))
-                                          (or (try (edn/read-string body) (catch :default _ nil))
-                                              (try (js->clj (js/JSON.parse body)) (catch :default _ nil))))
-                                 raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
-                                 norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
-                                 cid (when norm-ptr (:pointer/target norm-ptr))]
-                             (if-not (and cid (string? cid) (not (str/blank? cid)))
-                               (if (and try-fallback? (string? fallback-path) (not (str/blank? fallback-path)))
-                                 (fetch-pointer-path! fallback-path false)
-                                 (do
-                                   (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
-                                   (cb @state-atom)))
-                               (http-get-bytes!
-                                (str base "/artifact/v1/blob/" cid)
-                                nil 15000
-                                (fn [res]
-                                  (if-not (:ok? res)
-                                    (do
-                                      (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
-                                      (cb @state-atom))
-                                    (let [u8 (crypto/compact-u8 (:bytes res))
-                                          hyd (light-core/hydrate-fetched-pointer-and-blob
-                                               @state-atom kind sub target-path raw-ptr u8)]
-                                      (if (:ok? hyd)
-                                        (do
-                                          (reset! state-atom (:state hyd))
-                                          (cb @state-atom))
-                                        (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
-                                          (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
-                                          (cb @state-atom)))))))))))))]
-              (fetch-pointer-path! primary-path true))))))))
+           :else
+           (let [primary-path (:path plan)
+                 fallback-path (:fallback-path plan)]
+             (letfn [(fetch-pointer-path! [target-path try-fallback?]
+                       (let [ptr-url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
+                                          "&path=" (js/encodeURIComponent (str target-path)))
+                             ptr-hdrs (auth-hdrs "/artifact/v1/pointer" (str sub))]
+                         (http-get-string!
+                          ptr-url 10000 ptr-hdrs
+                          (fn [body]
+                            (let [parsed (when (and (string? body) (not (str/blank? body)))
+                                           (or (try (edn/read-string body) (catch :default _ nil))
+                                               (try (js->clj (js/JSON.parse body)) (catch :default _ nil))))
+                                  raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                                  norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+                                  cid (when norm-ptr (:pointer/target norm-ptr))]
+                              (if-not (and cid (string? cid) (not (str/blank? cid)))
+                                (if (and try-fallback? (string? fallback-path) (not (str/blank? fallback-path)))
+                                  (fetch-pointer-path! fallback-path false)
+                                  (do
+                                    (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+                                    (cb @state-atom)))
+                                (let [b-path (str "/artifact/v1/blob/" cid)
+                                      b-hdrs (auth-hdrs b-path (str sub))]
+                                  (http-get-bytes!
+                                   (str base b-path "?subnet=" (js/encodeURIComponent (str sub)))
+                                   nil 15000 (when b-hdrs {:headers b-hdrs})
+                                   (fn [res]
+                                     (if-not (:ok? res)
+                                       (do
+                                         (swap! state-atom update-in [:diagnostics :remote-capability-blob-failed] (fnil inc 0))
+                                         (cb @state-atom))
+                                       (let [u8 (crypto/compact-u8 (:bytes res))
+                                             hyd (light-core/hydrate-fetched-pointer-and-blob
+                                                  @state-atom kind sub target-path raw-ptr u8)]
+                                         (if (:ok? hyd)
+                                           (do
+                                             (reset! state-atom (:state hyd))
+                                             (cb @state-atom))
+                                           (let [reason (or (get-in hyd [:diagnose :reason]) :remote-pointer-verify-failed)]
+                                             (swap! state-atom update-in [:diagnostics reason] (fnil inc 0))
+                                             (cb @state-atom))))))))))))))]
+               (fetch-pointer-path! primary-path true)))))))))
 
 (defn replicate-published-pointer-async!
   "D2 / BIP-037 Wave 2 #1 (Node.js): Replicates a locally published `anchor-subnet` or
@@ -3279,9 +3333,11 @@
           path (backup/backup-pointer-path own-pk slot)
           base-url (node-artifact-base-url (or (get cmd-map "relay_url") (get cmd-map "relay-url")
                                                (:relay-url cmd-map) relay-url (:relay-url opts)))
-          list-url (str base-url "/artifact/v1/list?prefix=" (js/encodeURIComponent path))]
+          list-url (str base-url "/artifact/v1/list?subnet=" (js/encodeURIComponent sub-id)
+                        "&prefix=" (js/encodeURIComponent path))
+          list-hdrs (or (node-read-auth-headers own-pk provider "GET" "/artifact/v1/list" sub-id) {})]
       (node-http-request!
-       list-url "GET" {} nil 10000
+       list-url "GET" list-hdrs nil 10000
        (fn [l-res]
          (if-not (:ok? l-res)
            (cb {:ok? false :state st :response {"ok" false "error" "backup-pointer-fetch-failed" "status" (:status l-res)}})
@@ -3298,9 +3354,11 @@
                               :pointer/leader-term (long (or (get matched "leader_term") 1))
                               :pointer/target cid
                               :pointer/proof {:proof/type :self}
-                              :pointer/sig (get matched "sig")}]
+                              :pointer/sig (get matched "sig")}
+                     blob-path (str "/artifact/v1/blob/" cid)
+                     blob-hdrs (or (node-read-auth-headers own-pk provider "GET" blob-path sub-id) {})]
                  (node-http-request!
-                  (str base-url "/artifact/v1/blob/" cid) "GET" {} nil 10000
+                  (str base-url blob-path "?subnet=" (js/encodeURIComponent sub-id)) "GET" blob-hdrs nil 10000
                   (fn [b-res]
                     (if-not (:ok? b-res)
                       (cb {:ok? false :state st :response {"ok" false "error" "backup-blob-fetch-failed" "status" (:status b-res)}})
@@ -5379,7 +5437,7 @@
    - Fetches & validates BIP-017a v1 manifest via `chunk-const/validate-manifest`.
    - Fetches chunks with bounded concurrency (`<= 3`), verifies per-chunk SHA-256 and final
      `total_sha256` fail-closed, and writes assembled bytes to `--out` when provided."
-  [cmd-map state-atom _identity relay-url on-done]
+  [cmd-map state-atom identity relay-url on-done]
   (let [raw-cid (or (get cmd-map "cid") (:cid cmd-map))
         sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "devnet.bitecho.org"))
         path-str (or (get cmd-map "path") (:path cmd-map))
@@ -5388,110 +5446,119 @@
         max-bytes (or (get cmd-map "max_bytes") (:max-bytes cmd-map))
         art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
         base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
+        id-pk (or (:pubkey-hex identity) (:pubkey identity))
+        id-sk (or (:privkey-bytes identity) (:key-provider identity))
+        auth-opts (fn [path sub]
+                    (when-let [h (node-read-auth-headers id-pk id-sk "GET" path sub)]
+                      {:headers h}))
         fail! (fn [err detail & [extra]]
                 (on-done {:response (merge {"ok" false "error" err "detail" detail} extra)}))]
     (if (nil? base-url)
       (fail! "no-relay-configured" "missing-relay-url")
       (let [fetch-manifest!
             (fn [manifest-blob-cid]
-              (http-get-bytes!
-               (str base-url "/artifact/v1/blob/" manifest-blob-cid) nil 30000
-               (fn [{:keys [status bytes error]}]
-                 (if (or error (not= 200 status) (nil? bytes))
-                   (fail! "manifest-fetch-failed" (or error (str "http-" status)))
-                   (let [parsed (try (js->clj (js/JSON.parse (.toString (.from js/Buffer bytes) "utf8")))
-                                     (catch :default _ nil))
-                         val-res (chunk-const/validate-manifest
-                                  parsed (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))]
-                     (if-not (:ok? val-res)
-                       (fail! (name (:error val-res)) (:reason val-res))
-                       (let [manifest (:manifest val-res)
-                             chunks (get manifest "chunks")
-                             total-chunks (count chunks)
-                             expected-sha (get manifest "total_sha256")
-                             total-bytes (long (get manifest "total_bytes"))
-                             conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb req-conc)
-                             max-conc (max 1 (long (:value conc-clamp)))
-                             results-arr (js/Array. total-chunks)
-                             next-idx (make-io-cell 0)
-                             in-flight (make-io-cell 0)
-                             done-count (make-io-cell 0)
-                             failed? (make-io-cell false)
-                             finish-assembly!
-                             (fn []
-                               (let [hasher (.createHash node-crypto "sha256")
-                                     write-out? (and (string? out-file) (not (str/blank? out-file)))
-                                     tmp-out (when write-out? (str out-file ".tmp." (.now js/Date)))
-                                     fd-ref (make-io-cell nil)]
-                                 (try
-                                   (when tmp-out
-                                     (reset! fd-ref (.openSync node-fs tmp-out "w")))
-                                   (dotimes [i total-chunks]
-                                     (let [buf (aget results-arr i)]
-                                       (.update hasher buf)
-                                       (when-let [fd @fd-ref] (.writeSync node-fs fd buf))))
-                                   (when-let [fd @fd-ref]
-                                     (.closeSync node-fs fd)
-                                     (reset! fd-ref nil))
-                                   (let [got-sha (.digest hasher "hex")]
-                                     (if (not= got-sha expected-sha)
-                                       (do
-                                         (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
-                                         (fail! "total-sha256-mismatch" (str got-sha "!=" expected-sha)))
-                                       (do
-                                         (when tmp-out (.renameSync node-fs tmp-out out-file))
-                                         (on-done {:response (cond-> {"ok" true
-                                                                      "cid" manifest-blob-cid
-                                                                      "manifest_cid" (:manifest-cid val-res)
-                                                                      "total_bytes" total-bytes
-                                                                      "total_sha256" got-sha
-                                                                      "chunks_count" total-chunks}
-                                                               write-out? (assoc "out_file" out-file))}))))
-                                   (catch :default e
-                                     (when-let [fd @fd-ref] (try (.closeSync node-fs fd) (catch :default _ nil)))
-                                     (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
-                                     (fail! "assemble-failed" (.-message e))))))]
-                         (letfn [(fetch-one! [idx attempt]
-                                   (let [ch (nth chunks idx)
-                                         cid (get ch "cid")
-                                         exp-sz (long (get ch "size"))]
-                                     (http-get-bytes!
-                                      (str base-url "/artifact/v1/blob/" cid) nil 30000
-                                      (fn [{:keys [status bytes error]}]
-                                        (let [got-cid (when (and (= 200 status) bytes)
-                                                        (.digest (.update (.createHash node-crypto "sha256") bytes) "hex"))
-                                              ok? (and (= 200 status) bytes (= (.-length bytes) exp-sz) (= got-cid cid))]
-                                          (cond
-                                            @failed? nil
+              (let [m-path (str "/artifact/v1/blob/" manifest-blob-cid)]
+                (http-get-bytes!
+                 (str base-url m-path "?subnet=" (js/encodeURIComponent sub-str))
+                 nil 30000 (auth-opts m-path sub-str)
+                 (fn [{:keys [status bytes error]}]
+                   (if (or error (not= 200 status) (nil? bytes))
+                     (fail! "manifest-fetch-failed" (or error (str "http-" status)))
+                     (let [parsed (try (js->clj (js/JSON.parse (.toString (.from js/Buffer bytes) "utf8")))
+                                       (catch :default _ nil))
+                           val-res (chunk-const/validate-manifest
+                                    parsed (cond-> {} (some? max-bytes) (assoc :max-bytes max-bytes)))]
+                       (if-not (:ok? val-res)
+                         (fail! (name (:error val-res)) (:reason val-res))
+                         (let [manifest (:manifest val-res)
+                               chunks (get manifest "chunks")
+                               total-chunks (count chunks)
+                               expected-sha (get manifest "total_sha256")
+                               total-bytes (long (get manifest "total_bytes"))
+                               conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb req-conc)
+                               max-conc (max 1 (long (:value conc-clamp)))
+                               results-arr (js/Array. total-chunks)
+                               next-idx (make-io-cell 0)
+                               in-flight (make-io-cell 0)
+                               done-count (make-io-cell 0)
+                               failed? (make-io-cell false)
+                               finish-assembly!
+                               (fn []
+                                 (let [hasher (.createHash node-crypto "sha256")
+                                       write-out? (and (string? out-file) (not (str/blank? out-file)))
+                                       tmp-out (when write-out? (str out-file ".tmp." (.now js/Date)))
+                                       fd-ref (make-io-cell nil)]
+                                   (try
+                                     (when tmp-out
+                                       (reset! fd-ref (.openSync node-fs tmp-out "w")))
+                                     (dotimes [i total-chunks]
+                                       (let [buf (aget results-arr i)]
+                                         (.update hasher buf)
+                                         (when-let [fd @fd-ref] (.writeSync node-fs fd buf))))
+                                     (when-let [fd @fd-ref]
+                                       (.closeSync node-fs fd)
+                                       (reset! fd-ref nil))
+                                     (let [got-sha (.digest hasher "hex")]
+                                       (if (not= got-sha expected-sha)
+                                         (do
+                                           (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
+                                           (fail! "total-sha256-mismatch" (str got-sha "!=" expected-sha)))
+                                         (do
+                                           (when tmp-out (.renameSync node-fs tmp-out out-file))
+                                           (on-done {:response (cond-> {"ok" true
+                                                                        "cid" manifest-blob-cid
+                                                                        "manifest_cid" (:manifest-cid val-res)
+                                                                        "total_bytes" total-bytes
+                                                                        "total_sha256" got-sha
+                                                                        "chunks_count" total-chunks}
+                                                                 write-out? (assoc "out_file" out-file))}))))
+                                     (catch :default e
+                                       (when-let [fd @fd-ref] (try (.closeSync node-fs fd) (catch :default _ nil)))
+                                       (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
+                                       (fail! "assemble-failed" (.-message e))))))]
+                           (letfn [(fetch-one! [idx attempt]
+                                     (let [ch (nth chunks idx)
+                                           cid (get ch "cid")
+                                           exp-sz (long (get ch "size"))
+                                           c-path (str "/artifact/v1/blob/" cid)]
+                                       (http-get-bytes!
+                                        (str base-url c-path "?subnet=" (js/encodeURIComponent sub-str))
+                                        nil 30000 (auth-opts c-path sub-str)
+                                        (fn [{:keys [status bytes error]}]
+                                          (let [got-cid (when (and (= 200 status) bytes)
+                                                          (.digest (.update (.createHash node-crypto "sha256") bytes) "hex"))
+                                                ok? (and (= 200 status) bytes (= (.-length bytes) exp-sz) (= got-cid cid))]
+                                            (cond
+                                              @failed? nil
 
-                                            ok?
-                                            (do
-                                              (aset results-arr idx bytes)
-                                              (swap! in-flight dec)
-                                              (let [dc (swap! done-count inc)]
-                                                (if (= dc total-chunks)
-                                                  (finish-assembly!)
-                                                  (pump!))))
+                                              ok?
+                                              (do
+                                                (aset results-arr idx bytes)
+                                                (swap! in-flight dec)
+                                                (let [dc (swap! done-count inc)]
+                                                  (if (= dc total-chunks)
+                                                    (finish-assembly!)
+                                                    (pump!))))
 
-                                            (< attempt chunk-const/default-max-retries-per-chunk)
-                                            (js/setTimeout #(fetch-one! idx (inc attempt)) (* 250 (inc attempt)))
+                                              (< attempt chunk-const/default-max-retries-per-chunk)
+                                              (js/setTimeout #(fetch-one! idx (inc attempt)) (* 250 (inc attempt)))
 
-                                            :else
-                                            (do
-                                              (reset! failed? true)
-                                              (swap! in-flight dec)
-                                              (fail! "chunk-fetch-failed"
-                                                     (or error (str "http-" status "-cid-" got-cid))
-                                                     {"chunk_index" idx "chunk_cid" cid}))))))))
-                                 (pump! []
-                                   (while (and (not @failed?)
-                                               (< @in-flight max-conc)
-                                               (< @next-idx total-chunks))
-                                     (let [idx @next-idx]
-                                       (swap! next-idx inc)
-                                       (swap! in-flight inc)
-                                       (fetch-one! idx 0))))]
-                           (pump!)))))))))]
+                                              :else
+                                              (do
+                                                (reset! failed? true)
+                                                (swap! in-flight dec)
+                                                (fail! "chunk-fetch-failed"
+                                                       (or error (str "http-" status "-cid-" got-cid))
+                                                       {"chunk_index" idx "chunk_cid" cid}))))))))
+                                   (pump! []
+                                     (while (and (not @failed?)
+                                                 (< @in-flight max-conc)
+                                                 (< @next-idx total-chunks))
+                                       (let [idx @next-idx]
+                                         (swap! next-idx inc)
+                                         (swap! in-flight inc)
+                                         (fetch-one! idx 0))))]
+                             (pump!))))))))))]
         (cond
           (and (string? raw-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim raw-cid)))
           (fetch-manifest! (str/lower-case (str/trim raw-cid)))
@@ -5500,7 +5567,7 @@
           (http-get-bytes!
            (str base-url "/artifact/v1/pointer?subnet=" (js/encodeURIComponent sub-str)
                 "&path=" (js/encodeURIComponent (str path-str)))
-           nil 15000
+           nil 15000 (auth-opts "/artifact/v1/pointer" sub-str)
            (fn [{:keys [status bytes error]}]
              (if (or error (not= 200 status) (nil? bytes))
                (fail! "pointer-lookup-failed" (or error (str "http-" status)))
@@ -5551,7 +5618,7 @@
                                    (on-done (maybe-hydrate-state-for-read! sf @sa verb m {:state-atom sa}))))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
                                       (if-let [rurl (first urls)]
-                                        (hydrate-pointer-readthrough-async! sa verb m rurl (fn [_] (on-done @sa)))
+                                        (hydrate-pointer-readthrough-async! sa verb m rurl {:identity (:identity ctx)} (fn [_] (on-done @sa)))
                                         (on-done @sa)))
       :build-runtime-ctx (fn []
                            (let [base (build-light-runtime-ctx)]
@@ -6991,7 +7058,8 @@
                                           (cb {:ok? false
                                                :error (or (when (map? res) (or (:error res) (get res "error")))
                                                           "relay-send-failed")})))))))]
-                         (step (vec envs))))]
+                         (step (vec envs))))
+        active-id-cell (make-io-cell nil)]
     {:emit! (fn [p] (emit-json-line! p))
      :emit-stderr! (fn [p] (.write (.-stderr js/process) (str (write-json-str p) "\n")))
      :on-diagnose! (fn [d] (.write (.-stderr js/process) (str (write-json-str d) "\n")))
@@ -6999,7 +7067,10 @@
      :try-delegate! try-delegate-one-shot-to-daemon!
      :try-delegate-to-daemon! try-delegate-one-shot-to-daemon!
      :state-file-path (fn [sd] (.join node-path sd "state.fressian"))
-     :load-identity! load-or-create-light-identity!
+     :load-identity! (fn [sd o]
+                       (let [id (load-or-create-light-identity! sd o)]
+                         (reset! active-id-cell id)
+                         id))
      :load-bootstrap! (fn [bpath on-done]
                         (load-bootstrap-descriptor!
                          bpath
@@ -7009,7 +7080,9 @@
      :load-state! (fn [sf o]
                     (load-light-state! sf (cond-> {} (some? (:min-free-disk-bytes o)) (assoc :min-free-disk-bytes (:min-free-disk-bytes o)))))
      :on-subnet-blocked! (fn [_] (.exit js/process 1))
-     :apply-startup-diagnostics! apply-startup-identity-and-load-diagnostics!
+     :apply-startup-diagnostics! (fn [st id]
+                                   (when id (reset! active-id-cell id))
+                                   (apply-startup-identity-and-load-diagnostics! st id))
      :save-state! save-light-state!
      :save-state-async! save-light-state-async!
      :make-state-atom (fn [s] (cursor (make-runtime-atom {:core s}) [:core]))
@@ -7027,11 +7100,17 @@
      :handle-statusz! handle-node-statusz!
      :handle-artifact-put-chunked! handle-node-artifact-put-chunked!
      :handle-artifact-get-chunked! handle-node-artifact-get-chunked!
-     :hydrate-state-for-read! (fn [sf sa verb m _urls on-done]
-                                (on-done (maybe-hydrate-state-for-read! sf @sa verb m {:state-atom sa})))
+     :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
+                                (if (and (= verb "artifact-get") (seq urls))
+                                  (hydrate-artifact-get-async!
+                                   sf sa m (first urls)
+                                   (merge {:state-atom sa}
+                                          (select-keys @active-id-cell [:pubkey-hex :privkey-bytes]))
+                                   on-done)
+                                  (on-done (maybe-hydrate-state-for-read! sf @sa verb m {:state-atom sa}))))
      :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
                                      (if-let [rurl (first urls)]
-                                       (hydrate-pointer-readthrough-async! sa verb m rurl (fn [_] (on-done @sa)))
+                                       (hydrate-pointer-readthrough-async! sa verb m rurl {:identity @active-id-cell} (fn [_] (on-done @sa)))
                                        (on-done @sa)))
      :post-artifact! (fn [rurl verb intent on-done]
                        (post-artifact-to-relay!

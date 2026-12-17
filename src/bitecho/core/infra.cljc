@@ -7,8 +7,10 @@
    - Artifact pointer/blob normalization (`normalize-artifact-pointer`, `normalize-artifact-blob`)
    - RFC 5321 `Received:` header builder for SMTP mail delivery."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
@@ -1915,6 +1917,253 @@
         (if valid?
           {:ok? true :sender pk :ts-ms parsed-ts}
           (fail :invalid-blob-signature))))))
+
+;; =============================================================================
+;; 11. BIP A Wave 2 (U5): Signed HTTP Artifact Read-Auth & Read-ACL
+;; =============================================================================
+
+(def ^:const http-read-auth-max-skew-ms
+  "Maximum allowed clock skew (5 minutes) for signed HTTP `/artifact/v1/*` read requests."
+  300000)
+
+(def ^:private public-web-artifact-exact-paths
+  #{"web/SKILL.md" "config/canary.edn" "config/active.edn" "bootstrap.txt" "devnet/bootstrap.txt"})
+
+(def ^:private public-web-artifact-prefixes
+  ["web/app/" "config/" "dist/" "docs/" "incidents/" "devnet/" "skill/" "anchor/"])
+
+(defn public-web-artifact-path?
+  "Pure predicate returning true iff `(subnet-id, artifact-path)` is a public web asset path
+   that unauthenticated browsers/clients may read (e.g. `web/app/*`, `config/*`, `web/SKILL.md`,
+   `dist/*`, `docs/*`, `incidents/*`, `devnet/*`, `anchor/*` on `bitecho.org/infra` or a
+   non-private subnet). Rejects path traversal via `sanitize-web-subpath`.
+   Private Circle subnets (`bitecho.org/dev`, `bitecho.org/team`, `bitecho.org/ops`,
+   `bitecho.org/observability`, `chat/*`) are NEVER public web paths."
+  [subnet-id artifact-path]
+  (boolean
+   (when (and (string? artifact-path) (not (str/blank? artifact-path)))
+     (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+                      (str/lower-case (str/trim subnet-id)))
+           clean (sanitize-web-subpath artifact-path)]
+       (and (some? clean)
+            (or (= norm-sub "bitecho.org/infra")
+                (and (some? norm-sub) (not (config/private-by-default-subnet? norm-sub))))
+            (or (contains? public-web-artifact-exact-paths clean)
+                (boolean (some #(str/starts-with? clean %) public-web-artifact-prefixes))))))))
+
+(defn http-read-auth-signing-payload
+  "Canonical Fressian signing payload for signed HTTP `/artifact/v1/*` read requests (`X-Bitecho-Read-Sig`)."
+  [method path subnet ts-ms nonce]
+  ["bitecho-http-read-v1"
+   (str/upper-case (str (or method "GET")))
+   (str (or path ""))
+   (str/lower-case (str/trim (str (or subnet ""))))
+   (long (or ts-ms 0))
+   (str (or nonce ""))])
+
+(defn sign-http-read-auth
+  "Signs HTTP `/artifact/v1/*` read auth headers (`X-Bitecho-Pubkey`, `X-Bitecho-Read-Ts`,
+   `X-Bitecho-Read-Nonce`, `X-Bitecho-Read-Sig`) using raw Ed25519 private key bytes or a
+   1-arg signing function `(fn [payload-bytes] sig-bytes)`."
+  [signer pubkey-hex {:keys [method path subnet timestamp-ms nonce]}]
+  (let [ts (long (or timestamp-ms 0))
+        n (str (or nonce ""))
+        payload (http-read-auth-signing-payload method path subnet ts n)
+        sig-bytes (if (fn? signer)
+                    (signer (crypto/canonical-signing-bytes payload))
+                    (crypto/sign-canonical signer payload))
+        sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
+    {"X-Bitecho-Pubkey" (str/lower-case (str/trim (str pubkey-hex)))
+     "X-Bitecho-Read-Ts" (str ts)
+     "X-Bitecho-Read-Nonce" n
+     "X-Bitecho-Read-Sig" sig-hex}))
+
+(defn verify-http-read-auth
+  "Fail-closed verifier for signed HTTP `/artifact/v1/*` read headers (`X-Bitecho-Read-Sig`).
+   Returns `{:ok? true :reader pubkey :ts-ms parsed-ts :nonce nonce}` or
+   `{:ok? false :error kw :diagnose {...}}`."
+  [{:keys [pubkey sig-hex ts-str nonce method path subnet now-ms max-skew-ms]}]
+  (let [pk (relay/normalize-pubkey-hex pubkey)
+        sig (when (string? sig-hex) (str/lower-case (str/trim sig-hex)))
+        n (when (and (some? nonce) (not (str/blank? (str nonce)))) (str/trim (str nonce)))
+        skew-cap (long (or max-skew-ms http-read-auth-max-skew-ms))
+        parsed-ts (when (and (some? ts-str) (not (str/blank? (str ts-str))))
+                    (try
+                      #?(:clj (Long/parseLong (str/trim (str ts-str)))
+                         :cljs (let [s (str/trim (str ts-str))]
+                                 (when (re-matches #"^-?\d+$" s)
+                                   (js/parseInt s 10))))
+                      (catch #?(:clj Exception :cljs :default) _ nil)))
+        fail (fn [err]
+               {:ok? false
+                :error err
+                :diagnose {:effect :diagnose
+                           :type :diagnose
+                           :reason :http-read-auth-failed
+                           :error err
+                           :path (str (or path ""))
+                           :subnet (str (or subnet ""))}})]
+    (cond
+      (nil? pk)
+      (fail :missing-read-pubkey)
+
+      (or (nil? sig) (str/blank? sig))
+      (fail :missing-read-signature)
+
+      (nil? parsed-ts)
+      (fail :invalid-read-timestamp)
+
+      (or (nil? n) (> (count n) 128))
+      (fail :invalid-read-nonce)
+
+      (> (Math/abs (- (long now-ms) (long parsed-ts))) skew-cap)
+      (fail :read-timestamp-skew-exceeded)
+
+      :else
+      (let [payload (http-read-auth-signing-payload method path subnet parsed-ts n)
+            valid? (try
+                     (let [sig-bytes (basalt/hex->bytes sig)]
+                       (true? (crypto/verify-canonical pk payload sig-bytes)))
+                     (catch #?(:clj Exception :cljs :default) _ false))]
+        (if valid?
+          {:ok? true :reader pk :ts-ms parsed-ts :nonce n}
+          (fail :invalid-read-signature))))))
+
+(defn evaluate-artifact-read-acl
+  "Pure Sans-IO BIP A Wave 2 (U5) read-ACL evaluator for `/artifact/v1/{list,pointer,blob}`.
+   - Public web artifact paths (`web/app/*`, `config/*`, `web/SKILL.md`, `dist/*`, `docs/*`,
+     `incidents/*`, `devnet/*`, `anchor/*` on `bitecho.org/infra`) and CIDs in `public-blob-cids`
+     are admitted without authentication.
+   - Public subnets (`:read-policy :public` and not `config/private-by-default-subnet?`) are admitted.
+   - Private subnets (`bitecho.org/dev`, `bitecho.org/team`, `bitecho.org/ops`, `bitecho.org/observability`,
+     `chat/*`, or any subnet with `:read-policy :allowlist`/`:dac`) require verified `read-auth-ok?`
+     AND `relay/check-subnet-read-admission` admission; otherwise returns uniform `403`
+     `:subnet-read-denied` BEFORE pointer/blob lookup (zero existence oracle).
+   - When `:enforce-read-acl?` is explicitly `false`, logs shadow `:diagnose` and admits (for Wave 2a
+     compat/rollback only; defaults to `true` fail-closed)."
+  [{:keys [subnet-id artifact-path cid subnet-policies reader-pubkey read-auth-ok? read-auth-error
+           public-blob-cids dac current-epoch revoked-dac-ids enforce-read-acl?]}]
+  (let [norm-cid (normalize-cid cid)
+        pub-cids (when (seq public-blob-cids)
+                   (into #{} (keep normalize-cid) public-blob-cids))
+        enforce? (if (nil? enforce-read-acl?) true (boolean enforce-read-acl?))]
+    (cond
+      (public-web-artifact-path? subnet-id artifact-path)
+      {:admitted? true :policy :public-web}
+
+      (and norm-cid pub-cids (contains? pub-cids norm-cid))
+      {:admitted? true :policy :public-blob-cid}
+
+      :else
+      (let [relay-st {:subnet-policies (or subnet-policies {})
+                      :current-epoch (long (or current-epoch 0))
+                      :revoked-dac-ids (or revoked-dac-ids #{})}
+            ;; Probe public-vs-private first (with nil reader): if :public, no auth needed.
+            pub-probe (relay/check-subnet-read-admission relay-st subnet-id nil nil current-epoch)]
+        (if (:admitted? pub-probe)
+          {:admitted? true :policy (:policy pub-probe)}
+          (let [adm (when (true? read-auth-ok?)
+                      (relay/check-subnet-read-admission relay-st subnet-id reader-pubkey dac current-epoch))]
+            (if (:admitted? adm)
+              {:admitted? true :policy (:policy adm) :reader reader-pubkey}
+              (let [diag {:effect :diagnose
+                          :type :diagnose
+                          :reason :subnet-read-denied
+                          :subnet (str (or subnet-id ""))
+                          :path (str (or artifact-path ""))
+                          :cid norm-cid
+                          :reader reader-pubkey
+                          :auth-error read-auth-error}]
+                (if enforce?
+                  {:admitted? false
+                   :status 403
+                   :error :subnet-read-denied
+                   :diagnose diag}
+                  {:admitted? true
+                   :shadow-denied? true
+                   :policy :shadow-compat
+                   :diagnose (assoc diag :shadow? true)})))))))))
+
+(defn evaluate-blob-read-acl
+  "Pure Sans-IO BIP A Wave 2 (U5 / H1 fix) read-ACL evaluator for `GET/HEAD /artifact/v1/blob/<cid>`.
+   Closes BOTH global CAS bypasses:
+   1. Query-param `?subnet=` spoofing: never trusts caller-supplied `?subnet=` to downgrade a CID
+      pointed to by a private subnet; inspects actual `matching-ptrs` (`[{:subnet s :path p} ...]`).
+   2. Unpointed blobs: when `matching-ptrs` is empty and `cid` is NOT in `public-blob-cids`,
+      fails closed against `default-subnet` (never short-circuits to `:public-web`)."
+  [{:keys [cid matching-ptrs requested-subnet default-subnet subnet-policies
+           reader-pubkey read-auth-ok? read-auth-error public-blob-cids
+           dac current-epoch revoked-dac-ids enforce-read-acl?]}]
+  (let [norm-cid (normalize-cid cid)
+        pub-cids (when (seq public-blob-cids)
+                   (into #{} (keep normalize-cid) public-blob-cids))
+        enforce? (if (nil? enforce-read-acl?) true (boolean enforce-read-acl?))
+        ptrs (vec (or matching-ptrs []))
+        public-ptr? (boolean (some #(public-web-artifact-path? (:subnet %) (:path %)) ptrs))
+        relay-st {:subnet-policies (or subnet-policies {})
+                  :current-epoch (long (or current-epoch 0))
+                  :revoked-dac-ids (or revoked-dac-ids #{})}
+        public-subnet-ptr? (boolean
+                            (some (fn [{:keys [subnet]}]
+                                    (and (string? subnet)
+                                         (not (str/blank? subnet))
+                                         (:admitted? (relay/check-subnet-read-admission
+                                                      relay-st subnet nil nil current-epoch))))
+                                  ptrs))
+        norm-req-sub (when (and (string? requested-subnet) (not (str/blank? requested-subnet)))
+                       (str/lower-case (str/trim requested-subnet)))
+        candidate-subnets (if (seq ptrs)
+                            (let [ptr-subs (into #{}
+                                                 (keep (fn [{:keys [subnet]}]
+                                                         (when (and (string? subnet) (not (str/blank? subnet)))
+                                                           (str/lower-case (str/trim subnet)))))
+                                                 ptrs)]
+                              (if norm-req-sub
+                                (if (contains? ptr-subs norm-req-sub)
+                                  #{norm-req-sub}
+                                  #{})
+                                ptr-subs))
+                            (let [dsub (or (when (and (string? default-subnet) (not (str/blank? default-subnet)))
+                                             (str/lower-case (str/trim default-subnet)))
+                                           "bitecho.org/infra")]
+                              #{dsub}))]
+    (cond
+      (and norm-cid pub-cids (contains? pub-cids norm-cid))
+      {:admitted? true :policy :public-blob-cid}
+
+      public-ptr?
+      {:admitted? true :policy :public-web}
+
+      public-subnet-ptr?
+      {:admitted? true :policy :public}
+
+      :else
+      (let [admitted-sub (when (true? read-auth-ok?)
+                           (some (fn [sub]
+                                   (when (:admitted? (relay/check-subnet-read-admission
+                                                      relay-st sub reader-pubkey dac current-epoch))
+                                     sub))
+                                 candidate-subnets))]
+        (if admitted-sub
+          {:admitted? true :policy :allowlist :subnet admitted-sub :reader reader-pubkey}
+          (let [diag {:effect :diagnose
+                      :type :diagnose
+                      :reason :subnet-read-denied
+                      :cid norm-cid
+                      :requested-subnet norm-req-sub
+                      :candidate-subnets (vec (sort candidate-subnets))
+                      :unpointed? (empty? ptrs)
+                      :reader reader-pubkey
+                      :auth-error read-auth-error}]
+            (if enforce?
+              {:admitted? false
+               :status 403
+               :error :subnet-read-denied
+               :diagnose diag}
+              {:admitted? true
+               :shadow-denied? true
+               :policy :shadow-compat
+               :diagnose (assoc diag :shadow? true)})))))))
 
 (defn compute-retry-after-delay-ms
   "Pure Retry-After delay calculator for HTTP 429/503 chunk upload backoff.

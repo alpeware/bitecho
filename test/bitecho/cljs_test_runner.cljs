@@ -3,6 +3,7 @@
   (:require [bitecho.anchor-webauthn-test]
             [bitecho.basalt.core-test]
             [bitecho.bip-a-wave1b-relay-hardening-test]
+            [bitecho.bip-a-wave2-read-isolation-red-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr1-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr3-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr3b-test]
@@ -246,6 +247,7 @@
              'bitecho.d90-browser-directory-http-parity-test
              'bitecho.d91-bip-a-wave1a-directory-and-speak-gating-test
              'bitecho.d92-bip-b-phase0-subnet-broadcast-encryption-test
+             'bitecho.bip-a-wave2-read-isolation-red-test
              'bitecho.dave-pilot-mcp-ux-and-redaction-test
              'bitecho.browser-bundle-sci-split-test
              'bitecho.http-compression-test

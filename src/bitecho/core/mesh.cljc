@@ -2143,12 +2143,76 @@
   [k]
   (boolean (and (keyword? k) (str/starts-with? (name k) "colocated-bridge-"))))
 
+(defn extract-gossip-subnet-id
+  "Purely extracts the target `:subnet-id` from a frozen or thawed gossip event, envelope, or message.
+   Handles nested `:message` / `:payload` maps (including Fressian-encoded `:p2p-broadcast` payloads).
+   Returns trimmed non-blank subnet string or nil."
+  [evt-or-bytes]
+  (let [thawed (cond
+                 (bytes? evt-or-bytes) (try (fressian/decode-wire evt-or-bytes)
+                                            (catch #?(:clj Exception :cljs :default) _ nil))
+                 (map? evt-or-bytes) evt-or-bytes
+                 :else nil)
+        msg (cond
+              (map? (:message thawed)) (:message thawed)
+              (and (map? (:event thawed)) (map? (:message (:event thawed)))) (:message (:event thawed))
+              (map? thawed) thawed
+              :else nil)
+        raw-payload (:payload msg)
+        inner-payload (cond
+                        (map? raw-payload) raw-payload
+                        (bytes? raw-payload) (try (fressian/decode-wire raw-payload)
+                                                  (catch #?(:clj Exception :cljs :default) _ nil))
+                        :else nil)
+        sub (or (:subnet-id thawed) (:subnet_id thawed) (get thawed "subnet_id")
+                (:subnet-id msg) (:subnet_id msg) (get msg "subnet_id")
+                (:subnet-id inner-payload) (:subnet_id inner-payload) (get inner-payload "subnet_id"))]
+    (when (and (string? sub) (not (str/blank? sub)))
+      (str/trim sub))))
+
+(defn agent-conn-admitted-for-broadcast?
+  "Pure BIP A Wave 2 (U3) DataChannel admission predicate for subnet-scoped broadcasts.
+   Enforces:
+   1. Explicit `:subscribed-subnets` filtering when the peer connection has announced subscriptions
+      (peer must include normalized `subnet-id` or `\"*\"`).
+   2. `:read-policy` admission via `relay/check-subnet-read-admission` (cold-boot fail-closed
+      for `config/private-by-default-subnet?`). Anonymous connections are never admitted on private subnets.
+   Returns `{:admitted? true}` or `{:admitted? false :reason :not-subscribed | :subnet-read-denied}`."
+  ([pk conn subnet-id]
+   (agent-conn-admitted-for-broadcast? pk conn subnet-id nil))
+  ([pk conn subnet-id {:keys [subnet-policies current-epoch revoked-dac-ids]}]
+   (if-not (and (string? subnet-id) (not (str/blank? subnet-id)))
+     {:admitted? true}
+     (let [norm-sub (str/lower-case (str/trim subnet-id))
+           announced-subs (:subscribed-subnets conn)
+           sub-ok? (if (coll? announced-subs)
+                     (let [norm-set (into #{}
+                                          (keep (fn [s]
+                                                  (when (and (some? s) (not (str/blank? (str s))))
+                                                    (str/lower-case (str/trim (str s))))))
+                                          announced-subs)]
+                       (or (contains? norm-set norm-sub)
+                           (contains? norm-set "*")))
+                     true)]
+       (if-not sub-ok?
+         {:admitted? false :reason :not-subscribed :subnet norm-sub}
+         (let [relay-st {:subnet-policies (or subnet-policies {})
+                         :current-epoch (long (or current-epoch 0))
+                         :revoked-dac-ids (or revoked-dac-ids #{})}
+               reader-pk (when-not (anon-conn-key? pk) pk)
+               adm (relay/check-subnet-read-admission relay-st norm-sub reader-pk (:dac conn) current-epoch)]
+           (if (:admitted? adm)
+             {:admitted? true}
+             {:admitted? false :reason :subnet-read-denied :subnet norm-sub})))))))
+
 (defn plan-relay-agent-forward
   "Pure planner selecting authenticated WebRTC/agent targets and wire payload for a
    relay `:forward-to-agents` effect (supporting both broadcasts and unicast DMs).
-   Deduplicates against `:sent-msg-ids` and respects `:skip-bridge?` and `exclude-sender`."
+   Deduplicates against `:sent-msg-ids`, respects `:skip-bridge?` and `exclude-sender`,
+   and enforces BIP A Wave 2 (U3) `:subscribed-subnets` + `:read-policy` read isolation."
   ([agent-conns-map eff] (plan-relay-agent-forward agent-conns-map eff nil))
-  ([agent-conns-map eff {:keys [skip-bridge? include-anon?] :or {skip-bridge? true include-anon? false}}]
+  ([agent-conns-map eff {:keys [skip-bridge? include-anon? subnet-policies current-epoch revoked-dac-ids]
+                         :or {skip-bridge? true include-anon? false}}]
    (let [conns (or agent-conns-map {})]
      (if (:broadcast? eff)
        (let [wire-bytes (or (when-let [wb (:wire-bytes eff)] (ensure-fressian-wire-bytes wb))
@@ -2156,25 +2220,41 @@
              msg-id (when wire-bytes (or (extract-gossip-msg-id wire-bytes) (:envelope-id eff)))
              env-id (:envelope-id eff)
              exclude-sender (:sender eff)
-             targets (if-not wire-bytes
-                       []
-                       (into []
-                             (keep (fn [[pk conn]]
-                                     (when (and (not= pk exclude-sender)
-                                                (or include-anon? (not (anon-conn-key? pk)))
-                                                (or (not skip-bridge?) (not (bridge-agent-conn-key? pk)))
-                                                (or (some? (conn-channel-id conn))
-                                                    (some? (:on-message conn)))
-                                                (let [sent-ids (conn-sent-msg-ids conn)]
-                                                  (not (or (and msg-id (contains? sent-ids msg-id))
-                                                           (and env-id (contains? sent-ids env-id))))))
-                                       pk)))
-                             conns))]
+             subnet-id (or (:subnet-id eff)
+                           (:subnet_id eff)
+                           (when wire-bytes (extract-gossip-subnet-id wire-bytes))
+                           (when (:envelope eff) (extract-gossip-subnet-id (:envelope eff))))
+             acl-opts {:subnet-policies subnet-policies
+                       :current-epoch current-epoch
+                       :revoked-dac-ids revoked-dac-ids}
+             {:keys [targets denied]}
+             (if-not wire-bytes
+               {:targets [] :denied []}
+               (reduce (fn [acc [pk conn]]
+                         (if (and (not= pk exclude-sender)
+                                  (or include-anon? (not (anon-conn-key? pk)))
+                                  (or (not skip-bridge?) (not (bridge-agent-conn-key? pk)))
+                                  (or (some? (conn-channel-id conn))
+                                      (some? (:on-message conn)))
+                                  (let [sent-ids (conn-sent-msg-ids conn)]
+                                    (not (or (and msg-id (contains? sent-ids msg-id))
+                                             (and env-id (contains? sent-ids env-id))))))
+                           (let [adm (agent-conn-admitted-for-broadcast? pk conn subnet-id acl-opts)]
+                             (if (:admitted? adm)
+                               (update acc :targets conj pk)
+                               (update acc :denied conj {:pubkey pk
+                                                         :reason (:reason adm)
+                                                         :subnet (:subnet adm)})))
+                           acc))
+                       {:targets [] :denied []}
+                       conns))]
          {:mode :broadcast
           :wire-bytes wire-bytes
           :msg-id msg-id
           :envelope-id env-id
-          :targets targets})
+          :subnet-id subnet-id
+          :targets targets
+          :denied-read-targets denied})
        (let [recip (:recipient eff)
              wire-bytes (or (when-let [wb (:wire-bytes eff)] (ensure-fressian-wire-bytes wb))
                             (ensure-fressian-wire-bytes (:envelope eff)))
