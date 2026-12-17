@@ -334,7 +334,9 @@
                                 (fressian/utf8->bytes sig-str)
                                 (basalt/hex->bytes (:signature inner)))
          ;; Relay dedup across P2P + mesh legs with identical wire bytes
-         r0 (relay/init-relay-state {:relay-id "ns1"})
+         r0 (relay/init-relay-state {:relay-id "ns1"
+                                     :subnet-policies {"bitecho.org/dev" {:speak-policy :allowlist
+                                                                          :allowlist #{(:pubkey-hex alice-id)}}}})
          sub1 (relay/reduce-relay r0 {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001000})
          sub2 (relay/reduce-relay (:state sub1) {:type :relay-submit :wire-bytes wire-bytes :now-ms 1795000001100})
          ;; Bob receives broadcast in :broadcast-inbox and emits broadcast_seq
@@ -368,7 +370,9 @@
           env-cafe (first (:net-envelopes prep-cafe))
           _ (is (= "*" (:subnet-id env-dev)))
           _ (is (= "*" (:subnet-id env-cafe)))
-          r0 (relay/init-relay-state {:relay-id "ns1"})
+          r0 (relay/init-relay-state {:relay-id "ns1"
+                                      :subnet-policies {"bitecho.org/dev" {:speak-policy :allowlist
+                                                                           :allowlist #{(:pubkey-hex alice-id)}}}})
           r1 (:state (relay/reduce-relay r0 {:type :relay-submit :wire-bytes (fressian/encode-wire env-dev) :now-ms 1795000002000}))
           r2 (:state (relay/reduce-relay r1 {:type :relay-submit :wire-bytes (fressian/encode-wire env-cafe) :now-ms 1795000003000}))
           poll-dev (relay/reduce-relay r2 (make-relay-poll-event bob-id {:subnets ["bitecho.org/dev"] :now-ms 1795000004000}))
@@ -487,7 +491,10 @@
   (prop/for-all
    [extra-count (gen/choose 1 12)]
    (let [{:keys [alice-state alice-id bob-id]} (make-open-session-state "bip020-relay-gap")
-         r0 (relay/init-relay-state {:relay-id "ns2" :max-broadcast-size 4})
+         r0 (relay/init-relay-state {:relay-id "ns2"
+                                     :max-broadcast-size 4
+                                     :subnet-policies {"bitecho.org/dev" {:speak-policy :allowlist
+                                                                          :allowlist #{(:pubkey-hex alice-id)}}}})
          total (+ 4 extra-count)
          [_ r-final]
          (reduce

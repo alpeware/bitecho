@@ -1276,6 +1276,115 @@
                true))))))
     (catch #?(:clj Exception :cljs :default) _ false)))
 
+(defn- principal-matches-pubkey?
+  "Returns true if `principal-id` (v0 hex or v1 `echp1...`) matches Ed25519 `pubkey-hex`."
+  [principal-id pubkey-hex]
+  (let [norm-pk (normalize-pubkey-hex pubkey-hex)
+        pid-str (when (string? principal-id) (str/lower-case (str/trim principal-id)))]
+    (boolean
+     (and norm-pk pid-str
+          (or (= pid-str norm-pk)
+              (let [ed-pid (principal/derive-principal-id :ed25519 norm-pk)]
+                (and (:ok? ed-pid)
+                     (= pid-str (str/lower-case (:principal-id ed-pid))))))))))
+
+(defn validate-directory-register-request
+  "Pure Sans-IO BIP A Wave 1a (U1) validator for directory registration/renewal requests.
+   Enforces fail-closed:
+   1. Valid cryptographic PoP (`verify-directory-pop`) -> 400 `:invalid-directory-pop`.
+   2. Strict PoP <-> URL domain and nickname/path binding (case-normalized) -> 400 `:directory-pop-path-mismatch`.
+   3. Reserved Circle/system directory names require allowlisted pubkey -> 403 `:directory-name-reserved`.
+   4. Sticky owner lock (persists past descriptor expiry): existing name owned by another pubkey
+      is rejected with 403 `:directory-owner-mismatch` unless authorized by either:
+      - a valid §2.4 `rotation-record` (`principal/verify-rotation-record`) binding `existing -> pop-pub`, or
+      - a PoP-embedded `prev-pubkey` + `rotation-signature` matching `existing-pubkey`.
+   Every rejection includes a counted `:diagnose` map (Rule 5)."
+  [{:keys [net-uri dir-path pop existing-descriptor rotation-record allowlist reserved-names current-epoch]}]
+  (if-not (and (map? pop) (verify-directory-pop pop))
+    {:ok? false
+     :status 400
+     :error :invalid-directory-pop
+     :diagnose {:effect :diagnose
+                :reason :invalid-directory-pop
+                :path dir-path}}
+    (let [pop-m (normalize-wire-map pop)
+          pop-domain (str/lower-case (str/trim (str (:domain pop-m))))
+          pop-nick (normalize-directory-path (:nickname pop-m))
+          pop-pub (normalize-pubkey-hex (:pubkey pop-m))
+          req-domain (when (and (string? net-uri) (not (str/blank? net-uri)))
+                       (str/lower-case (str/trim net-uri)))
+          req-nick (when (and (string? dir-path) (valid-directory-path? dir-path))
+                     (normalize-directory-path dir-path))
+          eff-reserved (if (some? reserved-names)
+                         (into #{} (keep (fn [s]
+                                           (when (and (string? s) (not (str/blank? s)))
+                                             (str/lower-case (str/trim s)))))
+                               reserved-names)
+                         config/default-reserved-directory-names)
+          eff-allowlist (into #{} (keep normalize-pubkey-hex)
+                              (if (some? allowlist)
+                                allowlist
+                                (vals config/default-circle-member-pubkeys)))
+          first-seg (when req-nick (first (str/split req-nick #"/")))
+          existing-m (when (map? existing-descriptor) (normalize-wire-map existing-descriptor))
+          existing-pub (when existing-m
+                         (normalize-pubkey-hex (or (:pubkey existing-m) (:agent-pubkey existing-m))))
+          pop-prev-pub (when-let [p (:prev-pubkey pop-m)] (normalize-pubkey-hex p))
+          pop-rot-authorized? (and existing-pub
+                                   (= pop-prev-pub existing-pub)
+                                   (string? (:rotation-signature pop-m))
+                                   (not (str/blank? (:rotation-signature pop-m))))
+          rot-rec-authorized? (when (and existing-pub (map? rotation-record))
+                                (let [vr (principal/verify-rotation-record rotation-record)]
+                                  (and (:ok? vr)
+                                       (principal-matches-pubkey? (:prev-principal-id vr) existing-pub)
+                                       (principal-matches-pubkey? (:new-principal-id vr) pop-pub))))]
+      (cond
+        (or (nil? req-nick)
+            (not= pop-nick req-nick)
+            (and req-domain (not= pop-domain req-domain)))
+        {:ok? false
+         :status 400
+         :error :directory-pop-path-mismatch
+         :diagnose {:effect :diagnose
+                    :reason :directory-pop-path-mismatch
+                    :expected-path req-nick
+                    :pop-path pop-nick
+                    :expected-domain req-domain
+                    :pop-domain pop-domain}}
+
+        (and (or (contains? eff-reserved req-nick)
+                 (contains? eff-reserved first-seg))
+             (not (contains? eff-allowlist pop-pub)))
+        {:ok? false
+         :status 403
+         :error :directory-name-reserved
+         :diagnose {:effect :diagnose
+                    :reason :directory-name-reserved
+                    :path req-nick
+                    :pubkey pop-pub}}
+
+        (and existing-pub
+             (not= existing-pub pop-pub)
+             (not pop-rot-authorized?)
+             (not rot-rec-authorized?))
+        {:ok? false
+         :status 403
+         :error :directory-owner-mismatch
+         :diagnose {:effect :diagnose
+                    :reason :directory-owner-mismatch
+                    :path req-nick
+                    :existing-pubkey existing-pub
+                    :requester-pubkey pop-pub}}
+
+        :else
+        {:ok? true
+         :status 200
+         :domain pop-domain
+         :nickname pop-nick
+         :pubkey pop-pub
+         :current-epoch current-epoch}))))
+
 (defn sign-directory-descriptor
   "Signs a directory attestation descriptor under a directory authority key after verifying PoP.
    Agent self-signature proves continuity only; directory signature attests the entry."

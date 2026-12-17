@@ -3050,7 +3050,10 @@
                                           :rpc_res_hex (:rpc-res-hex rpc-out)}
                                    (:error rpc-res) (assoc :error (name (:error rpc-res)))))))
                  (let [now-ms (.now js/Date)
-                       r (reduce-relay-atom! relay-atom {:type :relay-submit :envelope env :now-ms now-ms})]
+                       r (reduce-relay-atom! relay-atom {:type :relay-submit
+                                                         :envelope env
+                                                         :current-epoch (current-finalized-epoch rt)
+                                                         :now-ms now-ms})]
                    (if (:ok? r)
                      (do
                        (maybe-ingest-artifact-envelope! rt env now-ms)
@@ -3071,7 +3074,10 @@
                                                 (some #(when (= :forward-to-validators (:effect %)) (:recipient %)) (:effects r)))
                                             (boolean (get-in r [:response "broadcast"])))
                        (send-json! res 200 (:response r)))
-                     (let [status (case (:error r) :payload-too-large 413 :invalid-signature 403 400)]
+                     (let [status (case (:error r)
+                                    :payload-too-large 413
+                                    (:invalid-signature :subnet-speak-denied) 403
+                                    400)]
                        (send-json! res status (:response r))))))))))))
 
     (and (contains? #{"GET" "POST"} method) (= clean-path "/relay/v1/poll"))
@@ -3318,90 +3324,128 @@
           (when (.existsSync node-fs acme-file)
             (str/trim (.readFileSync node-fs acme-file "utf8"))))))))
 
+(declare decode-directory-blob)
+
 (defn- handle-directory-endpoint!
   [req res rt clean-path method]
   (let [subpath (subs clean-path (count "/directory/v1/"))
         segs (remove str/blank? (str/split subpath #"/"))
         ;; BIP-024 §2.2 (Blocker 2): Multi-segment /directory/v1/<network-uri>/<path...> routing
-        [net-uri dir-path] (if (>= (count segs) 2)
-                             [(first segs) (str/join "/" (rest segs))]
-                             [(or (:domain (:config rt)) "bitecho.org") (first segs)])
+        [raw-net-uri dir-path] (if (>= (count segs) 2)
+                                 [(first segs) (str/join "/" (rest segs))]
+                                 [(or (:domain (:config rt)) "bitecho.org") (first segs)])
+        net-uri (str/lower-case (str/trim (str raw-net-uri)))
         now-ms (.now js/Date)]
     (cond
       (= method "POST")
-      (if-not (and dir-path (light-core/valid-directory-path? dir-path))
-        (send-json! res 400 {:ok false :error "invalid-directory-path" :path dir-path})
-        (read-req-body-bounded!
-         req 65536
-         (fn [body-buf exceeded?]
-           (if exceeded?
-             (send-json! res 413 {:ok false :error "payload-too-large"})
-             (let [ct (str/lower-case (str (or (get-header req "content-type") "")))
-                   parsed (try
-                            (if (str/includes? ct "fressian")
-                              (fressian/decode-wire (buf->u8 body-buf))
-                              (js->clj (js/JSON.parse (.toString body-buf "utf8"))))
-                            (catch :default _ nil))
-                   pop-map (if (and (map? parsed) (map? (or (get parsed "pop") (:pop parsed))))
-                             (or (get parsed "pop") (:pop parsed))
-                             parsed)]
-               (if-not (and (map? pop-map) (light-core/verify-directory-pop pop-map))
-                 (send-json! res 400 {:ok false :error "invalid-directory-pop"})
-                 (let [ptr-path (str "dir/" net-uri "/" dir-path)
-                       inst @(:subnet-atom rt)
-                       sid (or (get-in inst [:policy :subnet/id]) net-uri)
-                       prev-seq (long (or (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]) 0))
-                       resolved-auth (core-infra/resolve-directory-authority rt)
-                       kp (when-not resolved-auth
-                            (crypto/generate-keypair (str "dir-authority-" sid)))
-                       auth-priv (or (:auth-priv resolved-auth) (:private kp))
-                       auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
-                       cs (light-core/countersign-directory-pop
-                           auth-priv auth-pub pop-map (current-finalized-epoch rt))]
-                   (if-not (:ok? cs)
-                     (send-json! res 400 {:ok false :error "invalid-directory-pop"})
-                     (let [desc-wire (:wire-map cs)
-                           out-u8 (if (str/includes? ct "fressian")
-                                    (fressian/encode-wire (:descriptor cs))
-                                    (fressian/utf8->bytes (js/JSON.stringify (clj->js desc-wire))))
-                           media-type (if (str/includes? ct "fressian") "application/fressian" "application/json")
-                           blob (data/make-blob out-u8 media-type)
-                           pop-tuple ["bitecho-pointer-pop-v1"
-                                      (str/lower-case auth-pub)
-                                      (str sid)
-                                      ptr-path
-                                      (:blob/cid blob)
-                                      (str/lower-case auth-pub)
-                                      ""]
-                           pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
-                           pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
-                           ptr (data/sign-pointer auth-priv
-                                                  {:pointer/subnet sid
-                                                   :pointer/path ptr-path
-                                                   :pointer/authority auth-pub
-                                                   :pointer/seq (inc prev-seq)
-                                                   :pointer/leader-term 1
-                                                   :pointer/target (:blob/cid blob)
-                                                   :pointer/proof {:proof/type :pop
-                                                                   :agent-pubkey auth-pub
-                                                                   :pop-sig pop-sig}
-                                                   :pointer/timestamp now-ms})
-                           blob-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
-                           ptr-res (when (:applied? blob-res)
-                                     (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
-                           pk (or (get pop-map "pubkey") (:pubkey pop-map))]
-                       (if (and (:applied? blob-res) (:applied? ptr-res))
-                         (send-json! res 200 {:ok true
-                                              :network_uri net-uri
-                                              :path dir-path
-                                              :uri (str net-uri "/" dir-path)
-                                              :pubkey pk
-                                              :cid (:blob/cid blob)
-                                              :descriptor desc-wire})
-                         (let [err-kw (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)]
-                           (send-json! res 403 {:ok false
-                                                :error (name err-kw)
-                                                :path dir-path}))))))))))))
+      (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
+            def-action (let [[def-st def-dec _] (defense/evaluate-request
+                                                 @defense-state-atom
+                                                 {:source-id remote-ip
+                                                  :traffic-class :unauthenticated-ingress
+                                                  :authenticated? false
+                                                  :route "/directory/v1"
+                                                  :now-ms now-ms})]
+                         (reset! defense-state-atom def-st)
+                         (:action def-dec))]
+        (cond
+          (contains? #{:ban :drop} def-action)
+          (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
+
+          (not (and dir-path (light-core/valid-directory-path? dir-path)))
+          (send-json! res 400 {:ok false :error "invalid-directory-path" :path dir-path})
+
+          :else
+          (read-req-body-bounded!
+           req 65536
+           (fn [body-buf exceeded?]
+             (if exceeded?
+               (send-json! res 413 {:ok false :error "payload-too-large"})
+               (let [ct (str/lower-case (str (or (get-header req "content-type") "")))
+                     parsed (try
+                              (if (str/includes? ct "fressian")
+                                (fressian/decode-wire (buf->u8 body-buf))
+                                (js->clj (js/JSON.parse (.toString body-buf "utf8"))))
+                              (catch :default _ nil))
+                     pop-map (if (and (map? parsed) (map? (or (get parsed "pop") (:pop parsed))))
+                               (or (get parsed "pop") (:pop parsed))
+                               parsed)
+                     rot-rec (when (map? parsed)
+                               (or (get parsed "rotation_record")
+                                   (get parsed "rotation-record")
+                                   (:rotation-record parsed)))
+                     norm-dir-path (light-core/normalize-directory-path dir-path)
+                     ptr-path (str "dir/" net-uri "/" norm-dir-path)
+                     existing-res (let [r1 (resolve-path-blob! rt ptr-path now-ms)]
+                                    (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" norm-dir-path) now-ms)))
+                     existing-desc (when (:ok? existing-res)
+                                     (decode-directory-blob (:blob existing-res)))
+                     val-res (light-core/validate-directory-register-request
+                              {:net-uri net-uri
+                               :dir-path norm-dir-path
+                               :pop pop-map
+                               :existing-descriptor existing-desc
+                               :rotation-record rot-rec
+                               :current-epoch (current-finalized-epoch rt)})]
+                 (if-not (:ok? val-res)
+                   (send-json! res (or (:status val-res) 400)
+                               {:ok false
+                                :error (name (or (:error val-res) :invalid-directory-pop))
+                                :path norm-dir-path})
+                   (let [inst @(:subnet-atom rt)
+                         sid (or (get-in inst [:policy :subnet/id]) net-uri)
+                         prev-seq (long (or (get-in inst [:data :pointers [sid ptr-path] :pointer/seq]) 0))
+                         resolved-auth (core-infra/resolve-directory-authority rt)
+                         kp (when-not resolved-auth
+                              (crypto/generate-keypair (str "dir-authority-" sid)))
+                         auth-priv (or (:auth-priv resolved-auth) (:private kp))
+                         auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
+                         cs (light-core/countersign-directory-pop
+                             auth-priv auth-pub pop-map (current-finalized-epoch rt))]
+                     (if-not (:ok? cs)
+                       (send-json! res 400 {:ok false :error "invalid-directory-pop"})
+                       (let [desc-wire (:wire-map cs)
+                             out-u8 (if (str/includes? ct "fressian")
+                                      (fressian/encode-wire (:descriptor cs))
+                                      (fressian/utf8->bytes (js/JSON.stringify (clj->js desc-wire))))
+                             media-type (if (str/includes? ct "fressian") "application/fressian" "application/json")
+                             blob (data/make-blob out-u8 media-type)
+                             pop-tuple ["bitecho-pointer-pop-v1"
+                                        (str/lower-case auth-pub)
+                                        (str sid)
+                                        ptr-path
+                                        (:blob/cid blob)
+                                        (str/lower-case auth-pub)
+                                        ""]
+                             pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
+                             pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
+                             ptr (data/sign-pointer auth-priv
+                                                    {:pointer/subnet sid
+                                                     :pointer/path ptr-path
+                                                     :pointer/authority auth-pub
+                                                     :pointer/seq (inc prev-seq)
+                                                     :pointer/leader-term 1
+                                                     :pointer/target (:blob/cid blob)
+                                                     :pointer/proof {:proof/type :pop
+                                                                     :agent-pubkey auth-pub
+                                                                     :pop-sig pop-sig}
+                                                     :pointer/timestamp now-ms})
+                             blob-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
+                             ptr-res (when (:applied? blob-res)
+                                       (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))
+                             pk (or (get pop-map "pubkey") (:pubkey pop-map))]
+                         (if (and (:applied? blob-res) (:applied? ptr-res))
+                           (send-json! res 200 {:ok true
+                                                :network_uri net-uri
+                                                :path norm-dir-path
+                                                :uri (str net-uri "/" norm-dir-path)
+                                                :pubkey pk
+                                                :cid (:blob/cid blob)
+                                                :descriptor desc-wire})
+                           (let [err-kw (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)]
+                             (send-json! res 403 {:ok false
+                                                  :error (name err-kw)
+                                                  :path norm-dir-path})))))))))))))
 
       (contains? #{"GET" "HEAD"} method)
       (let [r (when dir-path
@@ -3700,60 +3744,80 @@
             {:ok? false :error :not-found})))
 
       :directory-register
-      (fn [{:keys [pop domain]}]
-        (if-not (and (map? pop) (light-core/verify-directory-pop pop))
-          {:ok? false :error :invalid-directory-pop}
-          (let [net-uri (or domain (:domain pop) (get pop "domain") (:domain (:config rt)) "bitecho.org")
-                dir-path (or (:nickname pop) (get pop "nickname"))
-                ptr-path (str "dir/" net-uri "/" dir-path)
-                prev-seq (long (or (get-in inst [:data :pointers [sid-default ptr-path] :pointer/seq]) 0))
-                resolved-auth (core-infra/resolve-directory-authority rt)
-                kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid-default)))
-                auth-priv (or (:auth-priv resolved-auth) (:private kp))
-                auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
-                cs (light-core/countersign-directory-pop auth-priv auth-pub pop (current-finalized-epoch rt))]
-            (if-not (:ok? cs)
-              {:ok? false :error :invalid-directory-pop}
-              (let [desc-wire (:descriptor cs)
-                    blob (data/make-blob (fressian/encode-wire desc-wire) "application/fressian")
-                    pop-tuple ["bitecho-pointer-pop-v1"
-                               (str/lower-case auth-pub)
-                               (str sid-default)
-                               ptr-path
-                               (:blob/cid blob)
-                               (str/lower-case auth-pub)
-                               ""]
-                    pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
-                    pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
-                    ptr (data/sign-pointer auth-priv
-                                           {:pointer/subnet sid-default
-                                            :pointer/path ptr-path
-                                            :pointer/authority auth-pub
-                                            :pointer/seq (inc prev-seq)
-                                            :pointer/leader-term 1
-                                            :pointer/target (:blob/cid blob)
-                                            :pointer/proof {:proof/type :pop
-                                                            :agent-pubkey auth-pub
-                                                            :pop-sig pop-sig}
-                                            :pointer/timestamp now-ms})
-                    blob-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
-                    ptr-res (when (:applied? blob-res)
-                              (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))]
-                (if (and (:applied? blob-res) (:applied? ptr-res))
-                  {:ok? true
-                   :data {:persisted true
-                          :uri (str net-uri "/" dir-path)
-                          :path ptr-path
-                          :cid (:blob/cid blob)
-                          :nickname dir-path}}
-                  {:ok? false
-                   :error (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)}))))))
+      (fn [{:keys [pop domain rotation-record]}]
+        (let [net-uri (str/lower-case (str/trim (str (or domain
+                                                         (when (map? pop) (or (:domain pop) (get pop "domain")))
+                                                         (:domain (:config rt))
+                                                         "bitecho.org"))))
+              raw-dir-path (when (map? pop) (or (:nickname pop) (get pop "nickname")))
+              norm-dir-path (when (and (string? raw-dir-path) (light-core/valid-directory-path? raw-dir-path))
+                              (light-core/normalize-directory-path raw-dir-path))
+              ptr-path (when norm-dir-path (str "dir/" net-uri "/" norm-dir-path))
+              existing-res (when ptr-path
+                             (let [r1 (resolve-path-blob! rt ptr-path now-ms)]
+                               (if (:ok? r1) r1 (resolve-path-blob! rt (str "dir/" norm-dir-path) now-ms))))
+              existing-desc (when (:ok? existing-res)
+                              (decode-directory-blob (:blob existing-res)))
+              val-res (light-core/validate-directory-register-request
+                       {:net-uri net-uri
+                        :dir-path norm-dir-path
+                        :pop pop
+                        :existing-descriptor existing-desc
+                        :rotation-record rotation-record
+                        :current-epoch (current-finalized-epoch rt)})]
+          (if-not (:ok? val-res)
+            {:ok? false :error (or (:error val-res) :invalid-directory-pop)}
+            (let [prev-seq (long (or (get-in inst [:data :pointers [sid-default ptr-path] :pointer/seq]) 0))
+                  resolved-auth (core-infra/resolve-directory-authority rt)
+                  kp (when-not resolved-auth (crypto/generate-keypair (str "dir-authority-" sid-default)))
+                  auth-priv (or (:auth-priv resolved-auth) (:private kp))
+                  auth-pub (or (:auth-pub resolved-auth) (basalt/bytes->hex (:public kp)))
+                  cs (light-core/countersign-directory-pop auth-priv auth-pub pop (current-finalized-epoch rt))]
+              (if-not (:ok? cs)
+                {:ok? false :error :invalid-directory-pop}
+                (let [desc-wire (:descriptor cs)
+                      blob (data/make-blob (fressian/encode-wire desc-wire) "application/fressian")
+                      pop-tuple ["bitecho-pointer-pop-v1"
+                                 (str/lower-case auth-pub)
+                                 (str sid-default)
+                                 ptr-path
+                                 (:blob/cid blob)
+                                 (str/lower-case auth-pub)
+                                 ""]
+                      pop-sig-raw (crypto/sign-canonical auth-priv pop-tuple)
+                      pop-sig (if (string? pop-sig-raw) pop-sig-raw (basalt/bytes->hex pop-sig-raw))
+                      ptr (data/sign-pointer auth-priv
+                                             {:pointer/subnet sid-default
+                                              :pointer/path ptr-path
+                                              :pointer/authority auth-pub
+                                              :pointer/seq (inc prev-seq)
+                                              :pointer/leader-term 1
+                                              :pointer/target (:blob/cid blob)
+                                              :pointer/proof {:proof/type :pop
+                                                              :agent-pubkey auth-pub
+                                                              :pop-sig pop-sig}
+                                              :pointer/timestamp now-ms})
+                      blob-res (submit-subnet-event! rt {:type :put-blob :blob blob :sender auth-pub :now-ms now-ms})
+                      ptr-res (when (:applied? blob-res)
+                                (submit-subnet-event! rt {:type :publish-pointer :pointer ptr :sender auth-pub :now-ms now-ms}))]
+                  (if (and (:applied? blob-res) (:applied? ptr-res))
+                    {:ok? true
+                     :data {:persisted true
+                            :uri (str net-uri "/" norm-dir-path)
+                            :path ptr-path
+                            :cid (:blob/cid blob)
+                            :nickname norm-dir-path}}
+                    {:ok? false
+                     :error (or (:error ptr-res) (:error blob-res) :directory-publish-rejected)})))))))
 
       :relay-send
       (fn [{:keys [envelope]}]
         (if-not (and relay-atom (map? envelope))
           {:ok? false :error :relay-unavailable}
-          (let [r (reduce-relay-atom! relay-atom {:type :relay-submit :envelope envelope :now-ms now-ms})]
+          (let [r (reduce-relay-atom! relay-atom {:type :relay-submit
+                                                  :envelope envelope
+                                                  :current-epoch (current-finalized-epoch rt)
+                                                  :now-ms now-ms})]
             (if (:ok? r)
               {:ok? true :data {:seq (:seq r) :accepted true}}
               {:ok? false :error (or (:error r) :relay-submit-rejected)}))))

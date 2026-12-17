@@ -127,6 +127,7 @@
             [bitecho.d89-browser-yubikey-mldsa65-upgrade-test]
             [bitecho.d89-prism-dx-cli-followups-test]
             [bitecho.d90-browser-directory-http-parity-test]
+            [bitecho.d91-bip-a-wave1a-directory-and-speak-gating-test]
             [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.e2e.d29-remediation-scenario-test]
             [bitecho.economy.account-fuzz-test]

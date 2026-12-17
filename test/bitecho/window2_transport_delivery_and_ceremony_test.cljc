@@ -90,7 +90,9 @@
    (let [alice (make-test-identity (str "w2-alice-" trial))
          bob (make-test-identity (str "w2-bob-" trial))
          bob-pk (:pubkey-hex bob)
-         st0 (relay/init-relay-state {:min-signaling-burn 100})
+         st0 (relay/init-relay-state {:min-signaling-burn 100
+                                      :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
+                                                                                  :allowlist #{(:pubkey-hex alice)}}}})
          env (case mode
                :zero-burn-broadcast (make-broadcast-env alice "chat/simon-nexus-axiom" 0 (str "msg-" trial))
                :paid-broadcast (make-broadcast-env alice "global" 100 (str "paid-" trial))
@@ -121,7 +123,9 @@
          alice-pk (:pubkey-hex alice)
          bob-pk (:pubkey-hex bob)
          carol-pk (:pubkey-hex carol)
-         st0 (relay/init-relay-state {:min-signaling-burn 100})
+         st0 (relay/init-relay-state {:min-signaling-burn 100
+                                      :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
+                                                                                  :allowlist #{(:pubkey-hex alice)}}}})
          env (if bcast?
                (make-broadcast-env alice "chat/simon-nexus-axiom" 0 (str "team-" trial))
                (make-dm-env alice bob-pk :sealed-message (str "sess-p-" trial) (str "secret-" trial)))
@@ -154,7 +158,9 @@
 (deftest test-from-validator-suppresses-forward-to-agents-loop
   (testing "Envelopes marked :from-validator? true do not re-emit :forward-to-agents"
     (let [alice (make-test-identity "w2-loop-alice")
-          st0 (relay/init-relay-state {:min-signaling-burn 100})
+          st0 (relay/init-relay-state {:min-signaling-burn 100
+                                       :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
+                                                                                   :allowlist #{(:pubkey-hex alice)}}}})
           env (make-broadcast-env alice "chat/simon-nexus-axiom" 0 "no-loop")
           res (relay/reduce-relay st0 {:type :relay-submit
                                        :envelope env
@@ -170,7 +176,9 @@
        (let [alice (make-test-identity "w2-jvm-alice")
              simon (make-test-identity "w2-jvm-simon")
              simon-pk (:pubkey-hex simon)
-             st0 (relay/init-relay-state {:min-signaling-burn 100})
+             st0 (relay/init-relay-state {:min-signaling-burn 100
+                                          :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
+                                                                                      :allowlist #{(:pubkey-hex alice)}}}})
              bcast-env (make-broadcast-env alice "chat/simon-nexus-axiom" 0 "Hello #chat/simon-nexus-axiom")
              dm-env (make-dm-env alice simon-pk :sealed-message "sess-simon-w2" "Direct DM to Simon")
              b-res (relay/reduce-relay st0 {:type :relay-submit :envelope bcast-env :now-ms 1797000002000})

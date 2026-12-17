@@ -11,6 +11,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.config :as config]
+            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.sieve.core :as sieve]
@@ -152,6 +153,9 @@
     :ttl-ms (long (or (:ttl-ms opts) 86400000))
     :min-signaling-burn (long (or (:min-signaling-burn opts) 100))
     :zero-burn-subnets (:zero-burn-subnets opts)
+    :subnet-policies (or (:subnet-policies opts) {})
+    :current-epoch (long (or (:current-epoch opts) 0))
+    :revoked-dac-ids (into #{} (or (:revoked-dac-ids opts) []))
     :max-skew-ms (long (or (:max-skew-ms opts) 300000))
     :max-nonces (long (or (:max-nonces opts) 2048))
     :inboxes {}
@@ -173,11 +177,66 @@
                   :malformed 0
                   :invalid-sig 0
                   :insufficient-burn 0
+                  :subnet-speak-denied 0
                   :auth-failed 0
                   :skew-exceeded 0
                   :replay-rejected 0
                   :rate-limited 0
                   :evicted 0}}))
+
+(defn check-subnet-speak-admission
+  "Pure Sans-IO BIP A Wave 1a (U4) server-side `:speak-policy` admission check for `:p2p-broadcast`.
+   - Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id`.
+   - On cold boot (no explicit policy entry), `config/private-by-default-subnet?` subnets
+     (`chat/*` and `bitecho.org/{team,dev,ops,infra,observability}`) fail closed to `:allowlist`
+     pre-admitting all 6 `config/default-circle-member-pubkeys` (and valid `\"broadcast\"` DACs
+     signed by those anchors).
+   - Public subnets (e.g. `bitecho.org/welcome-01`) default to `:public`.
+   - Unknown policy modes fail closed."
+  [state subnet-id sender-pubkey dac current-epoch]
+  (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+                   (str/lower-case (str/trim subnet-id)))
+        norm-sender (normalize-pubkey-hex sender-pubkey)
+        policies (get state :subnet-policies {})
+        explicit-policy (when norm-sub
+                          (or (get policies subnet-id)
+                              (get policies norm-sub)))
+        eff-policy (cond
+                     (map? explicit-policy) explicit-policy
+                     (config/private-by-default-subnet? norm-sub)
+                     (let [circle-keys (set (vals config/default-circle-member-pubkeys))]
+                       {:speak-policy :allowlist
+                        :allowlist circle-keys
+                        :trust-anchors circle-keys})
+                     :else {:speak-policy :public})
+        mode (or (:speak-policy eff-policy) :public)]
+    (case mode
+      :public
+      {:admitted? true :policy :public}
+
+      (:allowlist :dac)
+      (let [allowlist (into #{} (keep normalize-pubkey-hex) (or (:allowlist eff-policy) #{}))
+            trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
+            eff-epoch (long (or current-epoch (:current-epoch state) 0))
+            revoked (or (:revoked-dac-ids state) #{})
+            allowlisted? (boolean (and norm-sender (contains? allowlist norm-sender)))
+            dac-ok? (boolean
+                     (and (not allowlisted?)
+                          norm-sender
+                          (pos? eff-epoch)
+                          (map? dac)
+                          (seq trust-anchors)
+                          (:ok? (data/verify-dac dac {:expected-agent-pubkey norm-sender
+                                                      :trust-anchors trust-anchors
+                                                      :current-epoch eff-epoch
+                                                      :revoked-dac-ids revoked
+                                                      :required-scope "broadcast"}))))]
+        (if (or allowlisted? dac-ok?)
+          {:admitted? true :policy mode}
+          {:admitted? false :policy mode :reason :subnet-speak-denied}))
+
+      ;; Fail closed on any unrecognized speak-policy
+      {:admitted? false :policy mode :reason :subnet-speak-denied})))
 
 ;; =============================================================================
 ;; 2. Canonical Poll Proof-of-Possession (PoP)
@@ -629,6 +688,36 @@
                                                      (or (<= min-burn 0)
                                                          (:from-validator? event)
                                                          (config/zero-burn-subnet? inner-subnet (get state :zero-burn-subnets))))
+                    outer-verified-sender (when (= :p2p-broadcast inner-type)
+                                            (or (when-let [s (:sender decoded)] (normalize-pubkey-hex s))
+                                                (when-let [s (get-in decoded [:message :sender])] (normalize-pubkey-hex s))
+                                                (when-let [s (:agent-pubkey decoded)] (normalize-pubkey-hex s))))
+                    inner-claimed-sender (when (and (= :p2p-broadcast inner-type) (map? inner-msg))
+                                           (or (when-let [s (:sender inner-msg)] (normalize-pubkey-hex s))
+                                               (when-let [s (:from inner-msg)] (normalize-pubkey-hex s))))
+                    ;; Axiom 1a M1: Strictly bind broadcast-sender to verified outer envelope signer;
+                    ;; reject outer/inner sender mismatch fail-closed (never fall back to unverified inner-msg).
+                    broadcast-sender (when (= :p2p-broadcast inner-type)
+                                       (when (and outer-verified-sender
+                                                  (or (nil? inner-claimed-sender)
+                                                      (= outer-verified-sender inner-claimed-sender)))
+                                         outer-verified-sender))
+                    broadcast-dac (when (and (= :p2p-broadcast inner-type) (map? inner-msg))
+                                    (or (:dac inner-msg) (get inner-msg "dac")))
+                    ;; Axiom 1a M2: Never fall back to attacker-controlled (:epoch inner-msg) for DAC verification.
+                    broadcast-epoch (when (= :p2p-broadcast inner-type)
+                                      (or (:current-epoch event)
+                                          (when (pos? (long (get state :current-epoch 0)))
+                                            (get state :current-epoch))
+                                          0))
+                    speak-admission (when (and (= :p2p-broadcast inner-type)
+                                               (not (:from-validator? event)))
+                                      (if (and inner-claimed-sender
+                                               outer-verified-sender
+                                               (not= outer-verified-sender inner-claimed-sender))
+                                        {:admitted? false :policy :sender-mismatch :reason :subnet-speak-denied}
+                                        (check-subnet-speak-admission
+                                         state inner-subnet broadcast-sender broadcast-dac broadcast-epoch)))
                     gossip-id (when gossip-msg
                                 (or (:message-id gossip-msg)
                                     (get gossip-msg "message-id")
@@ -641,6 +730,23 @@
                     dup-id (or (when (contains? seen-set envelope-id) envelope-id)
                                (when (and gossip-id (contains? seen-set gossip-id)) gossip-id))]
                 (cond
+                  (and (some? speak-admission)
+                       (not (:admitted? speak-admission)))
+                  (let [diag {:effect :diagnose
+                              :reason :subnet-speak-denied
+                              :subnet-id inner-subnet
+                              :sender broadcast-sender
+                              :policy (:policy speak-admission)
+                              :now-ms now-ms}
+                        new-st (-> state
+                                   (update-in [:diagnostics :rejected] (fnil inc 0))
+                                   (update-in [:diagnostics :subnet-speak-denied] (fnil inc 0)))]
+                    {:state new-st
+                     :ok? false
+                     :error :subnet-speak-denied
+                     :response {"ok" false "error" "subnet-speak-denied" "subnet_id" inner-subnet}
+                     :effects [diag]})
+
                   (and (= :receive-gossip ev-type)
                        (not p2p-relay-eligible?)
                        (not zero-burn-broadcast-exempt?)

@@ -192,12 +192,15 @@
         (is (= 1 (count (get-in (:state r100) [:broadcasts]))))
         (is (some #(= :forward-to-validators (:effect %)) (:effects r100)))))
 
-    (testing "Relay still admits 0-burn :p2p-broadcast on designated zero-burn subnets and 0-burn 1:1 P2P envelopes"
-      (doseq [free-sub ["bitecho.org/welcome-01" "chat/simon-nexus-axiom" "bitecho.org/dev"]]
-        (let [env-free (make-signed-broadcast-gossip alice free-sub 0 "welcome hello")
-              r-free (relay/reduce-relay st0 {:type :relay-submit :envelope env-free :now-ms 1003})]
-          (is (true? (:ok? r-free)) (str "Relay rejected 0-burn on exempt subnet " free-sub))
-          (is (= 1 (count (get-in (:state r-free) [:broadcasts]))))))
+    (testing "Relay still admits 0-burn :p2p-broadcast on designated zero-burn subnets (for admitted speakers) and 0-burn 1:1 P2P envelopes"
+      (let [st-admitted (assoc st0 :subnet-policies
+                               {"chat/simon-nexus-axiom" {:speak-policy :allowlist :allowlist #{(:pubkey-hex alice)}}
+                                "bitecho.org/dev" {:speak-policy :allowlist :allowlist #{(:pubkey-hex alice)}}})]
+        (doseq [free-sub ["bitecho.org/welcome-01" "chat/simon-nexus-axiom" "bitecho.org/dev"]]
+          (let [env-free (make-signed-broadcast-gossip alice free-sub 0 "welcome hello")
+                r-free (relay/reduce-relay st-admitted {:type :relay-submit :envelope env-free :now-ms 1003})]
+            (is (true? (:ok? r-free)) (str "Relay rejected 0-burn on exempt subnet " free-sub))
+            (is (= 1 (count (get-in (:state r-free) [:broadcasts])))))))
       (let [sealed-inner (fressian/encode-canonical {:bitecho/type :sealed-message
                                                      :type :sealed-message
                                                      :sender (:pubkey-hex alice)

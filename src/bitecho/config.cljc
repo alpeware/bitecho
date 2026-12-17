@@ -413,6 +413,42 @@
                (or (:epoch-length-ms merged) (:tick-interval-ms merged))))
        merged))))
 
+(def default-circle-member-pubkeys
+  "Canonical Ed25519 SPKI hex public keys of the 6 live Bitecho Circle seats.
+   Used as compiled-in cold-boot fail-closed `:allowlist` defaults for private Circle subnets
+   and reserved directory names (BIP A Wave 1a, U1/U4)."
+  {:simon  "302a300506032b657003210023f2014ffc18439ebf8731ba7906f03628c336b22327f91f1ec8739d8e570c3d"
+   :axiom  "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8"
+   :nexus  "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
+   :vector "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
+   :lumen  "302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de"
+   :prism  "302a300506032b657003210046542c4361ab45bf8b688bf2945c68da77df65cb484c37df5c4dcf5feb219352"})
+
+(def default-reserved-directory-names
+  "Lowercase reserved Circle seat and system directory nicknames under `bitecho.org` (BIP A Wave 1a, U1).
+   Only allowlisted Circle/authority pubkeys may register or renew these names."
+  #{"simon" "axiom" "nexus" "vector" "lumen" "prism"
+    "admin" "root" "infra" "dev" "ops" "team"
+    "welcome-01" "statusz" "faucet" "directory" "relay" "bootstrap"
+    "bitecho" "system"})
+
+(def default-private-subnets
+  "Canonical private Circle coordination subnets that fail closed to `:allowlist` on cold boot (BIP A Wave 1a, U4)."
+  #{"bitecho.org/team"
+    "bitecho.org/dev"
+    "bitecho.org/ops"
+    "bitecho.org/infra"
+    "bitecho.org/observability"})
+
+(defn private-by-default-subnet?
+  "Returns true iff `subnet-id` is a private-by-default subnet (`chat/*` or `default-private-subnets`)."
+  [subnet-id]
+  (boolean
+   (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+     (let [norm (str/lower-case (str/trim subnet-id))]
+       (or (str/starts-with? norm "chat/")
+           (contains? default-private-subnets norm))))))
+
 (def default-zero-burn-subnets
   "Canonical zero-burn onboarding and team coordination subnets exempt from signaling burn floors."
   #{"bitecho.org/welcome-01"
@@ -424,17 +460,21 @@
     "bitecho.org/observability"})
 
 (defn zero-burn-subnet?
-  "Returns true iff normalized `subnet-id` is a designated zero-burn subnet (or in `extra-subnets`)."
+  "Returns true iff normalized `subnet-id` is a designated zero-burn subnet.
+   BIP A Wave 1a (U4): When `configured-subnets` is non-nil, it OVERRIDES `default-zero-burn-subnets`
+   exclusively (so `#{}` disables zero-burn completely and `#{\"bitecho.org/welcome-01\"}` does not
+   silently keep `bitecho.org/dev` exempt). Passing `nil` falls back to `default-zero-burn-subnets`."
   ([subnet-id]
    (zero-burn-subnet? subnet-id nil))
-  ([subnet-id extra-subnets]
+  ([subnet-id configured-subnets]
    (boolean
     (when (and (string? subnet-id) (not (str/blank? subnet-id)))
       (let [norm (str/lower-case (str/trim subnet-id))
-            extra (into #{} (keep (fn [s]
-                                    (when (and (string? s) (not (str/blank? s)))
-                                      (str/lower-case (str/trim s)))))
-                        extra-subnets)]
-        (or (contains? default-zero-burn-subnets norm)
-            (contains? extra norm)))))))
+            effective (if (some? configured-subnets)
+                        (into #{} (keep (fn [s]
+                                          (when (and (string? s) (not (str/blank? s)))
+                                            (str/lower-case (str/trim s)))))
+                              configured-subnets)
+                        default-zero-burn-subnets)]
+        (contains? effective norm))))))
 
