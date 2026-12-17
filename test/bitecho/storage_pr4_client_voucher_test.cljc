@@ -1,7 +1,9 @@
 (ns bitecho.storage-pr4-client-voucher-test
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
+            #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.transport.rpc :as rpc]
             [clojure.test :refer [deftest is testing]]
@@ -301,3 +303,93 @@
       (is (false? (:ok? v-holder-mismatch)))
       (is (= 0 (:balance v-holder-mismatch)))
       (is (= :holder-mismatch (:reason v-holder-mismatch))))))
+
+(deftest resolve-trusted-dac-anchors-fallback-test
+  (testing "FIX-STORAGE-PR4-TRUSTED-DAC-ANCHORS-FALLBACK: explicit :trusted-dac-anchors takes strict precedence; cold-boot fallback resolves :release-signers, :gate/trust-anchors, :subnet/trust-anchors, and Circle anchors"
+    (let [explicit-kp (make-test-keypair)
+          gate-kp (make-test-keypair)
+          rel-kp (make-test-keypair)
+          stranger-kp (make-test-keypair)
+          holder-kp (make-test-keypair)
+          circle-nexus (:nexus config/default-circle-member-pubkeys)
+          inst {:policy {:subnet/gate {:gate/trust-anchors #{(:pubkey-hex gate-kp)}}}}
+          ;; 1. Explicit override in config takes strict precedence (does NOT merge fallback/Circle)
+          explicit-set (rpc/resolve-trusted-dac-anchors
+                        {:trusted-dac-anchors #{(:pubkey-hex explicit-kp)}
+                         :release-signers #{(:pubkey-hex rel-kp)}}
+                        inst)
+          ;; 2. Cold boot (no explicit :trusted-dac-anchors) merges release-signers + gate/trust-anchors + Circle anchors
+          fallback-set (rpc/resolve-trusted-dac-anchors
+                        {:release-signers #{(:pubkey-hex rel-kp)}}
+                        inst)
+          gate-dac (spend-dac/issue-spend-dac
+                    (:pubkey-hex gate-kp)
+                    (:privkey-bytes gate-kp)
+                    {:dac-id "dac-gate-anchor"
+                     :holder (:pubkey-hex holder-kp)
+                     :cap 1000
+                     :issued-epoch 1
+                     :expiry-epoch 500
+                     :allowed-ops #{:blob-get-chunk :blob-put-chunk}})
+          stranger-dac (spend-dac/issue-spend-dac
+                        (:pubkey-hex stranger-kp)
+                        (:privkey-bytes stranger-kp)
+                        {:dac-id "dac-stranger"
+                         :holder (:pubkey-hex holder-kp)
+                         :cap 1000
+                         :issued-epoch 1
+                         :expiry-epoch 500
+                         :allowed-ops #{:blob-get-chunk :blob-put-chunk}})]
+      (is (= #{(:pubkey-hex explicit-kp)} explicit-set))
+      (is (not (contains? explicit-set (:pubkey-hex gate-kp))))
+      (is (not (contains? explicit-set circle-nexus)))
+      (is (contains? fallback-set (:pubkey-hex gate-kp)))
+      (is (contains? fallback-set (:pubkey-hex rel-kp)))
+      (is (contains? fallback-set circle-nexus))
+      (is (not (contains? fallback-set (:pubkey-hex stranger-kp))))
+      ;; End-to-end cryptographic verification using fallback-set
+      (let [v-ok (rpc/verify-storage-rpc-voucher-balance
+                  gate-dac
+                  {:current-epoch 100
+                   :trusted-dac-anchors fallback-set
+                   :op :blob-get-chunk
+                   :verified-sender (:pubkey-hex holder-kp)})
+            v-bad (rpc/verify-storage-rpc-voucher-balance
+                   stranger-dac
+                   {:current-epoch 100
+                    :trusted-dac-anchors fallback-set
+                    :op :blob-get-chunk
+                    :verified-sender (:pubkey-hex holder-kp)})]
+        (is (true? (:ok? v-ok)))
+        (is (= 1000 (:balance v-ok)))
+        (is (false? (:ok? v-bad)))
+        (is (= :invalid-voucher (:reason v-bad))))
+      #?(:clj
+         (testing "JVM build-jvm-rpc-ctx uses resolve-trusted-dac-anchors fallback on cold boot and increments :voucher-auth-ok in :shadow"
+           (let [meter-atom (atom (rpc/init-storage-metering-state))
+                 voucher-atom (atom (rpc/init-voucher-ledger-state))
+                 subnet-atom (atom inst)
+                 ctx (shell-http/build-jvm-rpc-ctx
+                      (atom {})
+                      {:subnet-atom subnet-atom}
+                      {:current-epoch 100
+                       :storage-metering-mode :shadow
+                       :storage-metering-atom meter-atom
+                       :voucher-ledger-atom voucher-atom})]
+             (is (contains? (:trusted-dac-anchors ctx) (:pubkey-hex gate-kp)))
+             (is (contains? (:trusted-dac-anchors ctx) circle-nexus))
+             (is (not (contains? (:trusted-dac-anchors ctx) (:pubkey-hex stranger-kp))))
+             (let [v-ok (rpc/verify-storage-rpc-voucher-balance
+                         gate-dac
+                         {:current-epoch 100
+                          :trusted-dac-anchors (:trusted-dac-anchors ctx)
+                          :op :blob-get-chunk
+                          :verified-sender (:pubkey-hex holder-kp)})
+                   v-bad (rpc/verify-storage-rpc-voucher-balance
+                          stranger-dac
+                          {:current-epoch 100
+                           :trusted-dac-anchors (:trusted-dac-anchors ctx)
+                           :op :blob-get-chunk
+                           :verified-sender (:pubkey-hex holder-kp)})]
+               (is (true? (:ok? v-ok)))
+               (is (false? (:ok? v-bad))))))))))

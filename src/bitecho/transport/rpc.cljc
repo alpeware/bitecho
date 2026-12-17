@@ -10,6 +10,7 @@
      stale-generation response, unknown req-id, timeout, or transport reset emits a
      counted `:diagnose` effect."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
             [bitecho.core.data :as core-data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
@@ -980,6 +981,39 @@
               :dac-id (:dac-id chosen)
               :remaining-ech (remaining-voucher-balance chosen)
               :source :state})))))))
+
+(defn resolve-trusted-dac-anchors
+  "Pure Sans-IO resolver for trusted Spend-DAC issuer pubkeys on full-node/infra RPC servers.
+   Precedence:
+   1. Explicit non-empty `:trusted-dac-anchors` in node `config`.
+   2. Explicit non-empty `:trusted-dac-anchors` in `subnet-inst` (`:config`, `:policy`, or top-level).
+   3. Cold-boot fallback union of `:release-signers`, `[:policy :subnet/gate :gate/trust-anchors]`,
+      `[:policy :subnet/trust-anchors]`, `[:config :subnet/trust-anchors]`, and
+      `config/default-circle-member-pubkeys` (so Circle anchors and infra trust-anchors verify
+      cleanly on cold boot without extra config flags).
+   Always returns a set of normalized lowercase trimmed non-blank pubkey strings."
+  [node-config subnet-inst]
+  (let [norm-set (fn [xs]
+                   (into #{}
+                         (keep (fn [x]
+                                 (when (some? x)
+                                   (let [s (str/lower-case (str/trim (str x)))]
+                                     (when-not (str/blank? s) s)))))
+                         (or xs [])))
+        explicit-cfg (norm-set (:trusted-dac-anchors node-config))
+        explicit-inst (or (seq (norm-set (get-in subnet-inst [:config :trusted-dac-anchors])))
+                          (seq (norm-set (get-in subnet-inst [:policy :trusted-dac-anchors])))
+                          (seq (norm-set (:trusted-dac-anchors subnet-inst))))]
+    (cond
+      (seq explicit-cfg) explicit-cfg
+      explicit-inst (set explicit-inst)
+      :else
+      (norm-set
+       (concat (:release-signers node-config)
+               (get-in subnet-inst [:policy :subnet/gate :gate/trust-anchors])
+               (get-in subnet-inst [:policy :subnet/trust-anchors])
+               (get-in subnet-inst [:config :subnet/trust-anchors])
+               (vals config/default-circle-member-pubkeys))))))
 
 (defn verify-storage-rpc-voucher-balance
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4 (Fail-Closed Server Verification):
