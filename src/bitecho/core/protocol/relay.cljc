@@ -27,6 +27,16 @@
       (when (re-matches #"(?:302a300506032b6570032100)?[0-9a-f]{64}" t)
         t))))
 
+(defn canonical-raw32-pubkey-hex
+  "Canonicalizes a valid Ed25519 pubkey hex string (64-char raw or 88-char SPKI)
+   to its lowercase 64-char raw key hex for format-agnostic allowlist comparison."
+  [s]
+  (when-let [norm (normalize-pubkey-hex s)]
+    (if (and (= 88 (count norm))
+             (str/starts-with? norm "302a300506032b6570032100"))
+      (subs norm 24)
+      norm)))
+
 (defn normalize-chain-state-pubkey
   "Returns canonical lowercase trimmed pubkey string (64/88 hex chars or checksum-verified `echp1...` principal), else nil."
   [s]
@@ -321,11 +331,12 @@
       {:admitted? true :policy :public}
 
       (:allowlist :dac)
-      (let [allowlist (into #{} (keep normalize-pubkey-hex) (or (:allowlist eff-policy) #{}))
+      (let [allowlist (into #{} (keep canonical-raw32-pubkey-hex) (or (:allowlist eff-policy) #{}))
             trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
-            allowlisted? (boolean (and norm-sender (contains? allowlist norm-sender)))
+            norm-sender-raw (canonical-raw32-pubkey-hex norm-sender)
+            allowlisted? (boolean (and norm-sender-raw (contains? allowlist norm-sender-raw)))
             dac-ok? (boolean
                      (and (not allowlisted?)
                           norm-sender
@@ -382,13 +393,14 @@
 
       (:allowlist :dac)
       (let [allowlist (into #{}
-                            (keep normalize-pubkey-hex)
+                            (keep canonical-raw32-pubkey-hex)
                             (concat (or (:read-allowlist eff-policy) #{})
                                     (or (:allowlist eff-policy) #{})))
             trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
-            allowlisted? (boolean (and norm-reader (contains? allowlist norm-reader)))
+            norm-reader-raw (canonical-raw32-pubkey-hex norm-reader)
+            allowlisted? (boolean (and norm-reader-raw (contains? allowlist norm-reader-raw)))
             dac-ok? (boolean
                      (and (not allowlisted?)
                           norm-reader

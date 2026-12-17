@@ -11,6 +11,7 @@
       with uniform `403` before lookup on private subnets (`bitecho.org/dev`) and reject omitted `?subnet=`
       on `/artifact/v1/list`."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
             #?(:cljs [bitecho.browser-main :as browser-main])
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as mesh]
@@ -406,3 +407,68 @@
                            locked-atom "GET" "/artifact/v1/pointer" "bitecho.org/dev")]
            (is (= "GET" (.-method fetch-opts)))
            (is (nil? (.-headers fetch-opts))))))))
+
+(deftest fix-browser-backup-restore-raw64-spki88-and-self-path-owner-test
+  (testing "FIX-BROWSER-BACKUP-RESTORE-WAVE2B: 64-char raw hex <-> 88-char SPKI hex Circle admission and authenticated :self-path-owner storage/<pk>/* read ACL"
+    (let [simon-spki (:simon config/default-circle-member-pubkeys)
+          simon-raw64 (subs simon-spki 24)
+          stranger-raw64 (apply str (repeat 64 "b"))
+          stranger-spki (str "302a300506032b6570032100" stranger-raw64)
+          other-raw64 (apply str (repeat 64 "c"))
+          backup-path (str "storage/" stranger-raw64 "/state-backup-v1")
+          backup-cid (apply str (repeat 64 "d"))]
+      (testing "Circle seat admitted under BOTH 64-char raw hex and 88-char SPKI hex on bitecho.org/infra"
+        (is (true? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" simon-spki nil 100))))
+        (is (true? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" simon-raw64 nil 100))))
+        (is (true? (:admitted? (relay/check-subnet-speak-admission {} "bitecho.org/infra" simon-raw64 nil 100))))
+        (is (false? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" stranger-raw64 nil 100))))
+        (is (false? (:admitted? (relay/check-subnet-read-admission {} "bitecho.org/infra" stranger-spki nil 100)))))
+      (testing "Authenticated non-Circle user can read their OWN storage/<pk>/* (list/pointer/blob) in either 64-char or 88-char format, while unsigned, other-user, and traversal fail closed 403"
+        ;; Signed owner (raw64 & spki88) -> ADMITTED (:self-path-owner)
+        (let [r-raw (core-infra/evaluate-artifact-read-acl
+                     {:subnet-id "bitecho.org/infra"
+                      :artifact-path backup-path
+                      :reader-pubkey stranger-raw64
+                      :read-auth-ok? true})
+              r-spki (core-infra/evaluate-artifact-read-acl
+                      {:subnet-id "bitecho.org/infra"
+                       :artifact-path backup-path
+                       :reader-pubkey stranger-spki
+                       :read-auth-ok? true})
+              ;; Blob read via matching pointer under own storage/<pk>/*
+              r-blob (core-infra/evaluate-blob-read-acl
+                      {:cid backup-cid
+                       :matching-ptrs [{:subnet "bitecho.org/infra" :path backup-path}]
+                       :requested-subnet "bitecho.org/infra"
+                       :reader-pubkey stranger-spki
+                       :read-auth-ok? true})
+              ;; Unsigned -> 403
+              r-unauth (core-infra/evaluate-artifact-read-acl
+                        {:subnet-id "bitecho.org/infra"
+                         :artifact-path backup-path
+                         :reader-pubkey stranger-raw64
+                         :read-auth-ok? false})
+              ;; Different authenticated user -> 403
+              r-other (core-infra/evaluate-artifact-read-acl
+                       {:subnet-id "bitecho.org/infra"
+                        :artifact-path backup-path
+                        :reader-pubkey other-raw64
+                        :read-auth-ok? true})
+              ;; Path traversal -> 403
+              r-trav (core-infra/evaluate-artifact-read-acl
+                      {:subnet-id "bitecho.org/infra"
+                       :artifact-path (str "storage/" stranger-raw64 "/../" other-raw64 "/state-backup-v1")
+                       :reader-pubkey stranger-raw64
+                       :read-auth-ok? true})]
+          (is (true? (:admitted? r-raw)))
+          (is (= :self-path-owner (:policy r-raw)))
+          (is (true? (:admitted? r-spki)))
+          (is (= :self-path-owner (:policy r-spki)))
+          (is (true? (:admitted? r-blob)))
+          (is (= :self-path-owner (:policy r-blob)))
+          (is (false? (:admitted? r-unauth)))
+          (is (= 403 (:status r-unauth)))
+          (is (false? (:admitted? r-other)))
+          (is (= 403 (:status r-other)))
+          (is (false? (:admitted? r-trav)))
+          (is (= 403 (:status r-trav))))))))

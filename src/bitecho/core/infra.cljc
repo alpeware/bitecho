@@ -2029,6 +2029,21 @@
           {:ok? true :reader pk :ts-ms parsed-ts :nonce n}
           (fail :invalid-read-signature))))))
 
+(defn self-storage-path-owner?
+  "Pure predicate returning true iff `artifact-path` is a traversal-free `storage/<owner-pk>/...`
+   path whose `<owner-pk>` matches `reader-pubkey` under canonical 64-char raw Ed25519 key
+   comparison (supporting both 64-char raw and 88-char SPKI hex formats)."
+  [artifact-path reader-pubkey]
+  (boolean
+   (when-let [reader-raw (relay/canonical-raw32-pubkey-hex reader-pubkey)]
+     (when-let [clean (sanitize-web-subpath artifact-path)]
+       (when (str/starts-with? clean "storage/")
+         (let [rest-path (subs clean (count "storage/"))
+               slash-idx (str/index-of rest-path "/")
+               owner-seg (if slash-idx (subs rest-path 0 slash-idx) rest-path)
+               owner-raw (relay/canonical-raw32-pubkey-hex owner-seg)]
+           (and (some? owner-raw) (= owner-raw reader-raw))))))))
+
 (defn evaluate-artifact-read-acl
   "Pure Sans-IO BIP A Wave 2 (U5) read-ACL evaluator for `/artifact/v1/{list,pointer,blob}`.
    - Public web artifact paths (`web/app/*`, `config/*`, `web/SKILL.md`, `dist/*`, `docs/*`,
@@ -2062,10 +2077,18 @@
             pub-probe (relay/check-subnet-read-admission relay-st subnet-id nil nil current-epoch)]
         (if (:admitted? pub-probe)
           {:admitted? true :policy (:policy pub-probe)}
-          (let [adm (when (true? read-auth-ok?)
+          (let [self-owner? (and (true? read-auth-ok?)
+                                 (self-storage-path-owner? artifact-path reader-pubkey))
+                adm (when (and (not self-owner?) (true? read-auth-ok?))
                       (relay/check-subnet-read-admission relay-st subnet-id reader-pubkey dac current-epoch))]
-            (if (:admitted? adm)
+            (cond
+              self-owner?
+              {:admitted? true :policy :self-path-owner :reader reader-pubkey}
+
+              (:admitted? adm)
               {:admitted? true :policy (:policy adm) :reader reader-pubkey}
+
+              :else
               (let [diag {:effect :diagnose
                           :type :diagnose
                           :reason :subnet-read-denied
@@ -2138,14 +2161,29 @@
       {:admitted? true :policy :public}
 
       :else
-      (let [admitted-sub (when (true? read-auth-ok?)
+      (let [self-owner-ptr? (boolean
+                             (and (true? read-auth-ok?)
+                                  (some (fn [{:keys [subnet path]}]
+                                          (let [s (when (and (string? subnet) (not (str/blank? subnet)))
+                                                    (str/lower-case (str/trim subnet)))]
+                                            (and s
+                                                 (contains? candidate-subnets s)
+                                                 (self-storage-path-owner? path reader-pubkey))))
+                                        ptrs)))
+            admitted-sub (when (and (not self-owner-ptr?) (true? read-auth-ok?))
                            (some (fn [sub]
                                    (when (:admitted? (relay/check-subnet-read-admission
                                                       relay-st sub reader-pubkey dac current-epoch))
                                      sub))
                                  candidate-subnets))]
-        (if admitted-sub
+        (cond
+          self-owner-ptr?
+          {:admitted? true :policy :self-path-owner :reader reader-pubkey}
+
+          admitted-sub
           {:admitted? true :policy :allowlist :subnet admitted-sub :reader reader-pubkey}
+
+          :else
           (let [diag {:effect :diagnose
                       :type :diagnose
                       :reason :subnet-read-denied
