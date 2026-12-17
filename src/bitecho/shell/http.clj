@@ -1773,7 +1773,9 @@
               (if-not (:ok? mres)
                 (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
                   (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                {:ok? true :data {:cid cid :offset start :length (alength slice) :total_bytes total :bytes slice}})))))
+                (do
+                  (commit-voucher-charge! :blob-get-chunk auth-ctx mres)
+                  {:ok? true :data {:cid cid :offset start :length (alength slice) :total_bytes total :bytes slice}}))))))
 
       :pointer-put
       (fn [p auth-ctx]

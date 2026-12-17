@@ -6,6 +6,7 @@
             #?(:clj [bitecho.shell.http :as shell-http])
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.transport.rpc :as rpc]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -393,3 +394,175 @@
                            :verified-sender (:pubkey-hex holder-kp)})]
                (is (true? (:ok? v-ok)))
                (is (false? (:ok? v-bad))))))))))
+
+(defn- make-test-cursor
+  "Mimics `node_main.cljs/cursor`: an IDeref/IReset/ISwap lens over a single-authority
+   root atom (NOT an instance of `cljs.core/Atom` in CLJS)."
+  [root-atom ks]
+  #?(:clj
+     (reify
+       clojure.lang.IDeref
+       (deref [_] (get-in @root-atom ks))
+       clojure.lang.IAtom
+       (reset [_ new-val]
+         (swap! root-atom assoc-in ks new-val)
+         new-val)
+       (swap [_ f]
+         (get-in (swap! root-atom update-in ks f) ks))
+       (swap [_ f a]
+         (get-in (swap! root-atom update-in ks f a) ks))
+       (swap [_ f a b]
+         (get-in (swap! root-atom update-in ks f a b) ks))
+       (swap [_ f a b args]
+         (get-in (swap! root-atom update-in ks #(apply f % a b args)) ks))
+       (compareAndSet [_ oldv newv]
+         (let [cur (get-in @root-atom ks)]
+           (if (= cur oldv)
+             (do (swap! root-atom assoc-in ks newv) true)
+             false))))
+     :cljs
+     (reify
+       IDeref
+       (-deref [_] (get-in @root-atom ks))
+       IReset
+       (-reset! [_ new-val]
+         (swap! root-atom assoc-in ks new-val)
+         new-val)
+       ISwap
+       (-swap! [_ f]
+         (get-in (swap! root-atom update-in ks f) ks))
+       (-swap! [_ f a]
+         (get-in (swap! root-atom update-in ks f a) ks))
+       (-swap! [_ f a b]
+         (get-in (swap! root-atom update-in ks f a b) ks))
+       (-swap! [_ f a b xs]
+         (get-in (swap! root-atom update-in ks #(apply f % a b xs)) ks)))))
+
+(deftest cursor-atom-instance-voucher-attachment-and-diagnostics-test
+  (testing "FIX-STORAGE-RPC-ENFORCE-CURSOR-AND-COLD-BLOB-READ: atom-instance? recognizes cursor/lens reifications (IDeref+IReset+ISwap), attach-publish-rpc-context captures :storage-rpc-state-snapshot, storage-rpc-get-blob! attaches vouchers, and diagnostics increment on the cursor"
+    (let [root (atom {:core {:epoch 100}})
+          lens (make-test-cursor root [:core])]
+      (is (true? (ln-shared/atom-instance? (atom {}))))
+      (is (true? (ln-shared/atom-instance? lens)))
+      (is (false? (ln-shared/atom-instance? nil)))
+      (is (false? (ln-shared/atom-instance? {})))
+      (is (false? (ln-shared/atom-instance? "not-an-atom"))))
+    (let [issuer (make-test-keypair)
+          client (make-test-keypair)
+          dac (spend-dac/issue-spend-dac
+               (:pubkey-hex issuer)
+               (:privkey-bytes issuer)
+               {:dac-id "dac-cursor-1"
+                :holder (:pubkey-hex client)
+                :cap 1000
+                :spent 0
+                :issued-epoch 1
+                :expiry-epoch 500
+                :allowed-ops #{:blob-put-chunk :blob-get-chunk :pointer-put :pointer-get}})
+          root (atom {:core {:epoch 100
+                             :spend-dacs {"dac-cursor-1" dac}
+                             :diagnostics {}}})
+          lens (make-test-cursor root [:core])
+          enriched (ln-shared/attach-publish-rpc-context
+                    {:blob {:blob/cid "deadbeef"}}
+                    {:pubkey-hex (:pubkey-hex client)}
+                    lens
+                    {"spend_dac_id" "dac-cursor-1"})
+          full-bytes #?(:clj (.getBytes "cursor-voucher-ok" "UTF-8")
+                        :cljs (js/Uint8Array. [99 117 114 115 111 114]))
+          expected-cid (crypto/sha256-hex full-bytes)
+          seen-vouchers (atom [])
+          ledger-atom (atom (rpc/init-voucher-ledger-state))
+          rpc-ctx {:paid-reads-enabled? true
+                   :current-epoch 100
+                   :trusted-dac-anchors #{(:pubkey-hex issuer)}
+                   :voucher-ledger-atom ledger-atom
+                   :verified-sender (:pubkey-hex client)
+                   :handlers
+                   {:blob-get-chunk
+                    (fn [_p auth-ctx]
+                      (swap! seen-vouchers conj (:voucher auth-ctx))
+                      {:ok? true
+                       :data {:cid expected-cid
+                              :offset 0
+                              :length #?(:clj (alength ^bytes full-bytes)
+                                         :cljs (.-length full-bytes))
+                              :total-bytes #?(:clj (alength ^bytes full-bytes)
+                                              :cljs (.-length full-bytes))
+                              :bytes full-bytes}})}}
+          mock-http-sender! (fn [_url wire-bytes _rpc-req on-done]
+                              (let [res (rpc/try-dispatch-relay-rpc-envelope wire-bytes rpc-ctx)]
+                                (on-done {:ok? true :rpc-res (:rpc-res res)})))
+          ok-box (atom nil)
+          miss-box (atom nil)]
+      (is (= 100 (get-in enriched [:storage-rpc-state-snapshot :epoch])))
+      (is (contains? (get-in enriched [:storage-rpc-state-snapshot :spend-dacs]) "dac-cursor-1"))
+      (is (= "dac-cursor-1" (:spend-dac-id enriched)))
+      (ln-shared/storage-rpc-get-blob!
+       lens
+       {:cid expected-cid :subnet "devnet.bitecho.org"}
+       {:pubkey-hex (:pubkey-hex client)
+        :privkey-bytes (:privkey-bytes client)
+        :relay-url "https://ns3.bitecho.org"
+        :relay-only? true
+        :wire-available? false}
+       {:send-http-rpc! mock-http-sender!}
+       #(reset! ok-box %))
+      (is (true? (:ok? @ok-box)) (pr-str @ok-box))
+      (is (= 1 (count @seen-vouchers)))
+      (is (= "dac-cursor-1" (:dac-id (first @seen-vouchers))))
+      (ln-shared/storage-rpc-get-blob!
+       lens
+       {:cid expected-cid :subnet "devnet.bitecho.org" :spend-dac-id "dac-missing"}
+       {:pubkey-hex (:pubkey-hex client)
+        :privkey-bytes (:privkey-bytes client)
+        :relay-url "https://ns3.bitecho.org"
+        :relay-only? true
+        :wire-available? false}
+       {:send-http-rpc! mock-http-sender!}
+       #(reset! miss-box %))
+      (is (pos? (long (get-in @root [:core :diagnostics :storage-voucher-not-found] 0)))
+          "Diagnostics recorded via cursor lens must update the underlying root atom")))
+  (testing "Generative property: attach-publish-rpc-context produces identical :storage-rpc-state-snapshot for plain atoms and cursor lenses"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [ep (gen/choose 0 500000)
+                              dac-count (gen/choose 0 4)]
+                             (let [dacs (into {}
+                                              (for [i (range dac-count)]
+                                                [(str "dac-" i) {:dac-id (str "dac-" i) :cap 100}]))
+                                   st {:epoch ep :spend-dacs dacs :faucet-spend-dacs {}}
+                                   plain-a (atom st)
+                                   cursor-a (make-test-cursor (atom {:core st}) [:core])
+                                   e1 (ln-shared/attach-publish-rpc-context {:k 1} {:pubkey-hex "aa"} plain-a {})
+                                   e2 (ln-shared/attach-publish-rpc-context {:k 1} {:pubkey-hex "aa"} cursor-a {})]
+                               (and (= (:storage-rpc-state-snapshot e1) (:storage-rpc-state-snapshot e2))
+                                    (= ep (get-in e2 [:storage-rpc-state-snapshot :epoch]))
+                                    (= dac-count (count (get-in e2 [:storage-rpc-state-snapshot :spend-dacs])))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest disk-blob-candidate-paths-sharded-and-fail-closed-test
+  (testing "rpc/disk-blob-candidate-paths checks sharded blobs/<2-char>/<cid> before legacy flat blobs/<cid> and fails closed on invalid/traversal CIDs"
+    (let [cid-upper "EAD12A989E44DC327ABCAD987C0964B7F8CB2AB32F8E7A89AB005A527051CD4E"
+          cid-lower "ead12a989e44dc327abcad987c0964b7f8cb2ab32f8e7a89ab005a527051cd4e"
+          paths (rpc/disk-blob-candidate-paths ["/var/lib/bitecho/" nil "" "/var/lib/bitecho" "/srv/infra"] cid-upper)]
+      (is (= [["/var/lib/bitecho" "blobs" "ea" cid-lower]
+              ["/var/lib/bitecho" "blobs" cid-lower]
+              ["/srv/infra" "blobs" "ea" cid-lower]
+              ["/srv/infra" "blobs" cid-lower]]
+             paths))
+      (doseq [bad [nil "" "   " "../etc/passwd" "deadbeef" (str cid-lower "/../x")]]
+        (is (= [] (rpc/disk-blob-candidate-paths ["/var/lib/bitecho"] bad))
+            (str "Expected fail-closed empty candidates for invalid CID: " (pr-str bad))))))
+  (testing "Generative property: valid 64-hex CIDs always yield sharded path before flat path with lowercase 2-char prefix"
+    (let [hex-ch (gen/elements (vec "0123456789abcdefABCDEF"))
+          cid-gen (gen/fmap #(apply str %) (gen/vector hex-ch 64))
+          res (tc/quick-check
+               50
+               (prop/for-all [cid cid-gen]
+                             (let [norm (str/lower-case cid)
+                                   out (rpc/disk-blob-candidate-paths ["/data/state"] cid)]
+                               (and (= 2 (count out))
+                                    (= ["/data/state" "blobs" (subs norm 0 2) norm] (first out))
+                                    (= ["/data/state" "blobs" norm] (second out))))))]
+      (is (:pass? res) (pr-str res)))))

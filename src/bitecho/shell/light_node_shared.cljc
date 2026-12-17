@@ -29,11 +29,21 @@
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
 
-(defn- atom-instance? [x]
+(defn atom-instance?
+  "Returns true for standard atoms AND single-authority cursor/lens reifications
+   (which implement `IDeref` + `IReset` + `ISwap` in CLJS and `clojure.lang.IAtom` on JVM)."
+  [x]
   #?(:clj (instance? clojure.lang.IAtom x)
-     :cljs (instance? cljs.core/Atom x)))
+     :cljs (boolean
+            (and (some? x)
+                 (or (instance? cljs.core/Atom x)
+                     (and (satisfies? IDeref x)
+                          (satisfies? IReset x)
+                          (satisfies? ISwap x)))))))
 
-(defn- attach-publish-rpc-context
+(defn attach-publish-rpc-context
+  "Attaches signing identity, `:storage-rpc-state-snapshot` (for client Spend-DAC voucher
+   selection), and optional explicit `:voucher` / `:spend-dac-id` onto a publish intent."
   [intent identity state-atom cmd-map]
   (let [st (when (atom-instance? state-atom) @state-atom)
         snap (when (map? st)

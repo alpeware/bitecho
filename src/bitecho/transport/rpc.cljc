@@ -1015,6 +1015,29 @@
                (get-in subnet-inst [:config :subnet/trust-anchors])
                (vals config/default-circle-member-pubkeys))))))
 
+(defn disk-blob-candidate-paths
+  "Pure Sans-IO CAS cold-blob path resolver for `:blob-get-chunk`.
+   Given candidate `state-dirs` and `cid`, validates `cid` as 64-hex (lowercase normalized)
+   and returns ordered path-segment vectors `[dir \"blobs\" prefix ncid]` (2-char sharded
+   layout written by `write-disk-blob-async!`) followed by `[dir \"blobs\" ncid]` (legacy
+   flat fallback) for each distinct non-blank directory. Fails closed to `[]` on invalid CID."
+  [state-dirs cid]
+  (let [raw (when (some? cid) (str/lower-case (str/trim (str cid))))]
+    (if-not (and (string? raw) (re-matches #"[0-9a-f]{64}" raw))
+      []
+      (let [prefix (subs raw 0 2)
+            dirs (->> (if (sequential? state-dirs) state-dirs [state-dirs])
+                      (keep (fn [d]
+                              (when (some? d)
+                                (let [trimmed (str/replace (str/trim (str d)) #"/+$" "")]
+                                  (when-not (str/blank? trimmed) trimmed)))))
+                      distinct)]
+        (into []
+              (mapcat (fn [d]
+                        [[d "blobs" prefix raw]
+                         [d "blobs" raw]]))
+              dirs)))))
+
 (defn verify-storage-rpc-voucher-balance
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4 (Fail-Closed Server Verification):
    Cryptographically validates an attached storage RPC `:spend-dac` voucher via

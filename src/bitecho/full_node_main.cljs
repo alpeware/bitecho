@@ -3677,17 +3677,22 @@
 
       :blob-get-chunk
       (fn [{:keys [cid offset length subnet]} auth-ctx]
-        (let [req-cid (str cid)
+        (let [req-cid (or (core-infra/normalize-cid cid) (str cid))
               off (long (or offset 0))
               len (long (or length 0))
               hot-bytes (get-in inst [:data :blob-store :entries req-cid :bytes])
               bytes-u8 (if (fressian/bytes? hot-bytes)
                          hot-bytes
-                         (let [disk-path (when-let [sdir (or (:state-dir rt)
-                                                             (get-in rt [:config :state-dir])
-                                                             (get-in rt [:config :infra-state-dir]))]
-                                           (.join node-path sdir "blobs" req-cid))]
-                           (when (and disk-path (.existsSync node-fs disk-path))
+                         (let [cands (transport-rpc/disk-blob-candidate-paths
+                                      [(:state-dir rt)
+                                       (get-in rt [:config :state-dir])
+                                       (get-in rt [:config :infra-state-dir])]
+                                      req-cid)
+                               disk-path (some (fn [segs]
+                                                 (let [p (.apply (.-join node-path) node-path (clj->js segs))]
+                                                   (when (.existsSync node-fs p) p)))
+                                               cands)]
+                           (when disk-path
                              (buf->u8 (.readFileSync node-fs disk-path)))))]
           (if-not (fressian/bytes? bytes-u8)
             {:ok? false :error :not-found}
@@ -3711,14 +3716,16 @@
               (if-not (:ok? mres)
                 (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
                   (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                {:ok? true
-                 :data {:cid req-cid
-                        :offset off
-                        :length (alength slice)
-                        :total_bytes total
-                        :eof (>= end total)
-                        :bytes slice
-                        :bytes_hex (fressian/bytes->hex slice)}})))))
+                (do
+                  (commit-voucher-charge! :blob-get-chunk auth-ctx mres)
+                  {:ok? true
+                   :data {:cid req-cid
+                          :offset off
+                          :length (alength slice)
+                          :total_bytes total
+                          :eof (>= end total)
+                          :bytes slice
+                          :bytes_hex (fressian/bytes->hex slice)}}))))))
 
       :blob-put
       (fn [{:keys [bytes bytes-hex bytes_hex text media-type media_type subnet]} auth-ctx]
