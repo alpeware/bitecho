@@ -75,14 +75,26 @@
     "bitecho.org/observability"})
 
 (def allowed-relay-event-types
-  "Allowlisted outer/inner event types permitted through `:relay-submit` (BIP-A U7-2)."
-  #{:receive-gossip :chain-state-snapshot :on-deliver :transfer :settle-escrow
-    :burn :mint :burn-for-credit :principal-rotate :broadcast :p2p-broadcast
+  "Allowlisted outer/inner event types permitted through `:relay-submit` (BIP-A U7-2).
+   Includes all legitimate light-node sync/rendezvous/home-set and `state_machine.cljc`
+   consensus event types while rejecting arbitrary unknown spam event types fail-closed."
+  #{:receive-gossip :chain-state-snapshot :query-chain-state
+    :register-home-set :register-entity-descriptor :register-advisory-twin
+    :receive-offer-header :receive-ack-voucher :receive-reveal
+    :on-deliver :transfer :settle-escrow :burn :mint :burn-for-credit :principal-rotate
+    :lock-intent :release-intent :refund-intent :settle-intent
+    :bounty-create :bounty-settle
+    :vault-create :vault-spend :vault-spend-dac-issue :vault-spend-dac-revoke :vault-spend-dac-spend
+    :reconfigure-membership :dissolve-circle
+    :initiate-recovery :cancel-recovery :cold-root-recovery :rotate-validator-set
+    :anchor-to-parent :anchor-subnet
+    :voucher :sieve-echo :transcript :submit-transcript :contagion-ready
+    :broadcast :p2p-broadcast :p2p-encrypted-broadcast
     :p2p-offer :p2p-answer :p2p-link-bind :p2p-hub-relay :p2p-ping :p2p-pong
     :sealed-message :session-ack :rendezvous-offer-header :rendezvous-ack-voucher
     :rendezvous-reveal :channel-offer :channel-accept :channel-close
     :artifact-publish :publish-pointer :put-blob :faucet-claim
-    :vault-spend-dac-spend :rpc-req :rpc-res})
+    :rpc-req :rpc-res})
 
 (defn classify-broadcast-tier
   "Classifies a broadcast into `:tier/circle`, `:tier/paid`, or `:tier/lobby`."

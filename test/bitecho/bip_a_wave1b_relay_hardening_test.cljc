@@ -252,7 +252,13 @@
       (is (false? (:ok? r)))
       (is (= :unsupported-relay-event-type (:error r)))
       (is (not-any? #(= :forward-to-validators (:effect %)) (:effects r)))
-      (is (some #(= :unsupported-relay-event-type (:reason %)) (:effects r))))))
+      (is (some #(= :unsupported-relay-event-type (:reason %)) (:effects r)))))
+
+  (testing "U7-2b: Live light-node/consensus event types (:register-home-set, :query-chain-state, :receive-offer-header) are allowlisted"
+    (doseq [ev-type [:register-home-set :query-chain-state :receive-offer-header
+                     :vault-create :vault-spend-dac-issue :bounty-create :lock-intent :p2p-encrypted-broadcast]]
+      (is (contains? relay/allowed-relay-event-types ev-type)
+          (str "Expected allowlisted event type: " ev-type)))))
 
 (deftest u7-3-unsolicited-p2p-stranger-burst-cap-test
   (testing "U7-3: Unsolicited :p2p-offer flood from 0-ECH stranger is capped at :max-unsolicited-p2p-per-sender"
