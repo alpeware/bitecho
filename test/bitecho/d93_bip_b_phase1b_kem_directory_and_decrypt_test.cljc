@@ -685,3 +685,83 @@
          (is (str/includes? node-src "\"rotate-kem-keys\""))
          (is (str/includes? node-src "kp/provision-keystore-kem-keys"))
          (is (str/includes? node-src ":live-kem-keys-atom"))))))
+
+(deftest normalize-kem-keys-snake-case-keyword-and-directory-lookup-test
+  (testing "FIX-KEM-KEYS-SNAKE-CASE-KEYWORD-NORMALIZE: normalize-kem-keys-input accepts JSON-keywordized underscore keys (:kem_seq, :kem_alg, :x25519_pub, :mlkem768_ek) and namespaced keys, unblocking verify-directory-descriptor / directory-lookup"
+    (let [owner (make-ed-id "prism-dir-owner")
+          steward (make-ed-id "prism-dir-steward")
+          kem-res (kp/generate-fresh-kem-keys-metadata {:kem-seq 1})
+          _ (is (true? (:ok? kem-res)))
+          canon-kem (:kem-keys kem-res)
+          snake-kw-kem {:kem_seq (:kem/seq canon-kem)
+                        :kem_alg (:kem/alg canon-kem)
+                        :x25519_pub (:x25519-pub canon-kem)
+                        :mlkem768_ek (:mlkem768-ek canon-kem)}
+          ns-kw-kem {:kem/seq (:kem/seq canon-kem)
+                     :kem/alg (:kem/alg canon-kem)
+                     :kem/x25519-pub (:x25519-pub canon-kem)
+                     :kem/mlkem768-ek (:mlkem768-ek canon-kem)}
+          n1 (sb/normalize-kem-keys-input snake-kw-kem)
+          n2 (sb/normalize-kem-keys-input ns-kw-kem)]
+      (is (true? (:ok? n1)) (pr-str n1))
+      (is (= canon-kem (:kem-keys n1)))
+      (is (true? (:ok? n2)) (pr-str n2))
+      (is (= canon-kem (:kem-keys n2)))
+      ;; Full end-to-end verify-directory-descriptor with JSON-keywordized {:kem_keys {:kem_seq ...}}
+      (let [pop (light-core/create-directory-pop
+                 (:privkey-bytes owner)
+                 {:domain "bitecho.org"
+                  :nickname "prism"
+                  :pubkey (:pubkey-hex owner)
+                  :home-set ["ns1" "ns2"]
+                  :epoch 296937
+                  :kem-keys canon-kem})
+            cs (light-core/countersign-directory-pop
+                (:privkey-bytes steward)
+                (:pubkey-hex steward)
+                pop
+                296937)
+            wmap (:wire-map cs)
+            ;; Simulate HTTP JSON parse with :keywordize-keys true -> nested :kem_keys {:kem_seq ...}
+            json-keywordized (into {}
+                                   (map (fn [[k v]]
+                                          [(keyword k)
+                                           (if (map? v)
+                                             (into {} (map (fn [[k2 v2]] [(keyword k2) v2]) v))
+                                             v)]))
+                                   wmap)
+            vres (light-core/verify-directory-descriptor
+                  json-keywordized
+                  (:pubkey-hex steward)
+                  296940)]
+        (is (true? (:ok? vres)) (pr-str vres))
+        (is (= canon-kem (get-in vres [:descriptor :kem-keys]))))))
+  (testing "Generative property: all key-style representations (canonical, hyphenated, snake_case keywords, snake_case strings, namespaced) normalize identically"
+    (let [kem-base (:kem-keys (kp/generate-fresh-kem-keys-metadata {:kem-seq 1}))
+          res (tc/quick-check
+               40
+               (prop/for-all [kseq (gen/choose 1 1000)
+                              style (gen/elements [:canonical :hyphen :snake-kw :snake-str :namespaced])]
+                             (let [expected (assoc kem-base :kem/seq kseq)
+                                   raw (case style
+                                         :canonical expected
+                                         :hyphen {:kem-seq kseq
+                                                  :kem-alg (:kem/alg kem-base)
+                                                  :x25519-pub (:x25519-pub kem-base)
+                                                  :mlkem768-ek (:mlkem768-ek kem-base)}
+                                         :snake-kw {:kem_seq kseq
+                                                    :kem_alg (:kem/alg kem-base)
+                                                    :x25519_pub (:x25519-pub kem-base)
+                                                    :mlkem768_ek (:mlkem768-ek kem-base)}
+                                         :snake-str {"kem_seq" kseq
+                                                     "kem_alg" (:kem/alg kem-base)
+                                                     "x25519_pub" (:x25519-pub kem-base)
+                                                     "mlkem768_ek" (:mlkem768-ek kem-base)}
+                                         :namespaced {:kem/seq kseq
+                                                      :kem/alg (:kem/alg kem-base)
+                                                      :kem/x25519-pub (:x25519-pub kem-base)
+                                                      :kem/mlkem768-ek (:mlkem768-ek kem-base)})
+                                   out (sb/normalize-kem-keys-input raw)]
+                               (and (true? (:ok? out))
+                                    (= expected (:kem-keys out))))))]
+      (is (:pass? res) (pr-str res)))))
