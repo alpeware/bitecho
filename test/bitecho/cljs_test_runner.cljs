@@ -80,6 +80,7 @@
             [bitecho.d90-browser-directory-http-parity-test]
             [bitecho.d91-bip-a-wave1a-directory-and-speak-gating-test]
             [bitecho.d92-bip-b-phase0-subnet-broadcast-encryption-test]
+            [bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test]
             [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.economy.account-test]
             [bitecho.economy.bootstrap-sunset-test]
@@ -247,6 +248,7 @@
              'bitecho.d90-browser-directory-http-parity-test
              'bitecho.d91-bip-a-wave1a-directory-and-speak-gating-test
              'bitecho.d92-bip-b-phase0-subnet-broadcast-encryption-test
+             'bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test
              'bitecho.bip-a-wave2-read-isolation-red-test
              'bitecho.dave-pilot-mcp-ux-and-redaction-test
              'bitecho.browser-bundle-sci-split-test

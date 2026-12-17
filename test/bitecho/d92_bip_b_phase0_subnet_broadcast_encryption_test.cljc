@@ -483,6 +483,7 @@
             pre-seal (sb/seal-subnet-broadcast
                       {:subnet-id "bitecho.org/dev" :key-epoch 1 :suite-id sb/mti-cipher-suite
                        :sender ms-pid :sig-alg :multisig-mldsa65
+                       :allow-unsigned-multisig-template? true
                        :principal-signer {:principal-proof {:principal-id ms-pid
                                                             :signer-alg :multisig-mldsa65
                                                             :multisig-descriptor (:descriptor ms-desc)
@@ -773,3 +774,42 @@
              (sb/keybox-bundle-cid bundle)))
       (is (true? (:ok? opened)))
       (is (= "golden-vector-v1" (get-in opened [:inner :text]))))))
+
+(deftest test-phase1b-prism-l1-and-l2-hardening
+  (testing "Prism seq 8 L1 & L2: keybox-bundle-cid normalizes BigInt epochs to Long, and seal-subnet-broadcast rejects empty multisig :member-proofs by default"
+    (let [kp (crypto/generate-keypair "t-enc-5-golden-alice")
+          pk (str/lower-case (basalt/bytes->hex (:public kp)))
+          long-bundle {:bitecho/type :subnet/epoch-key-bundle
+                       :subnet-id "bitecho.org/dev" :key-epoch 1 :min-key-epoch 1
+                       :reason :scheduled :revoked-before-epoch 0 :issued-epoch 100
+                       :stewards-mode :governance-multisig
+                       :member-keyboxes {(sb/blinded-keybox-member-index "bitecho.org/dev" 1 pk)
+                                         {:eph-x25519-pub-hex "1111" :mlkem768-ct-hex "2222"
+                                          :wrap-salt-hex "3333" :wrapped-key-hex "4444"}}}
+          big-one #?(:clj 1N :cljs 1)
+          big-zero #?(:clj 0N :cljs 0)
+          big-hundred #?(:clj 100N :cljs 100)
+          big-bundle (assoc long-bundle
+                            :key-epoch big-one
+                            :min-key-epoch big-one
+                            :revoked-before-epoch big-zero
+                            :issued-epoch big-hundred)
+          m1 (make-mldsa65-id "prism-l2-ms-1")
+          m2 (make-mldsa65-id "prism-l2-ms-2")
+          ms-desc (principal/build-mldsa65-multisig-descriptor 2 [(:signer-pk m1) (:signer-pk m2)])
+          ms-pid (:principal-id ms-desc)
+          mk (crypto/sha256 (utf8 "prism-l2-mk"))
+          r-empty (sb/seal-subnet-broadcast
+                   {:subnet-id "bitecho.org/dev" :key-epoch 1 :suite-id sb/mti-cipher-suite
+                    :sender ms-pid :sig-alg :multisig-mldsa65
+                    :principal-signer {:principal-proof {:principal-id ms-pid
+                                                         :signer-alg :multisig-mldsa65
+                                                         :multisig-descriptor (:descriptor ms-desc)
+                                                         :member-proofs []}}
+                    :seq 1 :text "empty-ms" :epoch 10 :burn-amount 0 :epoch-master-key mk})]
+      (is (= (sb/keybox-bundle-cid long-bundle)
+             (sb/keybox-bundle-cid big-bundle))
+          "L1: BigInt epoch fields must hash identically to Long")
+      (is (false? (:ok? r-empty))
+          "L2: Empty :member-proofs on pre-supplied :multisig-mldsa65 must fail closed by default")
+      (is (= :broadcast-sig-invalid (:error r-empty))))))

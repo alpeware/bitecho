@@ -1,0 +1,487 @@
+(ns bitecho.d93-bip-b-phase1b-kem-directory-and-decrypt-test
+  "BIP B Phase 1b (Simon GO `Axiom seq 2498`, Strict TDD Rules 1, 2, 4, 5, 6):
+   1. Keystore static hybrid X25519 + ML-KEM-768 provisioning, deterministic recovery,
+      monotonic `:kem/seq` rotation, and zero secret leak in `sanitize-state-for-persistence`.
+   2. Directory PoP, server `/directory/v1/*` validation, countersigning, and descriptor
+      verification with bound optional `:kem-keys` (strict N+1 parity & fail-closed validation).
+   3. Non-breaking shell `:p2p-encrypted-broadcast` decryption via `:keybox-keyring`,
+      Encrypt-Then-Sign (`T-ENC-2`) fail-closed ordering, bounded keybox fetch-guard,
+      and preserved cleartext compatibility (`reject-cleartext?` stays false in Phase 1b)."
+  (:require #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]])
+            [bitecho.basalt.core :as basalt]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.crypto.subnet-broadcast :as sb]
+            [bitecho.fressian :as fressian]
+            [bitecho.light-node.core :as light-core]
+            [bitecho.shell.browser :as browser]
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [clojure.string :as str]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(defn- make-ed-id [seed-str]
+  (let [kp (crypto/generate-keypair seed-str)
+        pk-hex (str/lower-case (basalt/bytes->hex (:public kp)))]
+    {:pubkey pk-hex
+     :pubkey-hex pk-hex
+     :privkey-bytes (:private kp)
+     :public-key (:public kp)}))
+
+(defn- make-mldsa65-id [seed-str]
+  (let [seed (crypto/sha256 (fressian/utf8->bytes seed-str))
+        dkp (pqc/mldsa65-keygen-deterministic seed)
+        pid-res (principal/derive-principal-id :mldsa65 (:public-key dkp))
+        pk-hex (str/lower-case (basalt/bytes->hex (:public-key dkp)))]
+    {:principal-id (:principal-id pid-res)
+     :signer-alg :mldsa65
+     :signer-pk pk-hex
+     :signer-sk (:private-key dkp)
+     :pk-hex pk-hex
+     :sk-bytes (:private-key dkp)}))
+
+;; =============================================================================
+;; 1. Keystore Static Hybrid `:kem-keys` Provisioning, Rotation & Persistence Hygiene
+;; =============================================================================
+
+(deftest prop-phase1b-keystore-kem-provision-and-rotate-test
+  (testing "Generative (Rule 1, 50 trials): static hybrid :kem-keys provision, idempotency, monotonic :kem/seq rotation, keybox decapsulation, and fail-closed corruption checks"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all
+                [ed-idx (gen/choose 1 1000)
+                 kem-idx1 (gen/choose 1 1000)
+                 kem-idx2 (gen/choose 1001 2000)]
+                (let [ed-seed (crypto/sha256 (fressian/utf8->bytes (str "ks-ed-" ed-idx)))
+                      ed-kp (crypto/pure-ed25519-keypair ed-seed)
+                      ed-pub (basalt/bytes->hex (:public ed-kp))
+                      pass "passphrase-bip-b-phase1b!"
+                      ks0 (kp/seal-keystore-edn {:pubkey ed-pub
+                                                 :seed-bytes ed-seed
+                                                 :passphrase pass
+                                                 :iterations 100
+                                                 :created-ms 1000
+                                                 :metadata {:fingerprint "fp-1"}})
+                      open0 (kp/open-keystore-edn ks0 pass)
+                      absent-res (kp/open-keystore-kem-keys open0)
+                      x1 (crypto/sha256 (fressian/utf8->bytes (str "x-1-" kem-idx1)))
+                      m1 (fressian/concat-bytes
+                          (crypto/sha256 (fressian/utf8->bytes (str "m-1a-" kem-idx1)))
+                          (crypto/sha256 (fressian/utf8->bytes (str "m-1b-" kem-idx1))))
+                      prov1 (kp/provision-keystore-kem-keys
+                             {:keystore-map ks0
+                              :passphrase pass
+                              :iterations 100
+                              :x25519-seed-bytes x1
+                              :mlkem768-seed-bytes m1})
+                      ;; Idempotent repeat without :rotate? leaves seq=1 & key identical
+                      prov-idem (kp/provision-keystore-kem-keys
+                                 {:keystore-map (:keystore-map prov1)
+                                  :passphrase pass})
+                      open1 (kp/open-keystore-edn (:keystore-map prov1) pass)
+                      kem1 (kp/open-keystore-kem-keys open1)
+                      ;; Negative: wrong passphrase, partial seeds, bad digest fail closed
+                      bad-pass (kp/provision-keystore-kem-keys {:keystore-map (:keystore-map prov1) :passphrase "wrong"})
+                      partial-meta-open (assoc-in open1 [:metadata] (dissoc (:metadata open1) :mlkem768-seed-hex))
+                      partial-res (kp/open-keystore-kem-keys partial-meta-open)
+                      bad-digest-open (assoc-in open1 [:metadata :kem-keys-pub-sha256] (apply str (repeat 64 "0")))
+                      bad-digest-res (kp/open-keystore-kem-keys bad-digest-open)
+                      ;; Positive: seal epoch keybox to provisioned :kem-keys & decapsulate with :member-keys
+                      steward (make-mldsa65-id (str "stew-" ed-idx))
+                      mk (crypto/sha256 (fressian/utf8->bytes (str "epoch-mk-" kem-idx1)))
+                      bundle-res (sb/seal-epoch-keybox-bundle
+                                  {:subnet-id "bitecho.org/dev"
+                                   :key-epoch 1
+                                   :min-key-epoch 1
+                                   :reason :scheduled
+                                   :epoch-master-key mk
+                                   :stewards [steward]
+                                   :members [(assoc (:kem-keys kem1) :member-id ed-pub)]})
+                      open-box (sb/open-epoch-keybox-bundle
+                                (:bundle bundle-res)
+                                (assoc (:member-keys kem1) :member-id ed-pub)
+                                {:subnet-id "bitecho.org/dev"
+                                 :trusted-stewards [(:principal-id steward)]
+                                 :threshold 1
+                                 :require-pqc? true})
+                      ;; Rotate with explicit second seed -> monotonic :kem/seq = 2 & preserves ed-pub + fingerprint
+                      x2 (crypto/sha256 (fressian/utf8->bytes (str "x-2-" kem-idx2)))
+                      m2 (fressian/concat-bytes
+                          (crypto/sha256 (fressian/utf8->bytes (str "m-2a-" kem-idx2)))
+                          (crypto/sha256 (fressian/utf8->bytes (str "m-2b-" kem-idx2))))
+                      rot2 (kp/provision-keystore-kem-keys
+                            {:keystore-map (:keystore-map prov1)
+                             :passphrase pass
+                             :rotate? true
+                             :x25519-seed-bytes x2
+                             :mlkem768-seed-bytes m2})
+                      open2 (kp/open-keystore-edn (:keystore-map rot2) pass)
+                      kem2 (kp/open-keystore-kem-keys open2)]
+                  (and (true? (:ok? absent-res))
+                       (false? (:present? absent-res))
+                       (true? (:ok? prov1))
+                       (true? (:modified? prov1))
+                       (= 1 (get-in prov1 [:kem-keys :kem/seq]))
+                       (true? (:ok? (sb/validate-kem-keys (:kem-keys prov1))))
+                       (true? (:ok? prov-idem))
+                       (false? (:modified? prov-idem))
+                       (= (:kem-keys prov1) (:kem-keys prov-idem))
+                       (true? (:ok? kem1))
+                       (true? (:present? kem1))
+                       (= (:kem-keys prov1) (:kem-keys kem1))
+                       (false? (:ok? bad-pass))
+                       (false? (:ok? partial-res))
+                       (false? (:ok? bad-digest-res))
+                       (true? (:ok? bundle-res))
+                       (true? (:ok? open-box))
+                       (= (basalt/bytes->hex mk) (basalt/bytes->hex (:epoch-master-key open-box)))
+                       (true? (:ok? rot2))
+                       (true? (:modified? rot2))
+                       (= 2 (get-in kem2 [:kem-keys :kem/seq]))
+                       (not= (get-in kem1 [:kem-keys :mlkem768-ek])
+                             (get-in kem2 [:kem-keys :mlkem768-ek]))
+                       (= "fp-1" (get-in open2 [:metadata :fingerprint]))))))]
+      (is (true? (:pass? res)) (pr-str res)))))
+
+(deftest test-phase1b-sanitize-state-strips-kem-secrets-and-master-keys
+  (testing "sanitize-state-for-persistence preserves public :kem-keys in :directory-cache while stripping :kem-member-keys, seeds, :keybox-keyring, and :epoch-master-key"
+    (let [fresh (kp/generate-fresh-kem-keys-metadata)
+          _ (is (true? (:ok? fresh)))
+          dirty {:pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                 :kem-keys (:kem-keys fresh)
+                 :kem-member-keys (:member-keys fresh)
+                 :x25519-priv (get-in fresh [:member-keys :x25519-priv])
+                 :mlkem768-dk (get-in fresh [:member-keys :mlkem768-dk])
+                 :x25519-seed-hex (get-in fresh [:metadata-patch :x25519-seed-hex])
+                 :mlkem768-seed-hex (get-in fresh [:metadata-patch :mlkem768-seed-hex])
+                 :keybox-keyring {:subnets {"bitecho.org/dev" {:min-key-epoch 1
+                                                               :keys {1 {:epoch-master-key (crypto/sha256 (fressian/utf8->bytes "secret-mk"))}}}}}
+                 :epoch-master-key (crypto/sha256 (fressian/utf8->bytes "secret-mk"))
+                 :directory-cache {"alice" {:pubkey "302a300506032b6570032100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                                            :kem-keys (:kem-keys fresh)
+                                            :kem-member-keys (:member-keys fresh)
+                                            :mlkem768-dk (get-in fresh [:member-keys :mlkem768-dk])}}
+                 :broadcast-inbox [{:subnet-id "bitecho.org/dev"
+                                    :seq 1
+                                    :text "hello"
+                                    :encrypted? true
+                                    :key-epoch 2
+                                    :suite-id sb/mti-cipher-suite}]}
+          clean (browser/sanitize-state-for-persistence dirty)]
+      (is (true? (browser/allowed-persistence-key? :kem-keys)))
+      (is (true? (browser/allowed-persistence-key? :x25519-pub)))
+      (is (true? (browser/allowed-persistence-key? :mlkem768-ek)))
+      (is (false? (browser/allowed-persistence-key? :kem-member-keys)))
+      (is (false? (browser/allowed-persistence-key? :x25519-priv)))
+      (is (false? (browser/allowed-persistence-key? :mlkem768-dk)))
+      (is (false? (browser/allowed-persistence-key? :x25519-seed-hex)))
+      (is (false? (browser/allowed-persistence-key? :mlkem768-seed-hex)))
+      (is (false? (browser/allowed-persistence-key? :keybox-keyring)))
+      (is (false? (browser/allowed-persistence-key? :epoch-master-key)))
+      (is (= (:kem-keys fresh) (get-in clean [:directory-cache "alice" :kem-keys])))
+      (is (nil? (get-in clean [:directory-cache "alice" :kem-member-keys])))
+      (is (nil? (get-in clean [:directory-cache "alice" :mlkem768-dk])))
+      (is (nil? (:kem-member-keys clean)))
+      (is (nil? (:x25519-priv clean)))
+      (is (nil? (:mlkem768-dk clean)))
+      (is (nil? (:x25519-seed-hex clean)))
+      (is (nil? (:mlkem768-seed-hex clean)))
+      (is (nil? (:keybox-keyring clean)))
+      (is (nil? (:epoch-master-key clean)))
+      (is (true? (get-in clean [:broadcast-inbox 0 :encrypted?]))))))
+
+;; =============================================================================
+;; 2. Directory PoP, Attestation, Validation & Exec-Register `:kem-keys` Binding
+;; =============================================================================
+
+(deftest prop-phase1b-directory-pop-and-descriptor-kem-binding-test
+  (testing "Generative (Rule 1, 50 trials): Directory PoP/attestation binds :kem-keys, preserves wire_map parity, preserves N+1 without :kem-keys, and fails closed on tamper or invalid :kem-keys"
+    (let [agent (make-ed-id "dir-kem-agent")
+          dir-auth (make-ed-id "dir-kem-auth")
+          kem-meta (kp/generate-fresh-kem-keys-metadata)
+          _ (is (true? (:ok? kem-meta)))
+          base-kem (:kem-keys kem-meta)
+          ;; Precompute SPKI variant (44B X25519 SPKI + 1206B ML-KEM-768 SPKI) too
+          x-spki-hex (str "302a300506032b656e032100" (:x25519-pub base-kem))
+          m-spki-hex (str "308204b2300b0609608648016503040402038204a100" (:mlkem768-ek base-kem))
+          res (tc/quick-check
+               50
+               (prop/for-all
+                [with-suites? gen/boolean
+                 use-spki? gen/boolean
+                 kseq (gen/choose 1 20)
+                 ep (gen/choose 10 200)]
+                (let [kem-in (if use-spki?
+                               {:kem/seq kseq :x25519-pub x-spki-hex :mlkem768-ek m-spki-hex :kem/alg sb/hybrid-kem-keys-alg}
+                               (assoc base-kem :kem/seq kseq))
+                      suites (when with-suites? ["suite-v2-x25519-mlkem768-chacha20poly1305"])
+                      pop-with-kem (light-core/create-directory-pop
+                                    (:privkey-bytes agent)
+                                    (cond-> {:domain "bitecho.org"
+                                             :nickname "kem-agent"
+                                             :pubkey (:pubkey-hex agent)
+                                             :home-set ["ns1" "ns2"]
+                                             :epoch ep
+                                             :kem-keys kem-in}
+                                      with-suites? (assoc :crypto-suites suites)))
+                      ;; N+1 legacy PoP without :kem-keys must still work
+                      pop-no-kem (light-core/create-directory-pop
+                                  (:privkey-bytes agent)
+                                  (cond-> {:domain "bitecho.org"
+                                           :nickname "kem-agent"
+                                           :pubkey (:pubkey-hex agent)
+                                           :home-set ["ns1"]
+                                           :epoch ep}
+                                    with-suites? (assoc :crypto-suites suites)))
+                      pop-ok? (true? (light-core/verify-directory-pop pop-with-kem))
+                      pop-legacy-ok? (true? (light-core/verify-directory-pop pop-no-kem))
+                      ;; Tampering :kem/seq or stripping :kem-keys after signing MUST fail PoP
+                      tampered-seq-pop (assoc-in pop-with-kem [:kem-keys :kem/seq] (inc kseq))
+                      stripped-kem-pop (dissoc pop-with-kem :kem-keys)
+                      malformed-kem-pop (assoc pop-with-kem :kem-keys {:kem/seq 0 :kem/alg "rsa"})
+                      tampered-pop-rejected? (and (false? (light-core/verify-directory-pop tampered-seq-pop))
+                                                  (false? (light-core/verify-directory-pop stripped-kem-pop))
+                                                  (false? (light-core/verify-directory-pop malformed-kem-pop)))
+                      ;; Validate directory register request fails closed on malformed/tampered :kem-keys
+                      bad-reg (light-core/validate-directory-register-request
+                               {:net-uri "bitecho.org" :dir-path "kem-agent" :pop malformed-kem-pop :current-epoch ep})
+                      good-reg (light-core/validate-directory-register-request
+                                {:net-uri "bitecho.org" :dir-path "kem-agent" :pop pop-with-kem :current-epoch ep})
+                      ;; Countersign & wire roundtrip
+                      cs (light-core/countersign-directory-pop (:privkey-bytes dir-auth) (:pubkey-hex dir-auth) pop-with-kem ep)
+                      wmap (:wire-map cs)
+                      v-wire (light-core/verify-directory-descriptor wmap (:pubkey-hex dir-auth) ep)
+                      ;; Tampered wire descriptor :kem-keys (both value flip and malformed shape) MUST fail verification
+                      tampered-wire (assoc-in wmap ["kem_keys" "x25519_pub"] (apply str (repeat 64 "f")))
+                      v-tampered-wire (light-core/verify-directory-descriptor tampered-wire (:pubkey-hex dir-auth) ep)
+                      malformed-wire (assoc wmap "kem_keys" {"kem_seq" 0 "kem_alg" "rsa"})
+                      v-malformed-wire (light-core/verify-directory-descriptor malformed-wire (:pubkey-hex dir-auth) ep)
+                      ;; Verify normalized output fields
+                      norm-kem (get-in v-wire [:descriptor :kem-keys])]
+                  (and pop-ok?
+                       pop-legacy-ok?
+                       tampered-pop-rejected?
+                       (false? (:ok? bad-reg))
+                       (= 400 (:status bad-reg))
+                       (true? (:ok? good-reg))
+                       (true? (:ok? cs))
+                       (true? (:ok? v-wire))
+                       (= kseq (:kem/seq norm-kem))
+                       (= (:x25519-pub base-kem) (:x25519-pub norm-kem))
+                       (= (:mlkem768-ek base-kem) (:mlkem768-ek norm-kem))
+                       (= kseq (get-in wmap ["kem_keys" "kem_seq"]))
+                       (false? (:ok? v-tampered-wire))
+                       (false? (:ok? v-malformed-wire))
+                       (= "invalid-kem-keys" (:error v-malformed-wire))))))]
+      (is (true? (:pass? res)) (pr-str res)))
+
+    (testing "exec-directory-register embeds state :kem-keys into :http/post-directory pop"
+      (let [agent (make-ed-id "dir-exec-agent")
+            kem-meta (kp/generate-fresh-kem-keys-metadata)
+            st (-> (light-core/init-light-state {:pubkey (:pubkey-hex agent)
+                                                 :pubkey-hex (:pubkey-hex agent)
+                                                 :kem-keys (:kem-keys kem-meta)}
+                                                {:subnet-id "bitecho.org/dev" :epoch 50})
+                   (assoc :kem-keys (:kem-keys kem-meta)))
+            reg-res (light-core/handle-command
+                     st
+                     {"cmd" "directory-register"
+                      "domain" "bitecho.org"
+                      "nickname" "kem-agent"
+                      "nodes" ["ns1"]}
+                     (:privkey-bytes agent))
+            pop-sent (get-in reg-res [:effects 0 :pop])]
+        (is (= :http/post-directory (get-in reg-res [:effects 0 :effect])))
+        (is (map? (get pop-sent "kem_keys")))
+        (is (true? (light-core/verify-directory-pop pop-sent)))))))
+
+;; =============================================================================
+;; 3. Non-Breaking Encrypted Broadcast Receive, Decrypt, Replay Dedup & Keybox Fetch Guard
+;; =============================================================================
+
+(deftest prop-phase1b-encrypted-broadcast-wire-decrypt-and-fetch-guard-test
+  (testing "Generative (Rule 1, 50 trials): :p2p-encrypted-broadcast decrypts via keyring, enforces T-ENC-2 outer sig first, triggers bounded keybox fetch on miss, and keeps :p2p-broadcast cleartext unflipped"
+    (let [sender (make-ed-id "bcast-sender")
+          recv-ed (make-ed-id "bcast-receiver")
+          steward (make-mldsa65-id "bcast-steward")
+          recv-kem (kp/generate-fresh-kem-keys-metadata)
+          _ (is (true? (:ok? recv-kem)))
+          member-keys (assoc (:member-keys recv-kem) :member-id (:pubkey-hex recv-ed))
+          res (tc/quick-check
+               50
+               (prop/for-all
+                [suite (gen/elements [sb/mti-cipher-suite sb/secondary-cipher-suite])
+                 sub (gen/elements ["chat/simon-nexus-axiom" "bitecho.org/team" "bitecho.org/dev"])
+                 key-ep (gen/choose 1 10)
+                 seq-n (gen/choose 1 500)
+                 msg-idx (gen/choose 1 9999)]
+                (let [txt (str "secret-payload-" msg-idx)
+                      mk (crypto/sha256 (fressian/utf8->bytes (str "bcast-mk-" sub "-" key-ep)))
+                      bundle (:bundle (sb/seal-epoch-keybox-bundle
+                                       {:subnet-id sub
+                                        :key-epoch key-ep
+                                        :min-key-epoch key-ep
+                                        :reason :scheduled
+                                        :epoch-master-key mk
+                                        :stewards [steward]
+                                        :members [(assoc (:kem-keys recv-kem) :member-id (:pubkey-hex recv-ed))]}))
+                      verify-opts {:subnet-id sub
+                                   :trusted-stewards [(:principal-id steward)]
+                                   :threshold 1
+                                   :require-pqc? true}
+                      kr0 (sb/init-keybox-keyring-state)
+                      kr1 (:state (sb/apply-verified-keybox-bundle kr0 bundle member-keys verify-opts))
+                      sealed-res (sb/seal-subnet-broadcast
+                                  {:subnet-id sub
+                                   :key-epoch key-ep
+                                   :suite-id suite
+                                   :sender (:pubkey-hex sender)
+                                   :privkey (:privkey-bytes sender)
+                                   :seq seq-n
+                                   :text txt
+                                   :epoch 200
+                                   :burn-amount 0
+                                   :epoch-master-key mk})
+                      enc-env (:envelope sealed-res)
+                      wire-enc (fressian/encode-canonical enc-env)
+                      ;; State A: Keyring already has epoch master key
+                      st-with-key (-> (light-core/init-light-state {:pubkey (:pubkey-hex recv-ed)}
+                                                                   {:subnet-id sub :epoch 200})
+                                      (assoc :subscribed-subnets #{sub}
+                                             :keybox-keyring kr1
+                                             :kem-member-keys member-keys))
+                      r-ok (light-core/handle-wire-payload st-with-key wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
+                      ;; Replay duplicate must drop cleanly without double-delivering
+                      r-dup (light-core/handle-wire-payload (:state r-ok) wire-enc (:privkey-bytes recv-ed) {:now-ms 10001})
+                      ;; T-ENC-2: Forged outer signature rejects BEFORE keyring/dedup/fetch
+                      forged-env (assoc enc-env :signature (apply str (repeat 128 "0")))
+                      r-forged (light-core/handle-wire-payload st-with-key (fressian/encode-canonical forged-env) (:privkey-bytes recv-ed) {:now-ms 10002})
+                      ;; State B: Missing epoch key triggers bounded :http/fetch-keybox-bundle & pending decrypt on bundle commit
+                      st-cold (-> (light-core/init-light-state {:pubkey (:pubkey-hex recv-ed)}
+                                                               {:subnet-id sub :epoch 200})
+                                  (assoc :subscribed-subnets #{sub}
+                                         :keybox-keyring kr0
+                                         :kem-member-keys member-keys))
+                      r-miss (light-core/handle-wire-payload st-cold wire-enc (:privkey-bytes recv-ed) {:now-ms 10000})
+                      fetch-eff (first (filter #(= :http/fetch-keybox-bundle (:effect %)) (:effects r-miss)))
+                      r-commit (light-core/commit-keybox-bundle-fetch-outcome
+                                (:state r-miss)
+                                fetch-eff
+                                {:ok? true :bundle bundle :verify-opts verify-opts})
+                      ;; Phase 1b guarantee: cleartext :p2p-broadcast remains accepted on default policy
+                      clear-prep (light-core/prepare-broadcast
+                                  (-> (light-core/init-light-state {:pubkey (:pubkey-hex sender)}
+                                                                   {:subnet-id sub :epoch 200 :economy-enabled? false})
+                                      (assoc :account {:balance 1000 :spendable 1000 :seq 0}))
+                                  {"subnet_id" sub "text" "cleartext-ok" "burn" 0}
+                                  (:privkey-bytes sender))
+                      r-clear (light-core/handle-wire-payload (:state r-ok) (fressian/encode-canonical (first (:net-envelopes clear-prep))) (:privkey-bytes recv-ed) {:now-ms 10003})]
+                  (and (true? (get-in r-ok [:response "ok"]))
+                       (= txt (get-in r-ok [:state :broadcast-inbox 0 :text]))
+                       (true? (get-in r-ok [:state :broadcast-inbox 0 :encrypted?]))
+                       (= "broadcast-received" (get-in r-ok [:stdout-events 0 "event"]))
+                       (true? (get-in r-ok [:stdout-events 0 "encrypted"]))
+                       (= txt (get-in r-ok [:stdout-events 0 "text"]))
+                       (empty? (get-in r-dup [:stdout-events]))
+                       (= 1 (count (get-in r-dup [:state :broadcast-inbox])))
+                       (= 1 (get-in r-dup [:state :diagnostics :broadcast-duplicates-dropped]))
+                       (false? (get-in r-forged [:response "ok"]))
+                       (= 0 (count (get-in r-forged [:state :broadcast-inbox])))
+                       (pos? (get-in r-forged [:state :diagnostics :broadcast-sig-invalid] 0))
+                       (some? fetch-eff)
+                       (= (sb/keybox-bundle-path sub key-ep) (:path fetch-eff))
+                       (pos? (get-in r-miss [:state :diagnostics :encrypted-broadcast-decrypt-failed] 0))
+                       (true? (:ok? r-commit))
+                       (= txt (get-in r-commit [:state :broadcast-inbox 0 :text]))
+                       (= "broadcast-received" (get-in r-commit [:stdout-events 0 "event"]))
+                       (= "cleartext-ok" (get-in r-clear [:state :broadcast-inbox 1 :text]))))))]
+      (is (true? (:pass? res)) (pr-str res)))))
+
+(deftest test-phase1b-wire-dispatch-init-state-and-default-kdf
+  (testing "init-light-state propagates :kem-keys, dispatch-wire-effects! fulfills :http/fetch-keybox-bundle, and default PBKDF2 iterations succeed once"
+    (let [ed-seed (crypto/sha256 (fressian/utf8->bytes "d93-default-kdf-seed"))
+          ed-kp (crypto/pure-ed25519-keypair ed-seed)
+          ed-pub (basalt/bytes->hex (:public ed-kp))
+          pass "default-kdf-passphrase!"
+          ks0 (kp/seal-keystore-edn {:pubkey ed-pub
+                                     :seed-bytes ed-seed
+                                     :passphrase pass
+                                     :created-ms 2000})
+          prov (kp/provision-keystore-kem-keys {:keystore-map ks0 :passphrase pass})
+          open1 (kp/open-keystore-edn (:keystore-map prov) pass)
+          kem1 (kp/open-keystore-kem-keys open1)
+          _ (is (true? (:ok? prov)))
+          _ (is (true? (:ok? kem1)))
+          st0 (light-core/init-light-state {:pubkey ed-pub :kem-keys (:kem-keys kem1)}
+                                           {:subnet-id "bitecho.org/dev" :epoch 200})
+          _ (is (= (:kem-keys kem1) (:kem-keys st0)))
+          st-with-secrets (assoc st0
+                                 :kem-member-keys (:member-keys kem1)
+                                 :epoch-master-key (crypto/sha256 (fressian/utf8->bytes "dummy-emk")))
+          sanitized (first (light-core/sanitize-core-state-for-persistence st-with-secrets))
+          _ (is (= (:kem-keys kem1) (:kem-keys sanitized)))
+          _ (is (nil? (:kem-member-keys sanitized)))
+          _ (is (nil? (:epoch-master-key sanitized)))
+          ;; End-to-end dispatch-wire-effects! smoke
+          sender (make-ed-id "dispatch-sender")
+          recv-ed (make-ed-id "dispatch-receiver")
+          steward (make-mldsa65-id "dispatch-steward")
+          member-keys (assoc (:member-keys kem1) :member-id (:pubkey-hex recv-ed))
+          sub "bitecho.org/dev"
+          key-ep 7
+          mk (crypto/sha256 (fressian/utf8->bytes "dispatch-mk-7"))
+          bundle (:bundle (sb/seal-epoch-keybox-bundle
+                           {:subnet-id sub
+                            :key-epoch key-ep
+                            :min-key-epoch key-ep
+                            :reason :scheduled
+                            :epoch-master-key mk
+                            :stewards [steward]
+                            :members [(assoc (:kem-keys kem1) :member-id (:pubkey-hex recv-ed))]}))
+          verify-opts {:subnet-id sub
+                       :trusted-stewards [(:principal-id steward)]
+                       :threshold 1
+                       :require-pqc? true}
+          sealed-res (sb/seal-subnet-broadcast
+                      {:subnet-id sub
+                       :key-epoch key-ep
+                       :suite-id sb/mti-cipher-suite
+                       :sender (:pubkey-hex sender)
+                       :privkey (:privkey-bytes sender)
+                       :seq 11
+                       :text "dispatch-ok"
+                       :epoch 200
+                       :burn-amount 0
+                       :epoch-master-key mk})
+          wire-enc (fressian/encode-canonical (:envelope sealed-res))
+          cold-st (-> (light-core/init-light-state {:pubkey (:pubkey-hex recv-ed)}
+                                                   {:subnet-id sub :epoch 200})
+                      (assoc :subscribed-subnets #{sub}
+                             :keybox-keyring (sb/init-keybox-keyring-state)
+                             :kem-member-keys member-keys))
+          r-miss (light-core/handle-wire-payload cold-st wire-enc (:privkey-bytes recv-ed) {:now-ms 30000})
+          st-atom (atom (:state r-miss))
+          ev-atom (atom [])
+          dispatched-atom (atom [])]
+      (ln-shared/dispatch-wire-effects!
+       (:effects r-miss)
+       {:fetch-keybox-bundle!
+        (fn [eff id sa _sf eo rurl]
+          (swap! dispatched-atom conj [eff id rurl])
+          (let [res (atom nil)]
+            (swap! sa (fn [s]
+                        (let [c (light-core/commit-keybox-bundle-fetch-outcome
+                                 s eff {:ok? true :bundle bundle :verify-opts verify-opts})]
+                          (reset! res c)
+                          (:state c))))
+            (doseq [ev (:stdout-events @res)]
+              (eo ev))))}
+       {:pubkey-hex (:pubkey-hex recv-ed) :kem-member-keys member-keys}
+       st-atom nil #(swap! ev-atom conj %) "https://devnet.bitecho.org")
+      (is (= 1 (count @dispatched-atom)))
+      (is (= "dispatch-ok" (get-in @st-atom [:broadcast-inbox 0 :text])))
+      (is (= "broadcast-received" (get-in @ev-atom [0 "event"]))))))

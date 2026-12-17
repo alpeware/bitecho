@@ -397,14 +397,26 @@
                    cert-data (or restored-cert (dtls/generate-cert))
                    fp (or (:fingerprint meta-m) (normalize-fingerprint (:fingerprint cert-data)))
                    ice-creds (or (:ice-creds meta-m) (generate-random-ice-creds node-id fp))
-                   mldsa-res (kp/open-keystore-mldsa65 opened)]
-               (if-not (:ok? mldsa-res)
+                   mldsa-res (kp/open-keystore-mldsa65 opened)
+                   kem-res (kp/open-keystore-kem-keys opened)]
+               (cond
+                 (not (:ok? mldsa-res))
                  {:ok? false
                   :error :keystore-unlock-failed
                   :diagnostics (conj (vec diagnostics)
                                      {:effect :diagnose
                                       :reason :keystore-unlock-failed
                                       :detail (:error mldsa-res)})}
+
+                 (not (:ok? kem-res))
+                 {:ok? false
+                  :error :keystore-unlock-failed
+                  :diagnostics (conj (vec diagnostics)
+                                     {:effect :diagnose
+                                      :reason :keystore-unlock-failed
+                                      :detail (:error kem-res)})}
+
+                 :else
                  (cond-> {:ok? true
                           :node-id node-id
                           :key-provider provider
@@ -426,7 +438,11 @@
                    (assoc :principal-id (:principal-id mldsa-res)
                           :sig-alg (:sig-alg mldsa-res)
                           :mldsa65-pk-hex (:pk-hex mldsa-res)
-                          :mldsa65-privkey-bytes (:private-key mldsa-res))))))))
+                          :mldsa65-privkey-bytes (:private-key mldsa-res))
+
+                   (:present? kem-res)
+                   (assoc :kem-keys (:kem-keys kem-res)
+                          :kem-member-keys (:member-keys kem-res))))))))
 
        ;; Case 2: Legacy node-identity.edn exists -> migrate if passphrase supplied, else loud advisory
        (.exists legacy-file)
@@ -480,13 +496,24 @@
        ;; Case 3: Fresh state-dir
        :else
        (if-not (str/blank? (str passphrase))
-         (let [fresh-pqc (kp/generate-fresh-mldsa65-metadata)]
-           (if-not (:ok? fresh-pqc)
+         (let [fresh-pqc (kp/generate-fresh-mldsa65-metadata)
+               fresh-kem (when (:ok? fresh-pqc) (kp/generate-fresh-kem-keys-metadata))]
+           (cond
+             (not (:ok? fresh-pqc))
              {:ok? false
               :error (or (:error fresh-pqc) :mldsa65-keygen-failed)
               :diagnostics (conj (vec diagnostics)
                                  (or (:diagnose fresh-pqc)
                                      {:effect :diagnose :reason :mldsa65-keygen-failed}))}
+
+             (not (:ok? fresh-kem))
+             {:ok? false
+              :error (or (:error fresh-kem) :kem-keygen-failed)
+              :diagnostics (conj (vec diagnostics)
+                                 (or (:diagnose fresh-kem)
+                                     {:effect :diagnose :reason :kem-keygen-failed}))}
+
+             :else
              (let [seed (crypto/random-bytes 32)
                    provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
                    kp-map (crypto/pure-ed25519-keypair seed)
@@ -497,7 +524,8 @@
                                   :key-pem (encode-private-key-pem (:key cert-data))
                                   :fingerprint fp
                                   :ice-creds ice-creds}
-                                 (:metadata-patch fresh-pqc))
+                                 (:metadata-patch fresh-pqc)
+                                 (:metadata-patch fresh-kem))
                    sealed-ks (kp/seal-keystore-edn {:pubkey (kp/public-key provider)
                                                     :seed-bytes seed
                                                     :passphrase passphrase
@@ -524,6 +552,8 @@
                 :sig-alg (:sig-alg fresh-pqc)
                 :mldsa65-pk-hex (:pk-hex fresh-pqc)
                 :mldsa65-privkey-bytes (:private-key fresh-pqc)
+                :kem-keys (:kem-keys fresh-kem)
+                :kem-member-keys (:member-keys fresh-kem)
                 :live-mldsa65-atom (atom pqc-live)
                 :diagnostics (vec diagnostics)})))
          (let [legacy (load-or-create-node-identity! state-dir node-id)

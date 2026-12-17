@@ -1005,7 +1005,9 @@
     ;; BIP-047 PQC identity & enforcement policy keys
     "principal-id" "sig-alg" "require-pqc?" "require-pqc-identity?" "pqc-suite-required-rejected"
     ;; ARTIFACT-DATALOG-QUERY live multi-actor tracker fold monotonic high-water seqs (keyed by 88-hex pubkey)
-    "tracker-actor-high-water-seqs"})
+    "tracker-actor-high-water-seqs"
+    ;; BIP B Phase 1b public KEM identity & encrypted broadcast metadata (ZERO secrets persisted)
+    "kem-keys" "kem-seq" "kem-alg" "x25519-pub" "mlkem768-ek" "encrypted" "encrypted?"})
 
 (def ^:private allowed-persistence-keys-compact
   (into #{} (map #(str/replace % #"[-?]" "") allowed-persistence-keys)))

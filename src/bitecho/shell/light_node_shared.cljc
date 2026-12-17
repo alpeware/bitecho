@@ -56,6 +56,18 @@
            (when (map? live)
              (select-keys live [:mldsa65-pk-hex :mldsa65-privkey-bytes :principal-id])))))
 
+(defn dispatch-wire-effects!
+  "Drains bounded wire-ingress effects (e.g. `:http/fetch-keybox-bundle`) when `io`
+   supplies `:fetch-keybox-bundle!`."
+  [effects io identity state-atom state-file event-out relay-url]
+  (when (seq effects)
+    (when-let [fetch-fn (:fetch-keybox-bundle! io)]
+      (doseq [eff effects]
+        (when (= :http/fetch-keybox-bundle (:effect eff))
+          (try
+            (fetch-fn eff identity state-atom state-file event-out relay-url)
+            (catch #?(:clj Throwable :cljs :default) _ nil)))))))
+
 ;; =============================================================================
 ;; 1. Shared Envelope Routing (`route-net-envelope!`, `send-routed-envelopes!`)
 ;; =============================================================================
@@ -1323,6 +1335,8 @@
                    (catch #?(:clj Throwable :cljs :default) _ nil)))
             (doseq [ev (:stdout-events r)]
               ((:event-out io) ev))
+            (when (seq (:effects r))
+              (dispatch-wire-effects! (:effects r) io identity state-atom state-file (:event-out io) effective-relay-url))
             (when-let [dial-info (:p2p-dial r)]
               ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) (:event-out io) dial-info))
             (when (seq (:net-envelopes r))
@@ -1529,6 +1543,8 @@
                         (reset! state-atom (:state r))
                         (when (and state-file (seq (:cache-effects r)))
                           ((:execute-cache-effects! io) state-file (:cache-effects r) state-atom))
+                        (when (seq (:effects r))
+                          (dispatch-wire-effects! (:effects r) io identity state-atom state-file (:event-out opts) relay-url))
                         (when (and (:p2p-dial r) (:p2p-peers-atom opts))
                           ((:dial-p2p-peer! io) state-atom (:p2p-peers-atom opts) (:ingress-peers-atom opts)
                                                 (:mdns-atom opts) priv-bytes (:event-out opts) (:p2p-dial r)))
@@ -2737,6 +2753,9 @@
                                (catch #?(:clj Throwable :cljs :default) _ nil)))
                         (when (and event-out (seq (:stdout-events res)))
                           (doseq [ev (:stdout-events res)] (event-out ev)))
+                        (when (seq (:effects res))
+                          (dispatch-wire-effects! (:effects res) io identity state-atom state-file event-out
+                                                  (or (:relay-url opts) (:relay-url @state-atom))))
                         (when-let [dial-info (:p2p-dial res)]
                           ((:dial-p2p-peer! io) state-atom p2p-peers-atom ingress-peers-atom mdns-atom (:privkey-bytes identity) event-out dial-info))
                         (when (seq (:net-envelopes res))

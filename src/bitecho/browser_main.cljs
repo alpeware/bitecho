@@ -176,7 +176,7 @@
     (seq? x) (mapv redact-for-js x)
     :else x))
 
-(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event!)
+(declare send-to-all-channels! send-chain-state-query! set-p2p-channel-state dial-browser-p2p-peer! handle-inbound-wire-envelope! route-browser-envelope! poll-relay-envelopes! ack-relay-envelopes! submit-relay-envelope! fetch-relay-chain-state! apply-p2p-liveness-event! browser-read-auth-fetch-opts)
 
 (defn- prune-ghost-sessions
   "Removes restored sessions whose ephemeral/session keys (:tx-key, :ephemeral-priv)
@@ -1690,6 +1690,79 @@
                (try (js/clearTimeout tid) (catch :default _ nil))
                (resolve {:ok false :error (str "wire-rpc-send-failed:" (.-message e))})))))))))
 
+(defn- execute-browser-wire-keybox-effects!
+  "Bounded runtime executor for `:http/fetch-keybox-bundle` on Browser when unlocked `:kem-member-keys` exist."
+  [node-atom effs]
+  (let [snap (when (and node-atom @node-atom) @node-atom)
+        mkeys (:kem-member-keys snap)
+        raw-rurl (:relay-url snap)
+        base (when (and (map? mkeys) raw-rurl (not (str/blank? (str raw-rurl))))
+               (relay/normalize-relay-base-url raw-rurl))]
+    (when (and base (exists? js/fetch) (seq effs))
+      (doseq [eff effs]
+        (when (= :http/fetch-keybox-bundle (:effect eff))
+          (let [sub (:subnet-id eff)
+                path (:path eff)
+                commit!
+                (fn [outcome]
+                  (let [res-atom (atom nil)]
+                    (swap! node-atom
+                           (fn [curr]
+                             (let [c (light-core/commit-keybox-bundle-fetch-outcome (:light-state curr) eff outcome)]
+                               (reset! res-atom c)
+                               (assoc curr :light-state (:state c)))))
+                    (when-let [c @res-atom]
+                      (doseq [ev (:stdout-events c)]
+                        (when (= "broadcast-received" (get ev "event"))
+                          (emit-browser-event! node-atom {:type "broadcast-received"
+                                                          :from (get ev "from")
+                                                          :seq (get ev "seq")
+                                                          :text (get ev "text")
+                                                          :subnet-id (get ev "subnet_id")
+                                                          :encrypted (true? (get ev "encrypted"))
+                                                          :timestamp-ms (.now js/Date)})))
+                      (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+                      (notify-ui-listeners!))))]
+            (-> (js/fetch (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
+                               "&path=" (js/encodeURIComponent (str path)))
+                          (browser-read-auth-fetch-opts node-atom "GET" "/artifact/v1/pointer" sub))
+                (.then (fn [pr]
+                         (if-not (and pr (.-ok pr))
+                           (commit! {:ok? false :error :keybox-bundle-pointer-failed})
+                           (-> (.text pr)
+                               (.then (fn [ptxt]
+                                        (let [parsed (or (try (let [j (.parse js/JSON ptxt)]
+                                                                (when (object? j) (js->clj j :keywordize-keys true)))
+                                                              (catch :default _ nil))
+                                                         (try (edn/read-string ptxt) (catch :default _ nil)))
+                                              raw-ptr (when (map? parsed) (or (:pointer parsed) parsed))
+                                              v (when raw-ptr (core-infra/verify-fetched-artifact-pointer raw-ptr sub path))]
+                                          (if-not (:ok? v)
+                                            (commit! {:ok? false :error :keybox-bundle-pointer-failed})
+                                            (let [cid (:pointer/target (:pointer v))
+                                                  blob-path (str "/artifact/v1/blob/" cid)
+                                                  blob-opts (browser-read-auth-fetch-opts node-atom "GET" blob-path sub)]
+                                              (-> (js/fetch (str base blob-path "?subnet=" (js/encodeURIComponent (str sub)))
+                                                            blob-opts)
+                                                  (.then (fn [br]
+                                                           (if-not (and br (.-ok br))
+                                                             (commit! {:ok? false :error :keybox-bundle-fetch-failed})
+                                                             (-> (.arrayBuffer br)
+                                                                 (.then (fn [ab]
+                                                                          (let [u8 (js/Uint8Array. ab)
+                                                                                vres (browser-cli/verify-artifact-bytes cid u8)]
+                                                                            (if-not (:ok? vres)
+                                                                              (commit! {:ok? false :error :keybox-bundle-cid-mismatch})
+                                                                              (commit! {:ok? true
+                                                                                        :body-bytes u8
+                                                                                        :member-keys mkeys
+                                                                                        :verify-opts (cond-> {:subnet-id sub}
+                                                                                                       (seq (get-in @node-atom [:light-state :bootstrap :stewards]))
+                                                                                                       (assoc :trusted-stewards (get-in @node-atom [:light-state :bootstrap :stewards])))})))))))))
+                                                  (.catch (fn [_] (commit! {:ok? false :error :keybox-bundle-fetch-failed})))))))))
+                               (.catch (fn [_] (commit! {:ok? false :error :keybox-bundle-pointer-failed})))))))
+                (.catch (fn [_] (commit! {:ok? false :error :keybox-bundle-pointer-failed}))))))))))
+
 (defn handle-inbound-wire-envelope!
   "Processes an incoming wire envelope, updates light state, handles decrypted messages,
    and replies over the WebRTC mesh DataChannel."
@@ -1803,6 +1876,8 @@
           (route-browser-envelope! node-atom reply-env))
         (when-let [dial-info (:p2p-dial res)]
           (dial-browser-p2p-peer! node-atom dial-info))
+        (when (seq (:effects res))
+          (execute-browser-wire-keybox-effects! node-atom (:effects res)))
         (doseq [m new-direct-msgs]
           (emit-browser-event! node-atom
                                {:type "message-received"

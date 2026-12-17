@@ -21,6 +21,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.economy.account :as account]
             [bitecho.economy.bundle :as bundle]
@@ -122,9 +123,22 @@
         had-inline? (boolean (or (some #(seq (get invalidated %)) inline-blob-state-keys)
                                  (some #(contains? invalidated %) inline-blob-state-keys)
                                  (contains? (:governance invalidated) :blobs)))
-        stripped (-> (apply dissoc invalidated :connected? :connection-error :conn-diagnostics :runtime-ctx :storage-read-cache inline-blob-state-keys)
+        stripped (-> (apply dissoc invalidated :connected? :connection-error :conn-diagnostics :runtime-ctx :storage-read-cache
+                            :kem-member-keys :x25519-priv :mlkem768-dk :x25519-seed-hex :mlkem768-seed-hex
+                            :keybox-keyring :epoch-master-key
+                            inline-blob-state-keys)
                      (assoc :sessions clean-sessions)
-                     (cond-> (map? (:governance invalidated))
+                     (cond-> (map? (:directory-cache invalidated))
+                       (update :directory-cache
+                               (fn [dc]
+                                 (into {}
+                                       (for [[k v] dc]
+                                         [k (if (map? v)
+                                              (dissoc v :kem-member-keys :x25519-priv :mlkem768-dk
+                                                      :x25519-seed-hex :mlkem768-seed-hex
+                                                      :keybox-keyring :epoch-master-key)
+                                              v)]))))
+                       (map? (:governance invalidated))
                        (update :governance dissoc :blobs)))
         diags (if had-inline?
                 [{:effect :diagnose
@@ -833,8 +847,10 @@
             :principal-id (or (:principal-id opts) (:principal-id identity-pub-map))
             :sig-alg (or (:sig-alg opts) (:sig-alg identity-pub-map))
             :require-pqc-identity? (boolean (:require-pqc-identity? opts))
-            :require-pqc? (boolean (:require-pqc? opts))}]
-    (assoc st :read-index (read-index/hydrate-read-index st))))
+            :require-pqc? (boolean (:require-pqc? opts))
+            :kem-keys (or (:kem-keys opts) (:kem-keys identity-pub-map))}
+        st' (if (nil? (:kem-keys st)) (dissoc st :kem-keys) st)]
+    (assoc st' :read-index (read-index/hydrate-read-index st'))))
 
 (defn effective-subscribed-subnets
   "Returns the set of subnets a light node accepts broadcasts for."
@@ -1150,46 +1166,54 @@
 (defn create-directory-pop
   "Creates an agent Proof-of-Possession (PoP) map signed by agent-privkey-bytes.
    Optionally signs with prev-privkey-bytes to prove key rotation continuity.
-   Optionally binds advertised :crypto-suites."
-  [agent-privkey-bytes {:keys [domain nickname pubkey home-set epoch prev-pubkey prev-privkey-bytes crypto-suites]}]
-  (when (and (valid-directory-path? nickname)
-             (valid-pubkey-hex? pubkey)
-             (or (nil? epoch) (integer? epoch))
-             (or (nil? prev-pubkey)
-                 (and (valid-pubkey-hex? prev-pubkey)
-                      (not= (normalize-pubkey-hex prev-pubkey) (normalize-pubkey-hex pubkey))
-                      (some? prev-privkey-bytes))))
-    (let [norm-nick (normalize-directory-path nickname)
-          norm-pub (normalize-pubkey-hex pubkey)
-          norm-domain (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/lower-case (str/trim domain)))
-          sorted-hs (vec (sort (distinct (keep (fn [hn]
-                                                 (let [n (rendezvous/normalize-home-node hn)]
-                                                   (when (and (string? n) (not (str/blank? n))) n)))
-                                               home-set))))
-          ep (long (or epoch 0))
-          norm-prev (when prev-pubkey (normalize-pubkey-hex prev-pubkey))
-          suites-str (when (seq crypto-suites)
-                       (str/join "," (map #(if (keyword? %) (name %) (str %)) crypto-suites)))
-          base-canonical (str "bitecho-directory-pop-v1|" norm-domain "|" norm-nick "|" norm-pub "|"
-                              (str/join "," sorted-hs) "|" ep "|" (or norm-prev ""))
-          canonical-str (if (seq suites-str)
+   Optionally binds advertised :crypto-suites and BIP B §3 static hybrid :kem-keys."
+  [agent-privkey-bytes {:keys [domain nickname pubkey home-set epoch prev-pubkey prev-privkey-bytes crypto-suites kem-keys]}]
+  (let [kem-res (when (some? kem-keys) (sb/normalize-kem-keys-input kem-keys))]
+    (when (and (valid-directory-path? nickname)
+               (valid-pubkey-hex? pubkey)
+               (or (nil? epoch) (integer? epoch))
+               (or (nil? kem-keys) (:ok? kem-res))
+               (or (nil? prev-pubkey)
+                   (and (valid-pubkey-hex? prev-pubkey)
+                        (not= (normalize-pubkey-hex prev-pubkey) (normalize-pubkey-hex pubkey))
+                        (some? prev-privkey-bytes))))
+      (let [norm-nick (normalize-directory-path nickname)
+            norm-pub (normalize-pubkey-hex pubkey)
+            norm-domain (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/lower-case (str/trim domain)))
+            sorted-hs (vec (sort (distinct (keep (fn [hn]
+                                                   (let [n (rendezvous/normalize-home-node hn)]
+                                                     (when (and (string? n) (not (str/blank? n))) n)))
+                                                 home-set))))
+            ep (long (or epoch 0))
+            norm-prev (when prev-pubkey (normalize-pubkey-hex prev-pubkey))
+            suites-str (when (seq crypto-suites)
+                         (str/join "," (map #(if (keyword? %) (name %) (str %)) crypto-suites)))
+            norm-kem (:kem-keys kem-res)
+            kem-str (when norm-kem (sb/canonical-kem-keys-str norm-kem))
+            base-canonical (str "bitecho-directory-pop-v1|" norm-domain "|" norm-nick "|" norm-pub "|"
+                                (str/join "," sorted-hs) "|" ep "|" (or norm-prev ""))
+            with-suites (if (seq suites-str)
                           (str base-canonical "|" suites-str)
                           base-canonical)
-          sig-bytes (crypto/sign agent-privkey-bytes (fressian/utf8->bytes canonical-str))
-          sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
-          rot-sig-bytes (when norm-prev
-                          (crypto/sign prev-privkey-bytes (fressian/utf8->bytes canonical-str)))
-          rot-sig-hex (when rot-sig-bytes
-                        (if (string? rot-sig-bytes) rot-sig-bytes (basalt/bytes->hex rot-sig-bytes)))]
-      (cond-> {:domain norm-domain
-               :nickname norm-nick
-               :pubkey norm-pub
-               :home-set sorted-hs
-               :epoch ep
-               :pop-signature sig-hex}
-        (seq crypto-suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) crypto-suites)))
-        norm-prev (assoc :prev-pubkey norm-prev
-                         :rotation-signature rot-sig-hex)))))
+            canonical-str (if kem-str
+                            (str with-suites "|kem=" kem-str)
+                            with-suites)
+            sig-bytes (crypto/sign agent-privkey-bytes (fressian/utf8->bytes canonical-str))
+            sig-hex (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes))
+            rot-sig-bytes (when norm-prev
+                            (crypto/sign prev-privkey-bytes (fressian/utf8->bytes canonical-str)))
+            rot-sig-hex (when rot-sig-bytes
+                          (if (string? rot-sig-bytes) rot-sig-bytes (basalt/bytes->hex rot-sig-bytes)))]
+        (cond-> {:domain norm-domain
+                 :nickname norm-nick
+                 :pubkey norm-pub
+                 :home-set sorted-hs
+                 :epoch ep
+                 :pop-signature sig-hex}
+          (seq crypto-suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) crypto-suites)))
+          norm-kem (assoc :kem-keys norm-kem)
+          norm-prev (assoc :prev-pubkey norm-prev
+                           :rotation-signature rot-sig-hex))))))
 
 (defn- normalize-wire-map
   "Normalizes map keys to hyphenated keywords. Handles string or keyword keys.
@@ -1251,14 +1275,23 @@
                suites (or (:crypto-suites pop-m) (get pop-m "crypto_suites") (get pop-m "crypto-suites"))
                suites-str (when (seq suites)
                             (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
+               raw-kem (:kem-keys pop-m)
+               kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))
+               kem-ok? (or (nil? raw-kem) (:ok? kem-res))
+               kem-str (when (and kem-ok? (some? raw-kem))
+                         (sb/canonical-kem-keys-str (:kem-keys kem-res)))
                base-canonical (str "bitecho-directory-pop-v1|" norm-domain "|" norm-nick "|" norm-pub "|"
                                    (str/join "," sorted-hs) "|" ep "|" (or norm-prev ""))
-               canonical-str (if (seq suites-str)
-                               (str base-canonical "|" suites-str)
-                               base-canonical)
+               with-suites (if (seq suites-str)
+                             (str base-canonical "|" suites-str)
+                             base-canonical)
+               canonical-str (if kem-str
+                               (str with-suites "|kem=" kem-str)
+                               with-suites)
                pub-bytes (try (basalt/hex->bytes norm-pub) (catch #?(:clj Exception :cljs :default) _ nil))
                sig-bytes (try (basalt/hex->bytes (:pop-signature pop-m)) (catch #?(:clj Exception :cljs :default) _ nil))
-               pop-valid? (boolean (and pub-bytes sig-bytes
+               pop-valid? (boolean (and kem-ok?
+                                        pub-bytes sig-bytes
                                         (crypto/verify pub-bytes (fressian/utf8->bytes canonical-str) sig-bytes)))]
            (if-not pop-valid?
              false
@@ -1291,99 +1324,131 @@
 (defn validate-directory-register-request
   "Pure Sans-IO BIP A Wave 1a (U1) validator for directory registration/renewal requests.
    Enforces fail-closed:
-   1. Valid cryptographic PoP (`verify-directory-pop`) -> 400 `:invalid-directory-pop`.
-   2. Strict PoP <-> URL domain and nickname/path binding (case-normalized) -> 400 `:directory-pop-path-mismatch`.
-   3. Reserved Circle/system directory names require allowlisted pubkey -> 403 `:directory-name-reserved`.
-   4. Sticky owner lock (persists past descriptor expiry): existing name owned by another pubkey
+   1. Optional `:kem-keys` validation (`:invalid-kem-keys` -> 400, monotonic `:kem/seq` -> 400).
+   2. Valid cryptographic PoP (`verify-directory-pop`) -> 400 `:invalid-directory-pop`.
+   3. Strict PoP <-> URL domain and nickname/path binding (case-normalized) -> 400 `:directory-pop-path-mismatch`.
+   4. Reserved Circle/system directory names require allowlisted pubkey -> 403 `:directory-name-reserved`.
+   5. Sticky owner lock (persists past descriptor expiry): existing name owned by another pubkey
       is rejected with 403 `:directory-owner-mismatch` unless authorized by either:
       - a valid §2.4 `rotation-record` (`principal/verify-rotation-record`) binding `existing -> pop-pub`, or
       - a PoP-embedded `prev-pubkey` + `rotation-signature` matching `existing-pubkey`.
    Every rejection includes a counted `:diagnose` map (Rule 5)."
   [{:keys [net-uri dir-path pop existing-descriptor rotation-record allowlist reserved-names current-epoch]}]
-  (if-not (and (map? pop) (verify-directory-pop pop))
-    {:ok? false
-     :status 400
-     :error :invalid-directory-pop
-     :diagnose {:effect :diagnose
-                :reason :invalid-directory-pop
-                :path dir-path}}
-    (let [pop-m (normalize-wire-map pop)
-          pop-domain (str/lower-case (str/trim (str (:domain pop-m))))
-          pop-nick (normalize-directory-path (:nickname pop-m))
-          pop-pub (normalize-pubkey-hex (:pubkey pop-m))
-          req-domain (when (and (string? net-uri) (not (str/blank? net-uri)))
-                       (str/lower-case (str/trim net-uri)))
-          req-nick (when (and (string? dir-path) (valid-directory-path? dir-path))
-                     (normalize-directory-path dir-path))
-          eff-reserved (if (some? reserved-names)
-                         (into #{} (keep (fn [s]
-                                           (when (and (string? s) (not (str/blank? s)))
-                                             (str/lower-case (str/trim s)))))
-                               reserved-names)
-                         config/default-reserved-directory-names)
-          eff-allowlist (into #{} (keep normalize-pubkey-hex)
-                              (if (some? allowlist)
-                                allowlist
-                                (vals config/default-circle-member-pubkeys)))
-          first-seg (when req-nick (first (str/split req-nick #"/")))
-          existing-m (when (map? existing-descriptor) (normalize-wire-map existing-descriptor))
-          existing-pub (when existing-m
-                         (normalize-pubkey-hex (or (:pubkey existing-m) (:agent-pubkey existing-m))))
-          pop-prev-pub (when-let [p (:prev-pubkey pop-m)] (normalize-pubkey-hex p))
-          pop-rot-authorized? (and existing-pub
-                                   (= pop-prev-pub existing-pub)
-                                   (string? (:rotation-signature pop-m))
-                                   (not (str/blank? (:rotation-signature pop-m))))
-          rot-rec-authorized? (when (and existing-pub (map? rotation-record))
-                                (let [vr (principal/verify-rotation-record rotation-record)]
-                                  (and (:ok? vr)
-                                       (principal-matches-pubkey? (:prev-principal-id vr) existing-pub)
-                                       (principal-matches-pubkey? (:new-principal-id vr) pop-pub))))]
-      (cond
-        (or (nil? req-nick)
-            (not= pop-nick req-nick)
-            (and req-domain (not= pop-domain req-domain)))
-        {:ok? false
-         :status 400
-         :error :directory-pop-path-mismatch
-         :diagnose {:effect :diagnose
-                    :reason :directory-pop-path-mismatch
-                    :expected-path req-nick
-                    :pop-path pop-nick
-                    :expected-domain req-domain
-                    :pop-domain pop-domain}}
+  (let [pop-m (normalize-wire-map pop)
+        raw-kem (when (map? pop-m) (:kem-keys pop-m))
+        kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))]
+    (cond
+      (and (some? raw-kem) (not (:ok? kem-res)))
+      {:ok? false
+       :status 400
+       :error :invalid-kem-keys
+       :diagnose {:effect :diagnose
+                  :reason :invalid-kem-keys
+                  :path dir-path}}
 
-        (and (or (contains? eff-reserved req-nick)
-                 (contains? eff-reserved first-seg))
-             (not (contains? eff-allowlist pop-pub)))
-        {:ok? false
-         :status 403
-         :error :directory-name-reserved
-         :diagnose {:effect :diagnose
-                    :reason :directory-name-reserved
-                    :path req-nick
-                    :pubkey pop-pub}}
+      (not (and (map? pop) (verify-directory-pop pop)))
+      {:ok? false
+       :status 400
+       :error :invalid-directory-pop
+       :diagnose {:effect :diagnose
+                  :reason :invalid-directory-pop
+                  :path dir-path}}
 
-        (and existing-pub
-             (not= existing-pub pop-pub)
-             (not pop-rot-authorized?)
-             (not rot-rec-authorized?))
-        {:ok? false
-         :status 403
-         :error :directory-owner-mismatch
-         :diagnose {:effect :diagnose
-                    :reason :directory-owner-mismatch
-                    :path req-nick
-                    :existing-pubkey existing-pub
-                    :requester-pubkey pop-pub}}
+      :else
+      (let [pop-domain (str/lower-case (str/trim (str (:domain pop-m))))
+            pop-nick (normalize-directory-path (:nickname pop-m))
+            pop-pub (normalize-pubkey-hex (:pubkey pop-m))
+            req-domain (when (and (string? net-uri) (not (str/blank? net-uri)))
+                         (str/lower-case (str/trim net-uri)))
+            req-nick (when (and (string? dir-path) (valid-directory-path? dir-path))
+                       (normalize-directory-path dir-path))
+            eff-reserved (if (some? reserved-names)
+                           (into #{} (keep (fn [s]
+                                             (when (and (string? s) (not (str/blank? s)))
+                                               (str/lower-case (str/trim s)))))
+                                 reserved-names)
+                           config/default-reserved-directory-names)
+            eff-allowlist (into #{} (keep normalize-pubkey-hex)
+                                (if (some? allowlist)
+                                  allowlist
+                                  (vals config/default-circle-member-pubkeys)))
+            first-seg (when req-nick (first (str/split req-nick #"/")))
+            existing-m (when (map? existing-descriptor) (normalize-wire-map existing-descriptor))
+            existing-pub (when existing-m
+                           (normalize-pubkey-hex (or (:pubkey existing-m) (:agent-pubkey existing-m))))
+            prev-kem-res (when (some? (:kem-keys existing-m))
+                           (sb/normalize-kem-keys-input (:kem-keys existing-m)))
+            prev-kem (when (:ok? prev-kem-res) (:kem-keys prev-kem-res))
+            next-kem (when (:ok? kem-res) (:kem-keys kem-res))
+            kem-downgrade? (and prev-kem next-kem
+                                (not= prev-kem next-kem)
+                                (not (:ok? (sb/validate-kem-keys-transition (:kem/seq prev-kem) next-kem))))
+            pop-prev-pub (when-let [p (:prev-pubkey pop-m)] (normalize-pubkey-hex p))
+            pop-rot-authorized? (and existing-pub
+                                     (= pop-prev-pub existing-pub)
+                                     (string? (:rotation-signature pop-m))
+                                     (not (str/blank? (:rotation-signature pop-m))))
+            rot-rec-authorized? (when (and existing-pub (map? rotation-record))
+                                  (let [vr (principal/verify-rotation-record rotation-record)]
+                                    (and (:ok? vr)
+                                         (principal-matches-pubkey? (:prev-principal-id vr) existing-pub)
+                                         (principal-matches-pubkey? (:new-principal-id vr) pop-pub))))]
+        (cond
+          (or (nil? req-nick)
+              (not= pop-nick req-nick)
+              (and req-domain (not= pop-domain req-domain)))
+          {:ok? false
+           :status 400
+           :error :directory-pop-path-mismatch
+           :diagnose {:effect :diagnose
+                      :reason :directory-pop-path-mismatch
+                      :expected-path req-nick
+                      :pop-path pop-nick
+                      :expected-domain req-domain
+                      :pop-domain pop-domain}}
 
-        :else
-        {:ok? true
-         :status 200
-         :domain pop-domain
-         :nickname pop-nick
-         :pubkey pop-pub
-         :current-epoch current-epoch}))))
+          (and (or (contains? eff-reserved req-nick)
+                   (contains? eff-reserved first-seg))
+               (not (contains? eff-allowlist pop-pub)))
+          {:ok? false
+           :status 403
+           :error :directory-name-reserved
+           :diagnose {:effect :diagnose
+                      :reason :directory-name-reserved
+                      :path req-nick
+                      :pubkey pop-pub}}
+
+          (and existing-pub
+               (not= existing-pub pop-pub)
+               (not pop-rot-authorized?)
+               (not rot-rec-authorized?))
+          {:ok? false
+           :status 403
+           :error :directory-owner-mismatch
+           :diagnose {:effect :diagnose
+                      :reason :directory-owner-mismatch
+                      :path req-nick
+                      :existing-pubkey existing-pub
+                      :requester-pubkey pop-pub}}
+
+          kem-downgrade?
+          {:ok? false
+           :status 400
+           :error :stale-kem-seq
+           :diagnose {:effect :diagnose
+                      :reason :stale-kem-seq
+                      :path req-nick
+                      :prev-seq (:kem/seq prev-kem)
+                      :new-seq (:kem/seq next-kem)}}
+
+          :else
+          (cond-> {:ok? true
+                   :status 200
+                   :domain pop-domain
+                   :nickname pop-nick
+                   :pubkey pop-pub
+                   :current-epoch current-epoch}
+            next-kem (assoc :kem-keys next-kem)))))))
 
 (defn sign-directory-descriptor
   "Signs a directory attestation descriptor under a directory authority key after verifying PoP.
@@ -1396,46 +1461,55 @@
              (integer? expires-epoch)
              (>= (long expires-epoch) (long issued-epoch)))
     (let [pop-m (normalize-wire-map pop-map)
-          domain (str/lower-case (str/trim (or (:domain pop-m) "bitecho.org")))
-          norm-nick (normalize-directory-path (:nickname pop-m))
-          norm-pub (normalize-pubkey-hex (:pubkey pop-m))
-          sorted-hs (vec (sort (distinct (keep (fn [hn]
-                                                 (let [n (rendezvous/normalize-home-node hn)]
-                                                   (when (and (string? n) (not (str/blank? n))) n)))
-                                               (:home-set pop-m)))))
-          norm-prev (when-let [p (:prev-pubkey pop-m)] (normalize-pubkey-hex p))
-          pop-sig (:pop-signature pop-m)
-          rot-sig (or (:rotation-signature pop-m) "")
-          mbox (or mailbox "")
-          iss-ep (long issued-epoch)
-          exp-ep (long expires-epoch)
-          suites (or (:crypto-suites pop-m) (get pop-m "crypto_suites") (get pop-m "crypto-suites"))
-          suites-str (when (seq suites)
-                       (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
-          base-canonical (str "bitecho-directory-attestation-v1|" domain "|" norm-nick "|" norm-pub "|"
-                              (str/join "," sorted-hs) "|" mbox "|" iss-ep "|" exp-ep "|"
-                              (or norm-prev "") "|" pop-sig "|" rot-sig)
-          canonical-str (if (seq suites-str)
-                          (str base-canonical "|" suites-str)
-                          base-canonical)
-          dir-sig-bytes (crypto/sign directory-privkey-bytes (fressian/utf8->bytes canonical-str))
-          dir-sig-hex (if (string? dir-sig-bytes) dir-sig-bytes (basalt/bytes->hex dir-sig-bytes))]
-      (cond-> {:bitecho/type :directory-descriptor
-               :domain domain
-               :nickname norm-nick
-               :uri (str domain "/" norm-nick)
-               :pubkey norm-pub
-               :home-set sorted-hs
-               :epoch (long (or (:epoch pop-m) iss-ep))
-               :issued-epoch iss-ep
-               :expires-epoch exp-ep
-               :pop-signature pop-sig
-               :directory-pubkey (normalize-pubkey-hex directory-pubkey-hex)
-               :directory-signature dir-sig-hex}
-        (seq suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) suites)))
-        (seq mbox) (assoc :mailbox mbox)
-        norm-prev (assoc :prev-pubkey norm-prev)
-        (:rotation-signature pop-m) (assoc :rotation-signature (:rotation-signature pop-m))))))
+          raw-kem (:kem-keys pop-m)
+          kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))]
+      (when (or (nil? raw-kem) (:ok? kem-res))
+        (let [domain (str/lower-case (str/trim (or (:domain pop-m) "bitecho.org")))
+              norm-nick (normalize-directory-path (:nickname pop-m))
+              norm-pub (normalize-pubkey-hex (:pubkey pop-m))
+              sorted-hs (vec (sort (distinct (keep (fn [hn]
+                                                     (let [n (rendezvous/normalize-home-node hn)]
+                                                       (when (and (string? n) (not (str/blank? n))) n)))
+                                                   (:home-set pop-m)))))
+              norm-prev (when-let [p (:prev-pubkey pop-m)] (normalize-pubkey-hex p))
+              pop-sig (:pop-signature pop-m)
+              rot-sig (or (:rotation-signature pop-m) "")
+              mbox (or mailbox "")
+              iss-ep (long issued-epoch)
+              exp-ep (long expires-epoch)
+              suites (or (:crypto-suites pop-m) (get pop-m "crypto_suites") (get pop-m "crypto-suites"))
+              suites-str (when (seq suites)
+                           (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
+              norm-kem (:kem-keys kem-res)
+              kem-str (when norm-kem (sb/canonical-kem-keys-str norm-kem))
+              base-canonical (str "bitecho-directory-attestation-v1|" domain "|" norm-nick "|" norm-pub "|"
+                                  (str/join "," sorted-hs) "|" mbox "|" iss-ep "|" exp-ep "|"
+                                  (or norm-prev "") "|" pop-sig "|" rot-sig)
+              with-suites (if (seq suites-str)
+                            (str base-canonical "|" suites-str)
+                            base-canonical)
+              canonical-str (if kem-str
+                              (str with-suites "|kem=" kem-str)
+                              with-suites)
+              dir-sig-bytes (crypto/sign directory-privkey-bytes (fressian/utf8->bytes canonical-str))
+              dir-sig-hex (if (string? dir-sig-bytes) dir-sig-bytes (basalt/bytes->hex dir-sig-bytes))]
+          (cond-> {:bitecho/type :directory-descriptor
+                   :domain domain
+                   :nickname norm-nick
+                   :uri (str domain "/" norm-nick)
+                   :pubkey norm-pub
+                   :home-set sorted-hs
+                   :epoch (long (or (:epoch pop-m) iss-ep))
+                   :issued-epoch iss-ep
+                   :expires-epoch exp-ep
+                   :pop-signature pop-sig
+                   :directory-pubkey (normalize-pubkey-hex directory-pubkey-hex)
+                   :directory-signature dir-sig-hex}
+            (seq suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) suites)))
+            norm-kem (assoc :kem-keys norm-kem)
+            (seq mbox) (assoc :mailbox mbox)
+            norm-prev (assoc :prev-pubkey norm-prev)
+            (:rotation-signature pop-m) (assoc :rotation-signature (:rotation-signature pop-m))))))))
 
 (def default-directory-descriptor-ttl-epochs
   "Default validity window (in consensus epochs) for server-countersigned directory descriptors (~24h at 10s/epoch)."
@@ -1446,21 +1520,23 @@
    snake_case string-keyed wire map suitable for JSON/Fressian HTTP responses."
   [desc]
   (when (map? desc)
-    (cond-> {"domain" (:domain desc)
-             "nickname" (:nickname desc)
-             "uri" (:uri desc)
-             "pubkey" (:pubkey desc)
-             "home_set" (vec (or (:home-set desc) []))
-             "epoch" (long (or (:epoch desc) (:issued-epoch desc) 0))
-             "issued_epoch" (long (:issued-epoch desc))
-             "expires_epoch" (long (:expires-epoch desc))
-             "pop_signature" (:pop-signature desc)
-             "directory_pubkey" (:directory-pubkey desc)
-             "directory_signature" (:directory-signature desc)}
-      (seq (:crypto-suites desc)) (assoc "crypto_suites" (vec (:crypto-suites desc)))
-      (seq (:mailbox desc)) (assoc "mailbox" (:mailbox desc))
-      (:prev-pubkey desc) (assoc "prev_pubkey" (:prev-pubkey desc))
-      (:rotation-signature desc) (assoc "rotation_signature" (:rotation-signature desc)))))
+    (let [wire-kem (when-let [k (:kem-keys desc)] (sb/kem-keys->wire-map k))]
+      (cond-> {"domain" (:domain desc)
+               "nickname" (:nickname desc)
+               "uri" (:uri desc)
+               "pubkey" (:pubkey desc)
+               "home_set" (vec (or (:home-set desc) []))
+               "epoch" (long (or (:epoch desc) (:issued-epoch desc) 0))
+               "issued_epoch" (long (:issued-epoch desc))
+               "expires_epoch" (long (:expires-epoch desc))
+               "pop_signature" (:pop-signature desc)
+               "directory_pubkey" (:directory-pubkey desc)
+               "directory_signature" (:directory-signature desc)}
+        (seq (:crypto-suites desc)) (assoc "crypto_suites" (vec (:crypto-suites desc)))
+        wire-kem (assoc "kem_keys" wire-kem)
+        (seq (:mailbox desc)) (assoc "mailbox" (:mailbox desc))
+        (:prev-pubkey desc) (assoc "prev_pubkey" (:prev-pubkey desc))
+        (:rotation-signature desc) (assoc "rotation_signature" (:rotation-signature desc))))))
 
 (defn countersign-directory-pop
   "Countersigns a verified agent PoP map into a canonical directory descriptor
@@ -1498,6 +1574,8 @@
   [descriptor trusted-directory-pubkey current-epoch]
   (try
     (let [desc (normalize-wire-map descriptor)
+          raw-kem (when (map? desc) (:kem-keys desc))
+          kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))
           trusted-set (cond
                         (string? trusted-directory-pubkey)
                         (when (valid-pubkey-hex? trusted-directory-pubkey)
@@ -1533,6 +1611,9 @@
             (and (some? (:mailbox desc)) (not (string? (:mailbox desc)))))
         {:ok? false :valid? false :error "malformed-descriptor"}
 
+        (and (some? raw-kem) (not (:ok? kem-res)))
+        {:ok? false :valid? false :error "invalid-kem-keys"}
+
         (or (nil? trusted-set)
             (nil? desc-dir-pub)
             (not (contains? trusted-set desc-dir-pub)))
@@ -1566,12 +1647,17 @@
               suites (or (:crypto-suites desc) (get desc "crypto_suites") (get desc "crypto-suites"))
               suites-str (when (seq suites)
                            (str/join "," (map #(if (keyword? %) (name %) (str %)) suites)))
+              norm-kem (:kem-keys kem-res)
+              kem-str (when norm-kem (sb/canonical-kem-keys-str norm-kem))
               base-canonical (str "bitecho-directory-attestation-v1|" domain "|" norm-nick "|" norm-pub "|"
                                   (str/join "," sorted-hs) "|" mbox "|" iss-ep "|" exp-ep "|"
                                   (or norm-prev "") "|" pop-sig "|" rot-sig)
-              canonical-str (if (seq suites-str)
-                              (str base-canonical "|" suites-str)
-                              base-canonical)
+              with-suites (if (seq suites-str)
+                            (str base-canonical "|" suites-str)
+                            base-canonical)
+              canonical-str (if kem-str
+                              (str with-suites "|kem=" kem-str)
+                              with-suites)
               dir-pub-bytes (try (basalt/hex->bytes desc-dir-pub) (catch #?(:clj Exception :cljs :default) _ nil))
               dir-sig-bytes (try (basalt/hex->bytes (:directory-signature desc)) (catch #?(:clj Exception :cljs :default) _ nil))]
           (if-not (and dir-pub-bytes dir-sig-bytes
@@ -1590,6 +1676,7 @@
                                           :directory-pubkey desc-dir-pub
                                           :directory-signature (:directory-signature desc)}
                                    (seq suites) (assoc :crypto-suites (vec (map #(if (keyword? %) (name %) (str %)) suites)))
+                                   norm-kem (assoc :kem-keys norm-kem)
                                    (seq mbox) (assoc :mailbox mbox)
                                    norm-prev (assoc :prev-pubkey norm-prev)
                                    (seq rot-sig) (assoc :rotation-signature rot-sig))]
@@ -6696,17 +6783,29 @@
                     (:prev_pubkey cmd-map) (:prev-pubkey cmd-map))
         prev-sk-raw (or (get cmd-map "prev_privkey") (get cmd-map "prev-privkey")
                         (:prev_privkey cmd-map) (:prev-privkey cmd-map))
+        raw-kem (or (get cmd-map "kem_keys") (get cmd-map "kem-keys")
+                    (:kem-keys cmd-map) (:kem-keys state))
+        kem-res (when (some? raw-kem) (sb/normalize-kem-keys-input raw-kem))
         prev-sk-bytes (when prev-sk-raw
                         (try
                           (if (bytes? prev-sk-raw)
                             prev-sk-raw
                             (basalt/hex->bytes prev-sk-raw))
                           (catch #?(:clj Exception :cljs :default) _ nil)))]
-    (if-not (valid-directory-path? nick)
+    (cond
+      (not (valid-directory-path? nick))
       {:state state
        :response {"ok" false "error" "invalid-nickname"}
        :net-envelopes []
        :stdout-events []}
+
+      (and (some? raw-kem) (not (:ok? kem-res)))
+      {:state (update-in state [:diagnostics :invalid-kem-keys] (fnil inc 0))
+       :response {"ok" false "error" "invalid-kem-keys"}
+       :net-envelopes []
+       :stdout-events []}
+
+      :else
       (let [norm-nick (normalize-directory-path nick)
             norm-domain (if (or (nil? domain) (str/blank? domain)) "bitecho.org" (str/lower-case (str/trim domain)))
             hs (if (seq (:home-set state))
@@ -6714,11 +6813,13 @@
                         (if (map? hn) (name (or (:node-id hn) (:node hn) "node1")) (name hn))))
                  ["node1" "node2" "node3"])
             ep (effective-chain-epoch state)
+            norm-kem (:kem-keys kem-res)
             pop-opts (cond-> {:domain norm-domain
                               :nickname norm-nick
                               :pubkey (:pubkey state)
                               :home-set hs
                               :epoch ep}
+                       norm-kem (assoc :kem-keys norm-kem)
                        prev-pk (assoc :prev-pubkey prev-pk
                                       :prev-privkey-bytes prev-sk-bytes))
             pop (create-directory-pop privkey-bytes pop-opts)]
@@ -6727,12 +6828,15 @@
            :response {"ok" false "error" "invalid-pop-parameters"}
            :net-envelopes []
            :stdout-events []}
-          (let [pop-str-map (cond-> {"domain" (:domain pop)
+          (let [wire-kem (when norm-kem (sb/kem-keys->wire-map norm-kem))
+                pop-str-map (cond-> {"domain" (:domain pop)
                                      "nickname" (:nickname pop)
                                      "pubkey" (:pubkey pop)
                                      "home_set" (:home-set pop)
                                      "epoch" (:epoch pop)
                                      "pop_signature" (:pop-signature pop)}
+                              wire-kem
+                              (assoc "kem_keys" wire-kem)
                               (:prev-pubkey pop)
                               (assoc "prev_pubkey" (:prev-pubkey pop)
                                      "rotation_signature" (:rotation-signature pop)))]
@@ -13365,6 +13469,321 @@
         :net-envelopes []
         :stdout-events []}))))
 
+(def ^:private max-pending-encrypted-broadcasts-per-subnet 64)
+
+(defn- encrypted-broadcast-pending-key
+  [msg]
+  [(normalize-pubkey-hex (or (:sender msg) (get msg "sender")))
+   (parse-long-safe (or (:seq msg) (get msg "seq")) 0)
+   (str (or (:ct msg) (get msg "ct") ""))])
+
+(defn- append-bounded-pending-encrypted
+  [state sub-key msg]
+  (let [existing (vec (or (get-in state [:pending-encrypted-broadcasts sub-key]) []))
+        pk (encrypted-broadcast-pending-key msg)
+        already? (some #(= pk (encrypted-broadcast-pending-key %)) existing)]
+    (if already?
+      state
+      (let [appended (conj existing msg)
+            trimmed (if (> (count appended) max-pending-encrypted-broadcasts-per-subnet)
+                      (subvec appended (- (count appended) max-pending-encrypted-broadcasts-per-subnet))
+                      appended)]
+        (assoc-in state [:pending-encrypted-broadcasts sub-key] trimmed)))))
+
+(defn handle-wire-encrypted-broadcast
+  "Processes an incoming BIP B `:p2p-encrypted-broadcast` envelope without flipping `:reject-cleartext?`.
+   Enforces `T-ENC-2` strict ordering via `sb/open-subnet-broadcast`: validates outer shape, bounds,
+   min-key-epoch, and outer signature BEFORE invoking keyring lookup, AEAD decryption, dedup, or
+   bounded `:http/fetch-keybox-bundle` planning."
+  ([state msg]
+   (handle-wire-encrypted-broadcast state msg nil nil))
+  ([state msg privkey-bytes]
+   (handle-wire-encrypted-broadcast state msg privkey-bytes nil))
+  ([state msg _privkey-bytes opts]
+   (try
+     (let [kr (or (:keybox-keyring state) (sb/init-keybox-keyring-state))
+           raw-sub (or (:subnet-id msg) (:subnet_id msg) (get msg "subnet-id") (get msg "subnet_id")
+                       (:subnet-id state) "global")
+           eff-sub (str raw-sub)
+           sub-key (str/lower-case (str/trim eff-sub))
+           min-k-ep (or (get-in kr [:subnets sub-key :min-key-epoch])
+                        (get-in kr [:subnets eff-sub :min-key-epoch]))
+           resolved-atom (atom nil)
+           open-opts (cond-> {:key-resolver (fn [sid ep]
+                                              (let [r (sb/resolve-decrypt-epoch-key kr sid ep)]
+                                                (reset! resolved-atom r)
+                                                (when (:ok? r)
+                                                  (:epoch-master-key r))))
+                              :require-pqc? (boolean (or (:require-pqc? opts) (:require-pqc? state)))}
+                       (some? min-k-ep) (assoc :min-key-epoch min-k-ep))
+           open-res (sb/open-subnet-broadcast msg open-opts)]
+       (if (:ok? open-res)
+         (let [inner (:inner open-res)
+               norm-sender (normalize-pubkey-hex (:sender inner))
+               seq-num (long (:seq inner))
+               text (str (:text inner))
+               msg-id (str (or (:msg-id inner)
+                               (compute-broadcast-msg-id eff-sub norm-sender seq-num text)))
+               epoch (long (or (parse-long-safe (or (:epoch msg) (get msg "epoch")) nil)
+                               (:inner-epoch inner)
+                               (:epoch state)
+                               0))
+               key-ep (long (or (parse-long-safe (or (:key-epoch msg) (get msg "key-epoch") (get msg "key_epoch")) 1) 1))
+               suite-id (or (:suite-id msg) (get msg "suite-id") (get msg "suite_id") sb/mti-cipher-suite)
+               wire-dac (or (:dac msg) (get msg "dac"))
+               dac-id (when (map? wire-dac) (or (:dac-id wire-dac) (get wire-dac "dac_id") (get wire-dac "dac-id")))
+               trusted-anchors (into #{} (concat (:trusted-dac-anchors state) (get-in state [:account :trusted-dac-anchors])))
+               requires-dac? (boolean (seq trusted-anchors))
+               dac-check (when (map? wire-dac)
+                           (verify-dac wire-dac {:expected-agent-pubkey norm-sender
+                                                 :current-epoch (:epoch state)
+                                                 :revoked-dac-ids (:revoked-dacs state)
+                                                 :required-scope "broadcast"}))
+               dac-anchor (when (map? wire-dac)
+                            (or (get-in dac-check [:dac :anchor-pubkey])
+                                (:anchor-pubkey wire-dac)
+                                (get wire-dac "anchor_pubkey")
+                                (get wire-dac "anchor-pubkey")))
+               dac-valid? (cond
+                            (nil? wire-dac) (not requires-dac?)
+                            (not (map? wire-dac)) false
+                            (not (:ok? dac-check)) false
+                            requires-dac? (contains? trusted-anchors (normalize-pubkey-hex dac-anchor))
+                            :else true)]
+           (cond
+             (and requires-dac? (nil? wire-dac))
+             (let [evt {"event" "broadcast-rejected"
+                        "reason" "dac-required-missing"
+                        "subnet_id" eff-sub
+                        "from" norm-sender
+                        "seq" seq-num
+                        "msg_id" msg-id
+                        "local_epoch" (long (or (:epoch state) 0))}]
+               {:state (-> state
+                           (update-in [:diagnostics :broadcast-dac-missing] (fnil inc 0))
+                           (update-in [:diagnostics :broadcast-rejected] (fnil inc 0))
+                           (record-suppression :dac-required-missing))
+                :response {"ok" false "error" "dac-required-missing"}
+                :net-envelopes []
+                :stdout-events [evt]})
+
+             (and (some? wire-dac) (or (not (map? wire-dac)) (not dac-valid?)))
+             (let [dac-err (cond
+                             (not (map? wire-dac)) "malformed-dac-not-a-map"
+                             (not (:ok? dac-check)) (str (or (:error dac-check) "dac-verification-failed"))
+                             :else "untrusted-dac-anchor")
+                   evt (cond-> {"event" "broadcast-rejected"
+                                "reason" "broadcast-dac-invalid"
+                                "subnet_id" eff-sub
+                                "from" norm-sender
+                                "seq" seq-num
+                                "msg_id" msg-id
+                                "local_epoch" (long (or (:epoch state) 0))
+                                "dac_error" dac-err}
+                         dac-id (assoc "dac_id" (str dac-id))
+                         dac-anchor (assoc "anchor_pubkey" (str dac-anchor)))]
+               {:state (-> state
+                           (update-in [:diagnostics :broadcast-dac-invalid] (fnil inc 0))
+                           (update-in [:diagnostics :broadcast-rejected] (fnil inc 0))
+                           (record-suppression :broadcast-dac-invalid))
+                :response {"ok" false "error" "broadcast-dac-invalid"}
+                :net-envelopes []
+                :stdout-events [evt]})
+
+             :else
+             (let [dres (sb/dedup-encrypted-broadcast (or (:encrypted-broadcast-dedup state) {}) msg)]
+               (if (:duplicate? dres)
+                 {:state (-> state
+                             (assoc :encrypted-broadcast-dedup (:state dres))
+                             (update-in [:diagnostics :broadcast-duplicates-dropped] (fnil inc 0))
+                             (record-suppression :duplicate-replay))
+                  :response {"ok" true "duplicate" true}
+                  :net-envelopes []
+                  :stdout-events []}
+                 (let [pname (pubkey->petname state norm-sender)
+                       b-entry (cond-> {:type :broadcast
+                                        :from norm-sender
+                                        :seq seq-num
+                                        :broadcast-seq seq-num
+                                        :msg-id msg-id
+                                        :msg_id msg-id
+                                        "msg_id" msg-id
+                                        :text text
+                                        :subnet-id eff-sub
+                                        :subnet_id eff-sub
+                                        "subnet_id" eff-sub
+                                        :epoch epoch
+                                        :broadcast? true
+                                        :encrypted? true
+                                        :key-epoch key-ep
+                                        :suite-id suite-id}
+                                 pname (assoc :from_petname pname "from_petname" pname))
+                       evt (cond-> {"event" "broadcast-received"
+                                    "subnet_id" eff-sub
+                                    "from" norm-sender
+                                    "seq" seq-num
+                                    "broadcast_seq" seq-num
+                                    "msg_id" msg-id
+                                    "text" text
+                                    "encrypted" true
+                                    "key_epoch" key-ep
+                                    "suite_id" (str suite-id)}
+                             pname (assoc "from_petname" pname))
+                       new-state (-> state
+                                     (assoc :encrypted-broadcast-dedup (:state dres))
+                                     (update :broadcast-inbox append-bounded-inbox b-entry))]
+                   {:state new-state
+                    :response {"ok" true "encrypted" true "subnet_id" eff-sub "seq" seq-num "msg_id" msg-id}
+                    :net-envelopes []
+                    :stdout-events [evt]})))))
+         (let [resolved @resolved-atom
+               missing-key? (and (some? resolved)
+                                 (or (= :missing-epoch-key (get-in resolved [:diagnose :detail]))
+                                     (= :missing-epoch-key (get-in open-res [:diagnose :detail]))))]
+           (if missing-key?
+             (let [key-ep (long (or (parse-long-safe (or (:key-epoch msg) (get msg "key-epoch") (get msg "key_epoch")) 1) 1))
+                   now-ms (long (or (:now-ms opts) (:now-ms state) 0))
+                   admit-res (sb/admit-keybox-fetch kr eff-sub key-ep true now-ms)
+                   next-kr (:state admit-res)
+                   prev-rl (long (or (get-in kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                   next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                   rl-delta (max 0 (- next-rl prev-rl))
+                   fetch-effs (if (and (:admitted? admit-res) (not (:skip-keybox-fetch? opts)))
+                                [{:effect :http/fetch-keybox-bundle
+                                  :subnet-id eff-sub
+                                  :key-epoch key-ep
+                                  :path (sb/keybox-bundle-path eff-sub key-ep)
+                                  :min-key-epoch min-k-ep}]
+                                [])
+                   diag-evt {"event" "diagnostic"
+                             "reason" "encrypted-broadcast-missing-key"
+                             "subnet_id" eff-sub
+                             "key_epoch" key-ep}
+                   next-state (-> state
+                                  (assoc :keybox-keyring next-kr)
+                                  (update-in [:diagnostics :encrypted-broadcast-decrypt-failed] (fnil inc 0))
+                                  (cond-> (pos? rl-delta)
+                                    (update-in [:diagnostics :keybox-fetch-rate-limited] (fnil + 0) rl-delta))
+                                  (append-bounded-pending-encrypted sub-key msg))]
+               {:state next-state
+                :response {"ok" false "error" "missing-epoch-key" "pending" true}
+                :net-envelopes []
+                :stdout-events [diag-evt]
+                :effects fetch-effs})
+             (let [err-kw (or (when (map? resolved) (:error resolved))
+                              (:error open-res)
+                              :encrypted-broadcast-decrypt-failed)
+                   diag-kw (case err-kw
+                             :broadcast-sig-invalid :broadcast-sig-invalid
+                             :encrypted-broadcast-epoch-revoked :encrypted-broadcast-epoch-revoked
+                             :broadcast-malformed :broadcast-malformed
+                             :encrypted-broadcast-decrypt-failed)
+                   evt {"event" "broadcast-rejected"
+                        "reason" (name err-kw)
+                        "subnet_id" eff-sub
+                        "local_epoch" (long (or (:epoch state) 0))}
+                   next-state (-> state
+                                  (update-in [:diagnostics diag-kw] (fnil inc 0))
+                                  (cond-> (not= err-kw diag-kw)
+                                    (update-in [:diagnostics err-kw] (fnil inc 0)))
+                                  (update-in [:diagnostics :broadcast-rejected] (fnil inc 0))
+                                  (record-suppression err-kw))]
+               {:state next-state
+                :response {"ok" false "error" (name err-kw)}
+                :net-envelopes []
+                :stdout-events [evt]
+                :effects []})))))
+     (catch #?(:clj Exception :cljs :default) _
+       {:state (-> state
+                   (update-in [:diagnostics :encrypted-broadcast-decrypt-failed] (fnil inc 0))
+                   (update-in [:diagnostics :broadcast-rejected] (fnil inc 0)))
+        :response {"ok" false "error" "encrypted-broadcast-decrypt-failed"}
+        :net-envelopes []
+        :stdout-events []
+        :effects []}))))
+
+(defn commit-keybox-bundle-fetch-outcome
+  "Commits the result of a bounded `:http/fetch-keybox-bundle` side effect via
+   `sb/apply-verified-keybox-bundle`, then retries pending encrypted broadcasts for the subnet."
+  [state eff outcome]
+  (if-not (true? (:ok? outcome))
+    (let [err-kw (or (:error outcome) :keybox-bundle-fetch-failed)]
+      {:ok? false
+       :error err-kw
+       :state (-> state
+                  (update-in [:diagnostics :keybox-bundle-fetch-failed] (fnil inc 0))
+                  (record-suppression :keybox-bundle-fetch-failed))
+       :stdout-events []
+       :net-envelopes []
+       :effects []})
+    (let [eff-sub (str (or (:subnet-id eff) (:subnet-id outcome) (:subnet-id state) ""))
+          sub-key (str/lower-case (str/trim eff-sub))
+          eff-key-ep (parse-long-safe (or (:key-epoch eff) (:key-epoch outcome)) nil)
+          kr0 (or (:keybox-keyring state) (sb/init-keybox-keyring-state))
+          mkeys (or (:member-keys outcome)
+                    (:kem-member-keys outcome)
+                    (:kem-member-keys eff)
+                    (:kem-member-keys state))
+          raw-bundle (or (:bundle outcome)
+                         (when-let [bs (:body-bytes outcome)]
+                           (try (let [s (fressian/bytes->utf8 bs)] (edn/read-string s))
+                                (catch #?(:clj Exception :cljs :default) _ nil)))
+                         (when-let [s (:body-str outcome)]
+                           (try (edn/read-string s)
+                                (catch #?(:clj Exception :cljs :default) _ nil))))
+          vopts (merge (cond-> {:subnet-id eff-sub}
+                         (seq (:trusted-directory-pubkeys state))
+                         (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys state)))
+                       (:verify-opts outcome))
+          apply-res (sb/apply-verified-keybox-bundle kr0 raw-bundle mkeys vopts)]
+      (if-not (:ok? apply-res)
+        {:ok? false
+         :error (or (:error apply-res) :keybox-bundle-verify-failed)
+         :diagnose (:diagnose apply-res)
+         :state (-> state
+                    (assoc :keybox-keyring (or (:state apply-res) kr0))
+                    (update-in [:diagnostics :keybox-bundle-verify-failed] (fnil inc 0))
+                    (record-suppression :keybox-bundle-verify-failed))
+         :stdout-events []
+         :net-envelopes []
+         :effects []}
+        (let [purged (long (or (:purged-count apply-res) 0))
+              st1 (-> state
+                      (assoc :keybox-keyring (:state apply-res))
+                      (cond-> (pos? purged)
+                        (update-in [:diagnostics :keybox-purged-on-revocation] (fnil + 0) purged)))
+              pending (vec (or (get-in st1 [:pending-encrypted-broadcasts sub-key]) []))
+              st2 (update st1 :pending-encrypted-broadcasts dissoc sub-key)
+              replay-now (long (or (:now-ms outcome) (:now-ms vopts) (:now-ms state) 0))
+              reduced (reduce
+                       (fn [{:keys [st evts effs delivered]} p-msg]
+                         (let [res (handle-wire-encrypted-broadcast
+                                    st p-msg nil {:now-ms replay-now :skip-keybox-fetch? true})
+                               ok-del? (true? (get-in res [:response "ok"]))
+                               still-miss? (= "missing-epoch-key" (get-in res [:response "error"]))
+                               p-ep (parse-long-safe (or (:key-epoch p-msg) (get p-msg "key-epoch") (get p-msg "key_epoch")) nil)
+                               next-st (if (and still-miss? (some? eff-key-ep) (= p-ep eff-key-ep))
+                                         (update-in (:state res) [:pending-encrypted-broadcasts sub-key]
+                                                    (fn [v]
+                                                      (let [pk (encrypted-broadcast-pending-key p-msg)]
+                                                        (vec (remove #(= pk (encrypted-broadcast-pending-key %)) (or v []))))))
+                                         (:state res))]
+                           {:st next-st
+                            :evts (if ok-del? (into evts (:stdout-events res)) evts)
+                            :effs (into effs (or (:effects res) []))
+                            :delivered (if (and ok-del? (not (get-in res [:response "duplicate"])))
+                                         (inc delivered)
+                                         delivered)}))
+                       {:st st2 :evts [] :effs [] :delivered 0}
+                       pending)
+              st-final (enqueue-actionable-events (:st reduced) (:evts reduced))]
+          {:ok? true
+           :state st-final
+           :delivered-count (:delivered reduced)
+           :stdout-events (:evts reduced)
+           :net-envelopes []
+           :effects (:effs reduced)})))))
+
 (defn handle-wire-chain-state-snapshot
   "Handles incoming validator :chain-state-snapshot over wire.
    Verifies against epoch-indexed trusted validators (`trusted-validators-for-epoch`, BIP-026 P2.3)
@@ -14022,12 +14441,13 @@
                                         (or sub-wildcard?
                                             (contains? sub-set s)
                                             (boolean (some #(config/equivalent-subnet-id? s % active-net-uri) sub-set))))
-                     sub-bcast? (when (= msg-type :p2p-broadcast)
+                     bcast-type? (contains? #{:p2p-broadcast :p2p-encrypted-broadcast} msg-type)
+                     sub-bcast? (when bcast-type?
                                   (admitted-subnet? eff-inner))
                      unsolicited-direct? (contains? #{:channel-offer :rendezvous-offer-header} msg-type)
                      eff-direct-sub (or inner-subnet (when (not= outer-subnet "*") outer-subnet))
                      spoofed-direct? (and (not storage-or-cap?)
-                                          (not= msg-type :p2p-broadcast)
+                                          (not bcast-type?)
                                           (not sub-wildcard?)
                                           (or (= inner-subnet "*")
                                               (and (nil? inner-subnet) (= outer-subnet "*"))
@@ -14038,7 +14458,7 @@
                      subnet-mismatch? (or (and outer-subnet inner-subnet (not= outer-subnet "*") (not= inner-subnet "*")
                                                (not (config/equivalent-subnet-id? outer-subnet inner-subnet active-net-uri)))
                                           spoofed-direct?
-                                          (if (= msg-type :p2p-broadcast)
+                                          (if bcast-type?
                                             (not sub-bcast?)
                                             (and (not storage-or-cap?)
                                                  (some? eff-direct-sub)
@@ -14113,6 +14533,7 @@
                                                                :p2p-link-bind
                                                                :p2p-hub-relay
                                                                :p2p-broadcast
+                                                               :p2p-encrypted-broadcast
                                                                :sync-pointer
                                                                :storage-replicate
                                                                :artifact-replicate
@@ -14166,6 +14587,7 @@
                                      :p2p-link-bind (handle-wire-p2p-link-bind state msg privkey-bytes eff-transport-opts)
                                      :p2p-hub-relay (handle-wire-p2p-hub-relay-guarded state msg privkey-bytes eff-transport-opts)
                                      :p2p-broadcast (handle-wire-broadcast state msg privkey-bytes)
+                                     :p2p-encrypted-broadcast (handle-wire-encrypted-broadcast state msg privkey-bytes eff-transport-opts)
                                      :sync-pointer (handle-wire-sync-pointer state msg)
                                      :storage-replicate (handle-wire-storage-replicate state msg)
                                      :artifact-replicate (handle-wire-artifact-replicate state msg)

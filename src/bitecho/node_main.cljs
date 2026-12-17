@@ -312,7 +312,7 @@
   "Pinned Directory Authority public key for bitecho.org devnet."
   "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
 
-(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4)
+(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4 fetch-keybox-bundle-node!)
 
 (defn normalize-fingerprint
   "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
@@ -3018,7 +3018,11 @@
                  mldsa-res (kp/open-keystore-mldsa65 opened)
                  _ (when-not (:ok? mldsa-res)
                      (throw (ex-info (str "Keystore ML-DSA-65 unlock failed: " (name (or (:error mldsa-res) :invalid-mldsa65)))
-                                     {:error :keystore-unlock-failed :detail (:error mldsa-res)})))]
+                                     {:error :keystore-unlock-failed :detail (:error mldsa-res)})))
+                 kem-res (kp/open-keystore-kem-keys opened)
+                 _ (when-not (:ok? kem-res)
+                     (throw (ex-info (str "Keystore KEM unlock failed: " (name (or (:error kem-res) :invalid-kem-seeds)))
+                                     {:error :keystore-unlock-failed :detail (:error kem-res)})))]
              (cond-> {:node-id :light-node
                       :key-provider provider
                       :keystore-security-tier :encrypted-keystore-0600
@@ -3042,7 +3046,11 @@
                (assoc :principal-id (:principal-id mldsa-res)
                       :sig-alg (:sig-alg mldsa-res)
                       :mldsa65-pk-hex (:pk-hex mldsa-res)
-                      :mldsa65-privkey-bytes (:private-key mldsa-res))))))
+                      :mldsa65-privkey-bytes (:private-key mldsa-res))
+
+               (:present? kem-res)
+               (assoc :kem-keys (:kem-keys kem-res)
+                      :kem-member-keys (:member-keys kem-res))))))
 
        ;; Case 2: Legacy node-identity.edn exists -> migrate if passphrase supplied, else loud advisory
        (.existsSync node-fs identity-file)
@@ -3116,18 +3124,20 @@
              pub-hex (basalt/bytes->hex (:public kp-map))
              priv-hex (basalt/bytes->hex (:private kp-map))]
          (if-not (str/blank? (str passphrase))
-           (let [fresh-pqc (kp/generate-fresh-mldsa65-metadata)]
+           (let [fresh-pqc (kp/generate-fresh-mldsa65-metadata)
+                 fresh-kem (when (:ok? fresh-pqc) (kp/generate-fresh-kem-keys-metadata))]
              (when-not (:ok? fresh-pqc)
                (throw (ex-info "ML-DSA-65 key generation failed during fresh encrypted keystore birth"
                                {:error (or (:error fresh-pqc) :mldsa65-keygen-failed)
                                 :diagnostics (conj (vec diagnostics)
                                                    (or (:diagnose fresh-pqc)
                                                        {:effect :diagnose :reason :mldsa65-keygen-failed}))})))
-             (let [meta-m (merge {:cert-pem cert-pem
-                                  :key-pem key-pem
-                                  :fingerprint fp
-                                  :ice-creds ice-creds}
-                                 (:metadata-patch fresh-pqc))
+             (let [meta-m (cond-> (merge {:cert-pem cert-pem
+                                          :key-pem key-pem
+                                          :fingerprint fp
+                                          :ice-creds ice-creds}
+                                         (:metadata-patch fresh-pqc))
+                            (:ok? fresh-kem) (merge (:metadata-patch fresh-kem)))
                    sealed-ks (kp/seal-keystore-edn {:pubkey pub-hex
                                                     :seed-bytes seed
                                                     :passphrase passphrase
@@ -3140,23 +3150,26 @@
                              :sig-alg (:sig-alg fresh-pqc)
                              :mldsa65-pk-hex (:pk-hex fresh-pqc)
                              :mldsa65-privkey-bytes (:private-key fresh-pqc)}]
-               {:node-id :light-node
-                :key-provider provider
-                :keystore-security-tier :encrypted-keystore-0600
-                :raw-pubkey-hex (kp/public-key provider)
-                :pubkey-hex pub-hex
-                :privkey-hex priv-hex
-                :privkey-bytes (:private kp-map)
-                :keypair kp-map
-                :fingerprint fp
-                :ice-creds ice-creds
-                :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
-                :principal-id (:principal-id fresh-pqc)
-                :sig-alg (:sig-alg fresh-pqc)
-                :mldsa65-pk-hex (:pk-hex fresh-pqc)
-                :mldsa65-privkey-bytes (:private-key fresh-pqc)
-                :live-mldsa65-atom (make-io-cell pqc-live)
-                :diagnostics (vec diagnostics)}))
+               (cond-> {:node-id :light-node
+                        :key-provider provider
+                        :keystore-security-tier :encrypted-keystore-0600
+                        :raw-pubkey-hex (kp/public-key provider)
+                        :pubkey-hex pub-hex
+                        :privkey-hex priv-hex
+                        :privkey-bytes (:private kp-map)
+                        :keypair kp-map
+                        :fingerprint fp
+                        :ice-creds ice-creds
+                        :cert-data {:cert cert-pem :key key-pem :fingerprint fp}
+                        :principal-id (:principal-id fresh-pqc)
+                        :sig-alg (:sig-alg fresh-pqc)
+                        :mldsa65-pk-hex (:pk-hex fresh-pqc)
+                        :mldsa65-privkey-bytes (:private-key fresh-pqc)
+                        :live-mldsa65-atom (make-io-cell pqc-live)
+                        :diagnostics (vec diagnostics)}
+                 (:ok? fresh-kem)
+                 (assoc :kem-keys (:kem-keys fresh-kem)
+                        :kem-member-keys (:member-keys fresh-kem)))))
            (let [data-to-save {:pubkey-hex pub-hex
                                :privkey-hex priv-hex
                                :cert-pem cert-pem
@@ -4916,6 +4929,7 @@
               :verify-p2p-link-bind verify-p2p-link-bind
               :node-transport-ip node-transport-ip
               :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
+              :fetch-keybox-bundle! (fn [eff id sa sf eo rurl] (fetch-keybox-bundle-node! eff id sa sf eo rurl))
               :save-state-async! save-light-state-async!
               :dial-p2p-peer! dial-p2p-peer!
               :send-routed-envelopes! send-routed-envelopes!
@@ -6874,6 +6888,7 @@
                                                 p2p-peers-atom ingress-peers-atom mdns-atom conn-res effective-relay-url
                                                 {:hex->bytes basalt/hex->bytes
                                                  :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
+                                                 :fetch-keybox-bundle! fetch-keybox-bundle-node!
                                                  :save-state-async! save-light-state-async!
                                                  :event-out event-out
                                                  :dial-p2p-peer! (fn [sa p2p ing mdns pk em di & [sf]]
@@ -7027,6 +7042,64 @@
             (.write req body-buf)
             (.end req)))))))
 
+(defn- fetch-keybox-bundle-node!
+  "Bounded runtime executor for `:http/fetch-keybox-bundle` on Node.js when unlocked `:kem-member-keys` exist."
+  [eff identity state-atom state-file event-out relay-url]
+  (let [mkeys (:kem-member-keys identity)
+        base (when (and (map? mkeys) relay-url (not (str/blank? (str relay-url))))
+               (relay/normalize-relay-base-url relay-url))
+        sub (:subnet-id eff)
+        path (:path eff)
+        id-pk (or (:pubkey-hex identity) (:pubkey identity))
+        id-sk (or (:privkey-bytes identity) (:key-provider identity))]
+    (when (and base (string? sub) (string? path))
+      (let [commit! (fn [outcome]
+                      (let [res-atom (make-io-cell nil)]
+                        (swap! state-atom
+                               (fn [st]
+                                 (let [c (light-core/commit-keybox-bundle-fetch-outcome st eff outcome)]
+                                   (reset! res-atom c)
+                                   (:state c))))
+                        (when-let [c @res-atom]
+                          (doseq [ev (:stdout-events c)]
+                            (when event-out (event-out ev)))
+                          (when state-file
+                            (try (save-light-state-async! state-file @state-atom)
+                                 (catch :default _ nil))))))
+            ptr-hdrs (node-read-auth-headers id-pk id-sk "GET" "/artifact/v1/pointer" sub)]
+        (http-get-string!
+         (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str sub))
+              "&path=" (js/encodeURIComponent (str path)))
+         10000
+         ptr-hdrs
+         (fn [body]
+           (let [parsed (when (and (string? body) (not (str/blank? body)))
+                          (or (try (edn/read-string body) (catch :default _ nil))
+                              (try (js->clj (js/JSON.parse body)) (catch :default _ nil))))
+                 raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
+                 v (when raw-ptr (core-infra/verify-fetched-artifact-pointer raw-ptr sub path))]
+             (if-not (:ok? v)
+               (commit! {:ok? false :error :keybox-bundle-pointer-failed})
+               (let [cid (:pointer/target (:pointer v))
+                     blob-path (str "/artifact/v1/blob/" cid)
+                     blob-hdrs (node-read-auth-headers id-pk id-sk "GET" blob-path sub)]
+                 (http-get-bytes!
+                  (str base blob-path "?subnet=" (js/encodeURIComponent (str sub)))
+                  nil 15000 (when (seq blob-hdrs) {:headers blob-hdrs})
+                  (fn [res]
+                    (if-not (:ok? res)
+                      (commit! {:ok? false :error :keybox-bundle-fetch-failed})
+                      (let [u8 (crypto/compact-u8 (:bytes res))
+                            actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
+                        (if (not= actual-cid cid)
+                          (commit! {:ok? false :error :keybox-bundle-cid-mismatch})
+                          (commit! {:ok? true
+                                    :body-bytes u8
+                                    :member-keys mkeys
+                                    :verify-opts (cond-> {:subnet-id sub}
+                                                   (seq (get-in @state-atom [:bootstrap :stewards]))
+                                                   (assoc :trusted-stewards (get-in @state-atom [:bootstrap :stewards])))})))))))))))))))
+
 (defn poll-and-ingest-relay-once!
   "Polls the relay once on Node.js, ingests incoming messages/broadcasts, saves state, and acks."
   [relay-url identity state-atom state-file opts cb]
@@ -7035,6 +7108,7 @@
    {:poll-relay! poll-relay-envelopes!
     :hex->bytes basalt/hex->bytes
     :execute-cache-effects! (fn [sf effs sa] (reset! sa (execute-cache-effects! sf @sa effs {:state-atom sa})))
+    :fetch-keybox-bundle! fetch-keybox-bundle-node!
     :dial-p2p-peer! dial-p2p-peer!
     :save-state-async! save-light-state-async!
     :ack-relay! ack-relay-envelopes!}

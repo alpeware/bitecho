@@ -348,6 +348,8 @@
            "session-key" "session-keys" "session-id"
            "ephemeral-priv" "ephemeral-privkey" "caller-x25519-priv" "callee-x25519-priv"
            "x25519" "x25519-priv" "x25519-privkey" "x25519-private-key"
+           "kem-member-keys" "mlkem768-dk" "x25519-seed-hex" "mlkem768-seed-hex"
+           "keybox-keyring" "epoch-master-key"
            "cold-privkey" "cold-private-key" "keypair" "tx-key" "rx-key" "tx" "rx"
            "prf" "prf-output" "user-handle" "raw-id" "credential-id"
            "ice-pwd" "pwd" "password" "passphrase" "mnemonic" "first" "eval"
@@ -549,7 +551,9 @@
             ;; BIP-047 PQC identity & enforcement policy keys
             "principal-id" "sig-alg" "require-pqc?" "require-pqc-identity?" "pqc-suite-required-rejected"
             ;; ARTIFACT-DATALOG-QUERY live multi-actor tracker fold monotonic high-water seqs
-            "tracker-actor-high-water-seqs"}
+            "tracker-actor-high-water-seqs"
+            ;; BIP B Phase 1b public KEM identity & encrypted broadcast metadata
+            "kem-keys" "kem-seq" "kem-alg" "x25519-pub" "mlkem768-ek" "encrypted" "encrypted?"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)

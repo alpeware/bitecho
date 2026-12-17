@@ -5,6 +5,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [clojure.string :as str])
   #?(:clj (:import [javax.crypto SecretKeyFactory]
@@ -776,3 +777,191 @@
        (account-id [_] acct)
        (sign-hybrid [_ message-bytes]
          (pqc/hybrid-sign hyb-sk message-bytes crypto/sign))))))
+
+;; =============================================================================
+;; BIP B Phase 1b: Static Hybrid KEM Keys (`X25519 + ML-KEM-768`) Keystore Lifecycle
+;; =============================================================================
+
+(defn generate-fresh-kem-keys-metadata
+  "Pure Sans-IO helper (`BIP B §3`) that generates independent 32-byte X25519 + 64-byte ML-KEM-768
+   seeds (NEVER derived from Ed25519 or ML-DSA-65 seeds), validates the normalized public `:kem-keys`
+   map (`sb/normalize-kem-keys-input`), and returns `{:ok? true :kem-keys :member-keys :metadata-patch}`."
+  ([]
+   (generate-fresh-kem-keys-metadata {}))
+  ([{:keys [x25519-seed-bytes mlkem768-seed-bytes kem-seq]}]
+   (let [kseq (if (nil? kem-seq) 1 kem-seq)
+         x-seed (or x25519-seed-bytes (crypto/random-bytes 32))
+         m-seed (or mlkem768-seed-bytes (crypto/random-bytes 64))]
+     (cond
+       (not (and (integer? kseq) (pos? (long kseq))))
+       {:ok? false
+        :error :invalid-kem-seq
+        :diagnose {:effect :diagnose :reason :invalid-kem-seq}}
+
+       (not= 32 (fressian/count-bytes x-seed))
+       {:ok? false
+        :error :invalid-x25519-seed
+        :diagnose {:effect :diagnose :reason :invalid-x25519-seed}}
+
+       (not= 64 (fressian/count-bytes m-seed))
+       {:ok? false
+        :error :invalid-mlkem768-seed
+        :diagnose {:effect :diagnose :reason :invalid-mlkem768-seed}}
+
+       :else
+       (let [x-kp (sealed/x25519-keypair-from-seed x-seed)
+             m-kp (pqc/mlkem768-keygen-deterministic m-seed)]
+         (if-not (and (map? x-kp) (:public x-kp) (:private x-kp)
+                      (true? (:ok? m-kp)) (:public-key m-kp) (:private-key m-kp))
+           {:ok? false
+            :error :kem-keygen-failed
+            :diagnose {:effect :diagnose :reason :kem-keygen-failed}}
+           (let [raw-kem {:kem/seq (long kseq)
+                          :kem/alg sb/hybrid-kem-keys-alg
+                          :x25519-pub (:public x-kp)
+                          :mlkem768-ek (:public-key m-kp)}
+                 vk (sb/normalize-kem-keys-input raw-kem)]
+             (if-not (:ok? vk)
+               vk
+               (let [kem-pub (:kem-keys vk)
+                     pub-digest (str/lower-case
+                                 (fressian/bytes->hex
+                                  (crypto/sha256 (fressian/encode-canonical kem-pub))))
+                     x-hex (str/lower-case (fressian/bytes->hex x-seed))
+                     m-hex (str/lower-case (fressian/bytes->hex m-seed))]
+                 {:ok? true
+                  :kem-keys kem-pub
+                  :x25519-keypair x-kp
+                  :mlkem768-keypair m-kp
+                  :member-keys {:kem/seq (long kseq)
+                                :x25519-pub (:public x-kp)
+                                :x25519-priv (:private x-kp)
+                                :mlkem768-ek (:public-key m-kp)
+                                :mlkem768-dk (:private-key m-kp)}
+                  :metadata-patch {:kem-seq (long kseq)
+                                   :kem-alg sb/hybrid-kem-keys-alg
+                                   :x25519-seed-hex x-hex
+                                   :mlkem768-seed-hex m-hex
+                                   :kem-keys-pub-sha256 pub-digest}})))))))))
+
+(defn open-keystore-kem-keys
+  "Reconstructs and verifies static hybrid `:kem-keys` and `:member-keys` from `(:metadata opened-ks)`.
+   Returns `{:ok? true :present? false}` if no KEM keys are stored yet (backwards-compatible),
+   `{:ok? true :present? true :kem-keys :member-keys ...}` on match, or fail-closed `{:ok? false :error ...}`."
+  ([opened-ks]
+   (open-keystore-kem-keys opened-ks nil))
+  ([opened-ks kem-provider]
+   (let [meta-m (:metadata opened-ks)
+         x-hex (:x25519-seed-hex meta-m)
+         m-hex (:mlkem768-seed-hex meta-m)
+         stored-seq (:kem-seq meta-m)
+         stored-digest (:kem-keys-pub-sha256 meta-m)
+         any-present? (or (not (str/blank? (str (or x-hex ""))))
+                          (not (str/blank? (str (or m-hex ""))))
+                          (some? stored-seq)
+                          (not (str/blank? (str (or stored-digest "")))))]
+     (if-not any-present?
+       {:ok? true :present? false}
+       (let [x-bytes (try (fressian/hex->bytes (str x-hex)) (catch #?(:clj Exception :cljs :default) _ nil))
+             m-bytes (try (fressian/hex->bytes (str m-hex)) (catch #?(:clj Exception :cljs :default) _ nil))]
+         (cond
+           (or (str/blank? (str (or x-hex "")))
+               (str/blank? (str (or m-hex "")))
+               (nil? x-bytes) (not= 32 (fressian/count-bytes x-bytes))
+               (nil? m-bytes) (not= 64 (fressian/count-bytes m-bytes)))
+           {:ok? false :error :invalid-kem-seeds}
+
+           (and (some? stored-seq) (not (and (integer? stored-seq) (pos? (long stored-seq)))))
+           {:ok? false :error :invalid-kem-seq}
+
+           :else
+           (let [kseq (long (or stored-seq 1))
+                 rebuilt (generate-fresh-kem-keys-metadata
+                          {:x25519-seed-bytes x-bytes
+                           :mlkem768-seed-bytes m-bytes
+                           :kem-seq kseq
+                           :kem-provider kem-provider})]
+             (if-not (:ok? rebuilt)
+               rebuilt
+               (let [actual-digest (get-in rebuilt [:metadata-patch :kem-keys-pub-sha256])]
+                 (if (and (string? stored-digest)
+                          (not= (str/lower-case stored-digest) actual-digest))
+                   {:ok? false
+                    :error :kem-keys-digest-mismatch
+                    :expected stored-digest
+                    :actual actual-digest}
+                   {:ok? true
+                    :present? true
+                    :kem-keys (:kem-keys rebuilt)
+                    :member-keys (:member-keys rebuilt)
+                    :x25519-keypair (:x25519-keypair rebuilt)
+                    :mlkem768-keypair (:mlkem768-keypair rebuilt)}))))))))))
+
+(defn provision-keystore-kem-keys
+  "Pure idempotent static hybrid KEM provisioning / monotonic rotation helper over `keystore.enc.edn`.
+   Unlocks `keystore-map` with `passphrase`, preserves all existing Ed25519/ML-DSA-65/TLS metadata,
+   and skips re-sealing if already provisioned unless `:rotate? true` is passed."
+  ([opts]
+   (provision-keystore-kem-keys opts (pqc/default-mlkem768-provider)))
+  ([{:keys [keystore-map passphrase iterations x25519-seed-bytes mlkem768-seed-bytes kem-seq rotate? now-ms]} kem-provider]
+   (let [opened (open-keystore-edn keystore-map passphrase)]
+     (if-not (:ok? opened)
+       {:ok? false
+        :error :keystore-unlock-failed
+        :diagnose {:effect :diagnose
+                   :reason :keystore-unlock-failed
+                   :detail (:error opened)}}
+       (let [existing (open-keystore-kem-keys opened kem-provider)]
+         (if-not (:ok? existing)
+           {:ok? false
+            :error (:error existing)
+            :diagnose {:effect :diagnose
+                       :reason (:error existing)}}
+           (if (and (:present? existing) (not rotate?))
+             {:ok? true
+              :modified? false
+              :already-provisioned? true
+              :ed25519-pubkey-hex (:pubkey opened)
+              :kem-keys (:kem-keys existing)
+              :member-keys (:member-keys existing)
+              :keystore-map keystore-map}
+             (let [next-seq (if (:present? existing)
+                              (inc (long (get-in existing [:kem-keys :kem/seq] 0)))
+                              (long (or kem-seq 1)))
+                   fresh (generate-fresh-kem-keys-metadata
+                          {:x25519-seed-bytes x25519-seed-bytes
+                           :mlkem768-seed-bytes mlkem768-seed-bytes
+                           :kem-seq next-seq
+                           :kem-provider kem-provider})]
+               (if-not (:ok? fresh)
+                 {:ok? false
+                  :error (:error fresh)
+                  :diagnose (or (:diagnose fresh) {:effect :diagnose :reason (:error fresh)})}
+                 (let [iters (long (or iterations
+                                       (get-in keystore-map [:kdf :iterations])
+                                       min-kdf-iterations))
+                       eff-meta (merge (or (:metadata opened) {}) (:metadata-patch fresh))
+                       new-ks (seal-keystore-edn
+                               {:pubkey (:pubkey opened)
+                                :seed-bytes (:seed-bytes opened)
+                                :passphrase passphrase
+                                :iterations iters
+                                :created-ms (or (:created-ms opened) now-ms 0)
+                                :metadata eff-meta})
+                       verify-open (open-keystore-edn new-ks passphrase)
+                       verify-kem (when (:ok? verify-open)
+                                    (open-keystore-kem-keys verify-open kem-provider))]
+                   (if-not (and (:ok? verify-open)
+                                (:ok? verify-kem)
+                                (:present? verify-kem)
+                                (= (:kem-keys fresh) (:kem-keys verify-kem)))
+                     {:ok? false
+                      :error :keystore-kem-verify-failed
+                      :diagnose {:effect :diagnose :reason :keystore-kem-verify-failed}}
+                     {:ok? true
+                      :modified? true
+                      :already-provisioned? false
+                      :ed25519-pubkey-hex (:pubkey opened)
+                      :kem-keys (:kem-keys fresh)
+                      :member-keys (:member-keys fresh)
+                      :keystore-map new-ks})))))))))))

@@ -54,7 +54,7 @@
            [java.time Duration]
            [java.util.concurrent Executors LinkedBlockingQueue ThreadFactory TimeUnit]))
 
-(declare dial-p2p-peer! send-routed-envelopes!)
+(declare dial-p2p-peer! send-routed-envelopes! fetch-keybox-bundle-jvm! save-light-state-async!)
 
 (defonce ^:private jvm-mesh-chunk-handlers-atom (atom {}))
 
@@ -619,6 +619,43 @@
                    (swap! state-atom assoc-in [:artifact-pointers [p-sub p-path]] ptr))
                  res)
                (recur (rest rem))))))))))
+
+(defn- fetch-keybox-bundle-jvm!
+  "Bounded runtime executor for `:http/fetch-keybox-bundle` on JVM when unlocked `:kem-member-keys` exist."
+  [eff identity state-atom state-file event-out relay-url]
+  (when-let [mkeys (:kem-member-keys identity)]
+    (when (and (map? mkeys) relay-url (not (str/blank? (str relay-url))))
+      (let [sub (:subnet-id eff)
+            path (:path eff)
+            state-dir (when (string? state-file) (.getParent (io/file state-file)))
+            rpc-opts (cond-> {:pubkey-hex (or (:pubkey-hex identity) (:pubkey identity))
+                              :privkey-bytes (:privkey-bytes identity)}
+                       (string? sub) (assoc :subnet sub))
+            ptr-res (when (and (string? sub) (string? path))
+                      (fetch-and-hydrate-artifact-pointer! state-atom [relay-url] sub path rpc-opts))
+            blob-res (when (:ok? ptr-res)
+                       (fetch-and-hydrate-artifact-blob! state-dir state-atom relay-url (get-in ptr-res [:pointer :pointer/target]) rpc-opts))
+            outcome (if (:ok? blob-res)
+                      {:ok? true
+                       :body-bytes (:bytes blob-res)
+                       :member-keys mkeys
+                       :verify-opts (cond-> {:subnet-id sub}
+                                      (seq (get-in @state-atom [:bootstrap :stewards]))
+                                      (assoc :trusted-stewards (get-in @state-atom [:bootstrap :stewards])))}
+                      {:ok? false
+                       :error (keyword (or (:error blob-res) (:error ptr-res) :keybox-bundle-fetch-failed))})
+            res-atom (atom nil)]
+        (swap! state-atom
+               (fn [st]
+                 (let [c (light-core/commit-keybox-bundle-fetch-outcome st eff outcome)]
+                   (reset! res-atom c)
+                   (:state c))))
+        (when-let [c @res-atom]
+          (doseq [ev (:stdout-events c)]
+            (when event-out (event-out ev)))
+          (when state-file
+            (try (save-light-state-async! state-file @state-atom)
+                 (catch Exception _ nil))))))))
 
 (defn save-light-state!
   "Persists sanitized light-node state via cross-platform Fressian (`state.fressian`)
@@ -3138,6 +3175,7 @@
               :verify-p2p-link-bind verify-p2p-link-bind
               :node-transport-ip node-transport-ip
               :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+              :fetch-keybox-bundle! (fn [eff id sa sf eo rurl] (fetch-keybox-bundle-jvm! eff id sa sf eo rurl))
               :save-state-async! save-light-state-async!
               :dial-p2p-peer! dial-p2p-peer!
               :send-routed-envelopes! send-routed-envelopes!
@@ -4486,6 +4524,7 @@
                               p2p-peers-atom ingress-peers-atom mdns-atom conn-res effective-relay-url
                               {:hex->bytes basalt/hex->bytes
                                :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+                               :fetch-keybox-bundle! fetch-keybox-bundle-jvm!
                                :save-state-async! save-light-state-async!
                                :event-out event-out
                                :dial-p2p-peer! dial-p2p-peer!
@@ -4593,6 +4632,7 @@
                    (on-res (try (poll-relay-envelopes! u pk sk popts) (catch Exception _ nil))))
     :hex->bytes basalt/hex->bytes
     :execute-cache-effects! (fn [sf effs sa] (execute-cache-effects! (.getParent (io/file sf)) effs sa))
+    :fetch-keybox-bundle! fetch-keybox-bundle-jvm!
     :dial-p2p-peer! dial-p2p-peer!
     :save-state-async! save-light-state-async!
     :ack-relay! ack-relay-envelopes!}

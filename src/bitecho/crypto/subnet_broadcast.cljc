@@ -260,6 +260,58 @@
           (fail-diag :stale-kem-seq {:prev-seq (long prev-kem-seq) :new-seq new-seq})
           v)))))
 
+(defn normalize-kem-keys-input
+  "Normalizes keywordized EDN or snake_case JSON `:kem-keys` maps and validates them
+   fail-closed via `validate-kem-keys`. Strips byte-array fields, returning canonical serializable map."
+  [raw-kem]
+  (if-not (map? raw-kem)
+    (fail-diag :invalid-kem-keys)
+    (let [kseq (or (safe-get raw-kem :kem/seq)
+                   (safe-get raw-kem :kem-seq)
+                   (safe-get raw-kem "kem_seq")
+                   (safe-get raw-kem "kem/seq")
+                   (safe-get raw-kem "kem-seq"))
+          kalg (or (safe-get raw-kem :kem/alg)
+                   (safe-get raw-kem :kem-alg)
+                   (safe-get raw-kem "kem_alg")
+                   (safe-get raw-kem "kem/alg")
+                   (safe-get raw-kem "kem-alg"))
+          xpub (or (safe-get raw-kem :x25519-pub)
+                   (safe-get raw-kem "x25519_pub")
+                   (safe-get raw-kem "x25519-pub"))
+          mek (or (safe-get raw-kem :mlkem768-ek)
+                  (safe-get raw-kem "mlkem768_ek")
+                  (safe-get raw-kem "mlkem768-ek"))
+          vr (validate-kem-keys {:kem/seq kseq
+                                 :kem/alg kalg
+                                 :x25519-pub xpub
+                                 :mlkem768-ek mek})]
+      (if (:ok? vr)
+        {:ok? true
+         :kem-keys (dissoc (:kem-keys vr) :x25519-pub-bytes :mlkem768-ek-bytes)
+         :x25519-pub-bytes (get-in vr [:kem-keys :x25519-pub-bytes])
+         :mlkem768-ek-bytes (get-in vr [:kem-keys :mlkem768-ek-bytes])}
+        (fail-diag :invalid-kem-keys {:cause (:error vr)})))))
+
+(defn kem-keys->wire-map
+  "Converts a canonical `:kem-keys` map into snake_case wire JSON map (`kem_seq`, `kem_alg`, `x25519_pub`, `mlkem768_ek`)."
+  [kem-keys]
+  (let [norm (normalize-kem-keys-input kem-keys)]
+    (when (:ok? norm)
+      (let [k (:kem-keys norm)]
+        {"kem_seq" (:kem/seq k)
+         "kem_alg" (:kem/alg k)
+         "x25519_pub" (:x25519-pub k)
+         "mlkem768_ek" (:mlkem768-ek k)}))))
+
+(defn canonical-kem-keys-str
+  "Returns deterministic pipe-free canonical string representation of `:kem-keys` for directory signatures."
+  [kem-keys]
+  (let [norm (normalize-kem-keys-input kem-keys)]
+    (when (:ok? norm)
+      (let [k (:kem-keys norm)]
+        (str "kem-v1:" (:kem/seq k) ":" (:kem/alg k) ":" (:x25519-pub k) ":" (:mlkem768-ek k))))))
+
 (defn validate-confidentiality-policy
   "Pure BIP B §2.1 policy validator (`T-ENC-3`).
    - Private/Circle subnets (`config/private-by-default-subnet?` or `:permissioned? true`) cannot declare
@@ -805,7 +857,9 @@
                                        (if (:ok? vr)
                                          {:ok? true :proof pproof}
                                          (fail-diag :broadcast-sig-invalid {:detail (:error vr)})))
-                                     {:ok? true :proof pproof}))
+                                     (if (true? (safe-get opts :allow-unsigned-multisig-template?))
+                                       {:ok? true :proof pproof}
+                                       (fail-diag :broadcast-sig-invalid {:detail :empty-multisig-member-proofs}))))
 
                                  :else
                                  (fail-diag :pqc-dsa-invalid-key {:sig-alg :multisig-mldsa65})))
@@ -971,6 +1025,18 @@
     (crypto/sha256
      (fressian/utf8->bytes (str norm-subnet-id "|" (safe-long key-epoch 0) "|" norm-member-id))))))
 
+(defn keybox-bundle-path
+  "Canonical epoch keybox bundle path per BIP B §6:
+   `keys/<sha256-32(norm-subnet-id)>/<key-epoch>/bundle.edn`."
+  [subnet-id key-epoch]
+  (let [norm-sub (normalize-subnet-id subnet-id)]
+    (when (and norm-sub (safe-int64? key-epoch) (pos? (long key-epoch)))
+      (let [sub-hash (subs (str/lower-case
+                            (basalt/bytes->hex
+                             (crypto/sha256 (fressian/utf8->bytes norm-sub))))
+                           0 32)]
+        (str "keys/" sub-hash "/" (long key-epoch) "/bundle.edn")))))
+
 (defn- keybox-context-id
   "Pinned BIP B r2 `context_id` for `pqc/combine-hybrid-shared-secret`."
   [norm-subnet-id key-epoch norm-member-id]
@@ -1004,12 +1070,21 @@
      (or (safe-kw (safe-get bundle :stewards-mode)) :governance-multisig)
      boxes-cid]))
 
+(defn- normalize-canonical-ints
+  [v]
+  (cond
+    (safe-int64? v) (long v)
+    (map? v) (into (empty v) (map (fn [[k val]] [k (normalize-canonical-ints val)])) v)
+    (vector? v) (mapv normalize-canonical-ints v)
+    :else v))
+
 (defn keybox-bundle-cid
   "Computes the deterministic 64-char SHA-256 CID of an epoch keybox manifest over canonical allowed non-signature fields."
   [bundle]
   (when (map? bundle)
     (try
-      (let [clean (select-keys bundle (disj allowed-keybox-bundle-keys :steward-signatures))]
+      (let [clean (normalize-canonical-ints
+                   (select-keys bundle (disj allowed-keybox-bundle-keys :steward-signatures)))]
         (str/lower-case
          (basalt/bytes->hex
           (crypto/sha256 (fressian/encode-canonical clean)))))
