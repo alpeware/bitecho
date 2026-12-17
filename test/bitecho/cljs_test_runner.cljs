@@ -78,6 +78,7 @@
             [bitecho.d89-prism-dx-cli-followups-test]
             [bitecho.d90-browser-directory-http-parity-test]
             [bitecho.d91-bip-a-wave1a-directory-and-speak-gating-test]
+            [bitecho.d92-bip-b-phase0-subnet-broadcast-encryption-test]
             [bitecho.dave-pilot-mcp-ux-and-redaction-test]
             [bitecho.economy.account-test]
             [bitecho.economy.bootstrap-sunset-test]
@@ -242,6 +243,7 @@
              'bitecho.d89-browser-yubikey-mldsa65-upgrade-test
              'bitecho.d90-browser-directory-http-parity-test
              'bitecho.d91-bip-a-wave1a-directory-and-speak-gating-test
+             'bitecho.d92-bip-b-phase0-subnet-broadcast-encryption-test
              'bitecho.dave-pilot-mcp-ux-and-redaction-test
              'bitecho.browser-bundle-sci-split-test
              'bitecho.http-compression-test
