@@ -141,21 +141,16 @@
          :error :genesis-policy-cid-mismatch
          :effects [{:effect :diagnose :reason :genesis-policy-cid-mismatch :subnet sid}]}
 
-        (and (some? (:subnet/confidentiality policy))
-             (false? (:ok? (subnet-broadcast/validate-confidentiality-policy
-                            sid
-                            (:subnet/confidentiality policy)
-                            {:permissioned? (= gate-mode :permissioned)}))))
-        (let [c-res (subnet-broadcast/validate-confidentiality-policy
-                     sid
-                     (:subnet/confidentiality policy)
-                     {:permissioned? (= gate-mode :permissioned)})]
-          {:ok? false
-           :error (:error c-res)
-           :effects [(:diagnose c-res)]})
-
         :else
-        {:ok? true :policy policy :effects []}))))
+        (let [c-pol (:subnet/confidentiality policy)
+              c-res (when (some? c-pol)
+                      (subnet-broadcast/validate-confidentiality-policy
+                       sid c-pol {:permissioned? (= gate-mode :permissioned)}))]
+          (if (and (some? c-res) (not (:ok? c-res)))
+            {:ok? false
+             :error (:error c-res)
+             :effects [(:diagnose c-res)]}
+            {:ok? true :policy policy :effects []}))))))
 
 ;; =============================================================================
 ;; 2. Relocated Pure Bully `:leader-election` Engine (Decision D1 & Gap G8)

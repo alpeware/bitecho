@@ -632,3 +632,144 @@
       (is (= :private-subnet-requires-encryption (:error (subnet/validate-subnet-policy bad-pol))))
       (is (true? (:ok? (subnet/validate-subnet-policy good-pol))))
       (is (true? (:ok? (subnet/validate-subnet-policy legacy-pol)))))))
+
+(deftest test-phase1a-m1-m2-hardening-and-l1-l2
+  (testing "Axiom M1: unsigned bundle fields & uncanonical representations rejected without CID chain DoS"
+    (let [alice (make-member-kem "p1a-m1-alice")
+          s1 (make-mldsa65-id "p1a-m1-steward-1")
+          s2 (make-mldsa65-id "p1a-m1-steward-2")
+          sub "bitecho.org/dev"
+          trusted [(:principal-id s1) (:principal-id s2)]
+          mk1 (crypto/sha256 (utf8 "m1-mk-1"))
+          mk2 (crypto/sha256 (utf8 "m1-mk-2"))
+          b1 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id sub :key-epoch 1 :min-key-epoch 1 :reason :scheduled
+                        :epoch-master-key mk1 :stewards [s1 s2]
+                        :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]}))
+          b1-cid (sb/keybox-bundle-cid b1)
+          b1-extra (assoc b1 :evil-unsigned "poison")
+          b1-str-reason (assoc b1 :reason "scheduled")
+          b1-upper-sub (assoc b1 :subnet-id "Bitecho.Org/Dev")
+          b1-nil-prev (assoc b1 :prev-bundle-cid nil)
+          v-opts {:subnet-id sub :trusted-stewards trusted :threshold 2}
+          kr0 (sb/init-keybox-keyring-state)
+          r-poison (sb/apply-verified-keybox-bundle kr0 b1-extra alice v-opts)
+          r-ok1 (sb/apply-verified-keybox-bundle kr0 b1 alice v-opts)
+          b2 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id sub :key-epoch 2 :min-key-epoch 1 :reason :scheduled
+                        :prev-bundle-cid b1-cid :epoch-master-key mk2 :stewards [s1 s2]
+                        :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]}))
+          r-ok2 (sb/apply-verified-keybox-bundle (:state r-ok1) b2 alice v-opts)]
+      (is (= b1-cid (sb/keybox-bundle-cid b1-extra)) "keybox-bundle-cid must ignore unknown unsigned fields")
+      (is (false? (:ok? (sb/verify-epoch-keybox-bundle b1-extra v-opts))))
+      (is (= :keybox-unauthenticated (:error (sb/verify-epoch-keybox-bundle b1-extra v-opts))))
+      (is (false? (:ok? (sb/verify-epoch-keybox-bundle b1-str-reason v-opts))))
+      (is (false? (:ok? (sb/verify-epoch-keybox-bundle b1-upper-sub v-opts))))
+      (is (false? (:ok? (sb/verify-epoch-keybox-bundle b1-nil-prev v-opts))))
+      (is (false? (:ok? r-poison)))
+      (is (true? (:ok? r-ok1)))
+      (is (true? (:ok? r-ok2)) (pr-str r-ok2))))
+
+  (testing "Axiom M2: malformed strings, overflowing BigInts, non-maps, & string sorted-maps NEVER throw"
+    (let [big-int #?(:clj 999999999999999999999999999N :cljs 9007199254740993)
+          str-smap (sorted-map "a" 1)
+          kr0 (sb/init-keybox-keyring-state)
+          alice (make-member-kem "p1a-m2-alice")
+          base-sub-pol {:subnet/id "bitecho.org/dev"
+                        :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{"a"}}
+                        :subnet/economy {:economy/mode :none}
+                        :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}}]
+      (is (= :invalid-confidentiality-policy (:error (sb/validate-confidentiality-policy "bitecho.org/dev" "bad"))))
+      (is (= :invalid-min-key-epoch (:error (sb/validate-confidentiality-policy "bitecho.org/dev" {:confidentiality/min-key-epoch "bad"}))))
+      (is (= :invalid-min-key-epoch (:error (sb/validate-confidentiality-policy "bitecho.org/dev" {:confidentiality/min-key-epoch big-int}))))
+      (is (= :invalid-min-key-epoch (:error (subnet/validate-subnet-policy (assoc base-sub-pol :subnet/confidentiality {:confidentiality/min-key-epoch "bad"})))))
+      (is (= :invalid-min-key-epoch (:error (subnet/validate-subnet-policy (assoc base-sub-pol :subnet/confidentiality {:confidentiality/min-key-epoch big-int})))))
+      (is (= :invalid-confidentiality-policy (:error (subnet/validate-subnet-policy (assoc base-sub-pol :subnet/confidentiality "garbage")))))
+      (is (= :invalid-confidentiality-policy (:error (sb/check-broadcast-confidentiality "bad" {}))))
+      (is (= :malformed-encrypted-broadcast (:error (sb/check-broadcast-confidentiality {:confidentiality/mode :encrypted-members} {:bitecho/type 123}))))
+      (is (= :malformed-encrypted-broadcast (:error (sb/check-broadcast-confidentiality {:confidentiality/mode :encrypted-members} {:bitecho/type :p2p-encrypted-broadcast :key-epoch "bad"}))))
+      (is (= :malformed-encrypted-broadcast (:error (sb/check-broadcast-confidentiality {:confidentiality/mode :encrypted-members} {:bitecho/type :p2p-encrypted-broadcast :key-epoch big-int}))))
+      (is (vector? (sb/canonical-keybox-manifest-tuple {:key-epoch "bad" :reason 123 :stewards-mode 456})))
+      (is (nil? (sb/keybox-bundle-cid str-smap)))
+      (is (= :invalid-steward-signer (:error (sb/sign-epoch-keybox-bundle {} "not-coll" "bad-opts"))))
+      (is (= :keybox-unauthenticated (:error (sb/verify-epoch-keybox-bundle str-smap "bad-opts"))))
+      (is (= :keybox-seal-failed (:error (sb/seal-epoch-keybox-bundle "bad"))))
+      (is (= :invalid-key-epoch (:error (sb/seal-epoch-keybox-bundle {:subnet-id "bitecho.org/dev" :key-epoch big-int}))))
+      (is (= :keybox-open-failed (:error (sb/open-epoch-keybox-bundle {:subnet-id "bitecho.org/dev" :key-epoch "bad"} alice {:allow-unauthenticated-legacy? true}))))
+      (is (= :keybox-open-failed (:error (sb/open-epoch-keybox-bundle {:subnet-id "bitecho.org/dev" :key-epoch big-int} alice {:allow-unauthenticated-legacy? true}))))
+      (is (= :keybox-unauthenticated (:error (sb/apply-verified-keybox-bundle kr0 str-smap alice "bad-opts"))))
+      (is (= :malformed-encrypted-broadcast (:error (sb/resolve-decrypt-epoch-key kr0 "bitecho.org/dev" "bad"))))
+      (is (= :malformed-encrypted-broadcast (:error (sb/resolve-decrypt-epoch-key kr0 "bitecho.org/dev" big-int))))
+      (is (= :malformed-encrypted-broadcast (:error (sb/admit-keybox-fetch kr0 "bitecho.org/dev" 1 true "bad-now" "bad-opts"))))
+      (is (false? (:duplicate? (sb/dedup-encrypted-broadcast (sb/init-replay-dedup-state) {:seq "bad"}))))
+      (is (= :invalid-key-epoch (:error (sb/seal-subnet-broadcast {:subnet-id "bitecho.org/dev" :sender (:member-id alice) :key-epoch big-int}))))
+      (is (= :malformed-encrypted-broadcast (:error (sb/open-subnet-broadcast str-smap "bad-opts"))))))
+
+  (testing "Axiom L1 & L2: global fetch budget survives LRU eviction, negative caps clamp, multisig seal rejects forged proof"
+    (let [kr0 (sb/init-keybox-keyring-state {:max-tracked-fetches 2 :max-fetches-per-epoch 2 :max-global-fetches 4 :fetch-window-ms 60000})
+          kr-neg (sb/admit-keybox-fetch kr0 "bitecho.org/dev" 1 true 1000 {:max-tracked-fetches -5 :fetch-window-ms -10 :max-fetches-per-epoch -2})
+          after4 (reduce (fn [st ep] (sb/admit-keybox-fetch (:state st) "bitecho.org/dev" ep true (+ 1000 ep)))
+                         {:state kr0} [1 2 3 4])
+          denied5 (sb/admit-keybox-fetch (:state after4) "bitecho.org/dev" 5 true 1005)
+          m1 (make-mldsa65-id "p1a-l2-ms-1")
+          m2 (make-mldsa65-id "p1a-l2-ms-2")
+          ms-desc (principal/build-mldsa65-multisig-descriptor 2 [(:signer-pk m1) (:signer-pk m2)])
+          mk (crypto/sha256 (utf8 "p1a-l2-mk"))
+          r-forged (sb/seal-subnet-broadcast
+                    {:subnet-id "bitecho.org/dev" :key-epoch 1 :suite-id sb/mti-cipher-suite
+                     :sender (:principal-id ms-desc) :sig-alg :multisig-mldsa65
+                     :principal-signer {:principal-proof {:principal-id (:principal-id ms-desc)
+                                                          :signer-alg :multisig-mldsa65
+                                                          :multisig-descriptor (:descriptor ms-desc)
+                                                          :member-proofs [{:signer-pk (:signer-pk m1) :sig "00"}]}}
+                     :seq 1 :text "forged-seal" :epoch 10 :burn-amount 0 :epoch-master-key mk})
+          r-direct (sb/seal-subnet-broadcast
+                    {:subnet-id "bitecho.org/dev" :key-epoch 1 :suite-id sb/mti-cipher-suite
+                     :sender (:principal-id ms-desc) :sig-alg :multisig-mldsa65
+                     :principal-signer {:multisig-descriptor (:descriptor ms-desc)
+                                        :member-signers [m1 m2]}
+                     :seq 1 :text "signed-seal" :epoch 10 :burn-amount 0 :epoch-master-key mk})]
+      (is (true? (:admitted? kr-neg)))
+      (is (= 1 (count (get-in kr-neg [:state :fetch-attempts]))))
+      (is (true? (:admitted? after4)))
+      (is (false? (:admitted? denied5)))
+      (is (= :keybox-fetch-rate-limited (:error denied5)))
+      (is (= :global (get-in denied5 [:diagnose :scope])))
+      (is (false? (:ok? r-forged)))
+      (is (= :broadcast-sig-invalid (:error r-forged)))
+      (is (true? (:ok? r-direct)) (pr-str r-direct))
+      (is (= "signed-seal" (get-in (sb/open-subnet-broadcast (:envelope r-direct) {:require-pqc? true :epoch-master-key mk})
+                                   [:inner :text]))))))
+
+(deftest test-t-enc-5-golden-vector-parity
+  (testing "Axiom L2 / T-ENC-5: Pinned deterministic encrypted broadcast & keybox CID golden vector (JVM == CLJS)"
+    (let [kp (crypto/generate-keypair "t-enc-5-golden-alice")
+          pk (str/lower-case (basalt/bytes->hex (:public kp)))
+          mk (crypto/sha256 (utf8 "t-enc-5-golden-mk"))
+          salt (basalt/hex->bytes "00112233445566778899aabbccddeeff")
+          aad (sb/canonical-aad-bytes "bitecho.org/dev" 1 pk 7 "00112233445566778899aabbccddeeff" sb/mti-cipher-suite)
+          res (sb/seal-subnet-broadcast
+               {:subnet-id "bitecho.org/dev" :key-epoch 1 :suite-id sb/mti-cipher-suite
+                :sender pk :privkey (:private kp) :seq 7 :text "golden-vector-v1"
+                :epoch 100 :burn-amount 0 :epoch-master-key mk :msg-salt salt})
+          env (:envelope res)
+          opened (sb/open-subnet-broadcast env {:epoch-master-key mk})
+          bundle {:bitecho/type :subnet/epoch-key-bundle
+                  :subnet-id "bitecho.org/dev" :key-epoch 1 :min-key-epoch 1
+                  :reason :scheduled :revoked-before-epoch 0 :issued-epoch 100
+                  :stewards-mode :governance-multisig
+                  :member-keyboxes {(sb/blinded-keybox-member-index "bitecho.org/dev" 1 pk)
+                                    {:eph-x25519-pub-hex "1111" :mlkem768-ct-hex "2222"
+                                     :wrap-salt-hex "3333" :wrapped-key-hex "4444"}}}]
+      (is (= "302a300506032b65700321004600ea610e124015afaf92d872ef1a5ecbbbecdfd9798942a3442e7b5b25e5a5" pk))
+      (is (= "ebe3186269746563686f2d62636173742d656e632d6161642d7631e30f6269746563686f2e6f72672f64657601e350583330326133303035303630333262363537303033323130303436303065613631306531323430313561666166393264383732656631613565636262626563646664393739383934326133343432653762356232356535613507e3203030313132323333343435353636373738383939616162626363646465656666e32973756974652d76322d7832353531392d6d6c6b656d3736382d6368616368613230706f6c7931333035"
+             (str/lower-case (basalt/bytes->hex aad))))
+      (is (= 1056 (count (:ciphertext-hex env))))
+      (is (= "dbab131f0cb98cba8d16ce9df0eb8170529ffbaf47e7ce6b4bd9eadff43b03ad"
+             (str/lower-case (basalt/bytes->hex (crypto/sha256 (basalt/hex->bytes (:ciphertext-hex env)))))))
+      (is (= "7a3a62fc0863c1f95f95bd5eae4fce6d910116052382cfcbb86eeec69f74357f2e5b42cd36632ccc7798ada5f4a2b6cb05acc3e1d7c1258e2baf3a412620ec06"
+             (:signature env)))
+      (is (= "23d37eb28e039a12326fa7ae350d8b4c9ce2cd94164fa1c5106105475334ef93"
+             (sb/keybox-bundle-cid bundle)))
+      (is (true? (:ok? opened)))
+      (is (= "golden-vector-v1" (get-in opened [:inner :text]))))))
