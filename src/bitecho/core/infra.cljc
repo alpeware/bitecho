@@ -1853,6 +1853,19 @@
   [cid ts-ms]
   ["bitecho-http-blob-v1" (normalize-cid cid) (long ts-ms)])
 
+(defn http-blob-auth-signing-bytes
+  "Canonical signing bytes for HTTP `POST /artifact/v1/blob` authentication."
+  [cid ts-ms]
+  (crypto/canonical-signing-bytes (http-blob-auth-signing-payload (normalize-cid cid) (long ts-ms))))
+
+(defn format-http-blob-auth-headers
+  "Formats signed HTTP `POST /artifact/v1/blob` headers from raw signature bytes or hex."
+  [pubkey-hex ts-ms sig-bytes]
+  (let [sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
+    {"X-Bitecho-Pubkey" (str/lower-case (str/trim (str pubkey-hex)))
+     "X-Bitecho-Blob-Ts" (str (long ts-ms))
+     "X-Bitecho-Blob-Sig" sig-hex}))
+
 (defn sign-http-blob-auth
   "Signs HTTP `POST /artifact/v1/blob` auth headers (`X-Bitecho-Pubkey`, `X-Bitecho-Blob-Ts`,
    `X-Bitecho-Blob-Sig`) using raw private key bytes or a 1-arg signing function `(fn [payload-bytes] sig-bytes)`."
@@ -1862,11 +1875,8 @@
         payload (http-blob-auth-signing-payload norm-cid ts)
         sig-bytes (if (fn? signer)
                     (signer (crypto/canonical-signing-bytes payload))
-                    (crypto/sign-canonical signer payload))
-        sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
-    {"X-Bitecho-Pubkey" (str/lower-case (str pubkey-hex))
-     "X-Bitecho-Blob-Ts" (str ts)
-     "X-Bitecho-Blob-Sig" sig-hex}))
+                    (crypto/sign-canonical signer payload))]
+    (format-http-blob-auth-headers pubkey-hex ts sig-bytes)))
 
 (defn verify-http-blob-auth
   "Fail-closed verifier for signed HTTP `POST /artifact/v1/blob` headers (closes unsigned
@@ -1961,6 +1971,20 @@
    (long (or ts-ms 0))
    (str (or nonce ""))])
 
+(defn http-read-auth-signing-bytes
+  "Canonical signing bytes for HTTP `/artifact/v1/*` read requests (`X-Bitecho-Read-Sig`)."
+  [method path subnet ts-ms nonce]
+  (crypto/canonical-signing-bytes (http-read-auth-signing-payload method path subnet ts-ms nonce)))
+
+(defn format-http-read-auth-headers
+  "Formats signed HTTP `/artifact/v1/*` read auth headers from raw signature bytes or hex."
+  [pubkey-hex ts-ms nonce sig-bytes]
+  (let [sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
+    {"X-Bitecho-Pubkey" (str/lower-case (str/trim (str pubkey-hex)))
+     "X-Bitecho-Read-Ts" (str (long (or ts-ms 0)))
+     "X-Bitecho-Read-Nonce" (str (or nonce ""))
+     "X-Bitecho-Read-Sig" sig-hex}))
+
 (defn sign-http-read-auth
   "Signs HTTP `/artifact/v1/*` read auth headers (`X-Bitecho-Pubkey`, `X-Bitecho-Read-Ts`,
    `X-Bitecho-Read-Nonce`, `X-Bitecho-Read-Sig`) using raw Ed25519 private key bytes or a
@@ -1971,12 +1995,8 @@
         payload (http-read-auth-signing-payload method path subnet ts n)
         sig-bytes (if (fn? signer)
                     (signer (crypto/canonical-signing-bytes payload))
-                    (crypto/sign-canonical signer payload))
-        sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (basalt/bytes->hex sig-bytes)))]
-    {"X-Bitecho-Pubkey" (str/lower-case (str/trim (str pubkey-hex)))
-     "X-Bitecho-Read-Ts" (str ts)
-     "X-Bitecho-Read-Nonce" n
-     "X-Bitecho-Read-Sig" sig-hex}))
+                    (crypto/sign-canonical signer payload))]
+    (format-http-read-auth-headers pubkey-hex ts n sig-bytes)))
 
 (defn verify-http-read-auth
   "Fail-closed verifier for signed HTTP `/artifact/v1/*` read headers (`X-Bitecho-Read-Sig`).

@@ -793,3 +793,52 @@
            (is (= :local-state-corrupt-no-backup (:reason res2)))
            (is (nil? (:pending-corrupt-auto-restore? @st-atom2)))
            (is (= 1 (get-in @st-atom2 [:diagnostics :local-state-corrupt-no-backup]))))))))
+
+(deftest test-backup-unsigned-prepare-and-async-finalize-parity
+  (testing "FIX-BROWSER-WEBCRYPTO-ASYNC-SIGN: split unsigned pack + async pointer finalize matches pack-encrypted-backup and fails closed on invalid sigs"
+    (let [seed #?(:clj (byte-array (map unchecked-byte (range 20 52)))
+                  :cljs (js/Uint8Array. (clj->js (vec (range 20 52)))))
+          nonce #?(:clj (byte-array 24 (unchecked-byte 7))
+                   :cljs (let [u (js/Uint8Array. 24)] (dotimes [i 24] (aset u i 7)) u))
+          provider (kp/make-memory-key-provider seed :webcrypto-non-extractable)
+          st {:pubkey (kp/public-key provider)
+              :subnet-id "bitecho.org/infra"
+              :petnames (sorted-map "nexus" "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc")
+              :backup-seq 4}
+          sync-packed (backup/pack-encrypted-backup
+                       {:key-provider provider
+                        :state st
+                        :subnet-id "bitecho.org/infra"
+                        :seq 5
+                        :nonce-bytes nonce
+                        :node-role :browser
+                        :now-ms 1700000010000})
+          prep (backup/prepare-encrypted-backup-unsigned
+                {:key-provider provider
+                 :state st
+                 :subnet-id "bitecho.org/infra"
+                 :seq 5
+                 :nonce-bytes nonce
+                 :node-role :browser
+                 :now-ms 1700000010000})
+          sig-bytes (when (:ok? prep) (kp/sign provider (:pointer-signing-bytes prep)))
+          fin (when (:ok? prep) (backup/finalize-encrypted-backup-pointer prep sig-bytes))
+          bad-err (when (:ok? prep) (backup/finalize-encrypted-backup-pointer prep {:ok? false :error :async-sign-required}))
+          bad-len (when (:ok? prep) (backup/finalize-encrypted-backup-pointer prep #?(:clj (byte-array 3) :cljs (js/Uint8Array. 3))))]
+      (is (true? (:ok? sync-packed)))
+      (is (true? (:ok? prep)))
+      (is (some? (:pointer-signing-bytes prep)))
+      (is (true? (:ok? fin)))
+      (is (= (:cid sync-packed) (:cid fin)))
+      (is (= (:path sync-packed) (:path fin)))
+      (is (= (:pointer sync-packed) (:pointer fin)))
+      (is (true? (:ok? (backup/unpack-encrypted-backup
+                        {:key-provider provider
+                         :blob (:blob fin)
+                         :pointer (:pointer fin)
+                         :slot backup/default-backup-slot
+                         :min-expected-seq 5}))))
+      (is (false? (:ok? bad-err)))
+      (is (= :async-sign-required (:error bad-err)))
+      (is (false? (:ok? bad-len)))
+      (is (= :invalid-pointer-signature (:error bad-len))))))

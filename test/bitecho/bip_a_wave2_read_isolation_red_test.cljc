@@ -11,20 +11,23 @@
       with uniform `403` before lookup on private subnets (`bitecho.org/dev`) and reject omitted `?subnet=`
       on `/artifact/v1/list`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             #?(:cljs [bitecho.browser-main :as browser-main])
+            [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
+            #?(:cljs [bitecho.crypto.key-provider :as kp])
+            #?(:cljs [bitecho.crypto.sealed :as sealed])
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
-            #?(:clj [clojure.string :as str])
+            [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
+            #?(:cljs [goog.object :as gobj])
             #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])))
+               :cljs [cljs.test :refer-macros [async deftest is testing]])))
 
 (defn- make-test-identity
   [seed-str]
@@ -526,3 +529,220 @@
                                                     :now-ms 1000})]
           (is (false? (:ok? res-stranger)))
           (is (= :subnet-speak-denied (:error res-stranger))))))))
+
+#?(:cljs
+   (deftest fix-browser-webcrypto-async-sign-backup-and-read-auth-test
+     (async done
+            (let [seed (crypto/sha256 (fressian/utf8->bytes "webcrypto-async-sign-seed"))
+                  kp-map (crypto/generate-keypair seed)
+                  pub-u8 (:public-key kp-map)
+                  priv-u8 (:private-key kp-map)
+                  pub-hex (basalt/bytes->hex pub-u8)
+                  dom-sec (crypto/sha256 (fressian/utf8->bytes "webcrypto-async-domain-sec"))
+                  async-kp (reify
+                             kp/IKeyProvider
+                             (public-key [_] pub-hex)
+                             (public-key-bytes [_] pub-u8)
+                             (sign [_ _message-bytes]
+                               {:ok? false :error :async-sign-required :hint "Use kp/sign-async"})
+                             (x25519-agree [_ _peer-pk]
+                               {:ok? false :error :x25519-unavailable-on-ed25519-webcrypto})
+                             (derive-domain-key [_ domain-ctx]
+                               (sealed/hkdf-sha256 (fressian/utf8->bytes "bitecho-webcrypto-provider-v1")
+                                                   dom-sec
+                                                   (fressian/utf8->bytes (str (or domain-ctx "default")))
+                                                   32))
+                             (security-tier [_] :webcrypto-non-extractable)
+                             kp/IAsyncKeyProvider
+                             (sign-async [_ msg-bytes]
+                               (js/Promise.resolve (crypto/sign priv-u8 msg-bytes))))
+                  pet-pk (:nexus config/default-circle-member-pubkeys)
+                  na (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
+                            :key-provider async-kp
+                            :keystore-security-tier :webcrypto-non-extractable
+                            :keypair {:public-key pub-u8}
+                            :light-state {:pubkey pub-hex
+                                          :subnet-id "devnet.bitecho.org"
+                                          :petnames (sorted-map "nexus" pet-pk)
+                                          :backup-seq 0}})
+                  orig-node @browser-main/active-node-atom
+                  orig-fetch (gobj/get js/globalThis "fetch")
+                  captured (atom {:blob-headers nil
+                                  :blob-bytes nil
+                                  :pointer nil
+                                  :read-list-ok? false
+                                  :read-blob-ok? false})
+                  restore-env! (fn []
+                                 (reset! browser-main/active-node-atom orig-node)
+                                 (if (some? orig-fetch)
+                                   (gobj/set js/globalThis "fetch" orig-fetch)
+                                   (js-delete js/globalThis "fetch")))
+                  hdr-get (fn [headers k]
+                            (when headers
+                              (or (gobj/get headers k)
+                                  (some (fn [hk]
+                                          (when (= (.toLowerCase hk) (.toLowerCase k))
+                                            (gobj/get headers hk)))
+                                        (js/Object.keys headers)))))]
+              (reset! browser-main/active-node-atom na)
+              (gobj/set js/globalThis "fetch"
+                        (fn [url init]
+                          (let [u (str url)
+                                hdrs (when init (gobj/get init "headers"))
+                                body (when init (gobj/get init "body"))]
+                            (cond
+                              (str/includes? u "/artifact/v1/blob/")
+                              (let [v (core-infra/verify-http-read-auth
+                                       {:pubkey (hdr-get hdrs "X-Bitecho-Pubkey")
+                                        :sig-hex (hdr-get hdrs "X-Bitecho-Read-Sig")
+                                        :ts-str (hdr-get hdrs "X-Bitecho-Read-Ts")
+                                        :nonce (hdr-get hdrs "X-Bitecho-Read-Nonce")
+                                        :method "GET"
+                                        :path (str "/artifact/v1/blob/" (get-in @captured [:pointer "target"]))
+                                        :subnet "bitecho.org/infra"
+                                        :now-ms (.now js/Date)})]
+                                (if (:ok? v)
+                                  (do
+                                    (swap! captured assoc :read-blob-ok? true)
+                                    (js/Promise.resolve #js {:ok true :status 200
+                                                             :arrayBuffer (fn []
+                                                                            (let [b (:blob-bytes @captured)]
+                                                                              (js/Promise.resolve
+                                                                               (.slice (.-buffer b) (.-byteOffset b) (+ (.-byteOffset b) (.-byteLength b))))))}))
+                                  (js/Promise.resolve #js {:ok false :status 403})))
+
+                              (str/ends-with? u "/artifact/v1/blob")
+                              (let [cid (hdr-get hdrs "X-Bitecho-Blob-Cid")
+                                    vb (core-infra/verify-http-blob-auth
+                                        {:pubkey (hdr-get hdrs "X-Bitecho-Pubkey")
+                                         :sig-hex (hdr-get hdrs "X-Bitecho-Blob-Sig")
+                                         :ts-str (hdr-get hdrs "X-Bitecho-Blob-Ts")
+                                         :cid cid
+                                         :now-ms (.now js/Date)})]
+                                (swap! captured assoc :blob-headers hdrs :blob-bytes body)
+                                (js/Promise.resolve #js {:ok (boolean (:ok? vb)) :status (if (:ok? vb) 200 403)}))
+
+                              (str/ends-with? u "/artifact/v1/pointer")
+                              (let [ptr (js->clj (js/JSON.parse body))]
+                                (swap! captured assoc :pointer ptr)
+                                (js/Promise.resolve #js {:ok true :status 200}))
+
+                              (str/includes? u "/artifact/v1/list?")
+                              (let [v (core-infra/verify-http-read-auth
+                                       {:pubkey (hdr-get hdrs "X-Bitecho-Pubkey")
+                                        :sig-hex (hdr-get hdrs "X-Bitecho-Read-Sig")
+                                        :ts-str (hdr-get hdrs "X-Bitecho-Read-Ts")
+                                        :nonce (hdr-get hdrs "X-Bitecho-Read-Nonce")
+                                        :method "GET"
+                                        :path "/artifact/v1/list"
+                                        :subnet "bitecho.org/infra"
+                                        :now-ms (.now js/Date)})
+                                    p (:pointer @captured)]
+                                (if (:ok? v)
+                                  (do
+                                    (swap! captured assoc :read-list-ok? true)
+                                    (js/Promise.resolve
+                                     #js {:ok true :status 200
+                                          :json (fn []
+                                                  (js/Promise.resolve
+                                                   (clj->js {"pointers" [{"subnet" (get p "subnet")
+                                                                          "path" (get p "path")
+                                                                          "authority" (get p "authority")
+                                                                          "seq" (get p "seq")
+                                                                          "leader_term" (get p "leader_term")
+                                                                          "cid" (get p "target")
+                                                                          "sig" (get p "sig")}]})))}))
+                                  (js/Promise.resolve #js {:ok false :status 403})))
+
+                              :else
+                              (js/Promise.resolve #js {:ok false :status 404})))))
+              (-> (browser-main/browser-read-auth-fetch-opts-async
+                   na "GET" "/artifact/v1/pointer" "bitecho.org/dev")
+                  (.then (fn [ropts]
+                           (let [hdrs (js->clj (gobj/get ropts "headers"))
+                                 vr (core-infra/verify-http-read-auth
+                                     {:pubkey (get hdrs "X-Bitecho-Pubkey")
+                                      :sig-hex (get hdrs "X-Bitecho-Read-Sig")
+                                      :ts-str (get hdrs "X-Bitecho-Read-Ts")
+                                      :nonce (get hdrs "X-Bitecho-Read-Nonce")
+                                      :method "GET"
+                                      :path "/artifact/v1/pointer"
+                                      :subnet "bitecho.org/dev"
+                                      :now-ms (.now js/Date)})]
+                             (is (true? (:ok? vr)) (str "browser-read-auth-fetch-opts-async must verify for WebCrypto IAsyncKeyProvider: " (pr-str vr)))
+                             (is (= pub-hex (:reader vr))))))
+                  (.then (fn [_]
+                           (.backupPut browser-main/light-node-api
+                                       #js {:subnetId "bitecho.org/infra" :relayUrl "https://ns1.bitecho.org/relay/v1"})))
+                  (.then (fn [put-res-js]
+                           (let [put-res (js->clj put-res-js)]
+                             (is (true? (get put-res "ok")) (str "WebCrypto backupPut must succeed: " (pr-str put-res)))
+                             (is (= 1 (get put-res "seq")))
+                             (is (map? (:pointer @captured)))
+                             ;; Wipe local petnames before restore to prove full decrypt + restore
+                             (swap! na update :light-state assoc :petnames (sorted-map))
+                             (.backupRestore browser-main/light-node-api
+                                             #js {:subnetId "bitecho.org/infra" :relayUrl "https://ns1.bitecho.org/relay/v1"}))))
+                  (.then (fn [rest-res-js]
+                           (let [rest-res (js->clj rest-res-js)]
+                             (is (true? (:read-list-ok? @captured)) "backupRestore /artifact/v1/list must attach verified WebCrypto read-auth headers")
+                             (is (true? (:read-blob-ok? @captured)) "backupRestore /artifact/v1/blob/<cid> must attach verified WebCrypto read-auth headers")
+                             (is (true? (get rest-res "ok")) (str "WebCrypto backupRestore must succeed: " (pr-str rest-res)))
+                             (is (true? (get rest-res "restored")))
+                             (is (= pet-pk (get-in @na [:light-state :petnames "nexus"]))))))
+                  (.catch (fn [err]
+                            (is false (str "Unexpected error in WebCrypto async test: " err))))
+                  (.finally (fn []
+                              (restore-env!)
+                              (done))))))))
+
+#?(:cljs
+   (deftest fix-browser-dual-fanout-p2p-broadcast-test
+     (async done
+            (let [dc-sent (atom [])
+                  relay-posts (atom [])
+                  make-open-dc (fn [id]
+                                 #js {:readyState "open"
+                                      :send (fn [b] (swap! dc-sent conj [id (.-length b)]))})
+                  na (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
+                            :active-channels {"node1" (make-open-dc "node1")
+                                              "node2" (make-open-dc "node2")}
+                            :mesh-conns {:peers {"node1" {:phase :open}
+                                                 "node2" {:phase :open}}}
+                            :p2p-channels {}
+                            :light-state {:diagnostics {}}})
+                  na-no-dc (atom {:relay-url "https://ns1.bitecho.org/relay/v1"
+                                  :active-channels {}
+                                  :mesh-conns {:peers {}}
+                                  :p2p-channels {}
+                                  :light-state {:diagnostics {}}})
+                  orig-fetch (gobj/get js/globalThis "fetch")]
+              (gobj/set js/globalThis "fetch"
+                        (fn [url _init]
+                          (swap! relay-posts conj (str url))
+                          (js/Promise.resolve #js {:ok true :status 200
+                                                   :json (fn [] (js/Promise.resolve #js {:ok true}))})))
+              (try
+                (let [b-res (browser-main/route-browser-envelope!
+                             na {:type :p2p-broadcast :p2p-broadcast? true :text "hello"})
+                      dc-bcast-cnt (count @dc-sent)
+                      relay-bcast-cnt (count @relay-posts)
+                      u-res (browser-main/route-browser-envelope!
+                             na {:type :sync-ping :p2p-broadcast? false})
+                      relay-after-non-bcast (count @relay-posts)
+                      fb-res (browser-main/route-browser-envelope!
+                              na-no-dc {:type :p2p-broadcast :p2p-broadcast? true :text "fallback"})
+                      relay-after-fallback (count @relay-posts)]
+                  (is (true? (:mesh-submitted? b-res)))
+                  (is (= 2 dc-bcast-cnt) "Broadcast must still send to all open validator DataChannels")
+                  (is (= 1 relay-bcast-cnt) "Broadcast with open validator DataChannels MUST ALSO unconditionally POST /relay/v1/send")
+                  (is (= "https://ns1.bitecho.org/relay/v1/send" (first @relay-posts)))
+                  (is (true? (:mesh-submitted? u-res)))
+                  (is (= 1 relay-after-non-bcast) "Non-broadcast envelope over open DataChannels must not duplicate relay POST")
+                  (is (true? (:mesh-submitted? fb-res)))
+                  (is (= 2 relay-after-fallback) "Broadcast without open DataChannels must POST /relay/v1/send exactly once (no duplicate)"))
+                (finally
+                  (if (some? orig-fetch)
+                    (gobj/set js/globalThis "fetch" orig-fetch)
+                    (js-delete js/globalThis "fetch"))
+                  (done)))))))

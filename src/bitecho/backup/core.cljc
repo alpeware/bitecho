@@ -169,14 +169,12 @@
   [x]
   (and (map? x) (false? (:ok? x)) (some? (:error x))))
 
-(defn pack-encrypted-backup
+(defn prepare-encrypted-backup-unsigned
   "Purely encodes `backup-payload` as canonical Fressian, derives the 32-byte backup key via
    `(kp/derive-domain-key key-provider \"bitecho-e2ee-backup-v1\")`, encrypts with XSalsa20-Poly1305
-   (24-byte nonce || 16-byte Poly1305 tag || ciphertext — ZERO plaintext bytes in blob),
-   builds a content-addressed `Blob` (`application/x-bitecho-e2ee-fressian`), and signs a
-   monotonic `Pointer` at `storage/<pubkey>/<slot>` via `(kp/sign key-provider ...)`.
-   Returns `{:ok? true :blob blob :pointer pointer :cid cid :path path :seq seq}`
-   or `{:ok? false :error <canonical-kw> :effects [{:effect :diagnose ...}]}`."
+   (24-byte nonce || 16-byte Poly1305 tag || ciphertext — ZERO plaintext bytes in blob), and
+   builds canonical unsigned `Pointer` + signing bytes so sync and async WebCrypto signers
+   can finalize identically."
   [{:keys [key-provider state subnet-id slot seq leader-term nonce-bytes node-role now-ms]}]
   (let [own-pk (when key-provider (kp/public-key key-provider))]
     (if (or (nil? key-provider) (str/blank? (str own-pk)))
@@ -209,22 +207,60 @@
                               :pointer/target (:blob/cid blob)
                               :pointer/proof {:proof/type :self}}
                 canon-ptr (data/canonical-pointer-map ptr-template)
-                sig-bytes (kp/sign key-provider
-                                   (crypto/canonical-signing-bytes
-                                    (data/canonical-pointer-signing-payload canon-ptr)))]
-            (if (provider-error? sig-bytes)
-              {:ok? false
-               :error (:error sig-bytes)
-               :effects [{:effect :diagnose :reason (:error sig-bytes) :stage :backup-sign-pointer}]}
-              (let [pointer (assoc canon-ptr :pointer/sig (str/lower-case (fressian/bytes->hex sig-bytes)))]
-                {:ok? true
-                 :blob blob
-                 :pointer pointer
-                 :cid (:blob/cid blob)
-                 :path path
-                 :subnet-id sub-id
-                 :seq seq-num
-                 :effects []}))))))))
+                signing-bytes (crypto/canonical-signing-bytes
+                               (data/canonical-pointer-signing-payload canon-ptr))]
+            {:ok? true
+             :blob blob
+             :canon-ptr canon-ptr
+             :pointer-signing-bytes signing-bytes
+             :cid (:blob/cid blob)
+             :path path
+             :subnet-id sub-id
+             :seq seq-num
+             :effects []}))))))
+
+(defn finalize-encrypted-backup-pointer
+  "Finalizes an unsigned encrypted backup prepared by `prepare-encrypted-backup-unsigned`
+   by attaching 64-byte Ed25519 `sig-bytes` (failing closed on provider errors or invalid
+   signature lengths)."
+  [{:keys [blob canon-ptr path subnet-id seq] :as _prep} sig-bytes]
+  (cond
+    (provider-error? sig-bytes)
+    {:ok? false
+     :error (:error sig-bytes)
+     :effects [{:effect :diagnose :reason (:error sig-bytes) :stage :backup-sign-pointer}]}
+
+    (not (and (fressian/bytes? sig-bytes)
+              (= 64 #?(:clj (alength ^bytes sig-bytes)
+                       :cljs (.-length sig-bytes)))))
+    {:ok? false
+     :error :invalid-pointer-signature
+     :effects [{:effect :diagnose :reason :invalid-pointer-signature :stage :backup-sign-pointer}]}
+
+    :else
+    (let [pointer (assoc canon-ptr :pointer/sig (str/lower-case (fressian/bytes->hex sig-bytes)))]
+      {:ok? true
+       :blob blob
+       :pointer pointer
+       :cid (:blob/cid blob)
+       :path path
+       :subnet-id subnet-id
+       :seq seq
+       :effects []})))
+
+(defn pack-encrypted-backup
+  "Purely encodes `backup-payload` as canonical Fressian, derives the 32-byte backup key via
+   `(kp/derive-domain-key key-provider \"bitecho-e2ee-backup-v1\")`, encrypts with XSalsa20-Poly1305
+   (24-byte nonce || 16-byte Poly1305 tag || ciphertext — ZERO plaintext bytes in blob),
+   builds a content-addressed `Blob` (`application/x-bitecho-e2ee-fressian`), and signs a
+   monotonic `Pointer` at `storage/<pubkey>/<slot>` via `(kp/sign key-provider ...)`.
+   Returns `{:ok? true :blob blob :pointer pointer :cid cid :path path :seq seq}`
+   or `{:ok? false :error <canonical-kw> :effects [{:effect :diagnose ...}]}`."
+  [{:keys [key-provider] :as opts}]
+  (let [prep (prepare-encrypted-backup-unsigned opts)]
+    (if-not (:ok? prep)
+      prep
+      (finalize-encrypted-backup-pointer prep (kp/sign key-provider (:pointer-signing-bytes prep))))))
 
 (defn- fail-unpack
   [err detail]
