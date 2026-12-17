@@ -5656,7 +5656,8 @@
                                                             "verified" (boolean (:verified? f))
                                                             "event_count" (:event-count f)}
                                                      (:optional? f) (assoc "optional" true)
-                                                     (:missing? f) (assoc "missing" true))]))
+                                                     (:missing? f) (assoc "missing" true)
+                                                     (:error f) (assoc "error" (name (:error f))))]))
                                            (:actor-freshness fold-res))]
                    (resolve
                     (clj->js

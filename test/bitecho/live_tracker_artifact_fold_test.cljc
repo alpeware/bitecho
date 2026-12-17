@@ -1,5 +1,6 @@
 (ns bitecho.live-tracker-artifact-fold-test
   (:require #?(:clj [bitecho.shell.tracker-fold :as tracker-fold])
+            #?(:clj [clojure.java.shell :as sh])
             [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as td]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
@@ -280,4 +281,67 @@
                       (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" bad-sha-fn)))
          (is (.contains browser-src "\"not_found\" true"))
          (is (.contains browser-src "saw-404?"))
-         (is (.contains browser-src "(true? (get m \"not_found\"))"))))))
+         (is (.contains browser-src "(true? (get m \"not_found\"))"))
+         (is (.contains browser-src "(:error f) (assoc \"error\" (name (:error f)))"))
+         (let [js-script (str "const t = require('./web/app/tracker/tracker.js');"
+                              "const okOpt = t.computePartialBannerText({"
+                              "  partial: false,"
+                              "  verifiedActors: 4,"
+                              "  actorFreshness: {"
+                              "    axiom: {verified: true, seq: 42},"
+                              "    lumen: {verified: true, seq: 65},"
+                              "    nexus: {verified: true, seq: 43},"
+                              "    vector: {verified: true, seq: 41},"
+                              "    prism: {verified: false, optional: true, missing: true}"
+                              "  }"
+                              "});"
+                              "if (okOpt !== null) throw new Error('Expected null for tolerated optional actor, got: ' + okOpt);"
+                              "const expired = t.computePartialBannerText({"
+                              "  partial: true,"
+                              "  verifiedActors: 4,"
+                              "  actorFreshness: {"
+                              "    axiom: {verified: true, seq: 42},"
+                              "    lumen: {verified: true, seq: 65},"
+                              "    nexus: {verified: true, seq: 43},"
+                              "    vector: {verified: true, seq: 41},"
+                              "    prism: {verified: false, optional: true, missing: true, error: 'optional-actor-tolerance-expired'}"
+                              "  }"
+                              "});"
+                              "if (!expired || expired.indexOf('unverified/missing: prism') === -1) throw new Error('Expected failure banner when expired: ' + expired);"
+                              "const errPreFlag = t.computePartialBannerText({"
+                              "  partial: false,"
+                              "  verifiedActors: 4,"
+                              "  actorFreshness: {"
+                              "    axiom: {verified: true, seq: 42},"
+                              "    prism: {verified: false, optional: true, missing: true, error: 'tracker-actor-seq-rollback'}"
+                              "  }"
+                              "});"
+                              "if (!errPreFlag || errPreFlag.indexOf('unverified/missing: prism') === -1) throw new Error('Expected fail-closed banner on actor error: ' + errPreFlag);"
+                              "const reqMissing = t.computePartialBannerText({"
+                              "  partial: false,"
+                              "  verifiedActors: 3,"
+                              "  actorFreshness: {"
+                              "    axiom: {verified: true, seq: 42},"
+                              "    nexus: {verified: false, missing: true}"
+                              "  }"
+                              "});"
+                              "if (!reqMissing || reqMissing.indexOf('unverified/missing: nexus') === -1) throw new Error('Expected fail-closed banner on required actor: ' + reqMissing);"
+                              "const metaOk = t.formatFoldMetaText({updatedAtMs: 1797521500000, updatedBy: 'live-browser-fold'}, {"
+                              "  partial: false,"
+                              "  actorFreshness: {"
+                              "    axiom: {verified: true, seq: 42},"
+                              "    prism: {verified: false, optional: true, missing: true}"
+                              "  }"
+                              "});"
+                              "if (metaOk.indexOf('prism(pending)') === -1 || metaOk.indexOf('prism#?!') !== -1) throw new Error('Expected prism(pending), got: ' + metaOk);"
+                              "const metaExp = t.formatFoldMetaText({updatedAtMs: 1797521500000, updatedBy: 'live-browser-fold'}, {"
+                              "  partial: true,"
+                              "  actorFreshness: {"
+                              "    axiom: {verified: true, seq: 42},"
+                              "    prism: {verified: false, optional: true, missing: true, error: 'optional-actor-tolerance-expired'}"
+                              "  }"
+                              "});"
+                              "if (metaExp.indexOf('prism#?!') === -1) throw new Error('Expected prism#?! when expired, got: ' + metaExp);"
+                              "console.log('TRACKER_JS_BANNER_OK');")
+               res (sh/sh "node" "-e" js-script)]
+           (is (= 0 (:exit res)) (str "Node tracker.js banner checks failed: " (:err res) " " (:out res))))))))

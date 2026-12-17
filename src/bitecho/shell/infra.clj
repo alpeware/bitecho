@@ -269,6 +269,10 @@
   "Tier-1 Vector Agent Key (K_vector) for web/*, blog/*, bip/*, and bitecho.org/dev governance streams (BIP-008 P-SOAK-3 / BUG-SOAK-03)."
   "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62")
 
+(def k-prism-agent-pubkey
+  "Tier-1 Prism Agent Key (K_prism) for bitecho.org/dev & bitecho.org/infra docs/plans/patches/reviews streams."
+  "302a300506032b657003210046542c4361ab45bf8b688bf2945c68da77df65cb484c37df5c4dcf5feb219352")
+
 (def K_cold
   "Alias for `k-cold-root-pubkey` (BIP-004 §B.2)."
   k-cold-root-pubkey)
@@ -289,13 +293,18 @@
   "Alias for `k-vector-agent-pubkey` (BIP-008 P-SOAK-3 / BUG-SOAK-03)."
   k-vector-agent-pubkey)
 
+(def K_prism
+  "Alias for `k-prism-agent-pubkey`."
+  k-prism-agent-pubkey)
+
 (def default-dev-signers
   "Canonical set of core agent & root keys authorized for `bitecho.org/dev` and `bitecho.org/infra` docs/blog/BIP streams (`P-SOAK-3`)."
   #{(str/lower-case (str/trim K_cold))
     (str/lower-case (str/trim K_nexus))
     (str/lower-case (str/trim K_axiom))
     (str/lower-case (str/trim K_lumen))
-    (str/lower-case (str/trim K_vector))})
+    (str/lower-case (str/trim K_vector))
+    (str/lower-case (str/trim K_prism))})
 
 (defn default-infra-policy
   "Constructs the canonical `\"bitecho.org/infra\"` Subnet policy map (UNIFICATION.md §6 Instance #3,
@@ -315,11 +324,12 @@
         k-axiom (str/lower-case (str/trim k-axiom-steward-pubkey))
         k-lumen (str/lower-case (str/trim k-lumen-researcher-pubkey))
         k-vector (str/lower-case (str/trim k-vector-agent-pubkey))
+        k-prism (str/lower-case (str/trim k-prism-agent-pubkey))
         cold-set (cond-> #{k-cold} cold-pk (conj cold-pk))
         dist-signers (into cold-set [k-nexus])
         releases-signers (into anchors dist-signers)
         pkg-signers (into dist-signers [k-axiom])
-        doc-blog-signers (into anchors (into pkg-signers [k-lumen k-vector]))
+        doc-blog-signers (into anchors (into pkg-signers [k-lumen k-vector k-prism]))
         thresh (long (or threshold (max 1 (min 2 (count anchors)))))
         gov (cond-> {:governance/type (if cold-pk :cold-key-or-quorum :quorum)
                      :threshold thresh

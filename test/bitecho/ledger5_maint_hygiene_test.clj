@@ -5,7 +5,8 @@
    3. MAINT-VERIFY-POINTER-DIAGNOSE: explicit verify-pointer :diagnose counters in data/apply-pointer & light_node/core/exec-artifact-get.
    4. MAINT-PARSER-BIPS-INVENTORY: parser-backed docs/bips/INDEX.md row verification (catches swapped/cross-row CIDs).
    5. MAINT-CAPABILITY-LIST-TRUNCATION: capability-list read-through 32-entry cap surfaces :capability-list-readthrough-truncated."
-  (:require [bitecho.core.data :as data]
+  (:require [bitecho.config :as config]
+            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -189,3 +190,87 @@
   (testing "node_main.cljs routes :capability-list read-through through plan-capability-list-readthrough-entries"
     (let [node-src (slurp "src/bitecho/node_main.cljs")]
       (is (str/includes? node-src "plan-capability-list-readthrough-entries")))))
+
+;; =============================================================================
+;; 6. PRISM-DEV-DOC-BLOG-SIGNERS-ACL (RED-FIRST)
+;; =============================================================================
+
+(defn- delete-tree!
+  [^java.io.File root]
+  (when (and root (.exists root))
+    (doseq [f (reverse (file-seq root))]
+      (.delete ^java.io.File f))))
+
+(deftest prism-dev-acl-and-least-privilege-test
+  (testing "K_prism / k-prism-agent-pubkey is pinned identically across core/infra, shell/infra, and config/default-circle-member-pubkeys"
+    (let [expected (:prism config/default-circle-member-pubkeys)]
+      (is (= expected core-infra/k-prism-agent-pubkey))
+      (is (= expected shell-infra/k-prism-agent-pubkey))
+      (is (= expected core-infra/K_prism))
+      (is (= expected shell-infra/K_prism))
+      (is (contains? shell-infra/default-dev-signers expected))))
+
+  (testing "core/infra and shell/infra authorize Prism for doc-blog-signers paths and preserve Prism on merge-upgraded-policy"
+    (let [anchor-kp (make-kp "prism-acl-anchor")
+          cold-kp (make-kp "prism-acl-cold")
+          prism-kp (make-kp "prism-acl-prism")
+          anchor-pk (:pub anchor-kp)
+          cold-pk (:pub cold-kp)
+          prism-pk (:pub prism-kp)
+          tmp-dir (.toFile (java.nio.file.Files/createTempDirectory "bitecho-prism-acl-" (make-array java.nio.file.attribute.FileAttribute 0)))]
+      (try
+        (with-redefs [core-infra/k-prism-agent-pubkey prism-pk
+                      core-infra/K_prism prism-pk
+                      shell-infra/k-prism-agent-pubkey prism-pk
+                      shell-infra/K_prism prism-pk]
+          (let [core-pol (core-infra/default-infra-policy {:subnet-id "bitecho.org/infra"
+                                                           :trust-anchors #{anchor-pk}
+                                                           :cold-pubkey cold-pk})
+                shell-pol (shell-infra/default-infra-policy {:subnet-id "bitecho.org/infra"
+                                                             :trust-anchors #{anchor-pk}
+                                                             :cold-pubkey cold-pk})
+                stale-snap-pol (update shell-pol :subnet/path-acl
+                                       (fn [rules]
+                                         (mapv (fn [r]
+                                                 (if (contains? #{"plans/*" "patches/*" "reviews/*" "docs/*" "bip/*"} (:pattern r))
+                                                   (update-in r [:principal :signers] disj prism-pk)
+                                                   r))
+                                               rules)))
+                merged-pol (core-infra/merge-upgraded-policy core-pol stale-snap-pol)
+                rt (shell-infra/start-subnet-runtime! {:policy shell-pol
+                                                       :state-dir (.getAbsolutePath tmp-dir)
+                                                       :node-id anchor-pk
+                                                       :all-nodes #{anchor-pk}})
+                attempt-put! (fn [path content]
+                               (let [blob (data/make-blob content "text/plain")
+                                     _ (shell-infra/put-blob! rt blob {:sender prism-pk :now-ms 1000})
+                                     ptr (data/sign-pointer (:priv prism-kp)
+                                                            {:pointer/authority prism-pk
+                                                             :pointer/subnet "bitecho.org/infra"
+                                                             :pointer/path path
+                                                             :pointer/seq 1
+                                                             :pointer/leader-term 1
+                                                             :pointer/target (:blob/cid blob)
+                                                             :pointer/proof {:proof/type :self}})]
+                                 (shell-infra/submit-event! rt {:type :publish-pointer
+                                                                :sender prism-pk
+                                                                :pointer ptr
+                                                                :now-ms 1000})))]
+            (try
+              (doseq [pat ["plans/*" "patches/*" "reviews/*" "docs/*" "bip/*" "web/blog/*"]]
+                (let [cr (some #(when (= pat (:pattern %)) %) (:subnet/path-acl core-pol))
+                      sr (some #(when (= pat (:pattern %)) %) (:subnet/path-acl shell-pol))
+                      mr (some #(when (= pat (:pattern %)) %) (:subnet/path-acl merged-pol))]
+                  (is (contains? (get-in cr [:principal :signers]) prism-pk) (str "core/infra missing prism on " pat))
+                  (is (contains? (get-in sr [:principal :signers]) prism-pk) (str "shell/infra missing prism on " pat))
+                  (is (contains? (get-in mr [:principal :signers]) prism-pk) (str "merge-upgraded-policy missing prism on " pat))))
+              (doseq [allowed-path ["plans/tracker/actors/prism.edn" "reviews/prism-r1.md" "patches/prism-r1.patch"]]
+                (is (true? (:applied? (attempt-put! allowed-path "ok"))) (str "Prism should be allowed on " allowed-path)))
+              (doseq [denied-path ["dist/bitecho-light-node.cjs" "web/app/index.html" "web/index.html"]]
+                (let [res (attempt-put! denied-path "blocked")]
+                  (is (false? (:applied? res)) (str "Prism must be denied on " denied-path))
+                  (is (= :unauthorized-pointer-authority (:error res)))))
+              (finally
+                (try (shell-infra/stop-subnet-runtime! rt) (catch Exception _ nil))))))
+        (finally
+          (delete-tree! tmp-dir))))))

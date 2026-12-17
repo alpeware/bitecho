@@ -410,13 +410,24 @@
     return null;
   }
 
+  function isToleratedOptionalPending(f, meta) {
+    return Boolean(
+      meta && !meta.partial && f && !f.verified &&
+      f.optional === true && f.missing === true && !f.error &&
+      (f.seq === null || f.seq === undefined)
+    );
+  }
+
   function computePartialBannerText(meta) {
     if (!meta || typeof meta !== "object") return null;
     const freshness = meta.actorFreshness && typeof meta.actorFreshness === "object" ? meta.actorFreshness : null;
     const actorNames = freshness ? Object.keys(freshness).sort() : [];
     const failedActors = actorNames.filter(function (a) {
       const f = freshness[a];
-      return !f || !f.verified;
+      if (!f) return true;
+      if (f.verified) return false;
+      if (isToleratedOptionalPending(f, meta)) return false;
+      return true;
     });
     const isPartial = Boolean(meta.partial) || failedActors.length > 0;
     if (!isPartial) return null;
@@ -1470,6 +1481,27 @@
     }
   }
 
+  function formatFoldMetaText(stats, meta) {
+    const updatedStr = stats && stats.updatedAtMs
+      ? new Date(stats.updatedAtMs).toISOString().replace("T", " ").slice(0, 19) + "Z"
+      : "unknown";
+    const updatedBy = (stats && stats.updatedBy) ? stats.updatedBy : "unknown";
+    if (meta && meta.actorFreshness && typeof meta.actorFreshness === "object") {
+      const parts = Object.keys(meta.actorFreshness).sort().map(function (a) {
+        const f = meta.actorFreshness[a];
+        if (f && f.verified) {
+          return a + "#" + (f.seq !== null && f.seq !== undefined ? f.seq : "?");
+        }
+        if (isToleratedOptionalPending(f, meta)) {
+          return a + "(pending)";
+        }
+        return a + "#" + (f && f.seq !== null && f.seq !== undefined ? f.seq : "?") + "!";
+      });
+      if (parts.length > 0) return "Live fold (" + parts.join(" ") + ") @ " + updatedStr;
+    }
+    return "Fold by " + updatedBy + " @ " + updatedStr;
+  }
+
   function renderDashboard(stats, meta, rollSummary) {
     currentStats = stats;
     currentSoakMap = classifySoakSafetyMap(stats.items);
@@ -1488,16 +1520,7 @@
     badge.textContent = meta.transport;
     badge.className = meta.transport.indexOf("MCP") === 0 ? "badge badge-green" : "badge badge-blue";
 
-    const updatedStr = stats.updatedAtMs ? new Date(stats.updatedAtMs).toISOString().replace("T", " ").slice(0, 19) + "Z" : "unknown";
-    let foldMetaTxt = "Fold by " + stats.updatedBy + " @ " + updatedStr;
-    if (meta.actorFreshness && typeof meta.actorFreshness === "object") {
-      const parts = Object.keys(meta.actorFreshness).sort().map(function (a) {
-        const f = meta.actorFreshness[a];
-        return a + "#" + (f && f.seq !== null && f.seq !== undefined ? f.seq : "?") + (f && f.verified ? "" : "!");
-      });
-      if (parts.length > 0) foldMetaTxt = "Live fold (" + parts.join(" ") + ") @ " + updatedStr;
-    }
-    document.getElementById("fold-meta").textContent = foldMetaTxt;
+    document.getElementById("fold-meta").textContent = formatFoldMetaText(stats, meta);
     document.getElementById("cid-footer").textContent = meta.cid ? ("CID: " + meta.cid.slice(0, 16) + "...") : "";
 
     document.getElementById("kpi-open").textContent = String(stats.openCount);
@@ -1585,6 +1608,7 @@
       computeStats: computeStats,
       extractTextFromMcpResponse: extractTextFromMcpResponse,
       computePartialBannerText: computePartialBannerText,
+      formatFoldMetaText: formatFoldMetaText,
       parseSoakDurationMs: parseSoakDurationMs,
       parseSoakDeadlineMs: parseSoakDeadlineMs,
       partitionSoakSummary: partitionSoakSummary,

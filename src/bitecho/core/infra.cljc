@@ -164,6 +164,14 @@
   "Tier-1 Vector Agent Key (K_vector) for web/*, blog/*, bip/*, and bitecho.org/dev governance streams."
   "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62")
 
+(def k-prism-agent-pubkey
+  "Tier-1 Prism Agent Key (K_prism) for bitecho.org/dev & bitecho.org/infra docs/plans/patches/reviews streams."
+  "302a300506032b657003210046542c4361ab45bf8b688bf2945c68da77df65cb484c37df5c4dcf5feb219352")
+
+(def K_prism
+  "Alias for `k-prism-agent-pubkey`."
+  k-prism-agent-pubkey)
+
 (def k-node1-validator-pubkey
   "Devnet validator node1 Ed25519 pubkey authorized for telemetry/node1/* observability digests."
   "302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086")
@@ -220,11 +228,12 @@
         k-axiom (str/lower-case (str/trim k-axiom-steward-pubkey))
         k-lumen (str/lower-case (str/trim k-lumen-researcher-pubkey))
         k-vector (str/lower-case (str/trim k-vector-agent-pubkey))
+        k-prism (str/lower-case (str/trim k-prism-agent-pubkey))
         cold-set (cond-> #{k-cold} cold-pk (conj cold-pk))
         dist-signers (into cold-set [k-nexus])
         releases-signers (into anchors dist-signers)
         pkg-signers (into dist-signers [k-axiom])
-        doc-blog-signers (into anchors (into pkg-signers [k-lumen k-vector]))
+        doc-blog-signers (into anchors (into pkg-signers [k-lumen k-vector k-prism]))
         telemetry-signers (into doc-blog-signers
                                 [(str/lower-case (str/trim k-node1-validator-pubkey))
                                  (str/lower-case (str/trim k-node2-validator-pubkey))
