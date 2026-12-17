@@ -574,6 +574,58 @@
             (str/starts-with? u "m") (* n 60000)
             :else nil))))))
 
+(defn- leap-year?
+  [y]
+  (or (zero? (mod y 400))
+      (and (zero? (mod y 4))
+           (pos? (mod y 100)))))
+
+(defn- days-in-month
+  [y m]
+  (case m
+    (1 3 5 7 8 10 12) 31
+    (4 6 9 11) 30
+    2 (if (leap-year? y) 29 28)
+    0))
+
+(defn- parse-int-strict
+  [s]
+  #?(:clj (Long/parseLong s)
+     :cljs (js/parseInt s 10)))
+
+(defn parse-soak-deadline-ms
+  "Purely parses an explicit UTC ISO-8601 deadline timestamp embedded in a soak gate/text
+   (e.g. `48h-shadow-soak-2026-12-17t04:20z` or `2026-12-17T04:20:30.500Z`) into epoch ms.
+   Validates strict calendar bounds and returns `nil` if absent or malformed."
+  [s]
+  (when (string? s)
+    (when-let [[_ y-s mo-s d-s h-s mi-s sec-s ms-s]
+               (re-find #"(?i)(\d{4})-(\d{2})-(\d{2})t(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?z" s)]
+      (let [y (parse-int-strict y-s)
+            mo (parse-int-strict mo-s)
+            d (parse-int-strict d-s)
+            h (parse-int-strict h-s)
+            mi (parse-int-strict mi-s)
+            sec (if sec-s (parse-int-strict sec-s) 0)
+            ms (if ms-s
+                 (let [padded (str ms-s (subs "000" (count ms-s)))]
+                   (parse-int-strict padded))
+                 0)]
+        (when (and (<= 1970 y 9999)
+                   (<= 1 mo 12)
+                   (<= 1 d (days-in-month y mo))
+                   (<= 0 h 23)
+                   (<= 0 mi 59)
+                   (<= 0 sec 59)
+                   (<= 0 ms 999))
+          #?(:clj (-> (java.time.ZonedDateTime/of (int y) (int mo) (int d)
+                                                  (int h) (int mi) (int sec)
+                                                  (int (* ms 1000000))
+                                                  java.time.ZoneOffset/UTC)
+                      .toInstant
+                      .toEpochMilli)
+             :cljs (js/Date.UTC y (dec mo) d h mi sec ms)))))))
+
 (defn extract-soak-gates
   "Returns vector of normalized soak-related blocking gate strings from tracker `item`."
   [item]
@@ -582,6 +634,16 @@
          (map gate-name-str)
          (filter #(and (not (str/blank? %))
                        (re-find #"(?i)soak" %)))
+         vec)))
+
+(defn extract-non-soak-gates
+  "Returns vector of normalized non-soak blocking gate strings from tracker `item`."
+  [item]
+  (let [gates (or (:blocking-gates item) [])]
+    (->> gates
+         (map gate-name-str)
+         (filter #(and (not (str/blank? %))
+                       (not (re-find #"(?i)soak" %))))
          vec)))
 
 (defn- normalize-roll-pointer
@@ -599,8 +661,11 @@
                       (str/lower-case (str/trim (str b))))})))
 
 (defn compute-soak-and-roll-summary
-  "Pure Sans-IO summary of active soak-gated tracker items and fleet/web-app release roll status
-   (`FEAT-APP-TRACKER-SOAK-AND-FLEET-ROLL`). Fails closed with counted `:diagnose` on malformed snapshot."
+  "Pure Sans-IO summary of soak-gated tracker items and fleet/web-app release roll status
+   (`FEAT-APP-TRACKER-SOAK-AND-FLEET-ROLL` + `FEAT-TRACKER-PAST-SOAK-DISPOSITION`).
+   Splits genuinely active soaks (`:active-soaks`) from elapsed soaks awaiting explicit actor
+   disposition (`:elapsed-soaks`, `:soak-status :awaiting-disposition`, never auto-cleared).
+   Fails closed with counted `:diagnose` on malformed snapshot and on each elapsed soak."
   ([snapshot]
    (compute-soak-and-roll-summary snapshot {}))
   ([snapshot {:keys [now-ms active-roll canary-roll web-release]}]
@@ -614,52 +679,105 @@
                      :schema (when (map? snapshot) (:schema snapshot))}]}
      (let [eff-now (long (or now-ms (:updated-at-ms snapshot) 0))
            open-items (remove #(contains? terminal-states (:state %)) (:items snapshot))
-           soaks (->> open-items
-                      (keep (fn [item]
-                              (let [sg (extract-soak-gates item)]
-                                (when (seq sg)
-                                  (let [[started-ms start-source]
-                                        (cond
-                                          (number? (:soak-start-ms item)) [(long (:soak-start-ms item)) :soak-start-ms]
-                                          (number? (get-in item [:stage-ts :verifying])) [(long (get-in item [:stage-ts :verifying])) :verifying]
-                                          (number? (get-in item [:stage-ts :implementing])) [(long (get-in item [:stage-ts :implementing])) :implementing]
-                                          (number? (get-in item [:stage-ts :opened])) [(long (get-in item [:stage-ts :opened])) :opened]
-                                          (number? (:last-ts-ms item)) [(long (:last-ts-ms item)) :last-ts-ms]
-                                          :else [eff-now :fallback-now])
-                                        target-ms (or (when (number? (:soak-target-ms item))
-                                                        (long (:soak-target-ms item)))
-                                                      (some parse-soak-duration-ms sg)
-                                                      (parse-soak-duration-ms (:next-action item))
-                                                      (parse-soak-duration-ms (:title item)))
-                                        elapsed-ms (max 0 (- eff-now started-ms))
-                                        remaining-ms (when (and (some? target-ms) (pos? target-ms))
-                                                       (max 0 (- target-ms elapsed-ms)))
-                                        progress-pct (if (and (some? target-ms) (pos? target-ms))
-                                                       (min 100 (max 0 (int (Math/floor (* 100.0 (/ (double elapsed-ms) (double target-ms)))))))
-                                                       0)
-                                        soak-status (cond
-                                                      (or (nil? target-ms) (<= target-ms 0)) :unbounded
-                                                      (zero? remaining-ms) :ready
-                                                      :else :soaking)]
-                                    {:item-id (:item-id item)
-                                     :title (:title item)
-                                     :priority (:priority item)
-                                     :owner (:owner item)
-                                     :state (:state item)
-                                     :soak-gates sg
-                                     :started-at-ms started-ms
-                                     :soak-start-source start-source
-                                     :target-ms target-ms
-                                     :elapsed-ms elapsed-ms
-                                     :remaining-ms remaining-ms
-                                     :progress-pct progress-pct
-                                     :soak-status soak-status
-                                     :next-action (:next-action item)})))))
-                      (sort-by (fn [s]
-                                 [(get priority-rank (:priority s) 9)
-                                  (or (:remaining-ms s) 9223372036854775807)
-                                  (str (:item-id s))]))
-                      vec)
+           raw-soaks (->> open-items
+                          (keep (fn [item]
+                                  (let [sg (extract-soak-gates item)]
+                                    (when (seq sg)
+                                      (let [non-sg (extract-non-soak-gates item)
+                                            [explicit-deadline-ms explicit-deadline-source]
+                                            (cond
+                                              (number? (:soak-end-ms item))
+                                              [(long (:soak-end-ms item)) :soak-end-ms]
+
+                                              :else
+                                              (when-let [ts (some parse-soak-deadline-ms sg)]
+                                                [ts :gate-iso-deadline]))
+                                            raw-target-ms (or (when (number? (:soak-target-ms item))
+                                                                (long (:soak-target-ms item)))
+                                                              (some parse-soak-duration-ms sg)
+                                                              (parse-soak-duration-ms (:next-action item))
+                                                              (parse-soak-duration-ms (:title item)))
+                                            [fallback-started-ms fallback-start-source]
+                                            (cond
+                                              (number? (:soak-start-ms item)) [(long (:soak-start-ms item)) :soak-start-ms]
+                                              (number? (get-in item [:stage-ts :verifying])) [(long (get-in item [:stage-ts :verifying])) :verifying]
+                                              (number? (get-in item [:stage-ts :implementing])) [(long (get-in item [:stage-ts :implementing])) :implementing]
+                                              (number? (get-in item [:stage-ts :opened])) [(long (get-in item [:stage-ts :opened])) :opened]
+                                              (number? (:last-ts-ms item)) [(long (:last-ts-ms item)) :last-ts-ms]
+                                              :else [eff-now :fallback-now])
+                                            [started-ms start-source]
+                                            (if (and (some? explicit-deadline-ms)
+                                                     (not (number? (:soak-start-ms item)))
+                                                     (some? raw-target-ms)
+                                                     (pos? raw-target-ms))
+                                              [(max 0 (- explicit-deadline-ms raw-target-ms)) :derived-from-deadline]
+                                              [fallback-started-ms fallback-start-source])
+                                            target-ms (or (when (and (some? raw-target-ms) (pos? raw-target-ms))
+                                                            raw-target-ms)
+                                                          (when (and (some? explicit-deadline-ms)
+                                                                     (> explicit-deadline-ms started-ms))
+                                                            (- explicit-deadline-ms started-ms)))
+                                            [deadline-ms deadline-source]
+                                            (cond
+                                              (some? explicit-deadline-ms)
+                                              [explicit-deadline-ms explicit-deadline-source]
+
+                                              (and (some? target-ms) (pos? target-ms))
+                                              [(+ started-ms target-ms) :derived-from-start-and-target]
+
+                                              :else [nil :none])
+                                            elapsed-ms (max 0 (- eff-now started-ms))
+                                            soak-elapsed? (boolean (and (some? deadline-ms)
+                                                                        (<= deadline-ms eff-now)))
+                                            remaining-ms (when (some? deadline-ms)
+                                                           (max 0 (- deadline-ms eff-now)))
+                                            overdue-ms (if soak-elapsed?
+                                                         (max 0 (- eff-now deadline-ms))
+                                                         0)
+                                            progress-pct (cond
+                                                           soak-elapsed? 100
+                                                           (and (some? target-ms) (pos? target-ms))
+                                                           (min 99 (max 0 (int (Math/floor (* 100.0 (/ (double elapsed-ms) (double target-ms)))))))
+                                                           :else 0)
+                                            soak-status (cond
+                                                          soak-elapsed? :awaiting-disposition
+                                                          (and (some? remaining-ms) (pos? remaining-ms)) :soaking
+                                                          :else :unbounded)]
+                                        {:item-id (:item-id item)
+                                         :title (:title item)
+                                         :priority (:priority item)
+                                         :owner (:owner item)
+                                         :state (:state item)
+                                         :soak-gates sg
+                                         :non-soak-gates non-sg
+                                         :started-at-ms started-ms
+                                         :soak-start-source start-source
+                                         :deadline-ms deadline-ms
+                                         :deadline-source deadline-source
+                                         :target-ms target-ms
+                                         :elapsed-ms elapsed-ms
+                                         :remaining-ms remaining-ms
+                                         :overdue-ms overdue-ms
+                                         :progress-pct progress-pct
+                                         :soak-status soak-status
+                                         :disposition-required? soak-elapsed?
+                                         :next-action (:next-action item)})))))
+                          vec)
+           active-soaks (->> raw-soaks
+                             (remove :disposition-required?)
+                             (sort-by (fn [s]
+                                        [(get priority-rank (:priority s) 9)
+                                         (or (:remaining-ms s) 9223372036854775807)
+                                         (str (:item-id s))]))
+                             vec)
+           elapsed-soaks (->> raw-soaks
+                              (filter :disposition-required?)
+                              (sort-by (fn [s]
+                                         [(get priority-rank (:priority s) 9)
+                                          (- (long (:overdue-ms s)))
+                                          (str (:item-id s))]))
+                              vec)
+           all-soaks (into active-soaks elapsed-soaks)
            norm-active (normalize-roll-pointer active-roll)
            norm-canary (normalize-roll-pointer canary-roll)
            roll-status (cond
@@ -675,7 +793,15 @@
                          :canary-in-flight
                          :else :synced)
            canary-in-flight? (= :canary-in-flight roll-status)
-           diags (cond-> []
+           elapsed-diags (mapv (fn [s]
+                                 {:effect :diagnose
+                                  :reason :soak-elapsed-awaiting-disposition
+                                  :item-id (:item-id s)
+                                  :overdue-ms (:overdue-ms s)
+                                  :soak-gates (:soak-gates s)
+                                  :non-soak-gates (:non-soak-gates s)})
+                               elapsed-soaks)
+           diags (cond-> elapsed-diags
                    (= :unavailable roll-status)
                    (conj {:effect :diagnose
                           :reason :fleet-roll-pointers-unavailable
@@ -690,8 +816,11 @@
        {:ok? true
         :schema soak-and-roll-schema
         :now-ms eff-now
-        :active-soak-count (count soaks)
-        :active-soaks soaks
+        :active-soak-count (count active-soaks)
+        :active-soaks active-soaks
+        :elapsed-soak-count (count elapsed-soaks)
+        :elapsed-soaks elapsed-soaks
+        :all-soaks all-soaks
         :fleet-roll {:active norm-active
                      :canary norm-canary
                      :roll-status roll-status

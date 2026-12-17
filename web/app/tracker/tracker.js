@@ -961,11 +961,47 @@
     return mins + "m";
   }
 
+  function isLeapYear(y) {
+    return (y % 400 === 0) || (y % 4 === 0 && y % 100 !== 0);
+  }
+
+  function daysInMonth(y, m) {
+    if (m === 2) return isLeapYear(y) ? 29 : 28;
+    if (m === 4 || m === 6 || m === 9 || m === 11) return 30;
+    if (m >= 1 && m <= 12) return 31;
+    return 0;
+  }
+
+  function parseSoakDeadlineMs(s) {
+    if (typeof s !== "string") return null;
+    const m = s.match(/(\d{4})-(\d{2})-(\d{2})t(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?z/i);
+    if (!m) return null;
+    const y = parseInt(m[1], 10);
+    const mo = parseInt(m[2], 10);
+    const d = parseInt(m[3], 10);
+    const h = parseInt(m[4], 10);
+    const mi = parseInt(m[5], 10);
+    const sec = m[6] ? parseInt(m[6], 10) : 0;
+    const ms = m[7] ? parseInt((m[7] + "000").slice(0, 3), 10) : 0;
+    if (y < 1970 || y > 9999) return null;
+    if (mo < 1 || mo > 12) return null;
+    if (d < 1 || d > daysInMonth(y, mo)) return null;
+    if (h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 || ms < 0 || ms > 999) return null;
+    return Date.UTC(y, mo - 1, d, h, mi, sec, ms);
+  }
+
   function extractSoakGates(item) {
     const gates = Array.isArray(item && item["blocking-gates"]) ? item["blocking-gates"] : [];
     return gates
       .map(function (g) { return String(g || "").trim(); })
       .filter(function (g) { return g && /soak/i.test(g); });
+  }
+
+  function extractNonSoakGates(item) {
+    const gates = Array.isArray(item && item["blocking-gates"]) ? item["blocking-gates"] : [];
+    return gates
+      .map(function (g) { return String(g || "").trim(); })
+      .filter(function (g) { return g && !/soak/i.test(g); });
   }
 
   function formatRollSeqOrTs(seqVal) {
@@ -976,67 +1012,117 @@
     return "#" + seqVal;
   }
 
-  function computeSoakSummary(items, nowMs) {
+  function partitionSoakSummary(items, nowMs) {
     const effNow = typeof nowMs === "number" ? nowMs : Date.now();
     const list = Array.isArray(items) ? items : [];
-    const out = [];
+    const activeSoaks = [];
+    const elapsedSoaks = [];
     for (const item of list) {
       if (!item || TERMINAL_STATES.has(item.state)) continue;
       const sg = extractSoakGates(item);
       if (sg.length === 0) continue;
-      const stageTs = (item["stage-ts"] && typeof item["stage-ts"] === "object") ? item["stage-ts"] : {};
-      let startedMs = effNow;
-      let startSource = "estimated";
-      if (typeof item["soak-start-ms"] === "number") {
-        startedMs = item["soak-start-ms"];
-        startSource = "soak-start";
-      } else if (typeof stageTs.verifying === "number") {
-        startedMs = stageTs.verifying;
-        startSource = "verifying";
-      } else if (typeof stageTs.implementing === "number") {
-        startedMs = stageTs.implementing;
-        startSource = "implementing";
-      } else if (typeof stageTs.opened === "number") {
-        startedMs = stageTs.opened;
-        startSource = "opened";
-      } else if (typeof item["last-ts-ms"] === "number") {
-        startedMs = item["last-ts-ms"];
-        startSource = "last-update";
-      }
-      let targetMs = typeof item["soak-target-ms"] === "number" ? item["soak-target-ms"] : null;
-      if (targetMs === null) {
+      const nonSg = extractNonSoakGates(item);
+      let explicitDeadlineMs = null;
+      let explicitDeadlineSource = "none";
+      if (typeof item["soak-end-ms"] === "number" && isFinite(item["soak-end-ms"])) {
+        explicitDeadlineMs = item["soak-end-ms"];
+        explicitDeadlineSource = "soak-end-ms";
+      } else {
         for (const g of sg) {
-          targetMs = parseSoakDurationMs(g);
-          if (targetMs !== null) break;
+          const parsedTs = parseSoakDeadlineMs(g);
+          if (parsedTs !== null) {
+            explicitDeadlineMs = parsedTs;
+            explicitDeadlineSource = "gate-iso-deadline";
+            break;
+          }
         }
       }
-      if (targetMs === null) targetMs = parseSoakDurationMs(item["next-action"]) || parseSoakDurationMs(item.title);
+      let rawTargetMs = typeof item["soak-target-ms"] === "number" ? item["soak-target-ms"] : null;
+      if (rawTargetMs === null) {
+        for (const g of sg) {
+          rawTargetMs = parseSoakDurationMs(g);
+          if (rawTargetMs !== null) break;
+        }
+      }
+      if (rawTargetMs === null) rawTargetMs = parseSoakDurationMs(item["next-action"]) || parseSoakDurationMs(item.title);
+      const stageTs = (item["stage-ts"] && typeof item["stage-ts"] === "object") ? item["stage-ts"] : {};
+      let fallbackStartedMs = effNow;
+      let fallbackStartSource = "estimated";
+      if (typeof item["soak-start-ms"] === "number") {
+        fallbackStartedMs = item["soak-start-ms"];
+        fallbackStartSource = "soak-start";
+      } else if (typeof stageTs.verifying === "number") {
+        fallbackStartedMs = stageTs.verifying;
+        fallbackStartSource = "verifying";
+      } else if (typeof stageTs.implementing === "number") {
+        fallbackStartedMs = stageTs.implementing;
+        fallbackStartSource = "implementing";
+      } else if (typeof stageTs.opened === "number") {
+        fallbackStartedMs = stageTs.opened;
+        fallbackStartSource = "opened";
+      } else if (typeof item["last-ts-ms"] === "number") {
+        fallbackStartedMs = item["last-ts-ms"];
+        fallbackStartSource = "last-update";
+      }
+      let startedMs = fallbackStartedMs;
+      let startSource = fallbackStartSource;
+      if (explicitDeadlineMs !== null && typeof item["soak-start-ms"] !== "number" && rawTargetMs !== null && rawTargetMs > 0) {
+        startedMs = Math.max(0, explicitDeadlineMs - rawTargetMs);
+        startSource = "derived-from-deadline";
+      }
+      let targetMs = (rawTargetMs !== null && rawTargetMs > 0) ? rawTargetMs : null;
+      if (targetMs === null && explicitDeadlineMs !== null && explicitDeadlineMs > startedMs) {
+        targetMs = explicitDeadlineMs - startedMs;
+      }
+      let deadlineMs = null;
+      let deadlineSource = "none";
+      if (explicitDeadlineMs !== null) {
+        deadlineMs = explicitDeadlineMs;
+        deadlineSource = explicitDeadlineSource;
+      } else if (targetMs !== null && targetMs > 0) {
+        deadlineMs = startedMs + targetMs;
+        deadlineSource = "derived-from-start-and-target";
+      }
       const elapsedMs = Math.max(0, effNow - startedMs);
-      const remainingMs = (targetMs !== null && targetMs > 0) ? Math.max(0, targetMs - elapsedMs) : null;
-      const progressPct = (targetMs !== null && targetMs > 0)
-        ? Math.min(100, Math.max(0, Math.floor((elapsedMs / targetMs) * 100)))
-        : 0;
-      const soakStatus = (targetMs === null || targetMs <= 0)
-        ? "unbounded"
-        : (remainingMs === 0 ? "ready" : "soaking");
-      out.push({
+      const soakElapsed = deadlineMs !== null && deadlineMs <= effNow;
+      const remainingMs = deadlineMs !== null ? Math.max(0, deadlineMs - effNow) : null;
+      const overdueMs = soakElapsed ? Math.max(0, effNow - deadlineMs) : 0;
+      const progressPct = soakElapsed
+        ? 100
+        : ((targetMs !== null && targetMs > 0)
+            ? Math.min(99, Math.max(0, Math.floor((elapsedMs / targetMs) * 100)))
+            : 0);
+      const soakStatus = soakElapsed
+        ? "awaiting-disposition"
+        : ((remainingMs !== null && remainingMs > 0) ? "soaking" : "unbounded");
+      const entry = {
         itemId: item["item-id"] || "",
         title: item.title || "",
         priority: item.priority || "p3",
         owner: item.owner || "unassigned",
         state: item.state || "open",
         soakGates: sg,
+        nonSoakGates: nonSg,
         startedAtMs: startedMs,
         soakStartSource: startSource,
+        deadlineMs: deadlineMs,
+        deadlineSource: deadlineSource,
         targetMs: targetMs,
         elapsedMs: elapsedMs,
         remainingMs: remainingMs,
+        overdueMs: overdueMs,
         progressPct: progressPct,
         soakStatus: soakStatus,
+        dispositionRequired: soakElapsed,
         nextAction: item["next-action"] || ""
-      });
+      };
+      if (soakElapsed) {
+        elapsedSoaks.push(entry);
+      } else {
+        activeSoaks.push(entry);
+      }
     }
-    out.sort(function (a, b) {
+    activeSoaks.sort(function (a, b) {
       const pa = PRIORITY_RANK[a.priority] !== undefined ? PRIORITY_RANK[a.priority] : 9;
       const pb = PRIORITY_RANK[b.priority] !== undefined ? PRIORITY_RANK[b.priority] : 9;
       if (pa !== pb) return pa - pb;
@@ -1045,7 +1131,22 @@
       if (ra !== rb) return ra - rb;
       return String(a.itemId).localeCompare(String(b.itemId));
     });
-    return out;
+    elapsedSoaks.sort(function (a, b) {
+      const pa = PRIORITY_RANK[a.priority] !== undefined ? PRIORITY_RANK[a.priority] : 9;
+      const pb = PRIORITY_RANK[b.priority] !== undefined ? PRIORITY_RANK[b.priority] : 9;
+      if (pa !== pb) return pa - pb;
+      if (a.overdueMs !== b.overdueMs) return b.overdueMs - a.overdueMs;
+      return String(a.itemId).localeCompare(String(b.itemId));
+    });
+    return {
+      activeSoaks: activeSoaks,
+      elapsedSoaks: elapsedSoaks,
+      allSoaks: activeSoaks.concat(elapsedSoaks)
+    };
+  }
+
+  function computeSoakSummary(items, nowMs) {
+    return partitionSoakSummary(items, nowMs).allSoaks;
   }
 
   function computeFleetRollSummary(activeRoll, canaryRoll, webRelease, provenance) {
@@ -1221,7 +1322,50 @@
     });
   }
 
-  function renderSoakAndRollPanel(soaks, rollSummary) {
+  function renderSoakCard(s) {
+    const card = el("div", { className: "soak-card" + (s.dispositionRequired ? " soak-card-awaiting" : "") });
+    const head = el("div", { className: "soak-card-head" });
+    head.appendChild(el("span", { className: "soak-id mono" }, s.itemId));
+    const statusLabel = s.soakStatus === "awaiting-disposition"
+      ? ("AWAITING DISPOSITION" + (s.overdueMs > 0 ? (" +" + formatDurationMs(s.overdueMs)) : ""))
+      : (s.soakStatus === "soaking" ? (formatDurationMs(s.remainingMs) + " left") : "SOAK ACTIVE");
+    const statusClass = s.soakStatus === "awaiting-disposition" ? "badge badge-amber" : "badge badge-blue";
+    head.appendChild(el("span", { className: statusClass }, statusLabel));
+    card.appendChild(head);
+
+    const deadlineStr = s.deadlineMs
+      ? (" \u00b7 deadline: " + new Date(s.deadlineMs).toISOString().replace("T", " ").slice(0, 16) + "Z")
+      : "";
+    card.appendChild(el("div", { className: "soak-meta" },
+      "Soak gates: " + s.soakGates.join(", ") + " \u00b7 owner: " + s.owner + " \u00b7 elapsed: " + formatDurationMs(s.elapsedMs) +
+      " (since " + s.soakStartSource + ")" +
+      (s.targetMs ? (" / " + formatDurationMs(s.targetMs)) : "") + deadlineStr));
+
+    if (Array.isArray(s.nonSoakGates) && s.nonSoakGates.length > 0) {
+      card.appendChild(el("div", { className: "soak-meta" },
+        "Other blocking gates: " + s.nonSoakGates.join(", ")));
+    }
+
+    if (s.targetMs || s.dispositionRequired) {
+      const track = el("div", { className: "soak-bar-track" });
+      const fill = el("div", { className: "soak-bar-fill" + (s.dispositionRequired ? " soak-bar-awaiting" : "") });
+      fill.style.width = s.progressPct + "%";
+      track.appendChild(fill);
+      card.appendChild(track);
+    }
+
+    if (s.dispositionRequired) {
+      card.appendChild(el("div", { className: "soak-meta soak-disposition-note" },
+        "Soak window elapsed \u2014 never auto-cleared. Requires explicit actor log update to clear or hold."));
+    }
+
+    if (s.nextAction) {
+      card.appendChild(el("div", { className: "soak-meta" }, s.nextAction));
+    }
+    return card;
+  }
+
+  function renderSoakAndRollPanel(soakPartition, rollSummary) {
     const rollBox = document.getElementById("fleet-roll-box");
     const soaksBox = document.getElementById("active-soaks-box");
     const badge = document.getElementById("soak-roll-badge");
@@ -1230,15 +1374,27 @@
     while (rollBox.firstChild) rollBox.removeChild(rollBox.firstChild);
     while (soaksBox.firstChild) soaksBox.removeChild(soaksBox.firstChild);
 
+    const activeSoaks = Array.isArray(soakPartition)
+      ? soakPartition.filter(function (s) { return !s.dispositionRequired; })
+      : ((soakPartition && Array.isArray(soakPartition.activeSoaks)) ? soakPartition.activeSoaks : []);
+    const elapsedSoaks = Array.isArray(soakPartition)
+      ? soakPartition.filter(function (s) { return Boolean(s.dispositionRequired); })
+      : ((soakPartition && Array.isArray(soakPartition.elapsedSoaks)) ? soakPartition.elapsedSoaks : []);
+
     const rollStatus = (rollSummary && rollSummary.rollStatus) ? rollSummary.rollStatus : "unavailable";
-    const soakCount = Array.isArray(soaks) ? soaks.length : 0;
+    const activeCount = activeSoaks.length;
+    const elapsedCount = elapsedSoaks.length;
     const rollLabel = rollStatus === "canary-in-flight"
       ? "Canary in flight"
       : (rollStatus === "synced" ? "Fleet synced" : "Fleet status unavailable");
-    badge.textContent = rollLabel + " \u00b7 " + soakCount + " active soak" + (soakCount === 1 ? "" : "s");
-    badge.className = rollStatus === "canary-in-flight"
+    let badgeText = rollLabel + " \u00b7 " + activeCount + " active soak" + (activeCount === 1 ? "" : "s");
+    if (elapsedCount > 0) {
+      badgeText += " \u00b7 " + elapsedCount + " awaiting disposition";
+    }
+    badge.textContent = badgeText;
+    badge.className = (rollStatus === "canary-in-flight" || elapsedCount > 0)
       ? "badge badge-amber"
-      : (rollStatus === "unavailable" ? "badge badge-muted" : (soakCount > 0 ? "badge badge-blue" : "badge badge-green"));
+      : (rollStatus === "unavailable" ? "badge badge-muted" : (activeCount > 0 ? "badge badge-blue" : "badge badge-green"));
 
     const act = rollSummary && rollSummary.active;
     const can = rollSummary && rollSummary.canary;
@@ -1290,41 +1446,27 @@
       "Source: " + (rollSummary ? rollSummary.webSource : "Unavailable")));
     rollBox.appendChild(webCard);
 
-    if (soakCount === 0) {
+    if (activeCount === 0 && elapsedCount === 0) {
       const emptyCard = el("div", { className: "soak-card" });
       emptyCard.appendChild(el("div", { className: "roll-meta" }, "No open soak-gated tracker items."));
       soaksBox.appendChild(emptyCard);
       return;
     }
 
-    for (const s of soaks) {
-      const card = el("div", { className: "soak-card" });
-      const head = el("div", { className: "soak-card-head" });
-      head.appendChild(el("span", { className: "soak-id mono" }, s.itemId));
-      const statusLabel = s.soakStatus === "ready"
-        ? "SOAK READY"
-        : (s.soakStatus === "soaking" ? (formatDurationMs(s.remainingMs) + " left") : "SOAK ACTIVE");
-      const statusClass = s.soakStatus === "ready" ? "badge badge-green" : "badge badge-amber";
-      head.appendChild(el("span", { className: statusClass }, statusLabel));
-      card.appendChild(head);
-
-      card.appendChild(el("div", { className: "soak-meta" },
-        "Gates: " + s.soakGates.join(", ") + " \u00b7 owner: " + s.owner + " \u00b7 elapsed: " + formatDurationMs(s.elapsedMs) +
-        " (since " + s.soakStartSource + ")" +
-        (s.targetMs ? (" / " + formatDurationMs(s.targetMs)) : "")));
-
-      if (s.targetMs) {
-        const track = el("div", { className: "soak-bar-track" });
-        const fill = el("div", { className: "soak-bar-fill" + (s.soakStatus === "ready" ? " soak-bar-ready" : "") });
-        fill.style.width = s.progressPct + "%";
-        track.appendChild(fill);
-        card.appendChild(track);
+    if (elapsedCount > 0) {
+      soaksBox.appendChild(el("div", { className: "soak-subsection-title soak-subsection-awaiting" },
+        "Soak Elapsed \u2014 Awaiting Disposition (" + elapsedCount + ")"));
+      for (const s of elapsedSoaks) {
+        soaksBox.appendChild(renderSoakCard(s));
       }
+    }
 
-      if (s.nextAction) {
-        card.appendChild(el("div", { className: "soak-meta" }, s.nextAction));
+    if (activeCount > 0) {
+      soaksBox.appendChild(el("div", { className: "soak-subsection-title" },
+        "Active Soaks (" + activeCount + ")"));
+      for (const s of activeSoaks) {
+        soaksBox.appendChild(renderSoakCard(s));
       }
-      soaksBox.appendChild(card);
     }
   }
 
@@ -1376,8 +1518,8 @@
         "Sweep: " + stats.sweepCounter["feature-commits"] + "/" + (stats.sweepCounter.threshold || 50);
     }
 
-    const soaks = computeSoakSummary(stats.items, Date.now());
-    renderSoakAndRollPanel(soaks, rollSummary || null);
+    const soakPartition = partitionSoakSummary(stats.items, Date.now());
+    renderSoakAndRollPanel(soakPartition, rollSummary || null);
 
     renderVelocityChart(document.getElementById("velocity-chart"), stats.dailyClosed);
     renderBars(document.getElementById("group-bars"), stats.openByGroup, "");
@@ -1444,6 +1586,8 @@
       extractTextFromMcpResponse: extractTextFromMcpResponse,
       computePartialBannerText: computePartialBannerText,
       parseSoakDurationMs: parseSoakDurationMs,
+      parseSoakDeadlineMs: parseSoakDeadlineMs,
+      partitionSoakSummary: partitionSoakSummary,
       computeSoakSummary: computeSoakSummary,
       classifySoakSafetyMap: classifySoakSafetyMap,
       filterItemsBySoakMode: filterItemsBySoakMode,

@@ -179,19 +179,30 @@
                                          :active-roll active
                                          :canary-roll canary
                                          :web-release web-rel})
-                                   soaks (:active-soaks out)
+                                   active-soaks (:active-soaks out)
+                                   elapsed-soaks (:elapsed-soaks out)
+                                   all-soaks (:all-soaks out)
                                    by-id (into {} (map (juxt :item-id identity) deduped))
                                    expected-roll-status (cond
                                                           (or (nil? active) (nil? canary)) :unavailable
                                                           (or (not= act-cid can-cid) (> can-seq act-seq)) :canary-in-flight
                                                           :else :synced)
-                                   expected-canary-in-flight? (= :canary-in-flight expected-roll-status)]
+                                   expected-canary-in-flight? (= :canary-in-flight expected-roll-status)
+                                   roll-diags (filter #(= :fleet-roll-pointers-unavailable (:reason %)) (:diagnostics out))
+                                   elapsed-diags (filter #(= :soak-elapsed-awaiting-disposition (:reason %)) (:diagnostics out))]
                                (and (true? (:ok? out))
                                     (= expected-roll-status (get-in out [:fleet-roll :roll-status]))
                                     (= expected-canary-in-flight? (get-in out [:fleet-roll :canary-in-flight?]))
-                                    (if (= :unavailable expected-roll-status)
-                                      (some #(= :fleet-roll-pointers-unavailable (:reason %)) (:diagnostics out))
-                                      (empty? (:diagnostics out)))
+                                    (= (if (= :unavailable expected-roll-status) 1 0) (count roll-diags))
+                                    (= (count elapsed-soaks) (count elapsed-diags))
+                                    (= (:active-soak-count out) (count active-soaks))
+                                    (= (:elapsed-soak-count out) (count elapsed-soaks))
+                                    (= (count all-soaks) (+ (count active-soaks) (count elapsed-soaks)))
+                                    (= (set (map :item-id all-soaks))
+                                       (into (set (map :item-id active-soaks))
+                                             (map :item-id elapsed-soaks)))
+                                    (empty? (set/intersection (set (map :item-id active-soaks))
+                                                              (set (map :item-id elapsed-soaks))))
                                     (= rel-seq (get-in out [:web-release :seq]))
                                     (every? (fn [s]
                                               (let [orig (get by-id (:item-id s))]
@@ -201,15 +212,24 @@
                                                      (keyword? (:soak-start-source s))
                                                      (>= (:elapsed-ms s) 0)
                                                      (<= 0 (:progress-pct s) 100)
+                                                     (false? (:disposition-required? s))
+                                                     (= 0 (:overdue-ms s))
                                                      (if (some? (:target-ms s))
-                                                       (and (>= (:remaining-ms s) 0)
-                                                            (if (>= (:elapsed-ms s) (:target-ms s))
-                                                              (and (= 0 (:remaining-ms s))
-                                                                   (= :ready (:soak-status s)))
-                                                              (and (pos? (:remaining-ms s))
-                                                                   (= :soaking (:soak-status s)))))
+                                                       (and (pos? (:remaining-ms s))
+                                                            (= :soaking (:soak-status s)))
                                                        (= :unbounded (:soak-status s))))))
-                                            soaks)))))]
+                                            active-soaks)
+                                    (every? (fn [s]
+                                              (let [orig (get by-id (:item-id s))]
+                                                (and (some? orig)
+                                                     (not (contains? td/terminal-states (:state orig)))
+                                                     (seq (:soak-gates s))
+                                                     (= 0 (:remaining-ms s))
+                                                     (>= (:overdue-ms s) 0)
+                                                     (= 100 (:progress-pct s))
+                                                     (= :awaiting-disposition (:soak-status s))
+                                                     (true? (:disposition-required? s)))))
+                                            elapsed-soaks)))))]
       (is (:pass? res) (pr-str res)))
     (testing "malformed snapshot fails closed with counted :diagnose"
       (let [bad (td/compute-soak-and-roll-summary {:schema "bad"} {:now-ms base-now-ms})]
@@ -335,3 +355,88 @@
       (is (false? (:ok? bad-mode)))
       (is (= :invalid-soak-filter-mode (:error bad-mode)))
       (is (= :diagnose (:effect (first (:diagnostics bad-mode))))))))
+
+(deftest prop-past-soak-disposition-and-iso-deadline-test
+  (testing "FEAT-TRACKER-PAST-SOAK-DISPOSITION: ISO UTC deadline parsing and fail-closed active vs awaiting-disposition split"
+    (let [;; 2026-12-17T04:20:00Z = 1797481200000
+          deadline-ms 1797481200000
+          res (tc/quick-check
+               60
+               (prop/for-all [delta-min (gen/choose -2880 2880)
+                              has-extra-gate? gen/boolean]
+                             (let [now-ms (+ deadline-ms (* delta-min 60000))
+                                   gates (cond-> ["48h-shadow-soak-2026-12-17t04:20z"]
+                                           has-extra-gate? (conj "simon-go-pr4-enforce"))
+                                   snap {:schema "bitecho/tracker-v1"
+                                         :updated-at-ms now-ms
+                                         :items [{:item-id "STORAGE-PR4"
+                                                  :title "Storage PR4 shadow metering"
+                                                  :state :verifying
+                                                  :priority :p0
+                                                  :owner :nexus
+                                                  :blocking-gates gates
+                                                  :stage-ts {:opened (- deadline-ms (* 53 3600000))}
+                                                  :last-ts-ms now-ms}]}
+                                   out (td/compute-soak-and-roll-summary snap {:now-ms now-ms})
+                                   elapsed? (>= delta-min 0)
+                                   entry (first (if elapsed? (:elapsed-soaks out) (:active-soaks out)))
+                                   elapsed-diags (filter #(= :soak-elapsed-awaiting-disposition (:reason %))
+                                                         (:diagnostics out))]
+                               (and (true? (:ok? out))
+                                    (= 1 (count (:all-soaks out)))
+                                    (= deadline-ms (:deadline-ms entry))
+                                    (= :gate-iso-deadline (:deadline-source entry))
+                                    (= (if has-extra-gate? ["simon-go-pr4-enforce"] [])
+                                       (:non-soak-gates entry))
+                                    (if elapsed?
+                                      (and (= 0 (:active-soak-count out))
+                                           (= 1 (:elapsed-soak-count out))
+                                           (= :awaiting-disposition (:soak-status entry))
+                                           (true? (:disposition-required? entry))
+                                           (= 0 (:remaining-ms entry))
+                                           (= (* delta-min 60000) (:overdue-ms entry))
+                                           (= 1 (count elapsed-diags)))
+                                      (and (= 1 (:active-soak-count out))
+                                           (= 0 (:elapsed-soak-count out))
+                                           (= :soaking (:soak-status entry))
+                                           (false? (:disposition-required? entry))
+                                           (= (* (- delta-min) 60000) (:remaining-ms entry))
+                                           (= 0 (:overdue-ms entry))
+                                           (empty? elapsed-diags)))))))]
+      (is (:pass? res) (pr-str res)))
+    (testing "parse-soak-deadline-ms handles valid ISO UTC tokens and rejects invalid calendar dates"
+      (is (= 1797481200000 (td/parse-soak-deadline-ms "48h-shadow-soak-2026-12-17t04:20z")))
+      (is (= 1797481200000 (td/parse-soak-deadline-ms "soak-2026-12-17T04:20:00Z")))
+      (is (= 1797481230500 (td/parse-soak-deadline-ms "soak-2026-12-17T04:20:30.500Z")))
+      (is (nil? (td/parse-soak-deadline-ms "48h-shadow-soak")))
+      (is (nil? (td/parse-soak-deadline-ms "soak-2026-02-30t04:20z")))
+      (is (nil? (td/parse-soak-deadline-ms "soak-2026-13-01t00:00z")))
+      (is (nil? (td/parse-soak-deadline-ms nil))))
+    (testing "real-world STORAGE-PR4 regression: 5h20m before 04:20Z stays active even if opened+48h already elapsed; after 04:20Z moves to awaiting-disposition (never :ready, never auto-cleared)"
+      (let [opened-ms 1797288660000 ;; 2026-12-14T22:51:00Z
+            before-ms 1797462000000 ;; 2026-12-16T23:00:00Z (5h20m before 04:20Z, but 48h09m after opened!)
+            after-ms  1797499800000 ;; 2026-12-17T09:30:00Z (5h10m after 04:20Z)
+            snap {:schema "bitecho/tracker-v1"
+                  :updated-at-ms before-ms
+                  :items [{:item-id "STORAGE-PR4"
+                           :title "Storage PR4 shadow metering"
+                           :state :verifying
+                           :priority :p0
+                           :owner :nexus
+                           :blocking-gates [:48h-shadow-soak-2026-12-17t04:20z :simon-go-pr4-enforce]
+                           :stage-ts {:opened opened-ms}
+                           :last-ts-ms before-ms}]}
+            out-before (td/compute-soak-and-roll-summary snap {:now-ms before-ms})
+            out-after (td/compute-soak-and-roll-summary snap {:now-ms after-ms})]
+        (is (= 1 (:active-soak-count out-before)))
+        (is (= 0 (:elapsed-soak-count out-before)))
+        (is (= :soaking (:soak-status (first (:active-soaks out-before)))))
+        (is (= (* 320 60000) (:remaining-ms (first (:active-soaks out-before)))))
+        (is (= 0 (:active-soak-count out-after)))
+        (is (= 1 (:elapsed-soak-count out-after)))
+        (let [e (first (:elapsed-soaks out-after))]
+          (is (= :awaiting-disposition (:soak-status e)))
+          (is (true? (:disposition-required? e)))
+          (is (= 0 (:remaining-ms e)))
+          (is (= (* 310 60000) (:overdue-ms e)))
+          (is (= ["simon-go-pr4-enforce"] (:non-soak-gates e))))))))
