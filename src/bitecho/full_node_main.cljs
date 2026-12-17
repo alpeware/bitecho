@@ -3015,11 +3015,31 @@
      (fn [body-buf exceeded?]
        (if exceeded?
          (send-json! res 413 {:ok false :error "payload-too-large"})
-         (let [rep-auth (check-relay-replication-auth req rt "/relay/v1/send" (or body-buf (.alloc js/Buffer 0)))]
-           (if-not (:ok? rep-auth)
+         (let [rep-auth (check-relay-replication-auth req rt "/relay/v1/send" (or body-buf (.alloc js/Buffer 0)))
+               remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
+               def-action (if (:replicated? rep-auth)
+                            :allow
+                            (let [[def-st def-dec _] (defense/evaluate-request
+                                                      @defense-state-atom
+                                                      {:source-id remote-ip
+                                                       :traffic-class :unauthenticated-ingress
+                                                       :authenticated? false
+                                                       :route "/relay/v1/send"
+                                                       :now-ms (.now js/Date)})]
+                              (reset! defense-state-atom def-st)
+                              (:action def-dec)))]
+           (cond
+             (not (:ok? rep-auth))
              (do
                (swap! relay-atom update-in [:diagnostics :unauthorized-replication] (fnil inc 0))
                (send-json! res 403 {:ok false :error "unauthorized-replication"}))
+
+             (contains? #{:ban :drop} def-action)
+             (do
+               (swap! relay-atom update-in [:diagnostics :rate-limited] (fnil inc 0))
+               (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)}))
+
+             :else
              (let [ct (str (or (get-header req "content-type") ""))
                    parsed-json (try
                                  (when (or (str/includes? (str/lower-case ct) "application/json")
@@ -3075,7 +3095,9 @@
                                             (boolean (get-in r [:response "broadcast"])))
                        (send-json! res 200 (:response r)))
                      (let [status (case (:error r)
-                                    :payload-too-large 413
+                                    (:payload-too-large :lobby-payload-too-large) 413
+                                    :insufficient-balance-at-relay 402
+                                    :unsolicited-p2p-rate-limited 429
                                     (:invalid-signature :subnet-speak-denied) 403
                                     400)]
                        (send-json! res status (:response r))))))))))))
@@ -4269,7 +4291,22 @@
                            :node_id (name (or (:node-id rt) :ns3))})
 
       (and (contains? #{"GET" "HEAD"} method) (= clean-path "/statusz"))
-      (send-json! res 200 (build-statusz-payload rt limiter-atom http-shell-atom dns-shell-atom smtp-shell-atom))
+      (let [client-ip (or (some-> (get-header req "x-forwarded-for") (str/split #",") first str/trim)
+                          (some-> (.-socket req) .-remoteAddress)
+                          "unknown")
+            rl-box (atom nil)
+            _ (swap! status-rate-limiter-atom
+                     (fn [st]
+                       (let [r (incident/check-status-rate-limit st client-ip now-ms)]
+                         (reset! rl-box r)
+                         (:state r))))
+            rl-res @rl-box]
+        (if-not (:allowed? rl-res)
+          (do
+            (when (:diagnose rl-res)
+              (apply-shell-event! http-shell-atom (:diagnose rl-res)))
+            (send-json! res 429 {:ok false :error "rate-limited" :retry_after_sec (:retry-after-sec rl-res)}))
+          (send-json! res 200 (build-statusz-payload rt limiter-atom http-shell-atom dns-shell-atom smtp-shell-atom))))
 
       (and (contains? #{"GET" "HEAD"} method) (= clean-path "/status"))
       (let [client-ip (or (some-> (get-header req "x-forwarded-for") (str/split #",") first str/trim)

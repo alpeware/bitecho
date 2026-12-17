@@ -4,6 +4,7 @@
             [bitecho.basalt.core-test]
             [bitecho.batch2-matrix-v2-fixes-test]
             [bitecho.batch3-faucet-spend-dac-test]
+            [bitecho.bip-a-wave1b-relay-hardening-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr1-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr2-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr3-test]

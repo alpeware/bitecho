@@ -2,6 +2,7 @@
   "Node.js ClojureScript test runner for Bitecho portable core namespaces."
   (:require [bitecho.anchor-webauthn-test]
             [bitecho.basalt.core-test]
+            [bitecho.bip-a-wave1b-relay-hardening-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr1-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr3-test]
             [bitecho.bip-unified-storage-rpc-phase2-pr3b-test]
@@ -175,6 +176,7 @@
              'bitecho.core.protocol-test
              'bitecho.core.protocol.dns-test
              'bitecho.core.protocol.relay-test
+             'bitecho.bip-a-wave1b-relay-hardening-test
              'bitecho.core.subnet-test
              'bitecho.bip044-replication-backpressure-test
              'bitecho.crypto-salsa20-parity-test
