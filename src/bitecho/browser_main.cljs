@@ -18,6 +18,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.errors.core :as errors]
@@ -91,7 +92,7 @@
 (defonce ^:private event-listener-next-id-atom (atom 0))
 (defonce ^:private event-seq-atom (atom 0))
 
-(declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock!)
+(declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys!)
 
 (defn emit-browser-event!
   "Emits a normalized v1.0.0 event to all `BitechoLightNode.onEvent` subscribers.
@@ -248,6 +249,7 @@
                     (send-to-all-channels! na env)))
                 (doseq [dc open-dcs]
                   (send-chain-state-query! na dc))))
+            (hydrate-browser-kem-member-keys! na)
             (browser/persist-state! (browser/sanitize-state-for-persistence @na)))))
       (notify-ui-listeners!)
       recovered)))
@@ -4612,6 +4614,8 @@
        "derivePrfMldsa65Seat" derive-prf-mldsa65-seat
        "signPrfMldsa65Proof" sign-prf-mldsa65-proof
        "rotatePrincipal" rotate-principal!
+       "provisionKemKeys" provision-kem-keys!
+       "rotateKemKeys" rotate-kem-keys!
        "queueOffer" queue-offer
        "generateNonExtractableKey" generate-non-extractable-key
        "approveOffer" approve-offer-cmd
@@ -4719,6 +4723,12 @@
 
           (= norm-verb "tracker-live-fold")
           (execute-tracker-live-fold! node-atom params-clj resolve)
+
+          (= norm-verb "provision-kem-keys")
+          (.then (provision-kem-keys! (assoc params-clj :node-atom node-atom)) resolve)
+
+          (= norm-verb "rotate-kem-keys")
+          (.then (rotate-kem-keys! (assoc params-clj :node-atom node-atom)) resolve)
 
           :else
           (let [run-verb!
@@ -6256,6 +6266,119 @@
     (swap! na update-in [:diagnostics reason] (fnil inc 0)))
   {:effect :diagnose :reason reason :detail detail})
 
+(defn- parse-browser-kem-seq
+  [raw]
+  (when (some? raw)
+    (let [parsed (cond
+                   (integer? raw) (long raw)
+                   (and (string? raw) (re-matches #"[0-9]+" (str/trim raw)))
+                   (js/parseInt (str/trim raw) 10)
+                   :else nil)]
+      (if (and (some? parsed) (pos? parsed))
+        parsed
+        :invalid))))
+
+(defn hydrate-browser-kem-member-keys!
+  "FOLLOWUP-BROWSER-KEM-PROVISIONING-AND-UNLOCK:
+   Deterministically re-hydrates in-memory `:kem-member-keys` on `na` from the unlocked
+   browser `IKeyProvider` whenever persisted public `[:light-state :kem-keys]` exists.
+   Never persists private KEM keys to IndexedDB/localStorage."
+  [na]
+  (when (and na @na)
+    (let [node @na
+          existing-kem (get-in node [:light-state :kem-keys])]
+      (when (map? existing-kem)
+        (let [provider (active-browser-key-provider node)
+              pub-hex (or (get-in node [:light-state :pubkey])
+                          (when-let [pk (kp/public-key provider)]
+                            (kp/pubkey-hex->spki-hex pk)))
+              res (kp/derive-deterministic-kem-keys-from-provider
+                   {:key-provider provider
+                    :member-id pub-hex
+                    :existing-kem-keys existing-kem
+                    :rotate? false})]
+          (if (:ok? res)
+            (do
+              (swap! na assoc :kem-member-keys (:member-keys res))
+              res)
+            (do
+              (when-let [diag (:diagnose res)]
+                (swap! na update-in [:light-state :diagnostics (or (:reason diag) :kem-hydrate-failed)] (fnil inc 0)))
+              res)))))))
+
+(defn- browser-provision-kem-keys-impl!
+  [verb default-rotate? opts-js]
+  (let [opts (cond
+               (nil? opts-js) {}
+               (map? opts-js) opts-js
+               :else (js->clj opts-js :keywordize-keys true))
+        na (or (:node-atom opts) (:nodeAtom opts) @active-node-atom)]
+    (if-not (and na @na)
+      (js/Promise.resolve
+       (clj->js {"ok" false "cmd" verb "error" "node-not-initialized"}))
+      (let [node @na
+            provider (active-browser-key-provider node)
+            rotate? (boolean (or default-rotate?
+                                 (true? (:rotate opts))
+                                 (true? (get opts "rotate"))))
+            raw-seq (or (:kem-seq opts) (:kem_seq opts) (:kemSeq opts)
+                        (get opts "kem_seq") (get opts "kem-seq"))
+            parsed-seq (parse-browser-kem-seq raw-seq)
+            pub-hex (or (get-in node [:light-state :pubkey])
+                        (when-let [pk (kp/public-key provider)]
+                          (kp/pubkey-hex->spki-hex pk)))
+            existing-kem (get-in node [:light-state :kem-keys])
+            res (if (= :invalid parsed-seq)
+                  {:ok? false
+                   :error :invalid-kem-seq
+                   :diagnose {:effect :diagnose :reason :invalid-kem-seq}}
+                  (kp/derive-deterministic-kem-keys-from-provider
+                   (cond-> {:key-provider provider
+                            :member-id pub-hex
+                            :existing-kem-keys existing-kem
+                            :rotate? rotate?}
+                     (some? parsed-seq) (assoc :kem-seq parsed-seq))))]
+        (if-not (:ok? res)
+          (let [reason (or (get-in res [:diagnose :reason]) (:error res) :kem-provision-failed)]
+            (swap! na update-in [:light-state :diagnostics reason] (fnil inc 0))
+            (js/Promise.resolve
+             (clj->js {"ok" false
+                       "cmd" verb
+                       "error" (name (or (:error res) :kem-provision-failed))
+                       "diagnose" {"effect" "diagnose" "reason" (name reason)}})))
+          (let [kem-pub (:kem-keys res)
+                wire-kem (sb/kem-keys->wire-map kem-pub)]
+            (swap! na
+                   (fn [curr]
+                     (-> curr
+                         (assoc-in [:light-state :kem-keys] kem-pub)
+                         (assoc :kem-member-keys (:member-keys res)))))
+            (browser/persist-state! (browser/sanitize-state-for-persistence @na))
+            (notify-ui-listeners!)
+            (js/Promise.resolve
+             (clj->js {"ok" true
+                       "cmd" verb
+                       "provisioned" true
+                       "modified" (boolean (:modified? res))
+                       "already_provisioned" (boolean (:already-provisioned? res))
+                       "rotated" (boolean (:rotated? res))
+                       "keystore_security_tier" (name (kp/security-tier provider))
+                       "kem_keys" wire-kem}))))))))
+
+(defn provision-kem-keys!
+  "Provisions static hybrid X25519 + ML-KEM-768 keys deterministically from the unlocked
+   browser key provider (YubiKey WebAuthn PRF, WebCrypto, or memory keystore). Idempotent
+   when already provisioned unless `{:rotate true}` is passed. Returns a JS Promise."
+  [& [opts-js]]
+  (browser-provision-kem-keys-impl! "provision-kem-keys" false opts-js))
+
+(defn rotate-kem-keys!
+  "Rotates static hybrid X25519 + ML-KEM-768 keys to the next monotonic `:kem/seq` (or
+   explicit strictly greater `:kemSeq` / `:kem_seq`) from the unlocked browser key provider.
+   Returns a JS Promise."
+  [& [opts-js]]
+  (browser-provision-kem-keys-impl! "rotate-kem-keys" true opts-js))
+
 (defn- browser-backup-status-v1
   []
   (let [na @active-node-atom
@@ -6559,6 +6682,8 @@
     (gobj/set obj "backupPut" browser-backup-put-v1)
     (gobj/set obj "backupRestore" browser-backup-restore-v1)
     (gobj/set obj "backupStatus" browser-backup-status-v1)
+    (gobj/set obj "provisionKemKeys" provision-kem-keys!)
+    (gobj/set obj "rotateKemKeys" rotate-kem-keys!)
     (gobj/set obj "keyProviderStatus"
               (fn []
                 (let [na @active-node-atom]
@@ -7034,6 +7159,8 @@
 (gobj/set api "backupPut" browser-backup-put-v1)
 (gobj/set api "backupRestore" browser-backup-restore-v1)
 (gobj/set api "backupStatus" browser-backup-status-v1)
+(gobj/set api "provisionKemKeys" provision-kem-keys!)
+(gobj/set api "rotateKemKeys" rotate-kem-keys!)
 (gobj/set api "keyProviderStatus" (gobj/get light-node-api "keyProviderStatus"))
 (gobj/set api "initWebCryptoKeyProvider" (gobj/get light-node-api "initWebCryptoKeyProvider"))
 (gobj/set api "signAsync" (gobj/get light-node-api "signAsync"))

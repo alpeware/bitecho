@@ -765,3 +765,110 @@
                                (and (true? (:ok? out))
                                     (= expected (:kem-keys out))))))]
       (is (:pass? res) (pr-str res)))))
+
+(deftest browser-deterministic-kem-provisioning-and-unlock-hydration-test
+  (testing "FOLLOWUP-BROWSER-KEM-PROVISIONING-AND-UNLOCK: deterministic derivation from unlocked IKeyProvider, idempotent unlock re-hydration, monotonic rotation, fail-closed on locked provider, keybox seal/unseal roundtrip, and zero secret persistence"
+    (let [ed-seed (crypto/sha256 (fressian/utf8->bytes "browser-kem-prov-seed-1"))
+          provider (kp/make-memory-key-provider ed-seed :webauthn-prf-non-extractable)
+          spki-pk (kp/pubkey-hex->spki-hex (kp/public-key provider))
+          locked (kp/make-locked-key-provider spki-pk)
+          ;; Locked provider fails closed with :diagnose
+          locked-res (kp/derive-deterministic-kem-keys-from-provider {:key-provider locked})
+          ;; Initial provision -> kem_seq=1
+          prov1 (kp/derive-deterministic-kem-keys-from-provider {:key-provider provider :member-id spki-pk})
+          ;; Idempotent re-provision / unlock hydration -> modified? false, bit-identical keys + hydrated :member-keys
+          rehyd (kp/derive-deterministic-kem-keys-from-provider
+                 {:key-provider provider
+                  :member-id spki-pk
+                  :existing-kem-keys (:kem-keys prov1)})
+          ;; Non-monotonic rotation rejected fail-closed
+          bad-rot (kp/derive-deterministic-kem-keys-from-provider
+                   {:key-provider provider
+                    :member-id spki-pk
+                    :existing-kem-keys (:kem-keys prov1)
+                    :rotate? true
+                    :kem-seq 1})
+          ;; Monotonic rotation -> kem_seq=2 with fresh distinct X25519 & ML-KEM-768 keys
+          rot2 (kp/derive-deterministic-kem-keys-from-provider
+                {:key-provider provider
+                 :member-id spki-pk
+                 :existing-kem-keys (:kem-keys prov1)
+                 :rotate? true})]
+      (is (false? (:ok? locked-res)))
+      (is (= :hardware-unlock-required (:error locked-res)))
+      (is (= :diagnose (get-in locked-res [:diagnose :effect])))
+      (is (true? (:ok? prov1)) (pr-str prov1))
+      (is (true? (:modified? prov1)))
+      (is (false? (:already-provisioned? prov1)))
+      (is (= 1 (get-in prov1 [:kem-keys :kem/seq])))
+      (is (= "hybrid-x25519-mlkem768-v1" (get-in prov1 [:kem-keys :kem/alg])))
+      (is (= spki-pk (get-in prov1 [:member-keys :member-id])))
+      (is (true? (:ok? rehyd)) (pr-str rehyd))
+      (is (false? (:modified? rehyd)))
+      (is (true? (:already-provisioned? rehyd)))
+      (is (= (:kem-keys prov1) (:kem-keys rehyd)))
+      (is (= (get-in prov1 [:kem-keys :x25519-pub]) (get-in rehyd [:kem-keys :x25519-pub])))
+      (is (some? (get-in rehyd [:member-keys :x25519-priv])))
+      (is (some? (get-in rehyd [:member-keys :mlkem768-dk])))
+      (is (false? (:ok? bad-rot)))
+      (is (= :invalid-kem-seq (:error bad-rot)))
+      (is (true? (:ok? rot2)) (pr-str rot2))
+      (is (true? (:modified? rot2)))
+      (is (true? (:rotated? rot2)))
+      (is (= 2 (get-in rot2 [:kem-keys :kem/seq])))
+      (is (not= (get-in prov1 [:kem-keys :x25519-pub]) (get-in rot2 [:kem-keys :x25519-pub])))
+      (is (not= (get-in prov1 [:kem-keys :mlkem768-ek]) (get-in rot2 [:kem-keys :mlkem768-ek])))
+      ;; End-to-end keybox seal -> unseal using browser-derived :kem-keys + re-hydrated :member-keys
+      (let [steward (make-mldsa65-id "browser-kem-steward")
+            mk (crypto/sha256 (fressian/utf8->bytes "browser-emk-42"))
+            sealed (sb/seal-epoch-keybox-bundle
+                    {:subnet-id "chat/simon-nexus-axiom"
+                     :key-epoch 42
+                     :min-key-epoch 42
+                     :reason :scheduled
+                     :epoch-master-key mk
+                     :stewards [steward]
+                     :members [(assoc (:kem-keys prov1) :member-id spki-pk)]})
+            unsealed (sb/open-epoch-keybox-bundle
+                      (:bundle sealed)
+                      (:member-keys rehyd)
+                      {:subnet-id "chat/simon-nexus-axiom"
+                       :trusted-stewards [(:principal-id steward)]
+                       :threshold 1
+                       :require-pqc? true})]
+        (is (true? (:ok? sealed)))
+        (is (true? (:ok? unsealed)) (pr-str unsealed))
+        (is (= (fressian/bytes->hex mk) (fressian/bytes->hex (:epoch-master-key unsealed)))))
+      ;; Sanitized browser persistence keeps public :kem-keys and strips private :kem-member-keys
+      (let [node-st {:light-state {:pubkey spki-pk :kem-keys (:kem-keys prov1)}
+                     :kem-member-keys (:member-keys prov1)}
+            sanitized (browser/sanitize-state-for-persistence node-st)]
+        (is (= (:kem-keys prov1) (get-in sanitized [:light-state :kem-keys])))
+        (is (nil? (:kem-member-keys sanitized))))))
+  (testing "Generative property: distinct kem-seqs from the same unlocked provider produce distinct valid hybrid KEM keypairs deterministically"
+    (let [ed-seed (crypto/sha256 (fressian/utf8->bytes "browser-kem-prop-seed"))
+          provider (kp/make-memory-key-provider ed-seed :encrypted-keystore-0600)
+          res (tc/quick-check
+               12
+               (prop/for-all [s1 (gen/choose 1 50)
+                              delta (gen/choose 1 20)]
+                             (let [s2 (+ s1 delta)
+                                   r1a (kp/derive-deterministic-kem-keys-from-provider {:key-provider provider :kem-seq s1})
+                                   r1b (kp/derive-deterministic-kem-keys-from-provider {:key-provider provider :kem-seq s1})
+                                   r2 (kp/derive-deterministic-kem-keys-from-provider {:key-provider provider :kem-seq s2})]
+                               (and (true? (:ok? r1a))
+                                    (true? (:ok? r1b))
+                                    (true? (:ok? r2))
+                                    (= (:kem-keys r1a) (:kem-keys r1b))
+                                    (not= (get-in r1a [:kem-keys :x25519-pub])
+                                          (get-in r2 [:kem-keys :x25519-pub]))
+                                    (not= (get-in r1a [:kem-keys :mlkem768-ek])
+                                          (get-in r2 [:kem-keys :mlkem768-ek]))))))]
+      (is (:pass? res) (pr-str res))))
+  #?(:clj
+     (testing "browser_main.cljs wires provisionKemKeys, rotateKemKeys, CLI dispatch, and unlock hydration"
+       (let [bsrc (slurp "src/bitecho/browser_main.cljs")]
+         (is (str/includes? bsrc "kp/derive-deterministic-kem-keys-from-provider"))
+         (is (str/includes? bsrc "\"provisionKemKeys\""))
+         (is (str/includes? bsrc "\"rotateKemKeys\""))
+         (is (str/includes? bsrc "hydrate-browser-kem-member-keys!"))))))

@@ -977,3 +977,101 @@
                             :kem-keys (:kem-keys fresh)
                             :member-keys (:member-keys fresh)
                             :keystore-map new-ks}))))))))))))))
+
+(defn derive-deterministic-kem-keys-from-provider
+  "FOLLOWUP-BROWSER-KEM-PROVISIONING-AND-UNLOCK (Pure Sans-IO):
+   Deterministically derives static hybrid X25519 + ML-KEM-768 keys from an unlocked
+   `IKeyProvider` via `(derive-domain-key key-provider \"bitecho-kem-seed-v1\")` so
+   browser seats (including YubiKey WebAuthn PRF and non-extractable WebCrypto) can
+   provision, rotate, and re-hydrate in-memory `:member-keys` on unlock with ZERO
+   private KEM material ever persisted to IndexedDB/localStorage.
+   - Fails closed with counted `:diagnose` when `key-provider` is nil/locked
+     (`:hardware-unlock-required`), domain seed is < 32 bytes (`:kem-seed-missing`),
+     or `:kem-seq` is non-positive / non-monotonic (`:invalid-kem-seq`).
+   - When `existing-kem-keys` is present and `(not rotate?)`, deterministically
+     re-hydrates `:member-keys` for the existing `:kem/seq` (`:modified? false`,
+     `:already-provisioned? true`) and verifies the derived public keys match."
+  [{:keys [key-provider member-id kem-seq existing-kem-keys rotate? kem-provider]}]
+  (let [norm-existing (when (map? existing-kem-keys)
+                        (let [n (sb/normalize-kem-keys-input existing-kem-keys)]
+                          (when (:ok? n) (:kem-keys n))))
+        cur-seq (when norm-existing (long (:kem/seq norm-existing)))
+        rot? (boolean rotate?)]
+    (cond
+      (nil? key-provider)
+      {:ok? false
+       :error :hardware-unlock-required
+       :diagnose {:effect :diagnose :reason :hardware-unlock-required}}
+
+      (and (some? kem-seq) (or (not (integer? kem-seq)) (not (pos? (long kem-seq)))))
+      {:ok? false
+       :error :invalid-kem-seq
+       :diagnose {:effect :diagnose :reason :invalid-kem-seq}}
+
+      (and norm-existing rot? (some? kem-seq) (<= (long kem-seq) cur-seq))
+      {:ok? false
+       :error :invalid-kem-seq
+       :diagnose {:effect :diagnose :reason :invalid-kem-seq :current-seq cur-seq :requested-seq (long kem-seq)}}
+
+      :else
+      (let [domain-key (derive-domain-key key-provider "bitecho-kem-seed-v1")]
+        (cond
+          (and (map? domain-key) (false? (:ok? domain-key)))
+          (let [err (or (:error domain-key) :hardware-unlock-required)]
+            {:ok? false
+             :error err
+             :diagnose {:effect :diagnose :reason err}})
+
+          (or (nil? domain-key)
+              (not (fressian/bytes? domain-key))
+              (< (fressian/count-bytes domain-key) 32))
+          {:ok? false
+           :error :kem-seed-missing
+           :diagnose {:effect :diagnose :reason :kem-seed-missing}}
+
+          :else
+          (let [idempotent? (boolean (and norm-existing (not rot?)))
+                target-seq (cond
+                             idempotent? cur-seq
+                             (some? kem-seq) (long kem-seq)
+                             norm-existing (inc cur-seq)
+                             :else 1)
+                x-seed (crypto/sha256
+                        (fressian/concat-bytes
+                         (fressian/utf8->bytes (str "bitecho-kem-x25519-v1:" target-seq ":"))
+                         domain-key))
+                m-d (crypto/sha256
+                     (fressian/concat-bytes
+                      (fressian/utf8->bytes (str "bitecho-kem-mlkem768-d-v1:" target-seq ":"))
+                      domain-key))
+                m-z (crypto/sha256
+                     (fressian/concat-bytes
+                      (fressian/utf8->bytes (str "bitecho-kem-mlkem768-z-v1:" target-seq ":"))
+                      domain-key))
+                m-seed (fressian/concat-bytes m-d m-z)
+                fresh (generate-fresh-kem-keys-metadata
+                       {:x25519-seed-bytes x-seed
+                        :mlkem768-seed-bytes m-seed
+                        :kem-seq target-seq
+                        :kem-provider kem-provider})]
+            (if-not (:ok? fresh)
+              {:ok? false
+               :error (:error fresh)
+               :diagnose (or (:diagnose fresh) {:effect :diagnose :reason (:error fresh)})}
+              (if (and idempotent? (not= (:kem-keys fresh) norm-existing))
+                {:ok? false
+                 :error :kem-keys-mismatch
+                 :diagnose {:effect :diagnose :reason :kem-keys-mismatch :kem-seq target-seq}}
+                (let [eff-member-id (let [raw-id (or member-id
+                                                     (when-let [pk (public-key key-provider)]
+                                                       (pubkey-hex->spki-hex pk)))]
+                                      (when (and (string? raw-id) (not (str/blank? raw-id)))
+                                        (str/lower-case (str/trim raw-id))))
+                      mkeys (cond-> (:member-keys fresh)
+                              eff-member-id (assoc :member-id eff-member-id))]
+                  {:ok? true
+                   :modified? (not idempotent?)
+                   :already-provisioned? idempotent?
+                   :rotated? (boolean (and rot? (some? cur-seq)))
+                   :kem-keys (:kem-keys fresh)
+                   :member-keys mkeys})))))))))
