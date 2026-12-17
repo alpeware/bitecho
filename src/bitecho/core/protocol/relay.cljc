@@ -74,27 +74,38 @@
     "bitecho.org/infra"
     "bitecho.org/observability"})
 
-(def allowed-relay-event-types
-  "Allowlisted outer/inner event types permitted through `:relay-submit` (BIP-A U7-2).
-   Includes all legitimate light-node sync/rendezvous/home-set and `state_machine.cljc`
-   consensus event types while rejecting arbitrary unknown spam event types fail-closed."
-  #{:receive-gossip :chain-state-snapshot :query-chain-state
-    :register-home-set :register-entity-descriptor :register-advisory-twin
-    :receive-offer-header :receive-ack-voucher :receive-reveal
-    :on-deliver :transfer :settle-escrow :burn :mint :burn-for-credit :principal-rotate
+(def validator-only-relay-event-types
+  "Consensus, ledger, escrow, vault, bounty, home-set, chain-state, and storage-RPC
+   envelope types that forward strictly to validators (`forwarded-validator-only`) so they
+   never pollute user inboxes, broadcast rings, or peer/agent broadcast replication."
+  #{:on-deliver :transfer :settle-escrow :burn :mint :burn-for-credit :principal-rotate
+    :signaling-burn :submit-vouchers
+    :register-home-set
+    :query-chain-state :rpc-req :rpc-res
     :lock-intent :release-intent :refund-intent :settle-intent
     :bounty-create :bounty-settle
-    :vault-create :vault-spend :vault-spend-dac-issue :vault-spend-dac-revoke :vault-spend-dac-spend
-    :reconfigure-membership :dissolve-circle
-    :initiate-recovery :cancel-recovery :cold-root-recovery :rotate-validator-set
-    :anchor-to-parent :anchor-subnet
-    :voucher :sieve-echo :transcript :submit-transcript :contagion-ready
-    :broadcast :p2p-broadcast :p2p-encrypted-broadcast
-    :p2p-offer :p2p-answer :p2p-link-bind :p2p-hub-relay :p2p-ping :p2p-pong
-    :sealed-message :session-ack :rendezvous-offer-header :rendezvous-ack-voucher
-    :rendezvous-reveal :channel-offer :channel-accept :channel-close
+    :vault-create :vault-spend :vault-spend-dac-issue :vault-spend-dac-spend :vault-spend-dac-revoke
+    :reconfigure-membership :anchor-to-parent :anchor-subnet
+    :register-entity-descriptor :register-advisory-twin
     :artifact-publish :publish-pointer :put-blob :faucet-claim
-    :rpc-req :rpc-res})
+    :voucher :submit-transcript})
+
+(def direct-unicast-relay-event-types
+  "Directed P2P/channel/rendezvous event types permitted as outer or inner envelopes
+   when routed to a recipient (never broadcast)."
+  #{:p2p-offer :p2p-answer :p2p-link-bind :p2p-hub-relay :p2p-ping :p2p-pong
+    :sealed-message :session-ack :rendezvous-offer-header :rendezvous-ack-voucher
+    :rendezvous-reveal :receive-offer-header :receive-ack-voucher :receive-reveal
+    :channel-offer :channel-accept :channel-close})
+
+(def allowed-relay-event-types
+  "Allowlisted outer event types permitted through `:relay-submit` (BIP-A U7-2).
+   Excludes un-gossiped broadcast types (`:broadcast`, `:p2p-broadcast`, `:p2p-encrypted-broadcast`)
+   so broadcasts MUST traverse `:receive-gossip` (enforcing `speak-admission` + burn/balance checks),
+   and excludes validator-mesh-only consensus internals."
+  (into #{:receive-gossip :chain-state-snapshot}
+        (concat validator-only-relay-event-types
+                direct-unicast-relay-event-types)))
 
 (defn classify-broadcast-tier
   "Classifies a broadcast into `:tier/circle`, `:tier/paid`, or `:tier/lobby`."
@@ -876,33 +887,37 @@
                     p2p-relay-eligible? (contains? #{:sealed-message :session-ack :p2p-hub-relay
                                                      :p2p-offer :p2p-answer :p2p-link-bind :p2p-ping :p2p-pong}
                                                    inner-type)
-                    zero-burn-broadcast-exempt? (and (= :p2p-broadcast inner-type)
+                    broadcast-types #{:p2p-broadcast :p2p-encrypted-broadcast :broadcast}
+                    ev-type-kw (when ev-type (keyword ev-type))
+                    broadcast-frame? (or (contains? broadcast-types inner-type)
+                                         (contains? broadcast-types ev-type-kw))
+                    zero-burn-broadcast-exempt? (and broadcast-frame?
                                                      (or (<= min-burn 0)
                                                          (:from-validator? event)
                                                          (config/zero-burn-subnet? inner-subnet (get state :zero-burn-subnets))))
-                    outer-verified-sender (when (= :p2p-broadcast inner-type)
+                    outer-verified-sender (when broadcast-frame?
                                             (or (when-let [s (:sender decoded)] (normalize-pubkey-hex s))
                                                 (when-let [s (get-in decoded [:message :sender])] (normalize-pubkey-hex s))
                                                 (when-let [s (:agent-pubkey decoded)] (normalize-pubkey-hex s))))
-                    inner-claimed-sender (when (and (= :p2p-broadcast inner-type) (map? inner-msg))
+                    inner-claimed-sender (when (and broadcast-frame? (map? inner-msg))
                                            (or (when-let [s (:sender inner-msg)] (normalize-pubkey-hex s))
                                                (when-let [s (:from inner-msg)] (normalize-pubkey-hex s))))
                     ;; Axiom 1a M1: Strictly bind broadcast-sender to verified outer envelope signer;
                     ;; reject outer/inner sender mismatch fail-closed (never fall back to unverified inner-msg).
-                    broadcast-sender (when (= :p2p-broadcast inner-type)
+                    broadcast-sender (when broadcast-frame?
                                        (when (and outer-verified-sender
                                                   (or (nil? inner-claimed-sender)
                                                       (= outer-verified-sender inner-claimed-sender)))
                                          outer-verified-sender))
-                    broadcast-dac (when (and (= :p2p-broadcast inner-type) (map? inner-msg))
+                    broadcast-dac (when (and broadcast-frame? (map? inner-msg))
                                     (or (:dac inner-msg) (get inner-msg "dac")))
                     ;; Axiom 1a M2: Never fall back to attacker-controlled (:epoch inner-msg) for DAC verification.
-                    broadcast-epoch (when (= :p2p-broadcast inner-type)
+                    broadcast-epoch (when broadcast-frame?
                                       (or (:current-epoch event)
                                           (when (pos? (long (get state :current-epoch 0)))
                                             (get state :current-epoch))
                                           0))
-                    speak-admission (when (and (= :p2p-broadcast inner-type)
+                    speak-admission (when (and broadcast-frame?
                                                (not (:from-validator? event)))
                                       (if (and inner-claimed-sender
                                                outer-verified-sender
@@ -1039,10 +1054,12 @@
                                       (:callee inner-msg)
                                       (when snap? (or (:pubkey decoded) (get decoded "pubkey"))))
                         validator-only? (and (not snap?)
-                                             (or (contains? #{:on-deliver :transfer :settle-escrow :burn :mint :burn-for-credit :principal-rotate} ev-type)
+                                             (or (and (some? ev-type)
+                                                      (contains? validator-only-relay-event-types (keyword ev-type)))
                                                  (and (map? (:event decoded))
-                                                      (contains? #{:on-deliver :transfer :settle-escrow :burn :principal-rotate} (:type (:event decoded))))))
-                        unicast-inner? (contains? #{:sealed-message :session-ack :rendezvous-offer-header :rendezvous-ack-voucher :rendezvous-reveal :channel-offer :channel-accept :channel-close :p2p-offer :p2p-answer :p2p-link-bind :p2p-hub-relay :p2p-ping :p2p-pong} inner-type)
+                                                      (some? (:type (:event decoded)))
+                                                      (contains? validator-only-relay-event-types (keyword (:type (:event decoded)))))))
+                        unicast-inner? (contains? direct-unicast-relay-event-types inner-type)
                         broadcast? (or (= raw-recip "*")
                                        (and (not unicast-inner?) (nil? recipient))
                                        (and (nil? recipient)

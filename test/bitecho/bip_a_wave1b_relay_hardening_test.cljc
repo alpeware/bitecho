@@ -12,10 +12,12 @@
    6. `U7-3`: Unsolicited `p2p-relay-eligible?` (`:p2p-offer`, `:sealed-message`) stranger burst cap.
    7. `U13-1`: Shell ingress rate-limiting parity on `POST /relay/v1/send` and `GET /statusz`."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.core :as light-core]
+            [clojure.set :as set]
             #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
@@ -244,21 +246,103 @@
       (is (true? (:ok? r)) "Verified balance-proof / Spend-DAC fallback admits post-faucet newcomer"))))
 
 (deftest u7-2-non-gossip-event-allowlist-test
-  (testing "U7-2: Arbitrary unknown non-gossip event type fails closed and NEVER forwards to validators"
+  (testing "U7-2: Arbitrary unknown spam, un-gossiped outer broadcasts, and validator-internal event types fail closed and NEVER forward"
     (let [stranger (make-test-identity "u7-unknown-ev-stranger")
-          st0 (relay/init-relay-state)
-          env (make-signed-unknown-event stranger 1)
-          r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})]
-      (is (false? (:ok? r)))
-      (is (= :unsupported-relay-event-type (:error r)))
-      (is (not-any? #(= :forward-to-validators (:effect %)) (:effects r)))
-      (is (some #(= :unsupported-relay-event-type (:reason %)) (:effects r)))))
+          st0 (relay/init-relay-state {:min-signaling-burn 100
+                                       :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist :allowlist #{}}}})
+          sign-ev (fn [ev]
+                    (let [pk (:pubkey-hex stranger)
+                          sig (crypto/sign (:privkey-bytes stranger)
+                                           (crypto/canonical-signing-bytes [pk (crypto/canonicalize-agent-event ev)]))]
+                      {:agent-pubkey pk
+                       :sender pk
+                       :event ev
+                       :signature (if (string? sig) sig (basalt/bytes->hex sig))}))]
+      (doseq [env (cons (make-signed-unknown-event stranger 1)
+                        (map sign-ev
+                             [{:type :broadcast :subnet-id "chat/simon-nexus-axiom" :text "outer-bypass"}
+                              {:type :p2p-broadcast :subnet-id "chat/simon-nexus-axiom" :text "outer-bypass"}
+                              {:type :p2p-encrypted-broadcast :subnet-id "chat/simon-nexus-axiom" :key-epoch 1}
+                              {:type :cold-root-recovery :nonce 1}
+                              {:type :sieve-echo :nonce 1}]))]
+        (let [r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms 10000})]
+          (is (false? (:ok? r)) (str "Expected fail-closed rejection for outer " (get-in env [:event :type])))
+          (is (= :unsupported-relay-event-type (:error r)))
+          (is (not-any? #(= :forward-to-validators (:effect %)) (:effects r)))
+          (is (not-any? #(= :forward-to-agents (:effect %)) (:effects r)))
+          (is (some #(= :unsupported-relay-event-type (:reason %)) (:effects r)))))))
 
-  (testing "U7-2b: Live light-node/consensus event types (:register-home-set, :query-chain-state, :receive-offer-header) are allowlisted"
-    (doseq [ev-type [:register-home-set :query-chain-state :receive-offer-header
-                     :vault-create :vault-spend-dac-issue :bounty-create :lock-intent :p2p-encrypted-broadcast]]
-      (is (contains? relay/allowed-relay-event-types ev-type)
-          (str "Expected allowlisted event type: " ev-type)))))
+  (testing "U7-2b: Live light-node/consensus event types forward strictly validator-only with ZERO broadcast-ring or inbox pollution (while directed :receive-offer-header routes to callee inbox, never broadcast)"
+    (let [agent (make-test-identity "u7-2b-agent")
+          callee (make-test-identity "u7-2b-callee")
+          st0 (relay/init-relay-state)
+          pk (:pubkey-hex agent)
+          callee-pk (:pubkey-hex callee)
+          sk (:privkey-bytes agent)
+          sign-ev (fn [ev]
+                    (let [clean (dissoc ev :sender :sender-pubkey-bytes :rng "sender" "sender-pubkey-bytes" "rng")
+                          sig (crypto/sign sk (crypto/canonical-signing-bytes [pk (crypto/canonicalize-agent-event clean)]))]
+                      {:agent-pubkey pk :sender pk :event clean :signature (if (string? sig) sig (basalt/bytes->hex sig))}))
+          validator-envs [(light-core/build-chain-state-query-envelope pk sk {:epoch 10 :nonce "qcs-1"})
+                          (light-core/build-home-set-envelope pk sk ["node1" "node2"] 10 10)
+                          (sign-ev {:type :submit-vouchers :vouchers [] :epoch 10})
+                          (sign-ev {:type :signaling-burn :sender pk :burn 100})
+                          (sign-ev {:type :lock-intent :escrow-id "e1" :payer pk :receiver pk :amount 10 :epoch 10})
+                          (sign-ev {:type :vault-create :vault-id "v1" :balance 100})
+                          (sign-ev {:type :bounty-create :bounty-id "b1" :amount 100})
+                          (sign-ev {:type :rpc-req :req-id "r1" :op :statusz})]
+          offer-hdr-res (relay/reduce-relay st0 {:type :relay-submit
+                                                 :envelope (sign-ev {:type :receive-offer-header :caller pk :callee callee-pk :offer-hash "h1" :epoch 10})
+                                                 :now-ms 10999})]
+      (doseq [ev-type [:register-home-set :query-chain-state :submit-vouchers
+                       :signaling-burn :vault-create :vault-spend-dac-issue :bounty-create :lock-intent :rpc-req]]
+        (is (contains? relay/allowed-relay-event-types ev-type)
+            (str "Expected allowlisted event type: " ev-type))
+        (is (contains? relay/validator-only-relay-event-types ev-type)
+            (str "Expected validator-only event type: " ev-type)))
+      (is (contains? relay/allowed-relay-event-types :receive-offer-header))
+      (is (contains? relay/direct-unicast-relay-event-types :receive-offer-header))
+      (is (true? (:ok? offer-hdr-res)))
+      (is (= "accepted" (get-in offer-hdr-res [:response "status"])))
+      (is (false? (get-in offer-hdr-res [:response "broadcast"])))
+      (is (empty? (get-in (:state offer-hdr-res) [:broadcasts])))
+      (doseq [[idx env] (map-indexed vector validator-envs)]
+        (let [r (relay/reduce-relay st0 {:type :relay-submit :envelope env :now-ms (+ 11000 idx)})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "forwarded-validator-only" (get-in r [:response "status"]))
+              (str "Must forward validator-only without polluting broadcast/inbox: " env))
+          (is (false? (relay/should-replicate-to-peers? r {:replicated? false})))
+          (is (empty? (get-in (:state r) [:broadcasts])))
+          (is (empty? (get-in (:state r) [:inboxes])))
+          (is (some #(= :forward-to-validators (:effect %)) (:effects r)))
+          (is (not-any? #(= :forward-to-agents (:effect %)) (:effects r)))))))
+
+  (testing "U7-2c (Axiom M1): relay/allowed-relay-event-types is a strict superset of non-DataChannel-only mesh/allowed-agent-events"
+    (let [dc-only-events #{:receive-summary :receive-pull-request :artifact-blob-chunk-req}
+          expected-relay-agent-events (set/difference core-mesh/allowed-agent-events dc-only-events)
+          missing (set/difference expected-relay-agent-events relay/allowed-relay-event-types)]
+      (is (empty? missing)
+          (str "Drift between core-mesh/allowed-agent-events and relay/allowed-relay-event-types: " (pr-str missing)))))
+
+  (testing "U7-2d: Gossip-wrapped :p2p-encrypted-broadcast enforces Circle speak-admission fail-closed"
+    (let [stranger (make-test-identity "u7-2d-stranger")
+          circle-member (make-test-identity "u7-2d-circle")
+          st0 (relay/init-relay-state {:min-signaling-burn 100
+                                       :subnet-policies {"chat/simon-nexus-axiom" {:speak-policy :allowlist
+                                                                                   :allowlist #{(:pubkey-hex circle-member)}}}})
+          mk-enc-gossip (fn [id]
+                          (let [inner-bytes (fressian/encode-canonical {:bitecho/type :p2p-encrypted-broadcast
+                                                                        :type :p2p-encrypted-broadcast
+                                                                        :subnet-id "chat/simon-nexus-axiom"
+                                                                        :sender (:pubkey-hex id)
+                                                                        :key-epoch 1})]
+                            (light-core/build-gossip-envelope (:pubkey-hex id) (:privkey-bytes id) inner-bytes 0 "chat/simon-nexus-axiom")))
+          r-stranger (relay/reduce-relay st0 {:type :relay-submit :envelope (mk-enc-gossip stranger) :now-ms 12000})
+          r-member (relay/reduce-relay st0 {:type :relay-submit :envelope (mk-enc-gossip circle-member) :now-ms 12001})]
+      (is (false? (:ok? r-stranger)))
+      (is (= :subnet-speak-denied (:error r-stranger)))
+      (is (true? (:ok? r-member)))
+      (is (= 1 (count (get-in (:state r-member) [:broadcasts])))))))
 
 (deftest u7-3-unsolicited-p2p-stranger-burst-cap-test
   (testing "U7-3: Unsolicited :p2p-offer flood from 0-ECH stranger is capped at :max-unsolicited-p2p-per-sender"
