@@ -472,3 +472,57 @@
           (is (= 403 (:status r-other)))
           (is (false? (:admitted? r-trav)))
           (is (= 403 (:status r-trav))))))))
+
+(deftest fix-wave2b-colocated-bridge-private-broadcast-test
+  (testing "FIX-WAVE2B-COLOCATED-BRIDGE-PRIVATE-BROADCAST: internal colocated-bridge-* forwards DC private broadcasts to relay while :anon/strangers remain denied and :from-validator? still enforces speak-admission"
+    (let [simon-spki (:simon config/default-circle-member-pubkeys)
+          simon-raw64 (subs simon-spki 24)
+          stranger-kp (crypto/generate-keypair)
+          stranger-spki (basalt/bytes->hex (:public-key stranger-kp))
+          stranger-sk (:private-key stranger-kp)
+          bridge-conn {:channel-id 0 :phase :open :ok? true :on-message (fn [_] nil) :node nil :generation 1}
+          stranger-conn {:channel-id 0 :phase :open :ok? true :node :fake-dc :generation 1}]
+      (testing "agent-conn-admitted-for-broadcast? admits :colocated-bridge-* on private subnets, denies :anon/stranger/non-bridge"
+        (is (true? (:admitted? (mesh/agent-conn-admitted-for-broadcast? :colocated-bridge-ns1 bridge-conn "chat/simon-nexus-axiom" {}))))
+        (is (true? (:admitted? (mesh/agent-conn-admitted-for-broadcast? :colocated-bridge-ns2 bridge-conn "bitecho.org/team" {}))))
+        (is (false? (:admitted? (mesh/agent-conn-admitted-for-broadcast? [:anon 1] stranger-conn "chat/simon-nexus-axiom" {}))))
+        (is (false? (:admitted? (mesh/agent-conn-admitted-for-broadcast? stranger-spki stranger-conn "chat/simon-nexus-axiom" {}))))
+        (is (false? (:admitted? (mesh/agent-conn-admitted-for-broadcast? :not-a-bridge bridge-conn "chat/simon-nexus-axiom" {})))))
+      (testing "plan-relay-agent-forward still skips :colocated-bridge-* by default (no echo loop)"
+        (let [inner-bcast (fressian/encode-wire {:bitecho/type :p2p-broadcast
+                                                 :type :p2p-broadcast
+                                                 :subnet-id "chat/simon-nexus-axiom"
+                                                 :sender simon-raw64
+                                                 :seq 2
+                                                 :msg-id "m-bridge-loop-check"
+                                                 :text "hello"})
+              env {:type :receive-gossip
+                   :subnet-id "chat/simon-nexus-axiom"
+                   :message {:payload inner-bcast :sender simon-raw64}}
+              plan (mesh/plan-relay-agent-forward
+                    {:colocated-bridge-ns1 bridge-conn
+                     simon-spki stranger-conn}
+                    {:broadcast? true :envelope env :subnet-id "chat/simon-nexus-axiom" :sender "other"}
+                    {:skip-bridge? true})]
+          (is (= [simon-spki] (:targets plan)))))
+      (testing "relay/reduce-relay enforces speak-admission on :p2p-broadcast even when :from-validator? true (Lumen Wave-1a bridge-bypass catch)"
+        (let [st0 (relay/init-relay-state)
+              stranger-inner (fressian/encode-wire {:bitecho/type :p2p-broadcast
+                                                    :type :p2p-broadcast
+                                                    :subnet-id "chat/simon-nexus-axiom"
+                                                    :sender stranger-spki
+                                                    :seq 1
+                                                    :msg-id "m-stranger-bridge"
+                                                    :text "unauthorized"})
+              stranger-env (mesh/wrap-agent-event
+                            {:type :receive-gossip
+                             :subnet-id "chat/simon-nexus-axiom"
+                             :message {:payload stranger-inner :sender stranger-spki}}
+                            stranger-spki
+                            stranger-sk)
+              res-stranger (relay/reduce-relay st0 {:type :relay-submit
+                                                    :envelope stranger-env
+                                                    :from-validator? true
+                                                    :now-ms 1000})]
+          (is (false? (:ok? res-stranger)))
+          (is (= :subnet-speak-denied (:error res-stranger))))))))

@@ -988,7 +988,8 @@
                     broadcast-sender (when broadcast-frame?
                                        (when (and outer-verified-sender
                                                   (or (nil? inner-claimed-sender)
-                                                      (= outer-verified-sender inner-claimed-sender)))
+                                                      (= (canonical-raw32-pubkey-hex outer-verified-sender)
+                                                         (canonical-raw32-pubkey-hex inner-claimed-sender))))
                                          outer-verified-sender))
                     broadcast-dac (when (and broadcast-frame? (map? inner-msg))
                                     (or (:dac inner-msg) (get inner-msg "dac")))
@@ -998,11 +999,13 @@
                                           (when (pos? (long (get state :current-epoch 0)))
                                             (get state :current-epoch))
                                           0))
-                    speak-admission (when (and broadcast-frame?
-                                               (not (:from-validator? event)))
+                    ;; Enforce speak-admission on ALL broadcast frames (including DC->colocated-bridge
+                    ;; :from-validator? true forwards) so non-Circle DC peers cannot bypass :speak-policy.
+                    speak-admission (when broadcast-frame?
                                       (if (and inner-claimed-sender
                                                outer-verified-sender
-                                               (not= outer-verified-sender inner-claimed-sender))
+                                               (not= (canonical-raw32-pubkey-hex outer-verified-sender)
+                                                     (canonical-raw32-pubkey-hex inner-claimed-sender)))
                                         {:admitted? false :policy :sender-mismatch :reason :subnet-speak-denied}
                                         (check-subnet-speak-admission
                                          state inner-subnet broadcast-sender broadcast-dac broadcast-epoch)))

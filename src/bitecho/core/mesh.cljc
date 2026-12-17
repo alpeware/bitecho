@@ -2181,8 +2181,16 @@
   ([pk conn subnet-id]
    (agent-conn-admitted-for-broadcast? pk conn subnet-id nil))
   ([pk conn subnet-id {:keys [subnet-policies current-epoch revoked-dac-ids]}]
-   (if-not (and (string? subnet-id) (not (str/blank? subnet-id)))
+   (cond
+     ;; Internal colocated DC->Relay bridge is a trusted server-side sink; relay-atom
+     ;; independently enforces speak-admission on submit and read-admission on every poll.
+     (bridge-agent-conn-key? pk)
      {:admitted? true}
+
+     (not (and (string? subnet-id) (not (str/blank? subnet-id))))
+     {:admitted? true}
+
+     :else
      (let [norm-sub (str/lower-case (str/trim subnet-id))
            announced-subs (:subscribed-subnets conn)
            sub-ok? (if (coll? announced-subs)
