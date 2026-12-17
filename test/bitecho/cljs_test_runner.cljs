@@ -88,6 +88,7 @@
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
+            [bitecho.index.entity-envelope-test]
             [bitecho.live-tracker-artifact-fold-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.mcp-bridge-test]
@@ -218,6 +219,7 @@
              'bitecho.index.datalog-projections-test
              'bitecho.index.datalog-rolodex-test
              'bitecho.index.datalog-test
+             'bitecho.index.entity-envelope-test
              'bitecho.marketplace-datalog-bounty-sci-test
              'bitecho.d72-bip035-delta-storage-pointers-test
              'bitecho.d73-unification-iv-cljs-seam-test

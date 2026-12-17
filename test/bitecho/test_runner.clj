@@ -148,6 +148,7 @@
             [bitecho.index.datalog-projections-test]
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
+            [bitecho.index.entity-envelope-test]
             [bitecho.index.tracker-test]
             [bitecho.ledger5-maint-hygiene-test]
             [bitecho.light-node.cli-flag-inventory-test]
