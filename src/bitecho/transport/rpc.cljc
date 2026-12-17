@@ -890,11 +890,18 @@
      `:storage-voucher-ineligible`) when no eligible voucher is available."
   ([state]
    (select-storage-rpc-voucher state {}))
-  ([state {:keys [op explicit-voucher spend-dac-id current-epoch required-ech req-id nonce]}]
-   (let [eff-ep (if (integer? current-epoch)
+  ([state {:keys [op explicit-voucher spend-dac-id current-epoch required-ech req-id nonce trusted-dac-anchors]}]
+   (let [eff-state (if (and (map? state) (map? (:light-state state)))
+                     (:light-state state)
+                     state)
+         eff-ep (if (integer? current-epoch)
                   (long current-epoch)
-                  (when (and (map? state) (integer? (:epoch state)))
-                    (long (:epoch state))))
+                  (when (and (map? eff-state) (integer? (:epoch eff-state)))
+                    (long (:epoch eff-state))))
+         raw-anchors (or trusted-dac-anchors
+                         (when (map? eff-state) (:trusted-dac-anchors eff-state)))
+         trusted-set (when (seq raw-anchors)
+                       (into #{} (keep norm-identity-str) raw-anchors))
          min-ech (long (max 1 (long (or required-ech 1))))
          eff-nonce (let [n (or nonce req-id)]
                      (when (and (some? n) (not (str/blank? (str n))))
@@ -904,17 +911,22 @@
                      (when (and (map? dac) (= :spend-dac (:type dac)))
                        (let [rem-bal (remaining-voucher-balance dac)
                              exp (long (or (:expiry-epoch dac) 0))
+                             issuer-lc (norm-identity-str (:issuer dac))
                              raw-ops (:allowed-ops dac)
                              ops-set (when (seq raw-ops)
                                        (set (map #(if (keyword? %) % (keyword (str %))) raw-ops)))
                              op-ok? (or (nil? op-kw)
                                         (nil? ops-set)
                                         (contains? ops-set op-kw))
-                             not-expired? (or (nil? eff-ep) (<= eff-ep exp))]
+                             not-expired? (or (nil? eff-ep) (<= eff-ep exp))
+                             anchor-ok? (or (nil? trusted-set)
+                                            (and issuer-lc (contains? trusted-set issuer-lc)))]
                          (and (not (:revoked? dac))
                               not-expired?
                               op-ok?
+                              anchor-ok?
                               (>= rem-bal min-ech)
+                              (some? issuer-lc)
                               (string? (:signature dac))
                               (not (str/blank? (:signature dac)))))))
          stamp-nonce (fn [dac]
@@ -937,8 +949,8 @@
                        :reason :storage-voucher-ineligible
                        :op op-kw
                        :dac-id (:dac-id dac)}}))
-       (let [candidates (->> (concat (vals (or (when (map? state) (:spend-dacs state)) {}))
-                                     (vals (or (when (map? state) (:faucet-spend-dacs state)) {})))
+       (let [candidates (->> (concat (vals (or (when (map? eff-state) (:spend-dacs eff-state)) {}))
+                                     (vals (or (when (map? eff-state) (:faucet-spend-dacs eff-state)) {})))
                              (keep unwrap-client-spend-dac-entry)
                              vec)
              filtered (if (and (string? spend-dac-id) (not (str/blank? spend-dac-id)))
@@ -978,14 +990,33 @@
    NEVER trusts raw `:cap` on unverified/forged maps — fails closed to `:balance 0`."
   ([voucher]
    (verify-storage-rpc-voucher-balance voucher {}))
-  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op ledger-spent voucher-ledger-state]}]
+  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op ledger-spent voucher-ledger-state verified-sender]}]
    (if (nil? voucher)
      {:ok? false :present? false :balance 0 :reason :missing-voucher}
-     (let [dac (normalize-spend-dac-voucher voucher)]
-       (if (and dac (valid-rpc-voucher? voucher {:current-epoch current-epoch
-                                                 :trusted-dac-anchors trusted-dac-anchors
-                                                 :revoked-dacs revoked-dacs
-                                                 :op op}))
+     (let [dac (normalize-spend-dac-voucher voucher)
+           norm-sender (norm-identity-str verified-sender)
+           norm-holder (when (map? dac) (norm-identity-str (:holder dac)))
+           holder-ok? (or (nil? norm-sender)
+                          (and (some? norm-holder) (= norm-holder norm-sender)))]
+       (cond
+         (not (and dac (valid-rpc-voucher? voucher {:current-epoch current-epoch
+                                                    :trusted-dac-anchors trusted-dac-anchors
+                                                    :revoked-dacs revoked-dacs
+                                                    :op op})))
+         {:ok? false
+          :present? true
+          :balance 0
+          :reason :invalid-voucher
+          :dac-id (when (map? dac) (:dac-id dac))}
+
+         (not holder-ok?)
+         {:ok? false
+          :present? true
+          :balance 0
+          :reason :holder-mismatch
+          :dac-id (:dac-id dac)}
+
+         :else
          (let [dac-id (str (:dac-id dac))
                eff-ledger (long (max (long (or ledger-spent 0))
                                      (long (get-in voucher-ledger-state [:spent dac-id] 0))))
@@ -993,12 +1024,7 @@
            {:ok? true
             :present? true
             :balance bal
-            :dac-id dac-id})
-         {:ok? false
-          :present? true
-          :balance 0
-          :reason :invalid-voucher
-          :dac-id (when (map? dac) (:dac-id dac))})))))
+            :dac-id dac-id}))))))
 
 (defn pointer-sender-authorized?
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A): Pure fail-closed check verifying that
@@ -1364,6 +1390,7 @@
                       :principal-id (or (get-in ctx [:auth-ctx :principal-id])
                                         (:verified-principal-id ctx))
                       :transport transport
+                      :req-id (:req-id req)
                       :voucher (:voucher req)
                       :now-ms (or (get-in ctx [:auth-ctx :now-ms])
                                   (:now-ms ctx))}]

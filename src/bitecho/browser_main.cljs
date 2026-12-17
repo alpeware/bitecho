@@ -5256,8 +5256,9 @@
                :relay-url rpc-base
                :relay-only? true
                :wire-available? false
-               :state-snapshot (when (map? node-snap)
-                                 (select-keys node-snap [:epoch :spend-dacs :faucet-spend-dacs]))}
+               :state-snapshot (let [ls (or (:light-state node-snap) node-snap)]
+                                 (when (map? ls)
+                                   (select-keys ls [:epoch :spend-dacs :faucet-spend-dacs])))}
               {:send-http-rpc! browser-http-rpc-sender!
                :emit-diagnose! (fn [diag]
                                  (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}

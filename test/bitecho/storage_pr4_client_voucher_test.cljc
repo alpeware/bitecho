@@ -246,3 +246,58 @@
       (is (= 2 (count @seen-nonces)))
       (is (= 2 (count (set @seen-nonces))) "Every chunk RPC must carry a distinct :nonce to avoid :voucher-replay")
       (is (= 2 (get-in @ledger-atom [:diagnostics :charged]))))))
+
+(deftest m1-browser-light-state-unwrap-and-l1-holder-binding-and-l2-anchor-filter-test
+  (testing "M1: select-storage-rpc-voucher unwraps browser {:light-state ...} wrapper; L1: verify-storage-rpc-voucher-balance enforces :holder == :verified-sender; L2: skips untrusted/blank-issuer vouchers when :trusted-dac-anchors is provided"
+    (let [trusted (make-test-keypair)
+          untrusted (make-test-keypair)
+          holder (make-test-keypair)
+          attacker (make-test-keypair)
+          good-dac (spend-dac/issue-spend-dac
+                    (:pubkey-hex trusted)
+                    (:privkey-bytes trusted)
+                    {:dac-id "dac-trusted"
+                     :holder (:pubkey-hex holder)
+                     :cap 500
+                     :spent 0
+                     :issued-epoch 1
+                     :expiry-epoch 400
+                     :allowed-ops #{:blob-get-chunk :blob-put-chunk}})
+          bad-anchor-dac (spend-dac/issue-spend-dac
+                          (:pubkey-hex untrusted)
+                          (:privkey-bytes untrusted)
+                          {:dac-id "dac-untrusted-sooner"
+                           :holder (:pubkey-hex holder)
+                           :cap 999
+                           :spent 0
+                           :issued-epoch 1
+                           :expiry-epoch 250
+                           :allowed-ops #{:blob-get-chunk :blob-put-chunk}})
+          browser-wrapper {:identity {:pubkey-hex (:pubkey-hex holder)}
+                           :light-state {:epoch 100
+                                         :trusted-dac-anchors #{(:pubkey-hex trusted)}
+                                         :spend-dacs {"dac-untrusted-sooner" bad-anchor-dac
+                                                      "dac-trusted" good-dac}}}
+          sel (rpc/select-storage-rpc-voucher
+               browser-wrapper
+               {:op :blob-get-chunk :req-id "br-1"})
+          v-holder-ok (rpc/verify-storage-rpc-voucher-balance
+                       good-dac
+                       {:current-epoch 100
+                        :trusted-dac-anchors #{(:pubkey-hex trusted)}
+                        :op :blob-put-chunk
+                        :verified-sender (:pubkey-hex holder)})
+          v-holder-mismatch (rpc/verify-storage-rpc-voucher-balance
+                             good-dac
+                             {:current-epoch 100
+                              :trusted-dac-anchors #{(:pubkey-hex trusted)}
+                              :op :blob-put-chunk
+                              :verified-sender (:pubkey-hex attacker)})]
+      (is (true? (:ok? sel)))
+      (is (= "dac-trusted" (:dac-id sel)) "Must unwrap :light-state and skip untrusted issuer anchor")
+      (is (= "br-1" (get-in sel [:voucher :nonce])))
+      (is (true? (:ok? v-holder-ok)))
+      (is (= 500 (:balance v-holder-ok)))
+      (is (false? (:ok? v-holder-mismatch)))
+      (is (= 0 (:balance v-holder-mismatch)))
+      (is (= :holder-mismatch (:reason v-holder-mismatch))))))

@@ -3545,7 +3545,22 @@
                           :trusted-dac-anchors anchors
                           :revoked-dacs revoked
                           :op op
-                          :voucher-ledger-state @voucher-atom}))]
+                          :verified-sender (:sender auth-ctx)
+                          :voucher-ledger-state @voucher-atom}))
+        commit-voucher-charge! (fn [op auth-ctx mres]
+                                 (when (and (= :enforce (:metering-mode meter-policy))
+                                            (:voucher-verified? mres)
+                                            (pos? (long (or (:charged-ech mres) 0)))
+                                            (map? (:voucher auth-ctx)))
+                                   (swap! voucher-atom
+                                          (fn [st]
+                                            (first (transport-rpc/reduce-rpc-voucher-charge
+                                                    st
+                                                    {:op op :voucher (:voucher auth-ctx) :req-id (:req-id auth-ctx)}
+                                                    {:current-epoch cur-ep
+                                                     :trusted-dac-anchors anchors
+                                                     :revoked-dacs revoked
+                                                     :charge-amount (:charged-ech mres)}))))))]
     {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
      :current-epoch cur-ep
      :trusted-dac-anchors anchors
@@ -3651,7 +3666,8 @@
                                                         :now-ms now-ms})]
                   (if (:applied? sub-res)
                     (do
-                      (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
+                      (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
+                        (commit-voucher-charge! :blob-put auth-ctx cm))
                       {:ok? true
                        :data {:cid (:blob/cid blob)
                               :size_bytes (alength raw-bytes)
@@ -3692,7 +3708,8 @@
                                                         :now-ms now-ms})]
                   (if (:applied? sub-res)
                     (do
-                      (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
+                      (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
+                        (commit-voucher-charge! :blob-put-chunk auth-ctx cm))
                       {:ok? true
                        :data {:cid norm-cid
                               :stored? true
@@ -3759,7 +3776,8 @@
                                                             :now-ms now-ms})]
                       (if (:applied? sub-res)
                         (do
-                          (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
+                          (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
+                            (commit-voucher-charge! :pointer-put auth-ctx cm))
                           {:ok? true :data {:subnet_id sid :path (or path (:pointer/path norm-ptr)) :persisted true}})
                         {:ok? false :error (or (:error sub-res) :pointer-put-rejected)})))))))))
 
