@@ -33,6 +33,18 @@
   #?(:clj (instance? clojure.lang.IAtom x)
      :cljs (instance? cljs.core/Atom x)))
 
+(defn- attach-publish-rpc-context
+  [intent identity state-atom cmd-map]
+  (let [st (when (atom-instance? state-atom) @state-atom)
+        snap (when (map? st)
+               (select-keys st [:epoch :spend-dacs :faucet-spend-dacs]))
+        voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+        dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))]
+    (cond-> (assoc intent :blob-auth-identity identity)
+      (map? snap) (assoc :storage-rpc-state-snapshot snap)
+      (map? voucher) (assoc :voucher voucher)
+      (and (string? dac-id) (not (str/blank? dac-id))) (assoc :spend-dac-id dac-id))))
+
 (defn identity->pqc-cmd-opts
   "Extracts transient ML-DSA-65 signing credentials from `identity` (including live
    in-memory updates from `:live-mldsa65-atom` after `ctl rotate-principal`) without
@@ -574,7 +586,7 @@
                                         (after-cmd! (cond-> (dissoc prep :ok?)
                                                       (and hyd? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
                                         ((:post-artifact! io)
-                                         art-relay "storage-put" (assoc (:publish-intent prep) :blob-auth-identity identity)
+                                         art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom effective-map-with-now)
                                          (fn [net-receipt]
                                            (let [committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
                                                  committed (cond-> committed
@@ -596,7 +608,7 @@
                                                       (after-cmd! (assoc (dissoc committed :ok?)
                                                                          :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))]
                                   (if art-relay
-                                    ((:post-artifact! io) art-relay "artifact-put" (assoc (:publish-intent prep) :blob-auth-identity identity) finish-art!)
+                                    ((:post-artifact! io) art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom effective-map-with-now) finish-art!)
                                     (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
 
                             :else
@@ -968,7 +980,7 @@
                                               (done-one! (cond-> (dissoc prep :ok?)
                                                            (and hyd-read? (:state prep)) (assoc :state (cache/prune-inline-hot-blobs (:state prep) 0))))
                                               (post-fn
-                                               art-relay "storage-put" (assoc (:publish-intent prep) :blob-auth-identity identity)
+                                               art-relay "storage-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map)
                                                (fn [net-receipt]
                                                  (let [committed (light-core/commit-storage-put-outcome @state-atom (:publish-intent prep) net-receipt)
                                                        committed (cond-> committed
@@ -991,7 +1003,7 @@
                                                             (done-one! (assoc (dissoc committed :ok?)
                                                                               :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))]
                                         (if art-relay
-                                          (post-fn art-relay "artifact-put" (assoc (:publish-intent prep) :blob-auth-identity identity) finish-art!)
+                                          (post-fn art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map) finish-art!)
                                           (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
                                   (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
 
@@ -2096,49 +2108,93 @@
               (record-diag! d))
             (on-done {:ok? false :error (or (:error plan) :no-transport-available)})))))))
 
+(defonce ^:private storage-rpc-req-seq (atom 0))
+
+(defn- next-storage-rpc-req-id
+  [prefix]
+  (str prefix "-" (now-ms) "-" (swap! storage-rpc-req-seq inc)))
+
+(defn- resolve-storage-rpc-voucher
+  "Resolves an eligible signed Spend-DAC voucher for storage RPC `op` from explicit
+   `voucher`, `state-atom`, or `(:state-snapshot opts)`, stamping `:nonce` = `req-id`.
+   Returns the stamped voucher map or `nil` (recording a counted `:diagnose` only when
+   an explicit `:voucher` or `:spend-dac-id` was requested and failed eligibility)."
+  [state-atom op req-id voucher spend-dac-id opts io]
+  (let [eff-explicit (or voucher (:voucher opts))
+        eff-dac-id (or spend-dac-id (:spend-dac-id opts))
+        st (cond
+             (atom-instance? state-atom) @state-atom
+             (map? (:state-snapshot opts)) (:state-snapshot opts)
+             :else nil)]
+    (when (or eff-explicit eff-dac-id (map? st))
+      (let [sel (rpc/select-storage-rpc-voucher
+                 st
+                 {:op op
+                  :explicit-voucher eff-explicit
+                  :spend-dac-id eff-dac-id
+                  :current-epoch (:current-epoch opts)
+                  :req-id req-id})]
+        (if (:ok? sel)
+          (:voucher sel)
+          (do
+            (when (and (or eff-explicit eff-dac-id) (:diagnose sel))
+              (when (atom-instance? state-atom)
+                (swap! state-atom update-in [:diagnostics (get-in sel [:diagnose :reason])] (fnil inc 0)))
+              (when (fn? (:emit-diagnose! io))
+                ((:emit-diagnose! io) (:diagnose sel))))
+            nil))))))
+
 (defn storage-rpc-put-chunk!
   "Uploads a single stateless `<= 192 KiB` content-addressed chunk via signed `:blob-put-chunk` RPC."
-  [state-atom {:keys [req-id cid bytes media-type subnet voucher]} opts io on-done]
+  [state-atom {:keys [req-id cid bytes media-type subnet voucher spend-dac-id]} opts io on-done]
   (let [eff-cid (or cid (when bytes (crypto/sha256-hex bytes)))
-        req (rpc/make-rpc-req (or req-id (str "blob-put-" (now-ms)))
+        eff-req-id (or req-id (next-storage-rpc-req-id "blob-put"))
+        eff-voucher (resolve-storage-rpc-voucher state-atom :blob-put-chunk eff-req-id voucher spend-dac-id opts io)
+        req (rpc/make-rpc-req eff-req-id
                               :blob-put-chunk
                               (cond-> {:cid eff-cid :bytes bytes}
                                 media-type (assoc :media-type media-type)
                                 subnet (assoc :subnet subnet))
-                              voucher)]
+                              eff-voucher)]
     (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
 
 (defn storage-rpc-blob-get-chunk!
   "Fetches a `<= 192 KiB` blob slice via signed `:blob-get-chunk` RPC."
-  [state-atom {:keys [req-id cid offset length subnet voucher]} opts io on-done]
-  (let [req (rpc/make-rpc-req (or req-id (str "blob-get-" (now-ms)))
+  [state-atom {:keys [req-id cid offset length subnet voucher spend-dac-id]} opts io on-done]
+  (let [eff-req-id (or req-id (next-storage-rpc-req-id "blob-get"))
+        eff-voucher (resolve-storage-rpc-voucher state-atom :blob-get-chunk eff-req-id voucher spend-dac-id opts io)
+        req (rpc/make-rpc-req eff-req-id
                               :blob-get-chunk
                               (cond-> {:cid cid
                                        :offset (long (or offset 0))
                                        :length (long (or length rpc/max-blob-chunk-bytes))}
                                 subnet (assoc :subnet subnet))
-                              voucher)]
+                              eff-voucher)]
     (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
 
 (defn storage-rpc-pointer-put!
   "Publishes a signed pointer via signed `:pointer-put` RPC."
-  [state-atom {:keys [req-id pointer subnet path voucher]} opts io on-done]
-  (let [req (rpc/make-rpc-req (or req-id (str "ptr-put-" (now-ms)))
+  [state-atom {:keys [req-id pointer subnet path voucher spend-dac-id]} opts io on-done]
+  (let [eff-req-id (or req-id (next-storage-rpc-req-id "ptr-put"))
+        eff-voucher (resolve-storage-rpc-voucher state-atom :pointer-put eff-req-id voucher spend-dac-id opts io)
+        req (rpc/make-rpc-req eff-req-id
                               :pointer-put
                               (cond-> {:pointer pointer}
                                 subnet (assoc :subnet-id subnet)
                                 path (assoc :path path))
-                              voucher)]
+                              eff-voucher)]
     (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
 
 (defn storage-rpc-pointer-get!
   "Fetches a signed pointer via signed `:pointer-get` RPC."
-  [state-atom {:keys [req-id subnet path voucher]} opts io on-done]
-  (let [req (rpc/make-rpc-req (or req-id (str "ptr-get-" (now-ms)))
+  [state-atom {:keys [req-id subnet path voucher spend-dac-id]} opts io on-done]
+  (let [eff-req-id (or req-id (next-storage-rpc-req-id "ptr-get"))
+        eff-voucher (resolve-storage-rpc-voucher state-atom :pointer-get eff-req-id voucher spend-dac-id opts io)
+        req (rpc/make-rpc-req eff-req-id
                               :pointer-get
                               (cond-> {:path path}
                                 subnet (assoc :subnet-id subnet))
-                              voucher)]
+                              eff-voucher)]
     (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
 
 (defn storage-rpc-put-artifact!
@@ -2147,7 +2203,7 @@
    wire-first storage RPC with transparent `/relay/v1/send` fallback.
    Blobs `> 192 KiB` fail closed with `:chunk-length-exceeds-mtu`, counted diagnostic,
    and `:fallback-required? true` so callers can chunk or fall back explicitly."
-  [state-atom {:keys [blob pointer subnet voucher]} opts io on-done]
+  [state-atom {:keys [blob pointer subnet voucher spend-dac-id]} opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
         record-diag! (fn [diag]
                        (when diag
@@ -2166,7 +2222,8 @@
                           {:pointer pointer
                            :subnet ptr-subnet
                            :path ptr-path
-                           :voucher voucher}
+                           :voucher voucher
+                           :spend-dac-id spend-dac-id}
                           opts
                           io
                           (fn [ptr-res]
@@ -2200,7 +2257,8 @@
         :bytes raw-bytes
         :media-type media-type
         :subnet ptr-subnet
-        :voucher voucher}
+        :voucher voucher
+        :spend-dac-id spend-dac-id}
        opts
        io
        (fn [blob-res]
@@ -2216,7 +2274,7 @@
    via `<= 192 KiB` `:blob-get-chunk` RPC slices (wire-first, `/relay/v1/send` fallback),
    reassembles the bytes, and verifies `SHA-256(bytes) == lowercase(cid)` fail-closed
    (Rule 5)."
-  [state-atom {:keys [cid subnet voucher max-slices]} opts io on-done]
+  [state-atom {:keys [cid subnet voucher spend-dac-id max-slices]} opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
         record-diag! (fn [diag]
                        (when diag
@@ -2242,7 +2300,8 @@
                     :offset offset
                     :length rpc/max-blob-chunk-bytes
                     :subnet subnet
-                    :voucher voucher}
+                    :voucher voucher
+                    :spend-dac-id spend-dac-id}
                    opts
                    io
                    (fn [res]

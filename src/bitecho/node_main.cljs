@@ -2404,7 +2404,10 @@
                     (if has-rpc-creds?
                       (ln-shared/storage-rpc-get-blob!
                        state-atom
-                       {:cid cid :subnet (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))}
+                       {:cid cid
+                        :subnet (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
+                        :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+                        :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
                        {:pubkey-hex rpc-pk
                         :privkey-bytes rpc-sk
                         :relay-url base
@@ -2452,7 +2455,10 @@
             (if has-rpc-creds?
               (ln-shared/storage-rpc-pointer-get!
                state-atom
-               {:subnet (str req-sub) :path norm-path}
+               {:subnet (str req-sub)
+                :path norm-path
+                :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+                :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
                {:pubkey-hex rpc-pk
                 :privkey-bytes rpc-sk
                 :relay-url base
@@ -5132,12 +5138,15 @@
            nil
            {:blob (when is-put? blob)
             :pointer ptr
-            :subnet (or (:pointer/subnet ptr) (get resp "subnet_id"))}
+            :subnet (or (:pointer/subnet ptr) (get resp "subnet_id"))
+            :voucher (:voucher resp)
+            :spend-dac-id (:spend-dac-id resp)}
            {:pubkey-hex rpc-pk
             :privkey-bytes rpc-sk
             :relay-url base-url
             :relay-only? true
-            :wire-available? false}
+            :wire-available? false
+            :state-snapshot (:storage-rpc-state-snapshot resp)}
            {:send-http-rpc! node-http-rpc-sender!}
            (fn [rpc-res]
              (if (:ok? rpc-res)

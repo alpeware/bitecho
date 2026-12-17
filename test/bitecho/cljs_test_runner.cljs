@@ -103,6 +103,7 @@
             [bitecho.shell.browser-test]
             [bitecho.state-machine-portability-test]
             [bitecho.statusz-dashboard-test]
+            [bitecho.storage-pr4-client-voucher-test]
             [bitecho.storage.app-release-test]
             [bitecho.storage.chunk-fetch-test]
             [bitecho.streamlet.core-test]
@@ -144,6 +145,7 @@
              'bitecho.bip-unified-storage-rpc-phase2-pr3-test
              'bitecho.bip-unified-storage-rpc-phase2-pr3b-test
              'bitecho.bip-unified-storage-rpc-phase2-pr4-test
+             'bitecho.storage-pr4-client-voucher-test
              'bitecho.bip047-phase1b-hybrid-handshake-test
              'bitecho.bip047-phase2a-hybrid-signatures-test
              'bitecho.bip047-phase2b-live-hybrid-wiring-test

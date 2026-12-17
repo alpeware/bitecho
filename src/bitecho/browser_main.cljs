@@ -5247,12 +5247,17 @@
            (if prefer-rpc?
              (ln-shared/storage-rpc-get-blob!
               nil
-              {:cid expected-cid :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))}
+              {:cid expected-cid
+               :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
+               :voucher (or (:voucher opts-clj) (get opts-clj "voucher"))
+               :spend-dac-id (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))}
               {:pubkey-hex rpc-pk
                :privkey-bytes rpc-sk
                :relay-url rpc-base
                :relay-only? true
-               :wire-available? false}
+               :wire-available? false
+               :state-snapshot (when (map? node-snap)
+                                 (select-keys node-snap [:epoch :spend-dacs :faucet-spend-dacs]))}
               {:send-http-rpc! browser-http-rpc-sender!
                :emit-diagnose! (fn [diag]
                                  (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}

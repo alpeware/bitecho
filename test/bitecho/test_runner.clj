@@ -190,6 +190,7 @@
             [bitecho.state-machine-test]
             [bitecho.state-machine-ttl-test]
             [bitecho.statusz-dashboard-test]
+            [bitecho.storage-pr4-client-voucher-test]
             [bitecho.storage.app-release-test]
             [bitecho.storage.chunk-fetch-test]
             [bitecho.streamlet.core-test]

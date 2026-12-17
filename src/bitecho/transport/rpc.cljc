@@ -867,6 +867,139 @@
            (long (max 0 (- cap (max v-spent l-spent)))))
          0)))))
 
+(defn- unwrap-client-spend-dac-entry
+  [entry]
+  (when (map? entry)
+    (let [inner (or (:spend-dac entry)
+                    (:signed-spend-dac entry)
+                    (get entry "spend_dac")
+                    (get entry "signed_spend_dac")
+                    entry)]
+      (when (map? inner)
+        (normalize-spend-dac-voucher inner)))))
+
+(defn select-storage-rpc-voucher
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4 (Client Voucher Attachment): Pure Sans-IO selector
+   that picks the best eligible signed `:spend-dac` voucher for a storage RPC op from
+   explicit `explicit-voucher`, `(:spend-dacs state)`, or `(:faucet-spend-dacs state)`.
+   - Filters out revoked, expired (`expiry-epoch < current-epoch`), exhausted (`remaining <= 0`
+     or `< required-ech`), and op-disallowed (`:allowed-ops` excluding `op`) vouchers.
+   - Stamps a per-RPC `:nonce` (`nonce` or `req-id`) so multi-chunk reads/writes never
+     collide on the server's epoch-scoped `[dac-id nonce]` nullifier ledger.
+   - Fails closed with counted `:diagnose` (`:storage-voucher-not-found` /
+     `:storage-voucher-ineligible`) when no eligible voucher is available."
+  ([state]
+   (select-storage-rpc-voucher state {}))
+  ([state {:keys [op explicit-voucher spend-dac-id current-epoch required-ech req-id nonce]}]
+   (let [eff-ep (if (integer? current-epoch)
+                  (long current-epoch)
+                  (when (and (map? state) (integer? (:epoch state)))
+                    (long (:epoch state))))
+         min-ech (long (max 1 (long (or required-ech 1))))
+         eff-nonce (let [n (or nonce req-id)]
+                     (when (and (some? n) (not (str/blank? (str n))))
+                       (str n)))
+         op-kw (when op (if (keyword? op) op (keyword (str op))))
+         eligible? (fn [dac]
+                     (when (and (map? dac) (= :spend-dac (:type dac)))
+                       (let [rem-bal (remaining-voucher-balance dac)
+                             exp (long (or (:expiry-epoch dac) 0))
+                             raw-ops (:allowed-ops dac)
+                             ops-set (when (seq raw-ops)
+                                       (set (map #(if (keyword? %) % (keyword (str %))) raw-ops)))
+                             op-ok? (or (nil? op-kw)
+                                        (nil? ops-set)
+                                        (contains? ops-set op-kw))
+                             not-expired? (or (nil? eff-ep) (<= eff-ep exp))]
+                         (and (not (:revoked? dac))
+                              not-expired?
+                              op-ok?
+                              (>= rem-bal min-ech)
+                              (string? (:signature dac))
+                              (not (str/blank? (:signature dac)))))))
+         stamp-nonce (fn [dac]
+                       (if eff-nonce
+                         (assoc dac :nonce eff-nonce)
+                         dac))]
+     (if (map? explicit-voucher)
+       (let [dac (unwrap-client-spend-dac-entry explicit-voucher)]
+         (if (eligible? dac)
+           {:ok? true
+            :voucher (stamp-nonce dac)
+            :dac-id (:dac-id dac)
+            :remaining-ech (remaining-voucher-balance dac)
+            :source :explicit}
+           {:ok? false
+            :voucher nil
+            :error :storage-voucher-ineligible
+            :diagnose {:effect :diagnose
+                       :type :diagnose
+                       :reason :storage-voucher-ineligible
+                       :op op-kw
+                       :dac-id (:dac-id dac)}}))
+       (let [candidates (->> (concat (vals (or (when (map? state) (:spend-dacs state)) {}))
+                                     (vals (or (when (map? state) (:faucet-spend-dacs state)) {})))
+                             (keep unwrap-client-spend-dac-entry)
+                             vec)
+             filtered (if (and (string? spend-dac-id) (not (str/blank? spend-dac-id)))
+                        (filterv #(= (str spend-dac-id) (str (:dac-id %))) candidates)
+                        candidates)
+             eligible (filterv eligible? filtered)]
+         (if (empty? eligible)
+           (let [reason (if (empty? filtered)
+                          :storage-voucher-not-found
+                          :storage-voucher-ineligible)]
+             {:ok? false
+              :voucher nil
+              :error reason
+              :diagnose {:effect :diagnose
+                         :type :diagnose
+                         :reason reason
+                         :op op-kw
+                         :requested-dac-id spend-dac-id
+                         :candidate-count (count filtered)}})
+           (let [chosen (first (sort-by (fn [d]
+                                          [(long (or (:expiry-epoch d) 0))
+                                           (- (remaining-voucher-balance d))
+                                           (str (:dac-id d))])
+                                        eligible))]
+             {:ok? true
+              :voucher (stamp-nonce chosen)
+              :dac-id (:dac-id chosen)
+              :remaining-ech (remaining-voucher-balance chosen)
+              :source :state})))))))
+
+(defn verify-storage-rpc-voucher-balance
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4 (Fail-Closed Server Verification):
+   Cryptographically validates an attached storage RPC `:spend-dac` voucher via
+   `valid-rpc-voucher?` (Ed25519 signature, trusted issuer anchor, non-revoked,
+   non-expired, op-allowed) before computing remaining balance against optional
+   `ledger-spent` / `voucher-ledger-state`.
+   NEVER trusts raw `:cap` on unverified/forged maps — fails closed to `:balance 0`."
+  ([voucher]
+   (verify-storage-rpc-voucher-balance voucher {}))
+  ([voucher {:keys [current-epoch trusted-dac-anchors revoked-dacs op ledger-spent voucher-ledger-state]}]
+   (if (nil? voucher)
+     {:ok? false :present? false :balance 0 :reason :missing-voucher}
+     (let [dac (normalize-spend-dac-voucher voucher)]
+       (if (and dac (valid-rpc-voucher? voucher {:current-epoch current-epoch
+                                                 :trusted-dac-anchors trusted-dac-anchors
+                                                 :revoked-dacs revoked-dacs
+                                                 :op op}))
+         (let [dac-id (str (:dac-id dac))
+               eff-ledger (long (max (long (or ledger-spent 0))
+                                     (long (get-in voucher-ledger-state [:spent dac-id] 0))))
+               bal (remaining-voucher-balance dac eff-ledger)]
+           {:ok? true
+            :present? true
+            :balance bal
+            :dac-id dac-id})
+         {:ok? false
+          :present? true
+          :balance 0
+          :reason :invalid-voucher
+          :dac-id (when (map? dac) (:dac-id dac))})))))
+
 (defn pointer-sender-authorized?
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A): Pure fail-closed check verifying that
    the cryptographically verified outer envelope `verified-sender` is authorized to
@@ -937,8 +1070,11 @@
    :seen-order []
    :diagnostics {:charged 0
                  :shadow-logged 0
+                 :shadow-covered 0
                  :idempotent-hits 0
                  :rejected-insufficient 0
+                 :voucher-auth-ok 0
+                 :voucher-auth-failed 0
                  :total-would-charge-ech 0
                  :total-charged-ech 0}})
 
@@ -1049,16 +1185,19 @@
          nn (fn [v] (long (max 0 (long (if (number? v) v 0)))))
          charged (nn (safe-map-get diag :charged))
          shadow-logged (nn (safe-map-get diag :shadow-logged))
+         shadow-covered (nn (safe-map-get diag :shadow-covered))
          idempotent-hits (nn (safe-map-get diag :idempotent-hits))
          rejected-unpaid (nn (safe-map-get diag :rejected-insufficient))
-         total-requests (+ charged shadow-logged idempotent-hits rejected-unpaid)
+         total-requests (+ charged shadow-logged shadow-covered idempotent-hits rejected-unpaid)
          dedupe-entries (long (if-let [sk (safe-map-get st :seen-keys)]
                                 (if (counted? sk) (count sk) 0)
                                 0))
-         voucher-ok (nn (safe-map-get vdiag :charged))
+         voucher-ok (+ (nn (safe-map-get vdiag :charged))
+                       (nn (safe-map-get diag :voucher-auth-ok)))
          voucher-failed (+ (nn (safe-map-get vdiag :invalid-voucher))
                            (nn (safe-map-get vdiag :replayed))
-                           (nn (safe-map-get vdiag :cap-exceeded)))
+                           (nn (safe-map-get vdiag :cap-exceeded))
+                           (nn (safe-map-get diag :voucher-auth-failed)))
          total-would-charge-ech (nn (safe-map-get diag :total-would-charge-ech))
          total-charged-ech (nn (safe-map-get diag :total-charged-ech))]
      {:mode (name mode)
@@ -1097,16 +1236,20 @@
             (update :seen-keys (fnil conj #{}) dedupe-key))))))
 
 (defn reduce-storage-rpc-metering
-  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom C + L3): Pure idempotent storage RPC metering reducer.
-   Returns `[new-state result]`.
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom C + L3 + PR4 Client Voucher Telemetry):
+   Pure idempotent storage RPC metering reducer. Returns `[new-state result]`.
    - Retries/duplicates keyed by `[op normalized-sender normalized-cid]` are charged once only.
    - When `(:commit? policy)` is explicitly `false`, evaluates admission/cost without consuming
      the dedupe slot or incrementing counters (so failed submits never burn idempotency keys).
-   - `:metering-mode :shadow` never rejects and emits `:storage-rpc-meter-shadow` diagnostic
-     with ZERO voucher/signature/secret fields.
+   - Tracks `:voucher-auth-ok` (verified Spend-DAC attached) and `:voucher-auth-failed`
+     (voucher attached but failed cryptographic/anchor/expiry check) in BOTH `:shadow` and `:enforce`.
+   - `:metering-mode :shadow` never rejects; only counts `:shadow-logged` (`would_charge_count`)
+     when the request is not already covered by a verified voucher with `balance >= cost`, and emits
+     `:storage-rpc-meter-shadow` diagnostic with ZERO voucher/signature/secret fields.
    - `:metering-mode :enforce` fails closed with `:storage-voucher-insufficient` when
      `(:voucher-balance event 0) < cost`."
-  [meter-state {:keys [op sender cid bytes-count subnet public-web-allowlisted? voucher-balance]} policy]
+  [meter-state {:keys [op sender cid bytes-count subnet public-web-allowlisted?
+                       voucher-balance voucher-present? voucher-verified?]} policy]
   (let [st (or meter-state (init-storage-metering-state))
         mode (or (:metering-mode policy) :shadow)
         commit? (if (contains? policy :commit?) (boolean (:commit? policy)) true)
@@ -1120,6 +1263,10 @@
                                              (assoc policy
                                                     :subnet subnet
                                                     :public-web-allowlisted? public-web-allowlisted?)))
+        bal (long (or voucher-balance 0))
+        v-ok? (true? voucher-verified?)
+        v-failed? (and (true? voucher-present?) (not v-ok?))
+        covered-by-voucher? (and v-ok? (>= bal raw-cost))
         max-entries (:max-dedupe-entries policy)]
     (cond
       idempotent-hit?
@@ -1133,47 +1280,56 @@
         :would-charge-ech 0}]
 
       (= mode :shadow)
-      (let [diag {:effect :diagnose
+      (let [would-charge (if covered-by-voucher? 0 raw-cost)
+            diag {:effect :diagnose
                   :type :diagnose
                   :reason :storage-rpc-meter-shadow
                   :op op
                   :sender-prefix (sender-prefix norm-sender)
                   :cid norm-cid
-                  :would-charge-ech raw-cost
+                  :would-charge-ech would-charge
+                  :voucher-verified? v-ok?
                   :idempotent-hit? false}
             st' (if commit?
-                  (-> (record-dedupe-key st dedupe-key max-entries)
-                      (update-in [:diagnostics :shadow-logged] (fnil inc 0))
-                      (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost))
+                  (cond-> (record-dedupe-key st dedupe-key max-entries)
+                    v-ok? (update-in [:diagnostics :voucher-auth-ok] (fnil inc 0))
+                    v-failed? (update-in [:diagnostics :voucher-auth-failed] (fnil inc 0))
+                    covered-by-voucher? (update-in [:diagnostics :shadow-covered] (fnil inc 0))
+                    (not covered-by-voucher?) (-> (update-in [:diagnostics :shadow-logged] (fnil inc 0))
+                                                  (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost)))
                   st)]
         [st' {:ok? true
               :mode :shadow
               :idempotent-hit? false
               :charged-ech 0
-              :would-charge-ech raw-cost
+              :would-charge-ech would-charge
+              :voucher-verified? v-ok?
               :diagnose diag}])
 
       :else
-      (let [bal (long (or voucher-balance 0))]
-        (if (< bal raw-cost)
-          [(update-in st [:diagnostics :rejected-insufficient] (fnil inc 0))
-           (fail-diagnose :storage-voucher-insufficient
-                          {:op op
-                           :sender-prefix (sender-prefix norm-sender)
-                           :cid norm-cid
-                           :required-ech raw-cost
-                           :balance-ech bal})]
-          [(if commit?
-             (-> (record-dedupe-key st dedupe-key max-entries)
-                 (update-in [:diagnostics :charged] (fnil inc 0))
-                 (update-in [:diagnostics :total-charged-ech] (fnil + 0) raw-cost)
-                 (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost))
-             st)
-           {:ok? true
-            :mode :enforce
-            :idempotent-hit? false
-            :charged-ech raw-cost
-            :would-charge-ech raw-cost}])))))
+      (if (or v-failed? (< bal raw-cost))
+        [(cond-> (update-in st [:diagnostics :rejected-insufficient] (fnil inc 0))
+           v-failed? (update-in [:diagnostics :voucher-auth-failed] (fnil inc 0)))
+         (fail-diagnose :storage-voucher-insufficient
+                        {:op op
+                         :sender-prefix (sender-prefix norm-sender)
+                         :cid norm-cid
+                         :required-ech raw-cost
+                         :balance-ech bal
+                         :voucher-failed? v-failed?})]
+        [(if commit?
+           (cond-> (-> (record-dedupe-key st dedupe-key max-entries)
+                       (update-in [:diagnostics :charged] (fnil inc 0))
+                       (update-in [:diagnostics :total-charged-ech] (fnil + 0) raw-cost)
+                       (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost))
+             v-ok? (update-in [:diagnostics :voucher-auth-ok] (fnil inc 0)))
+           st)
+         {:ok? true
+          :mode :enforce
+          :idempotent-hit? false
+          :charged-ech raw-cost
+          :would-charge-ech raw-cost
+          :voucher-verified? v-ok?}]))))
 
 ;; =============================================================================
 ;; 7. Unified Server-Side RPC Dispatcher (Identical Across `:wire` & `:http`)

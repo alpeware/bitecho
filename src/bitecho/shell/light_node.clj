@@ -465,7 +465,10 @@
                        (let [box (atom nil)]
                          (ln-shared/storage-rpc-get-blob!
                           state-atom
-                          {:cid cid :subnet (:subnet rpc-opts)}
+                          {:cid cid
+                           :subnet (:subnet rpc-opts)
+                           :voucher (:voucher rpc-opts)
+                           :spend-dac-id (:spend-dac-id rpc-opts)}
                           {:pubkey-hex rpc-pk
                            :privkey-bytes rpc-sk
                            :relay-url base
@@ -539,7 +542,10 @@
                            (let [box (atom nil)]
                              (ln-shared/storage-rpc-pointer-get!
                               state-atom
-                              {:subnet (or norm-sub config/default-network-uri) :path norm-path}
+                              {:subnet (or norm-sub config/default-network-uri)
+                               :path norm-path
+                               :voucher (:voucher rpc-opts)
+                               :spend-dac-id (:spend-dac-id rpc-opts)}
                               {:pubkey-hex rpc-pk
                                :privkey-bytes rpc-sk
                                :relay-url base
@@ -3249,12 +3255,15 @@
                            nil
                            {:blob (when needs-blob? blob)
                             :pointer ptr
-                            :subnet (or (:pointer/subnet ptr) (get resp "subnet_id"))}
+                            :subnet (or (:pointer/subnet ptr) (get resp "subnet_id"))
+                            :voucher (:voucher resp)
+                            :spend-dac-id (:spend-dac-id resp)}
                            {:pubkey-hex blob-pk
                             :privkey-bytes rpc-sk
                             :relay-url base-url
                             :relay-only? true
-                            :wire-available? false}
+                            :wire-available? false
+                            :state-snapshot (:storage-rpc-state-snapshot resp)}
                            {:send-http-rpc! jvm-http-rpc-sender!}
                            #(reset! box %))
                           @box))]
