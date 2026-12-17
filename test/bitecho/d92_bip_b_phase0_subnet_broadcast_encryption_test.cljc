@@ -13,8 +13,10 @@
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
             [bitecho.basalt.core :as basalt]
+            [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
@@ -196,10 +198,17 @@
 ;; =============================================================================
 
 (deftest test-t-enc-4-hybrid-kem-epoch-keyboxes-and-revocation-cutoff
-  (testing "T-ENC-4: Admitted members decapsulate epoch key via X25519+ML-KEM-768; revoked member cut off on E+1"
+  (testing "T-ENC-4: Admitted members decapsulate steward-authenticated epoch key via X25519+ML-KEM-768; unsigned/quorum-shortfall/revoked reject fail-closed"
     (let [alice (make-member-kem "t-enc-4-alice")
           bob (make-member-kem "t-enc-4-bob")
           stranger (make-member-kem "t-enc-4-stranger")
+          s1 (make-ed-id "t-enc-4-steward-1")
+          s2 (make-ed-id "t-enc-4-steward-2")
+          s3 (make-ed-id "t-enc-4-steward-3")
+          twin (make-ed-id "t-enc-4-advisory-twin")
+          trusted-stewards [(:pubkey-hex s1) (:pubkey-hex s2) (:pubkey-hex s3)]
+          stewards-quorum [{:signer-id (:pubkey-hex s1) :privkey (:privkey-bytes s1)}
+                           {:signer-id (:pubkey-hex s2) :privkey (:privkey-bytes s2)}]
           sub "chat/simon-nexus-axiom"
           mk-e1 (crypto/sha256 (utf8 "epoch-master-1"))
           mk-e2 (crypto/sha256 (utf8 "epoch-master-2"))
@@ -209,21 +218,45 @@
                :min-key-epoch 1
                :reason :scheduled
                :epoch-master-key mk-e1
+               :stewards stewards-quorum
                :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}
                          {:member-id (:member-id bob) :x25519-pub (:x25519-pub bob) :mlkem768-ek (:mlkem768-ek bob)}]})
-          ;; Revoke bob and rotate to key-epoch 2 (alice only)
+          b1-cid (sb/keybox-bundle-cid (:bundle b1))
+            ;; Revoke bob and rotate to key-epoch 2 (alice only), chained via prev-bundle-cid
           b2 (sb/seal-epoch-keybox-bundle
               {:subnet-id sub
                :key-epoch 2
                :min-key-epoch 2
                :reason :revocation
+               :prev-bundle-cid b1-cid
                :epoch-master-key mk-e2
+               :stewards stewards-quorum
                :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]})
-          open-a1 (sb/open-epoch-keybox-bundle (:bundle b1) alice)
-          open-b1 (sb/open-epoch-keybox-bundle (:bundle b1) bob)
-          open-s1 (sb/open-epoch-keybox-bundle (:bundle b1) stranger)
-          open-a2 (sb/open-epoch-keybox-bundle (:bundle b2) alice)
-          open-b2 (sb/open-epoch-keybox-bundle (:bundle b2) bob)]
+          verify-opts {:subnet-id sub :trusted-stewards trusted-stewards :threshold 2 :advisory-twin-pubkeys #{(:pubkey-hex twin)}}
+          open-a1 (sb/open-epoch-keybox-bundle (:bundle b1) alice verify-opts)
+          open-b1 (sb/open-epoch-keybox-bundle (:bundle b1) bob verify-opts)
+          open-s1 (sb/open-epoch-keybox-bundle (:bundle b1) stranger verify-opts)
+          open-a2 (sb/open-epoch-keybox-bundle (:bundle b2) alice (assoc verify-opts :expected-prev-cid b1-cid))
+          open-b2 (sb/open-epoch-keybox-bundle (:bundle b2) bob verify-opts)
+            ;; Negative controls (Axiom M1): unsigned, 1-of-2 shortfall, 64-vs-88 duplicate inflation, advisory twin, tampered boxes
+          open-no-opts (sb/open-epoch-keybox-bundle (:bundle b1) alice)
+          unsigned-b1 (dissoc (:bundle b1) :steward-signatures)
+          open-unsigned (sb/open-epoch-keybox-bundle unsigned-b1 alice verify-opts)
+          shortfall-b1 (:bundle (sb/sign-epoch-keybox-bundle unsigned-b1 [{:signer-id (:pubkey-hex s1) :privkey (:privkey-bytes s1)}]))
+          open-shortfall (sb/open-epoch-keybox-bundle shortfall-b1 alice verify-opts)
+          s1-spki88 (sb/normalize-steward-id (:pubkey-hex s1))
+          s1-raw64 (subs s1-spki88 24)
+          dup-sig (get-in (:bundle b1) [:steward-signatures s1-spki88])
+          dup-inflated (assoc unsigned-b1 :steward-signatures {s1-raw64 dup-sig
+                                                               s1-spki88 dup-sig})
+          open-dup-inflated (sb/open-epoch-keybox-bundle dup-inflated alice verify-opts)
+          twin-b1 (:bundle (sb/sign-epoch-keybox-bundle
+                            unsigned-b1
+                            [{:signer-id (:pubkey-hex s1) :privkey (:privkey-bytes s1)}
+                             {:signer-id (:pubkey-hex twin) :privkey (:privkey-bytes twin)}]))
+          open-twin (sb/open-epoch-keybox-bundle twin-b1 alice (assoc verify-opts :trusted-stewards (conj trusted-stewards (:pubkey-hex twin))))
+          tampered-b1 (assoc-in (:bundle b1) [:member-keyboxes "deadbeef"] {:wrapped-key-hex "00"})
+          open-tampered (sb/open-epoch-keybox-bundle tampered-b1 alice verify-opts)]
       (is (true? (:ok? b1)) (pr-str b1))
       (is (true? (:ok? b2)) (pr-str b2))
       (is (true? (:ok? open-a1)) (pr-str open-a1))
@@ -235,7 +268,19 @@
       (is (true? (:ok? open-a2)))
       (is (= (basalt/bytes->hex mk-e2) (basalt/bytes->hex (:epoch-master-key open-a2))))
       (is (false? (:ok? open-b2)) "Revoked member bob MUST NOT decapsulate key-epoch 2")
-      ;; Stale key-epoch 1 message rejected when min-key-epoch = 2
+      (is (false? (:ok? open-no-opts)))
+      (is (= :keybox-unauthenticated (:error open-no-opts)))
+      (is (false? (:ok? open-unsigned)))
+      (is (= :keybox-unauthenticated (:error open-unsigned)))
+      (is (false? (:ok? open-shortfall)))
+      (is (= :keybox-unauthenticated (:error open-shortfall)))
+      (is (false? (:ok? open-dup-inflated)))
+      (is (= :keybox-unauthenticated (:error open-dup-inflated)))
+      (is (false? (:ok? open-twin)))
+      (is (= :keybox-unauthenticated (:error open-twin)))
+      (is (false? (:ok? open-tampered)))
+      (is (= :keybox-unauthenticated (:error open-tampered)))
+        ;; Stale key-epoch 1 message rejected when min-key-epoch = 2
       (let [stale-msg (sb/seal-subnet-broadcast
                        {:subnet-id sub :key-epoch 1 :suite-id sb/mti-cipher-suite
                         :sender (:member-id alice) :privkey (get-in alice [:ed :privkey-bytes])
@@ -321,3 +366,269 @@
         (is (= :encrypted-broadcast-too-large (:error r-huge-ct)))
         (is (false? (:ok? r-bad-salt)))
         (is (= :invalid-msg-salt (:error r-bad-salt)))))))
+
+;; =============================================================================
+;; BIP B Phase 1a: PQC Outer :sig-alg (--require-pqc), Keyring Purge, `:kem-keys`
+;; =============================================================================
+
+(defn- make-mldsa65-id [seed]
+  (let [dsa-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (utf8 (str "mldsa-" seed))))
+        pid-res (principal/derive-principal-id :mldsa65 (:public-key dsa-kp))]
+    {:principal-id (:principal-id pid-res)
+     :signer-alg :mldsa65
+     :signer-pk (:public-key dsa-kp)
+     :signer-sk (:private-key dsa-kp)}))
+
+(deftest prop-phase1a-pqc-outer-sig-alg-and-anti-downgrade-test
+  (testing "Generative (Rule 1, Vector L1, T-ENC-2/T-ENC-3): :hybrid-ed25519-mldsa65 and :mldsa65 roundtrip under :require-pqc? true, while classical downgrade and PQC tampers fail closed BEFORE :key-resolver"
+    (let [ed-alice (make-ed-id "p1a-ed-alice")
+          dsa-alice (make-mldsa65-id "p1a-dsa-alice")
+          dsa-wrong (make-mldsa65-id "p1a-dsa-wrong")
+          res (tc/quick-check
+               12
+               (prop/for-all
+                [alg-mode (gen/elements [:hybrid-ed25519-mldsa65 :mldsa65])
+                 suite (gen/elements [sb/mti-cipher-suite sb/secondary-cipher-suite])
+                 key-ep (gen/choose 1 20)
+                 seq-n (gen/choose 1 200)]
+                (let [mk (crypto/sha256 (utf8 (str "p1a-mk-" key-ep)))
+                      seal-res (if (= alg-mode :hybrid-ed25519-mldsa65)
+                                 (sb/seal-subnet-broadcast
+                                  {:subnet-id "chat/simon-nexus-axiom"
+                                   :key-epoch key-ep
+                                   :suite-id suite
+                                   :sender (:pubkey-hex ed-alice)
+                                   :privkey (:privkey-bytes ed-alice)
+                                   :sig-alg :hybrid-ed25519-mldsa65
+                                   :mldsa65-pk (:signer-pk dsa-alice)
+                                   :mldsa65-sk (:signer-sk dsa-alice)
+                                   :require-pqc? true
+                                   :seq seq-n
+                                   :text (str "pqc-msg-" seq-n)
+                                   :epoch 77
+                                   :burn-amount 0
+                                   :epoch-master-key mk})
+                                 (sb/seal-subnet-broadcast
+                                  {:subnet-id "chat/simon-nexus-axiom"
+                                   :key-epoch key-ep
+                                   :suite-id suite
+                                   :sender (:principal-id dsa-alice)
+                                   :sig-alg :mldsa65
+                                   :mldsa65-pk (:signer-pk dsa-alice)
+                                   :mldsa65-sk (:signer-sk dsa-alice)
+                                   :require-pqc? true
+                                   :seq seq-n
+                                   :text (str "pqc-msg-" seq-n)
+                                   :epoch 77
+                                   :burn-amount 0
+                                   :epoch-master-key mk}))
+                      env (:envelope seal-res)
+                      resolver-called? (atom false)
+                      open-ok (sb/open-subnet-broadcast env {:require-pqc? true
+                                                             :pinned-mldsa65-pk (:signer-pk dsa-alice)
+                                                             :epoch-master-key mk})
+                      classical-env (:envelope (sb/seal-subnet-broadcast
+                                                {:subnet-id "chat/simon-nexus-axiom"
+                                                 :key-epoch key-ep
+                                                 :suite-id suite
+                                                 :sender (:pubkey-hex ed-alice)
+                                                 :privkey (:privkey-bytes ed-alice)
+                                                 :seq seq-n
+                                                 :text "downgrade-attempt"
+                                                 :epoch 77
+                                                 :burn-amount 0
+                                                 :epoch-master-key mk}))
+                      r-downgrade (sb/open-subnet-broadcast
+                                   classical-env
+                                   {:require-pqc? true
+                                    :key-resolver (fn [_ _] (reset! resolver-called? true) mk)})
+                      tampered-env (if (= alg-mode :hybrid-ed25519-mldsa65)
+                                     (assoc env :mldsa65-sig (flip-first-hex-byte (:mldsa65-sig env)))
+                                     (assoc-in env [:principal-proof :sig]
+                                               (flip-first-hex-byte (str/lower-case (basalt/bytes->hex (get-in env [:principal-proof :sig]))))))
+                      r-tampered (sb/open-subnet-broadcast
+                                  tampered-env
+                                  {:require-pqc? true
+                                   :key-resolver (fn [_ _] (reset! resolver-called? true) mk)})
+                      r-pin-mismatch (sb/open-subnet-broadcast
+                                      env
+                                      {:require-pqc? true
+                                       :pinned-mldsa65-pk (:signer-pk dsa-wrong)
+                                       :key-resolver (fn [_ _] (reset! resolver-called? true) mk)})]
+                  (and (true? (:ok? seal-res))
+                       (= alg-mode (:sig-alg env))
+                       (true? (:ok? open-ok))
+                       (= (str "pqc-msg-" seq-n) (get-in open-ok [:inner :text]))
+                       (false? (:ok? r-downgrade))
+                       (= :pqc-sig-required (:error r-downgrade))
+                       (false? (:ok? r-tampered))
+                       (= :broadcast-sig-invalid (:error r-tampered))
+                       (false? (:ok? r-pin-mismatch))
+                       (= :pqc-mldsa65-pk-mismatch (:error r-pin-mismatch))
+                       (false? @resolver-called?)))))]
+      (is (:pass? res) (pr-str res)))
+
+    (testing "Seal rejects classical :ed25519 when :require-pqc? true, and verifies :multisig-mldsa65 quorum"
+      (let [ed-alice (make-ed-id "p1a-seal-ed")
+            mk (crypto/sha256 (utf8 "p1a-ms-mk"))
+            r-seal-deny (sb/seal-subnet-broadcast
+                         {:subnet-id "bitecho.org/dev" :key-epoch 1 :sender (:pubkey-hex ed-alice)
+                          :privkey (:privkey-bytes ed-alice) :require-pqc? true :seq 1
+                          :text "nope" :epoch 10 :burn-amount 0 :epoch-master-key mk})
+            m1 (make-mldsa65-id "p1a-ms-1")
+            m2 (make-mldsa65-id "p1a-ms-2")
+            m3 (make-mldsa65-id "p1a-ms-3")
+            ms-desc (principal/build-mldsa65-multisig-descriptor 2 [(:signer-pk m1) (:signer-pk m2) (:signer-pk m3)])
+            ms-pid (:principal-id ms-desc)
+            pre-seal (sb/seal-subnet-broadcast
+                      {:subnet-id "bitecho.org/dev" :key-epoch 1 :suite-id sb/mti-cipher-suite
+                       :sender ms-pid :sig-alg :multisig-mldsa65
+                       :principal-signer {:principal-proof {:principal-id ms-pid
+                                                            :signer-alg :multisig-mldsa65
+                                                            :multisig-descriptor (:descriptor ms-desc)
+                                                            :member-proofs []}}
+                       :seq 1 :text "quorum-msg" :epoch 10 :burn-amount 0 :epoch-master-key mk})
+            canon-bytes (crypto/canonical-signing-bytes (sb/canonical-sig-tuple (:envelope pre-seal)))
+            p1 (:proof (principal/sign-principal-proof (assoc m1 :context :tx) canon-bytes))
+            p2 (:proof (principal/sign-principal-proof (assoc m2 :context :tx) canon-bytes))
+            signed-ms-env (assoc-in (:envelope pre-seal) [:principal-proof :member-proofs] [p1 p2])
+            short-ms-env (assoc-in (:envelope pre-seal) [:principal-proof :member-proofs] [p1])
+            open-ok (sb/open-subnet-broadcast signed-ms-env {:require-pqc? true :epoch-master-key mk})
+            open-short (sb/open-subnet-broadcast short-ms-env {:require-pqc? true :epoch-master-key mk})]
+        (is (false? (:ok? r-seal-deny)))
+        (is (= :pqc-sig-required (:error r-seal-deny)))
+        (is (true? (:ok? open-ok)) (pr-str open-ok))
+        (is (= "quorum-msg" (get-in open-ok [:inner :text])))
+        (is (false? (:ok? open-short)))
+        (is (= :broadcast-sig-invalid (:error open-short)))))))
+
+(deftest test-phase1a-pqc-steward-quorum-and-revocation-purge
+  (testing "Axiom M1 + Lumen seq 859 #4: ML-DSA-65 steward quorum, --require-pqc steward enforcement, and immediate grace-epoch purge on revocation"
+    (let [alice (make-member-kem "p1a-ring-alice")
+          s1 (make-mldsa65-id "p1a-steward-1")
+          s2 (make-mldsa65-id "p1a-steward-2")
+          s3 (make-mldsa65-id "p1a-steward-3")
+          ed-steward (make-ed-id "p1a-ed-steward")
+          sub "bitecho.org/team"
+          trusted [(:principal-id s1) (:principal-id s2) (:principal-id s3)]
+          pqc-signers [s1 s2]
+          mk1 (crypto/sha256 (utf8 "ring-mk-1"))
+          mk2 (crypto/sha256 (utf8 "ring-mk-2"))
+          mk3 (crypto/sha256 (utf8 "ring-mk-3"))
+          b1 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id sub :key-epoch 1 :min-key-epoch 1 :reason :scheduled
+                        :epoch-master-key mk1 :stewards pqc-signers
+                        :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]}))
+          b1-cid (sb/keybox-bundle-cid b1)
+          b2 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id sub :key-epoch 2 :min-key-epoch 1 :reason :scheduled
+                        :prev-bundle-cid b1-cid :epoch-master-key mk2 :stewards pqc-signers
+                        :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]}))
+          b2-cid (sb/keybox-bundle-cid b2)
+          b3 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id sub :key-epoch 3 :min-key-epoch 3 :reason :revocation
+                        :prev-bundle-cid b2-cid :epoch-master-key mk3 :stewards pqc-signers
+                        :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]}))
+          verify-opts {:subnet-id sub :trusted-stewards trusted :threshold 2 :require-pqc? true}
+          kr0 (sb/init-keybox-keyring-state {:grace-epochs 2})
+          r1 (sb/apply-verified-keybox-bundle kr0 b1 alice verify-opts)
+          r2 (sb/apply-verified-keybox-bundle (:state r1) b2 alice verify-opts)
+          r3 (sb/apply-verified-keybox-bundle (:state r2) b3 alice verify-opts)
+          kr3 (:state r3)
+          ;; Classical steward rejected under :require-pqc? true
+          ed-b1 (:bundle (sb/seal-epoch-keybox-bundle
+                          {:subnet-id sub :key-epoch 1 :min-key-epoch 1 :reason :scheduled
+                           :epoch-master-key mk1
+                           :stewards [{:signer-id (:pubkey-hex ed-steward) :privkey (:privkey-bytes ed-steward)}]
+                           :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]}))
+          r-ed-pqc (sb/verify-epoch-keybox-bundle ed-b1 {:subnet-id sub :trusted-stewards [(:pubkey-hex ed-steward)] :threshold 1 :require-pqc? true})
+          ;; Circle subnet rejects single :owner-pubkey without governance quorum
+          owner-b1 (:bundle (sb/seal-epoch-keybox-bundle
+                             {:subnet-id sub :key-epoch 1 :min-key-epoch 1 :reason :scheduled
+                              :stewards-mode :owner-key :epoch-master-key mk1
+                              :stewards [{:signer-id (:pubkey-hex ed-steward) :privkey (:privkey-bytes ed-steward)}]
+                              :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]}))
+          r-circle-owner (sb/verify-epoch-keybox-bundle owner-b1 {:subnet-id sub :owner-pubkey (:pubkey-hex ed-steward)})
+          ;; Non-private room permits single :owner-pubkey
+          room-b1 (:bundle (sb/seal-epoch-keybox-bundle
+                            {:subnet-id "room/direct-test" :key-epoch 1 :min-key-epoch 1 :reason :scheduled
+                             :stewards-mode :owner-key :epoch-master-key mk1
+                             :stewards [{:signer-id (:pubkey-hex ed-steward) :privkey (:privkey-bytes ed-steward)}]
+                             :members [{:member-id (:member-id alice) :x25519-pub (:x25519-pub alice) :mlkem768-ek (:mlkem768-ek alice)}]}))
+          r-room-owner (sb/verify-epoch-keybox-bundle room-b1 {:subnet-id "room/direct-test" :owner-pubkey (:pubkey-hex ed-steward)})]
+      (is (true? (:ok? r1)) (pr-str r1))
+      (is (true? (:ok? r2)) (pr-str r2))
+      (is (true? (:ok? (sb/resolve-decrypt-epoch-key (:state r2) sub 1))) "Grace epoch 1 retained during :scheduled rotation")
+      (is (true? (:ok? r3)) (pr-str r3))
+      (is (= 3 (:min-key-epoch r3)))
+      (is (= 2 (:purged-count r3)) "Revocation at E=3 MUST immediately purge both scheduled grace epochs 1 and 2")
+      (is (= 2 (get-in kr3 [:diagnostics :keybox-purged-on-revocation])))
+      (is (= :encrypted-broadcast-epoch-revoked (:error (sb/resolve-decrypt-epoch-key kr3 sub 1))))
+      (is (= :encrypted-broadcast-epoch-revoked (:error (sb/resolve-decrypt-epoch-key kr3 sub 2))))
+      (is (true? (:ok? (sb/resolve-decrypt-epoch-key kr3 sub 3))))
+      (is (false? (:ok? r-ed-pqc)))
+      (is (= :pqc-sig-required (:error r-ed-pqc)))
+      (is (false? (:ok? r-circle-owner)))
+      (is (= :keybox-unauthenticated (:error r-circle-owner)))
+      (is (true? (:ok? r-room-owner))))))
+
+(deftest test-phase1a-static-kem-keys-fetch-guard-and-subnet-policy-hook
+  (testing "BIP B §3 static :kem-keys SPKI/raw validation & monotonic :kem/seq (U11)"
+    (let [m (make-member-kem "p1a-kem-u11")
+          x-spki (:x25519-pub m)
+          x-raw (:bytes (sb/strip-x25519-pub-spki x-spki))
+          kem-spki (fressian/concat-bytes (fressian/hex->bytes "308204b2300b0609608648016503040402038204a100") (:mlkem768-ek m))
+          k1 (sb/validate-kem-keys {:kem/seq 1
+                                    :kem/alg sb/hybrid-kem-keys-alg
+                                    :x25519-pub (basalt/bytes->hex x-spki)
+                                    :mlkem768-ek (basalt/bytes->hex kem-spki)})
+          k2 (sb/validate-kem-keys-transition 1 {:kem/seq 2
+                                                 :kem/alg sb/hybrid-kem-keys-alg
+                                                 :x25519-pub x-raw
+                                                 :mlkem768-ek (:mlkem768-ek m)})
+          k-stale (sb/validate-kem-keys-transition 2 {:kem/seq 2
+                                                      :kem/alg sb/hybrid-kem-keys-alg
+                                                      :x25519-pub x-spki
+                                                      :mlkem768-ek (:mlkem768-ek m)})
+          k-bad-alg (sb/validate-kem-keys {:kem/seq 1 :kem/alg "classical-x25519"
+                                           :x25519-pub x-spki :mlkem768-ek (:mlkem768-ek m)})]
+      (is (true? (:ok? k1)) (pr-str k1))
+      (is (= 32 (fressian/count-bytes (get-in k1 [:kem-keys :x25519-pub-bytes]))))
+      (is (= 1184 (fressian/count-bytes (get-in k1 [:kem-keys :mlkem768-ek-bytes]))))
+      (is (true? (:ok? k2)) (pr-str k2))
+      (is (= 2 (get-in k2 [:kem-keys :kem/seq])))
+      (is (false? (:ok? k-stale)))
+      (is (= :stale-kem-seq (:error k-stale)))
+      (is (false? (:ok? k-bad-alg)))
+      (is (= :pqc-suite-required (:error k-bad-alg)))))
+
+  (testing "Lumen seq 859 #2 bounded future-epoch keybox fetch guard (T-ENC-2)"
+    (let [kr0 (sb/init-keybox-keyring-state {:max-tracked-fetches 4 :fetch-window-ms 60000 :max-fetches-per-epoch 2})
+          r-unverified (sb/admit-keybox-fetch kr0 "bitecho.org/dev" 99 false 1000)
+          a1 (sb/admit-keybox-fetch kr0 "bitecho.org/dev" 99 true 1000)
+          a2 (sb/admit-keybox-fetch (:state a1) "bitecho.org/dev" 99 true 2000)
+          a3 (sb/admit-keybox-fetch (:state a2) "bitecho.org/dev" 99 true 3000)
+          kr-lru (reduce (fn [st ep] (:state (sb/admit-keybox-fetch st "bitecho.org/dev" ep true (+ 5000 ep))))
+                         kr0 (range 1 12))]
+      (is (false? (:admitted? r-unverified)))
+      (is (= :broadcast-sig-invalid (:error r-unverified)))
+      (is (true? (:admitted? a1)))
+      (is (true? (:admitted? a2)))
+      (is (false? (:admitted? a3)))
+      (is (= :keybox-fetch-rate-limited (:error a3)))
+      (is (<= (count (:fetch-attempts kr-lru)) 4))
+      (is (<= (count (:fetch-order kr-lru)) 4))))
+
+  (testing "core/subnet/validate-subnet-policy validates optional :subnet/confidentiality fail-closed"
+    (let [bad-pol {:subnet/id "acme.org/secret"
+                   :subnet/gate {:gate/mode :permissioned :gate/admission :allowlist :gate/trust-anchors #{"a"}}
+                   :subnet/economy {:economy/mode :none}
+                   :subnet/replication {:replication/pointers :gossip-crdt :replication/blobs :eager-push}
+                   :subnet/confidentiality {:confidentiality/mode :public-cleartext}}
+          good-pol (assoc bad-pol :subnet/confidentiality {:confidentiality/mode :encrypted-members
+                                                           :confidentiality/cipher sb/mti-cipher-suite
+                                                           :confidentiality/min-key-epoch 1})
+          legacy-pol (dissoc bad-pol :subnet/confidentiality)]
+      (is (= :private-subnet-requires-encryption (:error (subnet/validate-subnet-policy bad-pol))))
+      (is (true? (:ok? (subnet/validate-subnet-policy good-pol))))
+      (is (true? (:ok? (subnet/validate-subnet-policy legacy-pol)))))))

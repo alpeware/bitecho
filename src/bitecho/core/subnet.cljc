@@ -19,6 +19,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.crypto.subnet-broadcast :as subnet-broadcast]
             [bitecho.fressian :as fressian]
             [bitecho.rendezvous.core :as rendezvous]
             [clojure.set :as set]
@@ -139,6 +140,19 @@
         {:ok? false
          :error :genesis-policy-cid-mismatch
          :effects [{:effect :diagnose :reason :genesis-policy-cid-mismatch :subnet sid}]}
+
+        (and (some? (:subnet/confidentiality policy))
+             (false? (:ok? (subnet-broadcast/validate-confidentiality-policy
+                            sid
+                            (:subnet/confidentiality policy)
+                            {:permissioned? (= gate-mode :permissioned)}))))
+        (let [c-res (subnet-broadcast/validate-confidentiality-policy
+                     sid
+                     (:subnet/confidentiality policy)
+                     {:permissioned? (= gate-mode :permissioned)})]
+          {:ok? false
+           :error (:error c-res)
+           :effects [(:diagnose c-res)]})
 
         :else
         {:ok? true :policy policy :effects []}))))
