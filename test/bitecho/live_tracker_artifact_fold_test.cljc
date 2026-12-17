@@ -345,3 +345,40 @@
                               "console.log('TRACKER_JS_BANNER_OK');")
                res (sh/sh "node" "-e" js-script)]
            (is (= 0 (:exit res)) (str "Node tracker.js banner checks failed: " (:err res) " " (:out res))))))))
+
+#?(:clj
+   (deftest tracker-fold-wave2b-read-auth-headers-verify-test
+     (testing "FOLLOWUP-TRACKER-FOLD-WAVE2B-READ-AUTH: build-read-auth-headers signs X-Bitecho-Read-Sig verified by core-infra/verify-http-read-auth for pointer and blob URLs"
+       (let [kp-mod (requiring-resolve 'bitecho.crypto.key-provider/make-memory-key-provider)
+             kp-pk (requiring-resolve 'bitecho.crypto.key-provider/public-key)
+             kp-sign (requiring-resolve 'bitecho.crypto.key-provider/sign)
+             seed (byte-array 32 (byte 7))
+             provider (kp-mod seed :encrypted-keystore-0600)
+             auth-id {:pubkey-hex (kp-pk provider) :signer #(kp-sign provider %)}
+             build-hdrs (requiring-resolve 'bitecho.shell.tracker-fold/build-read-auth-headers)
+             verify-auth (requiring-resolve 'bitecho.core.infra/verify-http-read-auth)
+             now-ms 1797533000000
+             ptr-url "https://ns1.bitecho.org/artifact/v1/pointer?subnet=bitecho.org%2Fdev&path=plans%2Ftracker%2Factors%2Fvector.edn"
+             blob-cid (apply str (repeat 64 "a"))
+             blob-url (str "https://ns1.bitecho.org/artifact/v1/blob/" blob-cid)
+             ptr-hdrs (build-hdrs auth-id "bitecho.org/dev" ptr-url now-ms)
+             blob-hdrs (build-hdrs auth-id "bitecho.org/dev" blob-url now-ms)
+             v-ptr (verify-auth {:pubkey (get ptr-hdrs "X-Bitecho-Pubkey")
+                                 :sig-hex (get ptr-hdrs "X-Bitecho-Read-Sig")
+                                 :ts-str (get ptr-hdrs "X-Bitecho-Read-Ts")
+                                 :nonce (get ptr-hdrs "X-Bitecho-Read-Nonce")
+                                 :method "GET"
+                                 :path "/artifact/v1/pointer"
+                                 :subnet "bitecho.org/dev"
+                                 :now-ms now-ms})
+             v-blob (verify-auth {:pubkey (get blob-hdrs "X-Bitecho-Pubkey")
+                                  :sig-hex (get blob-hdrs "X-Bitecho-Read-Sig")
+                                  :ts-str (get blob-hdrs "X-Bitecho-Read-Ts")
+                                  :nonce (get blob-hdrs "X-Bitecho-Read-Nonce")
+                                  :method "GET"
+                                  :path (str "/artifact/v1/blob/" blob-cid)
+                                  :subnet "bitecho.org/dev"
+                                  :now-ms now-ms})]
+         (is (true? (:ok? v-ptr)) (pr-str v-ptr))
+         (is (true? (:ok? v-blob)) (pr-str v-blob))
+         (is (nil? (build-hdrs nil "bitecho.org/dev" ptr-url now-ms)))))))

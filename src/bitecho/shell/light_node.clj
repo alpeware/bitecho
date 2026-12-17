@@ -3308,6 +3308,20 @@
                             {:ok? (<= 200 st 299)
                              :status st
                              :body (.body r)}))
+              post-bytes-req! (fn [subpath ^bytes payload-bytes content-type timeout-ms extra-hdrs]
+                                (let [bldr (-> (HttpRequest/newBuilder)
+                                               (.uri (URI/create (str base-url subpath)))
+                                               (.timeout (Duration/ofMillis (long timeout-ms)))
+                                               (.header "Content-Type" content-type))
+                                      _ (doseq [[k v] extra-hdrs] (.header bldr k v))
+                                      req (-> bldr
+                                              (.POST (HttpRequest$BodyPublishers/ofByteArray payload-bytes))
+                                              (.build))
+                                      r (.send client req (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))
+                                      st (.statusCode r)]
+                                  {:ok? (<= 200 st 299)
+                                   :status st
+                                   :body (.body r)}))
               needs-blob? (contains? #{"artifact-put" "put" "storage-put"} (str verb))
               blob (or (get resp "blob") (:blob resp))
               ptr (or (get resp "pointer") (:pointer resp))
@@ -3350,14 +3364,12 @@
                   blob-auth (when (and needs-blob? blob blob-signer blob-pk (:blob/cid blob))
                               (core-infra/sign-http-blob-auth blob-signer blob-pk (:blob/cid blob) (System/currentTimeMillis)))
                   blob-eval (if (and needs-blob? blob)
-                              (let [br (post-req! "/artifact/v1/blob"
-                                                  (json/write-str {"bytes_hex" (basalt/bytes->hex (:blob/bytes blob))
-                                                                   "cid" (:blob/cid blob)
-                                                                   "media_type" (or (:blob/media-type blob) "application/octet-stream")})
-                                                  "application/json"
-                                                  30000
-                                                  (merge (when (:blob/cid blob) {"X-Bitecho-Blob-Cid" (:blob/cid blob)})
-                                                         blob-auth))
+                              (let [br (post-bytes-req! "/artifact/v1/blob"
+                                                        ^bytes (:blob/bytes blob)
+                                                        (or (:blob/media-type blob) "application/octet-stream")
+                                                        30000
+                                                        (merge (when (:blob/cid blob) {"X-Bitecho-Blob-Cid" (:blob/cid blob)})
+                                                               blob-auth))
                                     parsed (parse-json-safe (:body br))]
                                 (if (map? parsed)
                                   (core-infra/evaluate-artifact-blob-upload-response

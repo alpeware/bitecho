@@ -10,7 +10,9 @@
    - When `--publish` is explicitly passed, publishes ONLY to canonical
      `tracker/canonical-snapshot-edn-path` (`plans/tracker.edn`) and
      `tracker/canonical-snapshot-md-path` (`plans/tracker.md`)."
-  (:require [bitecho.index.tracker :as tracker]
+  (:require [bitecho.core.infra :as core-infra]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.index.tracker :as tracker]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
@@ -25,13 +27,69 @@
         digest (.digest md bs)]
     (apply str (map #(format "%02x" (bit-and % 0xff)) digest))))
 
+(defonce ^:private read-auth-nonce-seq (atom 0))
+
+(defn build-read-auth-headers
+  "Purely builds signed BIP A Wave 2 (`U5`) `X-Bitecho-Read-Sig` headers for
+   `GET url-str` on `subnet` when `read-auth-identity` (`{:pubkey-hex :signer}`)
+   is provided; returns `nil` when `read-auth-identity` is nil."
+  ([read-auth-identity subnet url-str]
+   (build-read-auth-headers read-auth-identity subnet url-str (System/currentTimeMillis)))
+  ([read-auth-identity subnet url-str now-ms]
+   (when (and (map? read-auth-identity)
+              (string? (:pubkey-hex read-auth-identity))
+              (not (str/blank? (:pubkey-hex read-auth-identity)))
+              (fn? (:signer read-auth-identity)))
+     (let [path (.getPath (URL. (str url-str)))
+           nonce (str "tf-" now-ms "-" (swap! read-auth-nonce-seq inc))]
+       (core-infra/sign-http-read-auth
+        (:signer read-auth-identity)
+        (:pubkey-hex read-auth-identity)
+        {:method "GET"
+         :path path
+         :subnet (str subnet)
+         :timestamp-ms (long now-ms)
+         :nonce nonce})))))
+
+(defn- load-read-auth-identity-readonly!
+  "Opens an existing encrypted keystore under `state-dir` read-only (never mutating
+   or creating files) to obtain `{:pubkey-hex :signer}` for `X-Bitecho-Read-Sig`."
+  [state-dir passphrase-file]
+  (when (and (string? state-dir) (not (str/blank? state-dir)))
+    (let [candidates [(io/file state-dir "identity" "keystore.enc.edn")
+                      (io/file state-dir "keystore.enc.edn")]
+          ks-file (first (filter #(.exists ^java.io.File %) candidates))
+          pass (or (when (and (string? passphrase-file) (not (str/blank? passphrase-file)))
+                     (str/trim (slurp passphrase-file)))
+                   (some-> (System/getenv "BITECHO_KEYSTORE_PASSPHRASE") str/trim))]
+      (when (and ks-file (string? pass) (not (str/blank? pass)))
+        (let [ks-edn (edn/read-string (slurp ks-file))
+              opened (kp/open-keystore-edn ks-edn pass)]
+          (when-not (:ok? opened)
+            (throw (ex-info (str "Failed to open keystore for tracker-fold read-auth: " (:error opened))
+                            {:error (:error opened) :keystore (.getPath ^java.io.File ks-file)})))
+          (let [provider (kp/make-memory-key-provider (:seed-bytes opened) :encrypted-keystore-0600)]
+            {:pubkey-hex (kp/public-key provider)
+             :signer #(kp/sign provider %)}))))))
+
 (defn- http-get-bytes!
-  [url-str]
-  (let [conn (.openConnection (URL. url-str))]
-    (.setConnectTimeout conn 10000)
-    (.setReadTimeout conn 15000)
-    (with-open [in (.getInputStream conn)]
-      (.readAllBytes in))))
+  ([url-str]
+   (http-get-bytes! url-str nil))
+  ([url-str extra-headers]
+   (let [conn (.openConnection (URL. url-str))]
+     (.setConnectTimeout conn 10000)
+     (.setReadTimeout conn 15000)
+     (doseq [[k v] extra-headers]
+       (.setRequestProperty conn (str k) (str v)))
+     (with-open [in (.getInputStream conn)]
+       (.readAllBytes in)))))
+
+(defn- make-http-get-bytes-fn
+  [subnet read-auth-identity]
+  (if read-auth-identity
+    (fn [url-str]
+      (http-get-bytes! url-str (build-read-auth-headers read-auth-identity subnet url-str)))
+    http-get-bytes!))
 
 (defn fetch-prior-actor-cids
   "Fetches `:actor-log-cids` from the published canonical snapshot
@@ -56,7 +114,8 @@
          (when-not (and (string? cid) (= 64 (count cid)))
            (throw (ex-info "Missing or invalid pointer CID for canonical tracker snapshot"
                            {:path tracker/canonical-snapshot-edn-path :pointer-response ptr-edn})))
-         (let [bs (get-bytes-fn (str base "/artifact/v1/blob/" cid))
+         (let [bs (get-bytes-fn (str base "/artifact/v1/blob/" cid
+                                     "?subnet=" (URLEncoder/encode (str subnet) "UTF-8")))
                actual (sha256-hex bs)]
            (when (not= actual cid)
              (throw (ex-info (str "SHA-256 mismatch for canonical tracker snapshot: expected " cid ", got " actual)
@@ -102,7 +161,8 @@
          (when-not (and (string? cid) (= 64 (count cid)))
            (throw (ex-info (str "Missing or invalid pointer CID for actor " actor " at " path)
                            {:actor actor :path path :pointer-response ptr-edn})))
-         (let [blob-url (str base "/artifact/v1/blob/" cid)
+         (let [blob-url (str base "/artifact/v1/blob/" cid
+                             "?subnet=" (URLEncoder/encode (str subnet) "UTF-8"))
                bs (get-bytes-fn blob-url)
                actual (sha256-hex bs)]
            (when (not= actual cid)
@@ -133,6 +193,7 @@
           "--out-md" (recur more (assoc opts :out-md v))
           "--query" (recur more (assoc opts :query v))
           "--state-dir" (recur more (assoc opts :state-dir v))
+          "--keystore-passphrase-file" (recur more (assoc opts :keystore-passphrase-file v))
           "--bundle" (recur more (assoc opts :bundle v))
           "--burn" (recur more (assoc opts :burn (Long/parseLong v)))
           "--dry-run" (recur (rest xs) (assoc opts :dry-run? true :publish? false))
@@ -140,13 +201,15 @@
           (throw (ex-info (str "Unknown flag: " k) {:flag k})))))))
 
 (defn- publish-file!
-  [{:keys [bundle state-dir subnet relay-url burn]} canonical-path file-path]
+  [{:keys [bundle state-dir keystore-passphrase-file subnet relay-url burn]} canonical-path file-path]
   (let [cmd (cond-> ["node" bundle "ctl" "artifact-put"
                      "--state-dir" state-dir
                      "--subnet-id" subnet
                      "--path" canonical-path
                      "--file" file-path
                      "--burn" (str burn)]
+              (and (string? keystore-passphrase-file) (not (str/blank? keystore-passphrase-file)))
+              (into ["--keystore-passphrase-file" keystore-passphrase-file])
               (and (string? relay-url) (not (str/blank? relay-url)))
               (into ["--relay-url" relay-url]))
         res (apply sh/sh cmd)]
@@ -161,14 +224,17 @@
   [& args]
   (let [opts (parse-args args)
         now-ms (System/currentTimeMillis)
-        prior-cids (fetch-prior-actor-cids (:relay-url opts) (:subnet opts))
+        read-auth-id (load-read-auth-identity-readonly! (:state-dir opts) (:keystore-passphrase-file opts))
+        get-bytes-fn (make-http-get-bytes-fn (:subnet opts) read-auth-id)
+        prior-cids (fetch-prior-actor-cids (:relay-url opts) (:subnet opts) get-bytes-fn)
         fetched (mapv (fn [[actor path]]
                         (fetch-actor-log! (:relay-url opts)
                                           (:subnet opts)
                                           actor
                                           path
                                           {:prior-cids prior-cids
-                                           :now-ms now-ms}))
+                                           :now-ms now-ms
+                                           :get-bytes-fn get-bytes-fn}))
                       (sort-by key tracker/canonical-actor-paths))
         absent-actors (set (keep #(when (:optional-absent? %) (:actor %)) fetched))
         present (vec (remove :optional-absent? fetched))
