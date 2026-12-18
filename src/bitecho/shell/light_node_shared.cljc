@@ -1664,17 +1664,32 @@
   [opts io]
   (let [state-dir (:state-dir opts)
         emit! (:emit! io)
-        finish! (or (:finish! io) (fn [r _code] r))]
-    (if-not ((:control-exists? io) state-dir)
+        finish! (or (:finish! io) (fn [r _code] r))
+        subverb (:ctl-subverb opts)
+        subargs (:ctl-args opts)
+        explicit-cmd-map (:ctl-cmd-map opts)
+        flag-check (when (and (string? subverb) (not (map? explicit-cmd-map)))
+                     (cli/validate-ctl-flags subverb subargs))]
+    (cond
+      (and (map? flag-check) (false? (:ok? flag-check)))
+      (let [err {"ok" false
+                 "error" "unknown-cli-flag"
+                 "verb" (:verb flag-check)
+                 "unknown_flags" (:unknown-flags flag-check)
+                 "valid_flags" (:valid-flags flag-check)
+                 "hint" (:hint flag-check)}]
+        (emit! err)
+        (finish! err 1))
+
+      (not ((:control-exists? io) state-dir))
       (let [err {"ok" false "error" "daemon-not-running" "hint" "start daemon with 'serve' first"}]
         (emit! err)
         (finish! err 1))
+
+      :else
       (let [control-data ((:read-control-json io) state-dir)
             port (or (:control-port opts) (get control-data "port") (get control-data :port))
-            token (or (get control-data "token") (get control-data :token))
-            subverb (:ctl-subverb opts)
-            subargs (:ctl-args opts)
-            explicit-cmd-map (:ctl-cmd-map opts)]
+            token (or (get control-data "token") (get control-data :token))]
         (if-not (and port token (or subverb (map? explicit-cmd-map)))
           (let [err {"ok" false "error" "invalid-control-metadata-or-subverb"}]
             (emit! err)

@@ -2,7 +2,8 @@
   "Shared pure Sans-IO CLI parser and verb inventory for Bitecho light-node and browser shells.
    Provides canonical verb list, pure string tokenizer, and structured command parser conforming
    to Rules 1, 2, 5, and 6."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.schema :as schema]
+            [clojure.string :as str]))
 
 ;; =============================================================================
 ;; 1. Canonical Supported CLI Verbs Inventory (Rule 6)
@@ -296,6 +297,28 @@
    "--faucet-url" "--invite-code"
    "--passphrase-file" "--passphrase" "--kem-seq" "--rotate"
    "--keep-alive-eof" "--foreground" "--no-stdio"])
+
+(def ctl-allowed-flags-set
+  "Canonical set of all supported CLI flags for strict `ctl` flag validation (`BIP-048` Wave 1 Patch 2)."
+  (into (set known-command-flags)
+        ["--force" "--after" "--timeout" "--json" "--raw" "--quiet" "--verbose"
+         "--cleartext" "--key-epoch" "--stewards" "--threshold" "--members" "--bundle"
+         "--epoch" "--cap" "--max-amount" "--scopes" "--holder" "--holder-pubkey"
+         "--holder-privkey-hex" "--expiry-epoch" "--expires-epoch" "--ttl-epochs"
+         "--allowed-ops" "--nonce" "--burn-fee" "--data" "--data-hex" "--slot-id"
+         "--capability-id" "--capability-type" "--price-echo" "--burn-floor"
+         "--entity-uri" "--custody-bucket" "--puzzle-hash" "--deliverable-hash"
+         "--escrow-id" "--bounty-id" "--proposal-id" "--vote" "--reason" "--query"
+         "--target" "--home-node" "--auto-accept" "--allowlist" "--min-burn"
+         "--out-file" "--in-file" "--balance" "--op" "--local" "--all" "--limit"
+         "--since" "--after-seq" "--after-event-id" "--include-self" "--no-self"
+         "--wait" "--no-wait" "--format" "--pretty" "--strict" "--dry-run" "-h"]))
+
+(defn validate-ctl-flags
+  "Pure Sans-IO strict CLI flag validator for `ctl` subcommands (`BIP-048` Wave 1 Patch 2).
+   Delegates to `bitecho.schema/validate-cli-flags` with `ctl-allowed-flags-set`."
+  [verb tokens]
+  (schema/validate-cli-flags verb tokens ctl-allowed-flags-set))
 
 ;; =============================================================================
 ;; 2. Pure CLI Tokenizer & JSONL Command Splitter (Rule 2)

@@ -273,7 +273,7 @@
           (< (long ev-gen) cur-gen)
           (persist-diag pconn :stale-generation-ignored {:ev-gen (long ev-gen) :cur-gen cur-gen})
 
-          (or (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
+          (or (not (integer? ev-seq)) (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
           (persist-diag pconn :unmatched-persist-seq {:ev-seq ev-seq :expected-seq (:seq inflight)})
 
           :else
@@ -311,7 +311,7 @@
           (< (long ev-gen) cur-gen)
           (persist-diag pconn :stale-generation-ignored {:ev-gen (long ev-gen) :cur-gen cur-gen})
 
-          (or (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
+          (or (not (integer? ev-seq)) (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
           (persist-diag pconn :unmatched-persist-seq {:ev-seq ev-seq :expected-seq (:seq inflight)})
 
           :else

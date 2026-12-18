@@ -7,7 +7,9 @@
    - SC-4b pure persist reducer model-based test.check command sequences
    - SC-1 static CI zero-atom purity check on bitecho.schema and bitecho.kernel."
   (:require [bitecho.kernel :as kernel]
+            [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -230,3 +232,64 @@
            (is (not (re-find #"\(\s*atom\b|\(\s*swap!\b|\(\s*reset!\b" src)) (str path " must have 0 atoms"))
            (is (not (re-find #"System/currentTimeMillis|js/Date\.now|\.now\s+js/Date" src)) (str path " must have 0 wall-clock calls"))
            (is (not (re-find #"\(\s*rand\b|\(\s*rand-int\b|\(\s*rand-nth\b" src)) (str path " must have 0 unseeded rand calls")))))))
+
+(deftest w1-p2-persist-non-integer-seq-m1-test
+  (testing "Lumen M1 (Wave 1 Patch 2): non-integer :seq (nil, string, keyword, bool, map) on :persist/saved & :persist/failed returns counted :unmatched-persist-seq identically on JVM & CLJS (zero NPE/CCE)"
+    (let [res (tc/quick-check
+               30
+               (prop/for-all [bad-seq (gen/elements [nil "1" :one true false {} [] 1.5])
+                              ev-op (gen/elements [:persist/saved :persist/failed])]
+                             (let [p0 (kernel/init-persist-conn {:epoch 1})
+                                   [p1 _] (kernel/transition-persist p0 {:op :persist/request :durable {:epoch 2}})
+                                   [p2 fx] (kernel/transition-persist p1 {:op ev-op :generation (:gen p1) :seq bad-seq})]
+                               (and (= 1 (count fx))
+                                    (= :fx/diagnose (:fx/type (first fx)))
+                                    (= :unmatched-persist-seq (:code (first fx)))
+                                    (= 1 (get-in p2 [:diagnostics :causes :unmatched-persist-seq]))
+                                    (= (:in-flight p1) (:in-flight p2)))))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest w1-p2-strict-cli-flag-conformance-test
+  (testing "BIP-048 Wave 1 Patch 2 (SC-2): unknown CLI flags fail closed with :unknown-cli-flag and self-correcting :valid-flags hints across get/status/put/send/broadcast/wait, while valid flags and flag values pass"
+    (let [res (tc/quick-check
+               30
+               (prop/for-all [verb (gen/elements ["get" "status" "put" "send" "broadcast" "wait"])
+                              suffix (gen/fmap #(apply str %) (gen/vector gen/char-alpha 4 10))]
+                             (let [bad-flag (str "--unknown-test-" suffix)
+                                   bad-res (cli/validate-ctl-flags verb ["--state-dir" "/tmp/x" bad-flag "val"])
+                                   good-res (cli/validate-ctl-flags verb ["--state-dir" "/tmp/x" "--subnet" "bitecho.org/dev"])
+                                   msg-val-res (cli/validate-ctl-flags "broadcast" ["--subnet" "chat/simon-nexus-axiom" "--message" "--not-a-flag"])]
+                               (and (false? (:ok? bad-res))
+                                    (= :unknown-cli-flag (:error bad-res))
+                                    (= [bad-flag] (:unknown-flags bad-res))
+                                    (vector? (:valid-flags bad-res))
+                                    (seq (:valid-flags bad-res))
+                                    (= (:valid-flags bad-res) (vec (sort (:valid-flags bad-res))))
+                                    (true? (:ok? good-res))
+                                    (true? (:ok? msg-val-res)))))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest w1-p2-run-ctl-unknown-flag-fail-closed-test
+  (testing "BIP-048 Wave 1 Patch 2: ln-shared/run-ctl! rejects `ctl get --unknown-test-flag foo` fail-closed with exit code 1 and :valid-flags before touching control.json or HTTP"
+    (let [emitted (atom [])
+          exit-code (atom nil)
+          http-called? (atom false)]
+      (ln-shared/run-ctl!
+       {:state-dir "/tmp/nonexistent-ctl-dir"
+        :ctl-subverb "get"
+        :ctl-args ["--unknown-test-flag" "foo"]}
+       {:emit! (fn [p] (swap! emitted conj p))
+        :finish! (fn [_r code] (reset! exit-code code))
+        :control-exists? (fn [_] true)
+        :read-control-json (fn [_] {"port" 9999 "token" "tok"})
+        :build-cmd-map (fn [_ _] {"cmd" "get"})
+        :http-post-ctl! (fn [& _] (reset! http-called? true))})
+      (is (= 1 @exit-code))
+      (is (false? @http-called?))
+      (is (= 1 (count @emitted)))
+      (is (false? (get (first @emitted) "ok")))
+      (is (= "unknown-cli-flag" (get (first @emitted) "error")))
+      (is (= ["--unknown-test-flag"] (get (first @emitted) "unknown_flags")))
+      (is (seq (get (first @emitted) "valid_flags"))))))

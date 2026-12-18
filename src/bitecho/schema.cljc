@@ -290,3 +290,86 @@
            :invalid invalid
            :excess excess
            :valid-flags valid-flags})))))
+
+(def ^:private value-taking-cli-flags
+  "Flags whose immediately following token is a string/payload value rather than another CLI flag."
+  #{"--message" "--text" "--data" "--data-hex" "--payload-hex" "--reason" "--query"
+    "--path" "--file" "--out" "--out-file" "--in" "--in-file" "--cid" "--state-dir"
+    "--subnet" "--subnet-id" "--to" "--from" "--peer" "--callee" "--receiver" "--recipient"
+    "--session" "--session-id" "--cmd-file" "--events-out" "--bootstrap" "--relay-url"
+    "--relay-urls" "--proxy" "--nickname" "--name" "--domain" "--prefix" "--endpoint"
+    "--passphrase" "--passphrase-file" "--keystore-passphrase-file" "--invite-code"
+    "--faucet-url" "--slot" "--slot-id" "--authority" "--owner-pubkey" "--agent-pubkey"
+    "--anchor-pubkey" "--principal-id" "--sig-alg" "--dac-id" "--vault-id" "--holder"
+    "--holder-pubkey" "--holder-privkey-hex" "--bip-cid" "--entity-uri" "--custody-bucket"
+    "--puzzle-hash" "--capability-id" "--capability-type" "--until-event" "--mode"
+    "--transport" "--turn-server" "--turn-username" "--turn-password" "--turn-realm"})
+
+(def ^:private cli-verb->schema-op
+  {"get"         :storage/get
+   "storage-get" :storage/get
+   "put"         :storage/put
+   "storage-put" :storage/put
+   "send"        :broadcast/send
+   "broadcast"   :broadcast/send
+   "status"      :node/status
+   "wait"        :wait/events})
+
+(defn validate-cli-flags
+  "Pure Sans-IO strict CLI flag validator (`BIP-048` §3.1 / Wave 1 Patch 2).
+   Validates every `--<flag>` token in `tokens` against the union of `known-flags-set`
+   and `verb-registry`'s `:cli :flags` for `verb`. Respects `--` end-of-options sentinel
+   and skips value arguments of value-taking flags (e.g. `--message \"--not-a-flag\"`).
+   Returns `{:ok? true :verb norm-verb}` or fail-closed `{:ok? false :error :unknown-cli-flag ...}`
+   with self-correcting sorted `:valid-flags` hints."
+  [verb tokens known-flags-set]
+  (let [norm-verb (if (and (string? verb) (not (str/blank? verb)))
+                    (str/lower-case (str/trim verb))
+                    "")
+        op (get cli-verb->schema-op norm-verb)
+        spec-flags (when op (set (keys (get-in verb-registry [op :cli :flags]))))
+        allowed (into (set (or known-flags-set #{})) (or spec-flags #{}))
+        toks (vec (map str (or tokens [])))
+        n (count toks)
+        unknown (loop [i 0
+                       acc []]
+                  (if (>= i n)
+                    acc
+                    (let [t (nth toks i)]
+                      (cond
+                        (= t "--")
+                        acc
+
+                        (str/starts-with? t "--")
+                        (let [flag-name (first (str/split t #"=" 2))
+                              has-eq? (str/includes? t "=")
+                              acc' (if (contains? allowed flag-name)
+                                     acc
+                                     (conj acc flag-name))
+                              next-i (if (and (not has-eq?)
+                                              (contains? value-taking-cli-flags flag-name))
+                                       (+ i 2)
+                                       (inc i))]
+                          (recur next-i acc'))
+
+                        :else
+                        (recur (inc i) acc)))))
+        unknown-distinct (vec (distinct unknown))]
+    (if (empty? unknown-distinct)
+      {:ok? true :verb norm-verb}
+      (let [valid-hints (if (seq spec-flags)
+                          (vec (sort (into spec-flags ["--state-dir" "--control-port" "--subnet" "--subnet-id" "--help"])))
+                          (vec (sort allowed)))]
+        {:ok? false
+         :error :unknown-cli-flag
+         :verb norm-verb
+         :unknown-flags unknown-distinct
+         :valid-flags valid-hints
+         :hint (str "Unknown CLI flag(s) for '" norm-verb "': "
+                    (str/join ", " unknown-distinct)
+                    ". Valid flags: "
+                    (str/join ", " valid-hints))
+         :diagnose {:effect :diagnose
+                    :reason :unknown-cli-flag
+                    :verb norm-verb
+                    :unknown-flags unknown-distinct}}))))
