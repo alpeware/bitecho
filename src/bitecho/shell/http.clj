@@ -2047,7 +2047,10 @@
                                      :response/body (json/write-str (:response r))}))
                    (let [status (case (:error r)
                                   :payload-too-large 413
-                                  :invalid-signature 403
+                                  (:invalid-signature
+                                   :subnet-speak-denied
+                                   :cleartext-rejected-on-encrypted-subnet
+                                   :encrypted-broadcast-epoch-revoked) 403
                                   400)]
                      (send-response exchange
                                     {:response/status status
@@ -3830,7 +3833,11 @@
         https-port (int (get-in config [:http :https-port] 443))
         vthread-executor (Executors/newVirtualThreadPerTaskExecutor)
         forwarded-ips-atom (atom {})
-        relay-atom (or (:relay-atom config) (atom (relay/init-relay-state (get-in config [:http :relay]))))
+        relay-opts (let [base (or (get-in config [:http :relay]) {})
+                         merged-pols (merge-with merge (:subnet-policies config) (:subnet-policies base))]
+                     (cond-> base
+                       (seq merged-pols) (assoc :subnet-policies merged-pols)))
+        relay-atom (or (:relay-atom config) (atom (relay/init-relay-state relay-opts)))
         relay-waiters-atom (or (:relay-waiters-atom config) (atom {}))
         cas-retry-atom (atom (state-root/init-cas-retry-window))
         state-root-atom (atom

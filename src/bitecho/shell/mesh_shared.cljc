@@ -5,6 +5,7 @@
    (BIP-037 Wave 7)."
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [datachannel.api :as api]))
@@ -84,47 +85,56 @@
   [agent-conns frozen-evt exclude-sender {:keys [apply-event! require-established? subnet-policies current-epoch revoked-dac-ids]}]
   (when agent-conns
     (if-let [wire-bytes (core-mesh/ensure-fressian-wire-bytes frozen-evt)]
-      (let [msg-id (core-mesh/extract-gossip-msg-id wire-bytes)
-            subnet-id (core-mesh/extract-gossip-subnet-id wire-bytes)
-            acl-opts {:subnet-policies subnet-policies
-                      :current-epoch current-epoch
-                      :revoked-dac-ids revoked-dac-ids}]
-        (doseq [[pk conn] @agent-conns
-                :when (and (not= pk exclude-sender)
-                           (not (core-mesh/anon-conn-key? pk)))]
-          (let [adm (core-mesh/agent-conn-admitted-for-broadcast? pk conn subnet-id acl-opts)]
-            (if-not (:admitted? adm)
-              (when (= :subnet-read-denied (:reason adm))
-                (apply-event! agent-conns pk
-                              {:type :diagnose
-                               :reason :subnet-read-denied
-                               :subnet (:subnet adm)}))
-              (let [sent-ids (core-mesh/conn-sent-msg-ids conn)]
-                (when-not (and msg-id (contains? sent-ids msg-id))
-                  (when-let [cid (or (core-mesh/conn-channel-id conn) 0)]
-                    (if-let [on-msg (:on-message conn)]
-                      (try
-                        (on-msg wire-bytes)
-                        (mark-sent-msg! conn agent-conns pk msg-id apply-event!)
-                        (catch #?(:clj Exception :cljs :default) e
-                          (apply-event! agent-conns pk
-                                        {:type :send-failed :error (ex-msg-or e "send-failed")})
-                          nil))
-                      (when-let [node (:node conn)]
-                        (let [dc-st (when require-established?
-                                      (try (api/get-state node) (catch #?(:clj Exception :cljs :default) _ nil)))]
-                          (if (or (not require-established?) (= :established dc-st))
-                            (try
-                              (api/send! node wire-bytes cid)
-                              (mark-sent-msg! conn agent-conns pk msg-id apply-event!)
-                              (catch #?(:clj Exception :cljs :default) e
+      (let [conf-res (relay/check-gossip-wire-confidentiality subnet-policies wire-bytes)]
+        (if-not (:ok? conf-res)
+          (let [reason (or (:error conf-res) :cleartext-rejected-on-encrypted-subnet)
+                subnet-id (core-mesh/extract-gossip-subnet-id wire-bytes)]
+            (when (fn? apply-event!)
+              (apply-event! agent-conns (or exclude-sender :confidentiality-gate)
+                            {:type :diagnose
+                             :reason reason
+                             :subnet subnet-id})))
+          (let [msg-id (core-mesh/extract-gossip-msg-id wire-bytes)
+                subnet-id (core-mesh/extract-gossip-subnet-id wire-bytes)
+                acl-opts {:subnet-policies subnet-policies
+                          :current-epoch current-epoch
+                          :revoked-dac-ids revoked-dac-ids}]
+            (doseq [[pk conn] @agent-conns
+                    :when (and (not= pk exclude-sender)
+                               (not (core-mesh/anon-conn-key? pk)))]
+              (let [adm (core-mesh/agent-conn-admitted-for-broadcast? pk conn subnet-id acl-opts)]
+                (if-not (:admitted? adm)
+                  (when (= :subnet-read-denied (:reason adm))
+                    (apply-event! agent-conns pk
+                                  {:type :diagnose
+                                   :reason :subnet-read-denied
+                                   :subnet (:subnet adm)}))
+                  (let [sent-ids (core-mesh/conn-sent-msg-ids conn)]
+                    (when-not (and msg-id (contains? sent-ids msg-id))
+                      (when-let [cid (or (core-mesh/conn-channel-id conn) 0)]
+                        (if-let [on-msg (:on-message conn)]
+                          (try
+                            (on-msg wire-bytes)
+                            (mark-sent-msg! conn agent-conns pk msg-id apply-event!)
+                            (catch #?(:clj Exception :cljs :default) e
+                              (apply-event! agent-conns pk
+                                            {:type :send-failed :error (ex-msg-or e "send-failed")})
+                              nil))
+                          (when-let [node (:node conn)]
+                            (let [dc-st (when require-established?
+                                          (try (api/get-state node) (catch #?(:clj Exception :cljs :default) _ nil)))]
+                              (if (or (not require-established?) (= :established dc-st))
+                                (try
+                                  (api/send! node wire-bytes cid)
+                                  (mark-sent-msg! conn agent-conns pk msg-id apply-event!)
+                                  (catch #?(:clj Exception :cljs :default) e
+                                    (apply-event! agent-conns pk
+                                                  {:type :send-failed :error (ex-msg-or e "send-failed")})
+                                    nil))
                                 (apply-event! agent-conns pk
-                                              {:type :send-failed :error (ex-msg-or e "send-failed")})
-                                nil))
-                            (apply-event! agent-conns pk
-                                          {:type :send-failed
-                                           :reason :agent-gossip-send-not-established
-                                           :error (str "not-established:" (or dc-st "nil"))}))))))))))))
+                                              {:type :send-failed
+                                               :reason :agent-gossip-send-not-established
+                                               :error (str "not-established:" (or dc-st "nil"))}))))))))))))))
       (doseq [[pk _] @agent-conns
               :when (not= pk exclude-sender)]
         (apply-event! agent-conns pk
@@ -144,7 +154,9 @@
       (doseq [[mid message] sorted-msgs]
         (let [conn (when agent-conns (get @agent-conns conn-key))
               subnet-id (core-mesh/extract-gossip-subnet-id message)
-              adm (core-mesh/agent-conn-admitted-for-broadcast? conn-key conn subnet-id acl-opts)]
+              conf-res (relay/check-gossip-wire-confidentiality subnet-policies message)
+              adm (when (:ok? conf-res)
+                    (core-mesh/agent-conn-admitted-for-broadcast? conn-key conn subnet-id acl-opts))]
           (when (:admitted? adm)
             (when-let [node (:node conn)]
               (let [sent-ids (core-mesh/conn-sent-msg-ids conn)]

@@ -358,11 +358,36 @@
       ;; Fail closed on any unrecognized speak-policy
       {:admitted? false :policy mode :reason :subnet-speak-denied})))
 
+(defn resolve-effective-broadcast-subnet-id
+  "Resolves the effective non-wildcard (`not= \"*\"`) subnet-id across inner broadcast
+   payload and outer gossip envelope so an inner `:subnet-id \"*\"` can never bypass
+   `speak-admission` or `check-subnet-confidentiality-admission` (`Lumen H2b`)."
+  [inner-msg decoded]
+  (let [valid-sub (fn [s]
+                    (when (and (some? s)
+                               (let [trimmed (str/trim (str s))]
+                                 (and (not (str/blank? trimmed))
+                                      (not= "*" trimmed))))
+                      (str/trim (str s))))]
+    (or (when (map? inner-msg)
+          (or (valid-sub (:subnet-id inner-msg))
+              (valid-sub (get inner-msg "subnet_id"))
+              (valid-sub (get inner-msg "subnet-id"))))
+        (when (map? decoded)
+          (or (valid-sub (get-in decoded [:event :message :subnet-id]))
+              (valid-sub (get-in decoded [:event :message "subnet_id"]))
+              (valid-sub (get-in decoded [:message :subnet-id]))
+              (valid-sub (get-in decoded [:message "subnet_id"]))
+              (valid-sub (get-in decoded [:event :subnet-id]))
+              (valid-sub (:subnet-id decoded))
+              (valid-sub (get decoded "subnet_id")))))))
+
 (defn check-subnet-confidentiality-admission
   "Pure Sans-IO BIP B Flip #3 server-side broadcast confidentiality gate (`T-ENC-3`, `T-ENC-4`).
    Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id` and
    delegates to `sb/check-broadcast-confidentiality`:
-   - Rejects cleartext `:p2p-broadcast` / `:broadcast` when `:confidentiality/mode :encrypted-members`
+   - Rejects cleartext `:p2p-broadcast` / `:broadcast` (normalizing both `:type` and `:bitecho/type`
+     to `:p2p-broadcast` per `Lumen H2a`) when `:confidentiality/mode :encrypted-members`
      and `:confidentiality/reject-cleartext? true` -> `:cleartext-rejected-on-encrypted-subnet`.
    - Rejects `:p2p-encrypted-broadcast` with `key-epoch < min-key-epoch` -> `:encrypted-broadcast-epoch-revoked`."
   [state subnet-id inner-type inner-msg]
@@ -372,11 +397,53 @@
         policy (when norm-sub
                  (or (get policies subnet-id)
                      (get policies norm-sub)))
+        norm-type (when inner-type
+                    (if (= inner-type :broadcast) :p2p-broadcast inner-type))
         env (cond-> (if (map? inner-msg) inner-msg {})
-              inner-type (assoc :type (if (= inner-type :broadcast) :p2p-broadcast inner-type)))]
+              norm-type (assoc :type norm-type :bitecho/type norm-type))]
     (if (map? policy)
       (sb/check-broadcast-confidentiality policy env)
       {:ok? true})))
+
+(defn check-gossip-wire-confidentiality
+  "Pure Sans-IO BIP B Flip #3 gate for direct WebRTC DataChannel gossip wire bytes or
+   cached gossip message maps (`Lumen H1`). Decodes `:receive-gossip` outer envelopes
+   and inner broadcast payloads, resolves the effective non-wildcard subnet-id, and
+   delegates to `check-subnet-confidentiality-admission`."
+  [subnet-policies wire-bytes-or-msg]
+  (if-not (and (map? subnet-policies) (seq subnet-policies))
+    {:ok? true}
+    (let [decoded (cond
+                    (map? wire-bytes-or-msg) wire-bytes-or-msg
+                    (bytes? wire-bytes-or-msg)
+                    (try (fressian/decode-wire wire-bytes-or-msg)
+                         (catch #?(:clj Exception :cljs :default) _ nil))
+                    :else nil)
+          raw-inner (when (map? decoded)
+                      (or (get-in decoded [:event :message :payload])
+                          (get-in decoded [:message :payload])
+                          (:payload decoded)))
+          inner-msg (cond
+                      (bytes? raw-inner)
+                      (let [m (try (fressian/decode-wire raw-inner)
+                                   (catch #?(:clj Exception :cljs :default) _ nil))]
+                        (when (map? m) m))
+                      (map? raw-inner) raw-inner
+                      :else nil)
+          raw-type (or (:bitecho/type inner-msg)
+                       (:type inner-msg)
+                       (:bitecho/type decoded)
+                       (get-in decoded [:event :type])
+                       (:type decoded))
+          inner-type (when raw-type (keyword raw-type))
+          broadcast-frame? (contains? #{:p2p-broadcast :p2p-encrypted-broadcast :broadcast} inner-type)]
+      (if-not broadcast-frame?
+        {:ok? true}
+        (let [eff-sub (resolve-effective-broadcast-subnet-id inner-msg decoded)]
+          (check-subnet-confidentiality-admission {:subnet-policies subnet-policies}
+                                                  eff-sub
+                                                  inner-type
+                                                  inner-msg))))))
 
 (defn check-subnet-read-admission
   "Pure Sans-IO BIP A Wave 2 (U2/U3/U5) server-side `:read-policy` admission check for
@@ -984,10 +1051,7 @@
                                             (:bitecho/type decoded)
                                             (get-in decoded [:event :type])
                                             (:type decoded)))
-                    inner-subnet (or (:subnet-id inner-msg)
-                                     (get inner-msg "subnet_id")
-                                     (get inner-msg "subnet-id")
-                                     (:subnet-id decoded))
+                    inner-subnet (resolve-effective-broadcast-subnet-id inner-msg decoded)
                     p2p-relay-eligible? (contains? #{:sealed-message :session-ack :p2p-hub-relay
                                                      :p2p-offer :p2p-answer :p2p-link-bind :p2p-ping :p2p-pong}
                                                    inner-type)

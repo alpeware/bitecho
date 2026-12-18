@@ -241,6 +241,9 @@
 
 (declare apply-mesh-conn-event! apply-shell-event! fetch-validator-chain-state-snapshots! forward-gossip-to-agents! start-validator-mesh-node! step-validator-event!)
 
+(defonce ^:private active-subnet-policies-atom
+  (atom {}))
+
 (defn- sample-v8-max-old-space-mb
   "BIP-027 S5: Returns effective V8 heap_size_limit in MiB from `v8.getHeapStatistics()`."
   []
@@ -3188,7 +3191,10 @@
                                     (:payload-too-large :lobby-payload-too-large) 413
                                     :insufficient-balance-at-relay 402
                                     :unsolicited-p2p-rate-limited 429
-                                    (:invalid-signature :subnet-speak-denied) 403
+                                    (:invalid-signature
+                                     :subnet-speak-denied
+                                     :cleartext-rejected-on-encrypted-subnet
+                                     :encrypted-broadcast-epoch-revoked) 403
                                     400)]
                        (send-json! res status (:response r))))))))))))
 
@@ -5664,13 +5670,15 @@
   (mesh-shared/forward-gossip-to-agents!
    agent-conns frozen-evt exclude-sender
    {:apply-event! apply-mesh-conn-event!
-    :require-established? true}))
+    :require-established? true
+    :subnet-policies @active-subnet-policies-atom}))
 
 (defn- replay-cached-gossip-to-agent!
   [state-atom agent-conns conn-key]
   (mesh-shared/replay-cached-gossip-to-agent!
    (when state-atom @state-atom) agent-conns conn-key
-   {:apply-event! apply-mesh-conn-event!}))
+   {:apply-event! apply-mesh-conn-event!
+    :subnet-policies @active-subnet-policies-atom}))
 
 (defn- send-net-out-cmd!
   [ctx cmd]
@@ -6136,10 +6144,22 @@
                                           (try (api/close! agent-node) (catch :default _ nil))))
 
                                       :else
-                                      (do
-                                        (step-validator-event! ctx unwrapped true)
-                                        (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
-                                          (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped)))
+                                      (let [conf-ok? (if (= (:type unwrapped) :receive-gossip)
+                                                       (let [cr (relay/check-gossip-wire-confidentiality
+                                                                 @active-subnet-policies-atom
+                                                                 (:payload evt))]
+                                                         (when-not (:ok? cr)
+                                                           (log-diagnostic!
+                                                            (merge {:effect :diagnose
+                                                                    :reason (or (:error cr) :cleartext-rejected-on-encrypted-subnet)
+                                                                    :transport :datachannel}
+                                                                   (when (map? (:diagnose cr)) (:diagnose cr)))))
+                                                         (boolean (:ok? cr)))
+                                                       true)]
+                                        (when conf-ok?
+                                          (step-validator-event! ctx unwrapped true)
+                                          (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
+                                            (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped))))
                                         (when (and (not= (:type unwrapped) :receive-gossip)
                                                    (:recipient unwrapped)
                                                    agent-conns)
@@ -7809,7 +7829,9 @@
                     (apply-shell-event! rt-shell-atom {:type :diagnose :reason :tls-init-failed :detail (.-message e)}))))
             _ (apply-shell-event! rt-shell-atom {:type :started :generation rt-gen :resources {:state-dir state-dir}})
             relay-opts (let [base (or (get-in config [:http :relay]) {})
-                             merged-pols (merge (:subnet-policies config) (:subnet-policies base))]
+                             merged-pols (merge-with merge (:subnet-policies config) (:subnet-policies base))]
+                         (when (seq merged-pols)
+                           (reset! active-subnet-policies-atom merged-pols))
                          (cond-> base
                            (seq merged-pols) (assoc :subnet-policies merged-pols)))
             relay-atom (atom (relay/init-relay-state relay-opts))

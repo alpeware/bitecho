@@ -29,6 +29,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.browser :as browser]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.shell.mesh-shared :as mesh-shared]
             [bitecho.status.core :as status-core]
             [clojure.string :as str]
             [clojure.test.check :as tc]
@@ -1612,5 +1613,90 @@
 
   #?(:clj
      (testing "full_node_main.cljs merges top-level :subnet-policies into relay-atom init"
-       (let [fnm (slurp "src/bitecho/full_node_main.cljs")]
-         (is (str/includes? fnm "merge (:subnet-policies config)"))))))
+       (let [fnm (slurp "src/bitecho/full_node_main.cljs")
+             http-clj (slurp "src/bitecho/shell/http.clj")]
+         (is (str/includes? fnm "merge-with merge (:subnet-policies config)"))
+         (is (str/includes? http-clj "merge-with merge (:subnet-policies config)"))
+         (is (str/includes? fnm ":cleartext-rejected-on-encrypted-subnet"))
+         (is (str/includes? http-clj ":cleartext-rejected-on-encrypted-subnet")))))
+
+  (testing "Lumen H2a/H2b regression: :bitecho/type :broadcast and inner :subnet-id \"*\" cannot bypass Flip #3 confidentiality or speak-policy"
+    (let [member-kp (crypto/generate-keypair)
+          member-pub (basalt/bytes->hex (:public-key member-kp))
+          member-priv (:private-key member-kp)
+          stranger-kp (crypto/generate-keypair)
+          stranger-pub (basalt/bytes->hex (:public-key stranger-kp))
+          stranger-priv (:private-key stranger-kp)
+          sub "chat/simon-nexus-axiom"
+          rst (relay/init-relay-state
+               {:subnet-policies {sub {:speak-policy :allowlist
+                                       :allowlist #{member-pub}
+                                       :confidentiality/mode :encrypted-members
+                                       :confidentiality/reject-cleartext? true
+                                       :confidentiality/min-key-epoch 2}}
+                :zero-burn-subnets #{sub}})
+          ;; H2a: {:bitecho/type :broadcast :subnet-id sub} must be rejected!
+          h2a-inner {:bitecho/type :broadcast :subnet-id sub :sender member-pub :seq 1 :text "h2a-clear" :epoch 302900}
+          h2a-env (light-core/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2a-inner) 0 sub)
+          r-h2a (relay/submit-envelope rst {:envelope h2a-env :now-ms 100000})
+          ;; H2b: stranger with inner {:type :p2p-broadcast :subnet-id "*"} inside outer sub must be rejected!
+          h2b-stranger-inner {:type :p2p-broadcast :subnet-id "*" :sender stranger-pub :seq 1 :text "h2b-stranger" :epoch 302900}
+          h2b-stranger-env (light-core/build-gossip-envelope stranger-pub stranger-priv (fressian/encode-canonical h2b-stranger-inner) 100 sub)
+          r-h2b-stranger (relay/submit-envelope rst {:envelope h2b-stranger-env :now-ms 100100})
+          ;; H2b: member with inner {:type :p2p-broadcast :subnet-id "*"} inside outer sub must ALSO be rejected!
+          h2b-member-inner {:type :p2p-broadcast :subnet-id "*" :sender member-pub :seq 2 :text "h2b-member-clear" :epoch 302900}
+          h2b-member-env (light-core/build-gossip-envelope member-pub member-priv (fressian/encode-canonical h2b-member-inner) 0 sub)
+          r-h2b-member (relay/submit-envelope rst {:envelope h2b-member-env :now-ms 100200})]
+      (is (false? (:ok? r-h2a)))
+      (is (= :cleartext-rejected-on-encrypted-subnet (:error r-h2a)))
+      (is (false? (:ok? r-h2b-stranger)))
+      (is (= :subnet-speak-denied (:error r-h2b-stranger)))
+      (is (false? (:ok? r-h2b-member)))
+      (is (= :cleartext-rejected-on-encrypted-subnet (:error r-h2b-member)))))
+
+  (testing "Lumen H1 regression: mesh-shared/forward-gossip-to-agents! blocks cleartext and revoked-epoch broadcasts to direct DC peers"
+    (let [sender-kp (crypto/generate-keypair)
+          sender-pub (basalt/bytes->hex (:public-key sender-kp))
+          sender-priv (:private-key sender-kp)
+          peer-kp (crypto/generate-keypair)
+          peer-pub (basalt/bytes->hex (:public-key peer-kp))
+          sub "chat/simon-nexus-axiom"
+          pols {sub {:speak-policy :allowlist
+                     :read-policy :allowlist
+                     :allowlist #{sender-pub peer-pub}
+                     :confidentiality/mode :encrypted-members
+                     :confidentiality/reject-cleartext? true
+                     :confidentiality/min-key-epoch 2}}
+          delivered (atom [])
+          diags (atom [])
+          agent-conns (atom {peer-pub {:channel-id 0
+                                       :subscribed-subnets #{sub}
+                                       :sent-msg-ids (atom #{})
+                                       :on-message (fn [wb] (swap! delivered conj wb))}})
+          apply-ev! (fn [_conns _pk ev] (swap! diags conj ev))
+          ;; Cleartext DC broadcast -> must NOT be delivered
+          clear-inner {:type :p2p-broadcast :subnet-id sub :sender sender-pub :seq 1 :text "dc-clear" :epoch 302900}
+          clear-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical clear-inner) 0 sub)
+          ;; Revoked epoch-1 encrypted DC broadcast -> must NOT be delivered
+          emk1 (crypto/sha256 (fressian/utf8->bytes "dc-emk-1"))
+          old-inner (:envelope (sb/seal-subnet-broadcast
+                                {:subnet-id sub :sender sender-pub :privkey sender-priv
+                                 :suite-id sb/mti-cipher-suite :epoch 302900
+                                 :key-epoch 1 :seq 2 :text "dc-old"
+                                 :burn-amount 0 :epoch-master-key emk1 :timestamp-ms 100100}))
+          old-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical old-inner) 0 sub)
+          ;; Valid epoch-2 encrypted DC broadcast -> MUST be delivered
+          emk2 (crypto/sha256 (fressian/utf8->bytes "dc-emk-2"))
+          ok-inner (:envelope (sb/seal-subnet-broadcast
+                               {:subnet-id sub :sender sender-pub :privkey sender-priv
+                                :suite-id sb/mti-cipher-suite :epoch 302900
+                                :key-epoch 2 :seq 3 :text "dc-ok"
+                                :burn-amount 0 :epoch-master-key emk2 :timestamp-ms 100200}))
+          ok-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)]
+      (mesh-shared/forward-gossip-to-agents! agent-conns clear-env sender-pub {:apply-event! apply-ev! :subnet-policies pols})
+      (mesh-shared/forward-gossip-to-agents! agent-conns old-env sender-pub {:apply-event! apply-ev! :subnet-policies pols})
+      (is (= 0 (count @delivered)))
+      (is (some #(= :cleartext-rejected-on-encrypted-subnet (:reason %)) @diags))
+      (is (some #(= :encrypted-broadcast-epoch-revoked (:reason %)) @diags))
+      (mesh-shared/forward-gossip-to-agents! agent-conns ok-env sender-pub {:apply-event! apply-ev! :subnet-policies pols})
+      (is (= 1 (count @delivered))))))
