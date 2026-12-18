@@ -1203,54 +1203,68 @@
 
 (defn run-one-shot!
   "Executes a single CPS-capable one-shot light-node command across `node_main.cljs`
-   and `shell/light_node.clj`, delegating command execution to `execute-hydrated-command-async!`."
+   and `shell/light_node.clj`, delegating command execution to `execute-hydrated-command-async!`.
+   Validates `:cli-args` fail-closed (`BIP-048` Wave 2 CLI conformance) before delegation or I/O."
   [opts io]
   (let [state-dir (:state-dir opts)
         raw-cmd-map (:cmd-map opts)
         emit! (:emit! io)
-        finish-exit! (or (:finish-exit! io) (fn [resp _code] resp))]
-    ((:try-delegate! io)
-     state-dir raw-cmd-map opts
-     (fn [delegated]
-       (if delegated
-         (do
-           (emit! delegated)
-           (finish-exit! delegated (response->exit-code delegated)))
-         (let [state-file ((:state-file-path io) state-dir)
-               identity ((:load-identity! io) state-dir opts)]
-           ((:load-bootstrap! io)
-            (:bootstrap opts)
-            (fn [b-res]
-              (if-not (:ok? b-res)
-                (let [err {"ok" false "error" (:error b-res)}]
-                  (emit! err)
-                  (finish-exit! err (response->exit-code err)))
-                (let [bootstrap (:descriptor b-res)
-                      _ (when-let [f (:apply-telemetry! io)] (f opts))
-                      loaded-state ((:load-state! io) state-file opts)
-                      hyd (light-rt/hydrate-startup-state
-                           loaded-state identity bootstrap opts
-                           (when (contains? opts :reset-network-state?)
-                             {:reset-network-state? (boolean (:reset-network-state? opts))}))]
-                  (if-not (:ok? hyd)
-                    (do
-                      (emit! (:blocked-event hyd))
-                      ((:on-subnet-blocked! io) (:blocked-event hyd)))
-                    (let [_ (doseq [ev (:stdout-events hyd)] (emit! ev))
-                          initial-state ((:apply-startup-diagnostics! io) (:state hyd) identity)
-                          _ ((:emit-stderr! io) (:security-flags-event hyd))
-                          _ (when (:needs-save? hyd)
-                              (try ((:save-state! io) state-file initial-state)
-                                   (catch #?(:clj Throwable :cljs :default) _ nil)))
-                          state-atom ((:make-state-atom io) initial-state)
-                          effective-relay-url ((:resolve-relay-url io) opts bootstrap)]
-                      (execute-hydrated-command-async!
-                       state-dir state-atom state-file identity bootstrap effective-relay-url
-                       raw-cmd-map (assoc (or opts {}) :enrich-3-arity? true)
-                       (cond-> io (:save-state! io) (dissoc :save-state-async!))
-                       (fn [resp]
-                         (emit! resp)
-                         (finish-exit! resp (response->exit-code resp))))))))))))))))
+        finish-exit! (or (:finish-exit! io) (fn [resp _code] resp))
+        cli-args (:cli-args opts)
+        verb (or (:verb opts) (when (map? raw-cmd-map) (get raw-cmd-map "cmd")) "")
+        flag-check (when (sequential? cli-args)
+                     (cli/validate-ctl-flags verb cli-args))]
+    (if (and (map? flag-check) (false? (:ok? flag-check)))
+      (let [err {"ok" false
+                 "error" "unknown-cli-flag"
+                 "verb" (:verb flag-check)
+                 "unknown_flags" (:unknown-flags flag-check)
+                 "valid_flags" (:valid-flags flag-check)
+                 "hint" (:hint flag-check)}]
+        (emit! err)
+        (finish-exit! err 1))
+      ((:try-delegate! io)
+       state-dir raw-cmd-map opts
+       (fn [delegated]
+         (if delegated
+           (do
+             (emit! delegated)
+             (finish-exit! delegated (response->exit-code delegated)))
+           (let [state-file ((:state-file-path io) state-dir)
+                 identity ((:load-identity! io) state-dir opts)]
+             ((:load-bootstrap! io)
+              (:bootstrap opts)
+              (fn [b-res]
+                (if-not (:ok? b-res)
+                  (let [err {"ok" false "error" (:error b-res)}]
+                    (emit! err)
+                    (finish-exit! err (response->exit-code err)))
+                  (let [bootstrap (:descriptor b-res)
+                        _ (when-let [f (:apply-telemetry! io)] (f opts))
+                        loaded-state ((:load-state! io) state-file opts)
+                        hyd (light-rt/hydrate-startup-state
+                             loaded-state identity bootstrap opts
+                             (when (contains? opts :reset-network-state?)
+                               {:reset-network-state? (boolean (:reset-network-state? opts))}))]
+                    (if-not (:ok? hyd)
+                      (do
+                        (emit! (:blocked-event hyd))
+                        ((:on-subnet-blocked! io) (:blocked-event hyd)))
+                      (let [_ (doseq [ev (:stdout-events hyd)] (emit! ev))
+                            initial-state ((:apply-startup-diagnostics! io) (:state hyd) identity)
+                            _ ((:emit-stderr! io) (:security-flags-event hyd))
+                            _ (when (:needs-save? hyd)
+                                (try ((:save-state! io) state-file initial-state)
+                                     (catch #?(:clj Throwable :cljs :default) _ nil)))
+                            state-atom ((:make-state-atom io) initial-state)
+                            effective-relay-url ((:resolve-relay-url io) opts bootstrap)]
+                        (execute-hydrated-command-async!
+                         state-dir state-atom state-file identity bootstrap effective-relay-url
+                         raw-cmd-map (assoc (or opts {}) :enrich-3-arity? true)
+                         (cond-> io (:save-state! io) (dissoc :save-state-async!))
+                         (fn [resp]
+                           (emit! resp)
+                           (finish-exit! resp (response->exit-code resp)))))))))))))))))
 
 ;; =============================================================================
 ;; 6. Shared Serve-Mode Runtime Helpers (`run-serve!`)
@@ -1666,10 +1680,11 @@
         emit! (:emit! io)
         finish! (or (:finish! io) (fn [r _code] r))
         subverb (:ctl-subverb opts)
+        pre-args (:ctl-pre-args opts)
         subargs (:ctl-args opts)
         explicit-cmd-map (:ctl-cmd-map opts)
         flag-check (when (and (string? subverb) (not (map? explicit-cmd-map)))
-                     (cli/validate-ctl-flags subverb subargs))]
+                     (cli/validate-ctl-flags subverb pre-args subargs))]
     (cond
       (and (map? flag-check) (false? (:ok? flag-check)))
       (let [err {"ok" false

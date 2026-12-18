@@ -7,6 +7,7 @@
    - SC-4b pure persist reducer model-based test.check command sequences
    - SC-1 static CI zero-atom purity check on bitecho.schema and bitecho.kernel."
   (:require [bitecho.kernel :as kernel]
+            [bitecho.light-node.args :as ln-args]
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -293,3 +294,101 @@
       (is (= "unknown-cli-flag" (get (first @emitted) "error")))
       (is (= ["--unknown-test-flag"] (get (first @emitted) "unknown_flags")))
       (is (seq (get (first @emitted) "valid_flags"))))))
+
+;; =============================================================================
+;; BIP-048 Wave 2: Strict CLI Conformance Parity (closes W1-P2 M1/L1/L2)
+;; =============================================================================
+
+(deftest w2-cli-verb-op-registry-consistency-test
+  (testing "W2 L1: every op in schema/cli-verb->schema-op exists in schema/verb-registry, send/broadcast map to :stream/send, and :storage/get hints include --out"
+    (is (every? #(contains? schema/verb-registry %) (vals schema/cli-verb->schema-op)))
+    (is (= :stream/send (get schema/cli-verb->schema-op "send")))
+    (is (= :stream/send (get schema/cli-verb->schema-op "broadcast")))
+    (let [bad (cli/validate-ctl-flags "get" ["--bogus-flag"])]
+      (is (false? (:ok? bad)))
+      (is (some #{"--out"} (:valid-flags bad))))))
+
+(deftest w2-single-dash-sentinel-and-valued-flags-prop-test
+  (testing "W2 M1+L2: unknown single-dash flags fail closed; negative numbers, bare '-', and post-'--' tokens pass; numeric/port valued flags skip their value and --port is accepted"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [verb (gen/elements ["get" "status" "put" "send" "broadcast" "wait"])
+                              ch (gen/elements ["x" "z" "q" "k" "v"])
+                              num-flag (gen/elements ["--timeout-ms" "--cap" "--limit" "--seq" "--burn" "--min-seq" "--port"])
+                              n (gen/choose 1 50000)]
+                             (let [bad-short (str "-" ch)
+                                   r-short (cli/validate-ctl-flags verb [bad-short])
+                                   r-neg (cli/validate-ctl-flags verb ["--seq" (str "-" n)])
+                                   r-dash (cli/validate-ctl-flags verb ["-"])
+                                   r-sentinel (cli/validate-ctl-flags verb ["--subnet" "bitecho.org/dev" "--" "--not-a-flag" bad-short])
+                                   r-num (cli/validate-ctl-flags verb [num-flag (str n)])
+                                   r-num-neg (cli/validate-ctl-flags verb [num-flag (str "-" n)])]
+                               (and (false? (:ok? r-short))
+                                    (= :unknown-cli-flag (:error r-short))
+                                    (= [bad-short] (:unknown-flags r-short))
+                                    (true? (:ok? r-neg))
+                                    (true? (:ok? r-dash))
+                                    (true? (:ok? r-sentinel))
+                                    (true? (:ok? r-num))
+                                    (true? (:ok? r-num-neg)))))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest w2-extract-flag-equals-and-sentinel-prop-test
+  (testing "W2 M1: downstream cli/build-cmd-map honors --flag=val and stops flag extraction at '--' sentinel"
+    (let [res (tc/quick-check
+               30
+               (prop/for-all [sub (gen/elements ["bitecho.org/dev" "chat/simon-nexus-axiom" "bitecho.org/ops"])
+                              path (gen/elements ["patches/a.patch" "plans/tracker/a.edn"])]
+                             (let [m-eq (cli/build-cmd-map "get" [(str "--subnet=" sub) (str "--path=" path)])
+                                   m-sent (cli/build-cmd-map "artifact-get" ["--subnet" sub "--" "--path" path])]
+                               (and (= sub (get m-eq "subnet_id"))
+                                    (= path (get m-eq "path"))
+                                    (= sub (get m-sent "subnet_id"))
+                                    (nil? (get m-sent "path")))))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest w2-pre-subverb-and-one-shot-fail-closed-test
+  (testing "W2 M1: pre-subverb unknown flags on ctl and unknown flags on run-one-shot! fail closed with exit 1 before I/O"
+    (let [parsed-ctl-pre (ln-args/parse-light-node-args
+                          ["ctl" "--unknown-pre" "get" "--cid" sample-cid]
+                          {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})
+          parsed-before-ctl (ln-args/parse-light-node-args
+                             ["--unknown-before-ctl" "ctl" "status"]
+                             {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})
+          parsed-oneshot (ln-args/parse-light-node-args
+                          ["get" "--unknown-oneshot" "foo"]
+                          {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})]
+      (is (= ["--unknown-pre"] (:ctl-pre-args parsed-ctl-pre)))
+      (is (= ["--unknown-before-ctl"] (:ctl-pre-args parsed-before-ctl)))
+      (is (= ["--unknown-oneshot" "foo"] (:cli-args parsed-oneshot)))
+      ;; run-ctl! rejects pre-subverb unknown flag before control.json / HTTP
+      (let [emitted (atom [])
+            exit-code (atom nil)
+            http-called? (atom false)]
+        (ln-shared/run-ctl!
+         (assoc parsed-ctl-pre :state-dir "/tmp/nonexistent-w2-ctl")
+         {:emit! (fn [p] (swap! emitted conj p))
+          :finish! (fn [_r code] (reset! exit-code code))
+          :control-exists? (fn [_] true)
+          :read-control-json (fn [_] {"port" 9999 "token" "tok"})
+          :build-cmd-map (fn [_ _] {"cmd" "get"})
+          :http-post-ctl! (fn [& _] (reset! http-called? true))})
+        (is (= 1 @exit-code))
+        (is (false? @http-called?))
+        (is (= "unknown-cli-flag" (get (first @emitted) "error")))
+        (is (= ["--unknown-pre"] (get (first @emitted) "unknown_flags"))))
+      ;; run-one-shot! rejects unknown flag before try-delegate! / hydration
+      (let [emitted (atom [])
+            exit-code (atom nil)
+            delegated? (atom false)]
+        (ln-shared/run-one-shot!
+         (assoc parsed-oneshot :state-dir "/tmp/nonexistent-w2-os")
+         {:emit! (fn [p] (swap! emitted conj p))
+          :finish-exit! (fn [_r code] (reset! exit-code code))
+          :try-delegate! (fn [& _] (reset! delegated? true))})
+        (is (= 1 @exit-code))
+        (is (false? @delegated?))
+        (is (= "unknown-cli-flag" (get (first @emitted) "error")))
+        (is (= ["--unknown-oneshot"] (get (first @emitted) "unknown_flags")))))))

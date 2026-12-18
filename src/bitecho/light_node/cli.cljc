@@ -312,13 +312,40 @@
          "--target" "--home-node" "--auto-accept" "--allowlist" "--min-burn"
          "--out-file" "--in-file" "--balance" "--op" "--local" "--all" "--limit"
          "--since" "--after-seq" "--after-event-id" "--include-self" "--no-self"
-         "--wait" "--no-wait" "--format" "--pretty" "--strict" "--dry-run" "-h"]))
+         "--wait" "--no-wait" "--format" "--pretty" "--strict" "--dry-run" "--port" "-h"
+         ;; Complete parity with all real domain CLI flags in cli.cljc (BIP-048 Wave 2)
+         "--account" "--ack-broadcast-seq" "--ack-seq" "--activate-at-epoch" "--answer"
+         "--auditor" "--auditor-bps" "--bip-id" "--bounties" "--broadcast-seq"
+         "--builder" "--builder-bps" "--cap-id" "--capabilities" "--capability"
+         "--capability-path" "--capability-terms" "--chain-state" "--child-epoch"
+         "--child-subnet" "--circle" "--claim-edn" "--claim-file" "--close" "--comment"
+         "--connected" "--counterexample-edn" "--daemon" "--datalog" "--defspec-vars"
+         "--directory-pubkey" "--discover" "--error" "--escrows" "--eval-only"
+         "--gross-amount" "--hash-only" "--identity" "--intent-id" "--invariant-diff"
+         "--jurisdiction" "--leave" "--mailbox" "--maintainer-pubkey" "--metadata"
+         "--min-expected-seq" "--nodes" "--now" "--now-ms" "--offer-hash" "--offline"
+         "--oracle-receipts-edn" "--overwrite" "--parent" "--parent-subnet" "--patch-cid"
+         "--payer" "--payload" "--petname" "--petnames" "--policy-edn" "--preimage"
+         "--prev-privkey" "--prev-pubkey" "--protocols" "--pubkey" "--puzzle-eval"
+         "--puzzle-source" "--refund" "--remove" "--retransmit" "--revoke" "--signature"
+         "--since-broadcast-seq" "--since-relay-seq" "--since-seq" "--slots" "--solution"
+         "--spec-edn" "--spec-file" "--status" "--sunset" "--take-bps" "--target-bip-cid"
+         "--target-cid" "--terms" "--timeout-epoch" "--title" "--tombstone" "--topic"
+         "--type" "--up-to-broadcast-seq" "--up-to-seq" "--verify" "--verify-anchor"
+         "--verify-name" "--vouchers" "--weight"]))
 
 (defn validate-ctl-flags
-  "Pure Sans-IO strict CLI flag validator for `ctl` subcommands (`BIP-048` Wave 1 Patch 2).
-   Delegates to `bitecho.schema/validate-cli-flags` with `ctl-allowed-flags-set`."
-  [verb tokens]
-  (schema/validate-cli-flags verb tokens ctl-allowed-flags-set))
+  "Pure Sans-IO strict CLI flag validator for `ctl` & `one-shot` commands (`BIP-048` Wave 1 Patch 2 + Wave 2 Parity).
+   Delegates to `bitecho.schema/validate-cli-flags` with `ctl-allowed-flags-set`.
+   3-arity validates `pre-tokens` (flags appearing before the subverb) alongside `post-tokens`."
+  ([verb tokens]
+   (schema/validate-cli-flags verb tokens ctl-allowed-flags-set))
+  ([verb pre-tokens post-tokens]
+   (let [pre-check (when (seq pre-tokens)
+                     (schema/validate-cli-flags verb pre-tokens ctl-allowed-flags-set))]
+     (if (and (map? pre-check) (false? (:ok? pre-check)))
+       pre-check
+       (schema/validate-cli-flags verb post-tokens ctl-allowed-flags-set)))))
 
 ;; =============================================================================
 ;; 2. Pure CLI Tokenizer & JSONL Command Splitter (Rule 2)
@@ -441,14 +468,25 @@
         (get tokens (flag->snake-k flag))
         (get tokens flag)
         default-val)
-    (loop [toks tokens]
-      (if (empty? toks)
-        default-val
-        (if (= (first toks) flag)
-          (if (and (seq (rest toks)) (not (str/starts-with? (second toks) "--")))
-            (second toks)
-            default-val)
-          (recur (rest toks)))))))
+    (let [eq-prefix (str flag "=")]
+      (loop [toks tokens]
+        (if (empty? toks)
+          default-val
+          (let [t (first toks)]
+            (cond
+              (= t "--")
+              default-val
+
+              (= t flag)
+              (if (and (seq (rest toks)) (not (str/starts-with? (str (second toks)) "--")))
+                (second toks)
+                default-val)
+
+              (and (string? t) (str/starts-with? t eq-prefix))
+              (subs t (count eq-prefix))
+
+              :else
+              (recur (rest toks)))))))))
 
 (defn- extract-long-flag
   [tokens flag default-val]
@@ -468,7 +506,23 @@
                  (get tokens (flag->str-k flag))
                  (get tokens (flag->snake-k flag))
                  (get tokens flag)))
-    (boolean (some #{flag} tokens))))
+    (let [eq-prefix (str flag "=")]
+      (loop [toks tokens]
+        (if (empty? toks)
+          false
+          (let [t (first toks)]
+            (cond
+              (= t "--")
+              false
+
+              (= t flag)
+              true
+
+              (and (string? t) (str/starts-with? t eq-prefix))
+              (not= "false" (str/lower-case (str/trim (subs t (count eq-prefix)))))
+
+              :else
+              (recur (rest toks)))))))))
 
 (defn- parse-tokens-into-opts-and-args
   [tokens]
@@ -479,16 +533,25 @@
       {:opts opts :args args}
       (let [tok (first rem-tokens)]
         (cond
+          (= tok "--")
+          {:opts opts :args (into args (rest rem-tokens))}
+
           (or (= tok "-h") (= tok "--help"))
           (recur (rest rem-tokens) (assoc opts "help" true) args)
 
-          (str/starts-with? tok "--")
-          (let [flag-name (subs tok 2)
-                has-val? (and (seq (rest rem-tokens))
-                              (not (str/starts-with? (second rem-tokens) "--")))
-                val (if has-val? (second rem-tokens) true)
-                next-rem (if has-val? (drop 2 rem-tokens) (rest rem-tokens))]
-            (recur next-rem (assoc opts flag-name val) args))
+          (str/starts-with? (str tok) "--")
+          (let [s (str tok)
+                eq-idx (str/index-of s "=")]
+            (if eq-idx
+              (let [flag-name (subs s 2 eq-idx)
+                    val (subs s (inc eq-idx))]
+                (recur (rest rem-tokens) (assoc opts flag-name val) args))
+              (let [flag-name (subs s 2)
+                    has-val? (and (seq (rest rem-tokens))
+                                  (not (str/starts-with? (str (second rem-tokens)) "--")))
+                    val (if has-val? (second rem-tokens) true)
+                    next-rem (if has-val? (drop 2 rem-tokens) (rest rem-tokens))]
+                (recur next-rem (assoc opts flag-name val) args))))
 
           :else
           (recur (rest rem-tokens) opts (conj args tok)))))))
@@ -521,7 +584,7 @@
 
 (def pre-verb-valued-flags
   "Canonical set of valued CLI flags that may appear before a subverb across all Bitecho shells."
-  #{"--state-dir" "--control-port" "--mcp-port" "--mcp-host" "--bootstrap" "--relay-url" "--relay-urls" "--quorum"
+  #{"--state-dir" "--control-port" "--port" "--mcp-port" "--mcp-host" "--bootstrap" "--relay-url" "--relay-urls" "--quorum"
     "--subnet-id" "--subnet" "--subscribe-subnets" "--subnets"
     "--transport" "--proxy" "--timeout-ms" "--max-epoch-skew"
     "--cmd-file" "--events-out" "--session-id" "--session"
@@ -551,29 +614,48 @@
   #{"--state-dir" "--control-port" "--bootstrap"})
 
 (defn extract-subverb-and-args
-  "Pure shared `.cljc` extractor (`BIP-037` Wave 2 #2): extracts the subverb and remaining
-   arguments, allowing global flags like `--state-dir <path>` to appear before or after the subverb."
+  "Pure shared `.cljc` extractor (`BIP-037` Wave 2 #2 + `BIP-048` Wave 2 Parity): extracts
+   the subverb, pre-verb flag tokens (`:pre-args`), and remaining arguments (`:subargs`),
+   allowing global flags like `--state-dir <path>` to appear before or after the subverb
+   while preserving `:pre-args` for strict fail-closed validation."
   [tokens]
-  (loop [rem (vec tokens)]
+  (loop [rem (vec tokens)
+         pre-args []]
     (if (empty? rem)
-      {:subverb nil :subargs []}
-      (let [tok (first rem)]
-        (if (contains? pre-verb-valued-flags tok)
-          (recur (vec (drop 2 rem)))
-          (if (str/starts-with? (str tok) "--")
-            (recur (vec (rest rem)))
-            (let [subverb tok
-                  rest-tokens (vec (rest rem))
-                  cleaned-subargs (loop [in rest-tokens
-                                         out []]
-                                    (if (empty? in)
-                                      out
-                                      (let [t (first in)]
-                                        (if (contains? runner-valued-flags t)
-                                          (recur (vec (drop 2 in)) out)
-                                          (recur (vec (rest in)) (conj out t))))))]
-              {:subverb subverb
-               :subargs cleaned-subargs})))))))
+      {:subverb nil :subargs [] :pre-args pre-args}
+      (let [tok (first rem)
+            tok-str (str tok)]
+        (cond
+          (= tok-str "--")
+          {:subverb nil :subargs (vec (rest rem)) :pre-args pre-args}
+
+          (contains? pre-verb-valued-flags tok)
+          (let [taken (vec (take 2 rem))]
+            (recur (vec (drop 2 rem)) (into pre-args taken)))
+
+          (str/starts-with? tok-str "--")
+          (recur (vec (rest rem)) (conj pre-args tok))
+
+          :else
+          (let [subverb tok
+                rest-tokens (vec (rest rem))
+                cleaned-subargs (loop [in rest-tokens
+                                       out []]
+                                  (if (empty? in)
+                                    out
+                                    (let [t (first in)]
+                                      (cond
+                                        (= (str t) "--")
+                                        (into out in)
+
+                                        (contains? runner-valued-flags t)
+                                        (recur (vec (drop 2 in)) out)
+
+                                        :else
+                                        (recur (vec (rest in)) (conj out t))))))]
+            {:subverb subverb
+             :subargs cleaned-subargs
+             :pre-args pre-args}))))))
 
 (def command-specs
   "Declarative core command-spec table (`BIP-037` Wave 2 #2 & Wave 4 §C7/§C10) mapping

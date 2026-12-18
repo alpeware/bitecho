@@ -171,8 +171,10 @@
   [args {:keys [getenv default-state-dir build-cmd-map-fn default-verb]}]
   (let [clean-args (if (= (first args) "light-node") (vec (rest args)) (vec args))
         first-tok (first clean-args)
-        first-non-flag (if (and (string? first-tok) (str/starts-with? first-tok "--"))
-                         (:subverb (cli/extract-subverb-and-args clean-args))
+        top-sub (when (and (string? first-tok) (str/starts-with? first-tok "--"))
+                  (cli/extract-subverb-and-args clean-args))
+        first-non-flag (if top-sub
+                         (:subverb top-sub)
                          first-tok)
         help? (boolean (or (some #{"--help" "-h"} clean-args) (= first-non-flag "help")))
         help-verb (when help?
@@ -198,7 +200,18 @@
         foreground? (boolean (some #{"--foreground"} clean-args))
         no-stdio? (boolean (some #{"--no-stdio"} clean-args))
         serve-daemon? (and serve? (boolean (some #{"--daemon"} clean-args)))
-        ctl-sub (when ctl? (cli/extract-subverb-and-args (rest clean-args)))
+        ctl-sub (when ctl?
+                  (cli/extract-subverb-and-args (if top-sub
+                                                  (:subargs top-sub)
+                                                  (rest clean-args))))
+        ctl-pre-args (when ctl?
+                       (vec (concat (or (:pre-args top-sub) [])
+                                    (or (:pre-args ctl-sub) []))))
+        one-shot? (not (or help? mcp? ctl? serve? wait-event? (and ctl? (= (:subverb ctl-sub) "ensure")) serve-daemon?))
+        one-shot-cli-args (when one-shot?
+                            (if top-sub
+                              (vec (concat (or (:pre-args top-sub) []) (or (:subargs top-sub) [])))
+                              (vec (rest clean-args))))
         ctl-ensure? (and ctl? (= (:subverb ctl-sub) "ensure"))
         default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"
         state-dir (or (extract-flag-value clean-args "--state-dir" nil) default-state-dir)
@@ -352,10 +365,12 @@
                             :else [])
              :raw-args clean-args)
       ctl? (assoc :ctl-subverb (:subverb ctl-sub)
+                  :ctl-pre-args (or ctl-pre-args [])
                   :ctl-args (or (:subargs ctl-sub) [])
                   :ctl-from-cmd-file? (boolean (and (nil? (:subverb ctl-sub))
                                                     (string? cmd-file)
                                                     (not (str/blank? cmd-file)))))
+      one-shot? (assoc :cli-args (or one-shot-cli-args []))
       sync-interval-ms (assoc :sync-interval-ms sync-interval-ms)
       home-set-price (assoc :home-set-price home-set-price)
       cmd-file (assoc :cmd-file cmd-file)

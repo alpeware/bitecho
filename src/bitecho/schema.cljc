@@ -132,7 +132,8 @@
     :cli {:verb "put"
           :flags {"--subnet" :subnet-uri
                   "--path" :path
-                  "--cid" :cid}}}
+                  "--cid" :cid
+                  "--file" :string}}}
 
    :storage/get
    {:doc "Fetch a verified CAS Blob or Pointer by CID or subnet/path."
@@ -146,7 +147,9 @@
     :cli {:verb "get"
           :flags {"--subnet" :subnet-uri
                   "--path" :path
-                  "--cid" :cid}}}
+                  "--cid" :cid
+                  "--out" :string
+                  "--out-file" :string}}}
 
    :stream/send
    {:doc "Send framed bytes over an open 1:1 stream or subnet gossip channel."
@@ -292,10 +295,11 @@
            :valid-flags valid-flags})))))
 
 (def ^:private value-taking-cli-flags
-  "Flags whose immediately following token is a string/payload value rather than another CLI flag."
+  "Flags whose immediately following token is a string/numeric/payload value rather than another CLI flag."
   #{"--message" "--text" "--data" "--data-hex" "--payload-hex" "--reason" "--query"
     "--path" "--file" "--out" "--out-file" "--in" "--in-file" "--cid" "--state-dir"
-    "--subnet" "--subnet-id" "--to" "--from" "--peer" "--callee" "--receiver" "--recipient"
+    "--subnet" "--subnet-id" "--subscribe-subnets" "--subnets"
+    "--to" "--from" "--peer" "--callee" "--receiver" "--recipient"
     "--session" "--session-id" "--cmd-file" "--events-out" "--bootstrap" "--relay-url"
     "--relay-urls" "--proxy" "--nickname" "--name" "--domain" "--prefix" "--endpoint"
     "--passphrase" "--passphrase-file" "--keystore-passphrase-file" "--invite-code"
@@ -303,23 +307,59 @@
     "--anchor-pubkey" "--principal-id" "--sig-alg" "--dac-id" "--vault-id" "--holder"
     "--holder-pubkey" "--holder-privkey-hex" "--bip-cid" "--entity-uri" "--custody-bucket"
     "--puzzle-hash" "--capability-id" "--capability-type" "--until-event" "--mode"
-    "--transport" "--turn-server" "--turn-username" "--turn-password" "--turn-realm"})
+    "--transport" "--turn-server" "--turn-username" "--turn-password" "--turn-realm"
+    ;; Numeric, port, seq, cap, timeout, burn, and ops valued flags (BIP-048 Wave 2 L2)
+    "--port" "--control-port" "--mcp-port" "--mcp-host" "--ingress-tcp-port" "--p2p-udp-port"
+    "--timeout-ms" "--timeout" "--wait-open-ms" "--sync-interval-ms" "--max-epoch-skew"
+    "--cap" "--cap-id" "--max-amount" "--max-per-epoch-bps" "--limit" "--quorum"
+    "--seq" "--min-seq" "--min-broadcast-seq" "--min-balance" "--after-ts" "--after-seq"
+    "--after-event-id" "--after" "--since" "--epoch" "--key-epoch" "--kem-seq"
+    "--ttl-epochs" "--expiry-epoch" "--expires-epoch"
+    "--burn" "--burn-fee" "--burn-floor" "--min-burn" "--amount" "--balance"
+    "--price" "--price-max" "--price-echo" "--threshold" "--op" "--nonce" "--hex"
+    "--allowed-ops" "--scopes" "--stewards" "--members" "--bundle"
+    "--escrow-id" "--bounty-id" "--proposal-id" "--vote" "--target" "--home-node"
+    "--allowlist" "--deliverable-hash" "--format"
+    "--stun-servers" "--trusted-dac-anchors" "--trusted-deploy-authorities"
+    "--trusted-directory-pubkeys" "--pin-version" "--auto-update-pointer"
+    "--auto-update-interval-ms" "--deploy-crl-url" "--revoked-deploy-authorities"
+    "--min-config-seq-floor" "--deploy-channel" "--deploy-grace-until-epoch"
+    "--max-config-seq-floor-jump" "--cold-root-recovery-cid"
+    "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
+    "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
+    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"})
 
-(def ^:private cli-verb->schema-op
-  {"get"         :storage/get
-   "storage-get" :storage/get
-   "put"         :storage/put
-   "storage-put" :storage/put
-   "send"        :broadcast/send
-   "broadcast"   :broadcast/send
-   "status"      :node/status
-   "wait"        :wait/events})
+(def cli-verb->schema-op
+  "Canonical mapping from CLI verbs to `verb-registry` ops (all values must exist in `verb-registry`)."
+  {"get"          :storage/get
+   "storage-get"  :storage/get
+   "artifact-get" :storage/get
+   "put"          :storage/put
+   "storage-put"  :storage/put
+   "artifact-put" :storage/put
+   "send"         :stream/send
+   "broadcast"    :stream/send
+   "send-message" :stream/send
+   "query"        :cap/invoke
+   "status"       :node/status})
+
+(defn- single-dash-flag-token?
+  "Returns true iff `t` is a single-dash flag token (e.g. `-x`, `-h`, `-x=1`),
+   excluding bare `-`, `--`, and negative numbers like `-1` or `-3.14`."
+  [t]
+  (boolean
+   (and (string? t)
+        (str/starts-with? t "-")
+        (not (str/starts-with? t "--"))
+        (not= t "-")
+        (nil? (re-matches #"^-\d+(?:\.\d+)?$" t)))))
 
 (defn validate-cli-flags
-  "Pure Sans-IO strict CLI flag validator (`BIP-048` §3.1 / Wave 1 Patch 2).
-   Validates every `--<flag>` token in `tokens` against the union of `known-flags-set`
-   and `verb-registry`'s `:cli :flags` for `verb`. Respects `--` end-of-options sentinel
-   and skips value arguments of value-taking flags (e.g. `--message \"--not-a-flag\"`).
+  "Pure Sans-IO strict CLI flag validator (`BIP-048` §3.1 / Wave 1 Patch 2 + Wave 2 Parity).
+   Validates every `--<flag>` and single-dash `-<flag>` token in `tokens` against the union
+   of `known-flags-set` and `verb-registry`'s `:cli :flags` for `verb`. Respects `--`
+   end-of-options sentinel, allows bare `-` and negative numbers, and skips value arguments
+   of value-taking flags (e.g. `--message \"--not-a-flag\"`, `--seq -5`).
    Returns `{:ok? true :verb norm-verb}` or fail-closed `{:ok? false :error :unknown-cli-flag ...}`
    with self-correcting sorted `:valid-flags` hints."
   [verb tokens known-flags-set]
@@ -340,7 +380,8 @@
                         (= t "--")
                         acc
 
-                        (str/starts-with? t "--")
+                        (or (str/starts-with? t "--")
+                            (single-dash-flag-token? t))
                         (let [flag-name (first (str/split t #"=" 2))
                               has-eq? (str/includes? t "=")
                               acc' (if (contains? allowed flag-name)
@@ -358,7 +399,7 @@
     (if (empty? unknown-distinct)
       {:ok? true :verb norm-verb}
       (let [valid-hints (if (seq spec-flags)
-                          (vec (sort (into spec-flags ["--state-dir" "--control-port" "--subnet" "--subnet-id" "--help"])))
+                          (vec (sort (into spec-flags ["--state-dir" "--control-port" "--port" "--subnet" "--subnet-id" "--help"])))
                           (vec (sort allowed)))]
         {:ok? false
          :error :unknown-cli-flag
