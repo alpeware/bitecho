@@ -2091,10 +2091,11 @@
                          (let [rpc-res (:rpc-res raw-out)]
                            (cond
                              (not (:ok? raw-out))
-                             {:ok? false
-                              :transport transport
-                              :fallback? (boolean fallback?)
-                              :error (or (:error raw-out) :rpc-transport-failed)}
+                             (cond-> {:ok? false
+                                      :transport transport
+                                      :fallback? (boolean fallback?)
+                                      :error (or (:error raw-out) :rpc-transport-failed)}
+                               (number? (:status raw-out)) (assoc :status (:status raw-out)))
 
                              (not (:ok? (rpc/validate-rpc-res rpc-res)))
                              {:ok? false
@@ -2248,6 +2249,28 @@
        (true? (:ok? net-receipt))
        (not (true? (:storage-rpc? net-receipt)))
        (not (contains? #{:http :wire} (:transport net-receipt)))))
+
+(defn storage-rpc-payment-or-enforce-error?
+  "Returns true when a Storage-RPC failure map represents HTTP 402 or a canonical
+   payment / Spend-DAC / enforcement refusal that callers must fail closed on
+   rather than masking behind a legacy HTTP 402 upload fallback."
+  [rpc-res]
+  (let [status (:status rpc-res)
+        err (:error rpc-res)]
+    (and (map? rpc-res)
+         (false? (:ok? rpc-res))
+         (or (= 402 status)
+             (contains? #{:payment-required
+                          :storage-rpc-enforcement-required
+                          :insufficient-burn
+                          :spend-dac-denied
+                          :voucher-required
+                          :voucher-missing
+                          :voucher-expired
+                          :voucher-exhausted
+                          :voucher-replay
+                          :voucher-invalid}
+                        err)))))
 
 (defn storage-rpc-put-artifact!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Orchestrates signed `:blob-put-chunk` (for

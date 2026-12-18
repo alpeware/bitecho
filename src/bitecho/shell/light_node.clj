@@ -1471,7 +1471,8 @@
    3. ONLY after verified HTTP 2xx blob ack publishes `POST /artifact/v1/pointer`.
    On ANY failure (e.g. HTTP 503), fails closed with canonical `:storage-publish-failed` + counted
    `:backup-publish-failed` `:diagnose`, ZERO partial pointer commit, and unchanged local `:backup-seq`."
-  [{:keys [key-provider state subnet-id slot node-role now-ms relay-url
+  [{:keys [key-provider identity state subnet-id slot node-role now-ms relay-url
+           voucher spend-dac-id storage-rpc-state-snapshot storage-rpc-put-fn
            http-post-blob-fn http-post-pointer-fn]}]
   (let [prev-seq (long (or (:backup-seq state) 0))
         next-seq (inc prev-seq)
@@ -1490,53 +1491,122 @@
          :state st'
          :effects (vec (:effects packed))})
       (let [own-pk (kp/public-key key-provider)
-            blob-signer #(kp/sign key-provider %)
-            post-blob! (or http-post-blob-fn #(default-http-post-blob! relay-url own-pk % blob-signer))
-            post-ptr! (or http-post-pointer-fn #(default-http-post-pointer! relay-url own-pk %))
-            blob-res (post-blob! (:blob packed))]
-        (if-not (:ok? blob-res)
-          (let [diag {:effect :diagnose
+            blob (:blob packed)
+            ptr (:pointer packed)
+            raw-bytes (:blob/bytes blob)
+            rpc-sk (:privkey-bytes identity)
+            base-url (when relay-url (ln-shared/artifact-endpoint-base-url relay-url))
+            can-default-rpc? (and (nil? http-post-blob-fn)
+                                  (nil? http-post-pointer-fn)
+                                  (string? base-url)
+                                  (string? own-pk)
+                                  (not (str/blank? own-pk))
+                                  (bytes? rpc-sk)
+                                  (bytes? raw-bytes)
+                                  (<= (alength ^bytes raw-bytes) chunk-const/max-rpc-storage-chunk-bytes))
+            rpc-res (cond
+                      (fn? storage-rpc-put-fn)
+                      (storage-rpc-put-fn {:blob blob
+                                           :pointer ptr
+                                           :subnet (or (:pointer/subnet ptr) subnet-id "bitecho.org/infra")
+                                           :voucher voucher
+                                           :spend-dac-id spend-dac-id})
+
+                      can-default-rpc?
+                      (let [box (atom nil)]
+                        (ln-shared/storage-rpc-put-artifact!
+                         nil
+                         {:blob blob
+                          :pointer ptr
+                          :subnet (or (:pointer/subnet ptr) subnet-id "bitecho.org/infra")
+                          :voucher voucher
+                          :spend-dac-id spend-dac-id}
+                         {:pubkey-hex own-pk
+                          :privkey-bytes rpc-sk
+                          :relay-url base-url
+                          :relay-only? true
+                          :wire-available? false
+                          :state-snapshot (or storage-rpc-state-snapshot
+                                              (select-keys state [:epoch :spend-dacs :faucet-spend-dacs]))}
+                         {:send-http-rpc! jvm-http-rpc-sender!}
+                         #(reset! box %))
+                        @box)
+
+                      :else nil)
+            finish-ok (fn [transport]
+                        (let [st' (assoc state
+                                         :backup-seq next-seq
+                                         :backup-last-cid (:cid packed)
+                                         :backup-path (:path packed))]
+                          (cond-> {:ok? true
+                                   :seq next-seq
+                                   :cid (:cid packed)
+                                   :path (:path packed)
+                                   :blob blob
+                                   :pointer ptr
+                                   :state st'
+                                   :effects []}
+                            transport (assoc :transport transport))))]
+        (cond
+          (:ok? rpc-res)
+          (finish-ok (:transport rpc-res))
+
+          (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+          (let [stage (or (:stage rpc-res) :storage-rpc)
+                status (or (:status rpc-res) 402)
+                diag {:effect :diagnose
                       :reason :backup-publish-failed
-                      :stage :blob
-                      :status (or (:status blob-res) 0)
-                      :error (:error blob-res)}
-                err (errors/canonical-error :storage-publish-failed {:stage "blob" :status (:status blob-res)})
+                      :stage stage
+                      :status status
+                      :error (:error rpc-res)}
+                err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})
                 st' (-> (errors/record-error-diagnostic state err)
                         (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
             {:ok? false
              :error :storage-publish-failed
-             :stage :blob
-             :status (:status blob-res)
+             :rpc-error (:error rpc-res)
+             :stage stage
+             :status status
              :state st'
              :effects [diag (errors/diagnose-effect err)]})
-          (let [ptr-res (post-ptr! (:pointer packed))]
-            (if-not (:ok? ptr-res)
+
+          :else
+          (let [blob-signer #(kp/sign key-provider %)
+                post-blob! (or http-post-blob-fn #(default-http-post-blob! relay-url own-pk % blob-signer))
+                post-ptr! (or http-post-pointer-fn #(default-http-post-pointer! relay-url own-pk %))
+                blob-res (post-blob! blob)]
+            (if-not (:ok? blob-res)
               (let [diag {:effect :diagnose
                           :reason :backup-publish-failed
-                          :stage :pointer
-                          :status (or (:status ptr-res) 0)
-                          :error (:error ptr-res)}
-                    err (errors/canonical-error :storage-publish-failed {:stage "pointer" :status (:status ptr-res)})
+                          :stage :blob
+                          :status (or (:status blob-res) 0)
+                          :error (:error blob-res)}
+                    err (errors/canonical-error :storage-publish-failed {:stage "blob" :status (:status blob-res)})
                     st' (-> (errors/record-error-diagnostic state err)
                             (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
                 {:ok? false
                  :error :storage-publish-failed
-                 :stage :pointer
-                 :status (:status ptr-res)
+                 :stage :blob
+                 :status (:status blob-res)
                  :state st'
                  :effects [diag (errors/diagnose-effect err)]})
-              (let [st' (assoc state
-                               :backup-seq next-seq
-                               :backup-last-cid (:cid packed)
-                               :backup-path (:path packed))]
-                {:ok? true
-                 :seq next-seq
-                 :cid (:cid packed)
-                 :path (:path packed)
-                 :blob (:blob packed)
-                 :pointer (:pointer packed)
-                 :state st'
-                 :effects []}))))))))
+              (let [ptr-res (post-ptr! ptr)]
+                (if-not (:ok? ptr-res)
+                  (let [diag {:effect :diagnose
+                              :reason :backup-publish-failed
+                              :stage :pointer
+                              :status (or (:status ptr-res) 0)
+                              :error (:error ptr-res)}
+                        err (errors/canonical-error :storage-publish-failed {:stage "pointer" :status (:status ptr-res)})
+                        st' (-> (errors/record-error-diagnostic state err)
+                                (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
+                    {:ok? false
+                     :error :storage-publish-failed
+                     :stage :pointer
+                     :status (:status ptr-res)
+                     :state st'
+                     :effects [diag (errors/diagnose-effect err)]})
+                  (finish-ok nil))))))))))
 
 (defn restore-encrypted-backup!
   "Row 6 encrypted backup restore helper: verifies & decrypts backup via `backup/unpack-encrypted-backup`
@@ -1640,26 +1710,32 @@
     (case verb
       "backup-put"
       (let [res (publish-encrypted-backup! {:key-provider kp
+                                            :identity identity
                                             :state state
                                             :subnet-id sub-id
                                             :slot slot
                                             :node-role :jvm
-                                            :relay-url art-relay})]
+                                            :relay-url art-relay
+                                            :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+                                            :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))
+                                            :storage-rpc-state-snapshot (select-keys state [:epoch :spend-dacs :faucet-spend-dacs])})]
         (if (:ok? res)
           {:state (:state res)
-           :response {"ok" true
-                      "cmd" "backup-put"
-                      "seq" (:seq res)
-                      "cid" (:cid res)
-                      "path" (:path res)
-                      "relay_url" art-relay}
+           :response (cond-> {"ok" true
+                              "cmd" "backup-put"
+                              "seq" (:seq res)
+                              "cid" (:cid res)
+                              "path" (:path res)
+                              "relay_url" art-relay}
+                       (:transport res) (assoc "transport" (name (:transport res))))
            :effects (:effects res)}
           {:state (:state res)
-           :response {"ok" false
-                      "cmd" "backup-put"
-                      "error" (name (or (:error res) :storage-publish-failed))
-                      "stage" (when (:stage res) (name (:stage res)))
-                      "status" (or (:status res) 0)}
+           :response (cond-> {"ok" false
+                              "cmd" "backup-put"
+                              "error" (name (or (:error res) :storage-publish-failed))
+                              "stage" (when (:stage res) (name (:stage res)))
+                              "status" (or (:status res) 0)}
+                       (:rpc-error res) (assoc "rpc_error" (name (:rpc-error res))))
            :effects (:effects res)}))
 
       "backup-restore"
@@ -3459,8 +3535,19 @@
                            {:send-http-rpc! jvm-http-rpc-sender!}
                            #(reset! box %))
                           @box))]
-          (if (:ok? rpc-try)
+          (cond
+            (:ok? rpc-try)
             {:ok? true :endpoints [base-url] :confirmed-replicas [base-url] :transport (:transport rpc-try)}
+
+            (ln-shared/storage-rpc-payment-or-enforce-error? rpc-try)
+            {:ok? false
+             :status (or (:status rpc-try) 402)
+             :error "artifact-storage-rpc-failed"
+             :detail {:endpoint base-url
+                      :stage (:stage rpc-try)
+                      :rpc_error (when (:error rpc-try) (name (:error rpc-try)))}}
+
+            :else
             (let [parse-json-safe (fn [s]
                                     (when (and (string? s) (not (str/blank? s)))
                                       (try (json/read-str s) (catch Exception _ nil))))

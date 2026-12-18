@@ -3284,69 +3284,119 @@
         (let [base-url (node-artifact-base-url (or (get cmd-map "relay_url") (get cmd-map "relay-url")
                                                    (:relay-url cmd-map) relay-url (:relay-url opts)))
               own-pk (kp/public-key provider)
+              rpc-sk (:privkey-bytes identity)
               blob (:blob packed)
               ptr (:pointer packed)
-              blob-buf (.from js/Buffer (:blob/bytes blob))
-              auth-hdrs (core-infra/sign-http-blob-auth #(kp/sign provider %) own-pk (:blob/cid blob) (.now js/Date))]
-          (node-http-request!
-           (str base-url "/artifact/v1/blob")
-           "POST"
-           (merge {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
-                   "X-Bitecho-Blob-Cid" (:blob/cid blob)
-                   "X-Bitecho-Pubkey" own-pk
-                   "Content-Length" (.-length blob-buf)}
-                  auth-hdrs)
-           blob-buf
-           10000
-           (fn [b-res]
-             (if-not (:ok? b-res)
-               (let [err (errors/canonical-error :storage-publish-failed {:stage "blob" :status (:status b-res)})
-                     st' (-> (errors/record-error-diagnostic @state-atom err)
-                             (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
-                 (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "blob-http-" (:status b-res))})
-                 (reset! state-atom st')
-                 (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-                 (cb {:ok? false :state st' :response (errors/canonical-error->wire err)}))
-               (let [ptr-json (.stringify js/JSON
-                                          (clj->js {"subnet" (:pointer/subnet ptr)
-                                                    "path" (:pointer/path ptr)
-                                                    "authority" (:pointer/authority ptr)
-                                                    "seq" (:pointer/seq ptr)
-                                                    "leader_term" (:pointer/leader-term ptr)
-                                                    "target" (:pointer/target ptr)
-                                                    "proof" {"type" "self"}
-                                                    "sig" (:pointer/sig ptr)}))
-                     ptr-buf (.from js/Buffer ptr-json "utf8")]
-                 (node-http-request!
-                  (str base-url "/artifact/v1/pointer")
-                  "POST"
-                  {"Content-Type" "application/json; charset=utf-8"
-                   "X-Bitecho-Pubkey" own-pk
-                   "Content-Length" (.-length ptr-buf)}
-                  ptr-buf
-                  10000
-                  (fn [p-res]
-                    (if-not (:ok? p-res)
-                      (let [err (errors/canonical-error :storage-publish-failed {:stage "pointer" :status (:status p-res)})
-                            st' (-> (errors/record-error-diagnostic @state-atom err)
-                                    (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
-                        (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "pointer-http-" (:status p-res))})
-                        (reset! state-atom st')
-                        (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-                        (cb {:ok? false :state st' :response (errors/canonical-error->wire err)}))
-                      (let [st' (assoc @state-atom
-                                       :backup-seq next-seq
-                                       :backup-last-cid (:cid packed)
-                                       :backup-path (:path packed))]
-                        (reset! state-atom st')
-                        (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
-                        (cb {:ok? true
-                             :state st'
-                             :response {"ok" true
-                                        "seq" next-seq
-                                        "cid" (:cid packed)
-                                        "path" (:path packed)
-                                        "subnet_id" sub-id}}))))))))))))
+              raw-bytes (:blob/bytes blob)
+              can-rpc? (and (string? base-url)
+                            (string? own-pk)
+                            (not (str/blank? own-pk))
+                            (some? rpc-sk)
+                            (some? raw-bytes)
+                            (<= (.-length raw-bytes) chunk-const/max-rpc-storage-chunk-bytes))
+              finish-ok! (fn [transport]
+                           (let [st' (assoc @state-atom
+                                            :backup-seq next-seq
+                                            :backup-last-cid (:cid packed)
+                                            :backup-path (:path packed))]
+                             (reset! state-atom st')
+                             (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
+                             (cb {:ok? true
+                                  :state st'
+                                  :response (cond-> {"ok" true
+                                                     "seq" next-seq
+                                                     "cid" (:cid packed)
+                                                     "path" (:path packed)
+                                                     "subnet_id" sub-id}
+                                              transport (assoc "transport" (name transport)))})))
+              legacy-backup!
+              (fn []
+                (let [blob-buf (.from js/Buffer raw-bytes)
+                      auth-hdrs (core-infra/sign-http-blob-auth #(kp/sign provider %) own-pk (:blob/cid blob) (.now js/Date))]
+                  (node-http-request!
+                   (str base-url "/artifact/v1/blob")
+                   "POST"
+                   (merge {"Content-Type" (or (:blob/media-type blob) "application/x-bitecho-e2ee-fressian")
+                           "X-Bitecho-Blob-Cid" (:blob/cid blob)
+                           "X-Bitecho-Pubkey" own-pk
+                           "Content-Length" (.-length blob-buf)}
+                          auth-hdrs)
+                   blob-buf
+                   10000
+                   (fn [b-res]
+                     (if-not (:ok? b-res)
+                       (let [err (errors/canonical-error :storage-publish-failed {:stage "blob" :status (:status b-res)})
+                             st' (-> (errors/record-error-diagnostic @state-atom err)
+                                     (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
+                         (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "blob-http-" (:status b-res))})
+                         (reset! state-atom st')
+                         (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
+                         (cb {:ok? false :state st' :response (errors/canonical-error->wire err)}))
+                       (let [ptr-json (.stringify js/JSON
+                                                  (clj->js {"subnet" (:pointer/subnet ptr)
+                                                            "path" (:pointer/path ptr)
+                                                            "authority" (:pointer/authority ptr)
+                                                            "seq" (:pointer/seq ptr)
+                                                            "leader_term" (:pointer/leader-term ptr)
+                                                            "target" (:pointer/target ptr)
+                                                            "proof" {"type" "self"}
+                                                            "sig" (:pointer/sig ptr)}))
+                             ptr-buf (.from js/Buffer ptr-json "utf8")]
+                         (node-http-request!
+                          (str base-url "/artifact/v1/pointer")
+                          "POST"
+                          {"Content-Type" "application/json; charset=utf-8"
+                           "X-Bitecho-Pubkey" own-pk
+                           "Content-Length" (.-length ptr-buf)}
+                          ptr-buf
+                          10000
+                          (fn [p-res]
+                            (if-not (:ok? p-res)
+                              (let [err (errors/canonical-error :storage-publish-failed {:stage "pointer" :status (:status p-res)})
+                                    st' (-> (errors/record-error-diagnostic @state-atom err)
+                                            (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
+                                (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "pointer-http-" (:status p-res))})
+                                (reset! state-atom st')
+                                (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
+                                (cb {:ok? false :state st' :response (errors/canonical-error->wire err)}))
+                              (finish-ok! nil))))))))))]
+          (if can-rpc?
+            (ln-shared/storage-rpc-put-artifact!
+             nil
+             {:blob blob
+              :pointer ptr
+              :subnet (or (:pointer/subnet ptr) sub-id)
+              :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+              :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
+             {:pubkey-hex own-pk
+              :privkey-bytes rpc-sk
+              :relay-url base-url
+              :relay-only? true
+              :wire-available? false
+              :state-snapshot (select-keys st [:epoch :spend-dacs :faucet-spend-dacs])}
+             {:send-http-rpc! node-http-rpc-sender!}
+             (fn [rpc-res]
+               (cond
+                 (:ok? rpc-res)
+                 (finish-ok! (:transport rpc-res))
+
+                 (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+                 (let [stage (or (:stage rpc-res) :storage-rpc)
+                       status (or (:status rpc-res) 402)
+                       err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})
+                       st' (-> (errors/record-error-diagnostic @state-atom err)
+                               (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
+                   (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "rpc-" (name (or (:error rpc-res) :failed)) "-" status)})
+                   (reset! state-atom st')
+                   (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
+                   (cb {:ok? false
+                        :state st'
+                        :response (cond-> (errors/canonical-error->wire err)
+                                    (:error rpc-res) (assoc "rpc_error" (name (:error rpc-res))))}))
+
+                 :else
+                 (legacy-backup!))))
+            (legacy-backup!)))))
 
     "backup-restore"
     (let [st @state-atom
@@ -5347,8 +5397,20 @@
             :state-snapshot (:storage-rpc-state-snapshot resp)}
            {:send-http-rpc! node-http-rpc-sender!}
            (fn [rpc-res]
-             (if (:ok? rpc-res)
+             (cond
+               (:ok? rpc-res)
                (when cb (cb {:ok? true :endpoints [base-url] :transport (:transport rpc-res)}))
+
+               (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+               (when cb
+                 (cb {:ok? false
+                      :error "artifact-storage-rpc-failed"
+                      :status (or (:status rpc-res) 402)
+                      :detail (name (or (:error rpc-res) :payment-required))
+                      :relay-url base-url
+                      :cid (or (get resp "cid") (:cid resp))}))
+
+               :else
                (legacy-upload!))))
           (legacy-upload!))))))
 
