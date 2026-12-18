@@ -236,20 +236,25 @@
 
         :close
         (let [cause (or (:cause event) "closed")
+              next-gen (if (and (some? event-gen) (> (long event-gen) (long curr-gen)))
+                         (long event-gen)
+                         (long curr-gen))
               new-conn (-> conn
                            (assoc :phase :closed
+                                  :generation next-gen
                                   :channel nil
                                   :transport nil)
                            (update :diagnostics
                                    (fn [d]
                                      (-> d
                                          (assoc :phase :closed
+                                                :generation next-gen
                                                 :last-error cause)
                                          (update :close-count (fnil inc 0)))))
                            (record-conn-diagnostic-event
                             (cond-> {:kind :closed
                                      :peer-id peer-id
-                                     :generation curr-gen
+                                     :generation next-gen
                                      :phase :closed
                                      :reason cause}
                               ts-ms (assoc :timestamp-ms ts-ms))))
@@ -1988,6 +1993,23 @@
            :relay-fallback-active? relay-fallback?
            :connection-error connection-error
            :transport-healthy? healthy?)))
+
+(defn select-effective-browser-transport
+  "Pure transport selector for browser status projection (Rule 2 / Rule 4).
+   Prefers WebRTC whenever at least one mesh DataChannel peer is open so WebRTC
+   recovery immediately switches reported transport back from `http-relay` to
+   `webrtc` without requiring a hard refresh."
+  [{:keys [open-peer-count relay-fallback-active? conn-transport relay-url]}]
+  (let [open-n (long (max 0 (long (or open-peer-count 0))))
+        tr-name (when (or (keyword? conn-transport) (symbol? conn-transport) (string? conn-transport))
+                  (let [s (name conn-transport)]
+                    (when-not (or (str/blank? s) (= s "http-relay")) s)))]
+    (cond
+      (pos? open-n) (or tr-name "webrtc")
+      (true? relay-fallback-active?) "http-relay"
+      (some? tr-name) tr-name
+      (and (string? relay-url) (not (str/blank? relay-url))) "http-relay"
+      :else "webrtc")))
 
 (def auto-sync-visible-interval-ms
   "Active browser background auto-sync interval when tab is visible (30,000 ms, BIP-021 §2.5.2)."

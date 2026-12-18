@@ -1921,6 +1921,8 @@ async function refreshNodeBadge(stArg) {
   const apiVer = (api && api.apiVersion) || "1.1.0";
   $("api-badge").textContent = `BitechoLightNode v${apiVer} ${badge.label} (${ver})`;
   $("api-badge").className = badge.cssClass;
+  const isNodeActive = Boolean(meshConnected || relayFallbackActive || st.phase === "open" || st.phase === "dialing");
+  updateConnectButton(isNodeActive);
   if (Array.isArray(st.sessions)) {
     syncRekeySessionsFromList(st.sessions);
     renderRekeyBanner();
@@ -1995,6 +1997,38 @@ async function syncDefaultSubnets(apiLike) {
   return res;
 }
 
+let nodeConnected = false;
+
+function updateConnectButton(isConnected) {
+  nodeConnected = Boolean(isConnected);
+  const btn = $("btn-connect");
+  if (!btn) return;
+  btn.textContent = nodeConnected ? "Disconnect Node" : "Connect Node";
+  btn.className = nodeConnected ? "secondary" : "primary";
+}
+
+async function disconnectNode() {
+  const api = window.BitechoLightNode;
+  const browser = globalThis.BitechoBrowser;
+  try {
+    if (api && typeof api.disconnect === "function") {
+      await api.disconnect();
+    } else if (browser && typeof browser.disconnectMesh === "function") {
+      browser.disconnectMesh();
+    }
+  } catch (_) {}
+  updateConnectButton(false);
+  await refreshNodeBadge();
+}
+
+async function toggleConnectNode() {
+  if (nodeConnected) {
+    await disconnectNode();
+  } else {
+    await connectNode();
+  }
+}
+
 async function connectNode() {
   unlockAudioSync();
   const api = window.BitechoLightNode;
@@ -2027,6 +2061,7 @@ async function connectNode() {
       try { await api.exec("sync-account", {}); } catch (_) {}
     }
     await refreshNodeBadge();
+    probeRelayPoolHealth().catch(() => {});
     if (unsubState) {
       try { unsubState(); } catch (_) {}
       unsubState = null;
@@ -2508,7 +2543,7 @@ $("btn-open-dm").addEventListener("click", () => {
   openDmSession($("dm-target-input").value);
 });
 
-$("btn-connect").addEventListener("click", connectNode);
+$("btn-connect").addEventListener("click", toggleConnectNode);
 $("btn-send").addEventListener("click", sendCurrentMessage);
 $("btn-ptt").addEventListener("click", togglePushToTalk);
 $("btn-vad").addEventListener("click", toggleHandsFreeVad);
@@ -2595,7 +2630,7 @@ if (window.BitechoLightNode) {
 if (globalThis.BitechoBrowser) {
   const b = globalThis.BitechoBrowser;
   if (b.initNode) {
-    b.initNode(getBootInitOpts());
+    b.initNode(Object.assign({}, getBootInitOpts(), { deferConnect: true }));
   }
   const initialDash = b.initAnchor ? b.initAnchor() : null;
   refreshAnchorUI(initialDash);
@@ -2655,14 +2690,15 @@ if ($("relay-health-pill") && $("relay-health-popover")) {
 
 renderLists(["bitecho.org/dev", "bitecho.org/team", "bitecho.org/infra"], [], []);
 updateRelayHealthPill();
-probeRelayPoolHealth().catch(() => {});
 setInterval(() => {
-  if (node) {
+  if (node && nodeConnected) {
     refreshSidebar();
     renderPendingOffers();
   }
   updateRelayHealthPill();
 }, 5000);
 setInterval(() => {
-  probeRelayPoolHealth().catch(() => {});
+  if (nodeConnected) {
+    probeRelayPoolHealth().catch(() => {});
+  }
 }, 15000);

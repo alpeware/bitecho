@@ -1748,3 +1748,101 @@
              (is (= 1 (count @delivered)))
              (finally
                (set-pols! {}))))))))
+
+(deftest select-effective-browser-transport-prop-test
+  (testing "select-effective-browser-transport switches back from http-relay to webrtc whenever open-peer-count > 0 even when relay-url is set"
+    (let [prop (prop/for-all [open-n (gen/choose 0 8)
+                              relay-fb? gen/boolean
+                              has-relay-url? gen/boolean
+                              conn-tr (gen/elements [nil :webrtc "webrtc" :http-relay "http-relay" :datachannel])]
+                             (let [out (browser/select-effective-browser-transport
+                                        {:open-peer-count open-n
+                                         :relay-fallback-active? relay-fb?
+                                         :conn-transport conn-tr
+                                         :relay-url (when has-relay-url? "https://bitecho.org/relay/v1")})]
+                               (cond
+                                 (pos? open-n)
+                                 (and (not= "http-relay" out)
+                                      (or (= out "webrtc") (= out "datachannel")))
+
+                                 relay-fb?
+                                 (= "http-relay" out)
+
+                                 :else
+                                 (string? out))))]
+      (is (:pass? (tc/quick-check 50 prop))))))
+
+#?(:cljs
+   (deftest browser-kem-keys-mismatch-self-heal-test
+     (testing "hydrate-browser-kem-member-keys! counts :kem-keys-mismatch and self-heals stale ephemeral [:light-state :kem-keys] on an unlocked provider"
+       (let [eph-seed (crypto/sha256 (fressian/utf8->bytes "eph-boot-seed-kem-mismatch"))
+             yk-seed (crypto/sha256 (fressian/utf8->bytes "yk-prf-seed-kem-mismatch"))
+             eph-prov (kp/make-memory-key-provider eph-seed :ephemeral-memory)
+             yk-prov (kp/make-memory-key-provider yk-seed :webauthn-prf-non-extractable)
+             yk-pk (kp/pubkey-hex->spki-hex (kp/public-key yk-prov))
+             eph-kem (:kem-keys (kp/derive-deterministic-kem-keys-from-provider {:key-provider eph-prov}))
+             yk-expected (:kem-keys (kp/derive-deterministic-kem-keys-from-provider {:key-provider yk-prov :member-id yk-pk}))
+             na (atom {:keypair {:public-key (basalt/hex->bytes yk-pk) :private-key nil}
+                       :key-provider yk-prov
+                       :webauthn {:hardware-unlocked? true :prf-active? true}
+                       :light-state {:pubkey yk-pk
+                                     :kem-keys eph-kem
+                                     :diagnostics {}}})]
+         (let [res (browser-main/hydrate-browser-kem-member-keys! na)]
+           (is (true? (:ok? res)) (pr-str res))
+           (is (= 1 (get-in @na [:light-state :diagnostics :kem-keys-mismatch])))
+           (is (= yk-expected (get-in @na [:light-state :kem-keys])))
+           (is (map? (:kem-member-keys @na)))
+           (is (= yk-pk (get-in @na [:kem-member-keys :member-id]))))))
+
+     (testing "deferConnect skips relay-poll-timer on init-node; getStatus reports relayFallbackActive/degraded accurately across deferred boot -> connect-mesh (0/6 WebRTC closed) -> disconnect-mesh -> reconnect"
+       (let [na (browser-main/init-node #js {:deferConnect true :restorePersisted false :relayUrl "https://bitecho.org/relay/v1"})]
+         (try
+           (is (nil? (:relay-poll-timer @na)))
+           (let [st-boot (js->clj (browser-main/get-status na))]
+             (is (false? (get st-boot "relayFallbackActive")))
+             (is (false? (get st-boot "degraded")))
+             (is (not= "open" (get st-boot "phase"))))
+           ;; Real connect-mesh (0/6 WebRTC peers fail/closed in Node without RTCPeerConnection)
+           (browser-main/connect-mesh nil)
+           (is (some? (:relay-poll-timer @na)))
+           (let [st-conn (js->clj (browser-main/get-status na))]
+             (is (true? (get st-conn "relayFallbackActive")))
+             (is (= "http-relay" (get st-conn "transport"))))
+           ;; Simulate WebRTC dial failure setting [:conn :phase] :closed while relay poll is active
+           (swap! na assoc
+                  :redial-state {:peers {"node1" {:attempts 1}}}
+                  :mesh-conns {:peers {"node1" {:phase :closed :generation 2 :diagnostics {:ignored-stale 0}}}}
+                  :conn {:phase :closed :generation 2 :diagnostics {:phase :closed}})
+           (let [st-fb-closed (js->clj (browser-main/get-status na))]
+             (is (true? (get st-fb-closed "relayFallbackActive")))
+             (is (= "http-relay" (get st-fb-closed "transport"))))
+           ;; Disconnect clears timer + redial, bumps generation (2 -> 3), clears degraded & relayFallbackActive
+           (browser-main/disconnect-mesh na)
+           (is (nil? (:relay-poll-timer @na)))
+           (is (nil? (:redial-state @na)))
+           (is (= :closed (get-in @na [:mesh-conns :peers "node1" :phase])))
+           (is (= 3 (get-in @na [:mesh-conns :peers "node1" :generation])))
+           (let [st-disc (js->clj (browser-main/get-status na))]
+             (is (false? (get st-disc "relayFallbackActive")))
+             (is (false? (get st-disc "degraded")))
+             (is (= "closed" (get st-disc "phase"))))
+           ;; Re-connecting after disconnect re-arms timer and restores relayFallbackActive cleanly
+           (browser-main/connect-mesh nil)
+           (is (some? (:relay-poll-timer @na)))
+           (let [st-reconn (js->clj (browser-main/get-status na))]
+             (is (true? (get st-reconn "relayFallbackActive"))))
+           (finally
+             (browser-main/stop-node na)))))))
+
+#?(:clj
+   (deftest browser-kem-mismatch-and-connect-ux-wiring-test
+     (testing "browser_main.cljs and chat.js wire KEM identity-switch reset, WebRTC transport recovery, deferred connect polling, and Connect/Disconnect toggle"
+       (let [bmain (slurp "src/bitecho/browser_main.cljs")
+             chat-js (slurp "resources/public/chat.js")]
+         (is (str/includes? bmain "browser/select-effective-browser-transport"))
+         (is (str/includes? bmain "(dissoc :kem-member-keys)"))
+         (is (str/includes? bmain "defn disconnect-mesh"))
+         (is (str/includes? bmain "defer-connect?"))
+         (is (str/includes? chat-js "deferConnect: true"))
+         (is (str/includes? chat-js "Disconnect Node"))))))
