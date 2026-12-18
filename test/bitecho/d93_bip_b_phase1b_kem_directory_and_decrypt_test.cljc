@@ -1264,3 +1264,136 @@
                                                          (= ep-k (get % "key_epoch")))
                                                    (:stdout-events rx)))))))]
       (is (:pass? res) (pr-str res)))))
+
+(deftest pre-flip3-keybox-boot-hydration-and-cleartext-guard-test
+  (testing "FIX-PRE-FLIP3-KEYBOX-BOOT-HYDRATION-AND-CLEARTEXT-GUARD: fail-closed :cleartext? escape hatch & unhydrated keyring guard when :reject-cleartext? true"
+    (let [sender-kp (crypto/generate-keypair)
+          sender-pub (basalt/bytes->hex (:public-key sender-kp))
+          sender-priv (:private-key sender-kp)
+          sub "chat/simon-nexus-axiom"
+          ep-key (crypto/sha256 (fressian/utf8->bytes "pre-flip3-emk-2"))
+          kr (-> (sb/init-keybox-keyring-state)
+                 (assoc-in [:subnets sub] {:min-key-epoch 1
+                                           :current-key-epoch 2
+                                           :keys {2 {:epoch-master-key ep-key :key-epoch 2}}}))
+          st-enforced (-> (light-core/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299700})
+                          (assoc :keybox-keyring kr
+                                 :subnet-policies {sub {:confidentiality/mode :encrypted-members
+                                                        :confidentiality/reject-cleartext? true
+                                                        :confidentiality/min-key-epoch 2}}))
+          ;; 1. Explicit :cleartext? true MUST fail closed when :reject-cleartext? true
+          res-cmd-clear (light-core/prepare-broadcast st-enforced {"subnet_id" sub "text" "leak?" "cleartext" true} sender-priv)
+          res-opt-clear (light-core/prepare-broadcast st-enforced {"subnet_id" sub "text" "leak?"} sender-priv {:cleartext? true})
+          ;; 2. Unhydrated keyring on :reject-cleartext? true MUST fail closed (never downgrade to cleartext)
+          st-unhydrated (dissoc st-enforced :keybox-keyring)
+          res-unhydrated (light-core/prepare-broadcast st-unhydrated {"subnet_id" sub "text" "before-hydrate"} sender-priv)
+          ;; 3. Rollout Phase 2a (:reject-cleartext? false) still permits explicit :cleartext? true
+          st-phase2a (assoc-in st-enforced [:subnet-policies sub :confidentiality/reject-cleartext?] false)
+          res-phase2a (light-core/prepare-broadcast st-phase2a {"subnet_id" sub "text" "opt-clear" "cleartext" true} sender-priv)]
+      (is (true? (light-core/subnet-reject-cleartext? st-enforced sub)))
+      (is (false? (light-core/subnet-reject-cleartext? st-phase2a sub)))
+      (is (false? (:ok? res-cmd-clear)))
+      (is (= "cleartext-rejected-on-encrypted-subnet" (get-in res-cmd-clear [:response "error"])))
+      (is (empty? (:net-envelopes res-cmd-clear)))
+      (is (= 1 (get-in res-cmd-clear [:state :diagnostics :cleartext-rejected-on-encrypted-subnet])))
+      (is (some #(= :cleartext-rejected-on-encrypted-subnet (:reason %)) (:effects res-cmd-clear)))
+      (is (false? (:ok? res-opt-clear)))
+      (is (= "cleartext-rejected-on-encrypted-subnet" (get-in res-opt-clear [:response "error"])))
+      (is (false? (:ok? res-unhydrated)))
+      (is (= "encrypted-broadcast-missing-key" (get-in res-unhydrated [:response "error"])))
+      (is (empty? (:net-envelopes res-unhydrated)))
+      (is (= 1 (get-in res-unhydrated [:state :diagnostics :encrypted-broadcast-missing-key])))
+      (is (true? (:ok? res-phase2a)))))
+
+  (testing "commit-keybox-bundle-fetch-outcome records public :keybox-known-epochs; sanitize-core-state-for-persistence strips secret key bytes while preserving public epoch numbers"
+    (let [s1 (make-mldsa65-id "boot-hyd-steward-1")
+          s2 (make-mldsa65-id "boot-hyd-steward-2")
+          member-ed (make-ed-id "boot-hyd-member")
+          kem-res (kp/generate-fresh-kem-keys-metadata {:kem-seq 1})
+          mkeys (assoc (:member-keys kem-res) :member-id (:pubkey-hex member-ed))
+          mk (crypto/sha256 (fressian/utf8->bytes "boot-hyd-emk-2"))
+          sub "chat/simon-nexus-axiom"
+          b2 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id sub
+                        :key-epoch 2
+                        :min-key-epoch 1
+                        :reason :scheduled
+                        :epoch-master-key mk
+                        :stewards [s1 s2]
+                        :members [(assoc (:kem-keys kem-res) :member-id (:pubkey-hex member-ed))]}))
+          st0 (-> (light-core/init-light-state {:pubkey (:pubkey-hex member-ed)} {:subnet-id sub :epoch 299700})
+                  (assoc :bootstrap {:stewards [(:principal-id s1) (:principal-id s2)] :steward-threshold 2}
+                         :kem-member-keys mkeys))
+          eff {:effect :http/fetch-keybox-bundle :subnet-id sub :key-epoch 2}
+          committed (light-core/commit-keybox-bundle-fetch-outcome st0 eff {:ok? true :bundle b2 :now-ms 60000})
+          st-comm (:state committed)
+          ;; Inject a bogus secret field inside :keybox-known-epochs to verify sanitizer strips it
+          st-dirty (assoc-in st-comm [:keybox-known-epochs sub :epoch-master-key] mk)
+          [sanitized _] (light-core/sanitize-core-state-for-persistence st-dirty)]
+      (is (true? (:ok? committed)) (pr-str committed))
+      (is (= {:key-epoch 2 :min-key-epoch 1} (get-in st-comm [:keybox-known-epochs sub])))
+      (is (nil? (:keybox-keyring sanitized)))
+      (is (nil? (:epoch-master-key sanitized)))
+      (is (= {:key-epoch 2 :min-key-epoch 1} (get-in sanitized [:keybox-known-epochs sub])))
+      (is (nil? (get-in sanitized [:keybox-known-epochs sub :epoch-master-key])))))
+
+  (testing "Pure plan-keybox-boot-hydration schedules bounded fetches for known-epoch & :encrypted-members subnets, skips public & already-ready subnets, and enforces rate limits"
+    (let [ep-key (crypto/sha256 (fressian/utf8->bytes "boot-ready-emk"))
+          st (-> (light-core/init-light-state {:pubkey (str "302a300506032b6570032100" (apply str (repeat 64 "a")))}
+                                              {:subnet-id "devnet.bitecho.org" :epoch 299700})
+                 (assoc :subscribed-subnets #{"devnet.bitecho.org" "bitecho.org/welcome-01" "chat/simon-nexus-axiom" "chat/policy-only" "chat/already-ready"}
+                        :keybox-known-epochs {"chat/simon-nexus-axiom" {:key-epoch 2 :min-key-epoch 1}
+                                              "chat/already-ready" {:key-epoch 1 :min-key-epoch 1}}
+                        :subnet-policies {"chat/policy-only" {:confidentiality/mode :encrypted-members
+                                                              :confidentiality/min-key-epoch 3}}
+                        :keybox-keyring (-> (sb/init-keybox-keyring-state)
+                                            (assoc-in [:subnets "chat/already-ready"]
+                                                      {:min-key-epoch 1 :current-key-epoch 1
+                                                       :keys {1 {:epoch-master-key ep-key :key-epoch 1}}}))))
+          plan1 (light-core/plan-keybox-boot-hydration st {:now-ms 100000})
+          effs1 (:effects plan1)
+          by-sub (into {} (map (juxt :subnet-id identity) effs1))
+          ;; Calling again immediately within 60s window hits rate-limit cleanly
+          plan2 (light-core/plan-keybox-boot-hydration (:state plan1) {:now-ms 100500})
+          plan3 (light-core/plan-keybox-boot-hydration (:state plan2) {:now-ms 101000})
+          plan4 (light-core/plan-keybox-boot-hydration (:state plan3) {:now-ms 101500})]
+      (is (= #{"chat/simon-nexus-axiom" "chat/policy-only"} (set (keys by-sub))))
+      (is (= 2 (get-in by-sub ["chat/simon-nexus-axiom" :key-epoch])))
+      (is (= (sb/keybox-bundle-path "chat/simon-nexus-axiom" 2) (get-in by-sub ["chat/simon-nexus-axiom" :path])))
+      (is (= 3 (get-in by-sub ["chat/policy-only" :key-epoch])))
+      (is (every? #(= :http/fetch-keybox-bundle (:effect %)) effs1))
+      (is (empty? (:effects plan4)))
+      (is (pos? (long (or (get-in plan4 [:state :diagnostics :keybox-fetch-rate-limited]) 0))))))
+
+  (testing "Generative property (30 trials): plan-keybox-boot-hydration never emits fetch effects for public-cleartext or already-ready subnets and always targets max(known-epoch, min-key-epoch, 1)"
+    (let [res (tc/quick-check
+               30
+               (prop/for-all [known-ep (gen/choose 1 12)
+                              min-ep (gen/choose 1 12)
+                              already-ready? gen/boolean]
+                             (let [sub "chat/prop-boot"
+                                   ep-key (crypto/sha256 (fressian/utf8->bytes (str "boot-prop-" known-ep)))
+                                   st (cond-> (assoc (light-core/init-light-state {:pubkey (str "302a300506032b6570032100" (apply str (repeat 64 "b")))}
+                                                                                  {:subnet-id "devnet.bitecho.org" :epoch 299700})
+                                                     :subscribed-subnets #{"devnet.bitecho.org" sub}
+                                                     :keybox-known-epochs {sub {:key-epoch known-ep :min-key-epoch 1}}
+                                                     :subnet-policies {sub {:confidentiality/mode :encrypted-members
+                                                                            :confidentiality/min-key-epoch min-ep}})
+                                        already-ready?
+                                        (assoc-in [:keybox-keyring :subnets sub]
+                                                  {:min-key-epoch min-ep :current-key-epoch (max known-ep min-ep)
+                                                   :keys {(max known-ep min-ep) {:epoch-master-key ep-key :key-epoch (max known-ep min-ep)}}}))
+                                   plan (light-core/plan-keybox-boot-hydration st {:now-ms 200000})
+                                   effs (:effects plan)]
+                               (if already-ready?
+                                 (empty? effs)
+                                 (and (= 1 (count effs))
+                                      (= sub (:subnet-id (first effs)))
+                                      (= (max known-ep min-ep) (:key-epoch (first effs))))))))]
+      (is (:pass? res) (pr-str res))))
+
+  #?(:clj
+     (testing "JVM, Node.js, and Browser shells all invoke plan-keybox-boot-hydration on startup/connect"
+       (is (str/includes? (slurp "src/bitecho/shell/light_node.clj") "light-core/plan-keybox-boot-hydration"))
+       (is (str/includes? (slurp "src/bitecho/node_main.cljs") "light-core/plan-keybox-boot-hydration"))
+       (is (str/includes? (slurp "src/bitecho/browser_main.cljs") "light-core/plan-keybox-boot-hydration")))))

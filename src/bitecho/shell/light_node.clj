@@ -4742,6 +4742,22 @@
                             (binding [*out* *err*] (println (str "ERROR: Could not start control server: " (.getMessage e))))
                             (swap! state-atom update-in [:diagnostics :control-server-fatal] (fnil inc 0))
                             nil))
+            _ (when (and effective-relay-url
+                         (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys)
+                             (:kem-member-keys identity)))
+                (future
+                  (try
+                    (let [plan-atom (atom nil)]
+                      (swap! state-atom
+                             (fn [st]
+                               (let [p (light-core/plan-keybox-boot-hydration st {:now-ms (System/currentTimeMillis)})]
+                                 (reset! plan-atom p)
+                                 (:state p))))
+                      (doseq [eff (:effects @plan-atom)]
+                        (when (= :http/fetch-keybox-bundle (:effect eff))
+                          (try (fetch-keybox-bundle-jvm! eff identity state-atom state-file event-out effective-relay-url)
+                               (catch Exception _ nil)))))
+                    (catch Exception _ nil))))
             cleanup! (fn []
                        (save-transport-floor! conn-atom state-dir)
                        (ln-shared/cleanup-serve-resources!

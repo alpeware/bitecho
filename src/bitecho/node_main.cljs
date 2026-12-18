@@ -7057,6 +7057,18 @@
                     (fn [conn-res]
                       (emit-json-line! (light-rt/build-serve-ready-event conn-res opts) events-out)
                       (when-let [effective-relay-url (when-not (:no-poll? opts) (light-rt/resolve-effective-relay-url opts bootstrap nil))]
+                        (when (or (some-> (:live-kem-keys-atom identity) deref :kem-member-keys)
+                                  (:kem-member-keys identity))
+                          (let [plan-atom (make-io-cell nil)]
+                            (swap! state-atom
+                                   (fn [st]
+                                     (let [p (light-core/plan-keybox-boot-hydration st {:now-ms (.now js/Date)})]
+                                       (reset! plan-atom p)
+                                       (:state p))))
+                            (doseq [eff (:effects @plan-atom)]
+                              (when (= :http/fetch-keybox-bundle (:effect eff))
+                                (try (fetch-keybox-bundle-node! eff identity state-atom state-file event-out effective-relay-url)
+                                     (catch :default _ nil))))))
                         (let [since-mseq (cursor runtime-atom [:control :since-mseq])
                               since-bseq (cursor runtime-atom [:control :since-bseq])
                               polling? (cursor runtime-atom [:control :polling?])

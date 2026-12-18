@@ -139,7 +139,20 @@
                                                       :keybox-keyring :epoch-master-key)
                                               v)]))))
                        (map? (:governance invalidated))
-                       (update :governance dissoc :blobs)))
+                       (update :governance dissoc :blobs)
+                       (map? (:keybox-known-epochs invalidated))
+                       (update :keybox-known-epochs
+                               (fn [kbe]
+                                 (into {}
+                                       (keep (fn [[k v]]
+                                               (when (and (string? k) (map? v))
+                                                 (let [ep (:key-epoch v)
+                                                       mep (:min-key-epoch v)]
+                                                   (when (and (integer? ep) (pos? (long ep)))
+                                                     [(str/lower-case (str/trim k))
+                                                      {:key-epoch (long ep)
+                                                       :min-key-epoch (max 1 (long (if (integer? mep) mep 1)))}])))))
+                                       kbe)))))
         diags (if had-inline?
                 [{:effect :diagnose
                   :reason :core-state-inline-blob-stripped}]
@@ -4521,6 +4534,88 @@
             {:status :missing-key
              :key-epoch ep-k}))))))
 
+(defn- resolve-subnet-policy-map
+  [state sub-id]
+  (when (and (map? state) (string? sub-id) (not (str/blank? sub-id)))
+    (let [norm (str/lower-case (str/trim sub-id))]
+      (or (get-in state [:subnet-policies norm])
+          (get-in state [:subnet-policies sub-id])))))
+
+(defn subnet-encrypted-members?
+  "Returns true iff `sub-id` has `:confidentiality/mode :encrypted-members` in `[:subnet-policies]`."
+  [state sub-id]
+  (let [pol (resolve-subnet-policy-map state sub-id)
+        mode (when (map? pol) (or (:confidentiality/mode pol) (:confidentiality-mode pol)))]
+    (= :encrypted-members (if (string? mode) (keyword mode) mode))))
+
+(defn subnet-reject-cleartext?
+  "Returns true iff `sub-id` enforces `:confidentiality/mode :encrypted-members` AND
+   `:confidentiality/reject-cleartext? true` (BIP B Flip #3)."
+  [state sub-id]
+  (let [pol (resolve-subnet-policy-map state sub-id)]
+    (boolean
+     (and (subnet-encrypted-members? state sub-id)
+          (true? (or (:confidentiality/reject-cleartext? pol)
+                     (:reject-cleartext? pol)))))))
+
+(defn plan-keybox-boot-hydration
+  "Pure boot/unlock planner for eager `:http/fetch-keybox-bundle` hydration across subscribed
+   encrypted subnets (`:keybox-known-epochs` or `:subnet-policies` with `:confidentiality/mode :encrypted-members`).
+   Skips public-cleartext subnets and subnets whose active epoch key is already `:ready` in `:keybox-keyring`,
+   and enforces `sb/admit-keybox-fetch` rate limits.
+   Returns `{:state next-state :effects [...]}`."
+  ([state]
+   (plan-keybox-boot-hydration state nil))
+  ([state {:keys [now-ms]}]
+   (let [eff-now (long (or now-ms (:now-ms state) 0))
+         known-map (if (map? (:keybox-known-epochs state)) (:keybox-known-epochs state) {})
+         pol-map (if (map? (:subnet-policies state)) (:subnet-policies state) {})
+         candidates (->> (concat (keys known-map)
+                                 (keep (fn [[k _]] (when (subnet-encrypted-members? state k) k)) pol-map)
+                                 (keep (fn [s] (when (and (string? s) (subnet-encrypted-members? state s)) s))
+                                       (conj (set (or (:subscribed-subnets state) #{})) (:subnet-id state))))
+                         (filter #(and (string? %) (not (str/blank? %))))
+                         (map #(str/lower-case (str/trim %)))
+                         distinct
+                         sort)
+         kr0 (or (:keybox-keyring state) (sb/init-keybox-keyring-state))]
+     (reduce
+      (fn [{:keys [state effects]} sub-key]
+        (let [known (get known-map sub-key)
+              pol (resolve-subnet-policy-map state sub-key)
+              known-ep (long (or (parse-long-safe (:key-epoch known) 0) 0))
+              known-min (long (or (parse-long-safe (:min-key-epoch known) 1) 1))
+              pol-min (long (or (parse-long-safe (or (:confidentiality/min-key-epoch pol)
+                                                     (:min-key-epoch pol)) 1) 1))
+              target-ep (max 1 known-ep pol-min)
+              min-ep (max 1 known-min pol-min)
+              cur-key (resolve-outbound-broadcast-epoch-key state sub-key)
+              already-ready? (and (= :ready (:status cur-key))
+                                  (>= (long (or (:key-epoch cur-key) 0)) target-ep))]
+          (if already-ready?
+            {:state state :effects effects}
+            (let [kr (or (:keybox-keyring state) kr0)
+                  admit-res (sb/admit-keybox-fetch kr sub-key target-ep true eff-now)
+                  next-kr (:state admit-res)
+                  prev-rl (long (or (get-in kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                  next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                  rl-delta (max 0 (- next-rl prev-rl))
+                  st' (-> state
+                          (assoc :keybox-keyring next-kr)
+                          (cond-> (pos? rl-delta)
+                            (update-in [:diagnostics :keybox-fetch-rate-limited] (fnil + 0) rl-delta)))]
+              (if (:admitted? admit-res)
+                {:state st'
+                 :effects (conj effects {:effect :http/fetch-keybox-bundle
+                                         :subnet-id sub-key
+                                         :key-epoch target-ep
+                                         :path (sb/keybox-bundle-path sub-key target-ep)
+                                         :min-key-epoch min-ep
+                                         :trigger :boot-hydration})}
+                {:state st' :effects effects})))))
+      {:state state :effects []}
+      candidates))))
+
 (defn prepare-broadcast
   "Pure two-phase broadcast preparation (BIP-020 Catch 1 & 2, BIP B Phase 2a).
    When `[:keybox-keyring :subnets sub-id]` holds an active unsealed epoch master key
@@ -4611,23 +4706,46 @@
                      next-seq (inc (long (or (:broadcast-seq state) 0)))
                      now-ms (long (or (parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) 0))
                      force-cleartext? (true? (or (get cmd-map "cleartext") (:cleartext? cmd-map) (:cleartext? opts)))
+                     reject-clear? (subnet-reject-cleartext? state sub-id)
                      active-key (when-not force-cleartext?
                                   (resolve-outbound-broadcast-epoch-key state sub-id))
                      outer-sub (if (pos? burn-amt) "*" sub-id)]
                  (cond
-                   (= :missing-key (:status active-key))
-                   ;; Axiom M1 / Lumen M1: keyring-tracked subnet with missing or malformed epoch key
-                   ;; MUST fail closed (never downgrade to cleartext and never deduct burn).
+                   (and reject-clear? force-cleartext?)
+                     ;; Pre-Flip-#3 guard (Axiom 2552 L1 / Lumen 89 #3): fail closed on explicit
+                     ;; :cleartext? escape hatch when :reject-cleartext? true (zero burn deducted).
                    (let [diag {:effect :diagnose
+                               :reason :cleartext-rejected-on-encrypted-subnet
+                               :subnet-id sub-id}]
+                     {:ok? false
+                      :state (update-in state [:diagnostics :cleartext-rejected-on-encrypted-subnet] (fnil inc 0))
+                      :response {"ok" false
+                                 "error" "cleartext-rejected-on-encrypted-subnet"
+                                 "subnet_id" sub-id
+                                 "mesh_submitted" false
+                                 "p2p" false
+                                 "peers_targeted" 0}
+                      :effects [diag]
+                      :net-envelopes []
+                      :stdout-events []})
+
+                   (or (= :missing-key (:status active-key))
+                       (and reject-clear? (nil? active-key)))
+                     ;; Axiom M1 / Lumen M1 / Pre-Flip-#3 guard: keyring-tracked or :reject-cleartext? true
+                     ;; subnet with missing/unhydrated epoch key MUST fail closed (never downgrade to cleartext
+                     ;; and never deduct burn).
+                   (let [known-ep (or (:key-epoch active-key)
+                                      (get-in state [:keybox-known-epochs (str/lower-case (str/trim sub-id)) :key-epoch]))
+                         diag {:effect :diagnose
                                :reason :encrypted-broadcast-missing-key
                                :subnet-id sub-id
-                               :key-epoch (:key-epoch active-key)}]
+                               :key-epoch known-ep}]
                      {:ok? false
                       :state (update-in state [:diagnostics :encrypted-broadcast-missing-key] (fnil inc 0))
                       :response {"ok" false
                                  "error" "encrypted-broadcast-missing-key"
                                  "subnet_id" sub-id
-                                 "key_epoch" (:key-epoch active-key)
+                                 "key_epoch" known-ep
                                  "mesh_submitted" false
                                  "p2p" false
                                  "peers_targeted" 0}
@@ -13993,8 +14111,18 @@
          :net-envelopes []
          :effects []}
         (let [purged (long (or (:purged-count apply-res) 0))
+              next-kr (:state apply-res)
+              sub-kr (get-in next-kr [:subnets sub-key])
+              committed-ep (long (or (parse-long-safe (or (:current-key-epoch sub-kr) eff-key-ep) 1) 1))
+              committed-min (long (or (parse-long-safe (:min-key-epoch sub-kr) 1) 1))
+              prev-known (get-in state [:keybox-known-epochs sub-key])
+              prev-ep (long (or (parse-long-safe (:key-epoch prev-known) 0) 0))
+              prev-min (long (or (parse-long-safe (:min-key-epoch prev-known) 1) 1))
               st1 (-> state
-                      (assoc :keybox-keyring (:state apply-res))
+                      (assoc :keybox-keyring next-kr)
+                      (assoc-in [:keybox-known-epochs sub-key]
+                                {:key-epoch (max prev-ep committed-ep)
+                                 :min-key-epoch (max prev-min committed-min)})
                       (cond-> (pos? purged)
                         (update-in [:diagnostics :keybox-purged-on-revocation] (fnil + 0) purged)))
               pending (vec (or (get-in st1 [:pending-encrypted-broadcasts sub-key]) []))

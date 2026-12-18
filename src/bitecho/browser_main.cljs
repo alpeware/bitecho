@@ -97,6 +97,7 @@
 (defonce ^:private event-seq-atom (atom 0))
 
 (declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys! browser-artifact-base-url)
+(declare execute-browser-wire-keybox-effects!)
 (declare hydrate-browser-live-mldsa65!)
 
 (defn emit-browser-event!
@@ -255,6 +256,15 @@
                 (doseq [dc open-dcs]
                   (send-chain-state-query! na dc))))
             (hydrate-browser-kem-member-keys! na)
+            (when (map? (:kem-member-keys @na))
+              (let [plan-atom (atom nil)]
+                (swap! na
+                       (fn [curr]
+                         (let [p (light-core/plan-keybox-boot-hydration (:light-state curr) {:now-ms (.now js/Date)})]
+                           (reset! plan-atom p)
+                           (assoc curr :light-state (:state p)))))
+                (when (seq (:effects @plan-atom))
+                  (execute-browser-wire-keybox-effects! na (:effects @plan-atom)))))
             (browser/persist-state! (browser/sanitize-state-for-persistence @na)))))
       (notify-ui-listeners!)
       recovered)))
