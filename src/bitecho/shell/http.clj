@@ -3101,6 +3101,32 @@
                             :response/body (json/write-str {"ok" false "error" "method-not-allowed"})})
             (let [req-cid (subs clean-path (count "/artifact/v1/blob/"))
                   inst (when (:subnet-atom target-rt) @(:subnet-atom target-rt))
+                  qparams (parse-query-params (get-in req [:request/uri :query]))
+                  q-subnet (or (get qparams "subnet") (get qparams "subnet_id"))
+                  matching-ptrs (core-infra/matching-hosted-pointers-for-cid inst req-cid)
+                  hdr-fn (fn [k] (first (get (:request/headers req) k)))
+                  read-auth (core-infra/verify-http-read-auth
+                             {:pubkey (hdr-fn :header/x-bitecho-pubkey)
+                              :sig-hex (hdr-fn :header/x-bitecho-read-sig)
+                              :ts-str (hdr-fn :header/x-bitecho-read-ts)
+                              :nonce (hdr-fn :header/x-bitecho-read-nonce)
+                              :method (name method)
+                              :path clean-path
+                              :subnet (or q-subnet "")
+                              :now-ms (System/currentTimeMillis)})
+                  kb-read-acl (when (:ok? read-auth)
+                                (core-infra/evaluate-blob-read-acl
+                                 {:cid req-cid
+                                  :matching-ptrs matching-ptrs
+                                  :requested-subnet q-subnet
+                                  :default-subnet (:subnet-id inst)
+                                  :subnet-policies (when (:relay-atom target-rt) (:subnet-policies @(:relay-atom target-rt)))
+                                  :reader-pubkey (:reader read-auth)
+                                  :read-auth-ok? true
+                                  :current-epoch 0
+                                  :enforce-read-acl? true}))
+                  admitted-kb-sub (when (and (:admitted? kb-read-acl) (= :allowlist (:policy kb-read-acl)))
+                                    (:subnet kb-read-acl))
                   enf-gate (core-infra/evaluate-http-artifact-enforcement
                             {:method method
                              :path clean-path
@@ -3110,6 +3136,10 @@
                              :public-blob-cids (or (:public-blob-cids config)
                                                    (:public-blob-cids meter-policy))
                              :public-web-pointer-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
+                             :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target?
+                                                            matching-ptrs
+                                                            admitted-kb-sub
+                                                            (:ok? read-auth))
                              :allow-unauthenticated-blob-get? (or (:allow-unauthenticated-blob-get? config)
                                                                   (:allow-unauthenticated-blob-get? meter-policy))})]
               (if-not (:admitted? enf-gate)

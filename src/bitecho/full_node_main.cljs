@@ -2582,6 +2582,10 @@
                              :public-blob-cids (or (get-in rt [:config :public-blob-cids])
                                                    (:public-blob-cids meter-policy))
                              :public-web-pointer-target? (= :public-web (:policy read-acl))
+                             :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target?
+                                                            matching-ptrs
+                                                            (:subnet read-acl)
+                                                            (:ok? read-auth))
                              :allow-unauthenticated-blob-get? (or (get-in rt [:config :allow-unauthenticated-blob-get?])
                                                                   (:allow-unauthenticated-blob-get? meter-policy))})]
               (if-not (:admitted? enf-gate)

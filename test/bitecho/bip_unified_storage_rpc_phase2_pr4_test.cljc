@@ -307,7 +307,51 @@
           (is (= :invalid-public-web-path (:error r-bad)))
           (is (false? (:admitted? r-priv)))
           (is (= 402 (:status r-priv)))
-          (is (= :blob-not-in-public-allowlist (:error r-priv))))))))
+          (is (= :blob-not-in-public-allowlist (:error r-priv))))
+
+        ;; Enforce mode admits GET/HEAD /artifact/v1/blob/<valid-cid> when read-ACL authenticated
+        ;; for an epoch keybox bundle (`keys/<32-hex>/<epoch>/bundle.edn`), while still rejecting
+        ;; invalid CIDs and unauthenticated/non-keybox private CIDs fail-closed with 402.
+        (let [r-kb (infra/evaluate-http-artifact-enforcement
+                    {:method m
+                     :path (str "/artifact/v1/blob/" priv-cid)
+                     :metering-mode :enforce
+                     :authenticated-keybox-target? true})
+              r-kb-bad (infra/evaluate-http-artifact-enforcement
+                        {:method m
+                         :path "/artifact/v1/blob/not-a-valid-cid"
+                         :metering-mode :enforce
+                         :authenticated-keybox-target? true})]
+          (is (true? (:admitted? r-kb)))
+          (is (= :authenticated-keybox-target (:kind r-kb)))
+          (is (false? (:admitted? r-kb-bad)))
+          (is (= 402 (:status r-kb-bad)))
+          (is (= :invalid-public-web-path (:error r-kb-bad))))))))
+
+(deftest authenticated-keybox-pointer-target-prop-test
+  (testing "keybox-bundle-artifact-path? & authenticated-keybox-pointer-target? admit ONLY read-auth-verified keys/<32-hex>/<pos-int>/bundle.edn pointers on the admitted subnet"
+    (let [gen-hex32 (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "0123456789abcdef")) 32))
+          gen-epoch (gen/choose 1 100000)
+          gen-bad-path (gen/elements ["keys/short/1/bundle.edn"
+                                      "keys/0123456789abcdef0123456789abcdef/0/bundle.edn"
+                                      "keys/0123456789abcdef0123456789abcdef/1/secret.edn"
+                                      "patches/foo.patch"
+                                      "users/abc/backup.enc"
+                                      "../keys/0123456789abcdef0123456789abcdef/1/bundle.edn"])
+          prop (prop/for-all [sub-hash gen-hex32
+                              ep gen-epoch
+                              bad-path gen-bad-path]
+                             (let [good-path (str "keys/" sub-hash "/" ep "/bundle.edn")
+                                   ptrs [{:subnet "chat/simon-nexus-axiom" :path good-path}]
+                                   bad-ptrs [{:subnet "chat/simon-nexus-axiom" :path bad-path}]]
+                               (and (true? (infra/keybox-bundle-artifact-path? good-path))
+                                    (false? (infra/keybox-bundle-artifact-path? bad-path))
+                        ;; Requires read-auth-ok? true AND matching admitted subnet
+                                    (true? (infra/authenticated-keybox-pointer-target? ptrs "chat/simon-nexus-axiom" true))
+                                    (false? (infra/authenticated-keybox-pointer-target? ptrs "chat/simon-nexus-axiom" false))
+                                    (false? (infra/authenticated-keybox-pointer-target? ptrs "bitecho.org/dev" true))
+                                    (false? (infra/authenticated-keybox-pointer-target? bad-ptrs "chat/simon-nexus-axiom" true)))))]
+      (is (:pass? (tc/quick-check 50 prop))))))
 
 (deftest public-web-pointer-target-cid-prop-test
   (testing "public-web-pointer-target-cid? admits ONLY valid CIDs targeted by public-web-artifact-path? pointers"

@@ -739,7 +739,8 @@
    - Fails closed with counted `:diagnose` on all other paths."
   ([raw-path]
    (public-web-http-read-allowed? raw-path {}))
-  ([raw-path {:keys [public-blob-cids allow-unauthenticated-blob-get? public-web-pointer-target?]}]
+  ([raw-path {:keys [public-blob-cids allow-unauthenticated-blob-get? public-web-pointer-target?
+                     authenticated-keybox-target?]}]
    (let [clean (sanitize-web-subpath raw-path)]
      (cond
        (nil? clean)
@@ -775,6 +776,9 @@
            (true? public-web-pointer-target?)
            {:allowed? true :clean-path clean :kind :public-web-pointer-target :cid cid}
 
+           (true? authenticated-keybox-target?)
+           {:allowed? true :clean-path clean :kind :authenticated-keybox-target :cid cid}
+
            :else
            {:allowed? false
             :reason :blob-not-in-public-allowlist
@@ -807,7 +811,7 @@
        rejecting non-allowlisted private CIDs fail-closed with HTTP 402 + counted `:diagnose`
        while keeping static public-web/bootstrap/health/public-app/allowlisted CIDs served."
   [{:keys [method path metering-mode replicated? peer-auth-verified? public-blob-cids
-           public-web-pointer-target? allow-unauthenticated-blob-get?]}]
+           public-web-pointer-target? authenticated-keybox-target? allow-unauthenticated-blob-get?]}]
   (let [mode (if (or (= metering-mode :enforce) (= metering-mode "enforce")) :enforce :shadow)
         m-str (str/upper-case (if (keyword? method) (name method) (str (or method ""))))]
     (cond
@@ -833,6 +837,7 @@
                  path
                  {:public-blob-cids public-blob-cids
                   :public-web-pointer-target? (boolean public-web-pointer-target?)
+                  :authenticated-keybox-target? (boolean authenticated-keybox-target?)
                   :allow-unauthenticated-blob-get? (boolean allow-unauthenticated-blob-get?)})]
         (if (:allowed? res)
           {:admitted? true :mode :enforce :kind (:kind res)}
@@ -1990,6 +1995,31 @@
   (boolean
    (some #(public-web-artifact-path? (:subnet %) (:path %))
          (matching-hosted-pointers-for-cid inst cid))))
+
+(defn keybox-bundle-artifact-path?
+  "Pure predicate returning true iff `artifact-path` is a canonical BIP B §6 epoch keybox
+   bundle path (`keys/<32-hex>/<positive-epoch>/bundle.edn`), sanitized against traversal."
+  [artifact-path]
+  (boolean
+   (when (and (string? artifact-path) (not (str/blank? artifact-path)))
+     (when-let [clean (sanitize-web-subpath artifact-path)]
+       (re-matches #"^keys/[0-9a-f]{32}/[1-9][0-9]*/bundle\.edn$" clean)))))
+
+(defn authenticated-keybox-pointer-target?
+  "Pure predicate returning true iff `read-auth-ok?` is true AND `matching-ptrs` contains
+   a canonical BIP B keybox bundle pointer (`keys/<32-hex>/<epoch>/bundle.edn`) on the
+   read-ACL-admitted subnet `admitted-subnet`."
+  [matching-ptrs admitted-subnet read-auth-ok?]
+  (boolean
+   (when (and (true? read-auth-ok?)
+              (string? admitted-subnet)
+              (not (str/blank? admitted-subnet)))
+     (let [norm-sub (str/lower-case (str/trim admitted-subnet))]
+       (some (fn [{:keys [subnet path]}]
+               (and (string? subnet)
+                    (= norm-sub (str/lower-case (str/trim subnet)))
+                    (keybox-bundle-artifact-path? path)))
+             matching-ptrs)))))
 
 (defn http-read-auth-signing-payload
   "Canonical Fressian signing payload for signed HTTP `/artifact/v1/*` read requests (`X-Bitecho-Read-Sig`)."
