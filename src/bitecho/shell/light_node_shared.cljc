@@ -25,6 +25,8 @@
                :cljs [cljs.reader :as edn])
             [clojure.string :as str]))
 
+(declare emit-legacy-artifact-rep-envelopes?)
+
 (defn- now-ms []
   #?(:clj (System/currentTimeMillis)
      :cljs (.now js/Date)))
@@ -614,7 +616,10 @@
                                                  committed (cond-> committed
                                                              (and hyd? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
                                              (after-cmd! (assoc (dissoc committed :ok?)
-                                                                :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))))))]
+                                                                :net-envelopes (if (and (:ok? committed)
+                                                                                        (emit-legacy-artifact-rep-envelopes? net-receipt))
+                                                                                 (:net-envelopes prep)
+                                                                                 [])))))))))]
                               (if hyd?
                                 ((:hydrate-state-for-read! io) state-file state-atom "storage-put" effective-map-with-now art-relay-urls run-prep!)
                                 (run-prep! st0)))
@@ -628,7 +633,10 @@
                                       finish-art! (fn [net-receipt]
                                                     (let [committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
                                                       (after-cmd! (assoc (dissoc committed :ok?)
-                                                                         :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))]
+                                                                         :net-envelopes (if (and (:ok? committed)
+                                                                                                 (emit-legacy-artifact-rep-envelopes? net-receipt))
+                                                                                          (:net-envelopes prep)
+                                                                                          [])))))]
                                   (if art-relay
                                     ((:post-artifact! io) art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom effective-map-with-now) finish-art!)
                                     (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
@@ -1008,7 +1016,10 @@
                                                        committed (cond-> committed
                                                                    (and hyd-read? (:state committed)) (assoc :state (cache/prune-inline-hot-blobs (:state committed) 0)))]
                                                    (done-one! (assoc (dissoc committed :ok?)
-                                                                     :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))))))]
+                                                                     :net-envelopes (if (and (:ok? committed)
+                                                                                             (emit-legacy-artifact-rep-envelopes? net-receipt))
+                                                                                      (:net-envelopes prep)
+                                                                                      [])))))))))]
                                     (if hyd-read?
                                       ((:hydrate-state-for-read! io) state-file state-atom "storage-put" cmd-map net-urls run-prep!)
                                       (run-prep! st0)))
@@ -1023,7 +1034,10 @@
                                       (let [finish-art! (fn [net-receipt]
                                                           (let [committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
                                                             (done-one! (assoc (dissoc committed :ok?)
-                                                                              :net-envelopes (if (:ok? committed) (:net-envelopes prep) [])))))]
+                                                                              :net-envelopes (if (and (:ok? committed)
+                                                                                                      (emit-legacy-artifact-rep-envelopes? net-receipt))
+                                                                                               (:net-envelopes prep)
+                                                                                               [])))))]
                                         (if art-relay
                                           (post-fn art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map) finish-art!)
                                           (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
@@ -2223,6 +2237,18 @@
                               eff-voucher)]
     (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
 
+(defn emit-legacy-artifact-rep-envelopes?
+  "Pure helper (L2 Storage-RPC parity): returns true only when an artifact/storage put
+   succeeded via the legacy HTTP upload path and still needs trailing gossip replication
+   envelopes. Suppresses spurious trailing `burn=0` `:artifact-replicate` envelopes when
+   Storage-RPC (`:storage-rpc? true` or `:transport` `:http`/`:wire`) already persisted
+   and replicated the blob+pointer under `:enforce`."
+  [net-receipt]
+  (and (map? net-receipt)
+       (true? (:ok? net-receipt))
+       (not (true? (:storage-rpc? net-receipt)))
+       (not (contains? #{:http :wire} (:transport net-receipt)))))
+
 (defn storage-rpc-put-artifact!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Orchestrates signed `:blob-put-chunk` (for
    blobs `<= 192 KiB`) followed by `:pointer-put` (when `:pointer` is present) over
@@ -2255,6 +2281,7 @@
                           (fn [ptr-res]
                             (if (:ok? ptr-res)
                               (on-done {:ok? true
+                                        :storage-rpc? true
                                         :transport (:transport ptr-res)
                                         :blob-res blob-res
                                         :pointer-res ptr-res})

@@ -566,3 +566,15 @@
                                     (= ["/data/state" "blobs" (subs norm 0 2) norm] (first out))
                                     (= ["/data/state" "blobs" norm] (second out))))))]
       (is (:pass? res) (pr-str res)))))
+
+(deftest storage-rpc-artifact-put-skips-trailing-legacy-rep-envelope-and-jvm-infra-keys-acl-test
+  (testing "FIX-STORAGE-RPC-SPEND-DAC-DEFAULTS-AND-INFRA-PARITY: pure helper suppresses trailing legacy rep-envelope when Storage-RPC already succeeded"
+    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :http})))
+    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :transport :wire})))
+    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :storage-rpc? true})))
+    (is (true? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? true :endpoints ["https://ns1.bitecho.org"]})))
+    (is (false? (ln-shared/emit-legacy-artifact-rep-envelopes? {:ok? false :endpoints ["https://ns1.bitecho.org"]}))))
+  #?(:clj
+     (testing "JVM shell/infra.clj default-infra-policy includes keys/* allowlist rule for doc-blog-signers (parity with core/infra.cljc)"
+       (let [src (slurp "src/bitecho/shell/infra.clj")]
+         (is (str/includes? src "{:pattern \"keys/*\"           :principal {:type :allowlist :signers doc-blog-signers}}"))))))

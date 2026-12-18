@@ -356,6 +356,7 @@
                                         {:pattern "patches/*"        :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "docs/*"           :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "plans/*"          :principal {:type :allowlist :signers doc-blog-signers}}
+                                        {:pattern "keys/*"           :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "policy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "reviews/*"        :principal {:type :allowlist :signers doc-blog-signers}}
                                         {:pattern "web/SKILL.md"     :principal {:type :allowlist :signers doc-blog-signers}}

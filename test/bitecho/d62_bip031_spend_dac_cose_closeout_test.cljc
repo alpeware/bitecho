@@ -133,9 +133,14 @@
                                            (some #(= :spend-dac-op-not-permitted (:reason %)) (:effects debit))))))))]
       (is (:pass? res) (pr-str res))
       ;; Explicitly verify default-faucet-allowed-ops excludes :transfer and :bounty-post
+      ;; and includes Storage-RPC ops (:blob-put-chunk, :blob-get-chunk, :pointer-put, :pointer-get)
       (is (not (contains? spend-dac/default-faucet-allowed-ops :transfer)))
       (is (not (contains? spend-dac/default-faucet-allowed-ops :bounty-post)))
-      (is (contains? spend-dac/default-faucet-allowed-ops :relay-burn)))))
+      (is (contains? spend-dac/default-faucet-allowed-ops :relay-burn))
+      (is (contains? spend-dac/default-faucet-allowed-ops :blob-put-chunk))
+      (is (contains? spend-dac/default-faucet-allowed-ops :blob-get-chunk))
+      (is (contains? spend-dac/default-faucet-allowed-ops :pointer-put))
+      (is (contains? spend-dac/default-faucet-allowed-ops :pointer-get)))))
 
 ;; =============================================================================
 ;; 2. Real EC2 P-256 (`ES256`) Assertion Verification

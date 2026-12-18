@@ -25,9 +25,11 @@
 
 (def default-faucet-allowed-ops
   "BIP-031 §2.3: Canonical purpose-scoped op allowlist for faucet-issued `:spend-dac`
-   credentials. Explicitly excludes `:transfer` and `:bounty-post` so faucet allowances
-   cannot be laundered via raw transfers or self-awarded bounties."
-  #{:relay-burn :artifact-put :subnet-join :directory-register :capability-invoke})
+   credentials (including Storage-RPC read/write ops under `:enforce`). Explicitly
+   excludes `:transfer` and `:bounty-post` so faucet allowances cannot be laundered
+   via raw transfers or self-awarded bounties."
+  #{:relay-burn :artifact-put :subnet-join :directory-register :capability-invoke
+    :blob-put-chunk :blob-get-chunk :pointer-put :pointer-get})
 
 (def default-faucet-attestation-roots
   "Default FIDO MDS3 / WebAuthn hardware attestation roots config pointer schema
