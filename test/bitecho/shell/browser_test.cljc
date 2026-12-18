@@ -554,7 +554,11 @@
             "tracker-actor-high-water-seqs"
             ;; BIP B Phase 1b public KEM identity & encrypted broadcast metadata
             "kem-keys" "kem-seq" "kem-alg" "x25519-pub" "mlkem768-ek" "encrypted" "encrypted?"
-            "keybox-known-epochs" "min-key-epoch"}
+            "keybox-known-epochs" "min-key-epoch"
+            ;; lumen-0173: Browser Storage-RPC Spend-DAC voucher persistence
+            "spend-dacs" "faucet-spend-dacs" "vault-spend-dacs"
+            "allowed-ops" "expiry-epoch" "cap" "holder" "issuer" "revoked?"
+            "storage-voucher-auto-provision-skipped"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)

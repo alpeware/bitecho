@@ -1008,7 +1008,11 @@
     "tracker-actor-high-water-seqs"
     ;; BIP B Phase 1b public KEM identity & encrypted broadcast metadata (ZERO secrets persisted)
     "kem-keys" "kem-seq" "kem-alg" "x25519-pub" "mlkem768-ek" "encrypted" "encrypted?"
-    "keybox-known-epochs" "min-key-epoch"})
+    "keybox-known-epochs" "min-key-epoch"
+    ;; lumen-0173: Browser Storage-RPC Spend-DAC voucher persistence (public signed metadata only)
+    "spend-dacs" "faucet-spend-dacs" "vault-spend-dacs"
+    "allowed-ops" "expiry-epoch" "cap" "holder" "issuer" "revoked?"
+    "storage-voucher-auto-provision-skipped"})
 
 (def ^:private allowed-persistence-keys-compact
   (into #{} (map #(str/replace % #"[-?]" "") allowed-persistence-keys)))
@@ -1040,6 +1044,7 @@
                   (:ok? (bech32m/bech32m->principal k))))) true
     (and (string? k)
          (or (str/starts-with? k "vault:")
+             (boolean (re-matches #"^(?:vdac|sdac|spend-dac|faucet-dac|dac)-[a-zA-Z0-9._-]+$" k))
              (boolean (re-matches #"^[a-z0-9.-]+\.[a-z]{2,}/[a-zA-Z0-9._/-]+$" k))
              (boolean (re-matches #"^chat/[a-zA-Z0-9._/-]+$" k)))) true
     :else

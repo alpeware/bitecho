@@ -982,6 +982,99 @@
               :remaining-ech (remaining-voucher-balance chosen)
               :source :state})))))))
 
+(def default-auto-storage-voucher-cap-ech
+  "Default cap for auto-provisioned self-signed browser/client storage Spend-DACs."
+  100000)
+
+(def default-auto-storage-voucher-expiry-epochs
+  "Default validity window for auto-provisioned self-signed storage Spend-DACs (~50k epochs)."
+  50000)
+
+(defn ensure-self-signed-storage-voucher
+  "lumen-0173 (BIP-UNIFIED-STORAGE-RPC-PHASE2): Pure Sans-IO helper that ensures a
+   client state map has an eligible signed `:spend-dac` voucher for storage RPC `op`
+   (e.g., `:blob-get-chunk` on Browser Tracker / `get-artifact-v1` / MCP bridge).
+   - Computes `eff-epoch` as the max of `:current-epoch`, `(:epoch state)`, and
+     `(:finalized-epoch state)` so stale `:epoch 0` never masks a synced `:finalized-epoch`.
+   - If `select-storage-rpc-voucher` already finds an eligible voucher in `state`,
+     returns `{:ok? true :provisioned? false :state state :voucher ... :dac-id ...}`.
+   - Otherwise, when `pubkey-hex` and `privkey-bytes` are present and `eff-epoch > 0`,
+     mints a bounded self-signed `:spend-dac` via `spend-dac/issue-spend-dac` with
+     `spend-dac/default-faucet-allowed-ops`, stores it at `[:spend-dacs dac-id]`,
+     and returns `{:ok? true :provisioned? true :state next-state :voucher stamped :dac-id dac-id}`.
+   - Never weakens server-side `verify-storage-rpc-voucher-balance`: servers still
+     enforce Ed25519 signature + `:trusted-dac-anchors` + cap/expiry/nonce fail-closed.
+   - Fails closed with counted `:diagnose` (`:storage-voucher-auto-provision-skipped`)
+     when keys are missing or `eff-epoch <= 0` (Rule 5)."
+  [state {:keys [op pubkey-hex privkey-bytes current-epoch req-id cap expiry-epochs dac-id-prefix]}]
+  (let [base-st (if (map? state) state {})
+        eff-ep (long (max (long (or current-epoch 0))
+                          (long (or (:epoch base-st) 0))
+                          (long (or (:finalized-epoch base-st) 0))))
+        op-kw (when op (if (keyword? op) op (keyword (str op))))
+        existing (select-storage-rpc-voucher
+                  base-st
+                  (cond-> {:op op-kw}
+                    (pos? eff-ep) (assoc :current-epoch eff-ep)
+                    req-id (assoc :req-id req-id)))]
+    (if (:ok? existing)
+      {:ok? true
+       :provisioned? false
+       :state base-st
+       :voucher (:voucher existing)
+       :dac-id (:dac-id existing)
+       :effective-epoch eff-ep}
+      (let [norm-pk (norm-identity-str pubkey-hex)]
+        (cond
+          (or (nil? norm-pk) (nil? privkey-bytes))
+          {:ok? false
+           :provisioned? false
+           :state base-st
+           :error :storage-voucher-auto-provision-skipped
+           :diagnose {:effect :diagnose
+                      :type :diagnose
+                      :reason :storage-voucher-auto-provision-skipped
+                      :cause :missing-signing-key
+                      :op op-kw}}
+
+          (not (pos? eff-ep))
+          {:ok? false
+           :provisioned? false
+           :state base-st
+           :error :storage-voucher-auto-provision-skipped
+           :diagnose {:effect :diagnose
+                      :type :diagnose
+                      :reason :storage-voucher-auto-provision-skipped
+                      :cause :epoch-not-synced
+                      :op op-kw
+                      :epoch eff-ep}}
+
+          :else
+          (let [eff-cap (long (max 1 (long (or cap default-auto-storage-voucher-cap-ech))))
+                eff-ttl (long (max 1 (long (or expiry-epochs default-auto-storage-voucher-expiry-epochs))))
+                prefix (let [p (some-> dac-id-prefix str str/trim not-empty)]
+                         (or p "vdac-browser-storage"))
+                dac-id (str prefix "-" eff-ep)
+                rec (spend-dac/issue-spend-dac
+                     norm-pk
+                     privkey-bytes
+                     {:dac-id dac-id
+                      :holder norm-pk
+                      :cap eff-cap
+                      :issued-epoch eff-ep
+                      :expiry-epoch (+ eff-ep eff-ttl)
+                      :allowed-ops spend-dac/default-faucet-allowed-ops})
+                next-st (assoc-in base-st [:spend-dacs dac-id] rec)
+                stamped (if (and (some? req-id) (not (str/blank? (str req-id))))
+                          (assoc rec :nonce (str req-id))
+                          rec)]
+            {:ok? true
+             :provisioned? true
+             :state next-st
+             :voucher stamped
+             :dac-id dac-id
+             :effective-epoch eff-ep}))))))
+
 (defn resolve-trusted-dac-anchors
   "Pure Sans-IO resolver for trusted Spend-DAC issuer pubkeys on full-node/infra RPC servers.
    Precedence:

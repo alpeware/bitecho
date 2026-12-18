@@ -39,6 +39,7 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.storage.chunk-fetch :as chunk-fetch]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.rpc :as transport-rpc]
             [bitecho.webauthn :as webauthn]
             [cljs.reader :as edn]
             [clojure.string :as str]
@@ -5624,32 +5625,57 @@
                          (.catch (fn [err]
                                    (try-url! (inc idx) (str (or (when err (.-message err)) err "fetch-error")))))))))]
            (if prefer-rpc?
-             (ln-shared/storage-rpc-get-blob!
-              nil
-              {:cid expected-cid
-               :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
-               :voucher (or (:voucher opts-clj) (get opts-clj "voucher"))
-               :spend-dac-id (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))}
-              {:pubkey-hex rpc-pk
-               :privkey-bytes rpc-sk
-               :relay-url rpc-base
-               :relay-only? true
-               :wire-available? false
-               :state-snapshot (let [ls (or (:light-state node-snap) node-snap)]
-                                 (when (map? ls)
-                                   (select-keys ls [:epoch :spend-dacs :faucet-spend-dacs])))}
-              {:send-http-rpc! browser-http-rpc-sender!
-               :emit-diagnose! (fn [diag]
-                                 (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}
-              (fn [rpc-res]
-                (if (:ok? rpc-res)
-                  (resolve #js {"ok" true
-                                "cid" (:cid rpc-res)
-                                "bytes" (:bytes rpc-res)
-                                "contentType" "application/octet-stream"
-                                "transport" (name (or (:transport rpc-res) :http))
-                                "error" nil})
-                  (try-url! 0 (name (or (:error rpc-res) :storage-rpc-failed))))))
+             (let [explicit-v (or (:voucher opts-clj) (get opts-clj "voucher"))
+                   explicit-did (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))
+                   ls-base (let [ls (or (:light-state node-snap) node-snap)]
+                             (when (map? ls) ls))
+                   eff-ep (long (max (long (or (:epoch ls-base) 0))
+                                     (long (or (:finalized-epoch ls-base) 0))))
+                   prov-res (when (and (nil? explicit-v) (nil? explicit-did))
+                              (transport-rpc/ensure-self-signed-storage-voucher
+                               (or ls-base {})
+                               {:op :blob-get-chunk
+                                :pubkey-hex rpc-pk
+                                :privkey-bytes rpc-sk
+                                :current-epoch eff-ep
+                                :dac-id-prefix "vdac-browser-storage"}))
+                   _ (when (and (:provisioned? prov-res) na @na)
+                       (let [new-dacs (get-in prov-res [:state :spend-dacs])]
+                         (swap! na assoc-in [:light-state :spend-dacs] new-dacs)
+                         (browser/persist-state! (browser/sanitize-state-for-persistence @na))))
+                   _ (when-let [diag (:diagnose prov-res)]
+                       (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
+                   eff-ls (if (:provisioned? prov-res)
+                            (:state prov-res)
+                            ls-base)
+                   state-snap (when (map? eff-ls)
+                                (-> (select-keys eff-ls [:epoch :spend-dacs :faucet-spend-dacs])
+                                    (assoc :epoch eff-ep)))]
+               (ln-shared/storage-rpc-get-blob!
+                nil
+                {:cid expected-cid
+                 :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
+                 :voucher explicit-v
+                 :spend-dac-id explicit-did}
+                {:pubkey-hex rpc-pk
+                 :privkey-bytes rpc-sk
+                 :relay-url rpc-base
+                 :relay-only? true
+                 :wire-available? false
+                 :current-epoch eff-ep
+                 :state-snapshot state-snap}
+                {:send-http-rpc! browser-http-rpc-sender!
+                 :emit-diagnose! (fn [diag]
+                                   (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}
+                (fn [rpc-res]
+                  (if (:ok? rpc-res)
+                    (resolve #js {"ok" true
+                                  "cid" (:cid rpc-res)
+                                  "bytes" (:bytes rpc-res)
+                                  "contentType" "application/octet-stream"
+                                  "transport" (name (or (:transport rpc-res) :http))
+                                  "error" nil})
+                    (try-url! 0 (name (or (:error rpc-res) :storage-rpc-failed)))))))
              (try-url! 0 nil))))))))
 
 (def ^:private trusted-artifact-origins

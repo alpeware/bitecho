@@ -10,7 +10,10 @@
      idempotent dedupe, fail-closed `:storage-voucher-insufficient` + `:diagnose`).
    - Fail-closed HTTP `/artifact/v1/blob` enforcement gate (`evaluate-http-artifact-enforcement`),
      keeping peer replication and exempt public-web/bootstrap/health/public-app GET paths intact."
-  (:require [bitecho.core.infra :as infra]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.infra :as infra]
+            [bitecho.crypto :as crypto]
+            [bitecho.shell.browser :as browser]
             [bitecho.status.core :as status-core]
             [bitecho.transport.rpc :as rpc]
             [clojure.string :as str]
@@ -443,3 +446,99 @@
       (is (= "shadow" (get-in str-out ["storage_rpc_metering" "mode"])))
       (is (= 7 (get-in str-out ["storage_rpc_metering" "would_charge_count"])))
       (is (= 42 (get-in str-out ["storage_rpc_metering" "total_ech_metered"]))))))
+
+;; =============================================================================
+;; 6. lumen-0173: Browser Storage-RPC Auto-Voucher Provision & Persistence
+;; =============================================================================
+
+(deftest ensure-self-signed-storage-voucher-prop-test
+  (testing "ensure-self-signed-storage-voucher auto-mints bounded Ed25519 Spend-DAC when absent, reuses when present, preserves server fail-closed anchor verification, and survives browser persistence"
+    (let [kp (crypto/generate-keypair)
+          pk-hex (str/lower-case (basalt/bytes->hex (:public-key kp)))
+          sk-bytes (:private-key kp)
+          other-kp (crypto/generate-keypair)
+          other-pk (str/lower-case (basalt/bytes->hex (:public-key other-kp)))
+          prop (prop/for-all [ep (gen/choose 100 500000)
+                              cap (gen/choose 100 200000)
+                              op (gen/elements [:blob-get-chunk :blob-put-chunk :pointer-get :pointer-put])
+                              use-finalized? gen/boolean]
+                             (let [init-st (if use-finalized?
+                                             {:epoch 0 :finalized-epoch ep}
+                                             {:epoch ep})
+                                   r1 (rpc/ensure-self-signed-storage-voucher
+                                       init-st
+                                       {:op op
+                                        :pubkey-hex pk-hex
+                                        :privkey-bytes sk-bytes
+                                        :cap cap
+                                        :req-id (str "req-" ep "-1")
+                                        :dac-id-prefix "vdac-browser-storage"})
+                                   st1 (:state r1)
+                                   v1 (:voucher r1)
+                                   ;; Second call must reuse existing voucher without re-minting
+                                   r2 (rpc/ensure-self-signed-storage-voucher
+                                       st1
+                                       {:op op
+                                        :pubkey-hex pk-hex
+                                        :privkey-bytes sk-bytes
+                                        :cap cap
+                                        :req-id (str "req-" ep "-2")
+                                        :dac-id-prefix "vdac-browser-storage"})
+                                   ;; Server verification succeeds for trusted anchor, fails closed for untrusted
+                                   srv-ok (rpc/verify-storage-rpc-voucher-balance
+                                           v1
+                                           {:current-epoch ep
+                                            :trusted-dac-anchors #{pk-hex}
+                                            :op op
+                                            :verified-sender pk-hex})
+                                   srv-untrusted (rpc/verify-storage-rpc-voucher-balance
+                                                  v1
+                                                  {:current-epoch ep
+                                                   :trusted-dac-anchors #{other-pk}
+                                                   :op op
+                                                   :verified-sender pk-hex})
+                                   ;; Browser persistence round-trip must preserve Spend-DAC intact
+                                   persisted (browser/sanitize-state-for-persistence {:light-state st1})
+                                   persisted-ls (:light-state persisted)
+                                   reselected (rpc/select-storage-rpc-voucher
+                                               persisted-ls
+                                               {:op op
+                                                :current-epoch ep
+                                                :req-id (str "req-" ep "-3")})
+                                   srv-after-persist (rpc/verify-storage-rpc-voucher-balance
+                                                      (:voucher reselected)
+                                                      {:current-epoch ep
+                                                       :trusted-dac-anchors #{pk-hex}
+                                                       :op op
+                                                       :verified-sender pk-hex})]
+                               (and (true? (:ok? r1))
+                                    (true? (:provisioned? r1))
+                                    (= (str "vdac-browser-storage-" ep) (:dac-id r1))
+                                    (true? (:ok? r2))
+                                    (false? (:provisioned? r2))
+                                    (= (:dac-id r1) (:dac-id r2))
+                                    (true? (:ok? srv-ok))
+                                    (= cap (:balance srv-ok))
+                                    (false? (:ok? srv-untrusted))
+                                    (= 0 (:balance srv-untrusted))
+                                    (true? (:ok? reselected))
+                                    (true? (:ok? srv-after-persist))
+                                    (= cap (:balance srv-after-persist)))))]
+      (is (:pass? (tc/quick-check 25 prop)))))
+
+  (testing "ensure-self-signed-storage-voucher fails closed with counted :diagnose when keys missing or epoch <= 0 (Rule 5)"
+    (let [kp (crypto/generate-keypair)
+          pk-hex (str/lower-case (basalt/bytes->hex (:public-key kp)))
+          sk-bytes (:private-key kp)
+          r-no-sk (rpc/ensure-self-signed-storage-voucher
+                   {:epoch 300000}
+                   {:op :blob-get-chunk :pubkey-hex pk-hex :privkey-bytes nil})
+          r-no-ep (rpc/ensure-self-signed-storage-voucher
+                   {:epoch 0 :finalized-epoch 0}
+                   {:op :blob-get-chunk :pubkey-hex pk-hex :privkey-bytes sk-bytes})]
+      (is (false? (:ok? r-no-sk)))
+      (is (false? (:provisioned? r-no-sk)))
+      (is (= :storage-voucher-auto-provision-skipped (get-in r-no-sk [:diagnose :reason])))
+      (is (false? (:ok? r-no-ep)))
+      (is (false? (:provisioned? r-no-ep)))
+      (is (= :storage-voucher-auto-provision-skipped (get-in r-no-ep [:diagnose :reason]))))))
