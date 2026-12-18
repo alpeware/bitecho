@@ -40,6 +40,15 @@
                                "--enable-native-access=ALL-UNNAMED"
                                "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
                                "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"]}
+           :fast {:extra-paths ["test"]
+                  :extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}
+                               org.clojure/data.fressian {:mvn/version "1.1.0"}}
+                  :main-opts ["-m" "bitecho.fast-test-runner"]
+                  :jvm-opts ["-Djava.awt.headless=true"
+                             "-XX:+IgnoreUnrecognizedVMOptions" "--sun-misc-unsafe-memory-access=allow"
+                             "--enable-native-access=ALL-UNNAMED"
+                             "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
+                             "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"]}
            :test {:extra-paths ["test" "dev"]
                   :extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}
                                org.clojure/data.fressian {:mvn/version "1.1.0"}
@@ -66,6 +75,10 @@
                        :extra-deps {org.clojure/clojurescript {:mvn/version "1.11.132"}
                                     org.clojure/test.check {:mvn/version "1.1.1"}}
                        :main-opts ["-m" "bitecho.cljs-runner"]}
+           :test-cljs-fast {:extra-paths ["test"]
+                            :extra-deps {org.clojure/clojurescript {:mvn/version "1.11.132"}
+                                         org.clojure/test.check {:mvn/version "1.1.1"}}
+                            :main-opts ["-m" "bitecho.cljs-runner" "--fast"]}
            :build-browser {:extra-deps {org.clojure/clojurescript {:mvn/version "1.11.132"}}}
            :lint {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2026.01.19"}
                                  org.clojure/test.check {:mvn/version "1.1.1"}

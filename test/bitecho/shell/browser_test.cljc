@@ -1194,7 +1194,7 @@
          (is (re-find #"remove-validator" script))))))
 
 #?(:clj
-   (deftest test-browser-bundle-and-index-html-refresh-restore-wiring
+   (deftest ^:integration test-browser-bundle-and-index-html-refresh-restore-wiring
      (testing "M1 & L7: legacy.html wires BitechoBrowser.loadStateFromIndexedDB and index.html serves Hive Chat UI (./chat.js, never legacy.js)"
        (let [index-f (if (.exists (io/file "resources/public/index.html"))
                        (io/file "resources/public/index.html")
