@@ -8254,6 +8254,9 @@
    (cmd-run! config-file nil))
   ([config-file extra-opts]
    (let [cfg (merge (read-config-file-or-exit! config-file) extra-opts)
+         merged-pols (merge-with merge (:subnet-policies cfg) (get-in cfg [:http :relay :subnet-policies]))
+         _ (when (seq merged-pols)
+             (reset! active-subnet-policies-atom merged-pols))
          node (start-validator-mesh-node!
                cfg
                {:on-ready (fn [{:keys [http-port]}]

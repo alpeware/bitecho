@@ -7,6 +7,7 @@
             [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
@@ -778,15 +779,25 @@
 (def ^:private extract-gossip-msg-id "Alias for `core-mesh/extract-gossip-msg-id`." core-mesh/extract-gossip-msg-id)
 (def ensure-fressian-wire-bytes "Alias for `core-mesh/ensure-fressian-wire-bytes`." core-mesh/ensure-fressian-wire-bytes)
 
+(defonce ^:private active-subnet-policies-atom
+  (atom {}))
+
+(defn set-active-subnet-policies!
+  "Sets the active server-side `:subnet-policies` map enforced by JVM mesh DC ingress,
+   gossip fanout, and replay (`lumen-0176`, BIP B Flip #3 parity with Node `full_node_main.cljs`)."
+  [policies]
+  (reset! active-subnet-policies-atom (if (map? policies) policies {})))
+
 (defn forward-gossip-to-agents!
   "Forwards a frozen gossip network event to all connected agent DataChannels, optionally excluding a sender.
-   Deduplicates messages per agent connection using :sent-msg-ids and enforces Fressian wire encoding.
-   Drops malformed or non-Fressian garbage bytes with counted diagnostic effect across active agent connections."
+   Deduplicates messages per agent connection using :sent-msg-ids, enforces Fressian wire encoding and
+   BIP B Flip #3 confidentiality policies (`active-subnet-policies-atom`), and drops malformed bytes loudly."
   [agent-conns frozen-evt exclude-sender]
   (mesh-shared/forward-gossip-to-agents!
    agent-conns frozen-evt exclude-sender
    {:apply-event! apply-mesh-conn-event!
-    :require-established? false}))
+    :require-established? false
+    :subnet-policies @active-subnet-policies-atom}))
 
 (defn forward-relay-agent-effect!
   "Forwards an admitted relay `:forward-to-agents` effect (broadcasts incl. zero-burn
@@ -931,7 +942,8 @@
   [shell-node agent-conns conn-key]
   (mesh-shared/replay-cached-gossip-to-agent!
    (query-node-state shell-node 200) agent-conns conn-key
-   {:apply-event! apply-mesh-conn-event!}))
+   {:apply-event! apply-mesh-conn-event!
+    :subnet-policies @active-subnet-policies-atom}))
 
 (def build-validator-chain-state-snapshot "Alias for `core-mesh/build-validator-chain-state-snapshot`." core-mesh/build-validator-chain-state-snapshot)
 
@@ -1124,10 +1136,21 @@
                                      (try (api/close! agent-node) (catch Exception _ nil))))
 
                                  :else
-                                 (do
-                                   (async/put! (:network-in shell-node) unwrapped)
-                                   (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
-                                     (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped)))
+                                 (let [conf-ok? (if (= (:type unwrapped) :receive-gossip)
+                                                  (let [cr (relay/check-gossip-wire-confidentiality
+                                                            @active-subnet-policies-atom
+                                                            (:payload evt))]
+                                                    (when-not (:ok? cr)
+                                                      (log-mesh-error
+                                                       (str "Rejected DC gossip by confidentiality policy: "
+                                                            (name (or (:error cr) :cleartext-rejected-on-encrypted-subnet)))
+                                                       nil))
+                                                    (boolean (:ok? cr)))
+                                                  true)]
+                                   (when conf-ok?
+                                     (async/put! (:network-in shell-node) unwrapped)
+                                     (when (and (= (:type unwrapped) :receive-gossip) agent-conns)
+                                       (forward-gossip-to-agents! agent-conns (:payload evt) (:sender unwrapped))))
                                    (when (and (not= (:type unwrapped) :receive-gossip)
                                               (:recipient unwrapped)
                                               agent-conns)
@@ -1383,7 +1406,10 @@
   ([config]
    (start-mesh-node! config {}))
   ([config opts]
-   (let [node-id (or (:node/id config) (:node-id config) :node-1)
+   (let [merged-pols (merge-with merge (:subnet-policies config) (get-in config [:http :relay :subnet-policies]))
+         _ (when (seq merged-pols)
+             (set-active-subnet-policies! merged-pols))
+         node-id (or (:node/id config) (:node-id config) :node-1)
          state-dir (or (:state-dir config) "data")
          identity (or (:identity opts) (identity/load-or-create-node-identity! state-dir node-id))
          transport (or (:transport opts) (:transport config) :datachannel)

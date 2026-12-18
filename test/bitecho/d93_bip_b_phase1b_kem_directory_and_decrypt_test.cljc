@@ -1699,4 +1699,52 @@
       (is (some #(= :cleartext-rejected-on-encrypted-subnet (:reason %)) @diags))
       (is (some #(= :encrypted-broadcast-epoch-revoked (:reason %)) @diags))
       (mesh-shared/forward-gossip-to-agents! agent-conns ok-env sender-pub {:apply-event! apply-ev! :subnet-policies pols})
-      (is (= 1 (count @delivered))))))
+      (is (= 1 (count @delivered)))))
+
+  #?(:clj
+     (testing "lumen-0176 parity: full_node_main.cljs cmd-run! and JVM shell/mesh.clj enforce active-subnet-policies-atom on validator DC ingress/fanout/replay"
+       (let [fnm (slurp "src/bitecho/full_node_main.cljs")
+             mesh-clj (slurp "src/bitecho/shell/mesh.clj")
+             mesh-ns (do (require 'bitecho.shell.mesh) (find-ns 'bitecho.shell.mesh))
+             set-pols! (ns-resolve mesh-ns 'set-active-subnet-policies!)
+             fwd-fn (ns-resolve mesh-ns 'forward-gossip-to-agents!)
+             sender-kp (crypto/generate-keypair)
+             sender-pub (basalt/bytes->hex (:public-key sender-kp))
+             sender-priv (:private-key sender-kp)
+             peer-kp (crypto/generate-keypair)
+             peer-pub (basalt/bytes->hex (:public-key peer-kp))
+             sub "chat/simon-nexus-axiom"
+             pols {sub {:speak-policy :allowlist
+                        :read-policy :allowlist
+                        :allowlist #{sender-pub peer-pub}
+                        :confidentiality/mode :encrypted-members
+                        :confidentiality/reject-cleartext? true
+                        :confidentiality/min-key-epoch 2}}
+             delivered (atom [])
+             agent-conns (atom {peer-pub {:channel-id 0
+                                          :subscribed-subnets #{sub}
+                                          :sent-msg-ids (atom #{})
+                                          :on-message (fn [wb] (swap! delivered conj wb))}})
+             clear-env (light-core/build-gossip-envelope
+                        sender-pub sender-priv
+                        (fressian/encode-canonical {:type :p2p-broadcast :subnet-id sub :sender sender-pub :seq 1 :text "jvm-dc-clear" :epoch 303500})
+                        0 sub)
+             emk2 (crypto/sha256 (fressian/utf8->bytes "jvm-dc-emk-2"))
+             ok-inner (:envelope (sb/seal-subnet-broadcast
+                                  {:subnet-id sub :sender sender-pub :privkey sender-priv
+                                   :suite-id sb/mti-cipher-suite :epoch 303500
+                                   :key-epoch 2 :seq 2 :text "jvm-dc-ok"
+                                   :burn-amount 0 :epoch-master-key emk2 :timestamp-ms 100200}))
+             ok-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)]
+         (is (some? set-pols!))
+         (is (str/includes? fnm "(merge-with merge (:subnet-policies cfg) (get-in cfg [:http :relay :subnet-policies]))"))
+         (is (str/includes? mesh-clj "relay/check-gossip-wire-confidentiality"))
+         (when set-pols!
+           (try
+             (set-pols! pols)
+             (fwd-fn agent-conns clear-env sender-pub)
+             (is (= 0 (count @delivered)))
+             (fwd-fn agent-conns ok-env sender-pub)
+             (is (= 1 (count @delivered)))
+             (finally
+               (set-pols! {}))))))))
