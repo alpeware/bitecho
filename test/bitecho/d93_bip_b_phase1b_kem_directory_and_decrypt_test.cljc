@@ -1129,3 +1129,138 @@
                        (restore!)
                        (done))))
                  120))))))
+
+(deftest outbound-encrypted-broadcast-auto-seal-test
+  (testing "prepare-broadcast auto-seals with Hybrid Ed25519+ML-DSA-65 when active epoch key is cached, pre-records self-echo dedup, fails closed when :require-pqc? lacks PQC keys, and roundtrips end-to-end"
+    (let [sender-kp (crypto/generate-keypair)
+          sender-pub (basalt/bytes->hex (:public-key sender-kp))
+          sender-priv (:private-key sender-kp)
+          peer-kp (crypto/generate-keypair)
+          peer-pub (basalt/bytes->hex (:public-key peer-kp))
+          peer-priv (:private-key peer-kp)
+          dsa-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "outbound-e2ee-dsa-seed-1")))
+          dsa-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
+          dsa-sk (:private-key dsa-kp)
+          ep-key (crypto/sha256 (fressian/utf8->bytes "outbound-e2ee-epoch2-master-key"))
+          sub "chat/simon-nexus-axiom"
+          kr (-> (sb/init-keybox-keyring-state)
+                 (assoc-in [:subnets sub] {:min-key-epoch 1
+                                           :current-key-epoch 2
+                                           :last-bundle-cid "63865c6302b59dc865cb14dbe62abe25c83a5459aa8c5d918ceeda02361dd543"
+                                           :keys {2 {:epoch-master-key ep-key :key-epoch 2}}}))
+          st-sender (-> (light-core/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
+                        (assoc :keybox-keyring kr))
+          st-peer (-> (light-core/init-light-state {:pubkey peer-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
+                      (assoc :keybox-keyring kr))
+          pqc-opts {:mldsa65-pk-hex dsa-pk-hex :mldsa65-privkey-bytes dsa-sk}
+          prep (light-core/prepare-broadcast st-sender
+                                             {"subnet_id" sub "text" "HELLO-PHASE2A-E2EE" "now_ms" 1797567000000}
+                                             sender-priv
+                                             pqc-opts)
+          wire-env (first (:net-envelopes prep))
+          inner-payload (when wire-env (light-core/unwrap-wire-message wire-env))
+          ;; Peer decrypts with --require-pqc
+          peer-rx (light-core/handle-wire-payload st-peer wire-env peer-priv {:require-pqc? true :now-ms 1797567000100})
+          ;; Self-echo to sender is deduplicated (zero duplicate broadcast-received)
+          self-rx (light-core/handle-wire-payload (:state prep) wire-env sender-priv {:require-pqc? true :now-ms 1797567000200})
+          ;; Commit delivery propagates encrypted + key_epoch + suite_id + msg_id
+          committed (light-core/commit-delivery-outcome (:state prep)
+                                                        (:fanout-intent prep)
+                                                        {:mesh-submitted? true :mesh-peers-targeted 1 :now-ms 1797567000300})
+          ;; Fail-closed when :require-pqc? true and ML-DSA-65 keys are absent (NO cleartext downgrade!)
+          fail-pqc (light-core/prepare-broadcast st-sender
+                                                 {"subnet_id" sub "text" "MUST-NOT-DOWNGRADE" "now_ms" 1797567000400}
+                                                 sender-priv
+                                                 nil)
+          ;; Axiom M1 / Lumen M1: keyring-tracked subnet with missing or malformed key MUST fail closed (NO cleartext downgrade!)
+          st-missing-key (assoc-in st-sender [:keybox-keyring :subnets sub :keys] {})
+          fail-missing (light-core/prepare-broadcast st-missing-key
+                                                     {"subnet_id" sub "text" "MUST-FAIL-CLOSED-NO-KEY" "now_ms" 1797567000450}
+                                                     sender-priv
+                                                     pqc-opts)
+          st-malformed-key (assoc-in st-sender [:keybox-keyring :subnets sub :keys 2 :epoch-master-key] (fressian/utf8->bytes "too-short"))
+          fail-malformed (light-core/prepare-broadcast st-malformed-key
+                                                       {"subnet_id" sub "text" "MUST-FAIL-CLOSED-BAD-KEY" "now_ms" 1797567000460}
+                                                       sender-priv
+                                                       pqc-opts)
+          ;; Explicit :cleartext? true escape hatch or subnet without keybox still emits :p2p-broadcast
+          prep-clear (light-core/prepare-broadcast st-sender
+                                                   {"subnet_id" "bitecho.org/welcome-01" "text" "PUBLIC-GREETING" "now_ms" 1797567000500}
+                                                   sender-priv
+                                                   pqc-opts)
+          clear-payload (when-let [e (first (:net-envelopes prep-clear))]
+                          (light-core/unwrap-wire-message e))]
+      (is (true? (:ok? prep)) (pr-str prep))
+      (is (= :p2p-encrypted-broadcast (:bitecho/type inner-payload)))
+      (is (= 2 (:key-epoch inner-payload)))
+      (is (= :hybrid-ed25519-mldsa65 (:sig-alg inner-payload)))
+      (is (= sub (or (:subnet-id wire-env) (get-in wire-env [:event :subnet-id]))))
+      (is (true? (:p2p-broadcast? wire-env)))
+      (is (true? (get-in prep [:response "encrypted"])))
+      (is (= 2 (get-in prep [:response "key_epoch"])))
+      (is (true? (get-in committed [:response "encrypted"])))
+      (is (= 2 (get-in committed [:response "key_epoch"])))
+      (is (= (get-in prep [:response "msg_id"]) (get-in committed [:response "msg_id"])))
+      (is (some #(and (= "broadcast-received" (get % "event"))
+                      (= "HELLO-PHASE2A-E2EE" (get % "text"))
+                      (true? (get % "encrypted"))
+                      (= 2 (get % "key_epoch")))
+                (:stdout-events peer-rx))
+          (pr-str (:stdout-events peer-rx)))
+      (is (empty? (filter #(= "broadcast-received" (get % "event")) (:stdout-events self-rx)))
+          "Self-echo must be deduplicated via :encrypted-broadcast-dedup")
+      (is (false? (:ok? fail-pqc)) "Must fail closed rather than downgrade to cleartext under :require-pqc?")
+      (is (empty? (:net-envelopes fail-pqc)))
+      (is (some #(= :diagnose (:effect %)) (:effects fail-pqc)))
+      (is (false? (:ok? fail-missing)) "Keyring-tracked subnet with missing key must fail closed")
+      (is (= "encrypted-broadcast-missing-key" (get-in fail-missing [:response "error"])))
+      (is (empty? (:net-envelopes fail-missing)))
+      (is (some #(= :encrypted-broadcast-missing-key (:reason %)) (:effects fail-missing)))
+      (is (false? (:ok? fail-malformed)) "Keyring-tracked subnet with malformed key must fail closed")
+      (is (= "encrypted-broadcast-missing-key" (get-in fail-malformed [:response "error"])))
+      (is (empty? (:net-envelopes fail-malformed)))
+      (is (true? (:ok? prep-clear)))
+      (is (= :p2p-broadcast (:bitecho/type clear-payload)))
+      #?(:clj
+         (let [bsrc (slurp "src/bitecho/browser_main.cljs")]
+           (is (str/includes? bsrc "hydrate-browser-live-mldsa65!"))
+           (is (str/includes? bsrc "\"encrypted\""))
+           (is (str/includes? bsrc "\"keyEpoch\""))
+           (is (str/includes? bsrc "privkey\n                                                    pqc-opts)"))))))
+  (testing "Generative property (25 trials): active epoch keybox always produces encrypted gossip envelope that peer decrypts to exact plaintext"
+    (let [sender-kp (crypto/generate-keypair)
+          sender-pub (basalt/bytes->hex (:public-key sender-kp))
+          sender-priv (:private-key sender-kp)
+          peer-kp (crypto/generate-keypair)
+          peer-pub (basalt/bytes->hex (:public-key peer-kp))
+          peer-priv (:private-key peer-kp)
+          dsa-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes "outbound-e2ee-prop-dsa")))
+          pqc-opts {:mldsa65-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
+                    :mldsa65-privkey-bytes (:private-key dsa-kp)}
+          sub "chat/simon-nexus-axiom"
+          res (tc/quick-check
+               25
+               (prop/for-all [ep-k (gen/choose 1 10)
+                              txt (gen/such-that #(not (str/blank? %)) gen/string-ascii 20)]
+                             (let [ep-key (crypto/sha256 (fressian/utf8->bytes (str "prop-key-" ep-k)))
+                                   kr (-> (sb/init-keybox-keyring-state)
+                                          (assoc-in [:subnets sub] {:min-key-epoch 1
+                                                                    :current-key-epoch ep-k
+                                                                    :keys {ep-k {:epoch-master-key ep-key :key-epoch ep-k}}}))
+                                   st-s (assoc (light-core/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
+                                               :keybox-keyring kr)
+                                   st-p (assoc (light-core/init-light-state {:pubkey peer-pub} {:subnet-id sub :epoch 299200 :require-pqc? true})
+                                               :keybox-keyring kr)
+                                   prep (light-core/prepare-broadcast st-s {"subnet_id" sub "text" txt "now_ms" 1797567000000} sender-priv pqc-opts)
+                                   env (first (:net-envelopes prep))
+                                   inner (when env (light-core/unwrap-wire-message env))
+                                   rx (when env (light-core/handle-wire-payload st-p env peer-priv {:require-pqc? true :now-ms 1797567000100}))]
+                               (and (:ok? prep)
+                                    (= :p2p-encrypted-broadcast (:bitecho/type inner))
+                                    (= ep-k (:key-epoch inner))
+                                    (boolean (some #(and (= "broadcast-received" (get % "event"))
+                                                         (= txt (get % "text"))
+                                                         (true? (get % "encrypted"))
+                                                         (= ep-k (get % "key_epoch")))
+                                                   (:stdout-events rx)))))))]
+      (is (:pass? res) (pr-str res)))))

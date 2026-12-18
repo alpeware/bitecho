@@ -97,6 +97,7 @@
 (defonce ^:private event-seq-atom (atom 0))
 
 (declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys! browser-artifact-base-url)
+(declare hydrate-browser-live-mldsa65!)
 
 (defn emit-browser-event!
   "Emits a normalized v1.0.0 event to all `BitechoLightNode.onEvent` subscribers.
@@ -3356,12 +3357,14 @@
                             "devnet.bitecho.org")]
          (if-not privkey
            (clj->js {:ok false :error "hardware-unlock-required"})
-           (let [cmd-res (light-core/handle-command (:light-state node)
+           (let [pqc-opts (or (:live-mldsa65 node) (hydrate-browser-live-mldsa65! na))
+                 cmd-res (light-core/handle-command (:light-state node)
                                                     {"cmd" "broadcast"
                                                      "text" (str text)
                                                      "message" (str text)
                                                      "subnet_id" (str eff-subnet)}
-                                                    privkey)
+                                                    privkey
+                                                    pqc-opts)
                  new-st (:state cmd-res)
                  out-envs (:net-envelopes cmd-res)
                  resp (:response cmd-res)
@@ -5200,6 +5203,26 @@
                                           "error" (when-not cmd-ok?
                                                     (or (get resp "error") "mesh-submit-failed"))}))))))))))
 
+(defn hydrate-browser-live-mldsa65!
+  "Returns unlocked in-memory `:live-mldsa65` signing credentials for `na`, lazily deriving
+   a deterministic ML-DSA-65 keypair from `(kp/derive-domain-key provider \"bitecho-bip047-mldsa65-seed-v2\")`
+   when absent so Browser outbound `:p2p-encrypted-broadcast` messages sign with Hybrid
+   Ed25519+ML-DSA-65. Never persists `:live-mldsa65` to IndexedDB/localStorage."
+  [na]
+  (when (and na @na)
+    (let [node @na]
+      (or (:live-mldsa65 node)
+          (when-let [provider (active-browser-key-provider node)]
+            (try
+              (when-let [dsa-seed (kp/derive-domain-key provider "bitecho-bip047-mldsa65-seed-v2")]
+                (let [dsa-kp (pqc/mldsa65-keygen-deterministic dsa-seed)]
+                  (when (:ok? dsa-kp)
+                    (let [live {:mldsa65-pk-hex (str/lower-case (basalt/bytes->hex (:public-key dsa-kp)))
+                                :mldsa65-privkey-bytes (:private-key dsa-kp)}]
+                      (swap! na assoc :live-mldsa65 live)
+                      live))))
+              (catch :default _ nil)))))))
+
 (defn send-broadcast-v1
   "D40.4 v1.0.0: Multi-line UTF-8 safe subnet broadcast sender accepting either
    `(subnetId, text)` positional or `({subnetId, text})` object.
@@ -5241,12 +5264,14 @@
                                     "burn" 0
                                     "error" "hardware-unlock-required"})
            (let [now-ms (.now js/Date)
+                 pqc-opts (or (:live-mldsa65 node) (hydrate-browser-live-mldsa65! na))
                  prep-res (light-core/prepare-broadcast (:light-state node)
                                                         {"subnet_id" sub-id
                                                          "text" text
                                                          "message" text
                                                          "now_ms" now-ms}
-                                                        privkey)
+                                                        privkey
+                                                        pqc-opts)
                  out-envs (:net-envelopes prep-res)
                  intent (:fanout-intent prep-res)]
              (if-not (and (:ok? prep-res) (seq out-envs))
@@ -5281,6 +5306,10 @@
                      cmd-ok? (boolean (:ok? committed))
                      out-sub (or (get resp "subnet_id") sub-id)
                      out-seq (get resp "seq")
+                     out-msg-id (get resp "msg_id")
+                     out-encrypted? (true? (get resp "encrypted"))
+                     out-key-epoch (get resp "key_epoch")
+                     out-suite-id (get resp "suite_id")
                      out-burn (long (or (get resp "burn") 0))]
                  (swap! na (fn [curr]
                              (-> curr
@@ -5289,14 +5318,18 @@
                                  (update :chat-history
                                          (fn [h]
                                            (conj (vec (or h []))
-                                                 {:timestamp (.toISOString (js/Date.))
-                                                  :direction :outgoing
-                                                  :peer out-sub
-                                                  :sessionId out-sub
-                                                  :seq out-seq
-                                                  :text text
-                                                  :status (if cmd-ok? :sent :failed)
-                                                  :error (when-not cmd-ok? (get resp "error"))}))))))
+                                                 (cond-> {:timestamp (.toISOString (js/Date.))
+                                                          :direction :outgoing
+                                                          :peer out-sub
+                                                          :sessionId out-sub
+                                                          :seq out-seq
+                                                          :text text
+                                                          :status (if cmd-ok? :sent :failed)
+                                                          :error (when-not cmd-ok? (get resp "error"))}
+                                                   out-msg-id (assoc :msgId out-msg-id)
+                                                   out-encrypted? (assoc :encrypted true)
+                                                   (some? out-key-epoch) (assoc :keyEpoch out-key-epoch)
+                                                   out-suite-id (assoc :suiteId out-suite-id))))))))
                  (doseq [diag-ev (:stdout-events committed)]
                    (emit-browser-event! na (assoc diag-ev :type "diagnose" :timestamp-ms (.now js/Date))))
                  (browser/persist-state! (browser/sanitize-state-for-persistence @na))
@@ -5304,7 +5337,11 @@
                  (js/Promise.resolve #js {"ok" cmd-ok?
                                           "subnetId" out-sub
                                           "seq" out-seq
+                                          "msgId" out-msg-id
                                           "burn" out-burn
+                                          "encrypted" out-encrypted?
+                                          "keyEpoch" out-key-epoch
+                                          "suiteId" out-suite-id
                                           "meshSubmitted" mesh-ok?
                                           "p2pDirect" p2p-ok?
                                           "peersTargeted" (+ mesh-peers p2p-peers)
