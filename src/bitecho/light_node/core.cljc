@@ -13702,6 +13702,49 @@
         :stdout-events []
         :effects []}))))
 
+(defn resolve-keybox-trusted-stewards
+  "FIX-KEYBOX-TRUSTED-STEWARDS-BOOTSTRAP-FALLBACK (Pure Sans-IO):
+   Resolves trusted BIP B epoch keybox steward principals and quorum threshold from
+   light-node `state` with strict precedence:
+   1. Explicit `[:bootstrap :stewards]` (non-empty)
+   2. Signed W4_MS bootstrap quorum `[:bootstrap :principal-proof :multisig-descriptor]`
+      (`{:members [...] :threshold k}`)
+   3. Subnet policy stewards `[:subnet-policies <sub-key> :stewards]`
+   Returns `{:trusted-stewards [...] :threshold k}` (omitting `:threshold` when not specified)
+   or `{}` when no stewards are configured (so `sb/verify-epoch-keybox-bundle` fails closed)."
+  [state eff-sub]
+  (let [norm-list (fn [xs]
+                    (into []
+                          (keep (fn [x]
+                                  (when (some? x)
+                                    (let [s (str/trim (str x))]
+                                      (when-not (str/blank? s) s)))))
+                          (or xs [])))
+        sub-key (when (string? eff-sub) (str/lower-case (str/trim eff-sub)))
+        boot (:bootstrap state)
+        boot-stewards (norm-list (or (:stewards boot) (get boot "stewards")))
+        ms-desc (or (get-in boot [:principal-proof :multisig-descriptor])
+                    (get-in boot ["principal-proof" "multisig-descriptor"]))
+        ms-members (norm-list (or (:members ms-desc) (get ms-desc "members")))
+        ms-thresh (parse-long-safe (or (:threshold ms-desc) (get ms-desc "threshold")) nil)
+        pol-stewards (when sub-key
+                       (norm-list (or (get-in state [:subnet-policies sub-key :stewards])
+                                      (get-in state [:subnet-policies eff-sub :stewards]))))]
+    (cond
+      (seq boot-stewards)
+      (let [t (parse-long-safe (or (:steward-threshold boot) (get boot "steward-threshold")) nil)]
+        (cond-> {:trusted-stewards boot-stewards}
+          (and (integer? t) (pos? t)) (assoc :threshold t)))
+
+      (seq ms-members)
+      (cond-> {:trusted-stewards ms-members}
+        (and (integer? ms-thresh) (pos? ms-thresh)) (assoc :threshold ms-thresh))
+
+      (seq pol-stewards)
+      {:trusted-stewards pol-stewards}
+
+      :else {})))
+
 (defn commit-keybox-bundle-fetch-outcome
   "Commits the result of a bounded `:http/fetch-keybox-bundle` side effect via
    `sb/apply-verified-keybox-bundle`, then retries pending encrypted broadcasts for the subnet."
@@ -13731,10 +13774,20 @@
                          (when-let [s (:body-str outcome)]
                            (try (edn/read-string s)
                                 (catch #?(:clj Exception :cljs :default) _ nil))))
+          derived-stewards (resolve-keybox-trusted-stewards state eff-sub)
+          caller-vopts (let [vo (or (:verify-opts outcome) {})]
+                         (cond-> vo
+                           (and (contains? vo :trusted-stewards) (empty? (:trusted-stewards vo)))
+                           (dissoc :trusted-stewards)))
+          use-derived? (not (seq (:trusted-stewards caller-vopts)))
           vopts (merge (cond-> {:subnet-id eff-sub}
                          (seq (:trusted-directory-pubkeys state))
-                         (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys state)))
-                       (:verify-opts outcome))
+                         (assoc :trusted-directory-pubkeys (:trusted-directory-pubkeys state))
+                         (and use-derived? (seq (:trusted-stewards derived-stewards)))
+                         (assoc :trusted-stewards (:trusted-stewards derived-stewards))
+                         (and use-derived? (some? (:threshold derived-stewards)))
+                         (assoc :threshold (:threshold derived-stewards)))
+                       caller-vopts)
           apply-res (sb/apply-verified-keybox-bundle kr0 raw-bundle mkeys vopts)]
       (if-not (:ok? apply-res)
         {:ok? false

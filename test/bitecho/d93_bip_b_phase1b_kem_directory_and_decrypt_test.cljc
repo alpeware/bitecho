@@ -872,3 +872,83 @@
          (is (str/includes? bsrc "\"provisionKemKeys\""))
          (is (str/includes? bsrc "\"rotateKemKeys\""))
          (is (str/includes? bsrc "hydrate-browser-kem-member-keys!"))))))
+
+(deftest keybox-trusted-stewards-bootstrap-fallback-test
+  (testing "FIX-KEYBOX-TRUSTED-STEWARDS-BOOTSTRAP-FALLBACK: commit-keybox-bundle-fetch-outcome derives :trusted-stewards + :threshold from :bootstrap :principal-proof :multisig-descriptor when :verify-opts omits them, and fails closed on under-threshold bundles"
+    (let [s1 (make-mldsa65-id "w4-steward-1")
+          s2 (make-mldsa65-id "w4-steward-2")
+          s3 (make-mldsa65-id "w4-steward-3")
+          member-ed (make-ed-id "kb-fallback-member")
+          kem-res (kp/generate-fresh-kem-keys-metadata {:kem-seq 1})
+          mkeys (assoc (:member-keys kem-res) :member-id (:pubkey-hex member-ed))
+          mk (crypto/sha256 (fressian/utf8->bytes "kb-fallback-emk-1"))
+          sub "chat/simon-nexus-axiom"
+          ;; 2-of-3 signed bundle (valid against W4_MS threshold=2)
+          b2 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id sub
+                        :key-epoch 1
+                        :min-key-epoch 1
+                        :reason :scheduled
+                        :epoch-master-key mk
+                        :stewards [s1 s2]
+                        :members [(assoc (:kem-keys kem-res) :member-id (:pubkey-hex member-ed))]}))
+          ;; 1-of-3 signed bundle (under-threshold for W4_MS threshold=2 -> MUST fail closed!)
+          b1 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id sub
+                        :key-epoch 1
+                        :min-key-epoch 1
+                        :reason :scheduled
+                        :epoch-master-key mk
+                        :stewards [s1]
+                        :members [(assoc (:kem-keys kem-res) :member-id (:pubkey-hex member-ed))]}))
+          st-w4 (-> (light-core/init-light-state {:pubkey (:pubkey-hex member-ed)}
+                                                 {:subnet-id sub :epoch 297700})
+                    (assoc :bootstrap {:principal-proof
+                                       {:signer-alg :multisig-mldsa65
+                                        :multisig-descriptor
+                                        {:version 1
+                                         :threshold 2
+                                         :members [(:principal-id s1)
+                                                   (:principal-id s2)
+                                                   (:principal-id s3)]}}}
+                           :kem-member-keys mkeys))
+          eff {:effect :http/fetch-keybox-bundle :subnet-id sub :key-epoch 1}
+          resolved (light-core/resolve-keybox-trusted-stewards st-w4 sub)
+          res-2of3 (light-core/commit-keybox-bundle-fetch-outcome
+                    st-w4 eff {:ok? true :bundle b2 :now-ms 50000})
+          res-1of3 (light-core/commit-keybox-bundle-fetch-outcome
+                    st-w4 eff {:ok? true :bundle b1 :now-ms 50000})
+          ;; Empty bootstrap still fails closed with :missing-steward-quorum
+          st-empty (dissoc st-w4 :bootstrap)
+          res-empty (light-core/commit-keybox-bundle-fetch-outcome
+                     st-empty eff {:ok? true :bundle b2 :now-ms 50000})
+          ;; Lumen L1: explicit caller :trusted-stewards without :threshold must NOT inherit derived threshold=2
+          res-explicit-1 (light-core/commit-keybox-bundle-fetch-outcome
+                          st-w4 eff {:ok? true :bundle b1 :now-ms 50000
+                                     :verify-opts {:trusted-stewards [(:principal-id s1)]}})]
+      (is (= 2 (:threshold resolved)))
+      (is (= #{(:principal-id s1) (:principal-id s2) (:principal-id s3)}
+             (set (:trusted-stewards resolved))))
+      (is (true? (:ok? res-2of3)) (pr-str res-2of3))
+      (is (false? (:ok? res-1of3)))
+      (is (false? (:ok? res-empty)))
+      (is (true? (:ok? res-explicit-1)) (pr-str res-explicit-1))
+      #?(:clj
+         (let [bsrc (slurp "src/bitecho/browser_main.cljs")]
+           (is (str/includes? bsrc ":stewards [\"echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj\""))
+           (is (str/includes? bsrc ":steward-threshold 2"))))))
+  (testing "Generative property: resolve-keybox-trusted-stewards honors strict precedence (:bootstrap :stewards > :multisig-descriptor > :subnet-policies)"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [thresh (gen/choose 1 3)
+                              has-explicit? gen/boolean]
+                             (let [ms-members ["echp1aaa" "echp1bbb" "echp1ccc"]
+                                   ex-stewards ["echp1explicit"]
+                                   st {:bootstrap (cond-> {:principal-proof {:multisig-descriptor {:members ms-members :threshold thresh}}}
+                                                    has-explicit? (assoc :stewards ex-stewards))}
+                                   out (light-core/resolve-keybox-trusted-stewards st "chat/simon-nexus-axiom")]
+                               (if has-explicit?
+                                 (= ex-stewards (vec (:trusted-stewards out)))
+                                 (and (= ms-members (vec (:trusted-stewards out)))
+                                      (= thresh (:threshold out)))))))]
+      (is (:pass? res) (pr-str res)))))
