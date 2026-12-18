@@ -971,7 +971,8 @@
          (is (str/includes? bsrc "(hydrate-browser-kem-member-keys! node-atom)"))
          (is (str/includes? bsrc ":keybox-fetch-skipped-no-member-keys"))
          (is (str/includes? bsrc ":verify-opts {:subnet-id sub}"))
-         (is (str/includes? bsrc "(light-core/handle-wire-payload st env privkey {:now-ms (.now js/Date)})"))
+         (is (str/includes? bsrc "(light-core/handle-wire-payload st env privkey"))
+         (is (str/includes? bsrc ":now-ms (.now js/Date)"))
          (is (str/includes? bsrc ":chat-history")))))
   #?(:cljs
      (testing "browser-artifact-base-url handles nil/blank/relay URLs cleanly"
@@ -1442,3 +1443,100 @@
          (is (str/includes? chat-js "epoch "))
          (is (str/includes? bmain ":epoch (or (:epoch b) (get b \"epoch\"))"))
          (is (str/includes? bmain ":encrypted (true? (or (:encrypted b) (get b \"encrypted\")))"))))))
+
+(deftest pre-unlock-keybox-hydration-and-kem-persistence-test
+  (testing "Generative prop: locked pre-unlock missing-key replays record :keybox-known-epochs without burning rate-limit, and unlock :bypass-rate-limit? hydrates immediately"
+    (let [sender-kp (crypto/generate-keypair)
+          sender-pub (basalt/bytes->hex (:public-key sender-kp))
+          sender-priv (:private-key sender-kp)
+          rx-kp (crypto/generate-keypair)
+          rx-pub (basalt/bytes->hex (:public-key rx-kp))
+          rx-priv (:private-key rx-kp)
+          sub "chat/simon-nexus-axiom"
+          res (tc/quick-check
+               25
+               (prop/for-all [ep1 (gen/choose 1 5)
+                              ep2 (gen/choose 1 8)
+                              t0 (gen/choose 100000 500000)]
+                             (let [emk1 (crypto/sha256 (fressian/utf8->bytes (str "emk-" ep1)))
+                                   emk2 (crypto/sha256 (fressian/utf8->bytes (str "emk-" ep2)))
+                                   msg1 (:envelope (sb/seal-subnet-broadcast
+                                                    {:subnet-id sub :sender sender-pub :privkey sender-priv
+                                                     :suite-id sb/mti-cipher-suite
+                                                     :epoch 302700 :key-epoch ep1 :seq 1 :text "locked-1"
+                                                     :burn-amount 0 :epoch-master-key emk1 :timestamp-ms t0}))
+                                   msg2 (:envelope (sb/seal-subnet-broadcast
+                                                    {:subnet-id sub :sender sender-pub :privkey sender-priv
+                                                     :suite-id sb/mti-cipher-suite
+                                                     :epoch 302700 :key-epoch ep2 :seq 2 :text "locked-2"
+                                                     :burn-amount 0 :epoch-master-key emk2 :timestamp-ms (+ t0 100)}))
+                                   wire1 (fressian/encode-canonical msg1)
+                                   wire2 (fressian/encode-canonical msg2)
+                                   st0 (-> (light-core/init-light-state {:pubkey rx-pub} {:subnet-id sub :epoch 302700})
+                                           (update :subscribed-subnets (fnil conj #{}) sub))
+                                   ;; Locked pre-unlock ingress (:skip-keybox-fetch? true)
+                                   r1 (light-core/handle-wire-payload st0 wire1 rx-priv {:now-ms t0 :skip-keybox-fetch? true})
+                                   r2 (light-core/handle-wire-payload (:state r1) wire2 rx-priv {:now-ms (+ t0 100) :skip-keybox-fetch? true})
+                                   st-locked (:state r2)
+                                   max-ep (max ep1 ep2)
+                                   known-ep (get-in st-locked [:keybox-known-epochs sub :key-epoch])
+                                   ;; Normal unlock plan immediately emits fetch for max-ep with zero rate-limit
+                                   plan-normal (light-core/plan-keybox-boot-hydration st-locked {:now-ms (+ t0 500)})
+                                   ;; Even if rate-limit slot WAS already burned by an earlier unlocked/pre-unlock attempt,
+                                   ;; :bypass-rate-limit? true on explicit unlock STILL emits fetch immediately!
+                                   r-burn (light-core/handle-wire-payload st0 wire2 rx-priv {:now-ms t0})
+                                   plan-bypass (light-core/plan-keybox-boot-hydration (:state r-burn)
+                                                                                      {:now-ms (+ t0 500)
+                                                                                       :bypass-rate-limit? true})]
+                               (and (empty? (:effects r1))
+                                    (empty? (:effects r2))
+                                    (= 0 (long (or (get-in st-locked [:diagnostics :keybox-fetch-rate-limited]) 0)))
+                                    (= max-ep known-ep)
+                                    (= 1 (count (:effects plan-normal)))
+                                    (= max-ep (:key-epoch (first (:effects plan-normal))))
+                                    (= 1 (count (:effects plan-bypass)))
+                                    (= ep2 (:key-epoch (first (:effects plan-bypass))))))))]
+      (is (:pass? res) (pr-str res))))
+
+  (testing "plan-keybox-boot-hydration discovers pending encrypted broadcasts even when :keybox-known-epochs is empty"
+    (let [sender-kp (crypto/generate-keypair)
+          sender-pub (basalt/bytes->hex (:public-key sender-kp))
+          sender-priv (:private-key sender-kp)
+          rx-kp (crypto/generate-keypair)
+          rx-pub (basalt/bytes->hex (:public-key rx-kp))
+          sub "chat/simon-nexus-axiom"
+          emk (crypto/sha256 (fressian/utf8->bytes "emk-pending-only"))
+          msg (:envelope (sb/seal-subnet-broadcast
+                          {:subnet-id sub :sender sender-pub :privkey sender-priv
+                           :suite-id sb/mti-cipher-suite
+                           :epoch 302700 :key-epoch 3 :seq 1 :text "pending-only"
+                           :burn-amount 0 :epoch-master-key emk :timestamp-ms 100000}))
+          st (-> (light-core/init-light-state {:pubkey rx-pub} {:subnet-id "bitecho.org/dev" :epoch 302700})
+                 (assoc-in [:pending-encrypted-broadcasts sub] [msg]))
+          plan (light-core/plan-keybox-boot-hydration st {:now-ms 100500 :bypass-rate-limit? true})]
+      (is (= 1 (count (:effects plan))))
+      (is (= sub (:subnet-id (first (:effects plan)))))
+      (is (= 3 (:key-epoch (first (:effects plan)))))))
+
+  #?(:clj
+     (testing "browser/sanitize-state-for-persistence preserves full :kem-keys (:kem/seq, :kem/alg, :kem/x25519-pub, :kem/mlkem768-ek) while stripping :kem-member-keys"
+       (let [raw-st {:light-state {:pubkey (str "302a300506032b6570032100" (apply str (repeat 64 "d")))
+                                   :kem-keys {:kem/seq 1
+                                              :kem/alg :hybrid-x25519-mlkem768-v1
+                                              :kem/x25519-pub "18d29771a89c97c8d0c537179bec0fe27eb63bf6498d3c1cee7bb7a3c2a04e03"
+                                              :kem/mlkem768-ek "4ea03eddfca4aad7"}}
+                     :kem-member-keys {:x25519-priv "secret" :mlkem768-dk "secret"}}
+             san ((requiring-resolve 'bitecho.shell.browser/sanitize-state-for-persistence) raw-st)]
+         (is (= {:kem/seq 1
+                 :kem/alg :hybrid-x25519-mlkem768-v1
+                 :kem/x25519-pub "18d29771a89c97c8d0c537179bec0fe27eb63bf6498d3c1cee7bb7a3c2a04e03"
+                 :kem/mlkem768-ek "4ea03eddfca4aad7"}
+                (get-in san [:light-state :kem-keys])))
+         (is (nil? (:kem-member-keys san))))))
+
+  #?(:clj
+     (testing "browser_main.cljs auto-derives KEM keys on unlock even when :kem-keys absent, skips pre-unlock keybox fetch while locked, and bypasses rate-limit on unlock"
+       (let [bmain (slurp "src/bitecho/browser_main.cljs")]
+         (is (str/includes? bmain ":skip-keybox-fetch? (and (nil? privkey) (not (map? (:kem-member-keys node))))"))
+         (is (str/includes? bmain ":bypass-rate-limit? true"))
+         (is (str/includes? bmain "assoc-in [:light-state :kem-keys] (:kem-keys res)"))))))

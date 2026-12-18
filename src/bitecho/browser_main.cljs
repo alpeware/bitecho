@@ -260,7 +260,9 @@
               (let [plan-atom (atom nil)]
                 (swap! na
                        (fn [curr]
-                         (let [p (light-core/plan-keybox-boot-hydration (:light-state curr) {:now-ms (.now js/Date)})]
+                         (let [p (light-core/plan-keybox-boot-hydration (:light-state curr)
+                                                                        {:now-ms (.now js/Date)
+                                                                         :bypass-rate-limit? true})]
                            (reset! plan-atom p)
                            (assoc curr :light-state (:state p)))))
                 (when (seq (:effects @plan-atom))
@@ -1920,7 +1922,9 @@
             prev-sessions (or (:sessions st) {})
             prev-inbox (vec (get-in st [:inbox] []))
             prev-bcasts (vec (get-in st [:broadcast-inbox] []))
-            res (light-core/handle-wire-payload st env privkey {:now-ms (.now js/Date)})
+            res (light-core/handle-wire-payload st env privkey
+                                                {:now-ms (.now js/Date)
+                                                 :skip-keybox-fetch? (and (nil? privkey) (not (map? (:kem-member-keys node))))})
             _ (when (seq (:cache-effects res))
                 (browser/execute-browser-cache-effects! (:cache-effects res) node-atom))
             new-st (:state res)
@@ -6424,15 +6428,18 @@
         :invalid))))
 
 (defn hydrate-browser-kem-member-keys!
-  "FOLLOWUP-BROWSER-KEM-PROVISIONING-AND-UNLOCK:
-   Deterministically re-hydrates in-memory `:kem-member-keys` on `na` from the unlocked
-   browser `IKeyProvider` whenever persisted public `[:light-state :kem-keys]` exists.
+  "FOLLOWUP-BROWSER-KEM-PROVISIONING-AND-UNLOCK & FIX-PRE-UNLOCK-KEYBOX-HYDRATION:
+   Deterministically re-hydrates in-memory `:kem-member-keys` (and public `[:light-state :kem-keys]`)
+   on `na` from the unlocked browser `IKeyProvider` whenever the browser keypair is unlocked or
+   persisted public `[:light-state :kem-keys]` exists. Auto-derives deterministic `kem_seq: 1`
+   on fresh/upgraded YubiKey unlock without requiring manual `provisionKemKeys()`.
    Never persists private KEM keys to IndexedDB/localStorage."
   [na]
   (when (and na @na)
     (let [node @na
-          existing-kem (get-in node [:light-state :kem-keys])]
-      (when (map? existing-kem)
+          existing-kem (get-in node [:light-state :kem-keys])
+          unlocked? (some? (get-in node [:keypair :private-key]))]
+      (when (or unlocked? (map? existing-kem))
         (let [provider (active-browser-key-provider node)
               pub-hex (or (get-in node [:light-state :pubkey])
                           (when-let [pk (kp/public-key provider)]
@@ -6440,11 +6447,14 @@
               res (kp/derive-deterministic-kem-keys-from-provider
                    {:key-provider provider
                     :member-id pub-hex
-                    :existing-kem-keys existing-kem
+                    :existing-kem-keys (when (map? existing-kem) existing-kem)
                     :rotate? false})]
           (if (:ok? res)
             (do
-              (swap! na assoc :kem-member-keys (:member-keys res))
+              (swap! na (fn [curr]
+                          (cond-> (assoc curr :kem-member-keys (:member-keys res))
+                            (map? (:kem-keys res))
+                            (assoc-in [:light-state :kem-keys] (:kem-keys res)))))
               res)
             (do
               (when-let [diag (:diagnose res)]

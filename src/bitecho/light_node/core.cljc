@@ -4568,14 +4568,16 @@
    Returns `{:state next-state :effects [...]}`."
   ([state]
    (plan-keybox-boot-hydration state nil))
-  ([state {:keys [now-ms]}]
+  ([state {:keys [now-ms bypass-rate-limit?]}]
    (let [eff-now (long (or now-ms (:now-ms state) 0))
          known-map (if (map? (:keybox-known-epochs state)) (:keybox-known-epochs state) {})
+         pending-map (if (map? (:pending-encrypted-broadcasts state)) (:pending-encrypted-broadcasts state) {})
          pol-map (merge (when (map? (get-in state [:governance :subnet-policies]))
                           (get-in state [:governance :subnet-policies]))
                         (when (map? (:subnet-policies state))
                           (:subnet-policies state)))
          candidates (->> (concat (keys known-map)
+                                 (keys pending-map)
                                  (keep (fn [[k _]] (when (subnet-encrypted-members? state k) k)) pol-map)
                                  (keep (fn [s] (when (and (string? s) (subnet-encrypted-members? state s)) s))
                                        (conj (set (or (:subscribed-subnets state) #{})) (:subnet-id state))))
@@ -4592,32 +4594,53 @@
               known-min (long (or (parse-long-safe (:min-key-epoch known) 1) 1))
               pol-min (long (or (parse-long-safe (or (:confidentiality/min-key-epoch pol)
                                                      (:min-key-epoch pol)) 1) 1))
-              target-ep (max 1 known-ep pol-min)
+              pending-eps (keep (fn [m]
+                                  (when (map? m)
+                                    (parse-long-safe (or (:key-epoch m)
+                                                         (:key_epoch m)
+                                                         (get m "key-epoch")
+                                                         (get m "key_epoch")
+                                                         (get-in m [:payload :key-epoch])
+                                                         (get-in m [:payload :key_epoch])
+                                                         (get-in m [:payload "key-epoch"])
+                                                         (get-in m [:payload "key_epoch"]))
+                                                     0)))
+                                (get pending-map sub-key))
+              pending-max-ep (long (if (seq pending-eps) (apply max pending-eps) 0))
+              target-ep (max 1 known-ep pol-min pending-max-ep)
               min-ep (max 1 known-min pol-min)
               cur-key (resolve-outbound-broadcast-epoch-key state sub-key)
               already-ready? (and (= :ready (:status cur-key))
                                   (>= (long (or (:key-epoch cur-key) 0)) target-ep))]
           (if already-ready?
             {:state state :effects effects}
-            (let [kr (or (:keybox-keyring state) kr0)
-                  admit-res (sb/admit-keybox-fetch kr sub-key target-ep true eff-now)
-                  next-kr (:state admit-res)
-                  prev-rl (long (or (get-in kr [:diagnostics :keybox-fetch-rate-limited]) 0))
-                  next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
-                  rl-delta (max 0 (- next-rl prev-rl))
-                  st' (-> state
-                          (assoc :keybox-keyring next-kr)
-                          (cond-> (pos? rl-delta)
-                            (update-in [:diagnostics :keybox-fetch-rate-limited] (fnil + 0) rl-delta)))]
-              (if (:admitted? admit-res)
-                {:state st'
-                 :effects (conj effects {:effect :http/fetch-keybox-bundle
-                                         :subnet-id sub-key
-                                         :key-epoch target-ep
-                                         :path (sb/keybox-bundle-path sub-key target-ep)
-                                         :min-key-epoch min-ep
-                                         :trigger :boot-hydration})}
-                {:state st' :effects effects})))))
+            (if (true? bypass-rate-limit?)
+              {:state state
+               :effects (conj effects {:effect :http/fetch-keybox-bundle
+                                       :subnet-id sub-key
+                                       :key-epoch target-ep
+                                       :path (sb/keybox-bundle-path sub-key target-ep)
+                                       :min-key-epoch min-ep
+                                       :trigger :unlock-hydration})}
+              (let [kr (or (:keybox-keyring state) kr0)
+                    admit-res (sb/admit-keybox-fetch kr sub-key target-ep true eff-now)
+                    next-kr (:state admit-res)
+                    prev-rl (long (or (get-in kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                    next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                    rl-delta (max 0 (- next-rl prev-rl))
+                    st' (-> state
+                            (assoc :keybox-keyring next-kr)
+                            (cond-> (pos? rl-delta)
+                              (update-in [:diagnostics :keybox-fetch-rate-limited] (fnil + 0) rl-delta)))]
+                (if (:admitted? admit-res)
+                  {:state st'
+                   :effects (conj effects {:effect :http/fetch-keybox-bundle
+                                           :subnet-id sub-key
+                                           :key-epoch target-ep
+                                           :path (sb/keybox-bundle-path sub-key target-ep)
+                                           :min-key-epoch min-ep
+                                           :trigger :boot-hydration})}
+                  {:state st' :effects effects}))))))
       {:state state :effects []}
       candidates))))
 
@@ -13952,12 +13975,14 @@
            (if missing-key?
              (let [key-ep (long (or (parse-long-safe (or (:key-epoch msg) (get msg "key-epoch") (get msg "key_epoch")) 1) 1))
                    now-ms (long (or (:now-ms opts) (:now-ms state) 0))
-                   admit-res (sb/admit-keybox-fetch kr eff-sub key-ep true now-ms)
-                   next-kr (:state admit-res)
+                   skip-fetch? (boolean (:skip-keybox-fetch? opts))
+                   admit-res (when-not skip-fetch?
+                               (sb/admit-keybox-fetch kr eff-sub key-ep true now-ms))
+                   next-kr (if skip-fetch? kr (:state admit-res))
                    prev-rl (long (or (get-in kr [:diagnostics :keybox-fetch-rate-limited]) 0))
                    next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
                    rl-delta (max 0 (- next-rl prev-rl))
-                   fetch-effs (if (and (:admitted? admit-res) (not (:skip-keybox-fetch? opts)))
+                   fetch-effs (if (and (not skip-fetch?) (:admitted? admit-res))
                                 [{:effect :http/fetch-keybox-bundle
                                   :subnet-id eff-sub
                                   :key-epoch key-ep
@@ -13970,6 +13995,11 @@
                              "key_epoch" key-ep}
                    next-state (-> state
                                   (assoc :keybox-keyring next-kr)
+                                  (update-in [:keybox-known-epochs sub-key]
+                                             (fn [prev]
+                                               {:key-epoch (max (long (or (:key-epoch prev) 0)) key-ep)
+                                                :min-key-epoch (max (long (or (:min-key-epoch prev) 1))
+                                                                    (long (or min-k-ep 1)))}))
                                   (update-in [:diagnostics :encrypted-broadcast-decrypt-failed] (fnil inc 0))
                                   (cond-> (pos? rl-delta)
                                     (update-in [:diagnostics :keybox-fetch-rate-limited] (fnil + 0) rl-delta))
