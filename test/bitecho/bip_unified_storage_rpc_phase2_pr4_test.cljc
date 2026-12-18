@@ -353,6 +353,23 @@
                                     (false? (infra/authenticated-keybox-pointer-target? bad-ptrs "chat/simon-nexus-axiom" true)))))]
       (is (:pass? (tc/quick-check 50 prop))))))
 
+(deftest infra-hosted-chat-keybox-pointers-and-publish-policy-test
+  (testing "hydrate-infra-subnet-instance hosts chat/simon-nexus-axiom, authorizes keys/* for Circle signers, and honors config :publish-policy"
+    (let [res (infra/hydrate-infra-subnet-instance
+               {:cluster {:nodes {:ns1 {:pubkey "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
+                :publish-policy {:hosted-subnets #{"chat/custom-room"}}}
+               :ns1
+               "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+               nil)
+          pol (get-in res [:instance :policy])
+          hosted (:subnet/hosted-subnets pol)
+          keys-rule (first (filter #(= "keys/*" (:pattern %)) (:subnet/path-acl pol)))]
+      (is (true? (get-in res [:policy-boot :ok?])))
+      (is (contains? hosted "chat/simon-nexus-axiom"))
+      (is (contains? hosted "chat/custom-room"))
+      (is (some? keys-rule))
+      (is (= :allowlist (get-in keys-rule [:principal :type]))))))
+
 (deftest public-web-pointer-target-cid-prop-test
   (testing "public-web-pointer-target-cid? admits ONLY valid CIDs targeted by public-web-artifact-path? pointers"
     (let [gen-hex64 (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "0123456789abcdef")) 64))

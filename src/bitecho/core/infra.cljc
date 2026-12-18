@@ -193,7 +193,8 @@
     "bitecho.org/dev"
     "bitecho.org/team"
     "bitecho.org/ops"
-    "devnet.bitecho.org"})
+    "devnet.bitecho.org"
+    "chat/simon-nexus-axiom"})
 
 (defn apply-publish-policy-hook
   "Declarative WS2 publish-policy hook: merges `{:hosted-subnets #{...} :path-acl [...]}`
@@ -278,6 +279,7 @@
                                               {:pattern "patches/*"        :principal {:type :allowlist :signers doc-blog-signers}}
                                               {:pattern "docs/*"           :principal {:type :allowlist :signers doc-blog-signers}}
                                               {:pattern "plans/*"          :principal {:type :allowlist :signers doc-blog-signers}}
+                                              {:pattern "keys/*"           :principal {:type :allowlist :signers doc-blog-signers}}
                                               {:pattern "policy/*"         :principal {:type :allowlist :signers doc-blog-signers}}
                                               {:pattern "reviews/*"        :principal {:type :allowlist :signers doc-blog-signers}}
                                               {:pattern "web/SKILL.md"     :principal {:type :allowlist :signers doc-blog-signers}}
@@ -2414,6 +2416,7 @@
         trust-anchors (into #{self-pubkey} (keep :pubkey (vals cluster-nodes)))
         default-pol (default-infra-policy {:trust-anchors trust-anchors
                                            :cold-pubkey (:cold-pubkey config)
+                                           :publish-policy (:publish-policy config)
                                            :threshold (max 1 (min 2 (count trust-anchors)))})
         http-cfg (get config :http {})
         init-res (subnet/init-subnet-instance
