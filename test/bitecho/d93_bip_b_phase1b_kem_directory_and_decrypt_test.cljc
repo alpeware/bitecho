@@ -15,8 +15,9 @@
             #?(:clj [clojure.java.io :as io])
             #?(:cljs [goog.object :as gobj])
             [bitecho.basalt.core :as basalt]
-            #?(:cljs [bitecho.core.data :as data])
             [bitecho.browser-cli :as browser-cli]
+            #?(:cljs [bitecho.core.data :as data])
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
@@ -1542,3 +1543,74 @@
          (is (str/includes? bmain "(not= :webauthn-locked (kp/security-tier provider))"))
          (is (str/includes? bmain ":bypass-rate-limit? true"))
          (is (str/includes? bmain "assoc-in [:light-state :kem-keys] (:kem-keys res)"))))))
+
+(deftest flip3-server-confidentiality-enforcement-test
+  (testing "Generative prop (Rule 1): relay/submit-envelope enforces :confidentiality/reject-cleartext? true and :confidentiality/min-key-epoch on HTTP & DC-bridge broadcasts while preserving public cleartext subnets"
+    (let [sender-kp (crypto/generate-keypair)
+          sender-pub (basalt/bytes->hex (:public-key sender-kp))
+          sender-priv (:private-key sender-kp)
+          sub "chat/simon-nexus-axiom"
+          pub-sub "bitecho.org/welcome-01"
+          res (tc/quick-check
+               25
+               (prop/for-all [min-ep (gen/choose 2 6)
+                              revoked-delta (gen/choose 1 1)
+                              ok-delta (gen/choose 0 3)
+                              from-val? gen/boolean]
+                             (let [revoked-ep (max 1 (- min-ep revoked-delta))
+                                   ok-ep (+ min-ep ok-delta)
+                                   rst (relay/init-relay-state
+                                        {:subnet-policies {sub {:speak-policy :allowlist
+                                                                :allowlist #{sender-pub}
+                                                                :confidentiality/mode :encrypted-members
+                                                                :confidentiality/reject-cleartext? true
+                                                                :confidentiality/min-key-epoch min-ep}}
+                                         :zero-burn-subnets #{sub pub-sub}})
+                                   ;; 1. Cleartext :p2p-broadcast on encrypted subnet -> REJECTED
+                                   clear-inner {:type :p2p-broadcast :subnet-id sub :sender sender-pub :seq 1 :text "clear-blocked" :epoch 302900}
+                                   clear-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical clear-inner) 0 sub)
+                                   r-clear (relay/submit-envelope rst {:envelope clear-env
+                                                                       :from-validator? from-val?
+                                                                       :now-ms 100000})
+                                   ;; 2. Encrypted broadcast with key-epoch < min-key-epoch -> REJECTED
+                                   emk-old (crypto/sha256 (fressian/utf8->bytes (str "old-" revoked-ep)))
+                                   old-inner (:envelope (sb/seal-subnet-broadcast
+                                                         {:subnet-id sub :sender sender-pub :privkey sender-priv
+                                                          :suite-id sb/mti-cipher-suite :epoch 302900
+                                                          :key-epoch revoked-ep :seq 2 :text "old-ep"
+                                                          :burn-amount 0 :epoch-master-key emk-old :timestamp-ms 100100}))
+                                   old-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical old-inner) 0 sub)
+                                   r-old (relay/submit-envelope rst {:envelope old-env
+                                                                     :from-validator? from-val?
+                                                                     :now-ms 100100})
+                                   ;; 3. Encrypted broadcast with key-epoch >= min-key-epoch -> ADMITTED
+                                   emk-ok (crypto/sha256 (fressian/utf8->bytes (str "ok-" ok-ep)))
+                                   ok-inner (:envelope (sb/seal-subnet-broadcast
+                                                        {:subnet-id sub :sender sender-pub :privkey sender-priv
+                                                         :suite-id sb/mti-cipher-suite :epoch 302900
+                                                         :key-epoch ok-ep :seq 3 :text "ok-ep"
+                                                         :burn-amount 0 :epoch-master-key emk-ok :timestamp-ms 100200}))
+                                   ok-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical ok-inner) 0 sub)
+                                   r-ok (relay/submit-envelope rst {:envelope ok-env
+                                                                    :from-validator? from-val?
+                                                                    :now-ms 100200})
+                                   ;; 4. Public subnet cleartext broadcast -> ADMITTED
+                                   pub-inner {:type :p2p-broadcast :subnet-id pub-sub :sender sender-pub :seq 4 :text "pub-ok" :epoch 302900}
+                                   pub-env (light-core/build-gossip-envelope sender-pub sender-priv (fressian/encode-canonical pub-inner) 0 pub-sub)
+                                   r-pub (relay/submit-envelope rst {:envelope pub-env
+                                                                     :from-validator? from-val?
+                                                                     :now-ms 100300})]
+                               (and (false? (:ok? r-clear))
+                                    (= :cleartext-rejected-on-encrypted-subnet (:error r-clear))
+                                    (pos? (long (or (get-in r-clear [:state :diagnostics :cleartext-rejected-on-encrypted-subnet]) 0)))
+                                    (false? (:ok? r-old))
+                                    (= :encrypted-broadcast-epoch-revoked (:error r-old))
+                                    (pos? (long (or (get-in r-old [:state :diagnostics :encrypted-broadcast-epoch-revoked]) 0)))
+                                    (true? (:ok? r-ok))
+                                    (true? (:ok? r-pub))))))]
+      (is (:pass? res) (pr-str res))))
+
+  #?(:clj
+     (testing "full_node_main.cljs merges top-level :subnet-policies into relay-atom init"
+       (let [fnm (slurp "src/bitecho/full_node_main.cljs")]
+         (is (str/includes? fnm "merge (:subnet-policies config)"))))))

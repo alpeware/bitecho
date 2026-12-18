@@ -7808,7 +7808,11 @@
                   (catch :default e
                     (apply-shell-event! rt-shell-atom {:type :diagnose :reason :tls-init-failed :detail (.-message e)}))))
             _ (apply-shell-event! rt-shell-atom {:type :started :generation rt-gen :resources {:state-dir state-dir}})
-            relay-atom (atom (relay/init-relay-state (get-in config [:http :relay])))
+            relay-opts (let [base (or (get-in config [:http :relay]) {})
+                             merged-pols (merge (:subnet-policies config) (:subnet-policies base))]
+                         (cond-> base
+                           (seq merged-pols) (assoc :subnet-policies merged-pols)))
+            relay-atom (atom (relay/init-relay-state relay-opts))
             _ (swap! rt-atom assoc :relay-atom relay-atom)
             waiters-atom (atom {})
             faucet-atom (atom (faucet/init-faucet-state (or (:faucet config) {})))

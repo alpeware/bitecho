@@ -13,6 +13,7 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.fressian :as fressian]
             [bitecho.sieve.core :as sieve]
             [clojure.string :as str]))
@@ -290,6 +291,8 @@
                     :insufficient-balance 0
                     :subnet-speak-denied 0
                     :subnet-read-denied 0
+                    :cleartext-rejected-on-encrypted-subnet 0
+                    :encrypted-broadcast-epoch-revoked 0
                     :unsupported-event-type 0
                     :unsolicited-p2p-limited 0
                     :unsolicited-p2p-senders-evicted 0
@@ -354,6 +357,26 @@
 
       ;; Fail closed on any unrecognized speak-policy
       {:admitted? false :policy mode :reason :subnet-speak-denied})))
+
+(defn check-subnet-confidentiality-admission
+  "Pure Sans-IO BIP B Flip #3 server-side broadcast confidentiality gate (`T-ENC-3`, `T-ENC-4`).
+   Looks up `:subnet-policies` in `state` by exact or lowercased trimmed `subnet-id` and
+   delegates to `sb/check-broadcast-confidentiality`:
+   - Rejects cleartext `:p2p-broadcast` / `:broadcast` when `:confidentiality/mode :encrypted-members`
+     and `:confidentiality/reject-cleartext? true` -> `:cleartext-rejected-on-encrypted-subnet`.
+   - Rejects `:p2p-encrypted-broadcast` with `key-epoch < min-key-epoch` -> `:encrypted-broadcast-epoch-revoked`."
+  [state subnet-id inner-type inner-msg]
+  (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
+                   (str/lower-case (str/trim subnet-id)))
+        policies (get state :subnet-policies {})
+        policy (when norm-sub
+                 (or (get policies subnet-id)
+                     (get policies norm-sub)))
+        env (cond-> (if (map? inner-msg) inner-msg {})
+              inner-type (assoc :type (if (= inner-type :broadcast) :p2p-broadcast inner-type)))]
+    (if (map? policy)
+      (sb/check-broadcast-confidentiality policy env)
+      {:ok? true})))
 
 (defn check-subnet-read-admission
   "Pure Sans-IO BIP A Wave 2 (U2/U3/U5) server-side `:read-policy` admission check for
@@ -1009,6 +1032,9 @@
                                         {:admitted? false :policy :sender-mismatch :reason :subnet-speak-denied}
                                         (check-subnet-speak-admission
                                          state inner-subnet broadcast-sender broadcast-dac broadcast-epoch)))
+                    conf-admission (when broadcast-frame?
+                                     (check-subnet-confidentiality-admission
+                                      state inner-subnet inner-type inner-msg))
                     gossip-id (when gossip-msg
                                 (or (:message-id gossip-msg)
                                     (get gossip-msg "message-id")
@@ -1052,6 +1078,25 @@
                      :ok? false
                      :error :subnet-speak-denied
                      :response {"ok" false "error" "subnet-speak-denied" "subnet_id" inner-subnet}
+                     :effects [diag]})
+
+                  (and (some? conf-admission)
+                       (not (:ok? conf-admission)))
+                  (let [err-kw (or (:error conf-admission) :cleartext-rejected-on-encrypted-subnet)
+                        diag (merge {:effect :diagnose
+                                     :reason err-kw
+                                     :subnet-id inner-subnet
+                                     :sender (or broadcast-sender outer-verified-sender)
+                                     :now-ms now-ms}
+                                    (when (map? (:diagnose conf-admission))
+                                      (:diagnose conf-admission)))
+                        new-st (-> state
+                                   (update-in [:diagnostics :rejected] (fnil inc 0))
+                                   (update-in [:diagnostics err-kw] (fnil inc 0)))]
+                    {:state new-st
+                     :ok? false
+                     :error err-kw
+                     :response {"ok" false "error" (name err-kw) "subnet_id" inner-subnet}
                      :effects [diag]})
 
                   (and (= :receive-gossip ev-type)
