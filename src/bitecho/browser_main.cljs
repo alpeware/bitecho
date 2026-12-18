@@ -2063,7 +2063,7 @@
                                         :from-petname (or (:from-petname b) (:from_petname b))
                                         :seq (:seq b)
                                         :epoch (or (:epoch b) (get b "epoch"))
-                                        :encrypted (true? (or (:encrypted b) (get b "encrypted")))
+                                        :encrypted (true? (or (:encrypted b) (:encrypted? b) (get b "encrypted") (get b "encrypted?")))
                                         :text (or (:text b) (:message b))
                                         :timestamp-ms (or (:timestamp-ms b) (:timestamp_ms b) (.now js/Date))}
                                  (or (:msg-id b) (:msg_id b) (get b "msg_id") (get b "msg-id"))

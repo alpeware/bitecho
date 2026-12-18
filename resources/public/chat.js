@@ -462,6 +462,9 @@ function classifyMeshBadge({ meshConnected, degraded, relayFallbackActive, meshO
   if (connected && !deg) {
     return { state: "live", label: "LIVE", cssClass: "pill ok" };
   }
+  if (connected && deg && !relayFb && hasOpenPeers && meshOpenPeers > 0) {
+    return { state: "degraded", label: `DEGRADED (${meshOpenPeers} WebRTC)`, cssClass: "pill warn" };
+  }
   if (deg || (!connected && relayFb)) {
     return { state: "degraded", label: "DEGRADED (relay)", cssClass: "pill warn" };
   }
@@ -1825,7 +1828,7 @@ function renderMessages() {
         : "";
       deliveryHtml = `<span class="pill ${pillTone} delivery-pill" data-delivery-status="${escapeHtml(ds)}"${errTitle}>${escapeHtml(ds)}${errSuffix}</span>`;
     }
-    const isEncrypted = m.encrypted === true || Boolean(m.sessionId);
+    const isEncrypted = m.encrypted === true || m["encrypted?"] === true || Boolean(m.sessionId);
     const keyEp = m.keyEpoch ?? m.key_epoch ?? m["key-epoch"] ?? null;
     const e2eeLabel = isEncrypted ? (keyEp != null ? `🔒 E2EE ep${keyEp}` : "🔒 E2EE") : "cleartext";
     const e2eeTone = isEncrypted ? "ok" : "warn";

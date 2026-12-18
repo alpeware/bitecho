@@ -1444,7 +1444,7 @@
          (is (str/includes? chat-js "toLocaleTimeString"))
          (is (str/includes? chat-js "epoch "))
          (is (str/includes? bmain ":epoch (or (:epoch b) (get b \"epoch\"))"))
-         (is (str/includes? bmain ":encrypted (true? (or (:encrypted b) (get b \"encrypted\")))"))))))
+         (is (str/includes? bmain ":encrypted (true? (or (:encrypted b) (:encrypted? b) (get b \"encrypted\") (get b \"encrypted?\")))"))))))
 
 (deftest pre-unlock-keybox-hydration-and-kem-persistence-test
   (testing "Generative prop: locked pre-unlock missing-key replays record :keybox-known-epochs without burning rate-limit, and unlock :bypass-rate-limit? hydrates immediately"
@@ -1846,3 +1846,72 @@
          (is (str/includes? bmain "defer-connect?"))
          (is (str/includes? chat-js "deferConnect: true"))
          (is (str/includes? chat-js "Disconnect Node"))))))
+
+(deftest summarize-mesh-diagnostics-recovers-when-all-peers-open-prop-test
+  (testing "summarize-mesh-diagnostics clears :degraded? and :last-error once all peers recover to :open (preserving historical counters per Rule 5), and stays :degraded? true while any peer is closed"
+    (let [prop (prop/for-all [dial-fails (gen/choose 1 10)
+                              ice-disc (gen/choose 1 10)
+                              n-peers (gen/choose 1 6)]
+                             (let [pids (mapv #(str "node" (inc %)) (range n-peers))
+                                   open-peers-map (into {}
+                                                        (map (fn [pid]
+                                                               [pid {:phase :open
+                                                                     :generation 3
+                                                                     :diagnostics {:phase :open
+                                                                                   :generation 3
+                                                                                   :last-error nil
+                                                                                   :dial-failures dial-fails
+                                                                                   :ice-disconnects ice-disc
+                                                                                   :ice-reconnects 0}}]))
+                                                        pids)
+                                   recovered-mesh {:peers open-peers-map
+                                                   :recent-events [{:kind :dial-failed :peer-id "node1" :reason "ice-timeout"}
+                                                                   {:kind :ice-disconnected :peer-id "node1" :reason "ice-disconnected"}]}
+                                   s-rec (browser/summarize-mesh-diagnostics recovered-mesh)
+                                   partial-mesh (assoc-in recovered-mesh [:peers "node1" :phase] :closed)
+                                   s-part (browser/summarize-mesh-diagnostics partial-mesh)
+                                   idle-mesh (assoc-in recovered-mesh [:peers "node1" :phase] :idle)
+                                   s-idle (browser/summarize-mesh-diagnostics idle-mesh)
+                                   dial-mesh (assoc-in recovered-mesh [:peers "node1" :phase] :dialing)
+                                   s-dial (browser/summarize-mesh-diagnostics dial-mesh)
+                                   err-mesh (assoc-in recovered-mesh [:peers "node1" :diagnostics :last-error] "dc-reset")
+                                   s-err (browser/summarize-mesh-diagnostics err-mesh)]
+                               (and (false? (:degraded? s-rec))
+                                    (nil? (:last-error s-rec))
+                                    (= (* n-peers dial-fails) (:dial-failures s-rec))
+                                    (= (* n-peers ice-disc) (:ice-disconnects s-rec))
+                                    (= n-peers (count (:open-peers s-rec)))
+                                    (true? (:degraded? s-part))
+                                    (true? (:degraded? s-idle))
+                                    (true? (:degraded? s-dial))
+                                    (true? (:degraded? s-err))
+                                    (= "dc-reset" (:last-error s-err)))))]
+      (is (:pass? (tc/quick-check 40 prop))))))
+
+(deftest inbound-encrypted-broadcast-pill-parity-test
+  (testing "normalize-browser-event preserves :encrypted? true from :broadcast-inbox items (including mixed :encrypted false + :encrypted? true)"
+    (let [ev (browser-cli/normalize-browser-event
+              {}
+              {:type "broadcast-received"
+               :subnet-id "chat/simon-nexus-axiom"
+               :encrypted? true
+               :key-epoch 2
+               :text "hello"})
+          ev-mixed (browser-cli/normalize-browser-event
+                    {}
+                    {:type "broadcast-received"
+                     :subnet-id "chat/simon-nexus-axiom"
+                     :encrypted false
+                     :encrypted? true
+                     :key-epoch 2
+                     :text "hello"})]
+      (is (true? (:encrypted ev)))
+      (is (= 2 (:key-epoch ev)))
+      (is (true? (:encrypted ev-mixed)))))
+  #?(:clj
+     (testing "browser_main.cljs and chat.js project :encrypted? and distinguish WebRTC degraded from HTTP relay fallback"
+       (let [bmain (slurp "src/bitecho/browser_main.cljs")
+             chat-js (slurp "resources/public/chat.js")]
+         (is (str/includes? bmain "(:encrypted? b)"))
+         (is (str/includes? chat-js "m[\"encrypted?\"] === true"))
+         (is (str/includes? chat-js "DEGRADED (${meshOpenPeers} WebRTC)"))))))

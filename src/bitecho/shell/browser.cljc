@@ -587,11 +587,16 @@
         close-cnt (sum-field :close-count)
         dial-fail (sum-field :dial-failures)
         recent-evs (vec (or (:recent-events mesh) []))
-        latest-err (or (some (fn [e]
-                               (when (and (:reason e) (not= :ice-reconnected (:kind e)))
-                                 (:reason e)))
-                             (rseq recent-evs))
-                       (some #(get-in peer-summaries [% :last-error]) sorted-pids))
+        all-open? (boolean (and (seq open-peers)
+                                (= (count open-peers) (count sorted-pids))))
+        active-peer-err (some #(get-in peer-summaries [% :last-error]) sorted-pids)
+        latest-err (if (and all-open? (nil? active-peer-err))
+                     nil
+                     (or active-peer-err
+                         (some (fn [e]
+                                 (when (and (:reason e) (not= :ice-reconnected (:kind e)))
+                                   (:reason e)))
+                               (rseq recent-evs))))
         agg-phase (cond
                     (seq open-peers) :open
                     (seq dialing-peers) :dialing
@@ -602,10 +607,12 @@
         max-gen (if (seq sorted-pids)
                   (apply max (map #(long (or (get-in peer-summaries [% :generation]) 0)) sorted-pids))
                   0)
-        degraded? (boolean (or (seq closed-peers)
-                               (pos? dial-fail)
-                               (> ice-disc ice-reconn)
-                               (some #(some? (get-in peer-summaries [% :last-error])) sorted-pids)))]
+        degraded? (if (and all-open? (nil? active-peer-err))
+                    false
+                    (boolean (or (seq closed-peers)
+                                 (pos? dial-fail)
+                                 (> ice-disc ice-reconn)
+                                 (some? active-peer-err))))]
     {:phase agg-phase
      :generation max-gen
      :visibility-state (or (:visibility-state mesh) "visible")
