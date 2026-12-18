@@ -1,0 +1,123 @@
+(ns bitecho.shell.sim
+  "BIP-048 Wave 2: Deterministic `SimShell` implementing `bitecho.shell/IShell`
+   across all 6 canonical `:fx/*` effect families (`SC-1`, `SC-4`, `SC-4a`, `SC-5`).
+   - `<= 1` root atom per `SimShell` instance.
+   - Zero wall-clock calls, zero unseeded randomness.
+   - Serializes ONLY `:durable` via `bitecho.fressian/encode-canonical` (`SC-4a`).
+   - Supports `:auto` and `:manual` persist modes for deterministic crash/restart
+     and failure-injection testing."
+  (:require [bitecho.fressian :as fressian]
+            [bitecho.shell :as shell]))
+
+(defn- execute-single-effect!
+  [sim-atom fx enqueue-events!]
+  (case (:fx/type fx)
+    :fx/stream
+    (swap! sim-atom update :sent-stream-frames conj fx)
+
+    :fx/cas
+    (case (:op fx)
+      :put-chunk
+      (swap! sim-atom assoc-in [:cas (:cid fx)] (:bytes fx))
+      :delete-chunk
+      (swap! sim-atom update :cas dissoc (:cid fx))
+      (swap! sim-atom update :cas-ops conj fx))
+
+    :fx/persist
+    (let [mode (:persist-mode @sim-atom)]
+      (if (= :auto mode)
+        (let [encoded (fressian/encode-canonical (:durable fx))]
+          (swap! sim-atom assoc :disk-bytes encoded :last-persist-meta {:gen (:gen fx) :seq (:seq fx)})
+          (enqueue-events! [{:op :persist/saved
+                             :ingress :shell
+                             :generation (:gen fx)
+                             :seq (:seq fx)}]))
+        (swap! sim-atom update :pending-persists conj fx)))
+
+    :fx/crypto
+    (swap! sim-atom update :crypto-requests conj fx)
+
+    :fx/timer
+    (swap! sim-atom update :timers conj fx)
+
+    :fx/telemetry
+    (swap! sim-atom update :telemetry conj fx)
+
+    nil))
+
+(defrecord ^{:doc "Deterministic `IShell` implementation for VOPR/Hive and SC-4 fault injection."}
+ SimShell [state-atom]
+  shell/IShell
+  (exec-effects! [_ effects enqueue-events!]
+    (doseq [fx effects]
+      (execute-single-effect! state-atom fx enqueue-events!))))
+
+(defn create-sim-shell
+  "Creates a deterministic `SimShell` instance with a single root state atom.
+   Options:
+   - `:persist-mode` — `:auto` (default) or `:manual` (queues `:fx/persist` for
+     explicit `complete-next-persist!` or `clear-pending-persists!` crash injection)."
+  ([]
+   (create-sim-shell {}))
+  ([opts]
+   (->SimShell
+    (atom {:persist-mode (or (:persist-mode opts) :auto)
+           :disk-bytes nil
+           :last-persist-meta nil
+           :pending-persists []
+           :sent-stream-frames []
+           :cas {}
+           :cas-ops []
+           :crypto-requests []
+           :timers []
+           :telemetry []}))))
+
+(defn last-persisted-bytes
+  "Returns the last durably written `state.fressian` byte buffer on simulated disk (or nil)."
+  [sim-shell]
+  (:disk-bytes @(:state-atom sim-shell)))
+
+(defn sent-stream-frames
+  "Returns the vector of all outbound `:fx/stream` effects ever emitted through `SimShell`."
+  [sim-shell]
+  (:sent-stream-frames @(:state-atom sim-shell)))
+
+(defn pending-persists
+  "Returns the vector of queued `:fx/persist` effects awaiting completion in `:manual` mode."
+  [sim-shell]
+  (:pending-persists @(:state-atom sim-shell)))
+
+(defn clear-pending-persists!
+  "Simulates an abrupt crash before pending disk writes complete."
+  [sim-shell]
+  (swap! (:state-atom sim-shell) assoc :pending-persists []))
+
+(defn complete-next-persist!
+  "Completes the head queued `:fx/persist` effect in `:manual` mode.
+   `outcome` is `{:ok? true}` (writes canonical Fressian bytes to simulated disk
+   and delivers `:persist/saved`) or `{:ok? false :error kw}` (leaves disk
+   untouched and delivers `:persist/failed`)."
+  [sim-shell enqueue-events! {:keys [ok? error]}]
+  (let [[old-st _] (swap-vals!
+                    (:state-atom sim-shell)
+                    (fn [st]
+                      (if-let [p (first (:pending-persists st))]
+                        (let [st' (update st :pending-persists #(vec (rest %)))]
+                          (if ok?
+                            (assoc st'
+                                   :disk-bytes (fressian/encode-canonical (:durable p))
+                                   :last-persist-meta {:gen (:gen p) :seq (:seq p)})
+                            st'))
+                        st)))
+        p (first (:pending-persists old-st))]
+    (when p
+      (if ok?
+        (enqueue-events! [{:op :persist/saved
+                           :ingress :shell
+                           :generation (:gen p)
+                           :seq (:seq p)}])
+        (enqueue-events! [{:op :persist/failed
+                           :ingress :shell
+                           :generation (:gen p)
+                           :seq (:seq p)
+                           :error (or error :disk-error)}])))))
