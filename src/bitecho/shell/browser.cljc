@@ -1007,7 +1007,8 @@
     ;; ARTIFACT-DATALOG-QUERY live multi-actor tracker fold monotonic high-water seqs (keyed by 88-hex pubkey)
     "tracker-actor-high-water-seqs"
     ;; BIP B Phase 1b public KEM identity & encrypted broadcast metadata (ZERO secrets persisted)
-    "kem-keys" "kem-seq" "kem-alg" "x25519-pub" "mlkem768-ek" "encrypted" "encrypted?"})
+    "kem-keys" "kem-seq" "kem-alg" "x25519-pub" "mlkem768-ek" "encrypted" "encrypted?"
+    "keybox-known-epochs" "min-key-epoch"})
 
 (def ^:private allowed-persistence-keys-compact
   (into #{} (map #(str/replace % #"[-?]" "") allowed-persistence-keys)))
@@ -1039,7 +1040,8 @@
                   (:ok? (bech32m/bech32m->principal k))))) true
     (and (string? k)
          (or (str/starts-with? k "vault:")
-             (boolean (re-matches #"^[a-z0-9.-]+\.[a-z]{2,}/[a-zA-Z0-9._/-]+$" k)))) true
+             (boolean (re-matches #"^[a-z0-9.-]+\.[a-z]{2,}/[a-zA-Z0-9._/-]+$" k))
+             (boolean (re-matches #"^chat/[a-zA-Z0-9._/-]+$" k)))) true
     :else
     (boolean
      (when-let [canon (canonical-key-name k)]

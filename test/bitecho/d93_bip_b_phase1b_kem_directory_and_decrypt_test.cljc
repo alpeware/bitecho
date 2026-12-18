@@ -1397,3 +1397,48 @@
        (is (str/includes? (slurp "src/bitecho/shell/light_node.clj") "light-core/plan-keybox-boot-hydration"))
        (is (str/includes? (slurp "src/bitecho/node_main.cljs") "light-core/plan-keybox-boot-hydration"))
        (is (str/includes? (slurp "src/bitecho/browser_main.cljs") "light-core/plan-keybox-boot-hydration")))))
+
+(deftest pre-flip3-2l-and-web-ui-e2ee-metadata-test
+  (testing "Prism L2 / Axiom L1: subnet-reject-cleartext? and plan-keybox-boot-hydration fall back to [:governance :subnet-policies sub-id]"
+    (let [sender-kp (crypto/generate-keypair)
+          sender-pub (basalt/bytes->hex (:public-key sender-kp))
+          sender-priv (:private-key sender-kp)
+          sub "chat/simon-nexus-axiom"
+          st-gov (-> (light-core/init-light-state {:pubkey sender-pub} {:subnet-id sub :epoch 299800})
+                     (assoc-in [:governance :subnet-policies sub]
+                               {:confidentiality/mode :encrypted-members
+                                :confidentiality/reject-cleartext? true
+                                :confidentiality/min-key-epoch 2}))
+          res-clear (light-core/prepare-broadcast st-gov {"subnet_id" sub "text" "blocked" "cleartext" true} sender-priv)
+          plan (light-core/plan-keybox-boot-hydration st-gov {:now-ms 300000})]
+      (is (true? (light-core/subnet-encrypted-members? st-gov sub)))
+      (is (true? (light-core/subnet-reject-cleartext? st-gov sub)))
+      (is (false? (:ok? res-clear)))
+      (is (= "cleartext-rejected-on-encrypted-subnet" (get-in res-clear [:response "error"])))
+      (is (= 1 (count (:effects plan))))
+      (is (= sub (:subnet-id (first (:effects plan)))))
+      (is (= 2 (:key-epoch (first (:effects plan)))))))
+
+  #?(:clj
+     (testing "Prism L1: browser/sanitize-state-for-persistence preserves :keybox-known-epochs and chat/* subnet keys while stripping secret keyring bytes"
+       (let [mk (crypto/sha256 (fressian/utf8->bytes "br-idb-emk-2"))
+             raw-st {:light-state {:pubkey (str "302a300506032b6570032100" (apply str (repeat 64 "c")))
+                                   :keybox-known-epochs {"chat/simon-nexus-axiom" {:key-epoch 2 :min-key-epoch 1}}
+                                   :keybox-keyring {:subnets {"chat/simon-nexus-axiom" {:current-key-epoch 2 :keys {2 mk}}}}
+                                   :epoch-master-key mk}}
+             san ((requiring-resolve 'bitecho.shell.browser/sanitize-state-for-persistence) raw-st)]
+         (is (= {:key-epoch 2 :min-key-epoch 1}
+                (get-in san [:light-state :keybox-known-epochs "chat/simon-nexus-axiom"])))
+         (is (nil? (get-in san [:light-state :keybox-keyring])))
+         (is (nil? (get-in san [:light-state :epoch-master-key]))))))
+
+  #?(:clj
+     (testing "Simon Web UI metadata request: chat.js renders encrypted/cleartext badge, epoch, and local timestamp next to seq; browser_main.cljs forwards :epoch, :encrypted, and :key-epoch"
+       (let [chat-js (slurp "resources/public/chat.js")
+             bmain (slurp "src/bitecho/browser_main.cljs")]
+         (is (str/includes? chat-js "data-e2ee-mode"))
+         (is (str/includes? chat-js "cleartext"))
+         (is (str/includes? chat-js "toLocaleTimeString"))
+         (is (str/includes? chat-js "epoch "))
+         (is (str/includes? bmain ":epoch (or (:epoch b) (get b \"epoch\"))"))
+         (is (str/includes? bmain ":encrypted (true? (or (:encrypted b) (get b \"encrypted\")))"))))))

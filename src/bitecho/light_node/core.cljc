@@ -4539,7 +4539,9 @@
   (when (and (map? state) (string? sub-id) (not (str/blank? sub-id)))
     (let [norm (str/lower-case (str/trim sub-id))]
       (or (get-in state [:subnet-policies norm])
-          (get-in state [:subnet-policies sub-id])))))
+          (get-in state [:subnet-policies sub-id])
+          (get-in state [:governance :subnet-policies norm])
+          (get-in state [:governance :subnet-policies sub-id])))))
 
 (defn subnet-encrypted-members?
   "Returns true iff `sub-id` has `:confidentiality/mode :encrypted-members` in `[:subnet-policies]`."
@@ -4569,7 +4571,10 @@
   ([state {:keys [now-ms]}]
    (let [eff-now (long (or now-ms (:now-ms state) 0))
          known-map (if (map? (:keybox-known-epochs state)) (:keybox-known-epochs state) {})
-         pol-map (if (map? (:subnet-policies state)) (:subnet-policies state) {})
+         pol-map (merge (when (map? (get-in state [:governance :subnet-policies]))
+                          (get-in state [:governance :subnet-policies]))
+                        (when (map? (:subnet-policies state))
+                          (:subnet-policies state)))
          candidates (->> (concat (keys known-map)
                                  (keep (fn [[k _]] (when (subnet-encrypted-members? state k) k)) pol-map)
                                  (keep (fn [s] (when (and (string? s) (subnet-encrypted-members? state s)) s))

@@ -1832,6 +1832,8 @@
                                                       (assoc :msg-id (or (get ev "msg_id") (get ev "msg-id")))
                                                       (or (get ev "broadcast_seq") (get ev "broadcast-seq"))
                                                       (assoc :broadcast-seq (or (get ev "broadcast_seq") (get ev "broadcast-seq")))
+                                                      (some? (or (get ev "epoch") (:epoch ev)))
+                                                      (assoc :epoch (or (get ev "epoch") (:epoch ev)))
                                                       (or (get ev "key_epoch") (get ev "key-epoch"))
                                                       (assoc :key-epoch (or (get ev "key_epoch") (get ev "key-epoch")))
                                                       (or (get ev "suite_id") (get ev "suite-id"))
@@ -2014,14 +2016,22 @@
                                 :timestamp-ms (or (:timestamp-ms m) (:timestamp_ms m) (.now js/Date))}))
         (doseq [b new-bcast-msgs]
           (emit-browser-event! node-atom
-                               {:type "broadcast-received"
-                                :session-id (or (:session-id b) (:session_id b))
-                                :subnet-id (or (:subnet-id b) (:subnet_id b) (:subnet b))
-                                :from (or (:sender b) (:from b) (:peer-id b))
-                                :from-petname (or (:from-petname b) (:from_petname b))
-                                :seq (:seq b)
-                                :text (or (:text b) (:message b))
-                                :timestamp-ms (or (:timestamp-ms b) (:timestamp_ms b) (.now js/Date))}))
+                               (cond-> {:type "broadcast-received"
+                                        :session-id (or (:session-id b) (:session_id b))
+                                        :subnet-id (or (:subnet-id b) (:subnet_id b) (:subnet b))
+                                        :from (or (:sender b) (:from b) (:peer-id b))
+                                        :from-petname (or (:from-petname b) (:from_petname b))
+                                        :seq (:seq b)
+                                        :epoch (or (:epoch b) (get b "epoch"))
+                                        :encrypted (true? (or (:encrypted b) (get b "encrypted")))
+                                        :text (or (:text b) (:message b))
+                                        :timestamp-ms (or (:timestamp-ms b) (:timestamp_ms b) (.now js/Date))}
+                                 (or (:msg-id b) (:msg_id b) (get b "msg_id") (get b "msg-id"))
+                                 (assoc :msg-id (or (:msg-id b) (:msg_id b) (get b "msg_id") (get b "msg-id")))
+                                 (or (:key-epoch b) (:key_epoch b) (get b "key_epoch") (get b "key-epoch"))
+                                 (assoc :key-epoch (or (:key-epoch b) (:key_epoch b) (get b "key_epoch") (get b "key-epoch")))
+                                 (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))
+                                 (assoc :suite-id (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))))))
         (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
         (notify-ui-listeners!)))))
 

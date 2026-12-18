@@ -1825,9 +1825,21 @@ function renderMessages() {
         : "";
       deliveryHtml = `<span class="pill ${pillTone} delivery-pill" data-delivery-status="${escapeHtml(ds)}"${errTitle}>${escapeHtml(ds)}${errSuffix}</span>`;
     }
+    const isEncrypted = m.encrypted === true || Boolean(m.sessionId);
+    const keyEp = m.keyEpoch ?? m.key_epoch ?? m["key-epoch"] ?? null;
+    const e2eeLabel = isEncrypted ? (keyEp != null ? `🔒 E2EE ep${keyEp}` : "🔒 E2EE") : "cleartext";
+    const e2eeTone = isEncrypted ? "ok" : "warn";
+    const e2eeHtml = ` <span class="pill ${e2eeTone}" data-e2ee-mode="${isEncrypted ? "encrypted" : "cleartext"}" style="font-size:0.70rem;padding:1px 6px;">${escapeHtml(e2eeLabel)}</span>`;
+    const msgEpoch = m.epoch ?? m["epoch"] ?? null;
+    const epochHtml = msgEpoch != null ? ` · epoch ${escapeHtml(String(msgEpoch))}` : "";
+    const rawTs = m.timestampMs ?? m.timestamp_ms ?? m["timestamp-ms"] ?? m.timestamp ?? null;
+    const tsDate = rawTs != null ? new Date(rawTs) : null;
+    const tsHtml = (tsDate && !Number.isNaN(tsDate.getTime()))
+      ? ` · <span title="${escapeHtml(tsDate.toLocaleString())}">${escapeHtml(tsDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }))}</span>`
+      : "";
     div.innerHTML = `
       <div class="msg-head">
-        <span><strong style="color:${col}">${escapeHtml(name)}</strong> · <code>${escapeHtml(voice)}</code> · seq ${m.seq ?? "-"}${deliveryHtml}</span>
+        <span><strong style="color:${col}">${escapeHtml(name)}</strong> · <code>${escapeHtml(voice)}</code> · seq ${m.seq ?? "-"}${e2eeHtml}${epochHtml}${tsHtml}${deliveryHtml}</span>
         <button class="btn-speak-one" style="padding:2px 8px;font-size:0.74rem;">🔊 Speak</button>
       </div>
       <div class="msg-body"></div>
@@ -2113,6 +2125,10 @@ async function sendCurrentMessage() {
     fromPetname: "You",
     color: deliveryStatus === "sent" ? "#34d399" : (deliveryStatus === "queued" ? "#f59e0b" : "#fb7185"),
     seq: res && res.seq,
+    epoch: res && (res.epoch ?? null),
+    encrypted: activeTarget.kind === "dm" ? true : Boolean(res && res.encrypted === true),
+    keyEpoch: res && (res.keyEpoch ?? res.key_epoch ?? null),
+    timestampMs: Date.now(),
     msgId: (res && (res.msgId || res.msg_id)) || `local-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
     text: txt,
     deliveryStatus,

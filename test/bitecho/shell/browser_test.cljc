@@ -553,7 +553,8 @@
             ;; ARTIFACT-DATALOG-QUERY live multi-actor tracker fold monotonic high-water seqs
             "tracker-actor-high-water-seqs"
             ;; BIP B Phase 1b public KEM identity & encrypted broadcast metadata
-            "kem-keys" "kem-seq" "kem-alg" "x25519-pub" "mlkem768-ek" "encrypted" "encrypted?"}
+            "kem-keys" "kem-seq" "kem-alg" "x25519-pub" "mlkem768-ek" "encrypted" "encrypted?"
+            "keybox-known-epochs" "min-key-epoch"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)
