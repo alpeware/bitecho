@@ -1769,9 +1769,41 @@
                        (let [res-atom (atom nil)]
                          (swap! node-atom
                                 (fn [curr]
-                                  (let [c (light-core/commit-keybox-bundle-fetch-outcome (:light-state curr) eff outcome)]
+                                  (let [c (light-core/commit-keybox-bundle-fetch-outcome (:light-state curr) eff outcome)
+                                        replayed-bcasts (filterv #(= "broadcast-received" (get % "event")) (:stdout-events c))
+                                        pnames (or (:petnames curr) (get-in curr [:light-state :petnames]) default-petnames)
+                                        next-hist (if (seq replayed-bcasts)
+                                                    (let [base-hist (vec (or (:chat-history curr) []))
+                                                          seen-msg-ids (into #{} (keep :msgId base-hist))]
+                                                      (reduce
+                                                       (fn [acc ev]
+                                                         (let [sender-hex (get ev "from")
+                                                               m-seq (or (get ev "seq") (get ev "broadcast_seq"))
+                                                               msg-id (or (get ev "msg_id") (get ev "msg-id"))
+                                                               ev-sub (or (get ev "subnet_id") (get ev "subnet-id") sub)
+                                                               pname (some (fn [[k v]]
+                                                                             (when (= v sender-hex)
+                                                                               (if (keyword? k) (name k) (str k))))
+                                                                           pnames)
+                                                               entry (cond-> {:timestamp (.toISOString (js/Date.))
+                                                                              :direction :incoming
+                                                                              :peer (or (get ev "from_petname") (get ev "from-petname") pname sender-hex "peer")
+                                                                              :text (or (get ev "text") "")
+                                                                              :status :received
+                                                                              :encrypted (true? (get ev "encrypted"))}
+                                                                       ev-sub (assoc :subnetId ev-sub)
+                                                                       msg-id (assoc :msgId msg-id)
+                                                                       (some? m-seq) (assoc :seq m-seq))]
+                                                           (if (and msg-id (contains? seen-msg-ids msg-id))
+                                                             acc
+                                                             (conj acc entry))))
+                                                       base-hist
+                                                       replayed-bcasts))
+                                                    (vec (or (:chat-history curr) [])))]
                                     (reset! res-atom c)
-                                    (assoc curr :light-state (:state c)))))
+                                    (-> curr
+                                        (assoc :light-state (:state c))
+                                        (assoc :chat-history next-hist)))))
                          (when-let [c @res-atom]
                            (doseq [ev (:stdout-events c)]
                              (when (= "broadcast-received" (get ev "event"))
@@ -1875,7 +1907,7 @@
             prev-sessions (or (:sessions st) {})
             prev-inbox (vec (get-in st [:inbox] []))
             prev-bcasts (vec (get-in st [:broadcast-inbox] []))
-            res (light-core/handle-wire-payload st env privkey)
+            res (light-core/handle-wire-payload st env privkey {:now-ms (.now js/Date)})
             _ (when (seq (:cache-effects res))
                 (browser/execute-browser-cache-effects! (:cache-effects res) node-atom))
             new-st (:state res)

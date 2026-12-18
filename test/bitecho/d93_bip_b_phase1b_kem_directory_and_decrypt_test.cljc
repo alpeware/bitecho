@@ -970,7 +970,9 @@
          (is (str/includes? bsrc "(browser-artifact-base-url raw-rurl)"))
          (is (str/includes? bsrc "(hydrate-browser-kem-member-keys! node-atom)"))
          (is (str/includes? bsrc ":keybox-fetch-skipped-no-member-keys"))
-         (is (str/includes? bsrc ":verify-opts {:subnet-id sub}")))))
+         (is (str/includes? bsrc ":verify-opts {:subnet-id sub}"))
+         (is (str/includes? bsrc "(light-core/handle-wire-payload st env privkey {:now-ms (.now js/Date)})"))
+         (is (str/includes? bsrc ":chat-history")))))
   #?(:cljs
      (testing "browser-artifact-base-url handles nil/blank/relay URLs cleanly"
        (is (= "https://bitecho.org" (browser-main/browser-artifact-base-url nil)))
@@ -1115,6 +1117,14 @@
                                      (true? (:encrypted %)))
                                @events-atom)
                          (pr-str @events-atom))
+                     (is (some #(and (= "STEP3-BROWSER-DECRYPT-OK" (:text %))
+                                     (= :incoming (:direction %))
+                                     (true? (:encrypted %)))
+                               (:chat-history @na))
+                         (pr-str (:chat-history @na)))
+                     (let [fetch-ts (get-in @na [:light-state :keybox-keyring :fetch-attempts [sub 1]])]
+                       (is (and (seq fetch-ts) (every? #(and (number? %) (pos? %)) fetch-ts))
+                           (pr-str fetch-ts)))
                      (finally
                        (restore!)
                        (done))))
