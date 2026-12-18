@@ -1913,5 +1913,63 @@
        (let [bmain (slurp "src/bitecho/browser_main.cljs")
              chat-js (slurp "resources/public/chat.js")]
          (is (str/includes? bmain "(:encrypted? b)"))
+         (is (str/includes? bmain "(:encrypted? m)"))
          (is (str/includes? chat-js "m[\"encrypted?\"] === true"))
          (is (str/includes? chat-js "DEGRADED (${meshOpenPeers} WebRTC)"))))))
+
+(deftest transition-conn-stale-open-and-connection-reconnected-prop-test
+  (testing "Lumen M1+M2: stale-generation callback on :open peer never taints :last-error or flips mesh :degraded?, and :connection-state-change \"connected\" recovers :degraded peer to :open"
+    (let [prop (prop/for-all [stale-n (gen/choose 1 5)
+                              curr-gen (gen/choose 2 10)]
+                             (let [c0 {:phase :open
+                                       :generation curr-gen
+                                       :peer-id "node1"
+                                       :channel :mock-dc
+                                       :diagnostics {:phase :open
+                                                     :generation curr-gen
+                                                     :last-error nil
+                                                     :ignored-stale 0
+                                                     :dial-failures 0
+                                                     :ice-disconnects 0
+                                                     :ice-reconnects 0}}
+                                   ;; M1: N stale-generation callbacks arrive while peer is :open
+                                   [c-after-stale stale-effs]
+                                   (reduce (fn [[c effs] _]
+                                             (let [[nc e] (browser/transition-conn
+                                                           c
+                                                           {:type :on-close
+                                                            :generation (dec curr-gen)
+                                                            :peer-id "node1"
+                                                            :reason "old-gen-close"})]
+                                               [nc (into effs e)]))
+                                           [c0 []]
+                                           (range stale-n))
+                                   s-stale (browser/summarize-mesh-diagnostics {:peers {"node1" c-after-stale}})
+                                   ;; M2: peer drops via :connection-state-change "disconnected", then recovers via "connected"
+                                   [c-disc _] (browser/transition-conn
+                                               c-after-stale
+                                               {:type :connection-state-change
+                                                :generation curr-gen
+                                                :peer-id "node1"
+                                                :connection-state "disconnected"})
+                                   [c-rec rec-effs] (browser/transition-conn
+                                                     c-disc
+                                                     {:type :connection-state-change
+                                                      :generation curr-gen
+                                                      :peer-id "node1"
+                                                      :connection-state "connected"})
+                                   s-rec (browser/summarize-mesh-diagnostics {:peers {"node1" c-rec}})]
+                               (and (= :open (:phase c-after-stale))
+                                    (nil? (get-in c-after-stale [:diagnostics :last-error]))
+                                    (= stale-n (get-in c-after-stale [:diagnostics :ignored-stale]))
+                                    (= stale-n (count stale-effs))
+                                    (false? (:degraded? s-stale))
+                                    (nil? (:last-error s-stale))
+                                    (= :degraded (:phase c-disc))
+                                    (= "connection-disconnected" (get-in c-disc [:diagnostics :last-error]))
+                                    (= :open (:phase c-rec))
+                                    (nil? (get-in c-rec [:diagnostics :last-error]))
+                                    (= :connection-reconnected (:kind (first rec-effs)))
+                                    (false? (:degraded? s-rec))
+                                    (nil? (:last-error s-rec)))))]
+      (is (:pass? (tc/quick-check 40 prop))))))

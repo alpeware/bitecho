@@ -1995,13 +1995,19 @@
                                                                   (when (= v sender-hex)
                                                                     (if (keyword? k) (name k) (str k))))
                                                                 pnames)
+                                                    m-encrypted? (true? (or (:encrypted m) (:encrypted? m) (get m "encrypted") (get m "encrypted?")))
+                                                    m-key-epoch (or (:key-epoch m) (:key_epoch m) (get m "key_epoch") (get m "key-epoch"))
+                                                    m-suite-id (or (:suite-id m) (:suite_id m) (get m "suite_id") (get m "suite-id"))
                                                     entry (cond-> {:timestamp (.toISOString (js/Date.))
                                                                    :direction :incoming
                                                                    :peer (or (:from_petname m) (:from-petname m) pname sender-hex "peer")
                                                                    :text (or (:text m) (:message m) (str m))
                                                                    :status :received}
                                                             sid (assoc :sessionId sid)
-                                                            (some? m-seq) (assoc :seq m-seq))]
+                                                            (some? m-seq) (assoc :seq m-seq)
+                                                            m-encrypted? (assoc :encrypted true)
+                                                            (some? m-key-epoch) (assoc :keyEpoch m-key-epoch)
+                                                            m-suite-id (assoc :suiteId m-suite-id))]
                                                 (if (and sid (some? m-seq) (contains? seen-keys [sid m-seq]))
                                                   acc
                                                   (conj acc entry))))

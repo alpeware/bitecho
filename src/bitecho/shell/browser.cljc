@@ -151,17 +151,18 @@
                                  :current-gen curr-gen
                                  :event-gen event-gen}
                           ts-ms (assoc :timestamp-ms ts-ms))
-            new-conn (-> conn
-                         (update-in [:diagnostics :ignored-stale] (fnil inc 0))
-                         (assoc-in [:diagnostics :last-error] "stale-generation-event")
-                         (record-conn-diagnostic-event
-                          (cond-> {:kind :ignored-stale
-                                   :peer-id peer-id
-                                   :generation curr-gen
-                                   :event-gen event-gen
-                                   :phase (:phase conn)
-                                   :reason "stale-generation-event"}
-                            ts-ms (assoc :timestamp-ms ts-ms))))]
+            new-conn (cond-> (-> conn
+                                 (update-in [:diagnostics :ignored-stale] (fnil inc 0))
+                                 (record-conn-diagnostic-event
+                                  (cond-> {:kind :ignored-stale
+                                           :peer-id peer-id
+                                           :generation curr-gen
+                                           :event-gen event-gen
+                                           :phase (:phase conn)
+                                           :reason "stale-generation-event"}
+                                    ts-ms (assoc :timestamp-ms ts-ms))))
+                       (not= :open (:phase conn))
+                       (assoc-in [:diagnostics :last-error] "stale-generation-event"))]
         [new-conn [diag-effect]])
 
       ;; Current or new generation
@@ -429,7 +430,8 @@
         (let [prev-cs (get-in conn [:diagnostics :last-connection-state])
               norm-state (normalize-rtc-state (:connection-state event))
               base-conn (assoc-in conn [:diagnostics :last-connection-state] norm-state)]
-          (if (contains? #{"disconnected" "failed" "closed"} norm-state)
+          (cond
+            (contains? #{"disconnected" "failed" "closed"} norm-state)
             (let [kind (case norm-state
                          "failed" :connection-failed
                          "closed" :connection-closed
@@ -459,6 +461,34 @@
                                        :generation curr-gen}
                                 ts-ms (assoc :timestamp-ms ts-ms))]
               [new-conn [diag-effect]])
+
+            (and (= "connected" norm-state)
+                 (= :degraded (:phase base-conn))
+                 (some? (:channel base-conn)))
+            (let [new-conn (-> base-conn
+                               (assoc :phase :open)
+                               (assoc-in [:diagnostics :phase] :open)
+                               (assoc-in [:diagnostics :last-error] nil)
+                               (record-conn-diagnostic-event
+                                (cond-> {:kind :connection-reconnected
+                                         :peer-id peer-id
+                                         :generation curr-gen
+                                         :phase :open
+                                         :connection-state norm-state
+                                         :prev-connection-state prev-cs
+                                         :reason "connection-reconnected"}
+                                  ts-ms (assoc :timestamp-ms ts-ms))))
+                  diag-effect (cond-> {:type :diagnose
+                                       :kind :connection-reconnected
+                                       :peer-id peer-id
+                                       :connection-state norm-state
+                                       :prev-connection-state prev-cs
+                                       :phase :open
+                                       :generation curr-gen}
+                                ts-ms (assoc :timestamp-ms ts-ms))]
+              [new-conn [diag-effect]])
+
+            :else
             [base-conn []]))
 
         ;; Fallback for unhandled events: count drop, emit diagnose
@@ -594,7 +624,8 @@
                      nil
                      (or active-peer-err
                          (some (fn [e]
-                                 (when (and (:reason e) (not= :ice-reconnected (:kind e)))
+                                 (when (and (:reason e)
+                                            (not (#{:ice-reconnected :connection-reconnected} (:kind e))))
                                    (:reason e)))
                                (rseq recent-evs))))
         agg-phase (cond
