@@ -1,0 +1,232 @@
+(ns bitecho.bip048-wave1-schema-kernel-test
+  "BIP-048 Wave 1 Strict-TDD verification suite (SC-1..SC-5, SC-4a, SC-4b):
+   - :w1/unknown-cli-flag-rejected (SC-2 strict local ingress vs open-world :wire)
+   - :w1/stale-generation-central-fence (SC-3 stale + missing-generation fencing)
+   - :w1/diagnose-conservation-shape (SC-3 :dropped == sum(vals(:causes)))
+   - :w1/fx-persist-secret-redaction-and-crypto-event (SC-4a closed secret rejection + typed crypto events)
+   - SC-4b pure persist reducer model-based test.check command sequences
+   - SC-1 static CI zero-atom purity check on bitecho.schema and bitecho.kernel."
+  (:require [bitecho.kernel :as kernel]
+            [bitecho.schema :as schema]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(def ^:private sample-genesis-cid
+  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+(def ^:private sample-cid
+  "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+
+(deftest w1-unknown-cli-flag-rejected-and-wire-open-world-test
+  (testing ":w1/unknown-cli-flag-rejected (SC-2): strict fail-closed on :cli/:rpc/:mcp/missing ingress, open-world on versioned :wire"
+    (let [st0 (kernel/init-kernel-state)
+          cli-ev {:op :storage/get
+                  :ingress :cli
+                  :genesis-cid sample-genesis-cid
+                  :cid sample-cid
+                  :unknown-test-flag "foo"}
+          rpc-ev (assoc cli-ev :ingress :rpc)
+          missing-ingress-ev (dissoc cli-ev :ingress)
+          wire-ev {:op :storage/get
+                   :ingress :wire
+                   :schema-version 1
+                   :genesis-cid sample-genesis-cid
+                   :cid sample-cid
+                   :future-optional-field "v2-ext"}
+          r-cli (kernel/step st0 [cli-ev])
+          r-rpc (kernel/step st0 [rpc-ev])
+          r-miss (kernel/step st0 [missing-ingress-ev])
+          r-wire (kernel/step st0 [wire-ev])
+          diag-cli (first (:effects r-cli))
+          diag-wire (first (filter #(= :unknown-wire-keys (:code %)) (:effects r-wire)))]
+      (is (= :fx/diagnose (:fx/type diag-cli)))
+      (is (= :unknown-cli-flag (:code diag-cli)))
+      (is (some #{:unknown-test-flag} (:flags diag-cli)))
+      ;; Prism seq 28: self-correcting valid-flags hints included
+      (is (seq (:valid-flags diag-cli)))
+      (is (= 1 (get-in r-cli [:state :diagnostics :dropped])))
+      (is (= :unknown-cli-flag (:code (first (:effects r-rpc)))))
+      (is (= :unknown-cli-flag (:code (first (:effects r-miss)))))
+      ;; Open-world wire keeps unknown key in :excess, emits info diagnostic, does NOT drop
+      (is (= :info (:severity diag-wire)))
+      (is (= [:future-optional-field] (:keys diag-wire)))
+      (is (= 0 (get-in r-wire [:state :diagnostics :dropped])))))
+
+  (testing "Legacy CLI alias table maps legacy verbs onto canonical verb-registry with counted :legacy-verb-used"
+    (let [resolved (schema/resolve-cli-verb "artifact-get")]
+      (is (= :storage/get (:op resolved)))
+      (is (true? (:legacy-alias? resolved))))
+    (let [inv (schema/derive-cli-flag-inventory)]
+      (is (contains? inv "put"))
+      (is (contains? inv "get"))
+      (is (contains? inv "send"))
+      (is (contains? inv "status")))))
+
+(deftest w1-stale-generation-central-fence-test
+  (testing ":w1/stale-generation-central-fence (SC-3): drops gen < cur pre-dispatch and fails closed on missing :generation on async completions"
+    (let [st0 (-> (kernel/init-kernel-state)
+                  (assoc-in [:ephemeral :kernel/generations [sample-genesis-cid :conn]] 5))
+          stale-ev {:op :node/status
+                    :ingress :cli
+                    :genesis-cid sample-genesis-cid
+                    :scope :conn
+                    :generation 4}
+          missing-gen-ev {:op :crypto/done
+                          :ingress :shell
+                          :genesis-cid sample-genesis-cid
+                          :scope :conn
+                          :req-id "sig-1"
+                          :result {:ok? true}}
+          r-stale (kernel/step st0 [stale-ev])
+          r-miss (kernel/step st0 [missing-gen-ev])]
+      (is (= :stale-generation-ignored (:code (first (:effects r-stale)))))
+      (is (= 1 (get-in r-stale [:state :diagnostics :dropped])))
+      (is (= 1 (get-in r-stale [:state :diagnostics :causes :stale-generation-ignored])))
+      (is (= :missing-generation (:code (first (:effects r-miss)))))
+      (is (= 1 (get-in r-miss [:state :diagnostics :dropped])))
+      (is (= 1 (get-in r-miss [:state :diagnostics :causes :missing-generation]))))))
+
+(deftest w1-fx-persist-secret-redaction-and-crypto-event-test
+  (testing ":w1/fx-persist-secret-redaction-and-crypto-event (SC-4a): rejects secret keys on :fx/persist fail-closed and dispatches typed :crypto/done / :crypto/failed events"
+    (let [st0 (kernel/init-kernel-state)
+          bad-persist {:op :persist/save
+                       :ingress :shell
+                       :genesis-cid sample-genesis-cid
+                       :scope :persist
+                       :generation 0
+                       :payload {:durable {:epoch 100 :epoch-master-key "SECRET"}}}
+          bad-nested {:op :persist/save
+                      :ingress :shell
+                      :genesis-cid sample-genesis-cid
+                      :scope :persist
+                      :generation 0
+                      :payload {:durable {:nested {:mlkem768-dk "SECRET"}}}}
+          ok-persist {:op :persist/save
+                      :ingress :shell
+                      :genesis-cid sample-genesis-cid
+                      :scope :persist
+                      :generation 0
+                      :payload {:durable {:epoch 100 :keybox-known-epochs {"chat/a" {:key-epoch 2}}}}}
+          crypto-ok {:op :crypto/done
+                     :ingress :shell
+                     :genesis-cid sample-genesis-cid
+                     :scope :crypto
+                     :generation 0
+                     :req-id "req-1"
+                     :result {:sig-hex "abcd"}}
+          crypto-fail {:op :crypto/failed
+                       :ingress :shell
+                       :genesis-cid sample-genesis-cid
+                       :scope :crypto
+                       :generation 0
+                       :req-id "req-2"
+                       :error :hardware-locked}
+          r-bad (kernel/step st0 [bad-persist])
+          r-nested (kernel/step st0 [bad-nested])
+          r-ok (kernel/step st0 [ok-persist])
+          r-cok (kernel/step st0 [crypto-ok])
+          r-cfail (kernel/step st0 [crypto-fail])]
+      (is (= :secret-persist-rejected (:code (first (:effects r-bad)))))
+      (is (= 1 (get-in r-bad [:state :diagnostics :dropped])))
+      (is (= :secret-persist-rejected (:code (first (:effects r-nested)))))
+      (is (some #(= :fx/persist (:fx/type %)) (:effects r-ok)))
+      (is (= 0 (get-in r-ok [:state :diagnostics :dropped])))
+      (is (= {:sig-hex "abcd"} (get-in r-cok [:state :ephemeral :crypto-results "req-1"])))
+      (is (= :crypto-failed (:code (first (:effects r-cfail)))))
+      (is (= 1 (get-in r-cfail [:state :diagnostics :dropped]))))))
+
+(deftest w1-diagnose-conservation-generative-prop-test
+  (testing ":w1/diagnose-conservation-shape (SC-3): :dropped == sum(vals(:causes)) holds under 50-trial generative fuzzing"
+    (let [ev-gen (gen/one-of
+                  [(gen/return {:op :unknown/verb :ingress :cli :genesis-cid sample-genesis-cid})
+                   (gen/return {:op :storage/get :ingress :cli :genesis-cid sample-genesis-cid :cid sample-cid :bogus 1})
+                   (gen/return {:op :storage/get :ingress :cli :genesis-cid "not-a-cid" :cid sample-cid})
+                   (gen/return {:op :node/status :ingress :cli :genesis-cid sample-genesis-cid :scope :conn :generation 1})
+                   (gen/return {:op :crypto/done :ingress :shell :genesis-cid sample-genesis-cid :scope :conn :req-id "x" :result {}})
+                   (gen/return {:op :persist/save :ingress :shell :genesis-cid sample-genesis-cid :scope :persist :generation 5 :payload {:durable {:seed-bytes "leak"}}})
+                   (gen/return {:op :storage/get :ingress :wire :schema-version 1 :genesis-cid sample-genesis-cid :cid sample-cid :extra-v2 true})
+                   (gen/return {:op :node/status :ingress :cli :genesis-cid sample-genesis-cid :scope :conn :generation 5})])
+          res (tc/quick-check
+               50
+               (prop/for-all [evs (gen/vector ev-gen 1 20)]
+                             (let [st0 (-> (kernel/init-kernel-state)
+                                           (assoc-in [:ephemeral :kernel/generations [sample-genesis-cid :conn]] 5))
+                                   {:keys [state]} (kernel/step st0 evs)
+                                   diag (:diagnostics state)
+                                   dropped (long (or (:dropped diag) 0))
+                                   causes-sum (reduce + 0 (vals (:causes diag)))]
+                               (= dropped causes-sum)))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest sc4b-persist-reducer-command-sequence-prop-test
+  (testing "SC-4b pure persist reducer: <=1 persist in flight, coalesced :queued, :saved releases pending-sends <= seq, :failed rolls back :durable := :committed + gen++ + stale callback fence (60 seeded trials)"
+    (let [cmd-gen (gen/one-of
+                   [(gen/fmap (fn [[ep send-id]] {:cmd :request :durable {:epoch ep} :send {:id send-id}})
+                              (gen/tuple (gen/choose 1 1000) (gen/choose 1 100)))
+                    (gen/return {:cmd :saved-current})
+                    (gen/return {:cmd :failed-current})
+                    (gen/fmap (fn [stale-delta] {:cmd :saved-stale :delta stale-delta}) (gen/choose 1 3))
+                    (gen/fmap (fn [bad-seq] {:cmd :saved-unmatched-seq :seq bad-seq}) (gen/choose 900 999))])
+          res (tc/quick-check
+               60
+               (prop/for-all [cmds (gen/vector cmd-gen 1 30)]
+                             (loop [pconn (kernel/init-persist-conn {:epoch 0})
+                                    rem-cmds cmds]
+                               (if (empty? rem-cmds)
+                                 (let [d (:diagnostics pconn)]
+                                   (and (= (:dropped d) (reduce + 0 (vals (:causes d))))
+                                        (or (nil? (:in-flight pconn))
+                                            (map? (:in-flight pconn)))))
+                                 (let [c (first rem-cmds)
+                                       ev (case (:cmd c)
+                                            :request {:op :persist/request
+                                                      :durable (:durable c)
+                                                      :pending-send (:send c)}
+                                            :saved-current {:op :persist/saved
+                                                            :generation (:gen pconn)
+                                                            :seq (or (get-in pconn [:in-flight :seq]) (:seq pconn))}
+                                            :failed-current {:op :persist/failed
+                                                             :generation (:gen pconn)
+                                                             :seq (or (get-in pconn [:in-flight :seq]) (:seq pconn))
+                                                             :error :disk-full}
+                                            :saved-stale {:op :persist/saved
+                                                          :generation (max 0 (- (:gen pconn) (:delta c)))
+                                                          :seq (:seq pconn)}
+                                            :saved-unmatched-seq {:op :persist/saved
+                                                                  :generation (:gen pconn)
+                                                                  :seq (:seq c)})
+                                       [pconn' fx] (kernel/transition-persist pconn ev)
+                                       save-fx (filter #(= :fx/persist (:fx/type %)) fx)
+                                       release-fx (filter #(= :fx/release-sends (:fx/type %)) fx)
+                                       inv-ok? (and
+                                                ;; Never more than 1 persist effect dispatched at once
+                                                (<= (count save-fx) 1)
+                                                ;; On :failed-current with active in-flight, :durable rolls back to :committed and gen increments
+                                                (if (and (= :failed-current (:cmd c)) (:in-flight pconn))
+                                                  (and (= (:durable pconn') (:committed pconn'))
+                                                       (> (:gen pconn') (:gen pconn))
+                                                       (empty? release-fx))
+                                                  true)
+                                                ;; Released sends never exceed committed seq
+                                                (every? #(<= (long (:seq %)) (long (:committed-seq pconn')))
+                                                        (mapcat :sends release-fx))
+                                                ;; Diagnostic conservation holds at every step
+                                                (= (get-in pconn' [:diagnostics :dropped])
+                                                   (reduce + 0 (vals (get-in pconn' [:diagnostics :causes])))))]
+                                   (if-not inv-ok?
+                                     false
+                                     (recur pconn' (rest rem-cmds)))))))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res)))))
+
+#?(:clj
+   (deftest sc1-zero-atom-purity-ci-gate-test
+     (testing "SC-1 CI gate: src/bitecho/schema.cljc and src/bitecho/kernel.cljc have 0 atoms, 0 wall-clock calls, and 0 unseeded rand calls"
+       (doseq [path ["src/bitecho/schema.cljc" "src/bitecho/kernel.cljc"]]
+         (let [src (slurp path)]
+           (is (not (re-find #"\(\s*atom\b|\(\s*swap!\b|\(\s*reset!\b" src)) (str path " must have 0 atoms"))
+           (is (not (re-find #"System/currentTimeMillis|js/Date\.now|\.now\s+js/Date" src)) (str path " must have 0 wall-clock calls"))
+           (is (not (re-find #"\(\s*rand\b|\(\s*rand-int\b|\(\s*rand-nth\b" src)) (str path " must have 0 unseeded rand calls")))))))

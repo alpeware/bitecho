@@ -1,0 +1,327 @@
+(ns bitecho.kernel
+  "BIP-048 Wave 1: Pure Sans-IO `.cljc` kernel stepper, central generation fence,
+   canonical diagnostic conservation fold, and `SC-4b` pure persist reducer.
+   - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded rand (`SC-1`).
+   - Root state split `{:durable ... :ephemeral ...}` (`SC-4a`).
+   - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
+  (:require [bitecho.schema :as schema]))
+
+(def async-completion-ops
+  "Async shell completion ops that MUST carry an explicit `:generation` (`SC-3`)."
+  #{:crypto/done :crypto/failed :persist/saved :persist/failed :stream/frame-rx})
+
+(defn init-kernel-state
+  "Returns a clean `{:durable ... :ephemeral ... :diagnostics ...}` kernel root state."
+  ([]
+   (init-kernel-state {}))
+  ([durable-init]
+   {:durable (if (map? durable-init) durable-init {})
+    :ephemeral {:kernel/generations {}
+                :pending-sends []
+                :crypto-results {}}
+    :diagnostics {:dropped 0
+                  :causes {}
+                  :info {}}}))
+
+(defn fold-diagnostics
+  "Folds `:fx/diagnose` effects into `[:diagnostics]` preserving strict conservation:
+   `:dropped == (reduce + 0 (vals :causes))`. Info-severity diagnostics (`:severity :info`)
+   increment `[:diagnostics :info code]` without incrementing `:dropped`."
+  [state effects]
+  (let [next-state
+        (reduce
+         (fn [st fx]
+           (if (= :fx/diagnose (:fx/type fx))
+             (let [code (or (:code fx) :unknown-diagnostic)]
+               (if (= :info (:severity fx))
+                 (update-in st [:diagnostics :info code] (fnil inc 0))
+                 (-> st
+                     (update-in [:diagnostics :dropped] (fnil inc 0))
+                     (update-in [:diagnostics :causes code] (fnil inc 0)))))
+             st))
+         state
+         effects)]
+    [next-state (vec effects)]))
+
+(defmulti apply-verb
+  "Pure transition: `(apply-verb state conformed-event) -> [state' effects]`."
+  (fn [_state event] (:op event)))
+
+(defmethod apply-verb :default
+  [state event]
+  [state [{:fx/type :fx/diagnose
+           :code :unknown-protocol-verb
+           :op (:op event)}]])
+
+(defmethod apply-verb :node/status
+  [state _event]
+  [state [{:fx/type :fx/telemetry
+           :op :rpc-reply
+           :payload {:durable-keys (vec (sort (keys (:durable state))))
+                     :diagnostics (:diagnostics state)}}]])
+
+(defmethod apply-verb :storage/get
+  [state event]
+  [state [{:fx/type :fx/cas
+           :op :get-chunk
+           :cid (:cid event)
+           :subnet-uri (:subnet-uri event)
+           :path (:path event)}]])
+
+(defmethod apply-verb :storage/put
+  [state event]
+  [state [{:fx/type :fx/cas
+           :op :put-chunk
+           :cid (:cid event)
+           :bytes (:bytes event)}]])
+
+(defmethod apply-verb :stream/send
+  [state event]
+  [state [{:fx/type :fx/stream
+           :op :send
+           :stream-id (:stream-id event)
+           :topic (:topic event)
+           :payload (:payload event)}]])
+
+(defmethod apply-verb :cap/invoke
+  [state event]
+  [state [{:fx/type :fx/telemetry
+           :op :emit-event
+           :event {:type :cap/invoked
+                   :cap-id (:cap-id event)
+                   :target (:target event)}}]])
+
+(defmethod apply-verb :persist/save
+  [state event]
+  (let [payload (:payload event)
+        bad-keys (schema/find-forbidden-persist-keys payload)]
+    (if (seq bad-keys)
+      [state [{:fx/type :fx/diagnose
+               :code :secret-persist-rejected
+               :forbidden-keys bad-keys}]]
+      (let [durable-data (if (contains? payload :durable) (:durable payload) payload)]
+        [(assoc state :durable durable-data)
+         [{:fx/type :fx/persist
+           :op :save-root
+           :seq (or (:seq event) 0)
+           :durable durable-data}]]))))
+
+(defmethod apply-verb :crypto/done
+  [state event]
+  [(assoc-in state [:ephemeral :crypto-results (:req-id event)] (:result event))
+   [{:fx/type :fx/telemetry
+     :op :emit-event
+     :event {:type :crypto/done
+             :req-id (:req-id event)}}]])
+
+(defmethod apply-verb :crypto/failed
+  [state event]
+  [state [{:fx/type :fx/diagnose
+           :code :crypto-failed
+           :req-id (:req-id event)
+           :error (:error event)}]])
+
+(defn- strict-ingress?
+  "SC-2: `:cli`, `:rpc`, `:mcp`, or missing `:ingress` MUST fail closed on `:excess`.
+   Only `:wire` with a positive integer `:schema-version` is open-world."
+  [raw-event]
+  (let [ing (:ingress raw-event)
+        sv (:schema-version raw-event)]
+    (not (and (= :wire ing) (integer? sv) (pos? (long sv))))))
+
+(defn step-one
+  "Pure single-event transition enforcing central generation fencing (`SC-3`),
+   declarative schema conformance (`SC-2`), and diagnostic conservation (`SC-3`).
+   Returns `[state' effects]`."
+  [state raw-event]
+  (let [op (:op raw-event)
+        scope [(:genesis-cid raw-event) (:scope raw-event)]
+        ev-gen (:generation raw-event)
+        cur-gen (long (or (get-in state [:ephemeral :kernel/generations scope]) 0))]
+    (cond
+      (and (contains? async-completion-ops op) (not (integer? ev-gen)))
+      (fold-diagnostics state [{:fx/type :fx/diagnose
+                                :code :missing-generation
+                                :op op
+                                :scope scope}])
+
+      (and (integer? ev-gen) (< (long ev-gen) cur-gen))
+      (fold-diagnostics state [{:fx/type :fx/diagnose
+                                :code :stale-generation-ignored
+                                :scope scope
+                                :ev-gen (long ev-gen)
+                                :cur-gen cur-gen}])
+
+      :else
+      (let [{:keys [ok? unknown-op? value missing invalid excess valid-flags]} (schema/conform raw-event)]
+        (cond
+          unknown-op?
+          (fold-diagnostics state [{:fx/type :fx/diagnose
+                                    :code :unknown-protocol-verb
+                                    :op op}])
+
+          (not ok?)
+          (fold-diagnostics state [{:fx/type :fx/diagnose
+                                    :code :invalid-verb-schema
+                                    :op op
+                                    :missing missing
+                                    :invalid invalid}])
+
+          (and (strict-ingress? raw-event) (seq excess))
+          (fold-diagnostics state [{:fx/type :fx/diagnose
+                                    :code :unknown-cli-flag
+                                    :op (:op value)
+                                    :flags (vec (sort (keys excess)))
+                                    :valid-flags valid-flags}])
+
+          :else
+          (let [[state1 fx] (apply-verb state value)
+                fx' (cond-> (vec fx)
+                      (seq excess)
+                      (conj {:fx/type :fx/diagnose
+                             :severity :info
+                             :code :unknown-wire-keys
+                             :op (:op value)
+                             :keys (vec (sort (keys excess)))}))]
+            (fold-diagnostics state1 fx')))))))
+
+(defn step
+  "Batch Sans-IO transition: `(step state events) -> {:state state' :effects effects'}`."
+  [state events]
+  (let [[state' raw-fx]
+        (reduce (fn [[st acc] ev]
+                  (let [[st' fx] (step-one st ev)]
+                    [st' (into acc fx)]))
+                [state []]
+                events)]
+    {:state state'
+     :effects raw-fx}))
+
+;; ---------------------------------------------------------------------------
+;; SC-4b Pure Generation-Tagged Persist Reducer
+;; ---------------------------------------------------------------------------
+
+(defn init-persist-conn
+  "Initializes the single-authority `SC-4b` persist reducer state map."
+  [initial-durable]
+  (let [d (if (map? initial-durable) initial-durable {})]
+    {:gen 1
+     :seq 0
+     :committed-seq 0
+     :durable d
+     :committed d
+     :in-flight nil
+     :queued nil
+     :pending-sends []
+     :diagnostics {:dropped 0 :causes {} :info {}}}))
+
+(defn- persist-diag
+  [pconn code detail]
+  (let [fx {:fx/type :fx/diagnose :code code :detail detail}
+        pconn' (-> pconn
+                   (update-in [:diagnostics :dropped] (fnil inc 0))
+                   (update-in [:diagnostics :causes code] (fnil inc 0)))]
+    [pconn' [fx]]))
+
+(defn transition-persist
+  "Pure `SC-4b` persist reducer `(transition-persist pconn event) -> [pconn' effects]`:
+   - `<= 1` persist in flight at any time; concurrent `:persist/request` coalesces into `:queued`.
+   - `:persist/saved` matching `(:gen pconn)` and `(:seq (:in-flight pconn))` commits `:durable`,
+     releases `:pending-sends` with `<= seq`, and flushes `:queued` if present.
+   - `:persist/failed` rolls `:durable` back to `:committed`, drops dependent `:pending-sends`,
+     increments `:gen` (fencing late callbacks), and emits a counted `:persist-failed` diagnostic.
+   - Stale `:generation < (:gen pconn)` and unmatched `:seq` callbacks fail visibly and are counted."
+  [pconn event]
+  (let [op (:op event)
+        cur-gen (long (:gen pconn))]
+    (case op
+      :persist/request
+      (let [bad-keys (schema/find-forbidden-persist-keys (:durable event))]
+        (if (seq bad-keys)
+          (persist-diag pconn :secret-persist-rejected {:forbidden-keys bad-keys})
+          (let [next-seq (inc (long (:seq pconn)))
+                next-durable (:durable event)
+                next-sends (cond-> (vec (:pending-sends pconn))
+                             (some? (:pending-send event))
+                             (conj {:seq next-seq :send (:pending-send event)}))]
+            (if (nil? (:in-flight pconn))
+              [(assoc pconn
+                      :seq next-seq
+                      :durable next-durable
+                      :in-flight {:seq next-seq :gen cur-gen :durable next-durable}
+                      :pending-sends next-sends)
+               [{:fx/type :fx/persist
+                 :op :save-root
+                 :gen cur-gen
+                 :seq next-seq
+                 :durable next-durable}]]
+              [(assoc pconn
+                      :seq next-seq
+                      :durable next-durable
+                      :queued {:seq next-seq :durable next-durable}
+                      :pending-sends next-sends)
+               []]))))
+
+      :persist/saved
+      (let [ev-gen (:generation event)
+            ev-seq (:seq event)
+            inflight (:in-flight pconn)]
+        (cond
+          (not (integer? ev-gen))
+          (persist-diag pconn :missing-generation {:op op})
+
+          (< (long ev-gen) cur-gen)
+          (persist-diag pconn :stale-generation-ignored {:ev-gen (long ev-gen) :cur-gen cur-gen})
+
+          (or (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
+          (persist-diag pconn :unmatched-persist-seq {:ev-seq ev-seq :expected-seq (:seq inflight)})
+
+          :else
+          (let [c-seq (long (:seq inflight))
+                released (filterv #(<= (long (:seq %)) c-seq) (:pending-sends pconn))
+                remaining (filterv #(> (long (:seq %)) c-seq) (:pending-sends pconn))
+                q (:queued pconn)
+                base (-> pconn
+                         (assoc :committed (:durable inflight)
+                                :committed-seq c-seq
+                                :in-flight (when q {:seq (:seq q) :gen cur-gen :durable (:durable q)})
+                                :queued nil
+                                :pending-sends remaining))
+                fx (cond-> []
+                     (seq released)
+                     (conj {:fx/type :fx/release-sends
+                            :committed-seq c-seq
+                            :sends released})
+                     q
+                     (conj {:fx/type :fx/persist
+                            :op :save-root
+                            :gen cur-gen
+                            :seq (:seq q)
+                            :durable (:durable q)}))]
+            [base fx])))
+
+      :persist/failed
+      (let [ev-gen (:generation event)
+            ev-seq (:seq event)
+            inflight (:in-flight pconn)]
+        (cond
+          (not (integer? ev-gen))
+          (persist-diag pconn :missing-generation {:op op})
+
+          (< (long ev-gen) cur-gen)
+          (persist-diag pconn :stale-generation-ignored {:ev-gen (long ev-gen) :cur-gen cur-gen})
+
+          (or (nil? inflight) (not= (long ev-seq) (long (:seq inflight))))
+          (persist-diag pconn :unmatched-persist-seq {:ev-seq ev-seq :expected-seq (:seq inflight)})
+
+          :else
+          (let [next-gen (inc cur-gen)
+                rolled (-> pconn
+                           (assoc :gen next-gen
+                                  :durable (:committed pconn)
+                                  :in-flight nil
+                                  :queued nil
+                                  :pending-sends []))]
+            (persist-diag rolled :persist-failed {:failed-seq ev-seq :error (:error event)}))))
+
+      (persist-diag pconn :unknown-persist-event {:op op}))))

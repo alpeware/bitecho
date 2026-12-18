@@ -1,0 +1,292 @@
+(ns bitecho.schema
+  "BIP-048 Wave 1: Zero-dependency pure `.cljc` declarative verb/entity schema registry
+   (`SC-1`, `SC-2`, `SC-4a`).
+   - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded rand.
+   - Strict fail-closed conformance on `:cli` / `:rpc` / `:mcp` / missing `:ingress`
+     (returning `:missing`, `:invalid`, `:excess`, and self-correcting `:valid-flags` hints).
+   - Open-world `:excess` preservation on versioned `:wire` envelopes (`N / N-1`).
+   - Closed secret-key rejection on `:fx/persist` payloads (`:secret-persist-rejected`)."
+  (:require [clojure.string :as str]))
+
+(defn valid-cid64?
+  "Returns true iff `x` is a 64-char lowercase/uppercase hex SHA-256 CID string."
+  [x]
+  (boolean (and (string? x) (re-matches #"^[0-9a-fA-F]{64}$" x))))
+
+(defn valid-principal?
+  "Returns true iff `x` is a non-blank `echp1...` principal or 64/88-hex pubkey."
+  [x]
+  (boolean
+   (and (string? x)
+        (or (str/starts-with? x "echp1")
+            (re-matches #"^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{88})$" x)))))
+
+(defn non-blank-string?
+  "Returns true iff `x` is a non-blank string."
+  [x]
+  (boolean (and (string? x) (not (str/blank? x)))))
+
+(defn nat-int-val?
+  "Returns true iff `x` is a non-negative integer."
+  [x]
+  (boolean (and (integer? x) (not (neg? (long x))))))
+
+(defn pos-int-val?
+  "Returns true iff `x` is a positive integer."
+  [x]
+  (boolean (and (integer? x) (pos? (long x)))))
+
+(defn byte-buffer-like?
+  "Returns true iff `x` is a byte array (JVM) or Uint8Array (CLJS)."
+  [x]
+  #?(:clj (bytes? x)
+     :cljs (instance? js/Uint8Array x)))
+
+(defn valid-asset-id?
+  "Returns true iff `x` is `:none`, `:ECHO`, or `[cid64 keyword]`."
+  [x]
+  (boolean
+   (or (= :none x)
+       (= :ECHO x)
+       (and (vector? x)
+            (= 2 (count x))
+            (valid-cid64? (first x))
+            (keyword? (second x))))))
+
+(def scalar-types
+  "Canonical scalar predicate registry for `bitecho.schema`."
+  {:principal   {:pred valid-principal?   :gen :gen/principal}
+   :cid64       {:pred valid-cid64?       :gen :gen/cid64}
+   :genesis-cid {:pred valid-cid64?       :gen :gen/cid64}
+   :subnet-uri  {:pred non-blank-string?  :gen :gen/subnet-uri}
+   :nat-int     {:pred nat-int-val?       :gen :gen/nat-int}
+   :pos-int     {:pred pos-int-val?       :gen :gen/pos-int}
+   :asset-id    {:pred valid-asset-id?    :gen :gen/asset-id}
+   :bytes       {:pred byte-buffer-like?  :gen :gen/bytes}
+   :string      {:pred string?            :gen :gen/string}
+   :keyword     {:pred keyword?           :gen :gen/keyword}
+   :boolean     {:pred boolean?           :gen :gen/boolean}
+   :map         {:pred map?               :gen :gen/map}
+   :vector      {:pred vector?            :gen :gen/vector}
+   :any         {:pred (constantly true)  :gen :gen/any}})
+
+(def envelope-meta-keys
+  "Standard transport/lifecycle envelope keys permitted alongside verb fields."
+  #{:ingress :scope :generation :schema-version :legacy-alias?})
+
+(def forbidden-persist-secret-keys
+  "Closed set of secret/ephemeral key names forbidden anywhere inside `:fx/persist` payloads (`SC-4a`)."
+  #{"privkey" "privkey-bytes" "private-key" "private" "priv"
+    "seed" "seed-bytes" "backup-seed" "cold-privkey" "passphrase"
+    "keypair" "x25519-priv" "x25519-seed-hex" "mlkem768-dk" "mlkem768-seed-hex"
+    "mldsa65-sk" "mldsa65-priv" "mldsa65-privkey-bytes" "mldsa65-seed-hex"
+    "kem-member-keys" "keybox-keyring" "epoch-master-key"
+    "session-keys" "tx-key" "rx-key" "shared-secret" "ephemeral-priv"
+    "ephemeral-kem-dk" "pq-secret-key" "ratchet" "handshake-state"})
+
+(defn- canonical-key-str
+  [k]
+  (when (or (keyword? k) (string? k) (symbol? k))
+    (-> (name k)
+        (str/replace #"([a-z0-9])([A-Z])" "$1-$2")
+        (str/replace #"[_./\s]+" "-")
+        str/lower-case)))
+
+(defn find-forbidden-persist-keys
+  "Recursively scans `x` for any key matching `forbidden-persist-secret-keys`.
+   Returns a vector of offending canonical key strings (empty when clean)."
+  [x]
+  (letfn [(walk [v acc]
+            (cond
+              (map? v)
+              (reduce-kv
+               (fn [a k val]
+                 (let [ck (canonical-key-str k)
+                       a' (if (and ck (contains? forbidden-persist-secret-keys ck))
+                            (conj a ck)
+                            a)]
+                   (walk val a')))
+               acc
+               v)
+
+              (or (vector? v) (set? v) (seq? v))
+              (reduce (fn [a item] (walk item a)) acc v)
+
+              :else acc))]
+    (vec (distinct (walk x [])))))
+
+(def verb-registry
+  "Single-source declarative verb schema registry deriving CLI, Browser, MCP, and test.check contracts."
+  {:storage/put
+   {:doc "Write <=192 KiB CAS chunk(s) and optionally advance a signed Pointer."
+    :strict-cli? true
+    :req {:op [:= :storage/put]
+          :genesis-cid :genesis-cid}
+    :opt {:cid :cid64
+          :bytes :bytes
+          :subnet-uri :subnet-uri
+          :path :string
+          :manifest :map
+          :pointer :map
+          :voucher :map}
+    :cli {:verb "put"
+          :flags {"--subnet" :subnet-uri
+                  "--path" :path
+                  "--cid" :cid}}}
+
+   :storage/get
+   {:doc "Fetch a verified CAS Blob or Pointer by CID or subnet/path."
+    :strict-cli? true
+    :req {:op [:= :storage/get]
+          :genesis-cid :genesis-cid}
+    :opt {:cid :cid64
+          :subnet-uri :subnet-uri
+          :path :string
+          :voucher :map}
+    :cli {:verb "get"
+          :flags {"--subnet" :subnet-uri
+                  "--path" :path
+                  "--cid" :cid}}}
+
+   :stream/send
+   {:doc "Send framed bytes over an open 1:1 stream or subnet gossip channel."
+    :strict-cli? true
+    :req {:op [:= :stream/send]
+          :genesis-cid :genesis-cid
+          :payload :any}
+    :opt {:stream-id :string
+          :topic :string
+          :subnet-uri :subnet-uri
+          :voucher :map}
+    :cli {:verb "send"
+          :flags {"--session" :stream-id
+                  "--subnet" :subnet-uri}}}
+
+   :cap/invoke
+   {:doc "Invoke a local or remote capability service with optional voucher payment."
+    :strict-cli? true
+    :req {:op [:= :cap/invoke]
+          :genesis-cid :genesis-cid
+          :cap-id :keyword
+          :args :map}
+    :opt {:target :principal
+          :stream-id :string
+          :voucher :map}
+    :cli {:verb "query"
+          :flags {"--cap-id" :cap-id
+                  "--target" :target}}}
+
+   :node/status
+   {:doc "Read-only diagnostic and liveness snapshot."
+    :strict-cli? true
+    :req {:op [:= :node/status]
+          :genesis-cid :genesis-cid}
+    :opt {:verbose :boolean}
+    :cli {:verb "status"
+          :flags {"--verbose" :verbose}}}
+
+   :persist/save
+   {:doc "Persist closed-schema `:durable` state root (rejects any secret/ephemeral keys fail-closed)."
+    :strict-cli? true
+    :req {:op [:= :persist/save]
+          :genesis-cid :genesis-cid
+          :payload :map}
+    :opt {:seq :nat-int}}
+
+   :crypto/done
+   {:doc "Typed async completion event from `IKeyProvider` / PQC shell boundary."
+    :strict-cli? true
+    :req {:op [:= :crypto/done]
+          :genesis-cid :genesis-cid
+          :req-id :string
+          :result :map}
+    :opt {}}
+
+   :crypto/failed
+   {:doc "Typed async failure event from `IKeyProvider` / PQC shell boundary."
+    :strict-cli? true
+    :req {:op [:= :crypto/failed]
+          :genesis-cid :genesis-cid
+          :req-id :string
+          :error :keyword}
+    :opt {:detail :any}}})
+
+(def legacy-cli-aliases
+  "Pure data alias table mapping legacy BIP-005 CLI verbs onto canonical `verb-registry` ops."
+  {"artifact-put" :storage/put
+   "artifact-get" :storage/get
+   "broadcast"    :stream/send
+   "send-message" :stream/send
+   "status"       :node/status
+   "put"          :storage/put
+   "get"          :storage/get
+   "send"         :stream/send
+   "query"        :cap/invoke})
+
+(defn resolve-cli-verb
+  "Resolves a CLI verb string via `verb-registry` or `legacy-cli-aliases`.
+   Returns `{:op <kw> :legacy-alias? <bool>}` or `nil` if unknown."
+  [verb-str]
+  (when (non-blank-string? verb-str)
+    (let [norm (str/lower-case (str/trim verb-str))
+          canonical-by-cli (into {}
+                                 (keep (fn [[op spec]]
+                                         (when-let [cv (get-in spec [:cli :verb])]
+                                           [cv op]))
+                                       verb-registry))]
+      (if-let [op (get canonical-by-cli norm)]
+        {:op op :legacy-alias? false}
+        (when-let [op (get legacy-cli-aliases norm)]
+          {:op op :legacy-alias? true})))))
+
+(defn derive-cli-flag-inventory
+  "Derives `{cli-verb-str -> #{flag-str ...}}` mechanically from `verb-registry`."
+  []
+  (into {}
+        (keep (fn [[_op spec]]
+                (when-let [cli (:cli spec)]
+                  [(:verb cli) (set (keys (:flags cli)))]))
+              verb-registry)))
+
+(defn- matches-spec?
+  [spec-def val]
+  (cond
+    (and (vector? spec-def) (= := (first spec-def)))
+    (= (second spec-def) val)
+
+    (keyword? spec-def)
+    (if-let [pred (get-in scalar-types [spec-def :pred])]
+      (boolean (pred val))
+      false)
+
+    :else false))
+
+(defn conform
+  "Validates `raw-event` against `verb-registry`.
+   Returns `{:ok? bool :value map :missing [...] :invalid [...] :excess {...} :valid-flags [...]}`."
+  [raw-event]
+  (if-not (map? raw-event)
+    {:ok? false :value nil :missing [:op] :invalid [] :excess {} :valid-flags []}
+    (let [op (:op raw-event)
+          spec (get verb-registry op)]
+      (if-not spec
+        {:ok? false :value raw-event :unknown-op? true :missing [] :invalid [] :excess {} :valid-flags []}
+        (let [req (:req spec)
+              opt (or (:opt spec) {})
+              allowed-keys (into (set (concat (keys req) (keys opt))) envelope-meta-keys)
+              valid-flags (vec (sort (keys (get-in spec [:cli :flags]))))
+              missing (vec (sort (remove #(contains? raw-event %) (keys req))))
+              invalid (vec
+                       (for [[k sdef] (merge opt req)
+                             :when (contains? raw-event k)
+                             :let [v (get raw-event k)]
+                             :when (not (matches-spec? sdef v))]
+                         {:key k :expected sdef}))
+              excess (into {} (remove (fn [[k _]] (contains? allowed-keys k)) raw-event))
+              ok? (and (empty? missing) (empty? invalid))]
+          {:ok? ok?
+           :value (if ok? (select-keys raw-event allowed-keys) raw-event)
+           :missing missing
+           :invalid invalid
+           :excess excess
+           :valid-flags valid-flags})))))
