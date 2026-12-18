@@ -5,10 +5,14 @@
    - `bitecho.shell.sim` deterministic `SimShell` with crash/restart & fault injection
    - Mandatory `v0.23.28` `state.fressian` downgrade compatibility & zero-`:ephemeral`-on-disk gate
    - `SC-1` static CI atom-budget check (`0` atoms in `shell.cljc`, `<= 1` root atom in `runtime.cljc` & `sim.cljc`)."
-  (:require [bitecho.fressian :as fressian]
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
             [bitecho.runtime :as runtime]
+            [bitecho.schema :as schema]
             [bitecho.shell :as shell]
+            #?(:clj [bitecho.shell.jvm :as jvm-shell])
             [bitecho.shell.sim :as sim]
+            [bitecho.streamlet.core :as streamlet]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -140,12 +144,23 @@
         (is (map? decoded))
         ;; Durable voted-epochs preserved for v0.23.28 boot compatibility
         (is (= #{299999 300001} (set (:voted-epochs decoded))))
-        ;; ZERO ephemeral keys ever written to state.fressian!
+        ;; ZERO ephemeral or forbidden secret keys ever written to state.fressian!
+        (is (empty? (schema/find-forbidden-persist-keys decoded)))
         (is (not (contains? decoded :ephemeral)))
         (is (not (contains? decoded :kernel/generations)))
         (is (not (contains? decoded :persist)))
         (is (not (contains? decoded :pending-sends)))
         (is (not (contains? decoded :crypto-results)))
+        ;; Real v0.23.28 streamlet.core/cast-vote downgrade check on decoded disk state (Lumen L1)
+        (let [kp (crypto/generate-keypair)
+              v28-state (merge {:blocks {}
+                                :notarized-blocks #{}
+                                :keypair {:public (:public-key kp) :private (:private-key kp)}}
+                               decoded)
+              blk-dup (streamlet/->Block 300001 "genesis" [] "proposer")
+              blk-fresh (streamlet/->Block 300002 "genesis" [] "proposer")]
+          (is (nil? (streamlet/cast-vote v28-state blk-dup)) "v0.23.28 must refuse to double-vote persisted epoch 300001")
+          (is (some? (streamlet/cast-vote v28-state blk-fresh)) "v0.23.28 must sign fresh epoch 300002"))
         ;; Rebooting from decoded disk state MUST refuse to double-vote epoch 300001!
         (let [rt2 (runtime/create-runtime decoded sh)
               sent-before (count (sim/sent-stream-frames sh))]
@@ -161,16 +176,119 @@
           (is (= sent-before (count (sim/sent-stream-frames sh))))
           (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented]))))))))
 
+(deftest sc4-m1-m2-l2-hardening-prop-test
+  (testing "Axiom+Lumen M1: strip-ephemeral-for-disk enforced at SimShell persist boundary (secret/ephemeral payloads fail-closed with :persist/failed and never write to disk)"
+    (let [sh (sim/create-sim-shell {:persist-mode :auto})
+          rt (runtime/create-runtime {:epoch 1 :voted-epochs #{}} sh)
+          enq-events (atom [])]
+      (shell/exec-effects!
+       sh
+       [{:fx/type :fx/persist
+         :op :save-root
+         :gen 1
+         :seq 1
+         :durable {:epoch 2 :privkey "TOP-SECRET" :ephemeral {:leak true}}}]
+       #(swap! enq-events into %))
+      (is (nil? (sim/last-persisted-bytes sh)))
+      (is (= :persist/failed (:op (first @enq-events))))
+      (is (= :secret-persist-rejected (:error (first @enq-events))))
+      ;; Direct runtime :vote/propose never leaks secrets even if durable somehow held one
+      (let [st-bad (assoc-in (runtime/init-runtime-state {:epoch 1}) [:durable :mlkem768-dk] "SECRET")
+            [st-after fx] (runtime/request-durable-vote
+                           st-bad
+                           {:op :vote/propose
+                            :epoch 2
+                            :vote-envelope {:type :streamlet/vote :epoch 2}})]
+        (is (not-any? #(= :fx/persist (:fx/type %)) fx))
+        (is (= 1 (get-in st-after [:diagnostics :causes :secret-persist-rejected]))))
+      (is (some? rt))))
+
+  (testing "Axiom+Lumen M2: request-durable-vote rejects nil/non-map :vote-envelope and mismatched (:epoch event) vs (:epoch :vote-envelope) fail-closed"
+    (let [res (tc/quick-check
+               30
+               (prop/for-all [ep1 (gen/choose 1 100)
+                              delta (gen/choose 1 50)]
+                             (let [ep2 (+ ep1 delta)
+                                   st0 (runtime/init-runtime-state {:epoch 0 :voted-epochs #{}})
+                                   [st-nil fx-nil] (runtime/request-durable-vote
+                                                    st0
+                                                    {:op :vote/propose :epoch ep1 :vote-envelope nil})
+                                   [st-mis fx-mis] (runtime/request-durable-vote
+                                                    st0
+                                                    {:op :vote/propose
+                                                     :epoch ep1
+                                                     :vote-envelope {:type :streamlet/vote :epoch ep2}})]
+                               (and (not-any? #(= :fx/persist (:fx/type %)) fx-nil)
+                                    (= 1 (get-in st-nil [:diagnostics :causes :invalid-vote-envelope]))
+                                    (not-any? #(= :fx/persist (:fx/type %)) fx-mis)
+                                    (= 1 (get-in st-mis [:diagnostics :causes :vote-epoch-mismatch]))
+                                    (empty? (get-in st-mis [:durable :voted-epochs])))))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res))))
+
+  (testing "Axiom+Lumen L2: SimShell catches encode exceptions and delivers :persist/failed (no silent stall)"
+    (let [sh (sim/create-sim-shell {:persist-mode :auto})
+          enq (atom [])]
+      ;; Unencodable function value inside durable triggers fressian encode error
+      (shell/exec-effects!
+       sh
+       [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:bad-fn (fn [] nil)}}]
+       #(swap! enq into %))
+      (is (nil? (sim/last-persisted-bytes sh)))
+      (is (= :persist/failed (:op (first @enq))))
+      (is (= :persist-encode-failed (:error (first @enq)))))))
+
+#?(:clj
+   (deftest jvm-shell-atomic-fsync-sc4-and-atom-budget-test
+     (testing "BIP-048 Wave 2 JvmShell: real atomic FileChannel.force + ATOMIC_MOVE state.fressian persistence, SC-4 persist-before-vote, crash/restart double-vote refusal, and secret rejection"
+       (let [tmp-dir (.toFile (java.nio.file.Files/createTempDirectory "bitecho-jvmshell-test" (make-array java.nio.file.attribute.FileAttribute 0)))
+             state-file (java.io.File. tmp-dir "state.fressian")]
+         (try
+           (let [jsh (jvm-shell/create-jvm-shell {:state-file (.getAbsolutePath state-file)})
+                 rt (runtime/create-runtime {:epoch 500 :voted-epochs #{499}} jsh)]
+             (runtime/enqueue-events!
+              rt
+              [{:op :vote/propose
+                :ingress :shell
+                :genesis-cid sample-genesis-cid
+                :epoch 501
+                :block-hash "blk-501"
+                :stream-id "bft-mesh"
+                :vote-envelope {:type :streamlet/vote :epoch 501 :block-hash "blk-501"}}])
+             (is (.exists state-file) "state.fressian must exist on disk")
+             (is (= 1 (count (jvm-shell/sent-stream-frames jsh))))
+             ;; Reboot fresh runtime from on-disk state.fressian and verify double-vote refusal
+             (let [disk-map (jvm-shell/load-durable-state (.getAbsolutePath state-file))
+                   rt2 (runtime/create-runtime disk-map jsh)]
+               (is (= #{499 501} (set (:voted-epochs disk-map))))
+               (is (empty? (schema/find-forbidden-persist-keys disk-map)))
+               (runtime/enqueue-events!
+                rt2
+                [{:op :vote/propose
+                  :ingress :shell
+                  :genesis-cid sample-genesis-cid
+                  :epoch 501
+                  :block-hash "blk-501-equiv"
+                  :stream-id "bft-mesh"
+                  :vote-envelope {:type :streamlet/vote :epoch 501 :block-hash "blk-501-equiv"}}])
+               (is (= 1 (count (jvm-shell/sent-stream-frames jsh))) "Rebooted JvmShell runtime must never double-vote")
+               (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented])))))
+           (finally
+             (.delete state-file)
+             (.delete tmp-dir)))))))
+
 #?(:clj
    (deftest sc1-wave2-static-atom-purity-ci-gate-test
-     (testing "SC-1 CI gate: shell.cljc has 0 atoms; runtime.cljc & shell/sim.cljc each have <= 1 root atom and 0 wall-clock/unseeded-rand calls"
+     (testing "SC-1 CI gate: shell.cljc has 0 atoms; runtime.cljc, shell/sim.cljc, and shell/jvm.clj each have <= 1 root atom and 0 wall-clock/unseeded-rand calls"
        (let [shell-src (slurp "src/bitecho/shell.cljc")
              rt-src (slurp "src/bitecho/runtime.cljc")
-             sim-src (slurp "src/bitecho/shell/sim.cljc")]
+             sim-src (slurp "src/bitecho/shell/sim.cljc")
+             jvm-src (slurp "src/bitecho/shell/jvm.clj")]
          (is (= 0 (count (re-seq #"\(\s*atom\b" shell-src))) "shell.cljc must have 0 atoms")
          (is (<= (count (re-seq #"\(\s*atom\b" rt-src)) 1) "runtime.cljc must have <= 1 root atom")
          (is (<= (count (re-seq #"\(\s*atom\b" sim-src)) 1) "shell/sim.cljc must have <= 1 root atom")
-         (doseq [[label src] [["shell.cljc" shell-src] ["runtime.cljc" rt-src] ["shell/sim.cljc" sim-src]]]
+         (is (<= (count (re-seq #"\(\s*atom\b" jvm-src)) 1) "shell/jvm.clj must have <= 1 root atom")
+         (doseq [[label src] [["shell.cljc" shell-src] ["runtime.cljc" rt-src] ["shell/sim.cljc" sim-src] ["shell/jvm.clj" jvm-src]]]
            (is (not (re-find #"System/currentTimeMillis|js/Date\.now|\.now\s+js/Date" src))
                (str label " must have 0 wall-clock calls"))
            (is (not (re-find #"\(\s*rand\b|\(\s*rand-int\b|\(\s*rand-nth\b" src))

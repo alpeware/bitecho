@@ -7,7 +7,20 @@
    - Supports `:auto` and `:manual` persist modes for deterministic crash/restart
      and failure-injection testing."
   (:require [bitecho.fressian :as fressian]
+            [bitecho.runtime :as runtime]
             [bitecho.shell :as shell]))
+
+(defn- try-encode-durable
+  "SC-4a + L2: Enforces `runtime/sanitize-persist-durable` and catches Fressian
+   encoding errors so persist boundaries fail closed with typed `:error` codes."
+  [durable-map]
+  (let [san (runtime/sanitize-persist-durable durable-map)]
+    (if-not (:ok? san)
+      {:ok? false :error (:code san)}
+      (try
+        {:ok? true :bytes (fressian/encode-canonical (:durable san))}
+        (catch #?(:clj Throwable :cljs :default) _
+          {:ok? false :error :persist-encode-failed})))))
 
 (defn- execute-single-effect!
   [sim-atom fx enqueue-events!]
@@ -26,12 +39,19 @@
     :fx/persist
     (let [mode (:persist-mode @sim-atom)]
       (if (= :auto mode)
-        (let [encoded (fressian/encode-canonical (:durable fx))]
-          (swap! sim-atom assoc :disk-bytes encoded :last-persist-meta {:gen (:gen fx) :seq (:seq fx)})
-          (enqueue-events! [{:op :persist/saved
-                             :ingress :shell
-                             :generation (:gen fx)
-                             :seq (:seq fx)}]))
+        (let [enc (try-encode-durable (:durable fx))]
+          (if (:ok? enc)
+            (do
+              (swap! sim-atom assoc :disk-bytes (:bytes enc) :last-persist-meta {:gen (:gen fx) :seq (:seq fx)})
+              (enqueue-events! [{:op :persist/saved
+                                 :ingress :shell
+                                 :generation (:gen fx)
+                                 :seq (:seq fx)}]))
+            (enqueue-events! [{:op :persist/failed
+                               :ingress :shell
+                               :generation (:gen fx)
+                               :seq (:seq fx)
+                               :error (:error enc)}])))
         (swap! sim-atom update :pending-persists conj fx)))
 
     :fx/crypto
@@ -94,28 +114,36 @@
 
 (defn complete-next-persist!
   "Completes the head queued `:fx/persist` effect in `:manual` mode.
-   `outcome` is `{:ok? true}` (writes canonical Fressian bytes to simulated disk
-   and delivers `:persist/saved`) or `{:ok? false :error kw}` (leaves disk
-   untouched and delivers `:persist/failed`)."
+   `outcome` is `{:ok? true}` (sanitizes via `runtime/sanitize-persist-durable`,
+   writes canonical Fressian bytes to simulated disk, and delivers `:persist/saved`,
+   or `:persist/failed` on secret/encode error) or `{:ok? false :error kw}`
+   (leaves disk untouched and delivers `:persist/failed`)."
   [sim-shell enqueue-events! {:keys [ok? error]}]
   (let [[old-st _] (swap-vals!
                     (:state-atom sim-shell)
                     (fn [st]
-                      (if-let [p (first (:pending-persists st))]
-                        (let [st' (update st :pending-persists #(vec (rest %)))]
-                          (if ok?
-                            (assoc st'
-                                   :disk-bytes (fressian/encode-canonical (:durable p))
-                                   :last-persist-meta {:gen (:gen p) :seq (:seq p)})
-                            st'))
+                      (if (first (:pending-persists st))
+                        (update st :pending-persists #(vec (rest %)))
                         st)))
         p (first (:pending-persists old-st))]
     (when p
       (if ok?
-        (enqueue-events! [{:op :persist/saved
-                           :ingress :shell
-                           :generation (:gen p)
-                           :seq (:seq p)}])
+        (let [enc (try-encode-durable (:durable p))]
+          (if (:ok? enc)
+            (do
+              (swap! (:state-atom sim-shell)
+                     assoc
+                     :disk-bytes (:bytes enc)
+                     :last-persist-meta {:gen (:gen p) :seq (:seq p)})
+              (enqueue-events! [{:op :persist/saved
+                                 :ingress :shell
+                                 :generation (:gen p)
+                                 :seq (:seq p)}]))
+            (enqueue-events! [{:op :persist/failed
+                               :ingress :shell
+                               :generation (:gen p)
+                               :seq (:seq p)
+                               :error (:error enc)}])))
         (enqueue-events! [{:op :persist/failed
                            :ingress :shell
                            :generation (:gen p)

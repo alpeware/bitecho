@@ -30,17 +30,23 @@
                     :causes {}
                     :info {}}})))
 
-(defn strip-ephemeral-for-disk
-  "SC-4a: Extracts `:durable` only and rejects forbidden secret keys or ephemeral
-   leakage fail-closed."
-  [rt-state]
-  (let [d (if (map? (:durable rt-state))
-            (apply dissoc (:durable rt-state) ephemeral-only-keys)
+(defn sanitize-persist-durable
+  "SC-4a: Sanitizes an arbitrary durable map for disk persistence, stripping
+   any top-level ephemeral keys and rejecting forbidden secret keys fail-closed."
+  [durable-map]
+  (let [d (if (map? durable-map)
+            (apply dissoc durable-map ephemeral-only-keys)
             {})
         bad-keys (schema/find-forbidden-persist-keys d)]
     (if (seq bad-keys)
       {:ok? false :code :secret-persist-rejected :forbidden-keys bad-keys}
       {:ok? true :durable d})))
+
+(defn strip-ephemeral-for-disk
+  "SC-4a: Extracts `:durable` only and rejects forbidden secret keys or ephemeral
+   leakage fail-closed."
+  [rt-state]
+  (sanitize-persist-durable (:durable rt-state)))
 
 (defn- normalize-diag-fx
   "Converts `:fx/diagnose` effects into canonical `:fx/telemetry` `:diagnose`
@@ -58,13 +64,17 @@
 
 (defn request-durable-vote
   "SC-4 Persist-Before-Vote Durable Barrier:
+   - Rejects non-integer `:epoch`, nil/non-map `:vote-envelope`, or mismatched
+     `(:epoch event)` vs `(:epoch :vote-envelope)` fail-closed (`M2`).
    - Rejects any `:epoch` already recorded in `[:durable :voted-epochs]` fail-closed
      with `:double-vote-prevented` (equivocation safety across crash/restart).
-   - Otherwise records `:epoch` into `:durable :voted-epochs` and routes through
-     `kernel/transition-persist` with the outbound `:fx/stream` vote gated as
-     `:pending-send`. No outbound `:fx/stream` effect is emitted until `:persist/saved`."
+   - Enforces `strip-ephemeral-for-disk` (`SC-4a` / `M1`) before constructing
+     `:persist/request`, gating the outbound `:fx/stream` vote as `:pending-send`
+     until `:persist/saved`."
   [rt-state event]
   (let [ep (:epoch event)
+        env (:vote-envelope event)
+        env-ep (when (map? env) (:epoch env))
         voted (set (or (get-in rt-state [:durable :voted-epochs]) #{}))]
     (cond
       (not (integer? ep))
@@ -72,28 +82,45 @@
                                     :code :invalid-vote-epoch
                                     :epoch ep}])
 
+      (not (map? env))
+      (normalize-diag-fx rt-state [{:fx/type :fx/diagnose
+                                    :code :invalid-vote-envelope
+                                    :epoch (long ep)}])
+
+      (or (not (integer? env-ep)) (not= (long ep) (long env-ep)))
+      (normalize-diag-fx rt-state [{:fx/type :fx/diagnose
+                                    :code :vote-epoch-mismatch
+                                    :epoch (long ep)
+                                    :envelope-epoch env-ep}])
+
       (contains? voted (long ep))
       (normalize-diag-fx rt-state [{:fx/type :fx/diagnose
                                     :code :double-vote-prevented
                                     :epoch (long ep)}])
 
       :else
-      (let [next-durable (-> (:durable rt-state)
-                             (assoc :epoch (max (long (or (get-in rt-state [:durable :epoch]) 0)) (long ep)))
-                             (update :voted-epochs (fnil conj #{}) (long ep)))
-            pending-send {:fx/type :fx/stream
-                          :op :send
-                          :stream-id (or (:stream-id event) "bft-mesh")
-                          :topic :streamlet/vote
-                          :payload (:vote-envelope event)}
-            pconn (get-in rt-state [:ephemeral :persist])
-            [pconn' fx] (kernel/transition-persist pconn {:op :persist/request
-                                                          :durable next-durable
-                                                          :pending-send pending-send})
-            st1 (-> rt-state
-                    (assoc :durable (:durable pconn'))
-                    (assoc-in [:ephemeral :persist] pconn'))]
-        (normalize-diag-fx st1 fx)))))
+      (let [candidate-durable (-> (:durable rt-state)
+                                  (assoc :epoch (max (long (or (get-in rt-state [:durable :epoch]) 0)) (long ep)))
+                                  (update :voted-epochs (fnil conj #{}) (long ep)))
+            san (sanitize-persist-durable candidate-durable)]
+        (if-not (:ok? san)
+          (normalize-diag-fx rt-state [{:fx/type :fx/diagnose
+                                        :code (:code san)
+                                        :forbidden-keys (:forbidden-keys san)}])
+          (let [next-durable (:durable san)
+                pending-send {:fx/type :fx/stream
+                              :op :send
+                              :stream-id (or (:stream-id event) "bft-mesh")
+                              :topic :streamlet/vote
+                              :payload env}
+                pconn (get-in rt-state [:ephemeral :persist])
+                [pconn' fx] (kernel/transition-persist pconn {:op :persist/request
+                                                              :durable next-durable
+                                                              :pending-send pending-send})
+                st1 (-> rt-state
+                        (assoc :durable (:durable pconn'))
+                        (assoc-in [:ephemeral :persist] pconn'))]
+            (normalize-diag-fx st1 fx)))))))
 
 (defn handle-persist-completion
   "SC-4 / SC-4b: Handles `:persist/saved` or `:persist/failed` from `IShell`.
@@ -164,17 +191,22 @@
               (if (compare-and-set! (:state-atom rt) old-st state)
                 effects
                 (recur @(:state-atom rt)))))
-          {:keys [valid invalid]} (shell/partition-effects dispatched-fx)]
-      (when (seq invalid)
-        (swap! (:state-atom rt)
-               (fn [st]
-                 (first (kernel/fold-diagnostics
-                         st
-                         (mapv (fn [bad]
-                                 {:fx/type :fx/diagnose
-                                  :code :unknown-effect-family
-                                  :fx-type (:fx/type bad)})
-                               invalid))))))
-      (when (and (seq valid) (:shell rt))
-        (shell/exec-effects! (:shell rt) valid #(enqueue-events! rt %)))
+          {:keys [valid invalid]} (shell/partition-effects dispatched-fx)
+          invalid-diag-fx (when (seq invalid)
+                            (let [diags (mapv (fn [bad]
+                                                {:fx/type :fx/diagnose
+                                                 :code :unknown-effect-family
+                                                 :fx-type (:fx/type bad)})
+                                              invalid)]
+                              (swap! (:state-atom rt)
+                                     (fn [st]
+                                       (first (kernel/fold-diagnostics st diags))))
+                              (mapv (fn [d]
+                                      {:fx/type :fx/telemetry
+                                       :op :diagnose
+                                       :diagnostic d})
+                                    diags)))
+          all-valid (into valid (or invalid-diag-fx []))]
+      (when (and (seq all-valid) (:shell rt))
+        (shell/exec-effects! (:shell rt) all-valid #(enqueue-events! rt %)))
       dispatched-fx)))
