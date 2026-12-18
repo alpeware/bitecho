@@ -925,7 +925,12 @@
           ;; Lumen L1: explicit caller :trusted-stewards without :threshold must NOT inherit derived threshold=2
           res-explicit-1 (light-core/commit-keybox-bundle-fetch-outcome
                           st-w4 eff {:ok? true :bundle b1 :now-ms 50000
-                                     :verify-opts {:trusted-stewards [(:principal-id s1)]}})]
+                                     :verify-opts {:trusted-stewards [(:principal-id s1)]}})
+          ;; FIX-KEYBOX-MEMBER-ID-FALLBACK: raw keystore :member-keys without :member-id falls back to (:pubkey state)
+          res-no-mid (light-core/commit-keybox-bundle-fetch-outcome
+                      (dissoc st-w4 :kem-member-keys)
+                      eff
+                      {:ok? true :bundle b2 :member-keys (:member-keys kem-res) :now-ms 50000})]
       (is (= 2 (:threshold resolved)))
       (is (= #{(:principal-id s1) (:principal-id s2) (:principal-id s3)}
              (set (:trusted-stewards resolved))))
@@ -933,6 +938,7 @@
       (is (false? (:ok? res-1of3)))
       (is (false? (:ok? res-empty)))
       (is (true? (:ok? res-explicit-1)) (pr-str res-explicit-1))
+      (is (true? (:ok? res-no-mid)) (pr-str res-no-mid))
       #?(:clj
          (let [bsrc (slurp "src/bitecho/browser_main.cljs")]
            (is (str/includes? bsrc ":stewards [\"echp15z835s86n09lwxtf5hrfkjquka9pjn594ahlg3eenmt492p096xs7p33mj\""))
