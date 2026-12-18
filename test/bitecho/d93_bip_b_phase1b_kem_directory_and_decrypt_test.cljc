@@ -8,11 +8,14 @@
       Encrypt-Then-Sign (`T-ENC-2`) fail-closed ordering, bounded keybox fetch-guard,
       and preserved cleartext compatibility (`reject-cleartext?` stays false in Phase 1b)."
   (:require #?(:clj [clojure.test :refer [deftest is testing]]
-               :cljs [cljs.test :refer-macros [deftest is testing]])
+               :cljs [cljs.test :refer-macros [async deftest is testing]])
+            #?(:cljs [bitecho.browser-main :as browser-main])
             #?(:clj [bitecho.shell.identity :as identity])
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             #?(:clj [clojure.java.io :as io])
+            #?(:cljs [goog.object :as gobj])
             [bitecho.basalt.core :as basalt]
+            #?(:cljs [bitecho.core.data :as data])
             [bitecho.browser-cli :as browser-cli]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -958,3 +961,161 @@
                                  (and (= ms-members (vec (:trusted-stewards out)))
                                       (= thresh (:threshold out)))))))]
       (is (:pass? res) (pr-str res)))))
+
+(deftest browser-keybox-fetch-base-url-and-lazy-hydrate-test
+  #?(:clj
+     (testing "FIX-BROWSER-KEYBOX-FETCH-BASE-URL-AND-LAZY-HYDRATE: browser_main.cljs declares browser-artifact-base-url, uses base URL fallback, lazily hydrates KEM keys, emits counted :keybox-fetch-skipped-no-member-keys, and passes {:subnet-id sub} so steward threshold derives cleanly"
+       (let [bsrc (slurp "src/bitecho/browser_main.cljs")]
+         (is (str/includes? bsrc "(declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys! browser-artifact-base-url)"))
+         (is (str/includes? bsrc "(browser-artifact-base-url raw-rurl)"))
+         (is (str/includes? bsrc "(hydrate-browser-kem-member-keys! node-atom)"))
+         (is (str/includes? bsrc ":keybox-fetch-skipped-no-member-keys"))
+         (is (str/includes? bsrc ":verify-opts {:subnet-id sub}")))))
+  #?(:cljs
+     (testing "browser-artifact-base-url handles nil/blank/relay URLs cleanly"
+       (is (= "https://bitecho.org" (browser-main/browser-artifact-base-url nil)))
+       (is (= "https://bitecho.org" (browser-main/browser-artifact-base-url "")))
+       (is (= "https://bitecho.org" (browser-main/browser-artifact-base-url "   ")))
+       (is (= "https://ns1.bitecho.org" (browser-main/browser-artifact-base-url "https://ns1.bitecho.org/relay/v1/")))))
+  #?(:cljs
+     (testing "CLJS runtime: execute-browser-wire-keybox-effects! falls back to https://bitecho.org when :relay-url is nil, lazily hydrates :kem-member-keys, fetches 2-of-3 W4_MS bundle, decrypts pending encrypted broadcast, and diagnoses missing keys fail-visibly"
+       (async done
+              (let [s1 (make-mldsa65-id "br-kb-steward-1")
+                    s2 (make-mldsa65-id "br-kb-steward-2")
+                    s3 (make-mldsa65-id "br-kb-steward-3")
+                    auth-id (make-ed-id "br-kb-ptr-auth")
+                    sender-ed (make-ed-id "br-kb-sender")
+                    sender-dsa (make-mldsa65-id "br-kb-sender-dsa")
+                    mem-seed (crypto/sha256 (fressian/utf8->bytes "br-kb-member-seed"))
+                    provider (kp/make-memory-key-provider mem-seed :encrypted-keystore-0600)
+                    pub-spki (kp/pubkey-hex->spki-hex (kp/public-key provider))
+                    prov1 (kp/derive-deterministic-kem-keys-from-provider {:key-provider provider :member-id pub-spki :kem-seq 1})
+                    mk (crypto/sha256 (fressian/utf8->bytes "br-kb-emk-1"))
+                    sub "chat/simon-nexus-axiom"
+                    bundle-path (sb/keybox-bundle-path sub 1)
+                    bundle (:bundle (sb/seal-epoch-keybox-bundle
+                                     {:subnet-id sub
+                                      :key-epoch 1
+                                      :min-key-epoch 1
+                                      :reason :scheduled
+                                      :epoch-master-key mk
+                                      :stewards [s1 s2]
+                                      :members [(assoc (:kem-keys prov1) :member-id pub-spki)]}))
+                    bundle-edn-map (update bundle :steward-signatures
+                                           (fn [sigs]
+                                             (into {}
+                                                   (map (fn [[k v]]
+                                                          [k (cond-> v
+                                                               (and (map? v) (some? (:signer-pk v)) (not (string? (:signer-pk v))))
+                                                               (update :signer-pk basalt/bytes->hex)
+                                                               (and (map? v) (some? (:sig v)) (not (string? (:sig v))))
+                                                               (update :sig basalt/bytes->hex))]))
+                                                   sigs)))
+                    bundle-str (pr-str bundle-edn-map)
+                    bundle-blob (data/make-blob bundle-str "application/edn")
+                    ptr (data/sign-pointer (:privkey-bytes auth-id)
+                                           {:pointer/subnet sub
+                                            :pointer/path bundle-path
+                                            :pointer/target (:blob/cid bundle-blob)
+                                            :pointer/seq 1
+                                            :pointer/authority (:pubkey-hex auth-id)
+                                            :pointer/timestamp 1796875000000
+                                            :pointer/proof {:proof/type :self}})
+                    sealed-bcast (:envelope (sb/seal-subnet-broadcast
+                                             {:subnet-id sub
+                                              :key-epoch 1
+                                              :suite-id sb/mti-cipher-suite
+                                              :sender (:pubkey-hex sender-ed)
+                                              :privkey (:privkey-bytes sender-ed)
+                                              :sig-alg :hybrid-ed25519-mldsa65
+                                              :mldsa65-pk (:signer-pk sender-dsa)
+                                              :mldsa65-sk (:signer-sk sender-dsa)
+                                              :require-pqc? true
+                                              :seq 42
+                                              :text "STEP3-BROWSER-DECRYPT-OK"
+                                              :epoch 298280
+                                              :burn-amount 0
+                                              :epoch-master-key mk}))
+                    st0 (-> (light-core/init-light-state {:pubkey pub-spki}
+                                                         {:subnet-id sub
+                                                          :epoch 298280
+                                                          :require-pqc? true})
+                            (assoc :kem-keys (:kem-keys prov1)
+                                   :trusted-dac-anchors nil
+                                   :bootstrap (assoc browser-main/default-bootstrap-descriptor
+                                                     :stewards [(:principal-id s1)
+                                                                (:principal-id s2)
+                                                                (:principal-id s3)]
+                                                     :steward-threshold 2)))
+                    na (atom {:peer-id "browser-kb-test"
+                              :relay-url nil
+                              :key-provider provider
+                              :keypair (let [ek (crypto/pure-ed25519-keypair mem-seed)]
+                                         {:public-key (:public ek)
+                                          :private-key (:secret ek)})
+                              :kem-member-keys nil
+                              :active-channels {}
+                              :mesh-conns {:peers {}}
+                              :light-state st0})
+                    na-no-keys (atom {:peer-id "browser-kb-no-keys"
+                                      :relay-url nil
+                                      :light-state (dissoc st0 :kem-keys)})
+                    events-atom (atom [])
+                    unsub (browser-main/on-event #(swap! events-atom conj (js->clj % :keywordize-keys true)))
+                    orig-fetch (gobj/get js/globalThis "fetch")
+                    fetch-log (atom [])
+                    restore! (fn []
+                               (unsub)
+                               (if (some? orig-fetch)
+                                 (gobj/set js/globalThis "fetch" orig-fetch)
+                                 (js-delete js/globalThis "fetch")))]
+                (gobj/set js/globalThis "fetch"
+                          (fn [url init]
+                            (let [u (str url)
+                                  hdrs (when init (gobj/get init "headers"))]
+                              (swap! fetch-log conj {:url u :has-read-sig? (boolean (and hdrs (gobj/get hdrs "X-Bitecho-Read-Sig")))})
+                              (cond
+                                (str/includes? u "/artifact/v1/pointer")
+                                (js/Promise.resolve #js {:ok true :status 200 :text (fn [] (js/Promise.resolve (pr-str {:pointer ptr})))})
+
+                                (str/includes? u (str "/artifact/v1/blob/" (:blob/cid bundle-blob)))
+                                (let [bs (:blob/bytes bundle-blob)
+                                      ab (.slice (.-buffer bs) (.-byteOffset bs) (+ (.-byteOffset bs) (.-byteLength bs)))]
+                                  (js/Promise.resolve #js {:ok true :status 200 :arrayBuffer (fn [] (js/Promise.resolve ab))}))
+
+                                :else
+                                (js/Promise.resolve #js {:ok false :status 404 :text (fn [] (js/Promise.resolve "not-found"))})))))
+                ;; 1. Missing unlocked KEM keys emits counted Rule 5 :diagnose without firing fetch
+                (browser-main/execute-browser-wire-keybox-effects!
+                 na-no-keys
+                 [{:effect :http/fetch-keybox-bundle :subnet-id sub :key-epoch 1 :path bundle-path}])
+                (is (= 0 (count @fetch-log)))
+                (is (= 1 (get-in @na-no-keys [:light-state :diagnostics :keybox-fetch-skipped-no-member-keys])))
+                (is (some #(= "keybox-fetch-skipped-no-member-keys" (:reason %)) @events-atom))
+                ;; 2. Full inbound hybrid PQC encrypted broadcast triggers fetch with nil :relay-url + lazy KEM hydration + decrypts
+                (browser-main/handle-inbound-wire-envelope! na sealed-bcast)
+                (js/setTimeout
+                 (fn []
+                   (try
+                     (is (some #(and (str/starts-with? (:url %) "https://bitecho.org/artifact/v1/pointer")
+                                     (:has-read-sig? %))
+                               @fetch-log)
+                         (pr-str @fetch-log))
+                     (is (some #(and (str/starts-with? (:url %) (str "https://bitecho.org/artifact/v1/blob/" (:blob/cid bundle-blob)))
+                                     (:has-read-sig? %))
+                               @fetch-log)
+                         (pr-str @fetch-log))
+                     (is (map? (:kem-member-keys @na)))
+                     (is (some? (get-in @na [:light-state :keybox-keyring :subnets sub :keys 1 :epoch-master-key])))
+                     (is (some #(= "STEP3-BROWSER-DECRYPT-OK" (:text %))
+                               (get-in @na [:light-state :broadcast-inbox]))
+                         (pr-str (get-in @na [:light-state :broadcast-inbox])))
+                     (is (some #(and (= "broadcast-received" (:type %))
+                                     (= "STEP3-BROWSER-DECRYPT-OK" (:text %))
+                                     (true? (:encrypted %)))
+                               @events-atom)
+                         (pr-str @events-atom))
+                     (finally
+                       (restore!)
+                       (done))))
+                 120))))))

@@ -546,7 +546,15 @@
         kind-val (or (:kind ev) (get ev "kind"))
         reason-val (or (:reason ev) (get ev "reason"))
         phase-val (or (:phase ev) (get ev "phase"))
-        gen-val (or (:generation ev) (get ev "generation"))]
+        gen-val (or (:generation ev) (get ev "generation"))
+        enc-val (cond
+                  (contains? ev :encrypted) (:encrypted ev)
+                  (contains? ev "encrypted") (get ev "encrypted")
+                  :else nil)
+        msg-id-val (normalize-optional-str (or (:msg-id ev) (:msg_id ev) (:msgId ev) (get ev "msgId") (get ev "msg_id")))
+        bseq-val (or (:broadcast-seq ev) (:broadcast_seq ev) (:broadcastSeq ev) (get ev "broadcastSeq") (get ev "broadcast_seq"))
+        kepoch-val (or (:key-epoch ev) (:key_epoch ev) (:keyEpoch ev) (get ev "keyEpoch") (get ev "key_epoch"))
+        suite-val (or (:suite-id ev) (:suite_id ev) (:suiteId ev) (get ev "suiteId") (get ev "suite_id"))]
     (cond-> {:event-id event-id
              :type type-str
              :session-id (when (some? session-id) (str session-id))
@@ -561,7 +569,12 @@
       (some? kind-val) (assoc :kind (if (keyword? kind-val) (name kind-val) (str kind-val)))
       (some? reason-val) (assoc :reason (str reason-val))
       (some? phase-val) (assoc :phase (if (keyword? phase-val) (name phase-val) (str phase-val)))
-      (some? gen-val) (assoc :generation (long gen-val)))))
+      (some? gen-val) (assoc :generation (long gen-val))
+      (some? enc-val) (assoc :encrypted (boolean enc-val))
+      (some? msg-id-val) (assoc :msg-id msg-id-val)
+      (some? bseq-val) (assoc :broadcast-seq (long bseq-val))
+      (some? kepoch-val) (assoc :key-epoch (long kepoch-val))
+      (some? suite-val) (assoc :suite-id (if (keyword? suite-val) (name suite-val) (str suite-val))))))
 
 (defn event->js-map
   "Converts a normalized browser event map into a Closure `:advanced`-safe string-keyed
@@ -581,7 +594,12 @@
     (some? (:kind ev)) (assoc "kind" (:kind ev))
     (some? (:reason ev)) (assoc "reason" (:reason ev))
     (some? (:phase ev)) (assoc "phase" (:phase ev))
-    (some? (:generation ev)) (assoc "generation" (:generation ev))))
+    (some? (:generation ev)) (assoc "generation" (:generation ev))
+    (some? (:encrypted ev)) (assoc "encrypted" (:encrypted ev))
+    (some? (:msg-id ev)) (assoc "msgId" (:msg-id ev))
+    (some? (:broadcast-seq ev)) (assoc "broadcastSeq" (:broadcast-seq ev))
+    (some? (:key-epoch ev)) (assoc "keyEpoch" (:key-epoch ev))
+    (some? (:suite-id ev)) (assoc "suiteId" (:suite-id ev))))
 
 ;; =============================================================================
 ;; 6. Multi-Line UTF-8 Safe Messaging & Broadcast Arg Normalization (D40.4)
