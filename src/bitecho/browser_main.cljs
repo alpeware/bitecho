@@ -99,6 +99,15 @@
 (declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys! browser-artifact-base-url)
 (declare execute-browser-wire-keybox-effects!)
 (declare hydrate-browser-live-mldsa65!)
+(declare active-browser-key-provider)
+
+(defn browser-hardware-locked?
+  "Returns true iff `node` has no unlocked signing capability according to `kp/security-tier`
+   (recognizing both raw `:private-key` and non-extractable WebAuthn PRF / WebCrypto providers)."
+  [node]
+  (if-not (map? node)
+    true
+    (= :webauthn-locked (kp/security-tier (active-browser-key-provider node)))))
 
 (defn emit-browser-event!
   "Emits a normalized v1.0.0 event to all `BitechoLightNode.onEvent` subscribers.
@@ -256,6 +265,7 @@
                 (doseq [dc open-dcs]
                   (send-chain-state-query! na dc))))
             (hydrate-browser-kem-member-keys! na)
+            (hydrate-browser-live-mldsa65! na)
             (when (map? (:kem-member-keys @na))
               (let [plan-atom (atom nil)]
                 (swap! na
@@ -411,11 +421,15 @@
                   st1
                   pending-offers))))))
   (let [hw-locked? (if-let [na @active-node-atom]
-                     (nil? (get-in @na [:keypair :private-key]))
+                     (browser-hardware-locked? @na)
                      (nil? (:privkey-bytes @anchor-state-atom)))
-        view (-> (light-core/anchor-dashboard-view @anchor-state-atom)
-                 (assoc :hardware-locked hw-locked?)
-                 (assoc-in [:identity :hardware-locked] hw-locked?))]
+        view (-> (light-core/anchor-dashboard-view (assoc @anchor-state-atom :hardware-locked? hw-locked?))
+                 (assoc :hardware-locked hw-locked?
+                        :hardware-locked? hw-locked?
+                        :unlocked? (not hw-locked?))
+                 (update :identity merge {:hardware-locked hw-locked?
+                                          :hardware-locked? hw-locked?
+                                          :unlocked? (not hw-locked?)}))]
     (clj->js (redact-for-js view))))
 
 (defn register-yubikey
@@ -1295,7 +1309,8 @@
                            "address" (when pubkey-hex (bech32m/pubkey->bech32m pubkey-hex "ech"))
                            "principal_id" (:principal-id light-st)
                            "sig_alg" (or (:sig-alg light-st) "ed25519")
-                           "hardwareLocked" (nil? (get-in node [:keypair :private-key]))
+                           "hybrid_broadcast_pqc" (map? (:live-mldsa65 node))
+                           "hardwareLocked" (browser-hardware-locked? node)
                            "transport" tr-str
                            "visibilityState" (or (:visibility-state mesh-summary) (:visibility-state conn) "visible")
                            "burnedEch" (or (:burned-ech node) 0)

@@ -2172,7 +2172,14 @@ function refreshAnchorUI(dashArg) {
   const id = dash.identity || {};
   const addr = id.address || "ech1...";
   const pk = id["anchor-pubkey"] || id.pubkey || "...";
-  const locked = Boolean(dash["hardware-locked?"] ?? dash.hardwareLocked ?? (id["key-mode"] === "yubikey-discoverable" && !id["unlocked?"]));
+  const locked = Boolean(
+    dash["hardware-locked?"]
+    ?? dash["hardware-locked"]
+    ?? dash.hardwareLocked
+    ?? id["hardware-locked?"]
+    ?? id["hardware-locked"]
+    ?? (id["key-mode"] === "yubikey-discoverable" && !id["unlocked?"])
+  );
   $("anchor-address").textContent = addr;
   $("anchor-pubkey").textContent = pk.length > 24 ? `${pk.slice(0, 16)}…${pk.slice(-8)}` : pk;
   $("hw-locked-badge").textContent = locked ? "LOCKED — Tap Recover" : "UNLOCKED — Ready to Sign";
@@ -2182,7 +2189,8 @@ function refreshAnchorUI(dashArg) {
   }
   const fido = dash["fido-authenticator"] || {};
   if (fido["verification-status"]) {
-    $("fido-badge").textContent = fido["verification-status"];
+    $("fido-badge").textContent = `FIDO MDS: ${fido["verification-status"]}`;
+    $("fido-badge").title = "FIDO MDS x5c attestation chain status (separate from YubiKey unlock)";
   }
   refreshPqcIdentityUI();
 }
@@ -2203,9 +2211,12 @@ async function refreshPqcIdentityUI(statusArg) {
   const sec = (st && st.security_flags) || {};
   const pid = (st && st.principal_id) || sec.principal_id || null;
   const sigAlg = (st && st.sig_alg) || sec.sig_alg || (pid ? "mldsa65" : "ed25519");
+  const hybridPqc = Boolean(st && st.hybrid_broadcast_pqc === true);
   if (badge) {
-    badge.textContent = `sig_alg: ${sigAlg}`;
-    badge.className = sigAlg === "mldsa65" ? "pill ok" : "pill";
+    badge.textContent = sigAlg === "mldsa65"
+      ? "sig_alg: mldsa65"
+      : (hybridPqc ? "sig_alg: ed25519 (E2EE: hybrid ML-DSA-65)" : `sig_alg: ${sigAlg}`);
+    badge.className = (sigAlg === "mldsa65" || hybridPqc) ? "pill ok" : "pill";
   }
   if (pid && row && pidEl) {
     row.style.display = "block";

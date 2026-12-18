@@ -16044,11 +16044,20 @@
                             (map (fn [[k v]]
                                    [k {:pubkey v
                                        :address (bech32m/pubkey->bech32m v "ech")}])
-                                 (or (:petnames state) {})))]
-    {:identity {:anchor-pubkey anchor-pub
+                                 (or (:petnames state) {})))
+        hw-locked? (if (contains? state :hardware-locked?)
+                     (boolean (:hardware-locked? state))
+                     (nil? (:privkey-bytes state)))]
+    {:hardware-locked hw-locked?
+     :hardware-locked? hw-locked?
+     :unlocked? (not hw-locked?)
+     :identity {:anchor-pubkey anchor-pub
                 :address anchor-addr
                 :hot-pubkey (:hot-pubkey state)
                 :key-mode (or (:key-mode state) :yubikey-discoverable)
+                :hardware-locked hw-locked?
+                :hardware-locked? hw-locked?
+                :unlocked? (not hw-locked?)
                 :active-dac-id (get-in state [:active-dac :dac-id])}
      :fido-authenticator {:strength (:strength fido-hint)
                           :score (:score fido-hint)

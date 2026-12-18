@@ -306,4 +306,82 @@
          (is (str/includes? js "btn-yk-upgrade-mldsa65"))
          (is (str/includes? js "rotatePrincipal"))
          (is (str/includes? js "mesh_submitted"))
-         (is (str/includes? js "pqc-sig-alg-badge"))))))
+         (is (str/includes? js "pqc-sig-alg-badge")))
+       (testing "lumen-0174: chat.js handles hardware-locked/unlocked? and labels FIDO MDS separately from unlock"
+         (is (str/includes? js "dash[\"hardware-locked\"]"))
+         (is (str/includes? js "FIDO MDS: ")))
+       (testing "lumen-0174: browser_main.cljs uses kp/security-tier lock check and hydrates ML-DSA-65 on unlock"
+         (let [bmain (slurp (io/file "src/bitecho/browser_main.cljs"))]
+           (is (str/includes? bmain "(defn browser-hardware-locked?"))
+           (is (str/includes? bmain "(hydrate-browser-live-mldsa65! na)"))
+           (is (str/includes? bmain ":hardware-locked? hw-locked?"))
+           (is (str/includes? bmain ":unlocked? (not hw-locked?)")))))))
+
+(deftest test-anchor-dashboard-view-hardware-lock-symmetry-prop
+  (testing "lumen-0174: anchor-dashboard-view projects consistent :hardware-locked?, :hardware-locked, and :unlocked?"
+    (let [res (tc/quick-check
+               30
+               (prop/for-all [explicit-lock? (gen/elements [nil true false])
+                              has-priv? gen/boolean
+                              seed gen-bytes-32]
+                             (let [kp-map (crypto/pure-ed25519-keypair seed)
+                                   pub-hex (str/lower-case (basalt/bytes->hex (:public kp-map)))
+                                   st (cond-> {:anchor-pubkey pub-hex
+                                               :key-mode :yubikey-discoverable}
+                                        has-priv? (assoc :privkey-bytes (:private kp-map))
+                                        (some? explicit-lock?) (assoc :hardware-locked? explicit-lock?))
+                                   expected-locked? (if (some? explicit-lock?)
+                                                      (boolean explicit-lock?)
+                                                      (not has-priv?))
+                                   view (light-core/anchor-dashboard-view st)]
+                               (and (= expected-locked? (:hardware-locked? view))
+                                    (= expected-locked? (:hardware-locked view))
+                                    (= (not expected-locked?) (:unlocked? view))
+                                    (= expected-locked? (get-in view [:identity :hardware-locked?]))
+                                    (= expected-locked? (get-in view [:identity :hardware-locked]))
+                                    (= (not expected-locked?) (get-in view [:identity :unlocked?]))))))]
+      (is (true? (:pass? res)) (pr-str res)))))
+
+#?(:cljs
+   (deftest test-browser-anchor-ui-tier-lock-and-live-mldsa65-projection
+     (testing "lumen-0174: non-extractable PRF unlock reports unlocked + hybrid_broadcast_pqc without forging on-chain principal_id or breaking ctl transfer"
+       (let [ed-seed (js/Uint8Array. (clj->js (range 11 43)))
+             ed-kp (crypto/pure-ed25519-keypair ed-seed)
+             ed-spki-hex (str/lower-case (basalt/bytes->hex (:public ed-kp)))
+             dest-kp (crypto/pure-ed25519-keypair (js/Uint8Array. (clj->js (range 51 83))))
+             dest-spki-hex (str/lower-case (basalt/bytes->hex (:public dest-kp)))
+             locked-node {:keypair {:public-key (:public ed-kp) :private-key nil}
+                          :active-channels {}
+                          :mesh-conns {:peers {}}
+                          :light-state {:pubkey ed-spki-hex :subnet-id "devnet.bitecho.org" :diagnostics {}}}
+             na-locked (atom locked-node)
+             na-prf (atom {:keypair {:public-key (:public ed-kp) :private-key nil}
+                           :key-provider (kp/make-memory-key-provider ed-seed :webauthn-prf-non-extractable)
+                           :webauthn {:hardware-unlocked? true :prf-active? true}
+                           :active-channels {}
+                           :mesh-conns {:peers {}}
+                           :light-state {:pubkey ed-spki-hex
+                                         :subnet-id "devnet.bitecho.org"
+                                         :account {:balance 1000 :spendable 1000 :seq 0 :deps []}
+                                         :diagnostics {}}})]
+         (is (true? (browser-main/browser-hardware-locked? @na-locked)))
+         (is (true? (gobj/get (browser-main/get-status na-locked) "hardwareLocked")))
+         (is (false? (browser-main/browser-hardware-locked? @na-prf)))
+         (let [live (browser-main/hydrate-browser-live-mldsa65! na-prf)
+               st-js (browser-main/get-status na-prf)
+               sanitized (browser/sanitize-state-for-persistence @na-prf)
+               tx-res (light-core/handle-command (:light-state @na-prf)
+                                                 {"cmd" "transfer"
+                                                  "recipient" dest-spki-hex
+                                                  "amount" 10
+                                                  "burn" 1}
+                                                 (:private ed-kp))]
+           (is (map? live))
+           (is (false? (gobj/get st-js "hardwareLocked")))
+           (is (= "ed25519" (gobj/get st-js "sig_alg")))
+           (is (true? (gobj/get st-js "hybrid_broadcast_pqc")))
+           (is (nil? (gobj/get st-js "principal_id")))
+           (is (nil? (get-in @na-prf [:light-state :principal-id])))
+           (is (nil? (get-in @na-prf [:light-state :sig-alg])))
+           (is (nil? (:live-mldsa65 sanitized)))
+           (is (true? (get-in tx-res [:response "ok"])) (pr-str (:response tx-res))))))))
