@@ -1922,9 +1922,10 @@
             prev-sessions (or (:sessions st) {})
             prev-inbox (vec (get-in st [:inbox] []))
             prev-bcasts (vec (get-in st [:broadcast-inbox] []))
+            locked? (= :webauthn-locked (kp/security-tier (active-browser-key-provider node)))
             res (light-core/handle-wire-payload st env privkey
                                                 {:now-ms (.now js/Date)
-                                                 :skip-keybox-fetch? (and (nil? privkey) (not (map? (:kem-member-keys node))))})
+                                                 :skip-keybox-fetch? (and locked? (not (map? (:kem-member-keys node))))})
             _ (when (seq (:cache-effects res))
                 (browser/execute-browser-cache-effects! (:cache-effects res) node-atom))
             new-st (:state res)
@@ -6438,10 +6439,10 @@
   (when (and na @na)
     (let [node @na
           existing-kem (get-in node [:light-state :kem-keys])
-          unlocked? (some? (get-in node [:keypair :private-key]))]
+          provider (active-browser-key-provider node)
+          unlocked? (not= :webauthn-locked (kp/security-tier provider))]
       (when (or unlocked? (map? existing-kem))
-        (let [provider (active-browser-key-provider node)
-              pub-hex (or (get-in node [:light-state :pubkey])
+        (let [pub-hex (or (get-in node [:light-state :pubkey])
                           (when-let [pk (kp/public-key provider)]
                             (kp/pubkey-hex->spki-hex pk)))
               res (kp/derive-deterministic-kem-keys-from-provider

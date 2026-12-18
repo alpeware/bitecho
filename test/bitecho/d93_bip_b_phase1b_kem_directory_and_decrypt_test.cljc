@@ -1537,6 +1537,8 @@
   #?(:clj
      (testing "browser_main.cljs auto-derives KEM keys on unlock even when :kem-keys absent, skips pre-unlock keybox fetch while locked, and bypasses rate-limit on unlock"
        (let [bmain (slurp "src/bitecho/browser_main.cljs")]
-         (is (str/includes? bmain ":skip-keybox-fetch? (and (nil? privkey) (not (map? (:kem-member-keys node))))"))
+         (is (str/includes? bmain ":skip-keybox-fetch? (and locked? (not (map? (:kem-member-keys node))))"))
+         (is (str/includes? bmain "(= :webauthn-locked (kp/security-tier (active-browser-key-provider node)))"))
+         (is (str/includes? bmain "(not= :webauthn-locked (kp/security-tier provider))"))
          (is (str/includes? bmain ":bypass-rate-limit? true"))
          (is (str/includes? bmain "assoc-in [:light-state :kem-keys] (:kem-keys res)"))))))
