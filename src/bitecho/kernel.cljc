@@ -4,7 +4,9 @@
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded rand (`SC-1`).
    - Root state split `{:durable ... :ephemeral ...}` (`SC-4a`).
    - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
-  (:require [bitecho.physics.storage :as phys-storage]
+  (:require [bitecho.bridge.fx :as bridge-fx]
+            [bitecho.bridge.htlc :as bridge-htlc]
+            [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
@@ -230,6 +232,115 @@
            :code :crypto-failed
            :req-id (:req-id event)
            :error (:error event)}]])
+
+(defmethod apply-verb :bridge/escrow-lock
+  [state event]
+  (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
+        res (bridge-fx/lock-maker-escrow fx-ledger event)]
+    (if (:ok? res)
+      [(assoc-in state [:durable :bridge/fx] (:ledger res))
+       [{:fx/type :fx/telemetry
+         :op :emit-event
+         :event {:type :bridge/escrow-locked
+                 :maker (:maker event)
+                 :asset-id (:asset-id event)
+                 :amount (:amount event)}}]]
+      [state [{:fx/type :fx/diagnose
+               :code (:error res)
+               :detail (dissoc res :ok? :error)}]])))
+
+(defmethod apply-verb :bridge/escrow-unlock
+  [state event]
+  (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
+        res (bridge-fx/unlock-maker-escrow fx-ledger event)]
+    (if (:ok? res)
+      [(assoc-in state [:durable :bridge/fx] (:ledger res))
+       [{:fx/type :fx/telemetry
+         :op :emit-event
+         :event {:type :bridge/escrow-unlocked
+                 :maker (:maker event)
+                 :asset-id (:asset-id event)
+                 :amount (:amount event)}}]]
+      [state [{:fx/type :fx/diagnose
+               :code (:error res)
+               :detail (dissoc res :ok? :error)}]])))
+
+(defmethod apply-verb :bridge/swap
+  [state event]
+  (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
+        res (bridge-fx/execute-atomic-swap
+             fx-ledger
+             (:quote event)
+             {:taker (:taker event)
+              :in-amt (:in-amt event)
+              :min-out-amt (or (:min-out-amt event) 1)
+              :operator (:operator event)
+              :subnet-treasury (:subnet-treasury event)}
+             {:network-uri (:network-uri event)
+              :subnet-id (:subnet-id event)
+              :current-epoch (:current-epoch event)
+              :generation (or (:generation event) 1)
+              :split-policy (:split-policy event)
+              :max-quote-ttl-epochs (:max-quote-ttl-epochs event)})]
+    (if (:ok? res)
+      [(assoc-in state [:durable :bridge/fx] (:ledger res))
+       [{:fx/type :fx/telemetry
+         :op :emit-event
+         :event {:type :bridge/swapped
+                 :quote-id (:quote-id res)
+                 :in-amt (:in-amt res)
+                 :out-gross (:out-gross res)
+                 :out-net (:out-net res)}}]]
+      [state (if (seq (:effects res))
+               (:effects res)
+               [{:fx/type :fx/diagnose
+                 :code (:error res)
+                 :detail (dissoc res :ok? :error)}])])))
+
+(defmethod apply-verb :bridge/htlc-lock
+  [state event]
+  (let [htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
+        res (bridge-htlc/lock-htlc htlc-ledger event)]
+    (if (:ok? res)
+      [(assoc-in state [:durable :bridge/htlc] (:ledger res))
+       [{:fx/type :fx/telemetry
+         :op :emit-event
+         :event {:type :bridge/htlc-locked
+                 :htlc-id (:htlc-id event)
+                 :amount (:amount event)}}]]
+      [state [{:fx/type :fx/diagnose
+               :code (:error res)
+               :detail (dissoc res :ok? :error)}]])))
+
+(defmethod apply-verb :bridge/htlc-claim
+  [state event]
+  (let [htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
+        res (bridge-htlc/claim-htlc htlc-ledger event)]
+    (if (:ok? res)
+      [(assoc-in state [:durable :bridge/htlc] (:ledger res))
+       [{:fx/type :fx/telemetry
+         :op :emit-event
+         :event {:type :bridge/htlc-claimed
+                 :htlc-id (:htlc-id res)
+                 :amount (:amount res)}}]]
+      [state [{:fx/type :fx/diagnose
+               :code (:error res)
+               :detail (dissoc res :ok? :error)}]])))
+
+(defmethod apply-verb :bridge/htlc-refund
+  [state event]
+  (let [htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
+        res (bridge-htlc/refund-htlc htlc-ledger event)]
+    (if (:ok? res)
+      [(assoc-in state [:durable :bridge/htlc] (:ledger res))
+       [{:fx/type :fx/telemetry
+         :op :emit-event
+         :event {:type :bridge/htlc-refunded
+                 :htlc-id (:htlc-id res)
+                 :amount (:amount res)}}]]
+      [state [{:fx/type :fx/diagnose
+               :code (:error res)
+               :detail (dissoc res :ok? :error)}]])))
 
 (defn- strict-ingress?
   "SC-2: `:cli`, `:rpc`, `:mcp`, or missing `:ingress` MUST fail closed on `:excess`.

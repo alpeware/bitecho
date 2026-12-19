@@ -1,12 +1,14 @@
 (ns bitecho.bridge.fx
-  "BIP-051 Wave 1: Pure 0-atom Permissionless Cross-Asset FX Quotes & Overflow-Free
-   Integer Conversion (`SC-1`, `SC-5`).
+  "BIP-051 Wave 1 + Wave 2: Pure 0-atom Permissionless Cross-Asset FX Quotes,
+   Overflow-Free Integer Conversion, Maker Escrow, & Atomic `:bridge/swap` (`SC-1`, `SC-5`).
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded randomness.
    - Rate bounds `[1, 2^26]` guarantee `r * rate-num < 2^52 < Number.MAX_SAFE_INTEGER`
      so JVM `long` and JS `Number` produce bit-identical `floor(in * num / den)` results.
-   - Wave 1 quotes are advisory signed offers; Wave 2 enforces maker escrow locking.
    - Domain-separated `[\"bitecho-bridge-fx-quote-v1\" network-uri subnet-id ...]` prevents
-     cross-network / cross-subnet quote replay (`Axiom/Prism M1`)."
+     cross-network / cross-subnet quote replay (`Axiom/Prism M1`).
+   - Wave 2 enforces maker escrow locking (`:fx-escrow-insufficient`), single-use consumed
+     `quote-id` (`:fx-quote-already-consumed`), bounded TTL (`:fx-quote-ttl-exceeded`),
+     and `<= Number.MAX_SAFE_INTEGER` credit overflow guards on every leg."
   (:require [bitecho.crypto :as crypto]
             [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
@@ -29,6 +31,14 @@
   "Basis-points denominator (`10000` = 100%)."
   10000)
 
+(def default-max-quote-ttl-epochs
+  "Default bounded TTL for signed FX quotes above `current-epoch` (`240` epochs ~40 min)."
+  240)
+
+(def default-max-consumed-quotes
+  "Bounded cap on `:consumed-quotes` set in an FX ledger before pruning is required."
+  8192)
+
 (defn- normalize-hex [s]
   (when (string? s) (str/lower-case (str/trim s))))
 
@@ -37,6 +47,12 @@
   (if (and (vector? asset-id) (= 2 (count asset-id)) (string? (first asset-id)))
     [(str/lower-case (first asset-id)) (second asset-id)]
     asset-id))
+
+(defn- safe-add-ok?
+  [cur delta]
+  (and (integer? cur) (integer? delta)
+       (>= cur 0) (>= delta 0)
+       (<= cur (- max-safe-integer delta))))
 
 (defn convert-amount
   "Overflow-safe integer conversion `floor((in-amt * rate-num) / rate-den)`:
@@ -136,16 +152,20 @@
                     detail)]})
 
 (defn evaluate-quote
-  "Purely validates a signed `:bridge/quote` (advisory in Wave 1) against requested
-   `{:in-amt :min-out-amt}` and QC-verified finalized consensus epoch `:current-epoch`."
+  "Purely validates a signed `:bridge/quote` against requested `{:in-amt :min-out-amt}`
+   and QC-verified finalized consensus epoch `:current-epoch`.
+   Guards all numeric/domain/TTL fields BEFORE calling `quote-signing-tuple` (`Vector L1`, `Lumen M1`, `Axiom L1`)."
   [quote {:keys [in-amt min-out-amt] :or {min-out-amt 1}}
-   {:keys [network-uri subnet-id current-epoch generation split-policy]
-    :or {generation 1}}]
+   {:keys [network-uri subnet-id current-epoch generation split-policy max-quote-ttl-epochs]
+    :or {generation 1 max-quote-ttl-epochs default-max-quote-ttl-epochs}}]
   (let [{:keys [quote-id maker asset-in asset-out rate-num rate-den
                 min-amt max-amt expiry-epoch fee-bps signature]} quote
         norm-in (normalize-asset-id asset-in)
         norm-out (normalize-asset-id asset-out)
-        eff-fee-bps (if (nil? fee-bps) 0 fee-bps)]
+        eff-fee-bps (if (nil? fee-bps) 0 fee-bps)
+        eff-max-ttl (if (and (integer? max-quote-ttl-epochs) (pos? (long max-quote-ttl-epochs)))
+                      (long max-quote-ttl-epochs)
+                      default-max-quote-ttl-epochs)]
     (cond
       (or (not (map? quote)) (not= :bridge/quote (:entity/type quote)))
       (fx-fail :fx-invalid-quote generation {})
@@ -153,8 +173,12 @@
       (not (schema/non-blank-string? quote-id))
       (fx-fail :fx-invalid-quote generation {:reason :missing-quote-id})
 
-      (or (not= (str (:network-uri quote)) (str network-uri))
-          (not= (str (:subnet-id quote)) (str subnet-id)))
+      (or (not (schema/non-blank-string? (:network-uri quote)))
+          (not (schema/non-blank-string? (:subnet-id quote)))
+          (not (schema/non-blank-string? network-uri))
+          (not (schema/non-blank-string? subnet-id))
+          (not= (:network-uri quote) network-uri)
+          (not= (:subnet-id quote) subnet-id))
       (fx-fail :fx-quote-domain-mismatch generation
                {:expected-network network-uri :expected-subnet subnet-id})
 
@@ -167,6 +191,11 @@
       (= norm-in norm-out)
       (fx-fail :fx-same-asset-rejected generation {:asset-in norm-in})
 
+      (or (not (integer? rate-num)) (not (integer? rate-den))
+          (< rate-num 1) (> rate-num max-rate-component)
+          (< rate-den 1) (> rate-den max-rate-component))
+      (fx-fail :fx-rate-out-of-range generation {:rate-num rate-num :rate-den rate-den})
+
       (or (not (integer? eff-fee-bps)) (< eff-fee-bps 0) (> eff-fee-bps max-fee-bps))
       (fx-fail :fx-invalid-fee-bps generation {:fee-bps eff-fee-bps})
 
@@ -174,10 +203,20 @@
           (< min-amt 1) (< max-amt min-amt) (> max-amt max-safe-integer))
       (fx-fail :fx-invalid-quote-bounds generation {:min-amt min-amt :max-amt max-amt})
 
-      (or (not (integer? expiry-epoch)) (not (integer? current-epoch)) (> current-epoch expiry-epoch))
+      (or (not (integer? current-epoch)) (< current-epoch 0)
+          (not (integer? expiry-epoch)) (< expiry-epoch 0)
+          (> current-epoch expiry-epoch))
       (fx-fail :fx-quote-expired generation {:current-epoch current-epoch :expiry-epoch expiry-epoch})
 
-      (or (not (string? maker)) (not (string? signature))
+      (> (- expiry-epoch current-epoch) eff-max-ttl)
+      (fx-fail :fx-quote-ttl-exceeded generation
+               {:ttl (- expiry-epoch current-epoch) :max-quote-ttl-epochs eff-max-ttl})
+
+      (or (not (integer? min-out-amt)) (< min-out-amt 1) (> min-out-amt max-safe-integer))
+      (fx-fail :fx-invalid-min-out-amt generation {:min-out-amt min-out-amt})
+
+      (or (not (string? maker)) (not (schema/valid-principal? maker))
+          (not (string? signature))
           (not (crypto/verify-canonical (normalize-hex maker) (quote-signing-tuple quote) signature)))
       (fx-fail :fx-invalid-quote-signature generation {:quote-id quote-id})
 
@@ -193,7 +232,7 @@
             (if-not (:ok? fee-res)
               (fx-fail (:error fee-res) generation (dissoc fee-res :ok? :error))
               (let [out-net (:net-amt fee-res)]
-                (if (and (integer? min-out-amt) (< out-net min-out-amt))
+                (if (< out-net min-out-amt)
                   (fx-fail :fx-slippage-exceeded generation {:out-net out-net :min-out-amt min-out-amt})
                   {:ok? true
                    :advisory? true
@@ -203,3 +242,181 @@
                    :out-net out-net
                    :fee-split fee-res
                    :effects []})))))))))
+
+;; =============================================================================
+;; Wave 2: Pure Maker Escrow & Atomic Same-Ledger `:bridge/swap` (`BIP-051 §2.3, §3.1`)
+;; =============================================================================
+
+(defn init-fx-ledger
+  "Initializes a pure 0-atom FX swap ledger with maker escrow and consumed-quote tracking."
+  ([] (init-fx-ledger {}))
+  ([{:keys [balances escrow consumed-quotes burned]}]
+   {:balances (or balances {})
+    :escrow (or escrow {})
+    :consumed-quotes (or consumed-quotes #{})
+    :burned (or burned {})
+    :echo-burn-for-mint 0}))
+
+(defn lock-maker-escrow
+  "Atomically moves `amount` of `asset-id` from `maker`'s balance into maker bridge escrow."
+  [ledger {:keys [maker asset-id amount]}]
+  (let [norm-maker (normalize-hex maker)
+        norm-asset (normalize-asset-id asset-id)
+        bal (long (get-in ledger [:balances [norm-maker norm-asset]] 0))
+        esc (long (get-in ledger [:escrow [norm-maker norm-asset]] 0))]
+    (cond
+      (not (schema/valid-principal? norm-maker))
+      {:ok? false :error :fx-invalid-principal}
+
+      (or (not (schema/valid-asset-id? norm-asset)) (= :none norm-asset))
+      {:ok? false :error :fx-invalid-asset}
+
+      (or (not (integer? amount)) (< amount 1) (> amount max-safe-integer))
+      {:ok? false :error :fx-invalid-amount}
+
+      (< bal amount)
+      {:ok? false :error :fx-insufficient-balance :balance bal :required amount}
+
+      (not (safe-add-ok? esc amount))
+      {:ok? false :error :fx-balance-overflow}
+
+      :else
+      {:ok? true
+       :ledger (-> ledger
+                   (assoc-in [:balances [norm-maker norm-asset]] (- bal amount))
+                   (assoc-in [:escrow [norm-maker norm-asset]] (+ esc amount)))})))
+
+(defn unlock-maker-escrow
+  "Atomically returns `amount` of `asset-id` from maker bridge escrow back to `maker`'s balance."
+  [ledger {:keys [maker asset-id amount]}]
+  (let [norm-maker (normalize-hex maker)
+        norm-asset (normalize-asset-id asset-id)
+        bal (long (get-in ledger [:balances [norm-maker norm-asset]] 0))
+        esc (long (get-in ledger [:escrow [norm-maker norm-asset]] 0))]
+    (cond
+      (not (schema/valid-principal? norm-maker))
+      {:ok? false :error :fx-invalid-principal}
+
+      (or (not (schema/valid-asset-id? norm-asset)) (= :none norm-asset))
+      {:ok? false :error :fx-invalid-asset}
+
+      (or (not (integer? amount)) (< amount 1) (> amount max-safe-integer))
+      {:ok? false :error :fx-invalid-amount}
+
+      (< esc amount)
+      {:ok? false :error :fx-escrow-insufficient :escrow esc :required amount}
+
+      (not (safe-add-ok? bal amount))
+      {:ok? false :error :fx-balance-overflow}
+
+      :else
+      {:ok? true
+       :ledger (-> ledger
+                   (assoc-in [:escrow [norm-maker norm-asset]] (- esc amount))
+                   (assoc-in [:balances [norm-maker norm-asset]] (+ bal amount)))})))
+
+(defn verify-quote-escrow
+  "Verifies that `maker` has enough locked escrow to back `convert(max-amt)` (`BIP-051 §2.3`)."
+  [ledger quote]
+  (let [norm-maker (normalize-hex (:maker quote))
+        norm-out (normalize-asset-id (:asset-out quote))
+        conv (convert-amount (:max-amt quote) (:rate-num quote) (:rate-den quote))]
+    (if-not (:ok? conv)
+      conv
+      (let [esc (long (get-in ledger [:escrow [norm-maker norm-out]] 0))
+            req (:out-amt conv)]
+        (if (< esc req)
+          {:ok? false :error :fx-escrow-insufficient :escrow esc :required req}
+          {:ok? true :escrow esc :required req})))))
+
+(defn execute-atomic-swap
+  "Executes an atomic same-ledger `:bridge/swap` (`BIP-051 §3.1`, `Axiom M1`):
+   - Rejects duplicate `quote-id` (`:fx-quote-already-consumed`) and self-swap (`:fx-self-swap-rejected`).
+   - Validates signed quote, domain, TTL, conversion, fee split, and slippage via `evaluate-quote`.
+   - Enforces locked maker escrow (`:fx-escrow-insufficient`) and taker balance (`:fx-insufficient-taker-balance`).
+   - Enforces `<= max-safe-integer` sum guards on every credited account and burned counter.
+   - Atomically consumes `quote-id` and settles both legs with exact conservation."
+  [ledger quote {:keys [taker in-amt min-out-amt operator subnet-treasury] :or {min-out-amt 1}}
+   {:keys [network-uri subnet-id current-epoch generation split-policy max-quote-ttl-epochs]
+    :or {generation 1 max-quote-ttl-epochs default-max-quote-ttl-epochs}}]
+  (let [norm-taker (normalize-hex taker)
+        norm-maker (normalize-hex (:maker quote))
+        norm-op (when operator (normalize-hex operator))
+        norm-tr (when subnet-treasury (normalize-hex subnet-treasury))
+        qid (:quote-id quote)]
+    (cond
+      (not (schema/valid-principal? norm-taker))
+      (fx-fail :fx-invalid-principal generation {:taker taker})
+
+      (= norm-taker norm-maker)
+      (fx-fail :fx-self-swap-rejected generation {:maker norm-maker})
+
+      (contains? (:consumed-quotes ledger) qid)
+      (fx-fail :fx-quote-already-consumed generation {:quote-id qid})
+
+      (>= (count (:consumed-quotes ledger)) default-max-consumed-quotes)
+      (fx-fail :fx-consumed-quotes-cap-exceeded generation {:count (count (:consumed-quotes ledger))})
+
+      :else
+      (let [ev (evaluate-quote quote {:in-amt in-amt :min-out-amt min-out-amt}
+                               {:network-uri network-uri
+                                :subnet-id subnet-id
+                                :current-epoch current-epoch
+                                :generation generation
+                                :split-policy split-policy
+                                :max-quote-ttl-epochs max-quote-ttl-epochs})]
+        (if-not (:ok? ev)
+          ev
+          (let [norm-in (normalize-asset-id (:asset-in quote))
+                norm-out (normalize-asset-id (:asset-out quote))
+                out-gross (:out-gross ev)
+                out-net (:out-net ev)
+                {:keys [burned operator-credit subnet-credit echo-burn-for-mint]} (:fee-split ev)
+                taker-in-bal (long (get-in ledger [:balances [norm-taker norm-in]] 0))
+                maker-esc (long (get-in ledger [:escrow [norm-maker norm-out]] 0))
+                maker-in-bal (long (get-in ledger [:balances [norm-maker norm-in]] 0))
+                taker-out-bal (long (get-in ledger [:balances [norm-taker norm-out]] 0))
+                op-pk (or norm-op norm-maker)
+                tr-pk (or norm-tr norm-maker)
+                op-bal (long (get-in ledger [:balances [op-pk norm-out]] 0))
+                tr-bal (long (get-in ledger [:balances [tr-pk norm-out]] 0))
+                burned-cur (long (get-in ledger [:burned norm-out] 0))
+                echo-burn-cur (long (or (:echo-burn-for-mint ledger) 0))]
+            (cond
+              (< maker-esc out-gross)
+              (fx-fail :fx-escrow-insufficient generation {:escrow maker-esc :required out-gross})
+
+              (< taker-in-bal in-amt)
+              (fx-fail :fx-insufficient-taker-balance generation {:balance taker-in-bal :required in-amt})
+
+              (or (not (safe-add-ok? maker-in-bal in-amt))
+                  (not (safe-add-ok? taker-out-bal out-net))
+                  (not (safe-add-ok? op-bal operator-credit))
+                  (not (safe-add-ok? tr-bal subnet-credit))
+                  (not (safe-add-ok? burned-cur burned))
+                  (not (safe-add-ok? echo-burn-cur echo-burn-for-mint)))
+              (fx-fail :fx-balance-overflow generation {:quote-id qid})
+
+              :else
+              (let [ledger' (-> ledger
+                                (update :consumed-quotes conj qid)
+                                (assoc-in [:balances [norm-taker norm-in]] (- taker-in-bal in-amt))
+                                (assoc-in [:balances [norm-maker norm-in]] (+ maker-in-bal in-amt))
+                                (assoc-in [:escrow [norm-maker norm-out]] (- maker-esc out-gross))
+                                (update-in [:balances [norm-taker norm-out]] (fnil + 0) out-net)
+                                (cond-> (pos? operator-credit)
+                                  (update-in [:balances [op-pk norm-out]] (fnil + 0) operator-credit))
+                                (cond-> (pos? subnet-credit)
+                                  (update-in [:balances [tr-pk norm-out]] (fnil + 0) subnet-credit))
+                                (cond-> (pos? burned)
+                                  (update-in [:burned norm-out] (fnil + 0) burned))
+                                (cond-> (pos? echo-burn-for-mint)
+                                  (update :echo-burn-for-mint (fnil + 0) echo-burn-for-mint)))]
+                {:ok? true
+                 :quote-id qid
+                 :in-amt in-amt
+                 :out-gross out-gross
+                 :out-net out-net
+                 :fee-split (:fee-split ev)
+                 :ledger ledger'
+                 :effects []}))))))))

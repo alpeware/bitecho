@@ -225,7 +225,7 @@
   (testing "Single-reducer (htlc/transition conn event) enforces exact generation fence with counted :fx/diagnose"
     (let [c0 (htlc/init-bridge-conn)
           [c1 _] (htlc/transition c0 {:type :register-swap :swap-id "sw-1" :generation 1})
-          [c2 _] (htlc/transition c1 {:type :bump-generation})
+          [c2 _] (htlc/transition c1 {:type :bump-generation :authorized? true})
           [c3 fx-stale] (htlc/transition c2 {:type :swap-callback :swap-id "sw-1" :generation 1})
           [c4 fx-future] (htlc/transition c3 {:type :swap-callback :swap-id "sw-1" :generation 99})]
       (is (= 2 (:generation c2)))

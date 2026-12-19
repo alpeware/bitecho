@@ -82,7 +82,7 @@
     "mldsa65-sk" "mldsa65-priv" "mldsa65-privkey-bytes" "mldsa65-seed-hex"
     "kem-member-keys" "keybox-keyring" "epoch-master-key"
     "session-keys" "tx-key" "rx-key" "shared-secret" "ephemeral-priv"
-    "ephemeral-kem-dk" "pq-secret-key" "ratchet" "handshake-state"})
+    "ephemeral-kem-dk" "pq-secret-key" "ratchet" "handshake-state" "bridge-preimages"})
 
 (defn- canonical-key-str
   [k]
@@ -251,7 +251,80 @@
           :genesis-cid :genesis-cid
           :req-id :string
           :error :keyword}
-    :opt {:detail :any}}})
+    :opt {:detail :any}}
+
+   :bridge/escrow-lock
+   {:doc "Lock maker bridge escrow backing permissionless `:bridge/quote` offers (BIP-051 Wave 2)."
+    :strict-cli? true
+    :req {:op [:= :bridge/escrow-lock]
+          :genesis-cid :genesis-cid
+          :maker :principal
+          :asset-id :asset-id
+          :amount :pos-int}
+    :opt {}}
+
+   :bridge/escrow-unlock
+   {:doc "Unlock unused maker bridge escrow back to maker balance (BIP-051 Wave 2)."
+    :strict-cli? true
+    :req {:op [:= :bridge/escrow-unlock]
+          :genesis-cid :genesis-cid
+          :maker :principal
+          :asset-id :asset-id
+          :amount :pos-int}
+    :opt {}}
+
+   :bridge/swap
+   {:doc "Execute atomic same-ledger cross-asset swap consuming a signed `:bridge/quote` (BIP-051 Wave 2)."
+    :strict-cli? true
+    :req {:op [:= :bridge/swap]
+          :genesis-cid :genesis-cid
+          :quote :map
+          :taker :principal
+          :in-amt :pos-int
+          :network-uri :subnet-uri
+          :subnet-id :subnet-uri
+          :current-epoch :nat-int}
+    :opt {:min-out-amt :pos-int
+          :operator :principal
+          :subnet-treasury :principal
+          :split-policy :map
+          :max-quote-ttl-epochs :pos-int}}
+
+   :bridge/htlc-lock
+   {:doc "Lock an epoch-timelocked cross-domain HTLC leg (BIP-051 Wave 2, gated on S-BIP051-R2x)."
+    :strict-cli? true
+    :req {:op [:= :bridge/htlc-lock]
+          :genesis-cid :genesis-cid
+          :htlc-id :string
+          :sender :principal
+          :receiver :principal
+          :asset-id :asset-id
+          :amount :pos-int
+          :hashlock :cid64
+          :timelock-epoch :pos-int
+          :current-epoch :nat-int}
+    :opt {:pair-role :keyword
+          :max-active-per-principal :pos-int}}
+
+   :bridge/htlc-claim
+   {:doc "Claim a locked cross-domain HTLC strictly before `:timelock-epoch` with 32-byte preimage."
+    :strict-cli? true
+    :req {:op [:= :bridge/htlc-claim]
+          :genesis-cid :genesis-cid
+          :htlc-id :string
+          :caller :principal
+          :preimage :bytes
+          :current-epoch :nat-int}
+    :opt {}}
+
+   :bridge/htlc-refund
+   {:doc "Refund a locked cross-domain HTLC strictly at/after `:timelock-epoch`."
+    :strict-cli? true
+    :req {:op [:= :bridge/htlc-refund]
+          :genesis-cid :genesis-cid
+          :htlc-id :string
+          :current-epoch :nat-int}
+    :opt {}}})
 
 (def legacy-cli-aliases
   "Pure data alias table mapping legacy BIP-005 CLI verbs onto canonical `verb-registry` ops."
