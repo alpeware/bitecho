@@ -2366,15 +2366,21 @@
 
 (defn- effective-public-blob-cids
   "Unions configured `:public-blob-cids` with deploy asset CIDs referenced by public
-   `config/*` pointers (`lumen-0198`)."
+   `config/*` pointers (`lumen-0198`). Caches parsed asset CIDs keyed by immutable
+   manifest CID inside `(:shell-atom rt)` (0 extra atoms, 0 sync disk IO on cache hit)."
   [rt inst meter-policy]
   (let [base (or (get-in rt [:config :public-blob-cids])
                  (:public-blob-cids meter-policy))
-        from-cfg (core-infra/resolve-public-config-asset-cids
-                  inst
-                  #(read-local-config-blob-utf8 rt inst %))]
-    (if (seq from-cfg)
-      (into (set (or base #{})) from-cfg)
+        shell-atom (:shell-atom rt)
+        prev-cache (when shell-atom (:config-manifest-cids-cache @shell-atom))
+        {:keys [cids cache]} (core-infra/resolve-public-config-asset-cids-cached
+                              inst
+                              prev-cache
+                              #(read-local-config-blob-utf8 rt inst %))]
+    (when (and shell-atom (not= cache prev-cache))
+      (swap! shell-atom assoc :config-manifest-cids-cache cache))
+    (if (seq cids)
+      (into (set (or base #{})) cids)
       base)))
 
 (defn- check-artifact-read-acl!

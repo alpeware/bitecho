@@ -672,7 +672,38 @@
                             :pointer/path "config/devnet/canary.edn"
                             :pointer/target sample-genesis-cid}}}]
       (is (= #{} (core-infra/resolve-public-config-asset-cids inst (constantly "{:broken"))))
-      (is (= #{} (core-infra/resolve-public-config-asset-cids inst (constantly nil)))))))
+      (is (= #{} (core-infra/resolve-public-config-asset-cids inst (constantly nil)))))
+    ;; Wave 2.5 Patch 3 (Axiom+Prism M1/L1): immutable manifest-CID cache avoids repeat IO/parse,
+    ;; and authoritative [:data :pointers] never resurrects revoked manifests from stale :pointers
+    (let [reads (atom 0)
+          ln-cid "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          stale-cid "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          man-cid "1111111111111111111111111111111111111111111111111111111111111111"
+          stale-man-cid "2222222222222222222222222222222222222222222222222222222222222222"
+          inst {:subnet-id "bitecho.org/infra"
+                :data {:pointers {["bitecho.org/infra" "config/devnet/canary.edn"]
+                                  {:pointer/subnet "bitecho.org/infra"
+                                   :pointer/path "config/devnet/canary.edn"
+                                   :pointer/target man-cid}}}
+                :pointers {["bitecho.org/infra" "config/devnet/canary.edn"]
+                           {:pointer/subnet "bitecho.org/infra"
+                            :pointer/path "config/devnet/canary.edn"
+                            :pointer/target stale-man-cid}
+                           ["bitecho.org/infra" "config/devnet/revoked.edn"]
+                           {:pointer/subnet "bitecho.org/infra"
+                            :pointer/path "config/devnet/revoked.edn"
+                            :pointer/target stale-man-cid}}}
+          blobs {man-cid (pr-str {:light-node-cid ln-cid})
+                 stale-man-cid (pr-str {:light-node-cid stale-cid})}
+          reader (fn [cid] (swap! reads inc) (get blobs cid))
+          r1 (core-infra/resolve-public-config-asset-cids-cached inst {} reader)
+          r2 (core-infra/resolve-public-config-asset-cids-cached inst (:cache r1) reader)
+          r3 (core-infra/resolve-public-config-asset-cids-cached inst (:cache r2) reader)]
+      (is (= #{ln-cid} (:cids r1)))
+      (is (= #{ln-cid} (:cids r2)))
+      (is (= #{ln-cid} (:cids r3)))
+      (is (not (contains? (:cids r1) stale-cid)) "stale :pointers must never resurrect revoked manifest")
+      (is (= 1 @reads) "immutable manifest CID must be read/parsed exactly once across repeated calls"))))
 
 #?(:clj
    (deftest sc1-wave2-static-atom-purity-ci-gate-test

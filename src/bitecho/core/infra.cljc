@@ -2019,9 +2019,14 @@
 (defn public-config-pointer-targets
   "Pure helper (`lumen-0198`) returning the set of normalized manifest CIDs targeted by
    hosted pointers in `inst` whose `(subnet, path)` is a public `config/*` artifact
-   (satisfying `public-web-artifact-path?` with clean path starting with `\"config/\"`)."
+   (satisfying `public-web-artifact-path?` with clean path starting with `\"config/\"`).
+   Uses authoritative `[:data :pointers]` when present (falling back to `:pointers` only
+   when `[:data :pointers]` is absent) so stale entries can never resurrect revoked manifests.
+   Steward-only write ACL on `bitecho.org/infra @ config/*` is enforced upstream."
   [inst]
-  (let [raw-ptrs (merge (get-in inst [:data :pointers] {}) (:pointers inst {}))]
+  (let [raw-ptrs (if (contains? (:data inst) :pointers)
+                   (get-in inst [:data :pointers] {})
+                   (:pointers inst {}))]
     (into #{}
           (keep (fn [[k ptr]]
                   (let [subnet (or (:pointer/subnet ptr)
@@ -2038,24 +2043,46 @@
                       target))))
           raw-ptrs)))
 
+(def ^:private max-config-manifest-cache-entries 64)
+
+(defn resolve-public-config-asset-cids-cached
+  "Pure cached resolver (`lumen-0198` + Axiom/Prism M1) returning `{:cids #{...} :cache cache'}`.
+   Because manifest CIDs are content-addressed and immutable, cache hits skip
+   `read-blob-utf8-fn` and EDN parsing completely (zero disk IO on repeated blob GETs).
+   Bounded to `max-config-manifest-cache-entries` (64) entries."
+  [inst cache-map read-blob-utf8-fn]
+  (let [init-cache (if (map? cache-map) cache-map {})
+        targets (public-config-pointer-targets inst)]
+    (if-not (fn? read-blob-utf8-fn)
+      {:cids #{} :cache init-cache}
+      (reduce
+       (fn [{:keys [cids cache]} manifest-cid]
+         (if (contains? cache manifest-cid)
+           {:cids (into cids (get cache manifest-cid))
+            :cache cache}
+           (let [parsed-cids
+                 (try
+                   (let [raw (read-blob-utf8-fn manifest-cid)]
+                     (when (and (string? raw) (not (str/blank? raw)))
+                       (extract-config-pointer-public-cids (edn/read-string raw))))
+                   (catch #?(:clj Exception :cljs :default) _
+                     nil))]
+             (if (some? parsed-cids)
+               (let [base-cache (if (>= (count cache) max-config-manifest-cache-entries)
+                                  (dissoc cache (first (keys cache)))
+                                  cache)]
+                 {:cids (into cids parsed-cids)
+                  :cache (assoc base-cache manifest-cid parsed-cids)})
+               {:cids cids :cache cache}))))
+       {:cids #{} :cache init-cache}
+       targets))))
+
 (defn resolve-public-config-asset-cids
   "Pure helper (`lumen-0198`) resolving all deploy bundle CIDs referenced by public
    `config/*` pointers in `inst` using `read-blob-utf8-fn` (`(fn [cid] -> utf8-str-or-nil)`).
    Fails closed (returns empty/partial set, never throws) on missing or malformed EDN."
   [inst read-blob-utf8-fn]
-  (if-not (fn? read-blob-utf8-fn)
-    #{}
-    (reduce
-     (fn [acc manifest-cid]
-       (try
-         (let [raw (read-blob-utf8-fn manifest-cid)]
-           (if (and (string? raw) (not (str/blank? raw)))
-             (into acc (extract-config-pointer-public-cids (edn/read-string raw)))
-             acc))
-         (catch #?(:clj Exception :cljs :default) _
-           acc)))
-     #{}
-     (public-config-pointer-targets inst))))
+  (:cids (resolve-public-config-asset-cids-cached inst {} read-blob-utf8-fn)))
 
 (defn keybox-bundle-artifact-path?
   "Pure predicate returning true iff `artifact-path` is a canonical BIP B §6 epoch keybox
