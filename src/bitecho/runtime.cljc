@@ -62,10 +62,17 @@
                        folded)]
     [st' shell-fx]))
 
+(defn- safe-long-int?
+  "Returns true iff `x` is an integer within signed 64-bit `long` range (guards against BigInt overflow)."
+  [x]
+  (boolean (and (integer? x)
+                (>= x -9223372036854775808)
+                (<= x 9223372036854775807))))
+
 (defn request-durable-vote
   "SC-4 Persist-Before-Vote Durable Barrier:
-   - Rejects non-integer `:epoch`, nil/non-map `:vote-envelope`, or mismatched
-     `(:epoch event)` vs `(:epoch :vote-envelope)` fail-closed (`M2`).
+   - Rejects non-integer or out-of-range `:epoch`, nil/non-map `:vote-envelope`, or
+     mismatched `(:epoch event)` vs `(:epoch :vote-envelope)` fail-closed (`M2`/`L2`).
    - Rejects any `:epoch` already recorded in `[:durable :voted-epochs]` fail-closed
      with `:double-vote-prevented` (equivocation safety across crash/restart).
    - Enforces `strip-ephemeral-for-disk` (`SC-4a` / `M1`) before constructing
@@ -77,7 +84,7 @@
         env-ep (when (map? env) (:epoch env))
         voted (set (or (get-in rt-state [:durable :voted-epochs]) #{}))]
     (cond
-      (not (integer? ep))
+      (not (safe-long-int? ep))
       (normalize-diag-fx rt-state [{:fx/type :fx/diagnose
                                     :code :invalid-vote-epoch
                                     :epoch ep}])
@@ -87,7 +94,7 @@
                                     :code :invalid-vote-envelope
                                     :epoch (long ep)}])
 
-      (or (not (integer? env-ep)) (not= (long ep) (long env-ep)))
+      (or (not (safe-long-int? env-ep)) (not= (long ep) (long env-ep)))
       (normalize-diag-fx rt-state [{:fx/type :fx/diagnose
                                     :code :vote-epoch-mismatch
                                     :epoch (long ep)

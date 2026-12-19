@@ -11,6 +11,7 @@
             [bitecho.schema :as schema]
             [bitecho.shell :as shell]
             #?(:clj [bitecho.shell.jvm :as jvm-shell])
+            #?(:cljs [bitecho.shell.node :as node-shell])
             [bitecho.shell.sim :as sim]
             [bitecho.streamlet.core :as streamlet]
             [clojure.test :refer [deftest is testing]]
@@ -236,14 +237,55 @@
        #(swap! enq into %))
       (is (nil? (sim/last-persisted-bytes sh)))
       (is (= :persist/failed (:op (first @enq))))
-      (is (= :persist-encode-failed (:error (first @enq)))))))
+      (is (= :persist-encode-failed (:error (first @enq))))))
+
+  #?(:clj
+     (testing "Axiom+Lumen L2: oversized BigInt epoch fails closed with :invalid-vote-epoch instead of throwing"
+       (let [st0 (runtime/init-runtime-state {:epoch 0 :voted-epochs #{}})
+             [st-big fx-big] (runtime/request-durable-vote
+                              st0
+                              {:op :vote/propose
+                               :epoch 99999999999999999999N
+                               :vote-envelope {:type :streamlet/vote :epoch 99999999999999999999N}})]
+         (is (not-any? #(= :fx/persist (:fx/type %)) fx-big))
+         (is (= 1 (get-in st-big [:diagnostics :causes :invalid-vote-epoch])))))))
 
 #?(:clj
    (deftest jvm-shell-atomic-fsync-sc4-and-atom-budget-test
-     (testing "BIP-048 Wave 2 JvmShell: real atomic FileChannel.force + ATOMIC_MOVE state.fressian persistence, SC-4 persist-before-vote, crash/restart double-vote refusal, and secret rejection"
+     (testing "BIP-048 Wave 2 JvmShell: real atomic FileChannel.force + ATOMIC_MOVE + parent-dir fsync, fail-closed on nil :state-file (M1), secret rejection & IO failure (L3), and crash/restart double-vote refusal"
+       ;; M1: nil :state-file MUST fail closed with :missing-state-file (never silent :persist/saved)
+       (let [nil-sh (jvm-shell/create-jvm-shell {})
+             nil-enq (atom [])]
+         (shell/exec-effects!
+          nil-sh
+          [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
+          #(swap! nil-enq into %))
+         (is (= :persist/failed (:op (first @nil-enq))))
+         (is (= :missing-state-file (:error (first @nil-enq))))
+         (is (nil? (jvm-shell/load-durable-state nil))))
        (let [tmp-dir (.toFile (java.nio.file.Files/createTempDirectory "bitecho-jvmshell-test" (make-array java.nio.file.attribute.FileAttribute 0)))
-             state-file (java.io.File. tmp-dir "state.fressian")]
+             state-file (java.io.File. tmp-dir "state.fressian")
+             secret-file (java.io.File. tmp-dir "secret-state.fressian")]
          (try
+           ;; L3: forbidden secret key fails closed without creating disk file
+           (let [sec-sh (jvm-shell/create-jvm-shell {:state-file (.getAbsolutePath secret-file)})
+                 sec-enq (atom [])]
+             (shell/exec-effects!
+              sec-sh
+              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :privkey "SECRET"}}]
+              #(swap! sec-enq into %))
+             (is (= :persist/failed (:op (first @sec-enq))))
+             (is (= :secret-persist-rejected (:error (first @sec-enq))))
+             (is (not (.exists secret-file))))
+           ;; L3: unwritable target directory fails closed with :persist-io-failed
+           (let [bad-sh (jvm-shell/create-jvm-shell {:state-file (.getAbsolutePath tmp-dir)})
+                 bad-enq (atom [])]
+             (shell/exec-effects!
+              bad-sh
+              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1}}]
+              #(swap! bad-enq into %))
+             (is (= :persist/failed (:op (first @bad-enq))))
+             (is (= :persist-io-failed (:error (first @bad-enq)))))
            (let [jsh (jvm-shell/create-jvm-shell {:state-file (.getAbsolutePath state-file)})
                  rt (runtime/create-runtime {:epoch 500 :voted-epochs #{499}} jsh)]
              (runtime/enqueue-events!
@@ -275,20 +317,89 @@
                (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented])))))
            (finally
              (.delete state-file)
+             (.delete secret-file)
              (.delete tmp-dir)))))))
+
+#?(:cljs
+   (deftest node-shell-atomic-fsync-sc4-and-fail-closed-test
+     (testing "BIP-048 Wave 2 NodeShell: atomic fsync + rename state.fressian on Node.js, nil :state-file fail-closed, secret rejection, and crash/restart double-vote refusal"
+       (let [fs (js/require "node:fs")
+             os (js/require "node:os")
+             path (js/require "node:path")
+             tmp-dir (.mkdtempSync fs (.join path (.tmpdir os) "bitecho-nodeshell-test-"))
+             state-file (.join path tmp-dir "state.fressian")
+             secret-file (.join path tmp-dir "secret.fressian")]
+         (try
+           ;; Nil :state-file fails closed
+           (let [nil-sh (node-shell/create-node-shell {})
+                 nil-enq (atom [])]
+             (shell/exec-effects!
+              nil-sh
+              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
+              #(swap! nil-enq into %))
+             (is (= :persist/failed (:op (first @nil-enq))))
+             (is (= :missing-state-file (:error (first @nil-enq))))
+             (is (nil? (node-shell/load-durable-state nil))))
+           ;; Secret key rejected fail-closed without writing file
+           (let [sec-sh (node-shell/create-node-shell {:state-file secret-file})
+                 sec-enq (atom [])]
+             (shell/exec-effects!
+              sec-sh
+              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :privkey "SECRET"}}]
+              #(swap! sec-enq into %))
+             (is (= :persist/failed (:op (first @sec-enq))))
+             (is (= :secret-persist-rejected (:error (first @sec-enq))))
+             (is (not (.existsSync fs secret-file))))
+           ;; Real SC-4 persist-before-vote + crash/restart double-vote refusal
+           (let [nsh (node-shell/create-node-shell {:state-file state-file})
+                 rt (runtime/create-runtime {:epoch 600 :voted-epochs #{599}} nsh)]
+             (runtime/enqueue-events!
+              rt
+              [{:op :vote/propose
+                :ingress :shell
+                :genesis-cid sample-genesis-cid
+                :epoch 601
+                :block-hash "blk-601"
+                :stream-id "bft-mesh"
+                :vote-envelope {:type :streamlet/vote :epoch 601 :block-hash "blk-601"}}])
+             (is (.existsSync fs state-file) "state.fressian must exist on disk")
+             (is (= 1 (count (node-shell/sent-stream-frames nsh))))
+             (let [disk-map (node-shell/load-durable-state state-file)
+                   rt2 (runtime/create-runtime disk-map nsh)]
+               (is (= #{599 601} (set (:voted-epochs disk-map))))
+               (is (empty? (schema/find-forbidden-persist-keys disk-map)))
+               (runtime/enqueue-events!
+                rt2
+                [{:op :vote/propose
+                  :ingress :shell
+                  :genesis-cid sample-genesis-cid
+                  :epoch 601
+                  :block-hash "blk-601-equiv"
+                  :stream-id "bft-mesh"
+                  :vote-envelope {:type :streamlet/vote :epoch 601 :block-hash "blk-601-equiv"}}])
+               (is (= 1 (count (node-shell/sent-stream-frames nsh))) "Rebooted NodeShell runtime must never double-vote")
+               (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented])))))
+           (finally
+             (.rmSync fs tmp-dir #js {:recursive true :force true})))))))
 
 #?(:clj
    (deftest sc1-wave2-static-atom-purity-ci-gate-test
-     (testing "SC-1 CI gate: shell.cljc has 0 atoms; runtime.cljc, shell/sim.cljc, and shell/jvm.clj each have <= 1 root atom and 0 wall-clock/unseeded-rand calls"
+     (testing "SC-1 CI gate: shell.cljc has 0 atoms; runtime.cljc, shell/sim.cljc, shell/jvm.clj, and shell/node.cljs each have <= 1 root atom and 0 wall-clock/unseeded-rand calls"
        (let [shell-src (slurp "src/bitecho/shell.cljc")
              rt-src (slurp "src/bitecho/runtime.cljc")
              sim-src (slurp "src/bitecho/shell/sim.cljc")
-             jvm-src (slurp "src/bitecho/shell/jvm.clj")]
+             jvm-src (slurp "src/bitecho/shell/jvm.clj")
+             node-src (slurp "src/bitecho/shell/node.cljs")]
          (is (= 0 (count (re-seq #"\(\s*atom\b" shell-src))) "shell.cljc must have 0 atoms")
          (is (<= (count (re-seq #"\(\s*atom\b" rt-src)) 1) "runtime.cljc must have <= 1 root atom")
          (is (<= (count (re-seq #"\(\s*atom\b" sim-src)) 1) "shell/sim.cljc must have <= 1 root atom")
          (is (<= (count (re-seq #"\(\s*atom\b" jvm-src)) 1) "shell/jvm.clj must have <= 1 root atom")
-         (doseq [[label src] [["shell.cljc" shell-src] ["runtime.cljc" rt-src] ["shell/sim.cljc" sim-src] ["shell/jvm.clj" jvm-src]]]
+         (is (<= (count (re-seq #"\(\s*atom\b" node-src)) 1) "shell/node.cljs must have <= 1 root atom")
+         (doseq [[label src] [["shell.cljc" shell-src]
+                              ["runtime.cljc" rt-src]
+                              ["shell/sim.cljc" sim-src]
+                              ["shell/jvm.clj" jvm-src]
+                              ["shell/node.cljs" node-src]]]
            (is (not (re-find #"System/currentTimeMillis|js/Date\.now|\.now\s+js/Date" src))
                (str label " must have 0 wall-clock calls"))
            (is (not (re-find #"\(\s*rand\b|\(\s*rand-int\b|\(\s*rand-nth\b" src))

@@ -3,46 +3,74 @@
    canonical `:fx/*` effect families (`SC-1`, `SC-4`, `SC-4a`).
    - `<= 1` root atom per `JvmShell` instance.
    - Zero wall-clock calls, zero unseeded randomness.
-   - Durable `:fx/persist` enforces `runtime/sanitize-persist-durable`, writes
-     canonical Fressian bytes to `<state-file>.tmp` via `FileChannel.force(true)`,
-     and atomically renames via `Files/move` (`ATOMIC_MOVE`, `REPLACE_EXISTING`)."
+   - Durable `:fx/persist` fails closed on missing `:state-file` (`M1`), enforces
+     `runtime/sanitize-persist-durable`, writes canonical Fressian bytes to a unique
+     sibling temp file (`L1`) with `FileChannel.force(true)`, atomically renames via
+     `Files/move` (`ATOMIC_MOVE`, `REPLACE_EXISTING`), and fsyncs the parent
+     directory (`M2`) before delivering `:persist/saved`."
   (:require [bitecho.fressian :as fressian]
             [bitecho.runtime :as runtime]
             [bitecho.shell :as shell]
-            [clojure.java.io :as io])
+            [clojure.java.io :as io]
+            [clojure.string :as str])
   (:import [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
-           [java.nio.file Files Paths StandardCopyOption StandardOpenOption]))
+           [java.nio.file Files Paths StandardCopyOption StandardOpenOption]
+           [java.nio.file.attribute FileAttribute]))
+
+(defn- fsync-parent-dir!
+  "Fsyncs `parent-path` after `ATOMIC_MOVE` so rename durability survives power loss (`M2`)."
+  [^java.nio.file.Path parent-path]
+  (when parent-path
+    (try
+      (with-open [dir-ch (FileChannel/open parent-path
+                                           (into-array StandardOpenOption [StandardOpenOption/READ]))]
+        (.force dir-ch true))
+      (catch Throwable _
+        nil))))
 
 (defn- write-atomic-fsync!
-  "Writes `byte-arr` to `target-path` via sibling `.tmp` + `FileChannel.force(true)` + `ATOMIC_MOVE`."
+  "Writes `byte-arr` to `target-path` via unique sibling temp file (`L1`) +
+   `FileChannel.force(true)` + `ATOMIC_MOVE` + parent-dir fsync (`M2`)."
   [^String target-path ^bytes byte-arr]
-  (let [target-file (io/file target-path)
-        parent (.getParentFile target-file)
-        _ (when parent (.mkdirs parent))
-        tmp-path (Paths/get (str target-path ".tmp") (make-array String 0))
-        dst-path (Paths/get target-path (make-array String 0))
+  (let [dst-path (.toAbsolutePath (Paths/get target-path (make-array String 0)))
+        parent-path (.getParent dst-path)
+        _ (when parent-path (Files/createDirectories parent-path (make-array FileAttribute 0)))
+        tmp-path (Files/createTempFile parent-path
+                                       (str (.getFileName dst-path) ".")
+                                       ".tmp"
+                                       (make-array FileAttribute 0))
         open-opts (into-array StandardOpenOption
-                              [StandardOpenOption/CREATE
-                               StandardOpenOption/WRITE
+                              [StandardOpenOption/WRITE
                                StandardOpenOption/TRUNCATE_EXISTING])]
-    (with-open [ch (FileChannel/open tmp-path open-opts)]
-      (let [buf (ByteBuffer/wrap byte-arr)]
-        (while (.hasRemaining buf)
-          (.write ch buf))
-        (.force ch true)))
-    (Files/move tmp-path
-                dst-path
-                (into-array StandardCopyOption
-                            [StandardCopyOption/ATOMIC_MOVE
-                             StandardCopyOption/REPLACE_EXISTING]))))
+    (try
+      (with-open [ch (FileChannel/open tmp-path open-opts)]
+        (let [buf (ByteBuffer/wrap byte-arr)]
+          (while (.hasRemaining buf)
+            (.write ch buf))
+          (.force ch true)))
+      (Files/move tmp-path
+                  dst-path
+                  (into-array StandardCopyOption
+                              [StandardCopyOption/ATOMIC_MOVE
+                               StandardCopyOption/REPLACE_EXISTING]))
+      (fsync-parent-dir! parent-path)
+      (catch Throwable t
+        (try (Files/deleteIfExists tmp-path) (catch Throwable _ nil))
+        (throw t)))))
 
 (defn load-durable-state
-  "Loads and decodes a canonical Fressian `state.fressian` file from disk, or nil if absent."
-  [^String state-file]
-  (let [f (io/file state-file)]
-    (when (.exists f)
-      (fressian/decode-canonical (Files/readAllBytes (.toPath f))))))
+  "Loads, decodes, and sanitizes a canonical Fressian `state.fressian` file from disk.
+   Returns nil when `state-file` is nil/blank or absent, or throws if forbidden secret keys are present."
+  [state-file]
+  (when (and (string? state-file) (not (str/blank? state-file)))
+    (let [f (io/file state-file)]
+      (when (.exists f)
+        (let [decoded (fressian/decode-canonical (Files/readAllBytes (.toPath f)))
+              san (runtime/sanitize-persist-durable decoded)]
+          (if (:ok? san)
+            (:durable san)
+            (throw (ex-info "Forbidden keys found in durable state on disk" san))))))))
 
 (defn- execute-jvm-effect!
   [jvm-atom fx enqueue-events!]
@@ -63,16 +91,28 @@
 
     :fx/persist
     (let [state-file (:state-file @jvm-atom)
+          allow-mem? (boolean (:allow-memory-only? @jvm-atom))
+          has-path? (and (string? state-file) (not (str/blank? state-file)))
           san (runtime/sanitize-persist-durable (:durable fx))]
-      (if-not (:ok? san)
+      (cond
+        (not (:ok? san))
         (enqueue-events! [{:op :persist/failed
                            :ingress :shell
                            :generation (:gen fx)
                            :seq (:seq fx)
                            :error (:code san)}])
+
+        (and (not has-path?) (not allow-mem?))
+        (enqueue-events! [{:op :persist/failed
+                           :ingress :shell
+                           :generation (:gen fx)
+                           :seq (:seq fx)
+                           :error :missing-state-file}])
+
+        :else
         (try
           (let [^bytes encoded (fressian/encode-canonical (:durable san))]
-            (when state-file
+            (when has-path?
               (write-atomic-fsync! state-file encoded))
             (swap! jvm-atom assoc :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (alength encoded)})
             (enqueue-events! [{:op :persist/saved
@@ -100,7 +140,7 @@
 
     nil))
 
-(defrecord ^{:doc "JVM `IShell` implementation with atomic `FileChannel.force` + `ATOMIC_MOVE` persistence."}
+(defrecord ^{:doc "JVM `IShell` implementation with atomic `FileChannel.force` + `ATOMIC_MOVE` + parent-dir fsync persistence."}
  JvmShell [state-atom]
   shell/IShell
   (exec-effects! [_ effects enqueue-events!]
@@ -110,7 +150,8 @@
 (defn create-jvm-shell
   "Creates a `JvmShell` instance with a single root atom (`SC-1`).
    Options:
-   - `:state-file` — path to atomic `state.fressian` file on disk
+   - `:state-file` — path to atomic `state.fressian` file on disk (required for `:fx/persist` unless `:allow-memory-only? true`)
+   - `:allow-memory-only?` — explicit opt-in for in-memory test runs without `:state-file`
    - `:on-stream-send` — optional `(fn [fx])` hook for live transport integration
    - `:on-telemetry` — optional `(fn [fx])` hook for telemetry sink integration"
   ([]
@@ -118,6 +159,7 @@
   ([opts]
    (->JvmShell
     (atom {:state-file (:state-file opts)
+           :allow-memory-only? (boolean (:allow-memory-only? opts))
            :on-stream-send (:on-stream-send opts)
            :on-telemetry (:on-telemetry opts)
            :last-persist-meta nil
