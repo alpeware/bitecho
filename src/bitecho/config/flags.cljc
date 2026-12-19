@@ -183,6 +183,24 @@
     :type :boolean
     :default false
     :shells #{:node-light :jvm-light :full-node}
+    :security-relevant? true}
+   {:flag "--tree-cid"
+    :config-key :tree-cid
+    :type :string
+    :default nil
+    :shells #{:node-light :jvm-light}
+    :security-relevant? false}
+   {:flag "--out-dir"
+    :config-key :out-dir
+    :type :string
+    :default nil
+    :shells #{:node-light :jvm-light}
+    :security-relevant? false}
+   {:flag "--max-checkout-bytes"
+    :config-key :max-checkout-bytes
+    :type :long
+    :default 67108864
+    :shells #{:node-light :jvm-light}
     :security-relevant? true}])
 
 (def security-relevant-flags

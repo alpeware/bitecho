@@ -558,7 +558,9 @@
             ;; lumen-0173: Browser Storage-RPC Spend-DAC voucher persistence
             "spend-dacs" "faucet-spend-dacs" "vault-spend-dacs"
             "allowed-ops" "expiry-epoch" "cap" "holder" "issuer" "revoked?"
-            "storage-voucher-auto-provision-skipped"}
+            "storage-voucher-auto-provision-skipped"
+            ;; BIP-052 Wave 2 (Lumen L1): Stage-2 gate receipt fields persisted unstripped
+            "simulation?" "signers" "signatures" "config-cid" "rollback-target-cid"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)

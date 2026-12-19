@@ -1359,6 +1359,9 @@
   (let [cur-gen (long (or (:generation s) 1))
         ev-gen (:generation ev)]
     (cond
+      (and (some? ev-gen) (not (integer? ev-gen)))
+      (gate-refuse s :invalid-generation {:event-generation ev-gen :current-generation cur-gen})
+
       (and (some? ev-gen) (< (long ev-gen) cur-gen))
       (gate-refuse s :stale-generation-ignored
                    {:event-generation (long ev-gen) :current-generation cur-gen})
@@ -1408,80 +1411,94 @@
         :gate/apply-config-update
         (if (not= :synced (:phase s))
           (gate-refuse s :gate-config-unsynced
-                       {:path (:pointer-path ev) :seq (long (or (get-in ev [:config :config-seq]) 0))})
+                       {:path (:pointer-path ev) :seq (if (integer? (get-in ev [:config :config-seq]))
+                                                        (long (get-in ev [:config :config-seq]))
+                                                        0)})
           (let [active-cfg (:active-config s)
                 next-cfg (:config ev)
+                raw-next-seq (when (map? next-cfg) (:config-seq next-cfg))
                 rcpt (:receipt ev)
                 ptr-path (or (:pointer-path ev) "vcs/gate/config")
-                repo (or (:repo ev) "bitecho")
-                next-seq (long (or (:config-seq next-cfg) 0))
-                cur-seq (long (or (:config-seq active-cfg) 0))
-                next-cid (when (map? next-cfg) (vcs-gate-config-cid next-cfg))
-                next-active (dedup-spki-pubkeys (:active-signers next-cfg))
-                next-w4 (dedup-spki-pubkeys (:w4-ms-signers next-cfg))
-                next-rev (set (dedup-spki-pubkeys (:revoked-signers next-cfg)))
-                cur-rev (:revoked-signers s)
-                twins (:advisory-twin-pubkeys s)
-                rid (:receipt-id rcpt)]
-            (cond
-              (<= next-seq cur-seq)
-              (gate-refuse s :stale-pointer-seq {:path ptr-path :seq next-seq :current-seq cur-seq})
+                repo (or (:repo ev) "bitecho")]
+            (if-not (and (map? next-cfg)
+                         (= (:schema next-cfg) vcs-gate-config-schema)
+                         (integer? raw-next-seq))
+              (gate-refuse s :invalid-gate-config {:path ptr-path :reason :invalid-config-seq-or-schema})
+              (let [next-seq (long raw-next-seq)
+                    cur-seq (long (or (:config-seq active-cfg) 0))
+                    next-cid (vcs-gate-config-cid next-cfg)
+                    next-active (dedup-spki-pubkeys (:active-signers next-cfg))
+                    next-w4 (dedup-spki-pubkeys (:w4-ms-signers next-cfg))
+                    next-rev (set (dedup-spki-pubkeys (:revoked-signers next-cfg)))
+                    cur-rev (:revoked-signers s)
+                    twins (:advisory-twin-pubkeys s)
+                    rid (:receipt-id rcpt)]
+                (cond
+                  (<= next-seq cur-seq)
+                  (gate-refuse s :stale-pointer-seq {:path ptr-path :seq next-seq :current-seq cur-seq})
 
-              (or (not (map? rcpt)) (not= false (:simulation? rcpt)))
-              (gate-refuse s :invalid-or-simulated-consent-receipt {:path ptr-path :seq next-seq})
+                  (or (not (map? rcpt)) (not= false (:simulation? rcpt)))
+                  (gate-refuse s :invalid-or-simulated-consent-receipt {:path ptr-path :seq next-seq})
 
-              (or (not (string? rid)) (str/blank? rid) (contains? (:consumed-receipts s) rid))
-              (gate-refuse s :receipt-consumed {:path ptr-path :receipt-id rid})
+                  (or (not (string? rid)) (str/blank? rid) (contains? (:consumed-receipts s) rid))
+                  (gate-refuse s :receipt-consumed {:path ptr-path :receipt-id rid})
 
-              (not= (str/lower-case (str/trim (str (:config-cid rcpt)))) (:config-cid active-cfg))
-              (gate-refuse s :stage2-binding-mismatch {:path ptr-path :expected (:config-cid active-cfg)})
+                  (not= (str/lower-case (str/trim (str (:config-cid rcpt)))) (:config-cid active-cfg))
+                  (gate-refuse s :stage2-binding-mismatch {:path ptr-path :expected (:config-cid active-cfg)})
 
-              (not= (str/lower-case (str/trim (str (:target-cid rcpt)))) next-cid)
-              (gate-refuse s :stage2-target-cid-mismatch {:path ptr-path :expected next-cid})
+                  (not= (str/lower-case (str/trim (str (:target-cid rcpt)))) next-cid)
+                  (gate-refuse s :stage2-target-cid-mismatch {:path ptr-path :expected next-cid})
 
-              (or (< (count next-active) 3) (< (count next-w4) 3))
-              (gate-refuse s :invalid-gate-config {:path ptr-path :reason :insufficient-signers})
+                  (or (< (count next-active) 3) (< (count next-w4) 3))
+                  (gate-refuse s :invalid-gate-config {:path ptr-path :reason :insufficient-signers})
 
-              (or (not (every? next-rev cur-rev))
-                  (some next-rev next-active)
-                  (some next-rev next-w4)
-                  (some twins next-active)
-                  (some twins next-w4))
-              (gate-refuse s :revoked-signer-reactivation-rejected {:path ptr-path :seq next-seq})
+                  (or (not (every? next-rev cur-rev))
+                      (some next-rev next-active)
+                      (some next-rev next-w4)
+                      (some twins next-active)
+                      (some twins next-w4))
+                  (gate-refuse s :revoked-signer-reactivation-rejected {:path ptr-path :seq next-seq})
 
-              (< (count (verify-distinct-crypto-signers
-                         (:signatures rcpt)
-                         (vcs-gate-signing-payload {:repo repo :pointer-path ptr-path :seq next-seq
-                                                    :target-cid next-cid :config-cid (:config-cid active-cfg)
-                                                    :receipt-id rid})
-                         (:active-signers active-cfg)
-                         cur-rev
-                         twins))
-                 3)
-              (gate-refuse s :insufficient-stage2-quorum {:path ptr-path :seq next-seq})
+                  (< (count (verify-distinct-crypto-signers
+                             (:signatures rcpt)
+                             (vcs-gate-signing-payload {:repo repo :pointer-path ptr-path :seq next-seq
+                                                        :target-cid next-cid :config-cid (:config-cid active-cfg)
+                                                        :receipt-id rid})
+                             (:active-signers active-cfg)
+                             cur-rev
+                             twins))
+                     3)
+                  (gate-refuse s :insufficient-stage2-quorum {:path ptr-path :seq next-seq})
 
-              :else
-              (let [norm-cfg (assoc next-cfg
-                                    :config-cid next-cid
-                                    :active-signers next-active
-                                    :w4-ms-signers next-w4
-                                    :revoked-signers (vec (sort next-rev)))
-                    s' (-> s
-                           (assoc :active-config norm-cfg
-                                  :revoked-signers (into cur-rev next-rev)
-                                  :consecutive-unratified-rollbacks 0
-                                  :last-error nil)
-                           (update :consumed-receipts conj rid)
-                           (update :ratified-targets merge-lkg-targets (:lkg-targets next-cfg)))]
-                [s' [{:effect :accept-config-update :config-cid next-cid :seq next-seq}]]))))
+                  :else
+                  (let [norm-cfg (assoc next-cfg
+                                        :config-cid next-cid
+                                        :active-signers next-active
+                                        :w4-ms-signers next-w4
+                                        :revoked-signers (vec (sort next-rev)))
+                        s' (-> s
+                               (assoc :active-config norm-cfg
+                                      :revoked-signers (into cur-rev next-rev)
+                                      :consecutive-unratified-rollbacks 0
+                                      :last-error nil)
+                               (update :consumed-receipts conj rid)
+                               (update :ratified-targets merge-lkg-targets (:lkg-targets next-cfg)))]
+                    [s' [{:effect :accept-config-update :config-cid next-cid :seq next-seq}]]))))))
 
         :gate/advance-pointer
         (let [ptr-path (:pointer-path ev)
-              ptr-seq (long (or (:seq ev) 0))
+              raw-seq (:seq ev)
               target-cid (:target-cid ev)]
-          (if (not= :synced (:phase s))
-            (gate-refuse s :gate-config-unsynced {:path ptr-path :seq ptr-seq})
-            (let [active-cfg (:active-config s)
+          (cond
+            (not= :synced (:phase s))
+            (gate-refuse s :gate-config-unsynced {:path ptr-path :seq (if (integer? raw-seq) (long raw-seq) 0)})
+
+            (not (integer? raw-seq))
+            (gate-refuse s :invalid-pointer-seq {:path ptr-path :seq raw-seq})
+
+            :else
+            (let [ptr-seq (long raw-seq)
+                  active-cfg (:active-config s)
                   cur-seq (long (get-in s [:pointers ptr-path :seq] 0))
                   norm-target (when (valid-cid-64? target-cid) (str/lower-case (str/trim target-cid)))
                   gated? (gated-pointer-path? active-cfg ptr-path)
@@ -1533,11 +1550,18 @@
 
         :gate/rollback-pointer
         (let [ptr-path (:pointer-path ev)
-              ptr-seq (long (or (:seq ev) 0))
+              raw-seq (:seq ev)
               rb-cid (:rollback-target-cid ev)]
-          (if (not= :synced (:phase s))
-            (gate-refuse s :gate-config-unsynced {:path ptr-path :seq ptr-seq})
-            (let [active-cfg (:active-config s)
+          (cond
+            (not= :synced (:phase s))
+            (gate-refuse s :gate-config-unsynced {:path ptr-path :seq (if (integer? raw-seq) (long raw-seq) 0)})
+
+            (not (integer? raw-seq))
+            (gate-refuse s :invalid-pointer-seq {:path ptr-path :seq raw-seq})
+
+            :else
+            (let [ptr-seq (long raw-seq)
+                  active-cfg (:active-config s)
                   cur-seq (long (get-in s [:pointers ptr-path :seq] 0))
                   norm-rb (when (valid-cid-64? rb-cid) (str/lower-case (str/trim rb-cid)))
                   rcpt (:receipt ev)
@@ -1567,6 +1591,10 @@
 
                 (not (contains? (get-in s [:ratified-targets ptr-path] #{}) norm-rb))
                 (gate-refuse s :unratified-rollback-target {:path ptr-path :rollback-target-cid norm-rb})
+
+                (and (map? target-cfg)
+                     (not= (:schema target-cfg) vcs-gate-config-schema))
+                (gate-refuse s :invalid-gate-config {:path ptr-path :reason :invalid-target-config-schema})
 
                 (and (map? target-cfg)
                      (not= (vcs-gate-config-cid target-cfg) norm-rb))
@@ -1607,6 +1635,8 @@
                              (cond-> (map? target-cfg)
                                (assoc :active-config (assoc target-cfg
                                                             :config-cid (vcs-gate-config-cid target-cfg)
+                                                            :active-signers (dedup-spki-pubkeys (:active-signers target-cfg))
+                                                            :w4-ms-signers (dedup-spki-pubkeys (:w4-ms-signers target-cfg))
                                                             :revoked-signers (vec (sort cur-rev)))))
                              (assoc :last-error nil))]
                   [s' [{:effect :accept-rollback-move :path ptr-path :seq ptr-seq :target-cid norm-rb}]])))))

@@ -27,6 +27,7 @@
             [bitecho.bip051-wave1-bridge-fx-htlc-test]
             [bitecho.bip051-wave2-kernel-and-swap-test]
             [bitecho.bip052-wave1-vcs-patch-and-gate-test]
+            [bitecho.bip052-wave2-checkout-and-hardening-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
@@ -304,6 +305,7 @@
                'bitecho.statusz-dashboard-test
                'bitecho.mcp-bridge-test
                'bitecho.bip052-wave1-vcs-patch-and-gate-test
+               'bitecho.bip052-wave2-checkout-and-hardening-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

@@ -281,6 +281,7 @@
    "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"
    "--deploy-channel" "--deploy-grace-until-epoch" "--max-config-seq-floor-jump"
    "--cold-root-recovery-cid" "--lkg-recovery"
+   "--tree-cid" "--out-dir" "--max-checkout-bytes"
    "--node-role" "--retention-max-entries" "--retention-max-bytes" "--rotate-every"
    "--grace-epochs" "--lkg-cid" "--walk-depth-cap" "--owner-pubkey" "--cache-incentive"
    "--chunk-size" "--concurrency" "--resume-dir" "--max-bytes"

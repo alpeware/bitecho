@@ -999,6 +999,8 @@
     "puzzle-source" "solution" "conditions"
     "cid" "mime" "bytes" "target" "authority" "leader-term" "proof"
     "provider" "price-echo" "target-cid" "capability-id" "capability-type"
+    ;; BIP-052 Wave 2 (Lumen L1): Stage-2 gate receipt fields persisted unstripped
+    "simulation?" "signers" "signatures" "config-cid" "rollback-target-cid"
     "replication-rejected"
     "governance" "governance-replication-rejected" "lab-subnets" "subnet-anchors"
     "blob-store" "blobs" "pointers" "bips" "bounties" "circles" "circle-responses"

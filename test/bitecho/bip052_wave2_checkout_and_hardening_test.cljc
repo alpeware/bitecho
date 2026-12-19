@@ -1,0 +1,197 @@
+(ns bitecho.bip052-wave2-checkout-and-hardening-test
+  "Strict-TDD generative & adversarial tests for BIP-052 Wave 2:
+   - Closes Lumen seq 216 Wave 1 flags (L1 browser persistence allowlist, L2 gate-step
+     non-integer defensive guards & schema check, L3 :edn-tree-v1 CRLF/NUL parity)
+   - S-BIP052-R5: Pure `bitecho.vcs.checkout` (`plan-checkout`, `materialize-checkout!`,
+     `plan-export-git`) with Prism L2 byte cap & ENOSPC fail-closed + CLI flag inventory."
+  (:require [bitecho.config.flags :as flags]
+            [bitecho.core.circle :as circle]
+            [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
+            [bitecho.shell.browser :as browser-shell]
+            [bitecho.vcs.checkout :as vcs-checkout]
+            [bitecho.vcs.patch :as vcs-patch]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+;; =============================================================================
+;; Lumen Wave 1 Flag Closures (L1, L2, L3)
+;; =============================================================================
+
+(deftest test-bip052-wave2-lumen-l1-l2-l3-closures
+  (testing "L1: Browser IndexedDB sanitizer preserves all BIP-052 gate receipt fields unstripped"
+    (let [kps (vec (repeatedly 3 crypto/generate-keypair))
+          pks (mapv #(circle/normalize-spki-pubkey (:public-key %)) kps)
+          cid1 (vcs-patch/blob-cid "target-1")
+          cfg-cid (vcs-patch/blob-cid "cfg-1")
+          rb-cid (vcs-patch/blob-cid "lkg-0")
+          rcpt {:simulation? false
+                :signers pks
+                :signatures (into {} (map (fn [pk] [pk "aabb"]) pks))
+                :config-cid cfg-cid
+                :rollback-target-cid rb-cid
+                :target-cid cid1
+                :receipt-id "rcpt-browser-1"}
+          res (circle/verify-gate-receipt-persistence-contract
+               rcpt
+               browser-shell/sanitize-state-for-persistence)]
+      (is (:ok? res) (str "Expected browser sanitizer to preserve receipt keys, got: " (pr-str res)))))
+
+  (testing "L2: gate-step rejects non-integer :generation, :seq, :config-seq fail-closed without throwing"
+    (let [kps (vec (repeatedly 4 crypto/generate-keypair))
+          pks (mapv #(circle/normalize-spki-pubkey (:public-key %)) kps)
+          cfg-base {:schema circle/vcs-gate-config-schema
+                    :config-seq 1
+                    :active-signers pks
+                    :w4-ms-signers (subvec pks 0 3)
+                    :revoked-signers []
+                    :gated-paths ["vcs/bitecho/heads/main"]
+                    :lkg-targets {}}
+          cfg (assoc cfg-base :config-cid (circle/vcs-gate-config-cid cfg-base))
+          s0 (circle/init-gate-state {:genesis-gate-config-cid (:config-cid cfg)})
+          [s1 _] (circle/gate-step s0 {:type :gate/sync-genesis-config :generation 1 :config cfg})
+          [s-bad-gen fx-gen] (circle/gate-step s1 {:type :gate/advance-pointer :generation "bad" :pointer-path "a" :seq 1})
+          [s-bad-seq fx-seq] (circle/gate-step s1 {:type :gate/advance-pointer :generation 1 :pointer-path "a" :seq "bad" :target-cid (vcs-patch/blob-cid "x")})
+          [s-bad-cseq fx-cseq] (circle/gate-step s1 {:type :gate/apply-config-update
+                                                     :generation 1
+                                                     :config (assoc cfg-base :config-seq "bad")})]
+      (is (= :invalid-generation (:code (first fx-gen))))
+      (is (= :invalid-pointer-seq (:code (first fx-seq))))
+      (is (= :invalid-gate-config (:code (first fx-cseq))))
+      (is (= 1 (:dropped s-bad-gen)))
+      (is (= 1 (:dropped s-bad-seq)))
+      (is (= 1 (:dropped s-bad-cseq)))))
+
+  (testing "L3: :edn-tree-v1 rejects CRLF and NUL binary content identically to :unified-diff"
+    (let [b0 (fressian/utf8->bytes "hello\n")
+          c0 (vcs-patch/blob-cid b0)
+          tree {:schema vcs-patch/tree-schema
+                :entries {"a.txt" {:cid c0 :mode "100644"}}}
+          tree (assoc tree :tree-cid (vcs-patch/compute-tree-cid tree))
+          lookup (fn [cid] (when (= cid c0) b0))
+          nul-bytes (fressian/utf8->bytes "abc\u0000def")
+          r-crlf-cre (vcs-patch/apply-patch tree lookup {:format :edn-tree-v1 :ops [{:op :create :path "b.txt" :content "a\r\nb"}]})
+          r-crlf-mod (vcs-patch/apply-patch tree lookup {:format :edn-tree-v1 :ops [{:op :modify :path "a.txt" :content "a\r\nb"}]})
+          r-nul-cre (vcs-patch/apply-patch tree lookup {:format :edn-tree-v1 :ops [{:op :create :path "b.bin" :content nul-bytes}]})
+          r-nul-mod (vcs-patch/apply-patch tree lookup {:format :edn-tree-v1 :ops [{:op :modify :path "a.txt" :content nul-bytes}]})]
+      (is (= :vcs-crlf-not-supported (:error r-crlf-cre)))
+      (is (= :vcs-crlf-not-supported (:error r-crlf-mod)))
+      (is (= :vcs-binary-or-non-utf8-not-supported (:error r-nul-cre)))
+      (is (= :vcs-binary-or-non-utf8-not-supported (:error r-nul-mod))))))
+
+;; =============================================================================
+;; S-BIP052-R5: Pure vcs.checkout Planning, Materialization, ENOSPC & Flag Inventory
+;; =============================================================================
+
+(defn- make-mem-fs
+  [{:keys [free-bytes fail-enospc-on-path]}]
+  (let [log (atom {:dirs [] :files {} :modes {}})]
+    {:log log
+     :fs-ops {:check-free-space! (fn [_dir needed]
+                                   (if (and (some? free-bytes) (< (long free-bytes) (long needed)))
+                                     {:ok? false :error :vcs-enospc :free-bytes free-bytes :needed-bytes needed}
+                                     {:ok? true}))
+              :mkdir! (fn [path mode]
+                        (swap! log update :dirs conj {:path path :mode mode})
+                        {:ok? true})
+              :write-file! (fn [path ba mode]
+                             (if (and fail-enospc-on-path (str/ends-with? path fail-enospc-on-path))
+                               {:ok? false :error :vcs-enospc :path path}
+                               (do
+                                 (swap! log (fn [m]
+                                              (-> m
+                                                  (assoc-in [:files path] ba)
+                                                  (assoc-in [:modes path] mode))))
+                                 {:ok? true})))}}))
+
+(deftest test-s-bip052-r5-vcs-checkout-safety-and-flag-inventory
+  (testing "50-trial generative property: plan-checkout, materialize-checkout! (0700 dir, 100644/100755 modes), and plan-export-git"
+    (let [seg-gen (gen/fmap #(str "p" %) (gen/choose 0 99))
+          path-gen (gen/fmap #(str/join "/" %) (gen/vector seg-gen 1 3))
+          file-gen (gen/tuple path-gen
+                              (gen/fmap #(str "body-" % "\n") (gen/choose 0 9999))
+                              (gen/elements ["100644" "100755"]))
+          res (tc/quick-check
+               50
+               (prop/for-all
+                [items (gen/vector file-gen 1 6)]
+                (let [{:keys [entries blobs]}
+                      (reduce (fn [acc [p text mode]]
+                                (let [ba (fressian/utf8->bytes text)
+                                      cid (vcs-patch/blob-cid ba)]
+                                  (-> acc
+                                      (assoc-in [:entries p] {:cid cid :mode mode})
+                                      (assoc-in [:blobs cid] ba))))
+                              {:entries {} :blobs {}}
+                              items)
+                      tree-base {:schema vcs-patch/tree-schema :entries entries}
+                      tcid (vcs-patch/compute-tree-cid tree-base)
+                      tree (assoc tree-base :tree-cid tcid)
+                      plan (vcs-checkout/plan-checkout tree #(get blobs %) {:expected-tree-cid tcid})
+                      {:keys [log fs-ops]} (make-mem-fs {:free-bytes (* 10 1024 1024)})
+                      mat (vcs-checkout/materialize-checkout! plan "/tmp/sandbox-ws" fs-ops)
+                      git-exp (vcs-checkout/plan-export-git tree #(get blobs %) {:branch "main" :commit-message "wave2" :timestamp-sec 1700000000})
+                      state @log]
+                  (and (:ok? plan)
+                       (= tcid (:tree-cid plan))
+                       (= (count entries) (count (:files plan)))
+                       (:ok? mat)
+                       (= "0700" (:mode (first (:dirs state))))
+                       (every? (fn [[p {:keys [mode]}]]
+                                 (= mode (get-in state [:modes (str "/tmp/sandbox-ws/" p)])))
+                               entries)
+                       (:ok? git-exp)
+                       (str/includes? (:stream git-exp) "commit refs/heads/main\n"))))
+               :seed 20261219)]
+      (is (:pass? res) (str "S-BIP052-R5 generative checkout failed: " (pr-str res)))))
+
+  (testing "Prism L2 byte cap, ENOSPC fail-closed, traversal rejection, and tampered blob CID"
+    (let [ba (fressian/utf8->bytes "hello world\n")
+          cid (vcs-patch/blob-cid ba)
+          tree {:schema vcs-patch/tree-schema
+                :entries {"bin/run.sh" {:cid cid :mode "100755"}}}
+          tree (assoc tree :tree-cid (vcs-patch/compute-tree-cid tree))
+          lookup (fn [c] (when (= c cid) ba))
+          ;; Byte cap exceeded
+          cap-res (vcs-checkout/plan-checkout tree lookup {:max-checkout-bytes 4})
+          ;; Tampered blob CID
+          tamper-res (vcs-checkout/plan-checkout tree (fn [_] (fressian/utf8->bytes "evil\n")))
+          ;; Traversal path in tree rejected
+          bad-tree {:schema vcs-patch/tree-schema
+                    :entries {"../escape.sh" {:cid cid :mode "100644"}}}
+          trav-res (vcs-checkout/plan-checkout bad-tree lookup)
+          ;; ENOSPC on free-space check
+          plan-ok (vcs-checkout/plan-checkout tree lookup)
+          {:keys [fs-ops]} (make-mem-fs {:free-bytes 2})
+          enospc-pre (vcs-checkout/materialize-checkout! plan-ok "/tmp/ws" fs-ops)
+          ;; ENOSPC mid-write
+          {fs-mid :fs-ops} (make-mem-fs {:free-bytes 1000 :fail-enospc-on-path "bin/run.sh"})
+          enospc-mid (vcs-checkout/materialize-checkout! plan-ok "/tmp/ws" fs-mid)]
+      (is (= :vcs-checkout-too-large (:error cap-res)))
+      (is (= :vcs-blob-cid-mismatch (:error tamper-res)))
+      (is (= :vcs-invalid-path (:error trav-res)))
+      (is (= :vcs-enospc (:error enospc-pre)))
+      (is (= :vcs-enospc (:error enospc-mid)))
+      ;; L1: nil/non-integer :max-checkout-bytes fails closed without NPE/ClassCastException
+      (is (= :vcs-invalid-checkout-cap (:error (vcs-checkout/plan-checkout tree lookup {:max-checkout-bytes nil}))))
+      (is (= :vcs-invalid-checkout-cap (:error (vcs-checkout/plan-checkout tree lookup {:max-checkout-bytes "bad"}))))
+      ;; L2: plan-export-git rejects newline header injection and NUL binary blobs
+      (is (= :vcs-invalid-git-ref (:error (vcs-checkout/plan-export-git tree lookup {:branch "main\ndeleteall"}))))
+      (is (= :vcs-invalid-git-header (:error (vcs-checkout/plan-export-git tree lookup {:author-name "bad\nname"}))))
+      (let [bin-ba (fressian/utf8->bytes "abc\u0000def")
+            bin-cid (vcs-patch/blob-cid bin-ba)
+            bin-tree {:schema vcs-patch/tree-schema :entries {"a.bin" {:cid bin-cid :mode "100644"}}}]
+        (is (= :vcs-binary-or-non-utf8-not-supported
+               (:error (vcs-checkout/plan-export-git bin-tree (fn [_] bin-ba))))))))
+
+  (testing "Rule 6 CLI flag inventory parity for --tree-cid, --out-dir, --max-checkout-bytes"
+    (doseq [flag ["--tree-cid" "--out-dir" "--max-checkout-bytes"]]
+      (is (some #(= flag (:flag %)) flags/flag-registry) (str "Missing from flags/flag-registry: " flag))
+      (is (contains? (set cli/known-command-flags) flag) (str "Missing from cli/known-command-flags: " flag))
+      (is (contains? cli/ctl-allowed-flags-set flag) (str "Missing from cli/ctl-allowed-flags-set: " flag))
+      (is (true? (:ok? (schema/validate-cli-flags "ctl" [flag "v"] cli/ctl-allowed-flags-set)))))))

@@ -594,8 +594,17 @@
                   :else
                   (let [ba (if (string? content) (fressian/utf8->bytes content) content)
                         blen (fressian/count-bytes ba)]
-                    (if (> blen (long max-file-bytes))
+                    (cond
+                      (not (valid-utf8-text-bytes? ba))
+                      {:ok? false :error :vcs-binary-or-non-utf8-not-supported :detail {:path p}}
+
+                      (str/includes? (fressian/bytes->utf8 ba) "\r")
+                      {:ok? false :error :vcs-crlf-not-supported :detail {:path p}}
+
+                      (> blen (long max-file-bytes))
                       {:ok? false :error :vcs-file-too-large :detail {:path p :bytes blen}}
+
+                      :else
                       (let [cid (blob-cid ba)]
                         (recur (rest remaining)
                                (assoc entries p {:cid cid :mode eff-mode})
@@ -612,8 +621,17 @@
                   :else
                   (let [ba (if (string? content) (fressian/utf8->bytes content) content)
                         blen (fressian/count-bytes ba)]
-                    (if (> blen (long max-file-bytes))
+                    (cond
+                      (not (valid-utf8-text-bytes? ba))
+                      {:ok? false :error :vcs-binary-or-non-utf8-not-supported :detail {:path p}}
+
+                      (str/includes? (fressian/bytes->utf8 ba) "\r")
+                      {:ok? false :error :vcs-crlf-not-supported :detail {:path p}}
+
+                      (> blen (long max-file-bytes))
                       {:ok? false :error :vcs-file-too-large :detail {:path p :bytes blen}}
+
+                      :else
                       (let [cid (blob-cid ba)
                             kept-mode (or mode (get-in entries [p :mode]))]
                         (recur (rest remaining)
