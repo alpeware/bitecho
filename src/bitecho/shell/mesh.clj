@@ -43,11 +43,13 @@
 ;; Shared In-Memory Bus for Fast Test Transport
 ;; ---------------------------------------------------------------------------
 
-(defonce ^:private in-memory-bus (atom {}))
+(defonce ^:private jvm-mesh-runtime-atom
+  (atom {:in-memory-bus {}
+         :peer-mesh-chunk-handlers {}
+         :active-subnet-policies {}}))
 
 (def ^:private max-concurrent-mesh-chunk-reads 2)
 (defonce ^:private mesh-chunk-read-semaphore (Semaphore. max-concurrent-mesh-chunk-reads true))
-(defonce ^:private peer-mesh-chunk-handlers-atom (atom {}))
 
 (defn has-open-mesh-peers?
   "Returns true ONLY when at least one peer DataChannel in `mesh-node` is `:open` (BIP-022 Stage D.1 F1/F6)."
@@ -86,7 +88,7 @@
                   ch-id (or (:channel-id conn) 0)
                   req-id (str "jvm-peer-upd-" gen "-" (subs (str cid) 0 (min 8 (count (str cid)))) "-" (System/nanoTime))
                   q (LinkedBlockingQueue.)]
-              (swap! peer-mesh-chunk-handlers-atom assoc req-id q)
+              (swap! jvm-mesh-runtime-atom assoc-in [:peer-mesh-chunk-handlers req-id] q)
               (let [peer-res
                     (try
                       (loop [asm (deploy/init-mesh-chunk-assembly cid chunk-bytes)
@@ -124,7 +126,7 @@
                                                chunk-ms
                                                false))))))))))
                       (finally
-                        (swap! peer-mesh-chunk-handlers-atom dissoc req-id)))]
+                        (swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc req-id)))]
                 (if (:ok? peer-res)
                   peer-res
                   (recur (rest rem-peers) (or (:reason peer-res) last-err)))))))))))
@@ -311,17 +313,17 @@
   "BIP-028 Phase 3: Executes `(swap! target-atom f)` while tracking CAS retry contention
    in `cas-window-atom` over a 60s sliding window."
   [cas-window-atom label target-atom f]
-  (let [attempts (atom 0)
+  (let [attempts (volatile! 0)
         res (swap! target-atom
                    (fn [cur]
-                     (swap! attempts inc)
+                     (vswap! attempts inc)
                      (f cur)))]
     (when cas-window-atom
-      (let [effs-ref (atom [])]
+      (let [effs-ref (volatile! [])]
         (swap! cas-window-atom
                (fn [w]
                  (let [[w' effs] (state-root/record-cas-retry w (System/currentTimeMillis) @attempts label)]
-                   (reset! effs-ref effs)
+                   (vreset! effs-ref effs)
                    w')))
         (doseq [eff @effs-ref]
           (log-mesh-error (str "CAS high contention: " (pr-str eff)) nil))))
@@ -607,7 +609,7 @@
                               (= path "/statusz")
                               (let [st (or (query-node-state shell-node 500) fallback-state)
                                     connected (if (= transport :in-memory)
-                                                (max 0 (dec (count @in-mem-bus)))
+                                                (max 0 (dec (count (:in-memory-bus @in-mem-bus))))
                                                 (count (filter (fn [[_ c]] (some? (conn-channel-id c))) (when peer-conns @peer-conns))))
                                     conn-diag (mesh-conn-diagnostics-summary (when peer-conns @peer-conns)
                                                                              (when agent-conns @agent-conns))
@@ -779,25 +781,22 @@
 (def ^:private extract-gossip-msg-id "Alias for `core-mesh/extract-gossip-msg-id`." core-mesh/extract-gossip-msg-id)
 (def ensure-fressian-wire-bytes "Alias for `core-mesh/ensure-fressian-wire-bytes`." core-mesh/ensure-fressian-wire-bytes)
 
-(defonce ^:private active-subnet-policies-atom
-  (atom {}))
-
 (defn set-active-subnet-policies!
   "Sets the active server-side `:subnet-policies` map enforced by JVM mesh DC ingress,
    gossip fanout, and replay (`lumen-0176`, BIP B Flip #3 parity with Node `full_node_main.cljs`)."
   [policies]
-  (reset! active-subnet-policies-atom (if (map? policies) policies {})))
+  (swap! jvm-mesh-runtime-atom assoc :active-subnet-policies (if (map? policies) policies {})))
 
 (defn forward-gossip-to-agents!
   "Forwards a frozen gossip network event to all connected agent DataChannels, optionally excluding a sender.
    Deduplicates messages per agent connection using :sent-msg-ids, enforces Fressian wire encoding and
-   BIP B Flip #3 confidentiality policies (`active-subnet-policies-atom`), and drops malformed bytes loudly."
+   BIP B Flip #3 confidentiality policies (`jvm-mesh-runtime-atom`), and drops malformed bytes loudly."
   [agent-conns frozen-evt exclude-sender]
   (mesh-shared/forward-gossip-to-agents!
    agent-conns frozen-evt exclude-sender
    {:apply-event! apply-mesh-conn-event!
     :require-established? false
-    :subnet-policies @active-subnet-policies-atom}))
+    :subnet-policies (:active-subnet-policies @jvm-mesh-runtime-atom)}))
 
 (defn forward-relay-agent-effect!
   "Forwards an admitted relay `:forward-to-agents` effect (broadcasts incl. zero-burn
@@ -856,7 +855,7 @@
                 frozen (fressian/encode-wire evt)]
             (doseq [target targets]
               (if (= transport :in-memory)
-                (when-let [peer-entry (get @in-mem-bus target)]
+                (when-let [peer-entry (get-in @in-mem-bus [:in-memory-bus target])]
                   (let [thawed (assoc (fressian/decode-wire frozen)
                                       :sender sender-hex
                                       :sender-pubkey-bytes (get-in identity [:keypair :public])
@@ -925,7 +924,7 @@
                                  (log-mesh-error "Failed to send peer artifact-blob-chunk-res" e)))))
       :on-chunk-res! (fn [msg]
                        (when-let [req-id (:req-id msg)]
-                         (when-let [^LinkedBlockingQueue q (get @peer-mesh-chunk-handlers-atom req-id)]
+                         (when-let [^LinkedBlockingQueue q (get-in @jvm-mesh-runtime-atom [:peer-mesh-chunk-handlers req-id])]
                            (.offer q msg))))
       :dispatch-peer-event! (fn [peer-hex msg]
                               (async/put! (:network-in shell-node)
@@ -943,7 +942,7 @@
   (mesh-shared/replay-cached-gossip-to-agent!
    (query-node-state shell-node 200) agent-conns conn-key
    {:apply-event! apply-mesh-conn-event!
-    :subnet-policies @active-subnet-policies-atom}))
+    :subnet-policies (:active-subnet-policies @jvm-mesh-runtime-atom)}))
 
 (def build-validator-chain-state-snapshot "Alias for `core-mesh/build-validator-chain-state-snapshot`." core-mesh/build-validator-chain-state-snapshot)
 
@@ -1062,12 +1061,12 @@
                                                      (or (nil? owner) (= owner sender)))))]
                              (when can-set?
                                (when (instance? clojure.lang.Atom peer-ice-pwds)
-                                 (let [evict-diag (atom nil)]
+                                 (let [evict-diag (volatile! nil)]
                                    (swap! peer-ice-pwds
                                           (fn [m]
                                             (let [[pwds' effs]
                                                   (core-infra/put-bounded-peer-ice-pwd m ufrag pwd sender 512)]
-                                              (reset! evict-diag effs)
+                                              (vreset! evict-diag effs)
                                               pwds')))
                                    (doseq [d @evict-diag]
                                      (log-mesh-error (str "peer-ice-pwds evicted: " (pr-str d)) nil))))
@@ -1138,7 +1137,7 @@
                                  :else
                                  (let [conf-ok? (if (= (:type unwrapped) :receive-gossip)
                                                   (let [cr (relay/check-gossip-wire-confidentiality
-                                                            @active-subnet-policies-atom
+                                                            (:active-subnet-policies @jvm-mesh-runtime-atom)
                                                             (:payload evt))]
                                                     (when-not (:ok? cr)
                                                       (log-mesh-error
@@ -1394,9 +1393,9 @@
     (reset! psw {}))
   (when-let [pwds (:peer-ice-pwds mesh-node)]
     (reset! pwds {:order []}))
-  (swap! peer-mesh-chunk-handlers-atom (fn [_] {}))
+  (swap! jvm-mesh-runtime-atom assoc :peer-mesh-chunk-handlers {})
   (when (= (:transport mesh-node) :in-memory)
-    (swap! in-memory-bus dissoc (get-in mesh-node [:identity :pubkey-hex])))
+    (swap! jvm-mesh-runtime-atom update :in-memory-bus dissoc (get-in mesh-node [:identity :pubkey-hex])))
   (when-let [sh (:shell-node mesh-node)]
     (try (stop-node sh) (catch Exception _ nil)))
   true)
@@ -1460,7 +1459,7 @@
                                    {:registry/name :shell/mesh-chunk-handlers
                                     :registry/bound {:max-entries state-root/default-max-chunk-handlers :max-bytes nil :eviction :timeout}
                                     :registry/reaper {:timeout-ms 15000}
-                                    :registry/destroy! (fn [k] (swap! peer-mesh-chunk-handlers-atom dissoc k))}]))
+                                    :registry/destroy! (fn [k] (swap! jvm-mesh-runtime-atom update :peer-mesh-chunk-handlers dissoc k))}]))
          cluster-cfg (get config :cluster {})
          nodes-cfg (get cluster-cfg :nodes {})
          sorted-ids (vec (sort-by name (keys nodes-cfg)))
@@ -1476,11 +1475,11 @@
               :peer-ice-pwds peer-ice-pwds
               :peer-snapshot-waiters peer-snapshot-waiters
               :ledger-sync-atom ledger-sync-atom
-              :in-mem-bus in-memory-bus
+              :in-mem-bus jvm-mesh-runtime-atom
               :node-idx node-idx
               :nodes-cfg nodes-cfg}]
      (if (= transport :in-memory)
-       (swap! in-memory-bus assoc (:pubkey-hex identity) {:node-id node-id :network-in (:network-in shell-node)})
+       (swap! jvm-mesh-runtime-atom assoc-in [:in-memory-bus (:pubkey-hex identity)] {:node-id node-id :network-in (:network-in shell-node)})
        (doseq [[pid pcfg] nodes-cfg :when (not= pid node-id)]
          (try
            (init-datachannel-peer! ctx pid pcfg)

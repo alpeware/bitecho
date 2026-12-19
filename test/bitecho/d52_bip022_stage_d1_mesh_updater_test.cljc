@@ -716,7 +716,7 @@
              fake-peer-node ::mock-peer-dc
              empty-mesh {:peer-conns (atom {"p0" {:phase :connecting :node fake-peer-node}})}
              open-mesh {:peer-conns (atom {"peer-1" {:phase :open :node fake-peer-node :channel-id 7}})}
-             handlers-var #'mesh-shell/peer-mesh-chunk-handlers-atom]
+             rt-var #'mesh-shell/jvm-mesh-runtime-atom]
          (is (false? (mesh-shell/has-open-mesh-peers? empty-mesh))
              "F6: has-open-mesh-peers? must be false when 0 peers are :open")
          (is (true? (mesh-shell/has-open-mesh-peers? open-mesh))
@@ -725,7 +725,7 @@
                                       (let [req (fressian/decode-wire wire-bytes)
                                             _ (swap! sent-reqs conj req)
                                             resp (deploy/serve-mesh-blob-chunk payload req)]
-                                        (when-let [q (get @@handlers-var (:req-id req))]
+                                        (when-let [q (get-in @@rt-var [:peer-mesh-chunk-handlers (:req-id req)])]
                                           (.offer ^java.util.concurrent.LinkedBlockingQueue q resp))))]
            (let [res (mesh-shell/fetch-mesh-chunks-from-peers!
                       open-mesh

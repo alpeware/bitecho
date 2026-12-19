@@ -38,9 +38,7 @@
       "src/bitecho/shell/light_node_shared.cljc"
       #{"storage-rpc-req-seq"}
       "src/bitecho/shell/mesh.clj"
-      #{"active-subnet-policies-atom"
-        "in-memory-bus"
-        "peer-mesh-chunk-handlers-atom"}
+      #{"jvm-mesh-runtime-atom"}
       "src/bitecho/shell/persistence.clj"
       #{"last-saved-snapshots"}
       "src/bitecho/shell/tracker_fold.clj"
