@@ -157,7 +157,7 @@ Node: node1 (local-smoke)
   ICE Credentials:   ufrag=1ec0ae74 pwd=d928f1aac56a0d6e6fdda551
 EOF
 
-SERVE_OUT=$( (sleep 0.5; echo '{"cmd":"status"}'; sleep 0.5) | timeout 5 "${NODE_BIN}" "dist/bitecho-light-node.cjs" serve --state-dir "${TMP_STATE_DIR}" --bootstrap "${TMP_STATE_DIR}/bootstrap.txt" --transport tcp --ingress-tcp-port 0 2>&1 || true)
+SERVE_OUT=$( (sleep 0.5; echo '{"cmd":"storage-put","subnet_id":"bitecho.org/smoke","slot":"smoke-slot","text":"hello-advanced","local_only":true}'; sleep 0.5; echo '{"cmd":"status"}'; sleep 0.5) | timeout 8 "${NODE_BIN}" "dist/bitecho-light-node.cjs" serve --state-dir "${TMP_STATE_DIR}" --bootstrap "${TMP_STATE_DIR}/bootstrap.txt" --transport tcp --ingress-tcp-port 0 2>&1 || true)
 echo "Serve smoke check output: ${SERVE_OUT}"
 if [[ "${SERVE_OUT}" == *"descriptor-file-not-found"* || "${SERVE_OUT}" == *"IWithMeta"* || "${SERVE_OUT}" == *"alter-meta!"* || "${SERVE_OUT}" == *"TypeError"* ]]; then
   echo "ERROR: Serve smoke check failed for dist/bitecho-light-node.cjs!" >&2
@@ -165,6 +165,10 @@ if [[ "${SERVE_OUT}" == *"descriptor-file-not-found"* || "${SERVE_OUT}" == *"IWi
 fi
 if [[ "${SERVE_OUT}" != *'"mdns_hostname":'* ]]; then
   echo "ERROR: Serve smoke check did not produce expected mdns_hostname status output!" >&2
+  exit 1
+fi
+if [[ ! -s "${TMP_STATE_DIR}/state.fressian" ]]; then
+  echo "ERROR: Serve smoke check did not persist state.fressian via atomic-write-file-async! under :advanced!" >&2
   exit 1
 fi
 

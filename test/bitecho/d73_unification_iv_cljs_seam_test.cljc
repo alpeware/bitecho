@@ -13,6 +13,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             #?(:cljs [bitecho.node-main :as node-main])
+            #?(:cljs [bitecho.shell.light-node-shared :as ln-shared])
             [clojure.string :as str]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -220,3 +221,127 @@
       (is (:applied? r-blob) (str "F2: capability blob must be admitted: " (pr-str (:error r-blob))))
       (is (:applied? r-ptr) (str "F2: capability pointer must be admitted: " (pr-str (:error r-ptr)))))))
 
+;; =============================================================================
+;; Post-§5.2 Node Shell Hardening: commit-blob! CID check & run-bounded-workers!
+;; =============================================================================
+
+#?(:cljs
+   (deftest commit-blob-rpc-cid-mismatch-fails-closed-test
+     (testing "hydrate-artifact-get-async! rejects mismatched bytes returned via storage-rpc-get-blob! and increments :remote-blob-cid-mismatch"
+       (let [{:keys [pubkey privkey state]} (make-test-node "commit-blob-rpc-mismatch")
+             enc (js/TextEncoder.)
+             good-bytes (crypto/compact-u8 (.encode enc "authentic-payload"))
+             good-cid (crypto/sha256-hex good-bytes)
+             bad-bytes (crypto/compact-u8 (.encode enc "tampered-payload"))
+             st-atom (atom state)
+             cb-state (atom nil)]
+         (with-redefs [ln-shared/storage-rpc-get-blob!
+                       (fn [_state-atom _req _opts _io on-done]
+                         (on-done {:ok? true :bytes bad-bytes}))
+                       node-main/http-get-bytes!
+                       (fn [_url _body _timeout _opts cb]
+                         (cb {:ok? false :status 500}))]
+           (node-main/hydrate-artifact-get-async!
+            nil st-atom {"cmd" "artifact-get" "cid" good-cid "sync" true}
+            "https://ns1.bitecho.org"
+            {:pubkey-hex pubkey :privkey-bytes privkey}
+            (fn [st] (reset! cb-state st))))
+         (is (= 1 (get-in @st-atom [:diagnostics :remote-blob-cid-mismatch])))
+         (is (nil? (get-in @st-atom [:artifact-blobs good-cid])))
+         (is (nil? (get-in @cb-state [:artifact-blobs good-cid])))))
+     (testing "hydrate-artifact-get-async! verifies legacy fallback CID and commits matching bytes"
+       (let [{:keys [pubkey privkey state]} (make-test-node "commit-blob-legacy-ok")
+             enc (js/TextEncoder.)
+             good-bytes (crypto/compact-u8 (.encode enc "authentic-legacy-payload"))
+             good-cid (crypto/sha256-hex good-bytes)
+             st-atom (atom state)
+             cb-state (atom nil)]
+         (with-redefs [ln-shared/storage-rpc-get-blob!
+                       (fn [_state-atom _req _opts _io on-done]
+                         (on-done {:ok? false :error :rpc-unavailable}))
+                       node-main/http-get-bytes!
+                       (fn [_url _body _timeout _opts cb]
+                         (cb {:ok? true :status 200 :bytes good-bytes}))]
+           (node-main/hydrate-artifact-get-async!
+            nil st-atom {"cmd" "artifact-get" "cid" good-cid}
+            "https://ns1.bitecho.org"
+            {:pubkey-hex pubkey :privkey-bytes privkey}
+            (fn [st] (reset! cb-state st))))
+         (is (some? (get-in @cb-state [:artifact-blobs good-cid])))
+         (is (zero? (long (or (get-in @st-atom [:diagnostics :remote-blob-cid-mismatch]) 0))))))
+     (testing "hydrate-artifact-get-async! rejects mismatched bytes on legacy HTTP fallback and increments :remote-blob-cid-mismatch"
+       (let [{:keys [pubkey privkey state]} (make-test-node "commit-blob-legacy-mismatch")
+             enc (js/TextEncoder.)
+             good-bytes (crypto/compact-u8 (.encode enc "authentic-legacy-payload-2"))
+             good-cid (crypto/sha256-hex good-bytes)
+             bad-bytes (crypto/compact-u8 (.encode enc "corrupted-legacy-payload-2"))
+             st-atom (atom state)
+             cb-state (atom nil)]
+         (with-redefs [ln-shared/storage-rpc-get-blob!
+                       (fn [_state-atom _req _opts _io on-done]
+                         (on-done {:ok? false :error :rpc-unavailable}))
+                       node-main/http-get-bytes!
+                       (fn [_url _body _timeout _opts cb]
+                         (cb {:ok? true :status 200 :bytes bad-bytes}))]
+           (node-main/hydrate-artifact-get-async!
+            nil st-atom {"cmd" "artifact-get" "cid" good-cid}
+            "https://ns1.bitecho.org"
+            {:pubkey-hex pubkey :privkey-bytes privkey}
+            (fn [st] (reset! cb-state st))))
+         (is (= 1 (get-in @st-atom [:diagnostics :remote-blob-cid-mismatch])))
+         (is (nil? (get-in @st-atom [:artifact-blobs good-cid])))
+         (is (nil? (get-in @cb-state [:artifact-blobs good-cid])))))))
+
+#?(:cljs
+   (deftest run-bounded-workers-once-only-and-throw-resilient-test
+     (testing "run-bounded-workers! clamps concurrency >= 1, ignores duplicate ok/fail callbacks, and cancels cleanly on sync throw"
+       ;; 1. Double on-ok! does not trigger premature on-all-done! and max-conc <= 0 clamps cleanly
+       (let [done-count (atom 0)
+             deferred-finish (atom nil)]
+         (node-main/run-bounded-workers!
+          3 0
+          (fn [idx on-ok! _on-fail! _cancelled?]
+            (if (< idx 2)
+              (do (on-ok!) (on-ok!))
+              (reset! deferred-finish on-ok!)))
+          (fn [] (swap! done-count inc)))
+         (is (= 0 @done-count) "Double on-ok! must not over-count completed items")
+         (when-let [f @deferred-finish] (f) (f))
+         (is (= 1 @done-count) "All items must complete once exactly once"))
+
+       ;; 2. on-fail! after on-ok! is ignored; duplicate on-fail! reports only once
+       (let [fail-reports (atom 0)
+             seen-cancel (atom false)]
+         (node-main/run-bounded-workers!
+          2 2
+          (fn [idx on-ok! on-fail! cancelled?]
+            (if (zero? idx)
+              (do (on-ok!) (on-fail! #(swap! fail-reports inc)))
+              (do
+                (on-fail! #(swap! fail-reports inc))
+                (on-fail! #(swap! fail-reports inc))
+                (reset! seen-cancel (cancelled?)))))
+          (fn [] (throw (js/Error. "unexpected on-all-done!"))))
+         (is (= 1 @fail-reports))
+         (is (true? @seen-cancel)))
+
+       ;; 3. Synchronous throw marks cancelled? and rethrows cleanly without stranding siblings
+       (let [pending-cancel-check (atom nil)
+             pending-finish (atom nil)
+             caught (atom nil)]
+         (try
+           (node-main/run-bounded-workers!
+            2 2
+            (fn [idx on-ok! _on-fail! cancelled?]
+              (if (zero? idx)
+                (do
+                  (reset! pending-cancel-check cancelled?)
+                  (reset! pending-finish on-ok!))
+                (throw (js/Error. "sync-boom"))))
+            (fn [] nil))
+           (catch :default e
+             (reset! caught (.-message e))))
+         (is (= "sync-boom" @caught))
+         (is (true? ((deref pending-cancel-check))))
+         ;; Completing cancelled sibling synchronously must not trigger on-all-done!
+         ((deref pending-finish))))))

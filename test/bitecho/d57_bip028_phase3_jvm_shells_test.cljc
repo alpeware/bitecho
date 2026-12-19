@@ -198,15 +198,40 @@
          (is (str/includes? src "core-infra/put-bounded-peer-ice-pwd"))
          (is (str/includes? src "state-root/sanitize-state-root-for-persistence"))))
 
-     (testing "BIP-048 §5.2 :advanced Closure externs: resources/closure-externs.js declares fs.promises async methods and shell/node.cljs type-hints ^js"
+     (testing "BIP-048 §5.2 :advanced Closure externs: resources/closure-externs.js declares fs/promises/sync methods without duplicates and shell/node.cljs type-hints ^js"
        (let [ext (slurp (io/file "resources/closure-externs.js"))
-             nsrc (slurp (io/file "src/bitecho/shell/node.cljs"))]
+             nsrc (slurp (io/file "src/bitecho/shell/node.cljs"))
+             full-src (slurp (io/file "src/bitecho/full_node_main.cljs"))
+             light-build (slurp (io/file "scripts/build-node-light-node.sh"))
+             full-build (slurp (io/file "scripts/build-full-node-bundle.sh"))
+             decl-names (->> (str/split-lines ext)
+                             (keep #(second (re-matches #"^\s*(NodeExterns\.[A-Za-z0-9_]+)\s*=.*$" %))))]
+         (is (= (count decl-names) (count (distinct decl-names)))
+             (str "resources/closure-externs.js must not contain duplicate NodeExterns assignments: "
+                  (vec (keys (filter #(> (val %) 1) (frequencies decl-names))))))
          (doseq [sym ["NodeExterns.promises" "NodeExterns.mkdir" "NodeExterns.writeFile"
                       "NodeExterns.chmod" "NodeExterns.rename" "NodeExterns.unlink"
-                      "NodeExterns.resolve"]]
+                      "NodeExterns.resolve" "NodeExterns.close" "NodeExterns.readdirSync"
+                      "NodeExterns.mkdtempSync" "NodeExterns.rmSync" "NodeExterns.mkdirSync"
+                      "NodeExterns.renameSync" "NodeExterns.unlinkSync" "NodeExterns.fsyncSync"
+                      "NodeExterns.openSync" "NodeExterns.writeSync" "NodeExterns.closeSync"
+                      "NodeExterns.dirname" "NodeExterns.join" "nodeCrypto.randomBytes"
+                      "force: true"]]
            (is (str/includes? ext sym) (str "Missing Closure extern: " sym)))
          (is (str/includes? nsrc "^js node-fsp"))
-         (is (str/includes? nsrc "^js node-fs"))))))
+         (is (str/includes? nsrc "^js node-fs"))
+         (is (str/includes? nsrc "^js node-path"))
+         (is (str/includes? nsrc "^js node-crypto"))
+         (is (str/includes? full-src "verify-atomic-fs-roundtrip-async!"))
+         (is (str/includes? full-build "async_atomic_write_ok"))
+         (is (str/includes? light-build "state.fressian")))
+       (let [bsrc (slurp (io/file "src/bitecho/shell/browser.cljc"))
+             hsrc (slurp (io/file "src/bitecho/shell/http.clj"))]
+         (is (str/includes? bsrc "IWatchable"))
+         (is (str/includes? bsrc "IAtom2"))
+         (is (str/includes? hsrc "IWatchable"))
+         (is (str/includes? hsrc "IAtom2"))
+         (is (str/includes? hsrc "CAS retries"))))))
 
 #?(:clj
    (deftest test-phase3-jvm-behavioral-reap-bound-and-telemetry
@@ -340,3 +365,24 @@
          (is (true? (:ok? st-res)) ":statusz handler must succeed without nil-deref")
          (is (map? (get-in st-res [:data :storage_rpc_metering]))
              ":statusz payload must include :storage_rpc_metering summary")))))
+
+(deftest test-shared-state-root-swap-transition-and-log-sanitizer
+  (testing "state-root/swap-transition! applies pure [st' res] step cleanly"
+    (let [a (atom {:n 1})
+          res (state-root/swap-transition! a (fn [st] [(update st :n inc) {:prev (:n st)}]))]
+      (is (= {:n 2} @a))
+      (is (= {:prev 1} res))))
+  (testing "status-core/sanitize-log-payload strips raw byte arrays into keyword or string metadata maps"
+    (let [raw #?(:clj (byte-array [1 2 3 4]) :cljs (js/Uint8Array. #js [1 2 3 4]))
+          blob {:blob/cid "cid-1" :blob/media-type "text/plain" :blob/bytes raw}
+          kw-san (status-core/sanitize-log-payload [{:blob blob :raw raw}])
+          str-san (status-core/sanitize-log-payload {:blob blob :extra raw}
+                                                    {:size-key "size_bytes"
+                                                     :cid-key "cid"
+                                                     :media-type-key "media_type"})]
+      (is (= [{:blob {:size_bytes 4 :cid "cid-1" :media_type "text/plain"}
+               :raw {:size_bytes 4}}]
+             kw-san))
+      (is (= {:blob {"size_bytes" 4 "cid" "cid-1" "media_type" "text/plain"}
+              :extra {"size_bytes" 4}}
+             str-san)))))

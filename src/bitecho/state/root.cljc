@@ -614,3 +614,15 @@
   (boolean (and (map? payload)
                 (or (some? (get payload "event"))
                     (some? (get payload :event))))))
+
+(defn swap-transition!
+  "Single-authority reducer swap helper: applies pure `(step-fn st) -> [st' res]`
+   to atom or cursor `a`, stores `st'`, and returns `res` (`0` extra atoms).
+   Under JVM `swap!` retries, `step-fn` MUST be strictly pure and side-effect-free."
+  [a step-fn]
+  (let [out (volatile! nil)]
+    (swap! a (fn [st]
+               (let [[st' res] (step-fn st)]
+                 (vreset! out res)
+                 st')))
+    @out))

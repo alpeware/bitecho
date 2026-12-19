@@ -144,16 +144,6 @@
   [k]
   (root-path-cursor [k]))
 
-(defn- swap-transition!
-  "Single-threaded reducer swap helper: calls `(f st) -> [st' out]`, updates `a` to `st'`, and returns `out`."
-  [a f]
-  (let [out (volatile! nil)]
-    (swap! a (fn [st]
-               (let [[st' res] (f st)]
-                 (vreset! out res)
-                 st')))
-    @out))
-
 (defn- running-bundle-sha256
   "Computes and caches the SHA-256 hex digest of the currently executing Node.js bundle once."
   []
@@ -364,7 +354,7 @@
                               :cpu_steal_pct (:steal_pct cpu-pct)
                               :disk_free_bytes (:free_bytes disk)
                               :swap_used_bytes (:swap_used_bytes meminfo)}
-                   effs (swap-transition!
+                   effs (state-root/swap-transition!
                          runtime-metrics-atom
                          (fn [m]
                            (let [[t-st effs] (status-core/evaluate-os-thresholds
@@ -461,64 +451,18 @@
       (.update buf)
       (.digest "hex")))
 
-(defn- raw-byte-array?
-  [v]
-  (or (instance? js/Uint8Array v)
-      (.isBuffer js/Buffer v)))
-
-(defn- safe-map-get
-  "Safe lookup that never throws CompareError when probing keyword keys on string-keyed sorted-maps."
-  [m k]
-  (try (get m k) (catch :default _ nil)))
-
-(defn- sanitize-log-payload
-  "Strips raw byte arrays (`:bytes`, `:blob/bytes`, `Uint8Array`, `Buffer`) from stdout/stderr JSON logs,
-   preserving only `{:cid :size_bytes :media_type}` metadata (BIP-018 Track 2)."
-  [v]
-  (cond
-    (raw-byte-array? v)
-    {:size_bytes (.-length v)}
-
-    (map? v)
-    (let [raw-bs (or (safe-map-get v :blob/bytes)
-                     (safe-map-get v :bytes)
-                     (safe-map-get v "blob/bytes")
-                     (safe-map-get v "bytes"))]
-      (if (and (some? raw-bs) (raw-byte-array? raw-bs))
-        (let [cid-val (or (safe-map-get v :blob/cid) (safe-map-get v :cid) (safe-map-get v "cid"))
-              mt-val (or (safe-map-get v :blob/media-type) (safe-map-get v :media-type) (safe-map-get v :media_type) (safe-map-get v "media_type"))]
-          (cond-> {:size_bytes (.-length raw-bs)}
-            cid-val (assoc :cid cid-val)
-            mt-val (assoc :media_type mt-val)))
-        (reduce-kv (fn [acc k val]
-                     (if (contains? #{:bytes :blob/bytes "bytes" "blob/bytes"} k)
-                       (if (raw-byte-array? val)
-                         (assoc acc :size_bytes (.-length val))
-                         acc)
-                       (assoc acc k (sanitize-log-payload val))))
-                   {}
-                   v)))
-
-    (vector? v)
-    (mapv sanitize-log-payload v)
-
-    (sequential? v)
-    (mapv sanitize-log-payload v)
-
-    :else v))
-
 (defn- log-diagnostic!
   [diag]
   (try
     (.write (.-stderr js/process)
-            (str (js/JSON.stringify (clj->js (sanitize-log-payload (assoc diag :ts (.now js/Date))))) "\n"))
+            (str (js/JSON.stringify (clj->js (status-core/sanitize-log-payload (assoc diag :ts (.now js/Date))))) "\n"))
     (catch :default _ nil)))
 
 (defn- apply-shell-event!
   ([shell-atom event]
    (apply-shell-event! shell-atom event nil))
   ([shell-atom event close-fn]
-   (let [effs (swap-transition! shell-atom #(core-infra/transition-shell % event))]
+   (let [effs (state-root/swap-transition! shell-atom #(core-infra/transition-shell % event))]
      (doseq [eff effs]
        (cond
          (and (= :close-resources (:effect eff)) close-fn)
@@ -1057,7 +1001,7 @@
 
 (defn- get-mem-blob!
   [rt ncid sid now-ms]
-  (swap-transition!
+  (state-root/swap-transition!
    (:subnet-atom rt)
    (fn [cur]
      (let [r (data/get-blob (get-in cur [:data :blobs]) ncid {:subnet sid :now-ms now-ms})]
@@ -1363,7 +1307,7 @@
 
 (defn- submit-subnet-event!
   [rt event]
-  (let [res (swap-transition!
+  (let [res (state-root/swap-transition!
              (:subnet-atom rt)
              (fn [inst]
                (let [r (subnet/reduce-subnet inst event)]
@@ -1438,7 +1382,7 @@
                  client-port (.-port rinfo)
                  subnet-key (dns-proto/ip->subnet-key client-ip)
                  now-ms (.now js/Date)
-                 allowed? (swap-transition!
+                 allowed? (state-root/swap-transition!
                            limiter-atom
                            (fn [st]
                              (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
@@ -1496,7 +1440,7 @@
                  client-port (.-port rinfo)
                  subnet-key (dns-proto/ip->subnet-key client-ip)
                  now-ms (.now js/Date)
-                 allowed? (swap-transition!
+                 allowed? (state-root/swap-transition!
                            limiter-atom
                            (fn [st]
                              (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
@@ -2020,7 +1964,7 @@
                   cand-cid (app-release/release-cid release)]
               (when (not= cand-cid cur-cid)
                 (let [blobs (hydrate-release-blobs! rt release now-ms)
-                      effs (swap-transition!
+                      effs (state-root/swap-transition!
                             ar-atom
                             (fn [st]
                               (app-release/transition st {:type :apply-release
@@ -3069,7 +3013,7 @@
   "Applies `relay/reduce-relay` to `relay-atom` and returns the reducer result map
    without retaining the full `@relay-atom` snapshot in any caller `let` Context."
   [relay-atom ev]
-  (swap-transition!
+  (state-root/swap-transition!
    relay-atom
    (fn [st]
      (let [r (relay/reduce-relay st ev)]
@@ -4150,7 +4094,7 @@
                                        (:network-uri config)
                                        "devnet.bitecho.org")
                            ch (:challenge
-                               (swap-transition!
+                               (state-root/swap-transition!
                                 faucet-atom
                                 (fn [st]
                                   (let [r (faucet/issue-faucet-challenge st {:network-uri net-uri} now-ms)]
@@ -4195,7 +4139,7 @@
                                       :authenticator-verified? false}
                                voucher-comm (assoc :voucher-commitment voucher-comm)
                                attestation (assoc :attestation attestation))
-                   claim-res (swap-transition!
+                   claim-res (state-root/swap-transition!
                               faucet-atom
                               (fn [st]
                                 (let [r (faucet/reduce-faucet-claim st claim-req now-ms)]
@@ -4267,7 +4211,7 @@
                               (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
                               (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
                               attestation (assoc :attestation attestation))
-                     sd-res (swap-transition!
+                     sd-res (state-root/swap-transition!
                              faucet-atom
                              (fn [st]
                                (let [r (faucet/reduce-faucet-spend-dac-issue st sd-req now-ms)]
@@ -4392,7 +4336,7 @@
       (let [client-ip (or (some-> (get-header req "x-forwarded-for") (str/split #",") first str/trim)
                           (some-> (.-socket req) .-remoteAddress)
                           "unknown")
-            rl-res (swap-transition!
+            rl-res (state-root/swap-transition!
                     runtime-metrics-atom
                     (fn [rm]
                       (let [r (incident/check-status-rate-limit (:status-rate-limiter rm) client-ip now-ms)]
@@ -4408,7 +4352,7 @@
       (let [client-ip (or (some-> (get-header req "x-forwarded-for") (str/split #",") first str/trim)
                           (some-> (.-socket req) .-remoteAddress)
                           "unknown")
-            rl-res (swap-transition!
+            rl-res (state-root/swap-transition!
                     runtime-metrics-atom
                     (fn [rm]
                       (let [r (incident/check-status-rate-limit (:status-rate-limiter rm) client-ip now-ms)]
@@ -5095,7 +5039,7 @@
                            delete)))
                    (count delete))))
         (.then (fn [del-count]
-                 (doseq [d (swap-transition!
+                 (doseq [d (state-root/swap-transition!
                             writer-atom
                             #(snap/transition-writer % {:type :prune-succeeded
                                                         :generation gen
@@ -5103,7 +5047,7 @@
                    (when (= :diagnose (:effect d))
                      (log-diagnostic! d)))))
         (.catch (fn [e]
-                  (doseq [d (swap-transition!
+                  (doseq [d (state-root/swap-transition!
                              writer-atom
                              #(snap/transition-writer % {:type :prune-failed
                                                          :generation gen
@@ -5341,14 +5285,14 @@
             dest-path (.join node-path state-dir fname)
             st-to-save (:payload eff)
             fail-writer! (fn [err-detail]
-                           (let [next-effs (swap-transition!
+                           (let [next-effs (state-root/swap-transition!
                                             writer-atom
                                             #(snap/transition-writer % {:type :write-failed
                                                                         :generation gen
                                                                         :epoch ep
                                                                         :error err-detail}))]
                              (execute-validator-writer-effects! state-dir path-key writer-atom next-effs)))
-            [acq-res acq-effs] (swap-transition!
+            [acq-res acq-effs] (state-root/swap-transition!
                                 runtime-metrics-atom
                                 (fn [rm]
                                   (let [[g' res effs] (state-root/transition-scratch-buffer-guard
@@ -5361,7 +5305,7 @@
             release-scratch! (fn []
                                (when (and use-scratch? (not @released?))
                                  (vreset! released? true)
-                                 (doseq [e (swap-transition!
+                                 (doseq [e (state-root/swap-transition!
                                             runtime-metrics-atom
                                             (fn [rm]
                                               (let [[g' _ effs] (state-root/transition-scratch-buffer-guard
@@ -5395,7 +5339,7 @@
                                              (assoc-in [path-key :finalized-epoch] ep)
                                              (assoc-in [path-key :filename] fname)
                                              (update-in [path-key :saved-count] (fnil inc 0)))))
-                                (let [next-effs (swap-transition!
+                                (let [next-effs (state-root/swap-transition!
                                                  writer-atom
                                                  #(snap/transition-writer % {:type :write-succeeded
                                                                              :generation gen
@@ -5491,7 +5435,7 @@
                    true)))
              ;; Zero-Sync-IO runtime coalesced async write + retention pruning
              (let [writer-atom (get-validator-writer-atom state-dir nid keep-epochs min-keep)
-                   effs (swap-transition!
+                   effs (state-root/swap-transition!
                          writer-atom
                          #(snap/transition-writer % {:type :request-write
                                                      :epoch curr-fin-ep
@@ -5710,7 +5654,7 @@
                         (log-diagnostic! {:effect :diagnose :reason reason :peer pid :detail (.-message e)}))
       :on-ledger-sync-response! (fn [ls-atom msg]
                                   (let [cur-gen (:generation @ls-atom)
-                                        effs (swap-transition!
+                                        effs (state-root/swap-transition!
                                               ls-atom
                                               #(core-mesh/transition-ledger-sync
                                                 % {:type :response
@@ -5927,7 +5871,7 @@
                                                           (or (nil? owner) (= owner sender)))))]
                                   (when can-set?
                                     (when peer-ice-pwds
-                                      (doseq [eff (swap-transition!
+                                      (doseq [eff (state-root/swap-transition!
                                                    peer-ice-pwds
                                                    #(core-infra/put-bounded-peer-ice-pwd
                                                      % ufrag pwd sender
@@ -6678,7 +6622,7 @@
            mesh-available? (fn []
                              (pos? (count (list-open-peer-conns peer-conns))))
            dispatch! (fn dispatch! [ev]
-                       (let [effs (swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
+                       (let [effs (state-root/swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
                          (doseq [eff effs]
                            (case (:effect eff)
                              :fetch-pointer
@@ -7017,7 +6961,7 @@
                                       @peer-conns)]
                (when (seq open-peers)
                  (let [nonce (str "ls-" (.now js/Date) "-" (:generation @ledger-sync-atom))
-                       effs (swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :start-sync :nonce nonce}))
+                       effs (state-root/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :start-sync :nonce nonce}))
                        start-eff (first (filter #(= :send-ledger-sync-request (:effect %)) effs))]
                    (when start-eff
                      (let [gen (:generation start-eff)
@@ -7029,10 +6973,10 @@
                            (catch :default _ nil)))
                        (js/setTimeout
                         (fn []
-                          (doseq [ef (swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :complete-sync :generation gen}))]
+                          (doseq [ef (state-root/swap-transition! ledger-sync-atom #(core-mesh/transition-ledger-sync % {:type :complete-sync :generation gen}))]
                             (cond
                               (= :reconcile-ledger (:effect ef))
-                              (doseq [ref (swap-transition! state-atom #(core-mesh/reconcile-quorum-ledger-sync % (:responses ef) (:nonce ef)))]
+                              (doseq [ref (state-root/swap-transition! state-atom #(core-mesh/reconcile-quorum-ledger-sync % (:responses ef) (:nonce ef)))]
                                 (when (= :diagnose (:effect ref))
                                   (log-diagnostic! ref)))
 
@@ -7619,7 +7563,7 @@
                :network-uri (or (:network-uri cfg) (:network-uri @state-atom))
                :network-genesis-cid (or (:network-genesis-cid cfg) (:network-genesis-cid @state-atom))
                :advisory-twin-pubkeys (:advisory-twin-pubkeys @state-atom)}]
-      (swap-transition!
+      (state-root/swap-transition!
        state-atom
        (fn [st]
          (let [r (circle/verify-and-apply-cold-root-recovery-by-cid st norm-cid raw-bytes ctx)]
@@ -8467,6 +8411,37 @@
     (when (and (>= idx 0) (< (inc idx) (count argv)))
       (nth argv (inc idx)))))
 
+(defn- verify-atomic-fs-roundtrip-async!
+  "BIP-048 §5.2 :advanced FS smoke check: exercises BOTH `node-shell/atomic-write-file!`
+   and `node-shell/atomic-write-file-async!` in a temporary directory and cleans up."
+  [cb]
+  (let [^js fs node-fs
+        ^js path node-path
+        base-tmp (or (when-let [e (.-env js/process)] (gobj/get e "TMPDIR")) "/tmp")
+        tmp-dir (.mkdtempSync fs (.join path base-tmp "bitecho-selftest-"))
+        sync-dest (.join path tmp-dir "sync" "probe.txt")
+        async-dest (.join path tmp-dir "async" "probe.txt")
+        sync-ok? (try
+                   (node-shell/atomic-write-file! sync-dest "sync-probe-v1" 0600)
+                   (= "sync-probe-v1" (.readFileSync fs sync-dest "utf8"))
+                   (catch :default _ false))
+        cleanup! (fn []
+                   (try
+                     (.rmSync fs tmp-dir #js {:recursive true :force true})
+                     (catch :default _ nil)))]
+    (-> (node-shell/atomic-write-file-async! async-dest "async-probe-v1" 0600)
+        (.then (fn [_]
+                 (let [async-ok? (try
+                                   (= "async-probe-v1" (.readFileSync fs async-dest "utf8"))
+                                   (catch :default _ false))]
+                   (cleanup!)
+                   (cb {:sync_atomic_write_ok sync-ok?
+                        :async_atomic_write_ok async-ok?}))))
+        (.catch (fn [_]
+                  (cleanup!)
+                  (cb {:sync_atomic_write_ok sync-ok?
+                       :async_atomic_write_ok false}))))))
+
 (defn -main
   "CLI entry point for the Node.js full validator & infrastructure node."
   [& args]
@@ -8476,9 +8451,21 @@
     (cond
       (some #{"--self-test"} argv)
       (let [res (run-self-test)]
-        (println (js/JSON.stringify (clj->js res)))
-        (when-not (:ok res)
-          (.exit js/process 1)))
+        (verify-atomic-fs-roundtrip-async!
+         (fn [{:keys [sync_atomic_write_ok async_atomic_write_ok]}]
+           (let [all-ok? (boolean (and (:ok res) sync_atomic_write_ok async_atomic_write_ok))
+                 final-res (assoc res
+                                  :ok all-ok?
+                                  :sync_atomic_write_ok sync_atomic_write_ok
+                                  :async_atomic_write_ok async_atomic_write_ok)
+                 line (js/JSON.stringify (clj->js final-res))
+                 stdout (.-stdout js/process)
+                 code (if all-ok? 0 1)]
+             (if (and stdout (fn? (.-write stdout)))
+               (.write stdout (str line "\n") (fn [] (.exit js/process code)))
+               (do
+                 (println line)
+                 (.exit js/process code)))))))
 
       (some #{"--check-pointer"} argv)
       (let [idx (.indexOf argv "--check-pointer")

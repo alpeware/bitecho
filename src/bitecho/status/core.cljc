@@ -1436,3 +1436,42 @@
           :else st))
 
       st)))
+
+(defn sanitize-log-payload
+  "Strips raw byte arrays (`bytes`, `Uint8Array`, Node `Buffer`) from logs and events,
+   preserving `{:size_bytes ... :cid ... :media_type ...}` metadata (`BIP-018 Track 2`)."
+  ([v] (sanitize-log-payload v nil))
+  ([v {:keys [size-key cid-key media-type-key]
+       :or {size-key :size_bytes cid-key :cid media-type-key :media_type}
+       :as opts}]
+   (let [raw-bytes? (fn [x] #?(:clj (bytes? x) :cljs (instance? js/Uint8Array x)))
+         raw-len (fn [x] #?(:clj (alength ^bytes x) :cljs (.-length ^js x)))]
+     (cond
+       (raw-bytes? v)
+       {size-key (raw-len v)}
+
+       (map? v)
+       (let [raw-bs (or (safe-map-get v :blob/bytes)
+                        (safe-map-get v :bytes)
+                        (safe-map-get v "blob/bytes")
+                        (safe-map-get v "bytes"))]
+         (if (and (some? raw-bs) (raw-bytes? raw-bs))
+           (let [cid-val (or (safe-map-get v :blob/cid) (safe-map-get v :cid) (safe-map-get v "cid"))
+                 mt-val (or (safe-map-get v :blob/media-type) (safe-map-get v :media-type)
+                            (safe-map-get v :media_type) (safe-map-get v "media_type"))]
+             (cond-> {size-key (raw-len raw-bs)}
+               cid-val (assoc cid-key cid-val)
+               mt-val (assoc media-type-key mt-val)))
+           (reduce-kv (fn [acc k val]
+                        (if (contains? #{:bytes :blob/bytes "bytes" "blob/bytes"} k)
+                          (if (raw-bytes? val)
+                            (assoc acc size-key (raw-len val))
+                            acc)
+                          (assoc acc k (sanitize-log-payload val opts))))
+                      {}
+                      v)))
+
+       (or (vector? v) (sequential? v))
+       (mapv #(sanitize-log-payload % opts) v)
+
+       :else v))))

@@ -125,7 +125,7 @@ fi
 
 SELF_TEST_OUT=$("${NODE_BIN}" "dist/bitecho-full-node.cjs" --self-test)
 echo "Full-node self-test output: ${SELF_TEST_OUT}"
-if [[ "${SELF_TEST_OUT}" != *'"ok":true'* || "${SELF_TEST_OUT}" != *'"runtime":"nodejs"'* ]]; then
+if [[ "${SELF_TEST_OUT}" != *'"ok":true'* || "${SELF_TEST_OUT}" != *'"runtime":"nodejs"'* || "${SELF_TEST_OUT}" != *'"sync_atomic_write_ok":true'* || "${SELF_TEST_OUT}" != *'"async_atomic_write_ok":true'* ]]; then
   echo "ERROR: Full-node self-test failed for dist/bitecho-full-node.cjs!" >&2
   exit 1
 fi

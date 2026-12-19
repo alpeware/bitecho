@@ -82,17 +82,6 @@
     (-swap! [_ f a b xs]
       (get-in (swap! root-atom update-in ks #(apply f % a b xs)) ks))))
 
-(defn- swap-transition!
-  "BIP-039 Wave A: Atomically applies pure `(step-fn cur) -> [next effects]` to `a`
-   (or a cursor) and returns `effects` with zero side-atoms."
-  [a step-fn]
-  (let [out (array nil)]
-    (swap! a (fn [cur]
-               (let [[nxt effs] (step-fn cur)]
-                 (aset out 0 effs)
-                 nxt)))
-    (aget out 0)))
-
 (defn- make-io-cell
   "BIP-039 Wave A: Ephemeral single-request IO callback cell (IDeref/IReset/ISwap).
    Used strictly for per-request timer/socket/settled guards — never for domain or
@@ -900,7 +889,7 @@
        (catch :default e
          (done! {:error (str e) :status 500}))))))
 
-(defn- http-get-bytes!
+(defn http-get-bytes!
   "Fetches raw bytes from `url-str` over HTTP/HTTPS (honoring `proxy-url` / `HTTPS_PROXY`),
    using a dedicated non-pooled connection (`agent: false`, `Connection: close`,
    `Accept-Encoding: identity`), explicit `aborted`/`close`/truncation detection, optional
@@ -1801,7 +1790,7 @@
             st-to-save (:payload eff)]
         (js/setImmediate
          (fn []
-           (let [acq-res (swap-transition!
+           (let [acq-res (state-root/swap-transition!
                           light-snapshot-scratch-guard-atom
                           (fn [g]
                             (let [[g' res _effs] (state-root/transition-scratch-buffer-guard
@@ -1838,13 +1827,13 @@
                                              (fn [m]
                                                (cond-> (assoc m :state-save-ms next-ring :state-bytes encoded-len)
                                                  (seq slow-effs) (update-in [:diagnostics :state-save-slow] (fnil inc 0)))))
-                                    next-effs (swap-transition!
+                                    next-effs (state-root/swap-transition!
                                                writer-atom
                                                #(snap/transition-writer % {:type :write-succeeded :generation gen :epoch ep}))]
                                 (dispatch-light-writer-effects! path-key writer-atom next-effs))))
                      (.catch (fn [e]
                                (release-scratch!)
-                               (let [next-effs (swap-transition!
+                               (let [next-effs (state-root/swap-transition!
                                                 writer-atom
                                                 #(snap/transition-writer
                                                   %
@@ -1855,7 +1844,7 @@
                                  (dispatch-light-writer-effects! path-key writer-atom next-effs))))))
                (catch :default e
                  (release-scratch!)
-                 (let [next-effs (swap-transition!
+                 (let [next-effs (state-root/swap-transition!
                                   writer-atom
                                   #(snap/transition-writer
                                     %
@@ -1880,7 +1869,7 @@
                 (swap! light-state-writers-atom assoc path-key (snap/init-writer-state {:node-id "light-node"})))
             writer-atom (cursor process-runtime-atom [:writers path-key])
             ep (long (or (:epoch state) 0))
-            effs (swap-transition!
+            effs (state-root/swap-transition!
                   writer-atom
                   #(snap/transition-writer % {:type :request-write
                                               :epoch ep
@@ -2337,10 +2326,20 @@
                                 (cb (vary-meta st assoc :bitecho/sync-completed? true))
                                 (cb st)))
                             cb)
-                  commit-blob! (fn [u8]
-                                 (when state-dir
-                                   (try (write-cache-blob! state-dir target-cid u8) (catch :default _ nil)))
-                                 (done-cb (cache/inject-hydrated-blob @state-atom target-cid u8)))
+                  commit-blob! (fn [raw-bytes]
+                                 (let [u8 (when raw-bytes
+                                            (try (crypto/compact-u8 raw-bytes) (catch :default _ nil)))
+                                       actual-cid (when u8
+                                                    (try (data/compute-cid u8) (catch :default _ nil)))
+                                       norm-target (str/lower-case (str/trim target-cid))]
+                                   (if (not (and u8 actual-cid (= actual-cid norm-target)))
+                                     (do
+                                       (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                                       (cb @state-atom))
+                                     (do
+                                       (when state-dir
+                                         (try (write-cache-blob! state-dir target-cid u8) (catch :default _ nil)))
+                                       (done-cb (cache/inject-hydrated-blob @state-atom target-cid u8))))))
                   hot (when sync-mark?
                         (or (get-in @state-atom [:artifact-blobs target-cid])
                             (get-in @state-atom [:blobs target-cid])))]
@@ -2366,13 +2365,7 @@
                                  (fn [res]
                                    (if-not (:ok? res)
                                      (cb @state-atom)
-                                     (let [u8 (crypto/compact-u8 (:bytes res))
-                                           actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
-                                       (if (not= actual-cid target-cid)
-                                         (do
-                                           (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
-                                           (cb @state-atom))
-                                         (commit-blob! u8))))))))]
+                                     (commit-blob! (:bytes res)))))))]
                         (if has-rpc-creds?
                           (ln-shared/storage-rpc-get-blob!
                            state-atom
@@ -2388,7 +2381,7 @@
                            {:send-http-rpc! node-http-rpc-sender!}
                            (fn [rpc-res]
                              (if (:ok? rpc-res)
-                               (commit-blob! (crypto/compact-u8 (:bytes rpc-res)))
+                               (commit-blob! (:bytes rpc-res))
                                (legacy-blob-get!))))
                           (legacy-blob-get!))))))))))]
     (cond
@@ -3796,7 +3789,7 @@
   "Atomically transitions `conn-atom` via `transition-conn` and executes effects outside the swap."
   ([conn-atom event] (apply-conn-event! conn-atom event nil))
   ([conn-atom event opts]
-   (let [effects (swap-transition! conn-atom #(transition-conn % event))]
+   (let [effects (state-root/swap-transition! conn-atom #(transition-conn % event))]
      (execute-conn-effects! effects opts)
      @conn-atom)))
 
@@ -4562,55 +4555,12 @@
   [evt opts]
   (light-core/event-matches-wait-filter? evt opts))
 
-(defn- raw-byte-array?
-  [v]
-  (or (instance? js/Uint8Array v)
-      (.isBuffer js/Buffer v)))
-
-(defn- safe-map-get
-  "Safe lookup that never throws CompareError when probing keyword keys on string-keyed sorted-maps."
-  [m k]
-  (try (get m k) (catch :default _ nil)))
-
-(defn- sanitize-stdout-log-data
-  "Strips raw byte arrays (`:bytes`, `:blob/bytes`, `Uint8Array`, `Buffer`) from stdout/events JSONL logs,
-   preserving only `{:cid :size_bytes :media_type}` metadata (BIP-018 Track 2 / Twin Edge Case #1)."
-  [v]
-  (cond
-    (raw-byte-array? v)
-    {"size_bytes" (.-length v)}
-
-    (map? v)
-    (let [raw-bs (or (safe-map-get v :blob/bytes)
-                     (safe-map-get v :bytes)
-                     (safe-map-get v "blob/bytes")
-                     (safe-map-get v "bytes"))]
-      (if (and (some? raw-bs) (raw-byte-array? raw-bs))
-        (let [cid-val (or (safe-map-get v :blob/cid) (safe-map-get v :cid) (safe-map-get v "cid"))
-              mt-val (or (safe-map-get v :blob/media-type) (safe-map-get v :media-type) (safe-map-get v :media_type) (safe-map-get v "media_type"))]
-          (cond-> {"size_bytes" (.-length raw-bs)}
-            cid-val (assoc "cid" cid-val)
-            mt-val (assoc "media_type" mt-val)))
-        (reduce-kv (fn [acc k val]
-                     (if (contains? #{:bytes :blob/bytes "bytes" "blob/bytes"} k)
-                       (if (raw-byte-array? val)
-                         (assoc acc "size_bytes" (.-length val))
-                         acc)
-                       (assoc acc k (sanitize-stdout-log-data val))))
-                   {}
-                   v)))
-
-    (vector? v)
-    (mapv sanitize-stdout-log-data v)
-
-    (sequential? v)
-    (mapv sanitize-stdout-log-data v)
-
-    :else v))
-
 (defn- write-json-str
   [data]
   (js/JSON.stringify (clj->js data)))
+
+(def ^:private log-sanitize-opts
+  {:size-key "size_bytes" :cid-key "cid" :media-type-key "media_type"})
 
 (defn append-event-jsonl!
   "BIP-025 §5.2 (V1): Appends a single JSON object line to `events-out-path` with a `timestamp_ms` field,
@@ -4623,7 +4573,7 @@
      (let [p (str events-out-path)
            parent (.dirname node-path p)
            _ (when parent (.mkdirSync node-fs parent #js {:recursive true}))
-           safe-data (sanitize-stdout-log-data data)
+           safe-data (status-core/sanitize-log-payload data log-sanitize-opts)
            enriched (if (or (contains? safe-data "timestamp_ms") (contains? safe-data :timestamp-ms))
                       safe-data
                       (assoc safe-data "timestamp_ms" (js/Date.now)))
@@ -4660,7 +4610,7 @@
   ([data] (emit-json-line! data nil nil))
   ([data events-out-path] (emit-json-line! data events-out-path nil))
   ([data events-out-path state-atom]
-   (let [safe-data (sanitize-stdout-log-data data)]
+   (let [safe-data (status-core/sanitize-log-payload data log-sanitize-opts)]
      (.write (.-stdout js/process) (str (write-json-str safe-data) "\n"))
      (when events-out-path
        (try
@@ -4867,7 +4817,7 @@
    `state-root/admit-bounded-peer`, invoking `:close-fn` on any overwritten or
    cap-evicted entry and recording counted `:diagnose` effects."
   [peers-atom peer-id entry {:keys [max-peers registry-name state-atom]}]
-  (let [effs (swap-transition!
+  (let [effs (state-root/swap-transition!
               peers-atom
               (fn [cur]
                 (let [order (or (::order (meta cur)) (vec (keys cur)))
@@ -5410,13 +5360,15 @@
                                           (str "cid-mismatch:" got-cid "!=" expected-cid))})))))))]
      (attempt! 0))))
 
-(defn- run-bounded-workers!
+(defn run-bounded-workers!
   "BIP-048 §5.2: Runs `total-count` indexed async tasks with bounded concurrency `max-conc`.
-   `start-item!` receives `(idx on-ok! on-fail! cancelled?)`; invokes `on-all-done!` once all complete."
+   `start-item!` receives `(idx on-ok! on-fail! cancelled?)`; invokes `on-all-done!` once all complete.
+   Guarantees once-only settlement per item, `max-conc >= 1` clamping, and clean cancellation if `start-item!` throws synchronously."
   [total-count max-conc start-item! on-all-done!]
   (if (<= total-count 0)
     (on-all-done!)
-    (let [state #js {:next 0 :inflight 0 :done 0 :failed false}
+    (let [eff-conc (max 1 (long (or max-conc 1)))
+          state #js {:next 0 :inflight 0 :done 0 :failed false}
           cancelled? (fn [] (.-failed state))]
       (letfn [(on-ok! []
                 (set! (.-inflight state) (dec (.-inflight state)))
@@ -5433,12 +5385,31 @@
                   (report!)))
               (pump! []
                 (while (and (not (.-failed state))
-                            (< (.-inflight state) max-conc)
+                            (< (.-inflight state) eff-conc)
                             (< (.-next state) total-count))
-                  (let [idx (.-next state)]
+                  (let [idx (.-next state)
+                        settled? #js [false]
+                        try-settle! (fn []
+                                      (if (aget settled? 0)
+                                        false
+                                        (do
+                                          (aset settled? 0 true)
+                                          true)))
+                        item-on-ok! (fn []
+                                      (when (try-settle!)
+                                        (on-ok!)))
+                        item-on-fail! (fn [report!]
+                                        (when (try-settle!)
+                                          (on-fail! report!)))]
                     (set! (.-next state) (inc idx))
                     (set! (.-inflight state) (inc (.-inflight state)))
-                    (start-item! idx on-ok! on-fail! cancelled?))))]
+                    (try
+                      (start-item! idx item-on-ok! item-on-fail! cancelled?)
+                      (catch :default e
+                        (when (try-settle!)
+                          (set! (.-inflight state) (dec (.-inflight state)))
+                          (set! (.-failed state) true))
+                        (throw e))))))]
         (pump!)))))
 
 (defn- handle-node-artifact-put-chunked!
@@ -6218,7 +6189,7 @@
            stage-write-promise-atom (cursor process-runtime-atom [:updater :stage-write-promise])
            retry-timer-atom (cursor process-runtime-atom [:updater :retry-timer])
            dispatch! (fn dispatch! [ev]
-                       (let [effs (swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
+                       (let [effs (state-root/swap-transition! updater-atom #(deploy/reduce-light-update-tick % ev))]
                          (doseq [eff effs]
                            (case (:effect eff)
                              :fetch-pointer
@@ -6936,7 +6907,7 @@
                                  (if (and (not (js/isNaN p)) (> (long p) 0)) (long p) 0))
                        graceful-shutdown!
                        (fn []
-                         (let [effs (swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :shutdown}))]
+                         (let [effs (state-root/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :shutdown}))]
                            (when (some #(= :shutdown-cleanup (:effect %)) effs)
                              (let [wd (js/setTimeout
                                        (fn []
@@ -6964,12 +6935,12 @@
                              (.on js/process "SIGINT" graceful-shutdown!)
                              (.on js/process "SIGTERM" graceful-shutdown!))
                        drain-queue! (fn drain! []
-                                      (let [effs (swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-complete}))]
+                                      (let [effs (state-root/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-complete}))]
                                         (when-let [line (some #(when (= :process-control-line (:effect %)) (:line %)) effs)]
                                           (handle-serve-line! line ctx (fn [_] (drain!))))))
                        enqueue-line! (fn [line]
                                        (when-not (str/blank? line)
-                                         (let [effs (swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-enqueue :line line}))]
+                                         (let [effs (state-root/swap-transition! runtime-atom #(light-rt/reduce-runtime-event % {:type :control-enqueue :line line}))]
                                            (when-let [next-line (some #(when (= :process-control-line (:effect %)) (:line %)) effs)]
                                              (handle-serve-line! next-line ctx (fn [_] (drain-queue!)))))))
                        _ (reset! maint-timer

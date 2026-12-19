@@ -133,6 +133,7 @@ var NodeExterns = {
   constants: { RSA_PKCS1_PSS_PADDING: 0, RSA_PSS_SALTLEN_DIGEST: 0 },
   reuseAddr: true,
   recursive: true,
+  force: true,
   mode: 0,
   encoding: "",
   stdio: "",
@@ -188,11 +189,13 @@ NodeExterns.closeSync = function() {};
 NodeExterns.existsSync = function() {};
 NodeExterns.fsyncSync = function() {};
 NodeExterns.mkdirSync = function() {};
+NodeExterns.mkdtempSync = function() {};
 NodeExterns.openSync = function() {};
 NodeExterns.readdirSync = function() {};
 NodeExterns.readFileSync = function() {};
 NodeExterns.readSync = function() {};
 NodeExterns.renameSync = function() {};
+NodeExterns.rmSync = function() {};
 NodeExterns.statSync = function() {};
 NodeExterns.statfsSync = function() {};
 NodeExterns.unlinkSync = function() {};
@@ -238,8 +241,6 @@ NodeExterns.writeHead = function() {};
 NodeExterns.end = function() {};
 NodeExterns.destroy = function() {};
 NodeExterns.resume = function() {};
-NodeExterns.close = function() {};
-NodeExterns.unref = function() {};
 NodeExterns.kill = function() {};
 NodeExterns.spawn = function() {};
 NodeExterns.setNoDelay = function() {};
@@ -257,7 +258,6 @@ NodeExterns.concat = function() {};
 NodeExterns.alloc = function() {};
 NodeExterns.from = function() {};
 NodeExterns.realpathSync = function() {};
-NodeExterns.readdirSync = function() {};
 NodeExterns.createReadStream = function() {};
 NodeExterns.createSecureContext = function() {};
 NodeExterns.createConnection = function() {};
@@ -272,7 +272,6 @@ NodeExterns.removeListener = function() {};
 NodeExterns.isDirectory = function() {};
 NodeExterns.isFile = function() {};
 NodeExterns.basename = function() {};
-NodeExterns.resolve = function() {};
 NodeExterns.SNICallback = function() {};
 NodeExterns.requestCert = true;
 NodeExterns.rejectUnauthorized = false;
@@ -291,7 +290,6 @@ NodeExterns.writableEnded = false;
 NodeExterns.readableEnded = false;
 NodeExterns.destroyed = false;
 NodeExterns.sep = "";
-NodeExterns.unref = function() {};
 NodeExterns.address = function() {};
 NodeExterns.getHeapStatistics = function() {};
 NodeExterns.heap_size_limit = 0;

@@ -1505,6 +1505,9 @@
          :storage-metering (transport-rpc/init-storage-metering-state)}))
 
 (defn- http-runtime-cursor
+  "Zero-atom `clojure.lang.IDeref`/`IAtom` lens into single-authority `default-http-runtime-atom`.
+   Intentionally omits `IWatchable`, `IMeta`, and `IAtom2` (`add-watch`, `meta`,
+   `swap-vals!`, and `reset-vals!` are unsupported on this cursor)."
   [k]
   (reify
     clojure.lang.IDeref
@@ -1526,6 +1529,9 @@
 (def ^:private default-storage-metering-atom (http-runtime-cursor :storage-metering))
 
 (defn- swap-state-result!
+  "Atomically swaps `a` with pure state-plus-result step function `(f st) -> {:state st' ...}`
+   and returns the winning step map. Under JVM `swap!` CAS retries, the `volatile!` result box
+   is overwritten on each replay, so `f` MUST be strictly pure and side-effect-free."
   [a f]
   (let [box (volatile! nil)]
     (swap! a (fn [st] (let [r (f st)] (vreset! box r) (:state r))))

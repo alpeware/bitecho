@@ -1152,7 +1152,9 @@
 
 (defn- storage-runtime-cursor
   "Zero-atom `IDeref`/`IAtom` (CLJ) or `IDeref`/`IReset`/`ISwap` (CLJS) lens
-   into single-authority `browser-storage-runtime-atom`."
+   into single-authority `browser-storage-runtime-atom`.
+   Intentionally omits `IWatchable`, `IMeta`, and `IAtom2` (`add-watch`, `meta`,
+   `swap-vals!`, and `reset-vals!` are unsupported on this cursor)."
   [k]
   #?(:clj
      (reify
