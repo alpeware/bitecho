@@ -431,7 +431,7 @@ const INFERENCE_CONFIG = Object.assign({
 let node = null;
 let unsub = null;
 let unsubState = null;
-let activeTarget = { kind: "subnet", id: "bitecho.org/dev" };
+let activeTarget = { kind: "subnet", id: "bitecho.org/welcome-01" };
 let messageLog = [];
 const seenMessageKeys = new Set();
 let petnamesByPk = {};
@@ -1711,12 +1711,7 @@ async function toggleHandsFreeVad() {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_SUBNETS = [
-  "bitecho.org/dev",
-  "bitecho.org/team",
-  "bitecho.org/infra",
-  "chat/simon-nexus-axiom",
-  "devnet.bitecho.org",
-  "global"
+  "bitecho.org/welcome-01"
 ];
 
 function loadSavedSubnets() {
@@ -1968,7 +1963,7 @@ function getBootInitOpts() {
     : null;
   const explicitUrlSubnet = urlParams && (urlParams.get("explicitSubnetId") || urlParams.get("subnet") || "").trim();
   const opts = {
-    defaultSubnetId: "devnet.bitecho.org",
+    defaultSubnetId: "bitecho.org/welcome-01",
     relayUrls: [
       "https://ns1.bitecho.org",
       "https://ns2.bitecho.org",
@@ -2691,7 +2686,7 @@ if ($("relay-health-pill") && $("relay-health-popover")) {
   });
 }
 
-renderLists(["bitecho.org/dev", "bitecho.org/team", "bitecho.org/infra"], [], []);
+renderLists(["bitecho.org/welcome-01"], [], []);
 updateRelayHealthPill();
 setInterval(() => {
   if (node && nodeConnected) {

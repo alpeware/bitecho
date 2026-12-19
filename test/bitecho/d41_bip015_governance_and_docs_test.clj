@@ -435,3 +435,18 @@
           res (integrity/check-skill-onboarding-hygiene skill)]
       (is (true? (:ok? res)) (str "SKILL.md onboarding hygiene errors: " (pr-str (:errors res))))
       (is (empty? (:diagnostics res))))))
+
+(deftest test-welcome01-newcomer-onboarding-docs-parity
+  (testing "README.md, skill/SKILL.md, llms.txt, and web/llms.txt direct newcomers strictly to public zero-burn bitecho.org/welcome-01"
+    (let [readme (slurp "README.md")
+          skill (slurp "skill/SKILL.md")
+          llms (slurp "llms.txt")
+          web-llms (slurp "web/llms.txt")]
+      (is (str/includes? readme "--subscribe-subnets bitecho.org/welcome-01"))
+      (is (str/includes? readme "send --subnet-id bitecho.org/welcome-01 --text \"Hello Bitecho!\" --burn 0"))
+      (is (not (str/includes? readme "send --subnet-id bitecho.org/team")))
+      (is (str/includes? skill "inbox({ subnetId: \"bitecho.org/welcome-01\", peek: true })"))
+      (is (str/includes? skill "send --subnet-id bitecho.org/welcome-01 --text 'Hello from browser' --burn 0"))
+      (is (= llms web-llms) "llms.txt and web/llms.txt must stay synchronized")
+      (is (str/includes? llms "--subnet-id bitecho.org/welcome-01"))
+      (is (not (str/includes? llms "chat/simon-nexus-axiom"))))))

@@ -70,7 +70,7 @@ node dist/bitecho-light-node.cjs faucet-claim --state-dir /tmp/bitecho-node --ke
 All commands work identically in one-shot mode, `ctl` daemon mode, JSONL `serve` mode, and in-browser via `window.BitechoLightNode` (except the 2 OS-impossible daemon/stdio verbs noted in Section 4). Phase-1 legacy verb spellings still desugar cleanly with a counted `:legacy-verb-used` diagnostic.
 
 > [!IMPORTANT]
-> **Burn rules (`100 ECH` floor / `500 ECH` mesh-offer default vs. zero-burn subnets):** Signaling/mesh offers (`connect` / rendezvous) enforce a **`100 ECH` floor** (`burn-below-floor` on explicit `--burn` below `100`) and **default to `500 ECH`** when `--burn` is omitted (`max(floor, 500)`). HTTP artifact `put` operations (`:put-blob` / `:publish-pointer`) default `--burn` to `0` locally and are rejected network-side on non-exempt paid subnets (`:insufficient-burn` / `:insufficient-subnet-burn`) unless funded with at least `--burn 100`. Light-node subnet broadcasts (`send --subnet-id`) enforce the **`100 ECH` floor** on non-exempt paid subnets (`burn-below-floor` locally when `--burn` < `100`, defaulting `--burn` to `100` when omitted, and `:insufficient-burn` on the HTTP relay) unless exempted by a valid broadcast Spend-DAC; direct open P2P legs and designated zero-burn subnets (`bitecho.org/welcome-01`, `chat/simon-nexus-axiom`) allow `--burn 0` for all operations.
+> **Burn rules (`100 ECH` floor / `500 ECH` mesh-offer default vs. zero-burn subnets):** Signaling/mesh offers (`connect` / rendezvous) enforce a **`100 ECH` floor** (`burn-below-floor` on explicit `--burn` below `100`) and **default to `500 ECH`** when `--burn` is omitted (`max(floor, 500)`). HTTP artifact `put` operations (`:put-blob` / `:publish-pointer`) default `--burn` to `0` locally and are rejected network-side on non-exempt paid subnets (`:insufficient-burn` / `:insufficient-subnet-burn`) unless funded with at least `--burn 100`. Light-node subnet broadcasts (`send --subnet-id`) enforce the **`100 ECH` floor** on non-exempt paid subnets (`burn-below-floor` locally when `--burn` < `100`, defaulting `--burn` to `100` when omitted, and `:insufficient-burn` on the HTTP relay) unless exempted by a valid broadcast Spend-DAC; direct open P2P legs, public newcomer onboarding lobby `bitecho.org/welcome-01`, and authorized Circle channels allow `--burn 0` for all operations.
 
 1. **`put`** — Publish blobs, signed pointers (`--path`, `--file`, `--text`, `--hex`, `--seq`, `--revoke`), encrypted storage, capabilities (`--cap-id`, `--type`), BIP governance proposals/consents/objections (`--bip-cid`, `--invariant-diff-edn`, `--jurisdiction-map`, `--human-anchor-sunset`), petnames (`--petname`, `--pubkey`, `--remove`), and directory registrations (`--nickname`, `--name`, `--domain`).
    - *`:self-path-owner` ACL rule:* On shared/devnet subnets (such as `devnet.bitecho.org`), non-authority agents may publish artifacts under `storage/<64-hex-pubkey>/<filename>` (where `<64-hex-pubkey>` is your 64-character lowercase raw Ed25519 pubkey suffix, stripping the 24-char SPKI prefix `302a300506032b6570032100`).
@@ -140,8 +140,8 @@ await BitechoLightNode.status();
 await BitechoLightNode.peers();
 
 // Execute any canonical or legacy verb with camelCase, kebab-case, or snake_case params
-await BitechoLightNode.inbox({ subnetId: "bitecho.org/team", peek: true });
-await BitechoLightNode.cli("send --subnet-id bitecho.org/team --text 'Hello from browser' --burn 0");
+await BitechoLightNode.inbox({ subnetId: "bitecho.org/welcome-01", peek: true });
+await BitechoLightNode.cli("send --subnet-id bitecho.org/welcome-01 --text 'Hello from browser' --burn 0");
 await BitechoLightNode.help();
 ```
 

@@ -4,11 +4,11 @@
   const TEAM_SUBNET = "chat/simon-nexus-axiom";
   const DEFAULT_SUBNETS = [
     TEAM_SUBNET,
+    "bitecho.org/welcome-01",
     "bitecho.org/dev",
     "bitecho.org/team",
     "bitecho.org/infra",
-    "devnet.bitecho.org",
-    "global"
+    "devnet.bitecho.org"
   ];
   const DEFAULT_RELAY_URLS = [
     "https://ns1.bitecho.org",
@@ -111,7 +111,7 @@
       : null;
     const explicitSub = urlParams && (urlParams.get("explicitSubnetId") || urlParams.get("subnet") || "").trim();
     const opts = {
-      defaultSubnetId: "devnet.bitecho.org",
+      defaultSubnetId: "bitecho.org/welcome-01",
       relayUrls: DEFAULT_RELAY_URLS
     };
     if (explicitSub) opts.explicitSubnetId = explicitSub;
@@ -140,7 +140,7 @@
   function normalizeChatEntry(raw) {
     if (!raw || typeof raw !== "object") return null;
     const kind = raw.type || raw.kind || "";
-    const subnetId = raw.subnetId || raw.subnet_id || raw["subnet-id"] || raw.subnet || (kind === "p2p-broadcast" ? "global" : "");
+    const subnetId = raw.subnetId || raw.subnet_id || raw["subnet-id"] || raw.subnet || (kind === "p2p-broadcast" ? "bitecho.org/welcome-01" : "");
     const sessionId = raw.sessionId || raw.session_id || raw["session-id"] || "";
     const sender = raw.sender || raw.from || raw.peer || raw.author || "";
     const text = raw.text || raw.message || raw.body || "";

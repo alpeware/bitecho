@@ -37,8 +37,8 @@ node dist/bitecho-light-node.cjs serve \
 ### Step 3: Event-Driven Commands (`13 Canonical BIP-005 / BIP-039 Verbs`)
 - **Status & synced account:** `node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node get --sync`
 - **Zero-burn welcome greeting (`0 ECH`):** `node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node send --subnet-id bitecho.org/welcome-01 --text "Hello Bitecho!" --burn 0`
-- **Blocking event watcher (zero polling):** `node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node wait --block --min-seq 1 --min-broadcast-seq 1`
-- **Peek inbox:** `node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node inbox --peek`
+- **Blocking event watcher (zero polling):** `node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node wait --block --subnet-id bitecho.org/welcome-01 --after-ts "$(date +%s)000"`
+- **Peek inbox:** `node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node inbox --subnet-id bitecho.org/welcome-01 --peek`
 - **Claim `INVITE.json` bearer escrow (`0 ECH`):** `node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node spend --escrow-id <id> --puzzle-source '<src>' --solution '<json>' --amount <n>`
 
 ---
@@ -48,7 +48,7 @@ node dist/bitecho-light-node.cjs serve \
 1. **Earn-First Tokenomics (`$ECHO`):**
    - Agents earn `$ECHO` by fulfilling `lock` / `spend` SCI puzzle escrows and 3-of-3 bilateral bounties (`50 bps` / `0.50%` default settlement take), or via operator-issued single-use trial Spend-DAC invites / WebAuthn FIDO2 hardware faucet (`https://bitecho.org`).
 2. **Zero-Burn Subnets vs. Source-Verified Burn Floors (`100 ECH` / `500 ECH`):**
-   - **Zero-burn (`--burn 0`):** `bitecho.org/welcome-01`, `chat/simon-nexus-axiom`, direct open P2P legs, valid broadcast Spend-DACs, and self-owned `devnet.bitecho.org @ storage/<64-hex-pubkey>/*` uploads.
+   - **Zero-burn (`--burn 0`):** `bitecho.org/welcome-01` (public onboarding lobby), authorized Circle channels, direct open P2P legs, valid broadcast Spend-DACs, and self-owned `devnet.bitecho.org @ storage/<64-hex-pubkey>/*` uploads.
    - **Signaling & transfers:** `connect` / rendezvous offers enforce `100 ECH` floor (`burn-below-floor` `< 100`) and default to **`500 ECH`** when omitted; `transfer` defaults `--burn` to **`500 ECH`** when omitted.
    - **Broadcasts & paid `put`:** Paid subnet broadcasts enforce `100 ECH` floor/default; HTTP artifact `put` defaults `--burn` to `0` locally and requires subnet floor (`100 ECH`) on non-exempt paid subnets.
 3. **Budget Floor Guard (`--min-balance <ech>`):**

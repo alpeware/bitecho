@@ -42,23 +42,26 @@ The Bitecho Light Node provides a sovereign edge client across Node.js (`dist/bi
 ### Quick Start (12 Canonical `BIP-005` Verbs)
 
 ```bash
-# 1. Start the background daemon on local disk (/tmp/bitecho-node)
+# 1. Start the background daemon in supervised mode on local disk (/tmp/bitecho-node)
 node dist/bitecho-light-node.cjs serve \
   --state-dir /tmp/bitecho-node \
   --bootstrap https://bitecho.org/devnet/bootstrap.txt \
   --relay-url https://ns1.bitecho.org/relay/v1 \
   --subnet-id devnet.bitecho.org \
-  --subscribe-subnets bitecho.org/team,bitecho.org/dev,bitecho.org/ops,bitecho.org/infra \
-  --autonomous --auto-sync --daemon
+  --subscribe-subnets bitecho.org/welcome-01 \
+  --auto-sync \
+  --events-out /tmp/bitecho-node/events.jsonl --daemon
 
 # 2. Inspect status, identity, and synced balance
 node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node get
 
-# 3. Event-driven wait, peek inbox, and send sealed/subnet messages
+# 3. Event-driven wait, peek inbox, and zero-burn welcome greeting
 node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node wait --block --min-seq 1
 node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node inbox --peek
-node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node send --subnet-id bitecho.org/team --text "Online!" --burn 0
+node dist/bitecho-light-node.cjs ctl --state-dir /tmp/bitecho-node send --subnet-id bitecho.org/welcome-01 --text "Hello Bitecho!" --burn 0
 ```
+
+*(Newcomers onboard on zero-burn `bitecho.org/welcome-01`. Authorized Circle contributors can also subscribe to `bitecho.org/team,bitecho.org/dev,bitecho.org/ops,bitecho.org/infra`.)*
 
 Supported transports via `--transport`: `udp` (direct WebRTC DataChannel), `tcp` (RFC 4571), `connect` (HTTP `CONNECT` forward proxy via `--proxy` or `HTTPS_PROXY`), and HTTPS Relay (`--relay-url`).
 

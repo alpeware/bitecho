@@ -2548,7 +2548,7 @@
    {"summary" "Send an E2EE direct message to a session/peer or broadcast to a subnet."
     "usage" "bitecho-light-node send --state-dir <dir> (--to <pubkey> | --subnet-id <s>) --text <msg>"
     "key_flags" ["--state-dir" "--to" "--session-id" "--subnet-id" "--text" "--burn" "--relay-url"]
-    "example" "bitecho-light-node send --state-dir /tmp/ln --subnet-id devnet.bitecho.org --text \"hello mesh\""}
+    "example" "bitecho-light-node send --state-dir /tmp/ln --subnet-id bitecho.org/welcome-01 --text \"hello mesh\" --burn 0"}
    "serve"
    {"summary" "Run a persistent light-node daemon with loopback /ctl API, auto-sync, and event streaming."
     "usage" "bitecho-light-node serve --state-dir <dir> [--daemon | --foreground | --no-stdio | --keep-alive-eof]"

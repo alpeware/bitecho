@@ -271,4 +271,17 @@
          (is (str/includes? cer-js "api.exec(\"transfer\", { receiver: to, amount: amt, memo })"))
          (is (not (str/includes? cer-js "api.exec(\"transfer\", { to,")))
          (let [sri-384 (first (str/split-lines (slurp (io/file "resources/public/ceremony.js.sri"))))]
-           (is (str/includes? cer-html sri-384)))))))
+           (is (str/includes? cer-html sri-384)))
+         ;; Newcomer browser onboarding defaults strictly to public zero-burn bitecho.org/welcome-01
+         (let [index-html (slurp (io/file "resources/public/index.html"))
+               chat-bs (java.nio.file.Files/readAllBytes (.toPath (io/file "resources/public/chat.js")))
+               chat-sri (str "sha384-" (.encodeToString (java.util.Base64/getEncoder)
+                                                        (.digest (java.security.MessageDigest/getInstance "SHA-384") chat-bs)))]
+           (is (str/includes? chat-js "let activeTarget = { kind: \"subnet\", id: \"bitecho.org/welcome-01\" };"))
+           (is (str/includes? chat-js "const DEFAULT_SUBNETS = [\n  \"bitecho.org/welcome-01\"\n];"))
+           (is (str/includes? chat-js "defaultSubnetId: \"bitecho.org/welcome-01\""))
+           (is (str/includes? chat-js "renderLists([\"bitecho.org/welcome-01\"], [], []);"))
+           (is (str/includes? index-html chat-sri) "index.html must include matching chat.js SHA-384 SRI")
+           (is (str/includes? cer-js "\"bitecho.org/welcome-01\""))
+           (is (str/includes? cer-html "value=\"bitecho.org/welcome-01\""))
+           (is (not (str/includes? cer-html "value=\"global\""))))))))
