@@ -195,3 +195,74 @@
       (is (contains? (set cli/known-command-flags) flag) (str "Missing from cli/known-command-flags: " flag))
       (is (contains? cli/ctl-allowed-flags-set flag) (str "Missing from cli/ctl-allowed-flags-set: " flag))
       (is (true? (:ok? (schema/validate-cli-flags "ctl" [flag "v"] cli/ctl-allowed-flags-set)))))))
+
+(deftest test-bip052-wave2-hardening-l1-l2-cli-and-datalog-projection
+  (let [ba (fressian/utf8->bytes "hello\n")
+        cid (vcs-patch/blob-cid ba)
+        tree {:schema vcs-patch/tree-schema
+              :entries {"nested/dir/file.txt" {:cid cid :mode "100644"}}}
+        tcid (vcs-patch/compute-tree-cid tree)
+        tree (assoc tree :tree-cid tcid)
+        lookup (fn [c] (when (= c cid) ba))
+        plan (vcs-checkout/plan-checkout tree lookup)]
+
+    (testing "Axiom L1 / Lumen L1 / Prism L2: materialize-checkout! revalidates plan, requires check-free-space!, and mkdirs nested parents"
+      (let [{:keys [log fs-ops]} (make-mem-fs {:free-bytes 4096})
+            ok-res (vcs-checkout/materialize-checkout! plan "/tmp/ws" fs-ops)
+            dirs (mapv :path (:dirs @log))
+            ;; Missing check-free-space! fails closed (Prism L2)
+            no-fs-chk (vcs-checkout/materialize-checkout! plan "/tmp/ws" (dissoc fs-ops :check-free-space!))
+            ;; Tampered mode "0777" fails closed (Axiom/Lumen L1)
+            bad-mode-plan (assoc-in plan [:files 0 :mode] "0777")
+            bad-mode-res (vcs-checkout/materialize-checkout! bad-mode-plan "/tmp/ws" fs-ops)
+            ;; Mismatched total-bytes fails closed
+            bad-tot-res (vcs-checkout/materialize-checkout! (assoc plan :total-bytes 999) "/tmp/ws" fs-ops)]
+        (is (:ok? ok-res))
+        (is (some #(= "/tmp/ws" %) dirs))
+        (is (some #(= "/tmp/ws/nested/dir" %) dirs))
+        (is (= :vcs-missing-free-space-check (:error no-fs-chk)))
+        (is (= :vcs-invalid-mode (:error bad-mode-res)))
+        (is (= :vcs-invalid-checkout-plan (:error bad-tot-res)))))
+
+    (testing "Axiom L2 / Lumen L2: BigInt/huge cap & timestamp bounds + strict git ref validation"
+      (let [huge-val #?(:clj 99999999999999999999N :cljs 9007199254740992)]
+        (is (= :vcs-invalid-checkout-cap (:error (vcs-checkout/plan-checkout tree lookup {:max-checkout-bytes huge-val}))))
+        (is (= :vcs-invalid-git-header (:error (vcs-checkout/plan-export-git tree lookup {:timestamp-sec -1}))))
+        (is (= :vcs-invalid-git-header (:error (vcs-checkout/plan-export-git tree lookup {:timestamp-sec huge-val}))))
+        (doseq [bad-ref [".hidden" "a/.hidden" "refs.lock" "a/b.lock/c" "bad..ref"]]
+          (is (= :vcs-invalid-git-ref (:error (vcs-checkout/plan-export-git tree lookup {:branch bad-ref})))
+              (str "Should reject git-invalid ref: " bad-ref)))))
+
+    (testing "Lumen seq 218 L3: parse-vcs-ctl-command parses checkout/export-git and fails closed on bad flags/args"
+      (let [p-chk (vcs-checkout/parse-vcs-ctl-command ["vcs" "checkout" "--tree-cid" tcid "--out-dir" "/tmp/out" "--max-checkout-bytes" "1048576"])
+            p-pos (vcs-checkout/parse-vcs-ctl-command ["vcs" "checkout" tcid "/tmp/out"])
+            p-git (vcs-checkout/parse-vcs-ctl-command ["vcs" "export-git" "--tree-cid" tcid "--out" "/tmp/out.fi"])
+            p-bad-flag (vcs-checkout/parse-vcs-ctl-command ["vcs" "checkout" "--tree-cid" tcid "--out-dir" "/tmp/out" "--bogus" "1"])
+            p-bad-cid (vcs-checkout/parse-vcs-ctl-command ["vcs" "checkout" "--tree-cid" "not-a-cid" "--out-dir" "/tmp/out"])]
+        (is (:ok? p-chk))
+        (is (= :vcs/checkout (:op p-chk)))
+        (is (= tcid (:tree-cid p-chk)))
+        (is (= "/tmp/out" (:out-dir p-chk)))
+        (is (= 1048576 (:max-checkout-bytes p-chk)))
+        (is (:ok? p-pos))
+        (is (= tcid (:tree-cid p-pos)))
+        (is (:ok? p-git))
+        (is (= :vcs/export-git (:op p-git)))
+        (is (false? (:ok? p-bad-flag)))
+        (is (false? (:ok? p-bad-cid)))))
+
+    (testing "BIP-052 §2.3.1: project-vcs-lifecycle-datoms projects :entity/{issue,bip,patch,commit} deterministically"
+      (let [d-commit (vcs-checkout/project-vcs-lifecycle-datoms
+                      {:entity/type :entity/commit
+                       :entity/id "commit-1"
+                       :repo "bitecho"
+                       :pointer-path "vcs/bitecho/heads/main"
+                       :tree-cid tcid
+                       :seq 42
+                       :tx 100})
+            d-bad (vcs-checkout/project-vcs-lifecycle-datoms
+                   {:entity/type :entity/unknown :entity/id "x" :tx 1})]
+        (is (:ok? d-commit))
+        (is (some #(= ["commit-1" :vcs/tree-cid tcid 100] %) (:datoms d-commit)))
+        (is (some #(= ["commit-1" :entity/type :entity/commit 100] %) (:datoms d-commit)))
+        (is (= :vcs-invalid-lifecycle-entity (:error d-bad)))))))
