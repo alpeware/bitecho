@@ -9790,192 +9790,330 @@
 
 (declare hydrate-bip-from-artifacts)
 
+(defn- sync-requested?
+  [m]
+  (boolean (or (true? (get m "sync"))
+               (true? (:sync m))
+               (true? (:sync? m)))))
+
+(defn- local-only-requested?
+  [m]
+  (boolean (or (true? (get m "local_only"))
+               (true? (get m "local-only"))
+               (true? (:local-only m))
+               (true? (:local-only? m)))))
+
+(defn- stale-remote-pointer?
+  "Returns true iff verified `incoming-ptr` is strictly older than `existing-ptr`
+   or `min-floor` by monotonic `(leader-term, seq)` order."
+  ([existing-ptr incoming-ptr]
+   (stale-remote-pointer? existing-ptr incoming-ptr 0))
+  ([existing-ptr incoming-ptr min-floor]
+   (let [floor-seq (long (or min-floor 0))]
+     (if (and (nil? existing-ptr) (<= floor-seq 0))
+       false
+       (let [inc-term (long (or (:pointer/leader-term incoming-ptr) 0))
+             cur-term (long (or (when existing-ptr (:pointer/leader-term existing-ptr)) 0))
+             inc-seq (long (or (:pointer/seq incoming-ptr) 0))
+             cur-seq (max floor-seq (long (or (when existing-ptr (:pointer/seq existing-ptr)) 0)))]
+         (boolean
+          (or (< inc-term cur-term)
+              (and (= inc-term cur-term)
+                   (< inc-seq cur-seq)))))))))
+
+(defn- pointer-cid-divergent?
+  "Returns true iff verified `incoming-ptr` advertises the exact same `(leader-term, seq)`
+   as `existing-ptr` while pointing at a different `:pointer/target` CID
+   (same-seq pointer replacement / equivocation; `lumen-0196` Axiom L1)."
+  [existing-ptr incoming-ptr]
+  (when (and (map? existing-ptr) (map? incoming-ptr))
+    (let [inc-term (long (or (:pointer/leader-term incoming-ptr) 0))
+          cur-term (long (or (:pointer/leader-term existing-ptr) 0))
+          inc-seq (long (or (:pointer/seq incoming-ptr) 0))
+          cur-seq (long (or (:pointer/seq existing-ptr) 0))
+          inc-cid (:pointer/target incoming-ptr)
+          cur-cid (:pointer/target existing-ptr)]
+      (boolean
+       (and (= inc-term cur-term)
+            (= inc-seq cur-seq)
+            (some? cur-cid)
+            (some? inc-cid)
+            (not= cur-cid inc-cid))))))
+
+(defn- check-remote-pointer-monotonicity
+  "Validates incoming verified `ptr` against `existing-ptr` and `min-floor`.
+   Returns `nil` when acceptable, or a fail-closed map `{:ok? false ...}` when
+   stale or equivocating at equal `(leader-term, seq)` with a divergent CID."
+  [state diag-kind p-sub p-path existing-ptr ptr min-floor]
+  (cond
+    (stale-remote-pointer? existing-ptr ptr min-floor)
+    {:ok? false
+     :stale? true
+     :state (update-in state [:diagnostics :stale-remote-pointer-ignored] (fnil inc 0))
+     :error :stale-remote-pointer
+     :pointer existing-ptr
+     :diagnose {:effect :diagnose
+                :reason :stale-remote-pointer
+                :kind diag-kind
+                :subnet p-sub
+                :path p-path
+                :local-seq (long (or (when existing-ptr (:pointer/seq existing-ptr)) min-floor 0))
+                :remote-seq (long (or (:pointer/seq ptr) 0))}}
+
+    (pointer-cid-divergent? existing-ptr ptr)
+    {:ok? false
+     :equivocation? true
+     :state (update-in state [:diagnostics :remote-pointer-equivocation] (fnil inc 0))
+     :error :remote-pointer-equivocation
+     :pointer existing-ptr
+     :diagnose {:effect :diagnose
+                :reason :remote-pointer-equivocation
+                :kind diag-kind
+                :subnet p-sub
+                :path p-path
+                :leader-term (long (or (:pointer/leader-term ptr) 0))
+                :seq (long (or (:pointer/seq ptr) 0))
+                :existing-cid (:pointer/target existing-ptr)
+                :incoming-cid (:pointer/target ptr)}}
+
+    :else nil))
+
 (defn plan-pointer-readthrough
-  "D2 (Pure Sans-IO): Plans HTTP pointer-layer read-through on local cache miss for
-   `verify-subnet-anchor` and `capability-resolve`.
-   Returns `{:needed? false}` if already cached locally or not applicable, or
-   `{:needed? true :kind (:anchor | :capability) :subnet <str> :path <str> :local-cid <cid|nil>}`."
+  "D2 / lumen-0196 (Pure Sans-IO): Plans HTTP pointer-layer read-through on local cache miss
+   OR explicit `--sync` refresh across `verify-subnet-anchor`, `bip-status`, `artifact-list`,
+   `artifact-get`, `storage-list`, `storage-get`, `capability-resolve`, and `capability-list`.
+   List verbs always plan remote refresh unless `--local-only` is requested; immutable
+   content-addressed `--cid` lookups skip network once cached locally."
   [state verb cmd-map]
   (let [v (str (or verb ""))
         m (or cmd-map {})
-        sub-id (or (:subnet-id state) "global")]
-    (case v
-      "verify-subnet-anchor"
-      (let [child-sid (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id)
-            explicit-parent (or (get m "parent_subnet") (get m "parent-subnet") (:parent-subnet m))
-            parent-sid (derive-parent-subnet-id state child-sid explicit-parent)
-            anchor-path (when (and child-sid (not (str/blank? (str child-sid))))
-                          (str "anchor/" child-sid))
-            ptr-key (when (and parent-sid anchor-path) [parent-sid anchor-path])
-            parent-inst (when (:subnets state) (get-in state [:subnets parent-sid]))
-            ptr (or (:pointer m) (get m "pointer")
-                    (when (and parent-inst ptr-key)
-                      (or (get-in parent-inst [:data :pointers ptr-key])
-                          (get-in parent-inst [:pointers ptr-key])))
-                    (when ptr-key (get-in state [:artifact-pointers ptr-key])))
-            cid (when (map? ptr) (:pointer/target ptr))
-            blob (or (:blob m) (get m "blob")
-                     (when (and parent-inst cid)
-                       (or (get-in parent-inst [:data :blobs :entries cid])
-                           (get-in parent-inst [:blobs cid])))
-                     (when cid (get-in state [:artifact-blobs cid])))]
-        (if (or (and ptr blob) (nil? ptr-key))
-          {:needed? false}
-          {:needed? true
-           :kind :anchor
-           :subnet (str parent-sid)
-           :path anchor-path
-           :local-cid cid}))
+        sub-id (or (:subnet-id state) "global")
+        local-only? (local-only-requested? m)
+        sync? (and (sync-requested? m) (not (true? (:already-synced? m))))]
+    (if local-only?
+      {:needed? false}
+      (case v
+        "verify-subnet-anchor"
+        (let [child-sid (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id)
+              explicit-parent (or (get m "parent_subnet") (get m "parent-subnet") (:parent-subnet m))
+              parent-sid (derive-parent-subnet-id state child-sid explicit-parent)
+              anchor-path (when (and child-sid (not (str/blank? (str child-sid))))
+                            (str "anchor/" child-sid))
+              ptr-key (when (and parent-sid anchor-path) [parent-sid anchor-path])
+              parent-inst (when (:subnets state) (get-in state [:subnets parent-sid]))
+              explicit-ptr (or (:pointer m) (get m "pointer"))
+              ptr (or explicit-ptr
+                      (when (and parent-inst ptr-key)
+                        (or (get-in parent-inst [:data :pointers ptr-key])
+                            (get-in parent-inst [:pointers ptr-key])))
+                      (when ptr-key (get-in state [:artifact-pointers ptr-key])))
+              cid (when (map? ptr) (:pointer/target ptr))
+              blob (or (:blob m) (get m "blob")
+                       (when (and parent-inst cid)
+                         (or (get-in parent-inst [:data :blobs :entries cid])
+                             (get-in parent-inst [:blobs cid])))
+                       (when cid (get-in state [:artifact-blobs cid])))]
+          (if (or (nil? ptr-key)
+                  (and ptr blob (or (not sync?) (some? explicit-ptr))))
+            {:needed? false}
+            {:needed? true
+             :kind :anchor
+             :subnet (str parent-sid)
+             :path anchor-path
+             :local-cid cid
+             :sync? sync?}))
 
-      "bip-status"
-      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id gov/dev-subnet-id))
-            bip-id (str (or (get m "bip_id") (get m "bip-id") (:bip-id m) ""))
-            gov-st (or (:governance state) (gov/init-governance-state))
-            existing (when-not (str/blank? bip-id)
-                       (or (gov/get-bip gov-st subnet bip-id)
-                           (:bip (hydrate-bip-from-artifacts state gov-st subnet bip-id))))]
-        (if (or (str/blank? bip-id) (some? existing))
-          {:needed? false}
-          {:needed? true
-           :kind :bip
-           :subnet subnet
-           :path (str "bip/" bip-id ".md")
-           :local-cid nil}))
+        "bip-status"
+        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id gov/dev-subnet-id))
+              bip-id (str (or (get m "bip_id") (get m "bip-id") (:bip-id m) ""))
+              gov-st (or (:governance state) (gov/init-governance-state))
+              existing (when-not (str/blank? bip-id)
+                         (or (gov/get-bip gov-st subnet bip-id)
+                             (:bip (hydrate-bip-from-artifacts state gov-st subnet bip-id))))]
+          (if (or (str/blank? bip-id) (and (some? existing) (not sync?)))
+            {:needed? false}
+            {:needed? true
+             :kind :bip
+             :subnet subnet
+             :path (str "bip/" bip-id ".md")
+             :local-cid (get-in state [:artifact-pointers [subnet (str "bip/" bip-id ".md")] :pointer/target])
+             :sync? sync?}))
 
-      "artifact-list"
-      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
-            prefix (str (or (get m "prefix") (:prefix m) ""))
-            local-ptrs (filter (fn [[[s p] _]]
-                                 (and (= s subnet)
-                                      (or (str/blank? prefix) (str/starts-with? (str p) prefix))))
-                               (or (:artifact-pointers state) {}))]
-        (if (seq local-ptrs)
-          {:needed? false}
+        "artifact-list"
+        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+              prefix (str (or (get m "prefix") (:prefix m) ""))]
           {:needed? true
            :kind :artifact-list
            :subnet subnet
-           :prefix prefix}))
+           :prefix prefix
+           :sync? sync?})
 
-      "artifact-get"
-      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
-            raw-cid (or (get m "cid") (:cid m))
-            cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
-                  (str/lower-case (str/trim raw-cid)))
-            raw-path (or (get m "path") (:path m))
-            path (when (and (string? raw-path) (not (str/blank? raw-path)))
-                   (str/replace (str/trim raw-path) #"^/+" ""))]
-        (cond
-          (and cid (nil? (get-in state [:artifact-blobs cid])))
+        "artifact-get"
+        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+              raw-cid (or (get m "cid") (:cid m))
+              cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
+                    (str/lower-case (str/trim raw-cid)))
+              raw-path (or (get m "path") (:path m))
+              path (when (and (string? raw-path) (not (str/blank? raw-path)))
+                     (str/replace (str/trim raw-path) #"^/+" ""))
+              has-blob? (fn [c] (and c (or (get-in state [:artifact-blobs c])
+                                           (get-in state [:blobs c]))))]
+          (cond
+            (and cid (nil? (has-blob? cid)))
+            {:needed? true
+             :kind :artifact-cid
+             :subnet subnet
+             :cid cid}
+
+            cid
+            {:needed? false}
+
+            (and path
+                 (let [ptr (get-in state [:artifact-pointers [subnet path]])
+                       target (when (map? ptr) (:pointer/target ptr))]
+                   (or sync? (not (and ptr target (has-blob? target))))))
+            {:needed? true
+             :kind :artifact-path
+             :subnet subnet
+             :path path
+             :local-cid (get-in state [:artifact-pointers [subnet path] :pointer/target])
+             :sync? sync?}
+
+            :else
+            {:needed? false}))
+
+        "storage-get"
+        (let [slot (str (or (get m "slot_id") (get m "slot-id") (:slot_id m) (:slot-id m)
+                            (get m "slot") (:slot m) "default"))
+              subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+              path (str (or (get m "path") (:path m) (str "storage/" (:pubkey state) "/" slot)))
+              explicit-ptr (or (get m "pointer") (:pointer m))
+              ptr (or explicit-ptr (get-in state [:storage-pointers [subnet path]]))
+              cid (when (map? ptr) (:pointer/target ptr))
+              blob (or (get m "blob") (:blob m)
+                       (when cid (or (get-in state [:storage-blobs cid])
+                                     (get-in state [:blobs cid]))))
+              min-seq (long (or (get m "min_seq") (get m "min-seq") (:min-seq m)
+                                (get m "min_expected_seq") (get m "min-expected-seq") (:min-expected-seq m)
+                                (get-in state [:storage-min-seqs [subnet path]] 0)))]
+          (if (or (some? explicit-ptr)
+                  (and ptr blob (not sync?)
+                       (>= (long (or (:pointer/seq ptr) 0)) min-seq)))
+            {:needed? false}
+            {:needed? true
+             :kind :storage-path
+             :subnet subnet
+             :path path
+             :local-cid cid
+             :min-seq min-seq
+             :sync? sync?}))
+
+        "storage-list"
+        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+              prefix (str (or (get m "prefix") (:prefix m) "storage/"))]
           {:needed? true
-           :kind :artifact-cid
+           :kind :storage-list
            :subnet subnet
-           :cid cid}
+           :prefix prefix
+           :sync? sync?})
 
-          (and path
-               (let [ptr (get-in state [:artifact-pointers [subnet path]])
-                     target (when (map? ptr) (:pointer/target ptr))]
-                 (not (and ptr target (get-in state [:artifact-blobs target])))))
+        "capability-resolve"
+        (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
+              cap-id (or (get m "capability_id") (get m "capability-id") (:capability-id m))
+              raw-auth (or (get m "authority") (get m "provider") (get m "pubkey")
+                           (:authority m) (:provider m) (:pubkey m))
+              resolved-auth (when raw-auth
+                              (let [r (resolve-counterparty state raw-auth)]
+                                (if (:ok? r) (:pubkey r) raw-auth)))
+              explicit-path (or (get m "path") (:path m))
+              canonical-path (when (and cap-id resolved-auth)
+                               (if (and subnet (not= subnet "global"))
+                                 (str "subnet/" subnet "/capability/" resolved-auth "/" cap-id)
+                                 (str "capability/" resolved-auth "/" cap-id)))
+              transport-path (when (and cap-id resolved-auth)
+                               (str "capability/" resolved-auth "/" cap-id))
+              path (or explicit-path canonical-path)
+              explicit-ptr (or (get m "pointer") (:pointer m))
+              ptr (or explicit-ptr
+                      (when path (get-in state [:capabilities [subnet (str path)]]))
+                      (when transport-path (get-in state [:capabilities [subnet transport-path]]))
+                      (when (and cap-id (nil? raw-auth))
+                        (some (fn [[[s p] p-ptr]]
+                                (when (and (= s subnet)
+                                           (or (= p cap-id)
+                                               (str/ends-with? p (str "/" cap-id))))
+                                  p-ptr))
+                              (:capabilities state))))
+              cid (when (map? ptr) (:pointer/target ptr))
+              blob (or (get m "blob") (:blob m)
+                       (when cid (get-in state [:capability-blobs cid])))
+              cap-prefixes (vec (distinct (remove nil? ["capability/"
+                                                        (when (not= subnet "global")
+                                                          (str "subnet/" subnet "/capability/"))])))]
+          (cond
+            (and ptr blob (or (not sync?) (some? explicit-ptr)))
+            {:needed? false}
+
+            (and (nil? explicit-path) (nil? raw-auth) (not (str/blank? (str cap-id))))
+            {:needed? true
+             :kind :capability-resolve
+             :subnet subnet
+             :subnets [subnet]
+             :prefixes cap-prefixes
+             :capability-id cap-id
+             :provider nil
+             :local-cid cid
+             :sync? sync?}
+
+            (and (nil? explicit-path) (= cap-id "transport") resolved-auth)
+            {:needed? true
+             :kind :capability-resolve
+             :subnet subnet
+             :subnets [subnet]
+             :prefixes cap-prefixes
+             :capability-id cap-id
+             :provider resolved-auth
+             :local-cid cid
+             :sync? sync?}
+
+            (str/blank? (str path))
+            {:needed? false}
+
+            :else
+            {:needed? true
+             :kind :capability
+             :subnet subnet
+             :path (str path)
+             :fallback-path (when (and (nil? explicit-path) transport-path (not= transport-path (str path)))
+                              transport-path)
+             :local-cid cid
+             :sync? sync?}))
+
+        "capability-list"
+        (let [explicit-sub (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m))
+              subnet (str (or explicit-sub sub-id "global"))
+              subs (if explicit-sub
+                     [(str explicit-sub)]
+                     (vec (distinct (remove str/blank?
+                                            (concat (when sub-id [(str sub-id)])
+                                                    (sort (map str (or (:subscribed-subnets state) []))))))))
+              prefix (if (= subnet "global")
+                       "capability/"
+                       (str "subnet/" subnet "/capability/"))
+              prefixes (vec (distinct (mapcat (fn [s]
+                                                (remove nil? ["capability/"
+                                                              (when (not= s "global")
+                                                                (str "subnet/" s "/capability/"))]))
+                                              subs)))]
           {:needed? true
-           :kind :artifact-path
+           :kind :capability-list
            :subnet subnet
-           :path path
-           :local-cid (get-in state [:artifact-pointers [subnet path] :pointer/target])}
+           :subnets subs
+           :prefix prefix
+           :prefixes prefixes
+           :sync? sync?})
 
-          :else
-          {:needed? false}))
-
-      "capability-resolve"
-      (let [subnet (str (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m) sub-id "global"))
-            cap-id (or (get m "capability_id") (get m "capability-id") (:capability-id m))
-            raw-auth (or (get m "authority") (get m "provider") (get m "pubkey")
-                         (:authority m) (:provider m) (:pubkey m))
-            resolved-auth (when raw-auth
-                            (let [r (resolve-counterparty state raw-auth)]
-                              (if (:ok? r) (:pubkey r) raw-auth)))
-            explicit-path (or (get m "path") (:path m))
-            canonical-path (when (and cap-id resolved-auth)
-                             (if (and subnet (not= subnet "global"))
-                               (str "subnet/" subnet "/capability/" resolved-auth "/" cap-id)
-                               (str "capability/" resolved-auth "/" cap-id)))
-            transport-path (when (and cap-id resolved-auth)
-                             (str "capability/" resolved-auth "/" cap-id))
-            path (or explicit-path canonical-path)
-            ptr (or (get m "pointer") (:pointer m)
-                    (when path (get-in state [:capabilities [subnet (str path)]]))
-                    (when transport-path (get-in state [:capabilities [subnet transport-path]]))
-                    (when (and cap-id (nil? raw-auth))
-                      (some (fn [[[s p] p-ptr]]
-                              (when (and (= s subnet)
-                                         (or (= p cap-id)
-                                             (str/ends-with? p (str "/" cap-id))))
-                                p-ptr))
-                            (:capabilities state))))
-            cid (when (map? ptr) (:pointer/target ptr))
-            blob (or (get m "blob") (:blob m)
-                     (when cid (get-in state [:capability-blobs cid])))
-            cap-prefixes (vec (distinct (remove nil? ["capability/"
-                                                      (when (not= subnet "global")
-                                                        (str "subnet/" subnet "/capability/"))])))]
-        (cond
-          (and ptr blob)
-          {:needed? false}
-
-          (and (nil? explicit-path) (nil? raw-auth) (not (str/blank? (str cap-id))))
-          {:needed? true
-           :kind :capability-resolve
-           :subnet subnet
-           :subnets [subnet]
-           :prefixes cap-prefixes
-           :capability-id cap-id
-           :provider nil
-           :local-cid cid}
-
-          (and (nil? explicit-path) (= cap-id "transport") resolved-auth)
-          {:needed? true
-           :kind :capability-resolve
-           :subnet subnet
-           :subnets [subnet]
-           :prefixes cap-prefixes
-           :capability-id cap-id
-           :provider resolved-auth
-           :local-cid cid}
-
-          (str/blank? (str path))
-          {:needed? false}
-
-          :else
-          {:needed? true
-           :kind :capability
-           :subnet subnet
-           :path (str path)
-           :fallback-path (when (and (nil? explicit-path) transport-path (not= transport-path (str path)))
-                            transport-path)
-           :local-cid cid}))
-
-      "capability-list"
-      (let [explicit-sub (or (get m "subnet_id") (get m "subnet-id") (:subnet-id m))
-            subnet (str (or explicit-sub sub-id "global"))
-            subs (if explicit-sub
-                   [(str explicit-sub)]
-                   (vec (distinct (remove str/blank?
-                                          (concat (when sub-id [(str sub-id)])
-                                                  (sort (map str (or (:subscribed-subnets state) []))))))))
-            prefix (if (= subnet "global")
-                     "capability/"
-                     (str "subnet/" subnet "/capability/"))
-            prefixes (vec (distinct (mapcat (fn [s]
-                                              (remove nil? ["capability/"
-                                                            (when (not= s "global")
-                                                              (str "subnet/" s "/capability/"))]))
-                                            subs)))]
-        {:needed? true
-         :kind :capability-list
-         :subnet subnet
-         :subnets subs
-         :prefix prefix
-         :prefixes prefixes})
-
-      {:needed? false})))
+        {:needed? false}))))
 
 (defn matching-capability-entry?
   "Pure predicate for `:capability-resolve` HTTP list hydration: matches normalized
@@ -9995,10 +10133,11 @@
               (= auth-s prov-s))))))
 
 (defn hydrate-fetched-pointer-and-blob
-  "D2 (Pure Sans-IO, fail-closed): Verifies an HTTP-fetched pointer (Ed25519 signature,
-   subnet, and path match) and blob bytes (`data/compute-cid == :pointer/target`), then
-   hydrates them into `state` for `:anchor` or `:capability`. On any mismatch or corruption,
-   returns `{:ok? false :state state :diagnose ...}`."
+  "D2 / lumen-0196 (Pure Sans-IO, fail-closed): Verifies an HTTP-fetched pointer (Ed25519 signature,
+   subnet, and path match), blob bytes (`data/compute-cid == :pointer/target`), and monotonic
+   `(leader-term, seq)` order, then hydrates them into `state` for `:anchor`, `:capability`,
+   `:bip`, `:artifact-path`, or `:storage-path` while keeping `:pointers`, `*-min-seqs`,
+   and `:read-index` strictly coherent. Never allows lagging replicas to downgrade seq."
   [state kind subnet path raw-ptr blob-bytes]
   (let [norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
         norm-sub (when (and (string? subnet) (not (str/blank? subnet))) (str/trim subnet))
@@ -10063,50 +10202,94 @@
                       :actual-cid actual-cid}}
           (let [p-sub (str (:pointer/subnet ptr))
                 p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")
-                next-st (case kind
-                          :anchor
-                          (-> state
-                              (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
-                              (assoc-in [:artifact-blobs cid]
-                                        {:blob/cid cid
-                                         :blob/bytes blob-bytes
-                                         :blob/media-type "application/fressian"}))
+                [existing-ptr min-floor]
+                (case kind
+                  :storage-path
+                  [(or (get-in state [:storage-pointers [p-sub p-path]])
+                       (get-in state [:pointers [p-sub p-path]]))
+                   (long (or (get-in state [:storage-min-seqs [p-sub p-path]]) 0))]
 
-                          :capability
-                          (let [blob-map {:blob/cid cid
-                                          :blob/bytes blob-bytes
-                                          :blob/media-type "application/x-bitecho-capability"}]
-                            (-> state
-                                (assoc-in [:capabilities [p-sub p-path]] ptr)
-                                (assoc-in [:capability-blobs cid] blob-map)
-                                (sync-read-index-capability state p-sub p-path ptr blob-map)))
+                  :capability
+                  [(get-in state [:capabilities [p-sub p-path]]) 0]
 
-                          :bip
-                          (-> state
-                              (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
-                              (assoc-in [:artifact-blobs cid]
-                                        {:blob/cid cid
-                                         :blob/bytes blob-bytes
-                                         :blob/media-type "text/markdown"}))
+                  [(or (get-in state [:artifact-pointers [p-sub p-path]])
+                       (get-in state [:pointers [p-sub p-path]]))
+                   (long (or (get-in state [:artifact-min-seqs [p-sub p-path]]) 0))])]
+            (if-let [bad (check-remote-pointer-monotonicity state kind p-sub p-path existing-ptr ptr min-floor)]
+              bad
+              (let [next-st
+                    (case kind
+                      :anchor
+                      (let [blob-map {:blob/cid cid
+                                      :blob/bytes blob-bytes
+                                      :blob/media-type "application/fressian"}]
+                        (-> state
+                            (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                            (assoc-in [:pointers [p-sub p-path]] ptr)
+                            (assoc-in [:artifact-min-seqs [p-sub p-path]] (:pointer/seq ptr))
+                            (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path]))
+                            (assoc-in [:artifact-blobs cid] blob-map)
+                            (assoc-in [:blobs cid] blob-map)
+                            (sync-read-index-pointer state p-sub p-path :artifact ptr)))
 
-                          :artifact-path
-                          (-> state
-                              (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
-                              (assoc-in [:artifact-blobs cid]
-                                        {:blob/cid cid
-                                         :blob/bytes blob-bytes
-                                         :blob/media-type "application/octet-stream"}))
+                      :capability
+                      (let [blob-map {:blob/cid cid
+                                      :blob/bytes blob-bytes
+                                      :blob/media-type "application/x-bitecho-capability"}]
+                        (-> state
+                            (assoc-in [:capabilities [p-sub p-path]] ptr)
+                            (assoc-in [:capability-blobs cid] blob-map)
+                            (sync-read-index-capability state p-sub p-path ptr blob-map)))
 
-                          state)]
-            {:ok? true
-             :state next-st
-             :cid cid
-             :pointer ptr}))))))
+                      :bip
+                      (let [blob-map {:blob/cid cid
+                                      :blob/bytes blob-bytes
+                                      :blob/media-type "text/markdown"}]
+                        (-> state
+                            (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                            (assoc-in [:pointers [p-sub p-path]] ptr)
+                            (assoc-in [:artifact-min-seqs [p-sub p-path]] (:pointer/seq ptr))
+                            (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path]))
+                            (assoc-in [:artifact-blobs cid] blob-map)
+                            (assoc-in [:blobs cid] blob-map)
+                            (sync-read-index-pointer state p-sub p-path :artifact ptr)))
+
+                      :artifact-path
+                      (let [blob-map {:blob/cid cid
+                                      :blob/bytes blob-bytes
+                                      :blob/media-type "application/octet-stream"}]
+                        (-> state
+                            (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                            (assoc-in [:pointers [p-sub p-path]] ptr)
+                            (assoc-in [:artifact-min-seqs [p-sub p-path]] (:pointer/seq ptr))
+                            (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path]))
+                            (assoc-in [:artifact-blobs cid] blob-map)
+                            (assoc-in [:blobs cid] blob-map)
+                            (sync-read-index-pointer state p-sub p-path :artifact ptr)))
+
+                      :storage-path
+                      (let [blob-map {:blob/cid cid
+                                      :blob/bytes blob-bytes
+                                      :blob/media-type "application/octet-stream"}]
+                        (-> state
+                            (assoc-in [:storage-pointers [p-sub p-path]] ptr)
+                            (assoc-in [:pointers [p-sub p-path]] ptr)
+                            (assoc-in [:storage-min-seqs [p-sub p-path]] (:pointer/seq ptr))
+                            (assoc-in [:storage-blobs cid] blob-map)
+                            (assoc-in [:blobs cid] blob-map)
+                            (sync-read-index-pointer state p-sub p-path :storage ptr)))
+
+                      state)]
+                {:ok? true
+                 :state next-st
+                 :cid cid
+                 :pointer ptr}))))))))
 
 (defn hydrate-fetched-artifact-pointer
-  "Pure Sans-IO (#6 cold-start `artifact-list`): verifies a fetched pointer's Ed25519
-   signature fail-closed and hydrates `[:artifact-pointers [p-sub p-path]]` without
-   requiring a blob download."
+  "Pure Sans-IO (#6 / lumen-0196): verifies a fetched pointer's Ed25519 signature fail-closed,
+   enforces monotonic `(leader-term, seq)` order (rejecting lagging replicas without downgrading),
+   and hydrates `[:artifact-pointers [p-sub p-path]]`, `[:pointers [p-sub p-path]]`,
+   `[:artifact-min-seqs [p-sub p-path]]`, and `:read-index` without requiring a blob download."
   [state subnet path raw-ptr]
   (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path)]
     (if-not (:ok? v)
@@ -10118,13 +10301,61 @@
                   :kind :artifact-list}}
       (let [ptr (:pointer v)
             p-sub (str (:pointer/subnet ptr))
-            p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")]
-        {:ok? true
-         :state (-> state
-                    (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
-                    (assoc-in [:pointers [p-sub p-path]] ptr))
-         :cid (:pointer/target ptr)
-         :pointer ptr}))))
+            p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")
+            existing-ptr (or (get-in state [:artifact-pointers [p-sub p-path]])
+                             (get-in state [:pointers [p-sub p-path]]))
+            min-floor (long (or (get-in state [:artifact-min-seqs [p-sub p-path]]) 0))]
+        (if-let [bad (check-remote-pointer-monotonicity state :artifact-pointer p-sub p-path existing-ptr ptr min-floor)]
+          bad
+          (if (= existing-ptr ptr)
+            {:ok? true
+             :state state
+             :cid (:pointer/target ptr)
+             :pointer ptr}
+            {:ok? true
+             :state (-> state
+                        (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
+                        (assoc-in [:pointers [p-sub p-path]] ptr)
+                        (assoc-in [:artifact-min-seqs [p-sub p-path]] (:pointer/seq ptr))
+                        (assoc :artifact-tombstones (dissoc (or (:artifact-tombstones state) {}) [p-sub p-path]))
+                        (sync-read-index-pointer state p-sub p-path :artifact ptr))
+             :cid (:pointer/target ptr)
+             :pointer ptr}))))))
+
+(defn hydrate-fetched-storage-pointer
+  "Pure Sans-IO (lumen-0196): verifies a fetched storage pointer fail-closed, enforces
+   monotonic `(leader-term, seq)` order, and hydrates `:storage-pointers`, `:pointers`,
+   `:storage-min-seqs`, and `:read-index`."
+  [state subnet path raw-ptr]
+  (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path)]
+    (if-not (:ok? v)
+      {:ok? false
+       :state (update-in state [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+       :error (or (:error v) :remote-pointer-verify-failed)
+       :diagnose {:effect :diagnose
+                  :reason (or (:error v) :remote-pointer-verify-failed)
+                  :kind :storage-list}}
+      (let [ptr (:pointer v)
+            p-sub (str (:pointer/subnet ptr))
+            p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")
+            existing-ptr (or (get-in state [:storage-pointers [p-sub p-path]])
+                             (get-in state [:pointers [p-sub p-path]]))
+            min-floor (long (or (get-in state [:storage-min-seqs [p-sub p-path]]) 0))]
+        (if-let [bad (check-remote-pointer-monotonicity state :storage-pointer p-sub p-path existing-ptr ptr min-floor)]
+          bad
+          (if (= existing-ptr ptr)
+            {:ok? true
+             :state state
+             :cid (:pointer/target ptr)
+             :pointer ptr}
+            {:ok? true
+             :state (-> state
+                        (assoc-in [:storage-pointers [p-sub p-path]] ptr)
+                        (assoc-in [:pointers [p-sub p-path]] ptr)
+                        (assoc-in [:storage-min-seqs [p-sub p-path]] (:pointer/seq ptr))
+                        (sync-read-index-pointer state p-sub p-path :storage ptr))
+             :cid (:pointer/target ptr)
+             :pointer ptr}))))))
 
 (def max-artifact-list-readthrough-entries
   "Maximum number of pointer entries hydrated per cold-start `/artifact/v1/list` read-through.
@@ -10133,10 +10364,11 @@
   128)
 
 (defn hydrate-fetched-artifact-list
-  "Pure Sans-IO (#6 cold-start `artifact-list` batch hydration, Axiom L2/L3 + Lumen L1):
+  "Pure Sans-IO (#6 / lumen-0196 `artifact-list` batch hydration, Axiom L2/L3 + Lumen L1):
    verifies up to `max-artifact-list-readthrough-entries` pointers fail-closed via
    `hydrate-fetched-artifact-pointer`, ALWAYS threading state forward so verification
-   failures increment `[:diagnostics :remote-pointer-verify-failed]` (zero silent drops),
+   failures increment `[:diagnostics :remote-pointer-verify-failed]`, lagging seqs increment
+   `:stale-ignored-count` + `[:diagnostics :stale-remote-pointer-ignored]` without downgrading,
    and counts `[:diagnostics :artifact-list-readthrough-truncated]` when truncated."
   [state subnet raw-entries]
   (let [entries (if (sequential? raw-entries) (vec raw-entries) [])
@@ -10167,10 +10399,34 @@
                                       :kind :artifact-list
                                       :subnet subnet}))
            (let [hyd (hydrate-fetched-artifact-pointer (:state acc) subnet p-path raw-ptr)]
-             (if (:ok? hyd)
+             (cond
+               (:ok? hyd)
                (-> acc
                    (assoc :state (:state hyd))
                    (update :hydrated-count inc))
+
+               (= :stale-remote-pointer (:error hyd))
+               (-> acc
+                   (assoc :state (:state hyd))
+                   (update :stale-ignored-count (fnil inc 0))
+                   (update :effects conj (or (:diagnose hyd)
+                                             {:effect :diagnose
+                                              :reason :stale-remote-pointer
+                                              :kind :artifact-list
+                                              :subnet subnet})))
+
+               (= :remote-pointer-equivocation (:error hyd))
+               (-> acc
+                   (assoc :state (:state hyd))
+                   (update :equivocation-count (fnil inc 0))
+                   (update :failed-count inc)
+                   (update :effects conj (or (:diagnose hyd)
+                                             {:effect :diagnose
+                                              :reason :remote-pointer-equivocation
+                                              :kind :artifact-list
+                                              :subnet subnet})))
+
+               :else
                (-> acc
                    (assoc :state (:state hyd))
                    (update :failed-count inc)
@@ -10182,6 +10438,87 @@
      {:state st0
       :hydrated-count 0
       :failed-count 0
+      :stale-ignored-count 0
+      :equivocation-count 0
+      :truncated? truncated?
+      :total-entries total
+      :effects eff0}
+     capped)))
+
+(defn hydrate-fetched-storage-list
+  "Pure Sans-IO (lumen-0196 `storage-list` batch hydration): verifies up to
+   `max-artifact-list-readthrough-entries` storage pointers fail-closed via
+   `hydrate-fetched-storage-pointer` with monotonic seq protection."
+  [state subnet raw-entries]
+  (let [entries (if (sequential? raw-entries) (vec raw-entries) [])
+        total (count entries)
+        truncated? (> total max-artifact-list-readthrough-entries)
+        capped (if truncated? (subvec entries 0 max-artifact-list-readthrough-entries) entries)
+        st0 (if truncated?
+              (update-in state [:diagnostics :artifact-list-readthrough-truncated] (fnil inc 0))
+              state)
+        eff0 (if truncated?
+               [{:effect :diagnose
+                 :reason :artifact-list-readthrough-truncated
+                 :subnet subnet
+                 :total total
+                 :limit max-artifact-list-readthrough-entries}]
+               [])]
+    (reduce
+     (fn [acc e]
+       (let [raw-ptr (if (map? e) (or (get e "pointer") (:pointer e) e) e)
+             norm-ptr (core-infra/normalize-artifact-pointer raw-ptr)
+             p-path (when norm-ptr (:pointer/path norm-ptr))]
+         (if-not (and (string? p-path) (not (str/blank? p-path)))
+           (-> acc
+               (update :state update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+               (update :failed-count inc)
+               (update :effects conj {:effect :diagnose
+                                      :reason :remote-pointer-missing-path
+                                      :kind :storage-list
+                                      :subnet subnet}))
+           (let [hyd (hydrate-fetched-storage-pointer (:state acc) subnet p-path raw-ptr)]
+             (cond
+               (:ok? hyd)
+               (-> acc
+                   (assoc :state (:state hyd))
+                   (update :hydrated-count inc))
+
+               (= :stale-remote-pointer (:error hyd))
+               (-> acc
+                   (assoc :state (:state hyd))
+                   (update :stale-ignored-count (fnil inc 0))
+                   (update :effects conj (or (:diagnose hyd)
+                                             {:effect :diagnose
+                                              :reason :stale-remote-pointer
+                                              :kind :storage-list
+                                              :subnet subnet})))
+
+               (= :remote-pointer-equivocation (:error hyd))
+               (-> acc
+                   (assoc :state (:state hyd))
+                   (update :equivocation-count (fnil inc 0))
+                   (update :failed-count inc)
+                   (update :effects conj (or (:diagnose hyd)
+                                             {:effect :diagnose
+                                              :reason :remote-pointer-equivocation
+                                              :kind :storage-list
+                                              :subnet subnet})))
+
+               :else
+               (-> acc
+                   (assoc :state (:state hyd))
+                   (update :failed-count inc)
+                   (update :effects conj (or (:diagnose hyd)
+                                             {:effect :diagnose
+                                              :reason (or (:error hyd) :remote-pointer-verify-failed)
+                                              :kind :storage-list
+                                              :subnet subnet}))))))))
+     {:state st0
+      :hydrated-count 0
+      :failed-count 0
+      :stale-ignored-count 0
+      :equivocation-count 0
       :truncated? truncated?
       :total-entries total
       :effects eff0}

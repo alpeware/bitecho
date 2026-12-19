@@ -2457,66 +2457,158 @@
                              (cb (cache/inject-hydrated-blob @state-atom cid u8)))
                            (legacy-blob-get!))))
                       (legacy-blob-get!))))))))
-        local-cid (cache/resolve-read-target-cid @state-atom "artifact-get" cmd-map)]
-    (if local-cid
-      (fetch-blob-or-done! local-cid)
-      (let [req-path (or (get cmd-map "path") (:path cmd-map))
-            norm-path (when (string? req-path) (str/replace (str/trim req-path) #"^/+" ""))
-            req-sub (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri)]
-        (if-not (and base (not (str/blank? (str norm-path))))
-          (cb @state-atom)
-          (let [legacy-ptr-get!
-                (fn []
-                  (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str req-sub))
-                                 "&path=" (js/encodeURIComponent norm-path))
-                        hdrs (when has-rpc-creds?
-                               (node-read-auth-headers rpc-pk rpc-sk "GET" "/artifact/v1/pointer" (str req-sub)))]
-                    (http-get-string!
-                     url 10000 hdrs
-                     (fn [body]
-                       (if-not (and (string? body) (not (str/blank? body)))
-                         (cb @state-atom)
-                         (let [parsed (or (try (edn/read-string body) (catch :default _ nil))
-                                          (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
-                               raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
-                               v (core-infra/verify-fetched-artifact-pointer raw-ptr req-sub norm-path)]
-                           (if-not (:ok? v)
-                             (do
-                               (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
-                               (cb @state-atom))
-                             (let [ptr (:pointer v)
-                                   p-sub (str (:pointer/subnet ptr))
-                                   p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")]
-                               (swap! state-atom assoc-in [:artifact-pointers [p-sub p-path]] ptr)
-                               (fetch-blob-or-done! (:pointer/target ptr))))))))))]
-            (if has-rpc-creds?
-              (ln-shared/storage-rpc-pointer-get!
-               state-atom
-               {:subnet (str req-sub)
-                :path norm-path
-                :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-                :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
-               {:pubkey-hex rpc-pk
-                :privkey-bytes rpc-sk
-                :relay-url base
-                :relay-only? true
-                :wire-available? false}
-               {:send-http-rpc! node-http-rpc-sender!}
-               (fn [rpc-res]
-                 (if-not (:ok? rpc-res)
-                   (legacy-ptr-get!)
-                   (let [raw-ptr (or (get-in rpc-res [:data :pointer]) (:data rpc-res))
-                         v (core-infra/verify-fetched-artifact-pointer raw-ptr req-sub norm-path)]
-                     (if-not (:ok? v)
-                       (do
-                         (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
-                         (legacy-ptr-get!))
-                       (let [ptr (:pointer v)
-                             p-sub (str (:pointer/subnet ptr))
-                             p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")]
-                         (swap! state-atom assoc-in [:artifact-pointers [p-sub p-path]] ptr)
-                         (fetch-blob-or-done! (:pointer/target ptr))))))))
-              (legacy-ptr-get!))))))))
+        sync? (boolean (or (true? (get cmd-map "sync"))
+                           (true? (:sync cmd-map))
+                           (true? (:sync? cmd-map))))
+        raw-cid (or (get cmd-map "cid") (:cid cmd-map))
+        explicit-cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
+                       (str/lower-case (str/trim raw-cid)))
+        req-path (or (get cmd-map "path") (:path cmd-map))
+        norm-path (when (and (string? req-path) (not (str/blank? (str req-path))))
+                    (str/replace (str/trim (str req-path)) #"^/+" ""))
+        req-sub (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
+                    (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri)
+        cached-ptr-cid (when (and (nil? explicit-cid) norm-path)
+                         (get-in @state-atom [:artifact-pointers [(str req-sub) norm-path] :pointer/target]))
+        local-cid (cache/resolve-read-target-cid @state-atom "artifact-get" cmd-map)
+        fallback-cid (or local-cid cached-ptr-cid)
+        hot-blob? (boolean (and fallback-cid
+                                (or (get-in @state-atom [:artifact-blobs fallback-cid])
+                                    (get-in @state-atom [:blobs fallback-cid]))))
+        fetch-synced-blob!
+        (fn [target-cid]
+          (if-not (and target-cid (string? target-cid) (not (str/blank? target-cid)))
+            (cb @state-atom)
+            (let [done-cb (fn [st]
+                            (if (or (get-in st [:artifact-blobs target-cid])
+                                    (get-in st [:blobs target-cid]))
+                              (cb (vary-meta st assoc :bitecho/sync-completed? true))
+                              (cb st)))]
+              (if-let [hot (or (get-in @state-atom [:artifact-blobs target-cid])
+                               (get-in @state-atom [:blobs target-cid]))]
+                (done-cb (cache/inject-hydrated-blob @state-atom target-cid hot))
+                (let [hyd (if state-file
+                            (hydrate-cache-blob! state-file @state-atom target-cid opts)
+                            {:hit? false :state @state-atom})]
+                  (if (:hit? hyd)
+                    (done-cb (cache/inject-hydrated-blob (:state hyd) target-cid (:bytes hyd)))
+                    (let [orig-cb cb]
+                      (if-not base
+                        (orig-cb (:state hyd))
+                        (let [legacy-blob-get!
+                              (fn []
+                                (let [sub-for-auth (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
+                                      blob-path (str "/artifact/v1/blob/" target-cid)
+                                      hdrs (when has-rpc-creds?
+                                             (node-read-auth-headers rpc-pk rpc-sk "GET" blob-path sub-for-auth))]
+                                  (http-get-bytes!
+                                   (str base blob-path (when (and sub-for-auth (not (str/blank? (str sub-for-auth))))
+                                                         (str "?subnet=" (js/encodeURIComponent (str sub-for-auth)))))
+                                   nil 15000 (when hdrs {:headers hdrs})
+                                   (fn [res]
+                                     (if-not (:ok? res)
+                                       (orig-cb @state-atom)
+                                       (let [u8 (crypto/compact-u8 (:bytes res))
+                                             actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
+                                         (if (not= actual-cid target-cid)
+                                           (do
+                                             (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                                             (orig-cb @state-atom))
+                                           (do
+                                             (when state-dir
+                                               (try (write-cache-blob! state-dir target-cid u8) (catch :default _ nil)))
+                                             (done-cb (cache/inject-hydrated-blob @state-atom target-cid u8))))))))))]
+                          (if has-rpc-creds?
+                            (ln-shared/storage-rpc-get-blob!
+                             state-atom
+                             {:cid target-cid
+                              :subnet (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
+                              :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+                              :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
+                             {:pubkey-hex rpc-pk
+                              :privkey-bytes rpc-sk
+                              :relay-url base
+                              :relay-only? true
+                              :wire-available? false}
+                             {:send-http-rpc! node-http-rpc-sender!}
+                             (fn [rpc-res]
+                               (if (:ok? rpc-res)
+                                 (let [u8 (crypto/compact-u8 (:bytes rpc-res))]
+                                   (when state-dir
+                                     (try (write-cache-blob! state-dir target-cid u8) (catch :default _ nil)))
+                                   (done-cb (cache/inject-hydrated-blob @state-atom target-cid u8)))
+                                 (legacy-blob-get!))))
+                            (legacy-blob-get!)))))))))))]
+    (cond
+      explicit-cid
+      (if-let [hot (or (get-in @state-atom [:artifact-blobs explicit-cid])
+                       (get-in @state-atom [:blobs explicit-cid]))]
+        (cb (cache/inject-hydrated-blob @state-atom explicit-cid hot))
+        (fetch-blob-or-done! explicit-cid))
+
+      (and (not sync?) fallback-cid)
+      (if hot-blob?
+        (cb @state-atom)
+        (fetch-blob-or-done! fallback-cid))
+
+      (not (and base norm-path))
+      (if fallback-cid
+        (if hot-blob? (cb @state-atom) (fetch-blob-or-done! fallback-cid))
+        (cb @state-atom))
+
+      :else
+      (let [apply-remote-pointer!
+            (fn [raw-ptr on-invalid]
+              (let [hb (volatile! nil)
+                    _ (swap! state-atom
+                             (fn [st]
+                               (let [h (light-core/hydrate-fetched-artifact-pointer st req-sub norm-path raw-ptr)]
+                                 (vreset! hb h)
+                                 (:state h))))
+                    hyd @hb]
+                (cond
+                  (:ok? hyd)
+                  (fetch-synced-blob! (:cid hyd))
+
+                  (= :stale-remote-pointer (:error hyd))
+                  (fetch-synced-blob! fallback-cid)
+
+                  :else
+                  (on-invalid))))
+            legacy-ptr-get!
+            (fn []
+              (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent (str req-sub))
+                             "&path=" (js/encodeURIComponent norm-path))
+                    hdrs (when has-rpc-creds?
+                           (node-read-auth-headers rpc-pk rpc-sk "GET" "/artifact/v1/pointer" (str req-sub)))]
+                (http-get-string!
+                 url 10000 hdrs
+                 (fn [body]
+                   (if-not (and (string? body) (not (str/blank? body)))
+                     (fetch-synced-blob! fallback-cid)
+                     (let [parsed (or (try (edn/read-string body) (catch :default _ nil))
+                                      (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
+                           raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))]
+                       (apply-remote-pointer! raw-ptr #(fetch-synced-blob! fallback-cid))))))))]
+        (if has-rpc-creds?
+          (ln-shared/storage-rpc-pointer-get!
+           state-atom
+           {:subnet (str req-sub)
+            :path norm-path
+            :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+            :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
+           {:pubkey-hex rpc-pk
+            :privkey-bytes rpc-sk
+            :relay-url base
+            :relay-only? true
+            :wire-available? false}
+           {:send-http-rpc! node-http-rpc-sender!}
+           (fn [rpc-res]
+             (if-not (:ok? rpc-res)
+               (legacy-ptr-get!)
+               (let [raw-ptr (or (get-in rpc-res [:data :pointer]) (:data rpc-res))]
+                 (apply-remote-pointer! raw-ptr legacy-ptr-get!)))))
+          (legacy-ptr-get!))))))
 
 (defn hydrate-pointer-readthrough-async!
   "D2 / BIP-037 Wave 4 (Node.js): Fail-closed HTTP pointer-layer read-through on local cache miss for
@@ -2563,7 +2655,9 @@
                                    (let [cached-ptr (get-in @state-atom [:capabilities [q-sub p-path]])
                                          cached-blob (get-in @state-atom [:capability-blobs cid])]
                                      (cond
-                                       (and cached-ptr cached-blob)
+                                       (and cached-ptr cached-blob
+                                            (>= (long (or (:pointer/seq cached-ptr) 0))
+                                                (long (or (:pointer/seq norm-ptr) 0))))
                                        (step (rest rem))
 
                                        (and cached-blob (bytes? (:blob/bytes cached-blob)))
@@ -2621,7 +2715,7 @@
                                       (run-queries (rest rem-q)))))))))))]
                (run-queries queries)))
 
-           (= :artifact-list kind)
+           (or (= :artifact-list kind) (= :storage-list kind))
            (let [prefix (str (or (:prefix plan) ""))
                  list-url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str sub))
                                "&prefix=" (js/encodeURIComponent prefix))
@@ -2635,9 +2729,12 @@
                       raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
                                       (when (sequential? parsed) parsed)
                                       [])
-                      hyd-list (light-core/hydrate-fetched-artifact-list @state-atom sub raw-entries)]
-                  (reset! state-atom (:state hyd-list))
-                  (cb @state-atom)))))
+                      new-st (swap! state-atom
+                                    (fn [st]
+                                      (:state (if (= :storage-list kind)
+                                                (light-core/hydrate-fetched-storage-list st sub raw-entries)
+                                                (light-core/hydrate-fetched-artifact-list st sub raw-entries)))))]
+                  (cb new-st)))))
 
            (= :artifact-cid kind)
            (let [cid (:cid plan)
@@ -7176,7 +7273,10 @@
             pid (or (get control-data "pid") (get control-data :pid))
             port (or (:control-port opts) (get control-data "port") (get control-data :port))
             token (or (get control-data "token") (get control-data :token))
-            eff-cmd (if (and (:auto-sync? opts) (contains? #{"account" "escrows"} (get cmd-map "cmd")))
+            eff-cmd (if (and (not (contains? cmd-map "sync"))
+                             (not (contains? cmd-map :sync))
+                             (or (true? (:sync? opts))
+                                 (and (:auto-sync? opts) (contains? #{"account" "escrows"} (get cmd-map "cmd")))))
                       (assoc cmd-map "sync" true)
                       cmd-map)
             timeout-ms (or (:timeout-ms opts)

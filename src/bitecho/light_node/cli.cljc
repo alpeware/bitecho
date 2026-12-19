@@ -499,40 +499,93 @@
                    (if (js/isNaN n) default-val n)))
         (catch #?(:clj Exception :cljs :default) _ default-val)))))
 
-(defn- has-flag?
+(defn- explicit-bool-flag
+  "Returns `true`, `false`, or `nil` (absent) for boolean `flag` in `tokens`.
+   Respects `--` end-of-options sentinel, case-insensitive flag/value tokens,
+   last-wins precedence, and skips value args of `schema/value-taking-cli-flags`."
   [tokens flag]
   (if (map? tokens)
-    (boolean (or (get tokens (flag->kw flag))
-                 (get tokens (flag->str-k flag))
-                 (get tokens (flag->snake-k flag))
-                 (get tokens flag)))
+    (let [cand-keys [(flag->kw flag) (flag->str-k flag) (flag->snake-k flag) flag]
+          matched-k (some #(when (contains? tokens %) %) cand-keys)]
+      (when (some? matched-k)
+        (let [v (get tokens matched-k)]
+          (cond
+            (boolean? v) v
+            (string? v) (let [lv (str/lower-case (str/trim v))]
+                          (cond
+                            (= lv "true") true
+                            (= lv "false") false
+                            :else false))
+            :else (boolean v)))))
     (let [v (vec tokens)
           n (count v)
-          eq-prefix (str flag "=")
-          valued? (contains? schema/value-taking-cli-flags flag)]
+          norm-flag (str/lower-case (str flag))
+          eq-prefix (str norm-flag "=")]
       (loop [i 0
-             acc false]
+             acc nil]
         (if (>= i n)
           acc
-          (let [t (nth v i)]
+          (let [t (nth v i)
+                lt (when (string? t) (str/lower-case t))]
             (cond
               (= t "--")
               acc
 
-              (= t flag)
+              (= lt norm-flag)
               (recur (inc i) true)
 
-              (and (string? t) (str/starts-with? t eq-prefix))
-              (if valued?
-                (recur (inc i) true)
-                (let [s (str/lower-case (str/trim (subs t (count eq-prefix))))]
-                  (recur (inc i) (= s "true"))))
+              (and lt (str/starts-with? lt eq-prefix))
+              (let [s (str/lower-case (str/trim (subs t (count eq-prefix))))]
+                (recur (inc i) (= s "true")))
 
-              (and (string? t) (contains? schema/value-taking-cli-flags t))
+              (and lt (contains? schema/value-taking-cli-flags lt))
               (recur (+ i 2) acc)
 
               :else
               (recur (inc i) acc))))))))
+
+(defn- has-flag?
+  [tokens flag]
+  (let [norm-flag (str/lower-case (str flag))
+        valued? (contains? schema/value-taking-cli-flags norm-flag)]
+    (if (map? tokens)
+      (let [cand-keys [(flag->kw flag) (flag->str-k flag) (flag->snake-k flag) flag]
+            matched-k (some #(when (contains? tokens %) %) cand-keys)]
+        (if (nil? matched-k)
+          false
+          (let [v (get tokens matched-k)]
+            (cond
+              (boolean? v) v
+              (string? v) (if valued?
+                            (not (str/blank? v))
+                            (= "true" (str/lower-case (str/trim v))))
+              :else (boolean v)))))
+      (if-not valued?
+        (true? (explicit-bool-flag tokens norm-flag))
+        (let [v (vec tokens)
+              n (count v)
+              eq-prefix (str flag "=")]
+          (loop [i 0
+                 acc false]
+            (if (>= i n)
+              acc
+              (let [t (nth v i)
+                    lt (when (string? t) (str/lower-case t))]
+                (cond
+                  (= t "--")
+                  acc
+
+                  (= t flag)
+                  (recur (inc i) true)
+
+                  (and (string? t) (str/starts-with? t eq-prefix))
+                  (recur (inc i) true)
+
+                  (and lt (contains? schema/value-taking-cli-flags lt))
+                  (recur (+ i 2) acc)
+
+                  :else
+                  (recur (inc i) acc))))))))))
 
 (defn- parse-tokens-into-opts-and-args
   [tokens]
@@ -912,12 +965,12 @@
           min-bal (assoc "min_balance" min-bal)))
 
       "account"
-      (let [sync? (has-flag? clean-tokens "--sync")
+      (let [sync-v (explicit-bool-flag clean-tokens "--sync")
             b (extract-long-flag clean-tokens "--balance" nil)
             s (extract-long-flag clean-tokens "--seq" nil)
             m {"cmd" "account"}]
         (cond-> m
-          sync? (assoc "sync" true)
+          (some? sync-v) (assoc "sync" sync-v)
           b (assoc "balance" b)
           s (assoc "seq" s)))
 
@@ -1000,9 +1053,9 @@
           eid (assoc "escrow_id" eid "intent_id" eid)))
 
       "escrows"
-      (let [sync? (has-flag? clean-tokens "--sync")]
+      (let [sync-v (explicit-bool-flag clean-tokens "--sync")]
         (cond-> {"cmd" "escrows"}
-          sync? (assoc "sync" true)))
+          (some? sync-v) (assoc "sync" sync-v)))
 
       "submit-vouchers" {"cmd" "submit-vouchers"}
       "query-chain-state" {"cmd" "query-chain-state"}
@@ -1264,13 +1317,15 @@
             ptr-file (extract-flag-value clean-tokens "--pointer-file" nil)
             blob-file (extract-flag-value clean-tokens "--blob-file" nil)
             anch-file (extract-flag-value clean-tokens "--anchor-file" nil)
+            sync-v (explicit-bool-flag clean-tokens "--sync")
             m {"cmd" "verify-subnet-anchor"}]
         (cond-> m
           sub (assoc "subnet_id" sub)
           psub (assoc "parent_subnet" psub)
           ptr-file (assoc "pointer_file" ptr-file)
           blob-file (assoc "blob_file" blob-file)
-          anch-file (assoc "anchor_file" anch-file)))
+          anch-file (assoc "anchor_file" anch-file)
+          (some? sync-v) (assoc "sync" sync-v)))
 
       "wait"
       (let [t (or (extract-long-flag clean-tokens "--timeout-ms" nil)
@@ -1502,7 +1557,7 @@
             min-seq (extract-long-flag clean-tokens "--min-seq" nil)
             out-file (or (extract-flag-value clean-tokens "--out" nil)
                          (extract-flag-value clean-tokens "--out-file" nil))
-            local-only? (has-flag? clean-tokens "--local-only")
+            local-only-v (explicit-bool-flag clean-tokens "--local-only")
             mode (extract-flag-value clean-tokens "--mode" nil)
             b (extract-long-flag clean-tokens "--burn" nil)
             m {"cmd" "storage-put" "slot" slot "slot_id" slot}]
@@ -1515,7 +1570,7 @@
           seq-num (assoc "seq" seq-num)
           min-seq (assoc "min_seq" min-seq)
           out-file (assoc "out_file" out-file)
-          local-only? (assoc "local_only" true)
+          (some? local-only-v) (assoc "local_only" local-only-v)
           mode (assoc "mode" mode)
           (some? b) (assoc "burn" b)))
 
@@ -1528,18 +1583,24 @@
             min-seq (or (extract-long-flag clean-tokens "--min-seq" nil)
                         (extract-long-flag clean-tokens "--min-expected-seq" nil))
             out-file (extract-flag-value clean-tokens "--out-file" nil)
+            sync-v (explicit-bool-flag clean-tokens "--sync")
             m {"cmd" "storage-get" "slot" slot "slot_id" slot}]
         (cond-> m
           sub (assoc "subnet_id" sub)
           min-seq (assoc "min_seq" min-seq "min_expected_seq" min-seq)
-          out-file (assoc "out_file" out-file)))
+          out-file (assoc "out_file" out-file)
+          (some? sync-v) (assoc "sync" sync-v)))
 
       "storage-list"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
                     (extract-flag-value clean-tokens "--subnet" nil))
+            sync-v (explicit-bool-flag clean-tokens "--sync")
+            local-only-v (explicit-bool-flag clean-tokens "--local-only")
             m {"cmd" "storage-list"}]
         (cond-> m
-          sub (assoc "subnet_id" sub)))
+          sub (assoc "subnet_id" sub)
+          (some? sync-v) (assoc "sync" sync-v)
+          (some? local-only-v) (assoc "local_only" local-only-v)))
 
       "capability-publish"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
@@ -1583,13 +1644,15 @@
             path (extract-flag-value clean-tokens "--path" nil)
             min-seq (or (extract-long-flag clean-tokens "--min-seq" nil)
                         (extract-long-flag clean-tokens "--min-expected-seq" nil))
+            sync-v (explicit-bool-flag clean-tokens "--sync")
             m {"cmd" "capability-resolve"}]
         (cond-> m
           sub (assoc "subnet_id" sub)
           cap-id (assoc "capability_id" cap-id)
           auth (assoc "authority" auth)
           path (assoc "path" path)
-          min-seq (assoc "min_seq" min-seq "min_expected_seq" min-seq)))
+          min-seq (assoc "min_seq" min-seq "min_expected_seq" min-seq)
+          (some? sync-v) (assoc "sync" sync-v)))
 
       "capability-list"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
@@ -1598,11 +1661,15 @@
                          (extract-flag-value clean-tokens "--type" nil))
             auth (or (extract-flag-value clean-tokens "--authority" nil)
                      (extract-flag-value clean-tokens "--pubkey" nil))
+            sync-v (explicit-bool-flag clean-tokens "--sync")
+            local-only-v (explicit-bool-flag clean-tokens "--local-only")
             m {"cmd" "capability-list"}]
         (cond-> m
           sub (assoc "subnet_id" sub)
           cap-type (assoc "capability_type" cap-type)
-          auth (assoc "authority" auth)))
+          auth (assoc "authority" auth)
+          (some? sync-v) (assoc "sync" sync-v)
+          (some? local-only-v) (assoc "local_only" local-only-v)))
 
       "puzzle-hash"
       (let [psrc (extract-flag-value clean-tokens "--puzzle-source" nil)
@@ -1713,10 +1780,12 @@
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
                     (extract-flag-value clean-tokens "--subnet" nil))
             bip-id (extract-flag-value clean-tokens "--bip-id" nil)
+            sync-v (explicit-bool-flag clean-tokens "--sync")
             m {"cmd" "bip-status"}]
         (cond-> m
           sub (assoc "subnet_id" sub)
-          bip-id (assoc "bip_id" bip-id)))
+          bip-id (assoc "bip_id" bip-id)
+          (some? sync-v) (assoc "sync" sync-v)))
 
       "bounties"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
@@ -1943,13 +2012,15 @@
                          (extract-flag-value clean-tokens "--out-file" nil)
                          (extract-flag-value clean-tokens "--file" nil))
             relay-url (extract-flag-value clean-tokens "--relay-url" nil)
+            sync-v (explicit-bool-flag clean-tokens "--sync")
             m {"cmd" "artifact-get" "subnet_id" sub}]
         (-> (cond-> m
               path (assoc "path" path)
               cid (assoc "cid" cid)
               auth (assoc "authority" auth)
               out-file (assoc "out_file" out-file)
-              relay-url (assoc "relay_url" relay-url))
+              relay-url (assoc "relay_url" relay-url)
+              (some? sync-v) (assoc "sync" sync-v))
             (assoc-relay-pool-flags clean-tokens)))
 
       "artifact-list"
@@ -1960,12 +2031,16 @@
             auth (or (extract-flag-value clean-tokens "--authority" nil)
                      (extract-flag-value clean-tokens "--pubkey" nil))
             relay-url (extract-flag-value clean-tokens "--relay-url" nil)
+            sync-v (explicit-bool-flag clean-tokens "--sync")
+            local-only-v (explicit-bool-flag clean-tokens "--local-only")
             m {"cmd" "artifact-list"}]
         (cond-> m
           sub (assoc "subnet_id" sub)
           prefix (assoc "prefix" prefix "path" prefix)
           auth (assoc "authority" auth)
-          relay-url (assoc "relay_url" relay-url)))
+          relay-url (assoc "relay_url" relay-url)
+          (some? sync-v) (assoc "sync" sync-v)
+          (some? local-only-v) (assoc "local_only" local-only-v)))
 
       "artifact-revoke"
       (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)

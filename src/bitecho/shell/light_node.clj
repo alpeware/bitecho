@@ -579,13 +579,23 @@
                               #(reset! box %))
                              (when (:ok? @box)
                                (let [raw-ptr (or (get-in @box [:data :pointer]) (:data @box))
-                                     v (core-infra/verify-fetched-artifact-pointer raw-ptr norm-sub norm-path)]
-                                 (if (:ok? v)
-                                   {:ok? true :pointer (:pointer v) :source (str base "/relay/v1/send") :transport (:transport @box)}
-                                   (do
-                                     (when state-atom
-                                       (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0)))
-                                     nil))))))
+                                     hyd (if state-atom
+                                           (let [hb (volatile! nil)]
+                                             (swap! state-atom
+                                                    (fn [st]
+                                                      (let [h (light-core/hydrate-fetched-artifact-pointer st norm-sub norm-path raw-ptr)]
+                                                        (vreset! hb h)
+                                                        (:state h))))
+                                             @hb)
+                                           (light-core/hydrate-fetched-artifact-pointer
+                                            (light-core/init-light-state {:pubkey (or rpc-pk "")} {})
+                                            norm-sub norm-path raw-ptr))]
+                                 (cond
+                                   (:ok? hyd)
+                                   {:ok? true :pointer (:pointer hyd) :source (str base "/relay/v1/send") :transport (:transport @box)}
+                                   (= :stale-remote-pointer (:error hyd))
+                                   {:ok? false :stale? true :pointer (:pointer hyd) :source (str base "/relay/v1/send") :transport (:transport @box)}
+                                   :else nil)))))
                  res (or rpc-res
                          (let [eff-sub (or norm-sub config/default-network-uri)
                                q-sub (java.net.URLEncoder/encode eff-sub "UTF-8")
@@ -604,22 +614,26 @@
                                        parsed (or (try (edn/read-string body) (catch Exception _ nil))
                                                   (try (json/read-str body) (catch Exception _ nil)))
                                        raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))
-                                       v (core-infra/verify-fetched-artifact-pointer raw-ptr norm-sub norm-path)]
-                                   (if (:ok? v)
-                                     {:ok? true :pointer (:pointer v) :source url}
-                                     (do
-                                       (when state-atom
-                                         (swap! state-atom update-in [:diagnostics :remote-pointer-verify-failed] (fnil inc 0)))
-                                       nil)))))
+                                       hyd (if state-atom
+                                             (let [hb (volatile! nil)]
+                                               (swap! state-atom
+                                                      (fn [st]
+                                                        (let [h (light-core/hydrate-fetched-artifact-pointer st norm-sub norm-path raw-ptr)]
+                                                          (vreset! hb h)
+                                                          (:state h))))
+                                               @hb)
+                                             (light-core/hydrate-fetched-artifact-pointer
+                                              (light-core/init-light-state {:pubkey (or rpc-pk "")} {})
+                                              norm-sub norm-path raw-ptr))]
+                                   (cond
+                                     (:ok? hyd) {:ok? true :pointer (:pointer hyd) :source url}
+                                     (= :stale-remote-pointer (:error hyd)) {:ok? false :stale? true :pointer (:pointer hyd) :source url}
+                                     :else nil))))
                              (catch Exception _ nil))))]
-             (if (:ok? res)
-               (let [ptr (:pointer res)
-                     p-sub (str (:pointer/subnet ptr))
-                     p-path (str/replace (str/trim (str (:pointer/path ptr))) #"^/+" "")]
-                 (when state-atom
-                   (swap! state-atom assoc-in [:artifact-pointers [p-sub p-path]] ptr))
-                 res)
-               (recur (rest rem))))))))))
+             (cond
+               (:ok? res) res
+               (:stale? res) res
+               :else (recur (rest rem))))))))))
 
 (defn- fetch-keybox-bundle-jvm!
   "Bounded runtime executor for `:http/fetch-keybox-bundle` on JVM when unlocked `:kem-member-keys` exist."
@@ -886,32 +900,54 @@
    (maybe-hydrate-state-for-read! state-dir state-atom eff-verb cmd-map relay-urls nil))
   ([state-dir state-atom eff-verb cmd-map relay-urls rpc-opts]
    (let [urls (or (seq relay-urls)
-                  (seq (remove str/blank? [(get cmd-map "relay_url") (get cmd-map "relay")])))]
+                  (seq (remove str/blank? [(get cmd-map "relay_url") (get cmd-map "relay")])))
+         sync? (boolean (or (true? (get cmd-map "sync"))
+                            (true? (:sync cmd-map))
+                            (true? (:sync? cmd-map))))
+         raw-cid (or (get cmd-map "cid") (:cid cmd-map))
+         explicit-cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
+                        (str/lower-case (str/trim raw-cid)))
+         sync-attempted? (atom false)]
      (when (and (= eff-verb "artifact-get")
                 (seq urls)
-                (nil? (cache/resolve-read-target-cid @state-atom eff-verb cmd-map)))
+                (nil? explicit-cid)
+                (or sync?
+                    (nil? (cache/resolve-read-target-cid @state-atom eff-verb cmd-map))))
        (when-let [req-path (or (get cmd-map "path") (:path cmd-map))]
-         (let [req-sub (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri)]
-           (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub req-path rpc-opts))))
+         (let [req-sub (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
+                           (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri)
+               ptr-res (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub req-path rpc-opts)]
+           (when (or (:ok? ptr-res) (:stale? ptr-res))
+             (reset! sync-attempted? true)))))
      (let [st @state-atom
-           chain-cids (if state-dir (cache/resolve-read-chain-cids st eff-verb cmd-map) [])]
-       (if (seq chain-cids)
-         (reduce (fn [cur-st target-cid]
-                   (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
-                     (if (:ok? hyd)
-                       (cache/inject-hydrated-blob cur-st target-cid (:blob hyd))
-                       (if (and (= eff-verb "artifact-get") (seq urls))
-                         (let [rem (some (fn [u]
-                                           (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid rpc-opts)]
-                                             (when (:ok? r) r)))
-                                         urls)]
-                           (if (:ok? rem)
-                             (cache/inject-hydrated-blob cur-st target-cid (:blob rem))
-                             cur-st))
-                         cur-st))))
-                 st
-                 chain-cids)
-         st)))))
+           chain-cids (if state-dir (cache/resolve-read-chain-cids st eff-verb cmd-map) [])
+           hyd-st (if (seq chain-cids)
+                    (reduce (fn [cur-st target-cid]
+                              (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
+                                (if (:ok? hyd)
+                                  (cache/inject-hydrated-blob cur-st target-cid (:blob hyd))
+                                  (if (and (= eff-verb "artifact-get") (seq urls))
+                                    (let [rem (some (fn [u]
+                                                      (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid rpc-opts)]
+                                                        (when (:ok? r) r)))
+                                                    urls)]
+                                      (if (:ok? rem)
+                                        (cache/inject-hydrated-blob cur-st target-cid (:blob rem))
+                                        cur-st))
+                                    cur-st))))
+                            st
+                            chain-cids)
+                    st)]
+       (if (and @sync-attempted?
+                (let [req-path (or (get cmd-map "path") (:path cmd-map))
+                      norm-path (when req-path (str/replace (str/trim (str req-path)) #"^/+" ""))
+                      req-sub (str (or (get cmd-map "subnet_id") (get cmd-map "subnet-id")
+                                       (:subnet-id cmd-map) (:subnet-id hyd-st) config/default-network-uri))
+                      tcid (when norm-path (get-in hyd-st [:artifact-pointers [req-sub norm-path] :pointer/target]))]
+                  (and tcid (or (get-in hyd-st [:artifact-blobs tcid])
+                                (get-in hyd-st [:blobs tcid])))))
+         (vary-meta hyd-st assoc :bitecho/sync-completed? true)
+         hyd-st)))))
 
 (defn hydrate-pointer-readthrough!
   "D2 / FOLLOWUP-MATRIX-V3-07 (JVM): Fail-closed HTTP pointer-layer read-through on local
@@ -989,7 +1025,9 @@
                                            (let [cached-ptr (get-in @state-atom [:capabilities [q-sub p-path]])
                                                  cached-blob (get-in @state-atom [:capability-blobs cid])]
                                              (cond
-                                               (and cached-ptr cached-blob)
+                                               (and cached-ptr cached-blob
+                                                    (>= (long (or (:pointer/seq cached-ptr) 0))
+                                                        (long (or (:pointer/seq norm-ptr) 0))))
                                                nil
 
                                                (and cached-blob (bytes? (:blob/bytes cached-blob)))
@@ -1019,7 +1057,7 @@
                              (when @any-list-ok?
                                @state-atom))
 
-                           (= :artifact-list kind)
+                           (or (= :artifact-list kind) (= :storage-list kind))
                            (let [prefix (str (or (:prefix plan) ""))
                                  list-url (str base "/artifact/v1/list?subnet="
                                                (java.net.URLEncoder/encode (str sub) "UTF-8")
@@ -1034,9 +1072,12 @@
                                      raw-entries (or (when (map? parsed) (or (get parsed "pointers") (:pointers parsed) (get parsed "entries") (:entries parsed)))
                                                      (when (sequential? parsed) parsed)
                                                      [])
-                                     hyd-list (light-core/hydrate-fetched-artifact-list @state-atom sub raw-entries)]
-                                 (reset! state-atom (:state hyd-list))
-                                 @state-atom)))
+                                     new-st (swap! state-atom
+                                                   (fn [st]
+                                                     (:state (if (= :storage-list kind)
+                                                               (light-core/hydrate-fetched-storage-list st sub raw-entries)
+                                                               (light-core/hydrate-fetched-artifact-list st sub raw-entries)))))]
+                                 new-st)))
 
                            (= :artifact-cid kind)
                            (let [cid (:cid plan)
@@ -4015,9 +4056,13 @@
         (build-one-shot-cmd-map "wait" subargs)
 
         :else
-        (let [sync-flag? (some #{"--auto-sync" "--sync"} raw-tokens)
+        (let [sync-flag? (or (light-args/has-bool-flag? raw-tokens "--sync")
+                             (light-args/has-bool-flag? raw-tokens "--auto-sync"))
               m (build-one-shot-cmd-map subverb subargs)]
-          (if (and sync-flag? (contains? #{"account" "escrows"} (get m "cmd")))
+          (if (and sync-flag?
+                   (not (contains? m "sync"))
+                   (not (contains? m :sync))
+                   (contains? #{"account" "escrows"} (get m "cmd")))
             (assoc m "sync" true)
             m))))
     req-map))
@@ -4817,7 +4862,10 @@
               pid (or (get info "pid") (:pid info))
               port (or (:control-port opts) (get info "port") (:port info))
               token (or (get info "token") (:token info))
-              eff-cmd (if (and (:auto-sync? opts) (contains? #{"account" "escrows"} (get cmd-map "cmd")))
+              eff-cmd (if (and (not (contains? cmd-map "sync"))
+                               (not (contains? cmd-map :sync))
+                               (or (true? (:sync? opts))
+                                   (and (:auto-sync? opts) (contains? #{"account" "escrows"} (get cmd-map "cmd")))))
                         (assoc cmd-map "sync" true)
                         cmd-map)
               timeout-ms (or (:timeout-ms opts)

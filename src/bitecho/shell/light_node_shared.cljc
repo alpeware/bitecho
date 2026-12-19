@@ -665,12 +665,15 @@
                                  state-file state-atom eff-domain-verb effective-map-with-now art-relay-urls
                                  (fn [st-hyd]
                                    (reset! state-atom st-hyd)
-                                   (if (and (= eff-domain-verb "artifact-get")
-                                            (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb effective-map-with-now)))
-                                     ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb effective-map-with-now art-relay-urls run-handle!)
-                                     (run-handle! st-hyd))))
+                                   (let [plan-cmd (cond-> effective-map-with-now
+                                                    (:bitecho/sync-completed? (meta st-hyd))
+                                                    (assoc :already-synced? true))]
+                                     (if (and (contains? #{"artifact-get" "storage-get"} eff-domain-verb)
+                                              (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb plan-cmd)))
+                                       ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb plan-cmd art-relay-urls run-handle!)
+                                       (run-handle! st-hyd)))))
 
-                                (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status" "artifact-list" "artifact-get"} eff-domain-verb)
+                                (contains? #{"verify-subnet-anchor" "capability-resolve" "capability-list" "bip-status" "artifact-list" "artifact-get" "storage-get" "storage-list"} eff-domain-verb)
                                 ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb effective-map-with-now art-relay-urls run-handle!)
 
                                 :else
@@ -885,7 +888,7 @@
 
 (def ^:private mcp-readthrough-verbs
   #{"verify-subnet-anchor" "capability-resolve" "capability-list"
-    "bip-status" "artifact-list" "artifact-get"})
+    "bip-status" "artifact-list" "artifact-get" "storage-get" "storage-list"})
 
 (defn execute-hydrated-command-async!
   "Shared cross-platform CPS command execution pipeline used by BOTH `run-one-shot!`
@@ -1064,11 +1067,14 @@
                                      state-file state-atom eff-domain-verb cmd-map art-relay-urls
                                      (fn [st-hyd]
                                        (reset! state-atom st-hyd)
-                                       (if (and (= eff-domain-verb "artifact-get")
-                                                (:hydrate-pointer-readthrough! io)
-                                                (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb cmd-map)))
-                                         ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb cmd-map art-relay-urls run-handle!)
-                                         (run-handle! st-hyd))))
+                                       (let [plan-cmd (cond-> cmd-map
+                                                        (:bitecho/sync-completed? (meta st-hyd))
+                                                        (assoc :already-synced? true))]
+                                         (if (and (contains? #{"artifact-get" "storage-get"} eff-domain-verb)
+                                                  (:hydrate-pointer-readthrough! io)
+                                                  (:needed? (light-core/plan-pointer-readthrough st-hyd eff-domain-verb plan-cmd)))
+                                           ((:hydrate-pointer-readthrough! io) state-atom eff-domain-verb plan-cmd art-relay-urls run-handle!)
+                                           (run-handle! st-hyd)))))
 
                                     (and (:hydrate-pointer-readthrough! io)
                                          (contains? mcp-readthrough-verbs eff-domain-verb))
@@ -1709,9 +1715,14 @@
           (let [err {"ok" false "error" "invalid-control-metadata-or-subverb"}]
             (emit! err)
             (finish! err 1))
-          (let [cmd-map (if (map? explicit-cmd-map)
-                          explicit-cmd-map
-                          ((:build-cmd-map io) subverb subargs))
+          (let [base-cmd (if (map? explicit-cmd-map)
+                           explicit-cmd-map
+                           ((:build-cmd-map io) subverb subargs))
+                cmd-map (cond-> base-cmd
+                          (and (true? (:sync? opts))
+                               (not (contains? base-cmd "sync"))
+                               (not (contains? base-cmd :sync)))
+                          (assoc "sync" true))
                 eff-subverb (or subverb (get cmd-map "cmd") (:cmd cmd-map) "ctl")
                 timeout-ms (compute-ctl-timeout-ms eff-subverb cmd-map)]
             ((:http-post-ctl! io)

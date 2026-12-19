@@ -98,6 +98,7 @@
             [bitecho.index.datalog-test]
             [bitecho.index.entity-envelope-test]
             [bitecho.live-tracker-artifact-fold-test]
+            [bitecho.lumen0196-sync-stale-pointer-cache-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
             [bitecho.mcp-bridge-test]
             [bitecho.memento-golden-vectors-test]
@@ -275,6 +276,7 @@
                'bitecho.browser-bundle-sci-split-test
                'bitecho.http-compression-test
                'bitecho.live-tracker-artifact-fold-test
+               'bitecho.lumen0196-sync-stale-pointer-cache-test
                'bitecho.economy.bootstrap-sunset-test
                'bitecho.ultra-pilot-p1-cli-onboarding-test
                'bitecho.v02322-hotfix-test
