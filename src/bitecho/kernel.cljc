@@ -4,7 +4,10 @@
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded rand (`SC-1`).
    - Root state split `{:durable ... :ephemeral ...}` (`SC-4a`).
    - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
-  (:require [bitecho.schema :as schema]))
+  (:require [bitecho.physics.storage :as phys-storage]
+            [bitecho.physics.stream :as phys-stream]
+            [bitecho.schema :as schema]
+            [clojure.string :as str]))
 
 (def async-completion-ops
   "Async shell completion ops that MUST carry an explicit `:generation` (`SC-3`)."
@@ -60,28 +63,133 @@
            :payload {:durable-keys (vec (sort (keys (:durable state))))
                      :diagnostics (:diagnostics state)}}]])
 
+(defn- normalize-physics-effects
+  [effects]
+  (mapv (fn [fx]
+          (case (:effect fx)
+            :fx/diagnose {:fx/type :fx/diagnose
+                          :code (or (:reason fx) :physics-error)
+                          :detail (dissoc fx :effect :reason)}
+            :fx/cas (assoc (dissoc fx :effect) :fx/type :fx/cas)
+            :fx/persist (assoc (dissoc fx :effect) :fx/type :fx/persist)
+            :fx/stream-open (assoc (dissoc fx :effect) :fx/type :fx/stream :op :open)
+            :fx/stream-send (assoc (dissoc fx :effect) :fx/type :fx/stream :op :send)
+            :fx/stream-recv (assoc (dissoc fx :effect) :fx/type :fx/stream :op :recv)
+            :fx/stream-close (assoc (dissoc fx :effect) :fx/type :fx/stream :op :close)
+            (assoc fx :fx/type (or (:fx/type fx) (:effect fx) :fx/telemetry))))
+        effects))
+
 (defmethod apply-verb :storage/get
   [state event]
-  [state [{:fx/type :fx/cas
-           :op :get-chunk
-           :cid (:cid event)
-           :subnet-uri (:subnet-uri event)
-           :path (:path event)}]])
+  (let [ps (get-in state [:durable :physics/storage])
+        sub (:subnet-uri event)
+        path (:path event)
+        cid (:cid event)
+        ptr (when (and ps sub path) (get-in ps [:pointers [sub path]]))
+        blob (when ps (get-in ps [:blobs (or cid (:cid ptr))]))]
+    (if (or ptr blob)
+      [state [{:fx/type :fx/telemetry
+               :op :rpc-reply
+               :payload {:cid (or (:cid ptr) (:cid blob))
+                         :pointer ptr
+                         :size-bytes (:size-bytes blob)}}]]
+      [state [{:fx/type :fx/cas
+               :op :get-chunk
+               :cid cid
+               :subnet-uri sub
+               :path path}]])))
 
 (defmethod apply-verb :storage/put
   [state event]
-  [state [{:fx/type :fx/cas
-           :op :put-chunk
-           :cid (:cid event)
-           :bytes (:bytes event)}]])
+  (if (and (:subnet-uri event) (:path event) (:bytes event))
+    (let [ps (or (get-in state [:durable :physics/storage])
+                 (phys-storage/init-storage-state
+                  (cond-> {}
+                    (:retention-policy event) (assoc :retention-policy (:retention-policy event)))))
+          res (phys-storage/apply-put
+               ps
+               (cond-> {:subnet (:subnet-uri event)
+                        :path (:path event)
+                        :cid (:cid event)
+                        :bytes (:bytes event)}
+                 (:mode event) (assoc :mode (:mode event))
+                 (:leader-term event) (assoc :leader-term (:leader-term event))
+                 (:seq event) (assoc :seq (:seq event))
+                 (:prev-cid event) (assoc :prev-cid (:prev-cid event))
+                 (:retention-policy event) (assoc :retention-policy (:retention-policy event))))]
+      [(assoc-in state [:durable :physics/storage] (:state res))
+       (normalize-physics-effects (:effects res))])
+    [state [{:fx/type :fx/cas
+             :op :put-chunk
+             :cid (:cid event)
+             :bytes (:bytes event)}]]))
+
+(defmethod apply-verb :storage/list
+  [state event]
+  (let [ps (get-in state [:durable :physics/storage])
+        sub (:subnet-uri event)
+        prefix (:prefix event)
+        ptrs (->> (:pointers ps)
+                  (filter (fn [[[s p] _]]
+                            (and (or (nil? sub) (= s sub))
+                                 (or (nil? prefix) (str/starts-with? (str p) (str prefix))))))
+                  (mapv (fn [[[s p] entry]] (assoc entry :subnet s :path p))))]
+    [state [{:fx/type :fx/telemetry
+             :op :rpc-reply
+             :payload {:pointers ptrs
+                       :pinned-count (count (:pinned-cids ps))}}]]))
+
+(defmethod apply-verb :stream/open
+  [state event]
+  (let [ss (or (get-in state [:ephemeral :physics/streams])
+               (phys-stream/init-stream-state))
+        res (phys-stream/transition-stream
+             ss
+             {:type :open
+              :genesis-cid (:genesis-cid event)
+              :stream-id (:stream-id event)
+              :transport (:transport event)})]
+    [(assoc-in state [:ephemeral :physics/streams] (:state res))
+     (normalize-physics-effects (:effects res))]))
 
 (defmethod apply-verb :stream/send
   [state event]
-  [state [{:fx/type :fx/stream
-           :op :send
-           :stream-id (:stream-id event)
-           :topic (:topic event)
-           :payload (:payload event)}]])
+  (let [ss (get-in state [:ephemeral :physics/streams])
+        sid (:stream-id event)
+        gcid (:genesis-cid event)
+        payload (:payload event)]
+    (if (and ss sid (contains? (:streams ss) [gcid sid]) (schema/byte-buffer-like? payload))
+      (let [res (phys-stream/transition-stream
+                 ss
+                 {:type :send
+                  :genesis-cid gcid
+                  :stream-id sid
+                  :generation (or (:generation event)
+                                  (get-in ss [:streams [gcid sid] :generation]))
+                  :plaintext-bytes payload})]
+        [(assoc-in state [:ephemeral :physics/streams] (:state res))
+         (normalize-physics-effects (:effects res))])
+      [state [{:fx/type :fx/stream
+               :op :send
+               :stream-id sid
+               :topic (:topic event)
+               :payload payload}]])))
+
+(defmethod apply-verb :stream/close
+  [state event]
+  (let [ss (or (get-in state [:ephemeral :physics/streams])
+               (phys-stream/init-stream-state))
+        sid (:stream-id event)
+        gcid (:genesis-cid event)
+        res (phys-stream/transition-stream
+             ss
+             {:type :close
+              :genesis-cid gcid
+              :stream-id sid
+              :generation (or (:generation event)
+                              (get-in ss [:streams [gcid sid] :generation]))})]
+    [(assoc-in state [:ephemeral :physics/streams] (:state res))
+     (normalize-physics-effects (:effects res))]))
 
 (defmethod apply-verb :cap/invoke
   [state event]

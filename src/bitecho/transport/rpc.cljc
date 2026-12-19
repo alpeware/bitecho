@@ -16,6 +16,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
+            [bitecho.physics.receipt :as phys-receipt]
             [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
 
@@ -1203,31 +1204,24 @@
                     (seq acl-set)
                     (contains? acl-set sender))))))))
 
-(defn- ceil-kib
-  [bytes-count]
-  (let [n (long (max 0 (long (or bytes-count 0))))]
-    (if (zero? n)
-      0
-      (quot (+ n 1023) 1024))))
-
 (defn compute-storage-rpc-cost
-  "BIP-UNIFIED-STORAGE-RPC-PHASE2: Pure ECH cost calculation for storage RPC ops.
-   Returns non-negative integer ECH units (0 for zero-burn subnets or public-web allowlisted reads)."
+  "BIP-049 Wave 2B + BIP-UNIFIED-STORAGE-RPC-PHASE2: Pure byte/op cost calculation for
+   storage RPC ops delegating byte-metered ops to `bitecho.physics.receipt/meter-padded-wire-bytes`
+   (0 for zero-burn subnets or public-web allowlisted reads)."
   [op bytes-count {:keys [write-ech-per-kib read-ech-per-kib pointer-write-ech pointer-read-ech
                           zero-burn-subnets subnet public-web-allowlisted?]}]
   (let [zero-set (into #{} (map str) (or zero-burn-subnets #{}))
-        in-zero-subnet? (and (some? subnet) (contains? zero-set (str subnet)))
-        kib (ceil-kib bytes-count)]
+        in-zero-subnet? (and (some? subnet) (contains? zero-set (str subnet)))]
     (cond
       in-zero-subnet? 0
 
       (or (= op :blob-put-chunk) (= op :blob-put))
-      (* kib (long (max 0 (long (or write-ech-per-kib 0)))))
+      (phys-receipt/meter-padded-wire-bytes bytes-count {:rate-per-kib (long (or write-ech-per-kib 0))})
 
       (= op :blob-get-chunk)
       (if (true? public-web-allowlisted?)
         0
-        (* kib (long (max 0 (long (or read-ech-per-kib 0))))))
+        (phys-receipt/meter-padded-wire-bytes bytes-count {:rate-per-kib (long (or read-ech-per-kib 0))}))
 
       (= op :pointer-put)
       (long (max 0 (long (or pointer-write-ech 0))))
@@ -1500,12 +1494,18 @@
                        (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost))
              v-ok? (update-in [:diagnostics :voucher-auth-ok] (fnil inc 0)))
            st)
-         {:ok? true
-          :mode :enforce
-          :idempotent-hit? false
-          :charged-ech raw-cost
-          :would-charge-ech raw-cost
-          :voucher-verified? v-ok?}]))))
+         (cond-> {:ok? true
+                  :mode :enforce
+                  :idempotent-hit? false
+                  :charged-ech raw-cost
+                  :would-charge-ech raw-cost
+                  :voucher-verified? v-ok?}
+           (map? (:split-policy policy))
+           (assoc :receipt-split
+                  (phys-receipt/split-rollup-charge
+                   raw-cost
+                   (:split-policy policy)
+                   {:asset-id (or (:asset-id policy) :ECHO)})))]))))
 
 ;; =============================================================================
 ;; 7. Unified Server-Side RPC Dispatcher (Identical Across `:wire` & `:http`)

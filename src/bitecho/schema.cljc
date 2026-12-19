@@ -126,6 +126,11 @@
           :bytes :bytes
           :subnet-uri :subnet-uri
           :path :string
+          :mode :keyword
+          :leader-term :nat-int
+          :seq :nat-int
+          :prev-cid :cid64
+          :retention-policy :keyword
           :manifest :map
           :pointer :map
           :voucher :map}
@@ -151,6 +156,30 @@
                   "--out" :string
                   "--out-file" :string}}}
 
+   :storage/list
+   {:doc "List verified Pointers and archival chains in a subnet."
+    :strict-cli? true
+    :req {:op [:= :storage/list]
+          :genesis-cid :genesis-cid}
+    :opt {:subnet-uri :subnet-uri
+          :prefix :string
+          :voucher :map}
+    :cli {:verb "list"
+          :flags {"--subnet" :subnet-uri}}}
+
+   :stream/open
+   {:doc "Open or re-open a generation-fenced duplex stream (:wire or :relay)."
+    :strict-cli? true
+    :req {:op [:= :stream/open]
+          :genesis-cid :genesis-cid
+          :stream-id :string
+          :transport :keyword}
+    :opt {:subnet-uri :subnet-uri
+          :voucher :map}
+    :cli {:verb "connect"
+          :flags {"--session" :stream-id
+                  "--transport" :transport}}}
+
    :stream/send
    {:doc "Send framed bytes over an open 1:1 stream or subnet gossip channel."
     :strict-cli? true
@@ -164,6 +193,16 @@
     :cli {:verb "send"
           :flags {"--session" :stream-id
                   "--subnet" :subnet-uri}}}
+
+   :stream/close
+   {:doc "Close a generation-fenced duplex stream."
+    :strict-cli? true
+    :req {:op [:= :stream/close]
+          :genesis-cid :genesis-cid
+          :stream-id :string}
+    :opt {:subnet-uri :subnet-uri}
+    :cli {:verb "close"
+          :flags {"--session" :stream-id}}}
 
    :cap/invoke
    {:doc "Invoke a local or remote capability service with optional voucher payment."
