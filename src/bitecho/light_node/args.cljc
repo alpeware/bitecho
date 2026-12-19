@@ -7,6 +7,7 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (defn parse-long-safe
@@ -24,15 +25,21 @@
     :else default-val))
 
 (defn extract-flag-value
-  "Returns the token immediately following `flag` in `args`, or `default-val`."
+  "Returns the token immediately following `flag` in `args` (or value after `flag=`),
+   stopping at the `--` end-of-options sentinel, or `default-val`."
   [args flag default-val]
   (let [v (vec args)
-        n (count v)]
+        n (count v)
+        eq-prefix (str flag "=")]
     (loop [i 0]
-      (cond
-        (>= i n) default-val
-        (= (nth v i) flag) (if (< (inc i) n) (nth v (inc i)) default-val)
-        :else (recur (inc i))))))
+      (if (>= i n)
+        default-val
+        (let [t (nth v i)]
+          (cond
+            (= t "--") default-val
+            (= t flag) (if (and (< (inc i) n) (not= (nth v (inc i)) "--")) (nth v (inc i)) default-val)
+            (and (string? t) (str/starts-with? t eq-prefix)) (subs t (count eq-prefix))
+            :else (recur (inc i))))))))
 
 (defn extract-long-flag
   "Extracts a long integer flag value from `args`, returning `default-val` if absent/invalid."
@@ -171,7 +178,9 @@
   [args {:keys [getenv default-state-dir build-cmd-map-fn default-verb]}]
   (let [clean-args (if (= (first args) "light-node") (vec (rest args)) (vec args))
         first-tok (first clean-args)
-        top-sub (when (and (string? first-tok) (str/starts-with? first-tok "--"))
+        top-sub (when (and (string? first-tok)
+                           (or (str/starts-with? first-tok "--")
+                               (schema/single-dash-flag-token? first-tok)))
                   (cli/extract-subverb-and-args clean-args))
         first-non-flag (if top-sub
                          (:subverb top-sub)
@@ -313,15 +322,20 @@
                          :username turn-username
                          :password turn-password
                          :realm turn-realm
-                         :force-relay? turn-force-relay?}))]
-    (cond-> {:mode (cond
-                     help? :help
-                     mcp? :mcp
-                     (or ctl-ensure? serve-daemon?) :daemon
-                     ctl? :ctl
-                     serve? :serve
-                     wait-event? :wait-event
-                     :else :one-shot)
+                         :force-relay? turn-force-relay?}))
+        base-mode (cond
+                    help? :help
+                    mcp? :mcp
+                    (or ctl-ensure? serve-daemon?) :daemon
+                    ctl? :ctl
+                    serve? :serve
+                    wait-event? :wait-event
+                    :else :one-shot)
+        mode-flag-check (when (contains? #{:serve :mcp :wait-event :daemon} base-mode)
+                          (cli/validate-ctl-flags (or verb (name base-mode)) clean-args))
+        invalid-flags? (and (map? mode-flag-check) (false? (:ok? mode-flag-check)))
+        eff-mode (if invalid-flags? :invalid-cli-flags base-mode)]
+    (cond-> {:mode eff-mode
              :verb verb
              :state-dir state-dir
              :bootstrap bootstrap-path
@@ -341,6 +355,12 @@
                         (cond-> m
                           (and subnet-id (nil? (get m "subnet_id"))) (assoc "subnet_id" subnet-id)))}
       help-verb (assoc :help-verb help-verb)
+      invalid-flags? (assoc :cli-flag-error {"ok" false
+                                             "error" "unknown-cli-flag"
+                                             "verb" (:verb mode-flag-check)
+                                             "unknown_flags" (:unknown-flags mode-flag-check)
+                                             "valid_flags" (:valid-flags mode-flag-check)
+                                             "hint" (:hint mode-flag-check)})
       no-poll? (assoc :no-poll? true)
       relay-only? (assoc :relay-only? true)
       control-port (assoc :control-port control-port)

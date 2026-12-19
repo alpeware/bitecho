@@ -7728,6 +7728,10 @@
   [args]
   (let [parsed (parse-light-node-args args)]
     (case (:mode parsed)
+      :invalid-cli-flags
+      (let [err (:cli-flag-error parsed)]
+        (emit-json-line! err)
+        (exit-after-stdout-drain! 1))
       :help
       (let [help-resp (cli/public-help-payload (:help-verb parsed))]
         (emit-json-line! help-resp)

@@ -11,6 +11,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
             [bitecho.shell.light-node-shared :as ln-shared]
+            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -392,3 +393,45 @@
         (is (false? @delegated?))
         (is (= "unknown-cli-flag" (get (first @emitted) "error")))
         (is (= ["--unknown-oneshot"] (get (first @emitted) "unknown_flags")))))))
+
+(deftest w2-serve-mcp-wait-daemon-strict-cli-prop-test
+  (testing "W2 M1 (pre-light-node-roll): unknown flags on serve, mcp, wait-event, and daemon modes fail closed with :mode :invalid-cli-flags before binding sockets or disk I/O"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [mode-argv (gen/elements [["serve" "--require-pqc"]
+                                                       ["mcp"]
+                                                       ["wait-event" "--timeout-ms" "1000"]
+                                                       ["serve" "--daemon"]])
+                              suffix (gen/fmap #(apply str %) (gen/vector gen/char-alpha 4 10))
+                              pre? gen/boolean]
+                             (let [bad-flag (str "--typo-" suffix)
+                                   argv (if pre?
+                                          (into [bad-flag] mode-argv)
+                                          (conj mode-argv bad-flag))
+                                   p-bad (ln-args/parse-light-node-args
+                                          argv
+                                          {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})
+                                   p-ok (ln-args/parse-light-node-args
+                                         mode-argv
+                                         {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})]
+                               (and (= :invalid-cli-flags (:mode p-bad))
+                                    (= "unknown-cli-flag" (get-in p-bad [:cli-flag-error "error"]))
+                                    (= [bad-flag] (get-in p-bad [:cli-flag-error "unknown_flags"]))
+                                    (not= :invalid-cli-flags (:mode p-ok)))))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest w2-args-extract-equals-sentinel-and-leading-short-flag-test
+  (testing "W2 L1+L2: args/extract-flag-value honors --flag=val and '--' sentinel, leading '-x' before ctl lands in :ctl-pre-args, and scientific negatives pass"
+    (is (= "/tmp/eq-dir" (ln-args/extract-flag-value ["--state-dir=/tmp/eq-dir" "status"] "--state-dir" nil)))
+    (is (nil? (ln-args/extract-flag-value ["status" "--" "--state-dir" "/tmp/after-sentinel"] "--state-dir" nil)))
+    (let [p-short-ctl (ln-args/parse-light-node-args
+                       ["-x" "ctl" "status"]
+                       {:getenv (constantly nil) :default-state-dir "/tmp/x" :default-verb "status"})]
+      (is (= :ctl (:mode p-short-ctl)))
+      (is (= ["-x"] (:ctl-pre-args p-short-ctl))))
+    (is (true? (:ok? (cli/validate-ctl-flags "status" ["--seq" "-1e5" "--amount" "-3.14e-2"]))))
+    #?(:clj
+       (do
+         (is (str/includes? (slurp "src/bitecho/shell/light_node.clj") ":invalid-cli-flags"))
+         (is (str/includes? (slurp "src/bitecho/node_main.cljs") ":invalid-cli-flags"))))))

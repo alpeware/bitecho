@@ -5252,6 +5252,10 @@
   [args]
   (let [parsed (parse-light-node-args args)]
     (case (:mode parsed)
+      :invalid-cli-flags
+      (let [err (:cli-flag-error parsed)]
+        (println (json/write-str err))
+        err)
       :help
       (let [res (cli/public-help-payload (:help-verb parsed))]
         (println (json/write-str res))

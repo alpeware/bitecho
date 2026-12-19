@@ -633,7 +633,8 @@
           (let [taken (vec (take 2 rem))]
             (recur (vec (drop 2 rem)) (into pre-args taken)))
 
-          (str/starts-with? tok-str "--")
+          (or (str/starts-with? tok-str "--")
+              (schema/single-dash-flag-token? tok-str))
           (recur (vec (rest rem)) (conj pre-args tok))
 
           :else

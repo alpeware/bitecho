@@ -343,16 +343,16 @@
    "query"        :cap/invoke
    "status"       :node/status})
 
-(defn- single-dash-flag-token?
+(defn single-dash-flag-token?
   "Returns true iff `t` is a single-dash flag token (e.g. `-x`, `-h`, `-x=1`),
-   excluding bare `-`, `--`, and negative numbers like `-1` or `-3.14`."
+   excluding bare `-`, `--`, and negative numbers like `-1`, `-3.14`, or `-1e5`."
   [t]
   (boolean
    (and (string? t)
         (str/starts-with? t "-")
         (not (str/starts-with? t "--"))
         (not= t "-")
-        (nil? (re-matches #"^-\d+(?:\.\d+)?$" t)))))
+        (nil? (re-matches #"^-\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$" t)))))
 
 (defn validate-cli-flags
   "Pure Sans-IO strict CLI flag validator (`BIP-048` §3.1 / Wave 1 Patch 2 + Wave 2 Parity).
