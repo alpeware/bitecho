@@ -1,0 +1,41 @@
+{:schema-version "bitecho.trusted-root-anchors/v1",
+ :release-generation 1,
+ :network-uri "devnet.bitecho.org",
+ :genesis-validator-committee
+ {:committee-id "C_0-devnet",
+  :threshold 2,
+  :members
+  ["302a300506032b6570032100d869c1cc916523907f9c4a44b6c9963daf430a08d9d15567b017b6599f87e086"
+   "302a300506032b6570032100592ab794dea07da278ef3853e8cc2d2f6ac5e3417eac80d93ab01e1fc61653ba"
+   "302a300506032b65700321007b7f58652a2c26b4180aeee45ff12f927a45d92e00fc3462c5d854f6203351f1"]},
+ :trusted-witness-committee
+ {:threshold 2,
+  :operator-independence-certified? true,
+  :commercial-operators-excluded #{:carrier :relay :indexer},
+  :members
+  [{:witness/operator-id "op-independent-university-node-a",
+    :operator-kind :non-commercial-independent,
+    :disjoint-from-commercial-operators #{:carrier :relay :indexer},
+    :commercial-affiliation :none,
+    :pubkey
+    "302a300506032b6570032100591149b1c8741e6615f2d989be96dbced92f07c842bc97373037bcff6bd003e6"}
+   {:witness/operator-id "op-independent-nonprofit-guild-b",
+    :operator-kind :non-commercial-independent,
+    :disjoint-from-commercial-operators #{:carrier :relay :indexer},
+    :commercial-affiliation :none,
+    :pubkey
+    "302a300506032b657003210070c38d7afd318c04327ce26d4f4e2c798f4143dab340ddad91b3aace3da1391a"}
+   {:witness/operator-id "op-independent-civic-archive-c",
+    :operator-kind :non-commercial-independent,
+    :disjoint-from-commercial-operators #{:carrier :relay :indexer},
+    :commercial-affiliation :none,
+    :pubkey
+    "302a300506032b65700321007383b88ab8bb581ad5b1b4a3f244f54d6e4ec15b964ba009299ed27de3b17f52"}]},
+ :witness-sunset
+ {:policy :whichever-first,
+  :max-days 90,
+  :max-epochs 100000,
+  :blocks-wave1b-without-permissionless-election? true},
+ :trusted-dac-anchors [],
+ :manifest/sha256
+ "e1588e4fa4d72acd509adc7c645b9ade633bef59b34d5c144e089e361d908b0c"}

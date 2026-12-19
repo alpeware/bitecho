@@ -280,7 +280,7 @@
    "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms" "--auto-update-force-http" "--trusted-deploy-authorities"
    "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"
    "--deploy-channel" "--deploy-grace-until-epoch" "--max-config-seq-floor-jump"
-   "--cold-root-recovery-cid"
+   "--cold-root-recovery-cid" "--lkg-recovery"
    "--node-role" "--retention-max-entries" "--retention-max-bytes" "--rotate-every"
    "--grace-epochs" "--lkg-cid" "--walk-depth-cap" "--owner-pubkey" "--cache-incentive"
    "--chunk-size" "--concurrency" "--resume-dir" "--max-bytes"

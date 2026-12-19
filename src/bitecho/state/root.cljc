@@ -6,7 +6,9 @@
    60s CAS-retry instrumentation, CI top-level atom inventory scanner,
    and bounded HTTP waiter / SMTP line buffer guards.
    Conforms strictly to AGENTS.md Rules 1, 2, 4, and 5."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [clojure.string :as str]))
 
 (def default-max-waiters
   "Default global maximum concurrent HTTP long-poll waiters."
@@ -130,7 +132,14 @@
     :channel
     :node
     :read-index
-    :storage-read-cache})
+    :storage-read-cache
+    :datalog
+    :datalog-in-flight
+    :archival-keyboxes
+    :trusted-root-anchors
+    :deks
+    :unsealed-telemetry
+    :witness-privkeys})
 
 (defn defense-sources-registry-spec
   "BIP-030 §2.1.1 / BIP-028: Canonical 3-question bounded resource-registry spec for
@@ -626,3 +635,304 @@
                  (vreset! out res)
                  st')))
     @out))
+
+;; =============================================================================
+;; BIP-050 Wave 1a-2: Immutable Trust-Root Carrier, P-UPD-1 Guard, Monotonic
+;; `:release-generation` Floor Guard, Single-Use `--lkg-recovery`, & Re-Seed
+;; =============================================================================
+
+(def default-mode-b-floor-limits
+  "Canonical Mode B floor re-seeding rate limits (`BIP-050 §3.1`)."
+  {:max-rebootstrap-per-peer-window 4
+   :rebootstrap-window-ms 60000})
+
+(def lkg-recovery-marker-spec
+  "Contract for single-use operator rollback reset marker `<state-dir>/lkg-recovery.marker` (`Prism L2`).
+   Shell executors must write `0600` + `fsync` file + parent-dir `fsync`, consume once ONLY when
+   `persisted-gen > active-gen`, and delete atomically upon committed recovery."
+  {:marker-filename "lkg-recovery.marker"
+   :mode "0600"
+   :fsync-file? true
+   :fsync-parent-dir? true
+   :consume-once? true})
+
+(defn- valid-spki-or-principal?
+  [s]
+  (boolean
+   (and (string? s)
+        (or (re-matches #"^302a300506032b6570032100[0-9a-fA-F]{64}$" s)
+            (str/starts-with? s "echp1")))))
+
+(defn trusted-root-manifest-digest
+  "Computes canonical lowercase 64-hex SHA-256 digest of a `:trusted-root-anchors` manifest map
+   (excluding `:manifest/sha256` itself)."
+  [manifest]
+  (let [payload (dissoc (if (map? manifest) manifest {}) :manifest/sha256)]
+    (str/lower-case (crypto/sha256-hex (fressian/encode-canonical payload)))))
+
+(defn- diagnose-fail
+  [code detail]
+  (let [fx (merge {:effect :fx/diagnose :code code :last-error code} detail)]
+    {:ok? false
+     :error code
+     :effects [fx]}))
+
+(defn- valid-witness-members?
+  [members commercial-operators]
+  (let [comm-set (into #{} (map str) (or commercial-operators #{}))]
+    (and (vector? members)
+         (>= (count members) 3)
+         (every? (fn [m]
+                   (and (map? m)
+                        (string? (:witness/operator-id m))
+                        (not (str/blank? (:witness/operator-id m)))
+                        (= :non-commercial-independent (:operator-kind m))
+                        (= :none (:commercial-affiliation m))
+                        (contains? (:disjoint-from-commercial-operators m) :indexer)
+                        (contains? (:disjoint-from-commercial-operators m) :relay)
+                        (contains? (:disjoint-from-commercial-operators m) :carrier)
+                        (not (contains? comm-set (:witness/operator-id m)))
+                        (valid-spki-or-principal? (:pubkey m))))
+                 members)
+         (let [op-ids (mapv :witness/operator-id members)
+               pks (mapv #(str/lower-case (:pubkey %)) members)]
+           (and (= (count op-ids) (count (distinct op-ids)))
+                (= (count pks) (count (distinct pks))))))))
+
+(defn verify-trusted-root-manifest
+  "Verifies an immutable release-bundled `:trusted-root-anchors` carrier (`BIP-050 §2.3`, `Axiom L2`):
+   - Validates structure, positive integer `:release-generation`, and SHA-256 match (`:trusted-root-manifest-unavailable`).
+   - Enforces whichever-first witness-pin sunset metadata (`:max-days 90`, `:max-epochs 100000`).
+   - Enforces `>= 3` distinct non-commercial witness operators disjoint from commercial operators
+     (`:untrusted-witness-committee`)."
+  ([manifest]
+   (verify-trusted-root-manifest manifest nil))
+  ([manifest {:keys [expected-digest active-generation commercial-operators]}]
+   (let [gen-ctx (or active-generation (:release-generation manifest))]
+     (cond
+       (not (map? manifest))
+       (diagnose-fail :trusted-root-manifest-unavailable {:phase :boot :generation gen-ctx})
+
+       (not (and (integer? (:release-generation manifest))
+                 (pos? (long (:release-generation manifest)))))
+       (diagnose-fail :trusted-root-manifest-unavailable {:phase :boot :generation gen-ctx})
+
+       :else
+       (let [computed (trusted-root-manifest-digest manifest)
+             embedded (:manifest/sha256 manifest)
+             exp-str (when (and (string? expected-digest) (not (str/blank? expected-digest)))
+                       (str/lower-case (str/trim expected-digest)))
+             emb-str (when (and (string? embedded) (not (str/blank? embedded)))
+                       (str/lower-case (str/trim embedded)))
+             sunset (:witness-sunset manifest)
+             sunset-ok? (and (map? sunset)
+                             (= :whichever-first (:policy sunset))
+                             (integer? (:max-days sunset))
+                             (pos? (long (:max-days sunset)))
+                             (integer? (:max-epochs sunset))
+                             (pos? (long (:max-epochs sunset))))
+             wc (:trusted-witness-committee manifest)
+             threshold (long (or (:threshold wc) 0))]
+         (cond
+           (or (and emb-str (not= emb-str computed))
+               (and exp-str (not= exp-str computed)))
+           (diagnose-fail :trusted-root-manifest-unavailable
+                          {:phase :boot
+                           :generation gen-ctx
+                           :expected-digest (or exp-str emb-str)
+                           :computed-digest computed})
+
+           (not sunset-ok?)
+           (diagnose-fail :trusted-root-manifest-unavailable {:phase :boot :generation gen-ctx})
+
+           (or (< threshold 2)
+               (not (true? (:operator-independence-certified? wc)))
+               (not (valid-witness-members? (:members wc) commercial-operators)))
+           (diagnose-fail :untrusted-witness-committee
+                          {:phase :boot :generation gen-ctx :threshold threshold})
+
+           :else
+           {:ok? true
+            :digest computed
+            :release-generation (long (:release-generation manifest))
+            :manifest manifest
+            :effects []}))))))
+
+(defn verify-pupd1-trust-root-update
+  "Verifies an incoming `P-UPD-1` release bundle trust-root manifest against `active-manifest` (`Prism L1`, `Axiom L2`):
+   - Rejects elapsed whichever-first static-pin sunset (`>= max-days` or `>= max-epochs`) with `:mode-b-witness-pin-sunset-expired`.
+   - Rejects missing, corrupt, digest-mismatched, or downgraded (`incoming-gen < active-gen`) manifests
+     strictly with `:pupd1-trust-root-mismatch`."
+  [active-manifest incoming-manifest {:keys [expected-digest active-generation commercial-operators
+                                             elapsed-days-since-pin elapsed-epochs-since-pin]}]
+  (let [sunset (or (:witness-sunset active-manifest) {:max-days 90 :max-epochs 100000})
+        max-days (long (or (:max-days sunset) 90))
+        max-epochs (long (or (:max-epochs sunset) 100000))
+        cur-gen (long (or active-generation (:release-generation active-manifest) 1))]
+    (cond
+      (or (and (integer? elapsed-days-since-pin) (>= (long elapsed-days-since-pin) max-days))
+          (and (integer? elapsed-epochs-since-pin) (>= (long elapsed-epochs-since-pin) max-epochs)))
+      (diagnose-fail :mode-b-witness-pin-sunset-expired
+                     {:phase :pupd1
+                      :active-generation cur-gen
+                      :elapsed-days elapsed-days-since-pin
+                      :elapsed-epochs elapsed-epochs-since-pin})
+
+      (not (map? incoming-manifest))
+      (diagnose-fail :pupd1-trust-root-mismatch
+                     {:phase :pupd1 :active-generation cur-gen :incoming-generation nil})
+
+      :else
+      (let [v (verify-trusted-root-manifest incoming-manifest
+                                            {:expected-digest expected-digest
+                                             :active-generation cur-gen
+                                             :commercial-operators commercial-operators})]
+        (cond
+          (not (:ok? v))
+          (if (= :untrusted-witness-committee (:error v))
+            v
+            (diagnose-fail :pupd1-trust-root-mismatch
+                           {:phase :pupd1
+                            :active-generation cur-gen
+                            :incoming-generation (:release-generation incoming-manifest)}))
+
+          (< (long (:release-generation incoming-manifest)) cur-gen)
+          (diagnose-fail :pupd1-trust-root-mismatch
+                         {:phase :pupd1
+                          :active-generation cur-gen
+                          :incoming-generation (long (:release-generation incoming-manifest))})
+
+          :else
+          {:ok? true
+           :digest (:digest v)
+           :release-generation (long (:release-generation incoming-manifest))
+           :manifest incoming-manifest
+           :effects []})))))
+
+(defn check-floor-release-generation
+  "Owner reducer for Mode B durable `(leader-term, seq, release-generation)` floors (`Nexus F-1`, `Prism L2`, `BIP-050 §2.5`):
+   - Missing floors allow bounded unpaid rebootstrap (`:mode-b-floors-missing-rebootstrap`).
+   - `persisted-gen <= active-gen` preserves existing valid floors without spurious reseed,
+     and explicitly ignores/refuses `--lkg-recovery` (`:lkg-recovery-ignored-not-rollback`) so stale ops flags
+     never wipe valid floors on normal/upgrade boots (`Prism L2`).
+   - Unflagged `persisted-gen > active-gen` hard-fails loudly (`:mode-b-floor-release-generation-mismatch`).
+   - Flagged `persisted-gen > active-gen` requires `0600` + `fsync` marker hygiene and a verified
+     validator `:chain-state-qc`, then resets floors once to `(- qc-epoch staleness)` and marks
+     the recovery marker for atomic single-use deletion (`:mode-b-lkg-floor-reset`)."
+  [persisted-floors active-generation {:keys [lkg-recovery? chain-state-qc
+                                              max-checkpoint-staleness-epochs
+                                              marker-mode marker-fsynced?]
+                                       :or {lkg-recovery? false
+                                            max-checkpoint-staleness-epochs 8}}]
+  (let [active-gen (long active-generation)
+        persisted-gen (when (map? persisted-floors) (:release-generation persisted-floors))]
+    (cond
+      (not (and (map? persisted-floors) (integer? persisted-gen)))
+      {:ok? true
+       :action :missing-floors
+       :reseed-required? true
+       :consume-marker? false
+       :floors {:release-generation active-gen
+                :floor-epoch 0
+                :pointer-floor 0
+                :known-head-floors {}}
+       :effects [{:effect :fx/diagnose
+                  :code :mode-b-floors-missing-rebootstrap
+                  :generation active-gen
+                  :last-error :floors-missing}]}
+
+      (<= (long persisted-gen) active-gen)
+      (let [p-gen (long persisted-gen)
+            floors' (assoc persisted-floors :release-generation active-gen)
+            fx (if (true? lkg-recovery?)
+                 [{:effect :fx/diagnose
+                   :code :lkg-recovery-ignored-not-rollback
+                   :generation active-gen
+                   :persisted-generation p-gen
+                   :last-error :not-a-rollback}]
+                 [])]
+        {:ok? true
+         :action :preserved
+         :reseed-required? false
+         :consume-marker? false
+         :floors floors'
+         :effects fx})
+
+      (not (true? lkg-recovery?))
+      (diagnose-fail :mode-b-floor-release-generation-mismatch
+                     {:generation active-gen
+                      :persisted-generation (long persisted-gen)
+                      :last-error :release-generation-mismatch})
+
+      (or (not= "0600" (or marker-mode "0600"))
+          (false? marker-fsynced?))
+      (diagnose-fail :lkg-recovery-marker-unhygienic
+                     {:generation active-gen
+                      :persisted-generation (long persisted-gen)
+                      :marker-mode marker-mode
+                      :marker-fsynced? marker-fsynced?
+                      :last-error :marker-unhygienic})
+
+      (not (and (map? chain-state-qc)
+                (true? (:verified? chain-state-qc))
+                (integer? (:finalized-epoch chain-state-qc))
+                (not (neg? (long (:finalized-epoch chain-state-qc))))))
+      (diagnose-fail :mode-b-lkg-recovery-qc-missing
+                     {:generation active-gen
+                      :persisted-generation (long persisted-gen)
+                      :last-error :qc-missing})
+
+      :else
+      (let [p-gen (long persisted-gen)
+            qc-ep (long (:finalized-epoch chain-state-qc))
+            staleness (long (max 0 (long (or max-checkpoint-staleness-epochs 8))))
+            new-floor (max 0 (- qc-ep staleness))]
+        {:ok? true
+         :action :lkg-reset
+         :reseed-required? true
+         :consume-marker? true
+         :marker-spec lkg-recovery-marker-spec
+         :floors {:release-generation active-gen
+                  :floor-epoch new-floor
+                  :pointer-floor new-floor
+                  :known-head-floors {}
+                  :recovered-from-gen p-gen}
+         :effects [{:effect :fx/diagnose
+                    :code :mode-b-lkg-floor-reset
+                    :generation active-gen
+                    :persisted-generation p-gen
+                    :recovered-floor-epoch new-floor}]}))))
+
+(defn plan-mode-b-floor-reseed
+  "Sliding-window unpaid cold-floor rebootstrap rate limiter (`BIP-050 §2.5`, `Prism F-2`).
+   Enforces `[:max-rebootstrap-per-peer-window :rebootstrap-window-ms]` (`4 / 60000ms`),
+   emitting `:mode-b-floor-reseed` on budget or `:mode-b-floor-reseed-rate-limited` on excess."
+  ([reseed-tracker peer-key now-ms active-generation]
+   (plan-mode-b-floor-reseed reseed-tracker peer-key now-ms active-generation nil))
+  ([reseed-tracker peer-key now-ms active-generation limits]
+   (let [max-per-win (long (or (:max-rebootstrap-per-peer-window limits)
+                               (:max-rebootstrap-per-peer-window default-mode-b-floor-limits)))
+         win-ms (long (or (:rebootstrap-window-ms limits)
+                          (:rebootstrap-window-ms default-mode-b-floor-limits)))
+         now (long now-ms)
+         cutoff (- now win-ms)
+         prior (vec (filter #(>= (long %) cutoff) (get (or reseed-tracker {}) peer-key [])))
+         gen (long (or active-generation 1))]
+     (if (< (count prior) max-per-win)
+       {:ok? true
+        :tracker (assoc (or reseed-tracker {}) peer-key (conj prior now))
+        :effects [{:effect :fx/diagnose
+                   :code :mode-b-floor-reseed
+                   :phase :accepted
+                   :peer peer-key
+                   :generation gen
+                   :last-error nil}]}
+       {:ok? false
+        :error :mode-b-floor-reseed-rate-limited
+        :tracker (assoc (or reseed-tracker {}) peer-key prior)
+        :effects [{:effect :fx/diagnose
+                   :code :mode-b-floor-reseed-rate-limited
+                   :phase :aborted
+                   :peer peer-key
+                   :generation gen
+                   :last-error :rate-limited}]}))))

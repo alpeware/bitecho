@@ -177,6 +177,12 @@
     :type :boolean
     :default false
     :shells #{:full-node}
+    :security-relevant? true}
+   {:flag "--lkg-recovery"
+    :config-key :lkg-recovery?
+    :type :boolean
+    :default false
+    :shells #{:node-light :jvm-light :full-node}
     :security-relevant? true}])
 
 (def security-relevant-flags

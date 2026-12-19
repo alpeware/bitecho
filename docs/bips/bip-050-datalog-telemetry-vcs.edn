@@ -1,0 +1,14 @@
+{:bip/id "BIP-050"
+ :bip/title "BIP-050: CQRS :protocol/datalog, Trust-Rooted Mode B Proofs & Encrypted Telemetry Time-Travel"
+ :bip/version "v0.23.35"
+ :bip/milestone "Wave 1a"
+ :bip/status :stage-1-consented
+ :date "2026-12-19"
+ :bip/subnet-id "bitecho.org/dev"
+ :change-class :datalog-mode-b-and-telemetry-time-travel
+ :spec-cid "67132c29002a245ca0653c63159364074d17550590331ee8c81fb3d5d8d9a5cf"
+ :verified-head "6082fa2"
+ :consensus-impact :none
+ :consensus-impact-note "Zero changes to state_machine.cljc or streamlet/core.cljc. Pure Wave 1a Mode B verification, cooperative chunked stepper, immutable release trust-root carrier, and monotonic :release-generation floor guard with single-use --lkg-recovery."
+ :stage1-consented-by ["lumen:seq198" "nexus:seq1863" "vector:seq1241" "axiom:seq2648" "prism:seq35" "simon:seq4"]
+ :open-findings ["wave-1a1-cap-datalog" "wave-1a2-trust-root-and-lkg" "wave-1b-permissionless-witness-election-and-archival-keybox" "wave-2-live-shell-and-browser-canary"]}
