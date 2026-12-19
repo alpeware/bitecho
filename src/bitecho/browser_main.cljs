@@ -91,11 +91,23 @@
   {"axiom" "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8"
    "nexus" "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"})
 
-(defonce ^:private ui-listeners-atom (atom []))
-
-(defonce ^:private event-listeners-atom (atom {}))
-(defonce ^:private event-listener-next-id-atom (atom 0))
-(defonce ^:private event-seq-atom (atom 0))
+(defonce
+  ^{:doc "BIP-048 §5.2 Slice B2: Single-authority browser shell runtime root atom consolidating
+  12 former process-global atoms (UI/event listeners, wire RPCs, keepalive/redial timers,
+  auto-sync runtime, tab-lock runtime, SCI loader promise, updater, BroadcastChannel bridge)."}
+  browser-runtime-atom
+  (atom {:ui-listeners []
+         :event-listeners {}
+         :event-listener-next-id 0
+         :event-seq 0
+         :pending-wire-rpcs {:next-id 0 :pending {}}
+         :keepalive-timers {}
+         :redial-timer nil
+         :auto-sync {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil}
+         :tab-lock {:release-fn nil :channel nil :tab-id nil}
+         :sci-load-promise nil
+         :updater nil
+         :broadcast-channel-bridge nil}))
 
 (declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys! browser-artifact-base-url)
 (declare start-browser-relay-poll!)
@@ -122,17 +134,17 @@
                        (nil? (or (:timestamp-ms raw-event) (:timestampMs raw-event)))
                        (assoc :timestamp-ms (.now js/Date))
                        (nil? (or (:event-id raw-event) (:eventId raw-event)))
-                       (assoc :event-id (str "ev-" (swap! event-seq-atom inc))))
+                       (assoc :event-id (str "ev-" (:event-seq (swap! browser-runtime-atom update :event-seq inc)))))
         norm-ev (browser-cli/normalize-browser-event state ev-with-meta)
         js-ev (clj->js (browser-cli/event->js-map norm-ev))
-        listeners @event-listeners-atom
-        listener-errors (atom [])]
+        listeners (:event-listeners @browser-runtime-atom)
+        listener-errors (volatile! [])]
     (doseq [[_id cb] listeners]
       (try
         (cb js-ev)
         (catch :default err
           (let [err-msg (str (or (when err (.-message err)) err "listener-error"))]
-            (swap! listener-errors conj err-msg)
+            (vswap! listener-errors conj err-msg)
             (when (and node-atom @node-atom)
               (swap! node-atom
                      (fn [curr]
@@ -154,23 +166,23 @@
   [cb]
   (if-not (fn? cb)
     (fn [] nil)
-    (let [id (swap! event-listener-next-id-atom inc)]
-      (swap! event-listeners-atom assoc id cb)
+    (let [id (:event-listener-next-id (swap! browser-runtime-atom update :event-listener-next-id inc))]
+      (swap! browser-runtime-atom assoc-in [:event-listeners id] cb)
       (fn []
-        (swap! event-listeners-atom dissoc id)
+        (swap! browser-runtime-atom update :event-listeners dissoc id)
         nil))))
 
 (defn- notify-ui-listeners! []
   (when-let [na @active-node-atom]
     (let [st (get-status na)]
-      (doseq [cb @ui-listeners-atom]
+      (doseq [cb (:ui-listeners @browser-runtime-atom)]
         (try (cb st) (catch :default _ nil))))))
 
 (defn on-state-change
   "Registers a UI listener callback called whenever node connection, session, or chat state updates."
   [cb]
   (when (fn? cb)
-    (swap! ui-listeners-atom conj cb)
+    (swap! browser-runtime-atom update :ui-listeners conj cb)
     (when @active-node-atom
       (cb (get-status @active-node-atom)))))
 
@@ -1692,9 +1704,6 @@
                 (set-p2p-channel-state node-atom sid false {:error (or (:error res) "p2p-dial-failed")}))
               res)))))))
 
-(defonce ^:private pending-wire-rpcs-atom
-  (atom {:next-id 0 :pending {}}))
-
 (defn- open-mesh-peer-ids
   "Returns the set of mesh peer IDs with an currently open WebRTC DataChannel."
   [node-atom]
@@ -1711,10 +1720,10 @@
    emitting a counted `:diagnose` `:stale-rpc-res` if the `:req-id` is unknown/expired."
   [node-atom env]
   (let [req-id (str (:req-id env))
-        entry (get-in @pending-wire-rpcs-atom [:pending req-id])]
+        entry (get-in @browser-runtime-atom [:pending-wire-rpcs :pending req-id])]
     (if entry
       (do
-        (swap! pending-wire-rpcs-atom update :pending dissoc req-id)
+        (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
         (when-let [t (:timer entry)]
           (try (js/clearTimeout t) (catch :default _ nil)))
         ((:resolve entry)
@@ -1750,17 +1759,17 @@
          :else
          (let [tid (js/setTimeout
                     (fn []
-                      (when (get-in @pending-wire-rpcs-atom [:pending req-id])
-                        (swap! pending-wire-rpcs-atom update :pending dissoc req-id)
+                      (when (get-in @browser-runtime-atom [:pending-wire-rpcs :pending req-id])
+                        (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
                         (when (and node-atom @node-atom)
                           (swap! node-atom update-in [:light-state :diagnostics :wire-rpc-timeout] (fnil inc 0)))
                         (resolve {:ok false :error :rpc-timeout})))
                     (long (or timeout-ms 4000)))]
-           (swap! pending-wire-rpcs-atom assoc-in [:pending req-id] {:resolve resolve :timer tid})
+           (swap! browser-runtime-atom assoc-in [:pending-wire-rpcs :pending req-id] {:resolve resolve :timer tid})
            (try
              (.send dc (fressian/encode-wire signed-env))
              (catch :default e
-               (swap! pending-wire-rpcs-atom update :pending dissoc req-id)
+               (swap! browser-runtime-atom update-in [:pending-wire-rpcs :pending] dissoc req-id)
                (try (js/clearTimeout tid) (catch :default _ nil))
                (resolve {:ok false :error (str "wire-rpc-send-failed:" (.-message e))})))))))))
 
@@ -2093,18 +2102,23 @@
               q-env (light-core/build-chain-state-query-envelope pubkey privkey {:nonce nonce})]
           (try (.send dc (fressian/encode-wire q-env)) (catch :default _ nil)))))))
 
-(defonce ^:private keepalive-timers-atom (atom {}))
-(defonce ^:private redial-timer-atom (atom nil))
+(defn- clear-mesh-timers!
+  []
+  (doseq [[_nid tid] (:keepalive-timers @browser-runtime-atom)]
+    (try (js/clearInterval tid) (catch :default _ nil)))
+  (when-let [old-rt (:redial-timer @browser-runtime-atom)]
+    (try (js/clearInterval old-rt) (catch :default _ nil)))
+  (swap! browser-runtime-atom assoc :keepalive-timers {} :redial-timer nil))
 
 (defn- dispatch-redial-event!
   [node-atom ev dial-validator-fn]
-  (let [effs-box (atom [])]
+  (let [effs-box (volatile! [])]
     (swap! node-atom
            (fn [st]
              (let [r0 (or (:redial-state st)
                           (browser/initial-redial-state {:peers ["node1" "node2" "node3" "ns1" "ns2" "ns3"]}))
                    [r1 effs] (browser/transition-redial r0 ev)]
-               (reset! effs-box effs)
+               (vreset! effs-box effs)
                (assoc st :redial-state r1))))
     (doseq [eff @effs-box]
       (case (:type eff)
@@ -2144,15 +2158,15 @@
   ;; Query chain state from validator so 4-of-6 BFT quorum syncs epoch and account
   (send-chain-state-query! node-atom dc)
   ;; Keepalive + epoch/balance sync every 5s (clear any previous interval for nid first)
-  (when-let [old-timer (get @keepalive-timers-atom nid)]
+  (when-let [old-timer (get-in @browser-runtime-atom [:keepalive-timers nid])]
     (try (js/clearInterval old-timer) (catch :default _ nil)))
   (let [timer-id (js/setInterval (fn []
                                    (if (and dc (= (.-readyState dc) "open"))
                                      (send-chain-state-query! node-atom dc)
                                      (do
-                                       (when-let [tid (get @keepalive-timers-atom nid)]
+                                       (when-let [tid (get-in @browser-runtime-atom [:keepalive-timers nid])]
                                          (try (js/clearInterval tid) (catch :default _ nil))
-                                         (swap! keepalive-timers-atom dissoc nid))
+                                         (swap! browser-runtime-atom update :keepalive-timers dissoc nid))
                                        ;; Rule 5: If browser DC closed without onclose transitioning peer, record it loudly
                                        (let [peer-st (get-in @node-atom [:mesh-conns :peers nid])]
                                          (when (and peer-st (= :open (:phase peer-st)))
@@ -2166,7 +2180,7 @@
                                             nil)))
                                        (notify-ui-listeners!))))
                                  5000)]
-    (swap! keepalive-timers-atom assoc nid timer-id))
+    (swap! browser-runtime-atom assoc-in [:keepalive-timers nid] timer-id))
   (notify-ui-listeners!))
 
 (defn connect-mesh
@@ -2214,15 +2228,10 @@
          (clj->js {:ok false :error "untrusted-bootstrap-descriptor" :cause cause-str}))
        (let [node-atom (or @active-node-atom (init-node nil))
              _opts-map opts-map
-             _ (doseq [[_nid tid] @keepalive-timers-atom]
-                 (try (js/clearInterval tid) (catch :default _ nil)))
-             _ (reset! keepalive-timers-atom {})
+             _ (clear-mesh-timers!)
              _ (doseq [[_nid old-dc] (:active-channels @node-atom)]
                  (when old-dc
                    (try (.close old-dc) (catch :default _ nil))))
-             _ (when-let [old-rt @redial-timer-atom]
-                 (try (js/clearInterval old-rt) (catch :default _ nil))
-                 (reset! redial-timer-atom nil))
              _ (swap! node-atom (fn [curr]
                                   (-> curr
                                       (assoc :active-channels {}
@@ -2252,9 +2261,9 @@
                                dial-validator!)
                               (on-validator-channel-open! node-atom nid-str (:channel open-info) (:generation open-info)))
                    :on-close (fn [_close-info]
-                               (when-let [tid (get @keepalive-timers-atom nid-str)]
+                               (when-let [tid (get-in @browser-runtime-atom [:keepalive-timers nid-str])]
                                  (try (js/clearInterval tid) (catch :default _ nil))
-                                 (swap! keepalive-timers-atom dissoc nid-str))
+                                 (swap! browser-runtime-atom update :keepalive-timers dissoc nid-str))
                                (dispatch-redial-event!
                                 node-atom
                                 {:type :peer-down :peer-id nid-str :now-ms (.now js/Date)}
@@ -2282,25 +2291,25 @@
              (when-let [ncfg (get eff-nodes nid)]
                (dial-validator! (name nid) ncfg))))
        ;; Bounded auto-redial tick + HTTPS relay fallback when 0/6 mesh peers are open (BIP-020 Catch 2 & 3)
-         (reset! redial-timer-atom
-                 (js/setInterval
-                  (fn []
-                    (when-let [st @node-atom]
-                      (let [now-ms (.now js/Date)
-                            mesh-summary (browser/summarize-mesh-diagnostics (:mesh-conns st))
-                            zero-open? (empty? (:open-peers mesh-summary))]
-                        (dispatch-redial-event! node-atom {:type :tick :now-ms now-ms} dial-validator!)
-                        (swap! node-atom assoc :relay-fallback-active? zero-open?)
-                        (when zero-open?
-                          (try
-                            (fetch-relay-chain-state! relay-origin {:node-atom node-atom})
-                            (catch :default err
-                              (swap! node-atom update-in [:light-state :diagnostics :relay-fallback-error] (fnil inc 0))
-                              (emit-browser-event! node-atom {:type "diagnose"
-                                                              :kind :relay-fallback-error
-                                                              :reason (str err)
-                                                              :timestamp-ms now-ms})))))))
-                  2000))
+         (swap! browser-runtime-atom assoc :redial-timer
+                (js/setInterval
+                 (fn []
+                   (when-let [st @node-atom]
+                     (let [now-ms (.now js/Date)
+                           mesh-summary (browser/summarize-mesh-diagnostics (:mesh-conns st))
+                           zero-open? (empty? (:open-peers mesh-summary))]
+                       (dispatch-redial-event! node-atom {:type :tick :now-ms now-ms} dial-validator!)
+                       (swap! node-atom assoc :relay-fallback-active? zero-open?)
+                       (when zero-open?
+                         (try
+                           (fetch-relay-chain-state! relay-origin {:node-atom node-atom})
+                           (catch :default err
+                             (swap! node-atom update-in [:light-state :diagnostics :relay-fallback-error] (fnil inc 0))
+                             (emit-browser-event! node-atom {:type "diagnose"
+                                                             :kind :relay-fallback-error
+                                                             :reason (str err)
+                                                             :timestamp-ms now-ms})))))))
+                 2000))
          (notify-ui-listeners!)
          (clj->js {:ok true
                    :connected false
@@ -2567,8 +2576,6 @@
             (.catch (fn [_] #js {:handle h :pubkey h :raw true})))
         (js/Promise.resolve #js {:handle h :pubkey h})))))
 
-(defonce ^:private auto-sync-runtime-atom (atom {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil}))
-
 (defn- current-doc-visibility
   []
   (if (and (exists? js/document) (= (aget js/document "visibilityState") "hidden"))
@@ -2578,7 +2585,7 @@
 (defn- stop-browser-auto-sync!
   "Tears down browser background auto-sync timers, listeners, and in-flight AbortController (BIP-022 Stage B Row 5)."
   [node-atom]
-  (let [{:keys [timer abort-ctrl online-fn vis-fn]} @auto-sync-runtime-atom]
+  (let [{:keys [timer abort-ctrl online-fn vis-fn]} (:auto-sync @browser-runtime-atom)]
     (when timer (try (js/clearInterval timer) (catch :default _ nil)))
     (when abort-ctrl
       (try
@@ -2591,7 +2598,7 @@
     (when (and vis-fn (exists? js/document))
       (when-let [rem-fn (aget js/document "removeEventListener")]
         (try (.call rem-fn js/document "visibilitychange" vis-fn) (catch :default _ nil))))
-    (reset! auto-sync-runtime-atom {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil})
+    (swap! browser-runtime-atom assoc :auto-sync {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil})
     (when (and node-atom @node-atom)
       (let [[st' _] (sync-core/step-auto-sync (:auto-sync @node-atom) {:type :stop})]
         (swap! node-atom assoc :auto-sync st')))))
@@ -2635,13 +2642,13 @@
         (notify-ui-listeners!))
 
       :cancel-timer
-      (when-let [t (:timer @auto-sync-runtime-atom)]
+      (when-let [t (get-in @browser-runtime-atom [:auto-sync :timer])]
         (try (js/clearInterval t) (catch :default _ nil))
-        (swap! auto-sync-runtime-atom assoc :timer nil))
+        (swap! browser-runtime-atom assoc-in [:auto-sync :timer] nil))
 
       :reschedule-timer
       (when-let [interval-ms (:interval-ms eff)]
-        (when-let [t (:timer @auto-sync-runtime-atom)]
+        (when-let [t (get-in @browser-runtime-atom [:auto-sync :timer])]
           (try (js/clearInterval t) (catch :default _ nil)))
         (let [new-timer (js/setInterval
                          (fn []
@@ -2664,7 +2671,7 @@
                          interval-ms)]
           (when (and new-timer (fn? (aget new-timer "unref")))
             (.call (aget new-timer "unref") new-timer))
-          (swap! auto-sync-runtime-atom assoc :timer new-timer)))
+          (swap! browser-runtime-atom assoc-in [:auto-sync :timer] new-timer)))
 
       :fetch-quorum-sync
       (when (and node-atom @node-atom)
@@ -2678,7 +2685,7 @@
                             "https://ns2.bitecho.org"
                             "https://ns3.bitecho.org"])
               ctrl (when (exists? js/AbortController) (js/AbortController.))
-              _ (swap! auto-sync-runtime-atom assoc :abort-ctrl ctrl)
+              _ (swap! browser-runtime-atom assoc-in [:auto-sync :abort-ctrl] ctrl)
               timed-out? (atom false)
               to-id (js/setTimeout
                      (fn []
@@ -2789,13 +2796,10 @@
       (when (exists? js/window)
         (when-let [add-fn (aget js/window "addEventListener")]
           (.call add-fn js/window "online" online-fn)))
-      (swap! auto-sync-runtime-atom assoc :vis-fn vis-fn :online-fn online-fn)
+      (swap! browser-runtime-atom update :auto-sync assoc :vis-fn vis-fn :online-fn online-fn)
       (execute-browser-auto-sync-effects! node-atom [{:effect :reschedule-timer
                                                       :interval-ms (sync-core/effective-interval-ms st0)
                                                       :generation gen}]))))
-
-(defonce ^:private tab-lock-runtime-atom
-  (atom {:release-fn nil :channel nil :tab-id nil}))
 
 (defn- execute-browser-tab-lock-effects!
   [node-atom effects]
@@ -2806,7 +2810,7 @@
         (swap! node-atom update-in [:light-state :diagnostics (or (:reason eff) :tab-lock-diagnostic)] (fnil inc 0)))
 
       :broadcast-channel
-      (when-let [ch (:channel @tab-lock-runtime-atom)]
+      (when-let [ch (get-in @browser-runtime-atom [:tab-lock :channel])]
         (when-let [post-fn (aget ch "postMessage")]
           (try (.call post-fn ch (clj->js (:message eff))) (catch :default _ nil))))
 
@@ -2836,7 +2840,7 @@
 
 (defn- release-browser-tab-lock!
   [node-atom]
-  (let [{:keys [release-fn channel]} @tab-lock-runtime-atom]
+  (let [{:keys [release-fn channel]} (:tab-lock @browser-runtime-atom)]
     (when (and node-atom @node-atom (:instance-lock @node-atom))
       (let [[st' effs] (lock-core/transition-lock (:instance-lock @node-atom) {:type :release-requested})]
         (swap! node-atom assoc :instance-lock st')
@@ -2846,7 +2850,7 @@
     (when channel
       (when-let [close-fn (aget channel "close")]
         (try (.call close-fn channel) (catch :default _ nil))))
-    (reset! tab-lock-runtime-atom {:release-fn nil :channel nil :tab-id nil})))
+    (swap! browser-runtime-atom assoc :tab-lock {:release-fn nil :channel nil :tab-id nil})))
 
 (defn- start-browser-tab-lock!
   "Two-phase `navigator.locks` + `BroadcastChannel` multi-tab leader election & automatic handoff
@@ -2889,7 +2893,7 @@
                                        (execute-browser-tab-lock-effects! node-atom l-effs))))))))
                      ch)
                    (catch :default _ nil))))
-          _ (swap! tab-lock-runtime-atom assoc :channel bc :tab-id tab-id)
+          _ (swap! browser-runtime-atom update :tab-lock assoc :channel bc :tab-id tab-id)
           locks-api (when (exists? js/navigator) (aget js/navigator "locks"))
           req-fn (when locks-api (aget locks-api "request"))]
       (if (fn? req-fn)
@@ -2901,7 +2905,7 @@
                  (if lock
                    (js/Promise.
                     (fn [resolve-hold _]
-                      (swap! tab-lock-runtime-atom assoc :release-fn resolve-hold)
+                      (swap! browser-runtime-atom assoc-in [:tab-lock :release-fn] resolve-hold)
                       (when (and node-atom @node-atom)
                         (let [[l-st' l-effs] (lock-core/transition-lock
                                               (:instance-lock @node-atom)
@@ -2930,7 +2934,7 @@
                             (fn [_handoff-lock]
                               (js/Promise.
                                (fn [resolve-hold _]
-                                 (swap! tab-lock-runtime-atom assoc :release-fn resolve-hold)
+                                 (swap! browser-runtime-atom assoc-in [:tab-lock :release-fn] resolve-hold)
                                  (when (and node-atom @node-atom)
                                    (let [[l-st' l-effs] (lock-core/transition-lock
                                                          (:instance-lock @node-atom)
@@ -4005,7 +4009,8 @@
                        :relay-only? relay-only?
                        :preferred-peer-id (browser/relay-url->peer-id clean)})]
         (if (= :wire (:transport decision))
-          (let [next-n (:next-id (swap! pending-wire-rpcs-atom update :next-id inc))
+          (let [next-n (get-in (swap! browser-runtime-atom update-in [:pending-wire-rpcs :next-id] inc)
+                               [:pending-wire-rpcs :next-id])
                 req-id (str "cs-" (.now js/Date) "-" next-n)
                 rpc-req (browser/build-chain-state-rpc-req req-id pk nonce)]
             (-> (send-wire-rpc! node-atom (:peer-id decision) rpc-req (or (:timeout-ms opts-map) (:timeoutMs opts-map) 4000))
@@ -4078,7 +4083,8 @@
                        :target-peer-id target-peer
                        :relay-only? relay-only?})]
         (if (= :wire (:transport decision))
-          (let [next-n (:next-id (swap! pending-wire-rpcs-atom update :next-id inc))
+          (let [next-n (get-in (swap! browser-runtime-atom update-in [:pending-wire-rpcs :next-id] inc)
+                               [:pending-wire-rpcs :next-id])
                 req-id (str "stz-" (.now js/Date) "-" next-n)
                 rpc-req (browser/build-statusz-rpc-req req-id)]
             (-> (send-wire-rpc! node-atom (:peer-id decision) rpc-req (or (:timeout-ms opts-map) (:timeoutMs opts-map) 4000))
@@ -4117,12 +4123,7 @@
   [& [node-atom]]
   (let [na (or node-atom @active-node-atom)]
     (stop-browser-auto-sync! na)
-    (doseq [[_nid tid] @keepalive-timers-atom]
-      (try (js/clearInterval tid) (catch :default _ nil)))
-    (reset! keepalive-timers-atom {})
-    (when-let [old-rt @redial-timer-atom]
-      (try (js/clearInterval old-rt) (catch :default _ nil))
-      (reset! redial-timer-atom nil))
+    (clear-mesh-timers!)
     (when (and na @na)
       (when-let [t (:relay-poll-timer @na)]
         (try (js/clearInterval t) (catch :default _ nil)))
@@ -4180,11 +4181,6 @@
 (declare fetch-remote-directory-fallback!)
 (declare execute-tracker-live-fold!)
 
-(defonce
-  ^{:doc "In-flight Promise atom deduplicating lazy loads of `/app/bitecho-sci.js`."}
-  sci-load-promise-atom
-  (atom nil))
-
 (defn- read-meta-content
   [meta-name]
   (when (and (exists? js/document) (some? (.-querySelector js/document)))
@@ -4227,7 +4223,7 @@
          (js/Promise.resolve #js {"ok" false "error" "invalid-sci-sri"})
 
          :else
-         (or @sci-load-promise-atom
+         (or (:sci-load-promise @browser-runtime-atom)
              (let [src (safe-same-origin-script-src (read-meta-content "bitecho-sci-src"))
                    p (js/Promise.
                       (fn [resolve _]
@@ -4241,17 +4237,17 @@
                                     (if (puzzle-ops/sci-loaded?)
                                       (resolve #js {"ok" true "loaded" true})
                                       (do
-                                        (reset! sci-load-promise-atom nil)
+                                        (swap! browser-runtime-atom assoc :sci-load-promise nil)
                                         (resolve #js {"ok" false "error" "sci-runtime-not-loaded"})))))
                             (set! (.-onerror script)
                                   (fn [_]
-                                    (reset! sci-load-promise-atom nil)
+                                    (swap! browser-runtime-atom assoc :sci-load-promise nil)
                                     (resolve #js {"ok" false "error" "sci-runtime-load-failed"})))
                             (.appendChild (.-head js/document) script))
                           (catch :default _
-                            (reset! sci-load-promise-atom nil)
+                            (swap! browser-runtime-atom assoc :sci-load-promise nil)
                             (resolve #js {"ok" false "error" "sci-runtime-load-failed"})))))]
-               (reset! sci-load-promise-atom p)
+               (swap! browser-runtime-atom assoc :sci-load-promise p)
                p)))))))
 
 (def ^:private allowed-statusz-peers
@@ -4628,11 +4624,6 @@
   [cmd-or-args & [opts]]
   (ctl cmd-or-args opts))
 
-(defonce
-  ^{:doc "Single-authority generation-tagged browser P-UPD-1 auto-updater state atom."}
-  browser-updater-atom
-  (atom nil))
-
 (defn start-browser-auto-updater!
   "P-UPD-1 / D40.2: Starts a browser pointer-driven self-update watcher backed by pure
    `deploy/reduce-light-update-tick` (`:artifact-role :browser`). Verifies pointer authority,
@@ -4676,14 +4667,15 @@
                (seq (:revokedAuthorities opts)) (assoc :revoked-deploy-authorities (set (:revokedAuthorities opts)))
                (some? (:minConfigSeqFloor opts)) (assoc :min-config-seq-floor (:minConfigSeqFloor opts))
                (some? persisted-pol) (assoc :persisted-policy persisted-pol)))
-        _ (reset! browser-updater-atom st0)
+        _ (swap! browser-runtime-atom assoc :updater st0)
         dispatch!
         (fn dispatch! [ev]
-          (let [effs-box (atom [])]
-            (swap! browser-updater-atom
+          (let [effs-box (volatile! [])]
+            (swap! browser-runtime-atom
+                   update :updater
                    (fn [st]
                      (let [[st' effs] (deploy/reduce-light-update-tick st ev)]
-                       (reset! effs-box effs)
+                       (vreset! effs-box effs)
                        st')))
             (doseq [eff @effs-box]
               (case (:effect eff)
@@ -4742,12 +4734,14 @@
                     (try
                       (.setItem js/localStorage policy-storage-key (pr-str (:policy eff)))
                       (catch :default _
-                        (swap! browser-updater-atom
+                        (swap! browser-runtime-atom
+                               update :updater
                                (fn [st]
                                  (-> st
                                      (assoc :last-error :persist-updater-policy-failed)
                                      (update-in [:diagnostics :causes :persist-updater-policy-failed] (fnil inc 0)))))))
-                    (swap! browser-updater-atom
+                    (swap! browser-runtime-atom
+                           update :updater
                            (fn [st]
                              (-> st
                                  (assoc :last-error :persist-updater-policy-unavailable)
@@ -4770,7 +4764,7 @@
 
                 :atomic-swap-and-restart-light-node
                 (let [cid (:cid eff)
-                      pending (:pending-update @browser-updater-atom)]
+                      pending (get-in @browser-runtime-atom [:updater :pending-update])]
                   (when on-ready
                     (try (on-ready (clj->js {:version (:target-version pending) :cid cid})) (catch :default _ nil)))
                   (when (and auto-reload? (exists? js/window) (.-location js/window))
@@ -4858,7 +4852,7 @@
                                     (swap! na update-in [:conn :diagnostics :stale-browser-bundle] (fnil inc 0)))
                                   (clj->js res)))
        "startAutoUpdater" start-browser-auto-updater!
-       "getAutoUpdaterStatus" (fn [] (clj->js (or @browser-updater-atom {})))
+       "getAutoUpdaterStatus" (fn [] (clj->js (or (:updater @browser-runtime-atom) {})))
        "version" config/version})
 
 (defn- js-params->clj-map
@@ -6947,7 +6941,7 @@
                  "peers" (fn [] (get-peers-status @active-node-atom))
                  "reconnect" (fn [& [opts]] (reconnect-browser-node! opts))
                  "disconnect" (fn [] (js/Promise.resolve (disconnect-mesh @active-node-atom)))
-                 "autoUpdaterStatus" (fn [] (js/Promise.resolve (clj->js (or @browser-updater-atom {:status "not-started"}))))
+                 "autoUpdaterStatus" (fn [] (js/Promise.resolve (clj->js (or (:updater @browser-runtime-atom) {:status "not-started"}))))
                  "initNode" init-node
                  "stopNode" stop-node
                  "getState" get-state
@@ -7433,18 +7427,13 @@
   "Browser MCP App Bridge instance shared by BitechoLightNode.mcpBridge and BitechoBrowser.mcpBridge."
   (build-browser-mcp-app-bridge light-node-mcp-api))
 
-(defonce
-  ^{:doc "Singleton default read-only BroadcastChannel(\"bitecho-mcp-v1\") bridge controller."}
-  default-broadcast-channel-bridge-atom
-  (atom nil))
-
 (defn ensure-default-broadcast-channel-bridge!
   "Starts singleton read-only `BroadcastChannel(\"bitecho-mcp-v1\")` bridge when running in a Browser context."
   []
-  (when (and (exists? js/BroadcastChannel) (nil? @default-broadcast-channel-bridge-atom))
+  (when (and (exists? js/BroadcastChannel) (nil? (:broadcast-channel-bridge @browser-runtime-atom)))
     (let [ctrl ((gobj/get browser-mcp-bridge-api "startBroadcastChannel") #js {"mutationPolicy" "deny"})]
       (when (boolean (gobj/get ctrl "ok"))
-        (reset! default-broadcast-channel-bridge-atom ctrl)
+        (swap! browser-runtime-atom assoc :broadcast-channel-bridge ctrl)
         ctrl))))
 
 (gobj/set light-node-api "mcp" light-node-mcp-api)
