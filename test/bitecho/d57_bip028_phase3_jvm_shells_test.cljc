@@ -34,22 +34,13 @@
         "sci-load-promise-atom"
         "tab-lock-runtime-atom"}
       "src/bitecho/full_node_main.cljs"
-      #{"obs-router-atom"
-        "attr-gap-hysteresis-high-atom"
+      #{"active-subnet-policies-atom"
+        "obs-router-atom"
         "default-storage-metering-atom"
         "default-voucher-ledger-atom"
         "defense-state-atom"
-        "node-runtime-baseline-ab-atom"
         "peer-replication-queue-atom"
-        "post-gc-anchor-atom"
-        "snapshot-scratch-guard-atom"
-        "status-rate-limiter-atom"
-        "status-snapshot-cache-atom"
-        "poll-telemetry-atom"
-        "validator-event-error-count"
-        "shutting-down-global?"
         "runtime-metrics-atom"
-        "running-bundle-sha256-atom"
         "mesh-chunk-read-active-atom"
         "peer-mesh-chunk-handlers-atom"
         "passthrough-registry-atom"
@@ -72,11 +63,16 @@
         "jvm-light-telemetry-atom"
         "light-state-load-diagnostics-atom"
         "events-out-error-count-atom"}
+      "src/bitecho/shell/light_node_shared.cljc"
+      #{"storage-rpc-req-seq"}
       "src/bitecho/shell/mesh.clj"
-      #{"in-memory-bus"
+      #{"active-subnet-policies-atom"
+        "in-memory-bus"
         "peer-mesh-chunk-handlers-atom"}
       "src/bitecho/shell/persistence.clj"
-      #{"last-saved-snapshots"}}))
+      #{"last-saved-snapshots"}
+      "src/bitecho/shell/tracker_fold.clj"
+      #{"read-auth-nonce-seq"}}))
 
 (deftest prop-cas-retry-60s-window-invariants
   (testing "60s CAS-retry sliding window maintains monotonic totals, prunes stale >60s samples, and emits :cas-retry-high-contention"
@@ -288,3 +284,64 @@
          (is (= ["ing-0" "ing-1"] @closed)
              "Evicted ingress peers must have their :close-fn invoked")
          (is (= 2 (get-in @st [:diagnostics :peer-registry-cap-evicted])))))))
+
+(deftest prop-full-node-runtime-metrics-shell-diet-invariants
+  (testing "BIP-048 Wave 2.5 Patch 5: Single-authority full-node runtime-metrics reducer preserves monotonic counters, sticky shutdown, write-once sha256, and bounded AB baseline"
+    (let [ev-gen (gen/one-of
+                  [(gen/return {:type :poll-inc})
+                   (gen/return {:type :validator-event-error})
+                   (gen/return {:type :mark-shutting-down})
+                   (gen/fmap (fn [s] {:type :cache-bundle-sha256 :sha256 s})
+                             (gen/elements ["aaa111" "bbb222" "unknown"]))
+                   (gen/fmap (fn [[ms heap]] {:type :poll-sample :now-ms ms :heap-used heap})
+                             (gen/tuple (gen/choose 1000 500000) (gen/choose 0 100000000)))
+                   (gen/fmap (fn [[j ms]] {:type :cache-status-snapshot :json j :updated-at-ms ms})
+                             (gen/tuple (gen/elements ["{\"ok\":true}" "{\"ok\":false}"])
+                                        (gen/choose 1000 500000)))
+                   (gen/fmap (fn [h] {:type :set-attr-gap-hysteresis :high? h}) gen/boolean)
+                   (gen/fmap (fn [[ab attr ms]] {:type :post-gc-anchor-reset :ab ab :attr attr :now-ms ms})
+                             (gen/tuple (gen/choose 0 2000000) (gen/choose 0 2000000) (gen/choose 1000 500000)))
+                   (gen/fmap (fn [[ab attr]] {:type :post-gc-anchor-snap-down :ab ab :attr attr})
+                             (gen/tuple (gen/choose 0 2000000) (gen/choose 0 2000000)))
+                   (gen/fmap (fn [[cur-ab app-b ms pgc?]]
+                               {:type :sample-runtime-baseline-ab
+                                :current-ab cur-ab
+                                :app-buckets-bytes app-b
+                                :now-ms ms
+                                :post-gc? pgc?})
+                             (gen/tuple (gen/choose 0 2000000)
+                                        (gen/choose 0 500000)
+                                        (gen/choose 1000 200000)
+                                        gen/boolean))])
+          prop-fn
+          (prop/for-all
+           [events (gen/vector ev-gen 1 60)]
+           (loop [st (status-core/init-full-node-runtime-metrics {})
+                  exp-polls 0
+                  exp-verrs 0
+                  seen-shutdown? false
+                  first-sha nil
+                  remaining events]
+             (if (empty? remaining)
+               (let [base-bytes (long (or (get-in st [:runtime-baseline-ab :bytes]) 0))]
+                 (and (= exp-polls (long (get-in st [:poll-telemetry :poll-count] 0)))
+                      (= exp-verrs (long (:validator-event-error-count st 0)))
+                      (= seen-shutdown? (boolean (:shutting-down? st)))
+                      (= first-sha (:running-bundle-sha256 st))
+                      (<= 0 base-bytes 524288)))
+               (let [ev (first remaining)
+                     st' (status-core/transition-full-node-runtime-metrics st ev)
+                     polls' (if (= :poll-inc (:type ev)) (inc exp-polls) exp-polls)
+                     verrs' (if (= :validator-event-error (:type ev)) (inc exp-verrs) exp-verrs)
+                     shut' (or seen-shutdown? (= :mark-shutting-down (:type ev)))
+                     sha' (if (and (nil? first-sha)
+                                   (= :cache-bundle-sha256 (:type ev))
+                                   (some? (:sha256 ev)))
+                            (:sha256 ev)
+                            first-sha)]
+                 (if (and (or (not seen-shutdown?) (true? (:shutting-down? st')))
+                          (<= (long (or (get-in st' [:runtime-baseline-ab :bytes]) 0)) 524288))
+                   (recur st' polls' verrs' shut' sha' (rest remaining))
+                   false)))))
+          res (tc/quick-check 60 prop-fn)]
+      (is (:pass? res) (str "Full-node runtime-metrics shell-diet property failed: " (pr-str res))))))

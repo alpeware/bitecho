@@ -1318,3 +1318,104 @@
         (some? off-heap-wire) (assoc "off_heap_attribution" off-heap-wire)
         (some? defense-wire) (assoc "defense" defense-wire)
         (some? metering-wire) (assoc "storage_rpc_metering" metering-wire)))))
+
+(defn init-full-node-runtime-metrics
+  "BIP-048 Wave 2.5 Patch 5 (Pure Sans-IO, Rule 4):
+   Initializes the single-authority full-node runtime metrics, status cache/rate-limiter,
+   shutdown flag, scratch-buffer guard, and off-heap attribution anchor state."
+  [{:keys [status-rate-limiter scratch-guard]}]
+  {:loop-lag-samples []
+   :snapshot-encode-samples []
+   :last-snapshot-encode-ms 0
+   :last-snapshot-bytes 0
+   :last-gc-pause-ms 0
+   :http-5xx-count 0
+   :heap-samples []
+   :loop-sampler-started? false
+   :os-telemetry nil
+   :os-prev-cpu nil
+   :os-threshold-state (init-os-threshold-state)
+   :diagnostics {:event-loop-lag-high 0
+                 :snapshot-encode-slow 0
+                 :snapshot-shutdown-flush-skipped-fresh 0
+                 :snapshot-orphan-tmp-cleaned 0
+                 :agent-conn-idle-reaped 0}
+   :status-rate-limiter status-rate-limiter
+   :status-snapshot-cache {:json nil :updated-at-ms 0}
+   :poll-telemetry {:poll-count 0 :last-sample-ms 0 :last-heap-used 0}
+   :validator-event-error-count 0
+   :shutting-down? false
+   :running-bundle-sha256 nil
+   :scratch-guard scratch-guard
+   :runtime-baseline-ab nil
+   :post-gc-anchor {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}
+   :attr-gap-hysteresis-high? false})
+
+(defn transition-full-node-runtime-metrics
+  "BIP-048 Wave 2.5 Patch 5 (Pure Sans-IO, Rule 4):
+   Pure state reducer for consolidated full-node runtime metrics & lifecycle flags."
+  [state event]
+  (let [st (or state (init-full-node-runtime-metrics {}))]
+    (case (:type event)
+      :poll-inc
+      (update-in st [:poll-telemetry :poll-count] (fnil inc 0))
+
+      :poll-sample
+      (update st :poll-telemetry assoc
+              :last-sample-ms (long (or (:now-ms event) 0))
+              :last-heap-used (long (or (:heap-used event) 0)))
+
+      :validator-event-error
+      (update st :validator-event-error-count (fnil inc 0))
+
+      :mark-shutting-down
+      (assoc st :shutting-down? true)
+
+      :cache-bundle-sha256
+      (if (some? (:running-bundle-sha256 st))
+        st
+        (assoc st :running-bundle-sha256 (:sha256 event)))
+
+      :cache-status-snapshot
+      (assoc st :status-snapshot-cache
+             {:json (:json event)
+              :updated-at-ms (long (or (:updated-at-ms event) 0))})
+
+      :set-attr-gap-hysteresis
+      (assoc st :attr-gap-hysteresis-high? (boolean (:high? event)))
+
+      :post-gc-anchor-reset
+      (assoc st :post-gc-anchor
+             {:last-post-gc-ab (long (or (:ab event) 0))
+              :last-post-gc-attr (long (or (:attr event) 0))
+              :last-gc-ms (long (or (:now-ms event) 0))})
+
+      :post-gc-anchor-snap-down
+      (let [cur (:post-gc-anchor st)
+            cur-ab (:last-post-gc-ab cur)
+            inc-ab (:ab event)]
+        (if (and (number? inc-ab) (number? cur-ab) (< (long inc-ab) (long cur-ab)))
+          (assoc st :post-gc-anchor
+                 (assoc cur
+                        :last-post-gc-ab (long inc-ab)
+                        :last-post-gc-attr (long (or (:attr event) 0))))
+          st))
+
+      :sample-runtime-baseline-ab
+      (let [cur (:runtime-baseline-ab st)
+            now-ms (long (or (:now-ms event) 0))
+            net-base (max 0 (- (long (or (:current-ab event) 0))
+                               (long (or (:app-buckets-bytes event) 0))))
+            measured (min 524288 net-base)]
+        (cond
+          (nil? cur)
+          (assoc st :runtime-baseline-ab {:bytes measured :first-ms now-ms})
+
+          (and (true? (:post-gc? event))
+               (<= (- now-ms (long (or (:first-ms cur) 0))) 90000)
+               (> measured (long (or (:bytes cur) 0))))
+          (assoc-in st [:runtime-baseline-ab :bytes] measured)
+
+          :else st))
+
+      st)))

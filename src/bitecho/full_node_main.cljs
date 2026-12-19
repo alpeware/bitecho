@@ -88,13 +88,6 @@
 (def ^:private defense-state-atom
   (atom (defense/init-defense-state
          {:cookie-secret (.toString (.randomBytes node-crypto 32) "hex")})))
-(def ^:private status-rate-limiter-atom (atom (incident/init-status-rate-limiter)))
-(def ^:private status-snapshot-cache-atom (atom {:json nil :updated-at-ms 0}))
-(def ^:private poll-telemetry-atom (atom {:poll-count 0 :last-sample-ms 0 :last-heap-used 0}))
-(def ^:private validator-event-error-count (atom 0))
-(def ^:private shutting-down-global?
-  "BIP-027 S2: Set to true on SIGTERM/SIGINT/shutdown so in-flight cooperative chunked encodes abort immediately."
-  (atom false))
 
 (def ^:private peer-http-agent
   "BIP-027 S6.4: Dedicated bounded outbound `http.Agent` for peer heartbeats & control plane."
@@ -130,28 +123,14 @@
                         :timeout (:timeout-ms cfg)})))
 
 (def ^:private runtime-metrics-atom
-  (atom {:loop-lag-samples []
-         :snapshot-encode-samples []
-         :last-snapshot-encode-ms 0
-         :last-snapshot-bytes 0
-         :last-gc-pause-ms 0
-         :http-5xx-count 0
-         :heap-samples []
-         :loop-sampler-started? false
-         :os-telemetry nil
-         :os-prev-cpu nil
-         :os-threshold-state (status-core/init-os-threshold-state)
-         :diagnostics {:event-loop-lag-high 0
-                       :snapshot-encode-slow 0
-                       :snapshot-shutdown-flush-skipped-fresh 0
-                       :snapshot-orphan-tmp-cleaned 0
-                       :agent-conn-idle-reaped 0}}))
-(def ^:private running-bundle-sha256-atom (atom nil))
+  (atom (status-core/init-full-node-runtime-metrics
+         {:status-rate-limiter (incident/init-status-rate-limiter)
+          :scratch-guard (state-root/init-scratch-buffer-guard)})))
 
 (defn- running-bundle-sha256
   "Computes and caches the SHA-256 hex digest of the currently executing Node.js bundle once."
   []
-  (or @running-bundle-sha256-atom
+  (or (:running-bundle-sha256 @runtime-metrics-atom)
       (let [sha (try
                   (let [fp (when (exists? js/__filename) js/__filename)]
                     (when (and fp (.existsSync node-fs fp))
@@ -159,8 +138,10 @@
                         (.update h (.readFileSync node-fs fp))
                         (.digest h "hex"))))
                   (catch :default _ nil))]
-        (reset! running-bundle-sha256-atom (or sha "unknown"))
-        @running-bundle-sha256-atom)))
+        (:running-bundle-sha256
+         (swap! runtime-metrics-atom
+                status-core/transition-full-node-runtime-metrics
+                {:type :cache-bundle-sha256 :sha256 (or sha "unknown")})))))
 
 (defn- start-event-loop-lag-sampler!
   "Starts a lightweight 1s event-loop lag probe (bounded to last 60 samples) with BIP-025 §5.3 threshold diagnostics."
@@ -220,7 +201,8 @@
   [node-id active-waiters]
   (try
     (let [now-ms (.now js/Date)
-          last-ms (:last-sample-ms @poll-telemetry-atom 0)]
+          poll-t (:poll-telemetry @runtime-metrics-atom)
+          last-ms (:last-sample-ms poll-t 0)]
       (when (>= (- now-ms last-ms) 15000)
         (let [mem (.memoryUsage js/process)
               rt-rec (obs/collect-nodejs-runtime
@@ -232,10 +214,12 @@
                        :event-loop-lag-ms 0.0})
               relay-rec (obs/collect-relay-metric
                          {:node-id node-id
-                          :poll-queue-depth (long (:poll-count @poll-telemetry-atom 0))
+                          :poll-queue-depth (long (:poll-count poll-t 0))
                           :active-waiters (long (or active-waiters 0))
                           :dropped (long (:dropped @obs-router-atom 0))})]
-          (swap! poll-telemetry-atom assoc :last-sample-ms now-ms :last-heap-used (.-heapUsed mem))
+          (swap! runtime-metrics-atom
+                 status-core/transition-full-node-runtime-metrics
+                 {:type :poll-sample :now-ms now-ms :heap-used (.-heapUsed mem)})
           (swap! obs-router-atom
                  (fn [r]
                    (first (obs/route-records r [rt-rec relay-rec] {:disk {:ok? true} :network {:ok? true}})))))))
@@ -1709,7 +1693,7 @@
                        (array-seq handles)))))
     (catch :default _ nil)))
 
-(declare snapshot-scratch-writer measure-ab-bytes-dedup sample-or-init-runtime-baseline-ab-bytes maybe-refresh-post-gc-anchor! attr-gap-hysteresis-high-atom node-runtime-baseline-ab-atom default-storage-metering-atom default-voucher-ledger-atom)
+(declare snapshot-scratch-writer measure-ab-bytes-dedup sample-or-init-runtime-baseline-ab-bytes maybe-refresh-post-gc-anchor! default-storage-metering-atom default-voucher-ledger-atom)
 
 (defn- build-statusz-payload
   [rt limiter-atom http-shell-atom dns-shell-atom smtp-shell-atom]
@@ -1803,7 +1787,7 @@
                            dc-sess-ab-bytes
                            tls-ab-bytes)
         ;; On first boot, run GC before measuring node_runtime_baseline_ab_bytes so boot garbage isn't baked in
-        _ (when (nil? @node-runtime-baseline-ab-atom)
+        _ (when (nil? (:runtime-baseline-ab @runtime-metrics-atom))
             (let [gc-fn (aget js/globalThis "gc")]
               (when (fn? gc-fn)
                 (try (gc-fn) (catch :default _ nil)))))
@@ -1861,9 +1845,11 @@
                    :node-runtime-baseline-ab-bytes runtime-base-ab-eff
                    :v8-pending-gc-ab-bytes pending-gc-ab})
         hyst (state-root/evaluate-attribution-gap-hysteresis
-              @attr-gap-hysteresis-high-atom
+              (boolean (:attr-gap-hysteresis-high? @runtime-metrics-atom))
               (:unattributed-ab-pct mem-acct))
-        _ (reset! attr-gap-hysteresis-high-atom (:high? hyst))
+        _ (swap! runtime-metrics-atom
+                 status-core/transition-full-node-runtime-metrics
+                 {:type :set-attr-gap-hysteresis :high? (:high? hyst)})
         _ (when (:emit-diag? hyst)
             (doseq [eff (:effects mem-acct)]
               (log-diagnostic! eff)))
@@ -3246,7 +3232,9 @@
 
     (and (contains? #{"GET" "POST"} method) (= clean-path "/relay/v1/poll"))
     (do
-      (swap! poll-telemetry-atom update :poll-count (fnil inc 0))
+      (swap! runtime-metrics-atom
+             status-core/transition-full-node-runtime-metrics
+             {:type :poll-inc})
       (sample-node-runtime-telemetry! (or (:node-id rt) "infra") (count @waiters-atom))
       (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
             def-action (let [[def-st def-dec _] (defense/evaluate-request
@@ -4480,11 +4468,11 @@
                           (some-> (.-socket req) .-remoteAddress)
                           "unknown")
             rl-box (atom nil)
-            _ (swap! status-rate-limiter-atom
-                     (fn [st]
-                       (let [r (incident/check-status-rate-limit st client-ip now-ms)]
+            _ (swap! runtime-metrics-atom
+                     (fn [rm]
+                       (let [r (incident/check-status-rate-limit (:status-rate-limiter rm) client-ip now-ms)]
                          (reset! rl-box r)
-                         (:state r))))
+                         (assoc rm :status-rate-limiter (:state r)))))
             rl-res @rl-box]
         (if-not (:allowed? rl-res)
           (do
@@ -4498,11 +4486,11 @@
                           (some-> (.-socket req) .-remoteAddress)
                           "unknown")
             rl-box (atom nil)
-            _ (swap! status-rate-limiter-atom
-                     (fn [st]
-                       (let [r (incident/check-status-rate-limit st client-ip now-ms)]
+            _ (swap! runtime-metrics-atom
+                     (fn [rm]
+                       (let [r (incident/check-status-rate-limit (:status-rate-limiter rm) client-ip now-ms)]
                          (reset! rl-box r)
-                         (:state r))))
+                         (assoc rm :status-rate-limiter (:state r)))))
             rl-res @rl-box]
         (if-not (:allowed? rl-res)
           (do
@@ -4515,7 +4503,7 @@
                                        "Retry-After" (str (:retry-after-sec rl-res))
                                        "Cache-Control" "no-store"})
               (if (= method "HEAD") (.end res) (.end res buf))))
-          (let [cached @status-snapshot-cache-atom
+          (let [cached (:status-snapshot-cache @runtime-metrics-atom)
                 fresh-json (if (and (:json cached) (< (- now-ms (long (:updated-at-ms cached 0))) 5000))
                              (:json cached)
                              (let [sub @(:subnet-atom rt)
@@ -4535,7 +4523,9 @@
                                           :relays relays
                                           :updated-at-ms now-ms})
                                    j (js/JSON.stringify (clj->js snap))]
-                               (reset! status-snapshot-cache-atom {:json j :updated-at-ms now-ms})
+                               (swap! runtime-metrics-atom
+                                      status-core/transition-full-node-runtime-metrics
+                                      {:type :cache-status-snapshot :json j :updated-at-ms now-ms})
                                j))
                 buf (.from js/Buffer fresh-json "utf8")]
             (.writeHead res 200 #js {"Content-Type" "application/json"
@@ -5213,18 +5203,6 @@
 (defonce ^:private snapshot-scratch-writer
   (fressian/make-reusable-writer 65536))
 
-(defonce ^:private snapshot-scratch-guard-atom
-  (atom (state-root/init-scratch-buffer-guard)))
-
-(defonce ^:private node-runtime-baseline-ab-atom
-  (atom nil))
-
-(defonce ^:private post-gc-anchor-atom
-  (atom {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}))
-
-(defonce ^:private attr-gap-hysteresis-high-atom
-  (atom false))
-
 (defn- maybe-refresh-post-gc-anchor!
   "BIP-028 Phase 4 (Axiom L4): When `--expose-gc` is available and >= 30s has elapsed since
    the last anchor (or on first boot), runs `global.gc()` twice (draining V8's async
@@ -5237,7 +5215,7 @@
   ([attributed-bytes current-ab]
    (let [gc-fn (aget js/globalThis "gc")
          now-ms (.now js/Date)
-         cur @post-gc-anchor-atom
+         cur (:post-gc-anchor @runtime-metrics-atom)
          ran-gc? (and (fn? gc-fn)
                       (or (nil? (:last-post-gc-ab cur))
                           (>= (- now-ms (long (or (:last-gc-ms cur) 0))) 30000)))]
@@ -5247,20 +5225,25 @@
          (gc-fn)
          (gc-fn)
          (let [post-ab (long (or (.-arrayBuffers (.memoryUsage js/process)) 0))]
-           (reset! post-gc-anchor-atom {:last-post-gc-ab post-ab
-                                        :last-post-gc-attr (long (or attributed-bytes 0))
-                                        :last-gc-ms now-ms}))
+           (swap! runtime-metrics-atom
+                  status-core/transition-full-node-runtime-metrics
+                  {:type :post-gc-anchor-reset
+                   :ab post-ab
+                   :attr (long (or attributed-bytes 0))
+                   :now-ms now-ms}))
          (catch :default _ nil))
 
        (and (number? current-ab)
             (number? (:last-post-gc-ab cur))
             (< (long current-ab) (long (:last-post-gc-ab cur))))
-       (swap! post-gc-anchor-atom assoc
-              :last-post-gc-ab (long current-ab)
-              :last-post-gc-attr (long (or attributed-bytes 0)))
+       (swap! runtime-metrics-atom
+              status-core/transition-full-node-runtime-metrics
+              {:type :post-gc-anchor-snap-down
+               :ab (long current-ab)
+               :attr (long (or attributed-bytes 0))})
 
        :else nil)
-     (assoc @post-gc-anchor-atom :just-ran-gc? (boolean ran-gc?)))))
+     (assoc (:post-gc-anchor @runtime-metrics-atom) :just-ran-gc? (boolean ran-gc?)))))
 
 (defn- sample-or-init-runtime-baseline-ab-bytes
   "BIP-028 Phase 4: Measures Node.js/V8 runtime baseline ArrayBuffer bytes during the first
@@ -5271,24 +5254,14 @@
    (sample-or-init-runtime-baseline-ab-bytes current-ab app-buckets-bytes false))
   ([current-ab app-buckets-bytes post-gc?]
    (let [now-ms (.now js/Date)
-         cur @node-runtime-baseline-ab-atom
-         net-base (max 0 (- (long (or current-ab 0)) (long (or app-buckets-bytes 0))))
-         measured (min 524288 net-base)]
-     (cond
-       (nil? cur)
-       (do
-         (reset! node-runtime-baseline-ab-atom {:bytes measured :first-ms now-ms})
-         measured)
-
-       (and post-gc?
-            (<= (- now-ms (long (or (:first-ms cur) 0))) 90000)
-            (> measured (long (or (:bytes cur) 0))))
-       (do
-         (swap! node-runtime-baseline-ab-atom assoc :bytes measured)
-         measured)
-
-       :else
-       (long (or (:bytes cur) 0))))))
+         updated (swap! runtime-metrics-atom
+                        status-core/transition-full-node-runtime-metrics
+                        {:type :sample-runtime-baseline-ab
+                         :current-ab current-ab
+                         :app-buckets-bytes app-buckets-bytes
+                         :now-ms now-ms
+                         :post-gc? (boolean post-gc?)})]
+     (long (or (get-in updated [:runtime-baseline-ab :bytes]) 0)))))
 
 (defn- measure-ab-bytes-dedup
   "BIP-028 Phase 4: Bounded, ArrayBuffer-identity-deduplicated walker that sums live
@@ -5471,13 +5444,13 @@
                              (execute-validator-writer-effects! state-dir path-key writer-atom @next-effs)))
             acq-res (atom nil)
             acq-effs (atom [])
-            _ (swap! snapshot-scratch-guard-atom
-                     (fn [g]
+            _ (swap! runtime-metrics-atom
+                     (fn [rm]
                        (let [[g' res effs] (state-root/transition-scratch-buffer-guard
-                                            g {:type :acquire-scratch})]
+                                            (:scratch-guard rm) {:type :acquire-scratch})]
                          (reset! acq-res res)
                          (reset! acq-effs effs)
-                         g')))
+                         (assoc rm :scratch-guard g'))))
             _ (doseq [e @acq-effs] (log-diagnostic! e))
             use-scratch? (boolean (:acquired? @acq-res))
             scratch-gen (:generation @acq-res)
@@ -5485,12 +5458,12 @@
             release-scratch! (fn []
                                (when (and use-scratch? (compare-and-set! released? false true))
                                  (let [rel-effs (atom [])]
-                                   (swap! snapshot-scratch-guard-atom
-                                          (fn [g]
+                                   (swap! runtime-metrics-atom
+                                          (fn [rm]
                                             (let [[g' _ effs] (state-root/transition-scratch-buffer-guard
-                                                               g {:type :release-scratch :generation scratch-gen})]
+                                                               (:scratch-guard rm) {:type :release-scratch :generation scratch-gen})]
                                               (reset! rel-effs effs)
-                                              g')))
+                                              (assoc rm :scratch-guard g'))))
                                    (doseq [e @rel-effs] (log-diagnostic! e)))))]
         (try
           (let [safe-state (-> st-to-save
@@ -5502,7 +5475,7 @@
               :yield-ms 12
               :max-items-per-step 128
               :reusable-writer (when use-scratch? snapshot-scratch-writer)
-              :abort? #(or @shutting-down-global?
+              :abort? #(or (true? (:shutting-down? @runtime-metrics-atom))
                            (not= gen (:generation @writer-atom)))}
              (fn [encoded-u8 cpu-ms wall-ms]
                (let [snap-bytes (fressian/count-bytes encoded-u8)
@@ -5778,7 +5751,9 @@
                            (-> s
                                (update :event-errors-count (fnil inc 0))
                                (assoc :last-event-error (or (.-message t) (str t))))))
-                  (swap! validator-event-error-count inc)
+                  (swap! runtime-metrics-atom
+                         status-core/transition-full-node-runtime-metrics
+                         {:type :validator-event-error})
                   (log-diagnostic! {:effect :diagnose :reason :validator-event-error :event-type (:type ev) :detail (or (.-message t) (str t))}))
                 (let [{new-state :state commands :commands} res]
                   (reset! state-atom new-state)
@@ -6458,7 +6433,7 @@
                     peers-up (count (filter (fn [[_ v]] (= :open (:phase v))) @peer-conns))
                     conn-diag (core-mesh/mesh-conn-diagnostics-summary @peer-conns nil)
                     failed-now (long (or (:failed-receipts-count st) 0))
-                    verr-now (long @validator-event-error-count)
+                    verr-now (long (or (:validator-event-error-count @runtime-metrics-atom) 0))
                     prev-r @prev-rates-atom
                     failed-delta (if prev-r (max 0 (- failed-now (:failed prev-r))) 0)
                     verr-delta (if prev-r (max 0 (- verr-now (:verr prev-r))) 0)
@@ -7277,7 +7252,9 @@
                            (start-validator-telemetry-publisher! node-id identity state-atom peer-conns state-dir))
          stop-updater-atom (atom nil)
          stop! (fn []
-                 (reset! shutting-down-global? true)
+                 (swap! runtime-metrics-atom
+                        status-core/transition-full-node-runtime-metrics
+                        {:type :mark-shutting-down})
                  (when-let [su @stop-updater-atom] (try (su) (catch :default _ nil)))
                  (when stop-telemetry! (stop-telemetry!))
                  (js/clearTimeout init-timer)
@@ -7504,7 +7481,7 @@
                                        (reduce-kv (fn [acc _ s] (+ acc (count s))) 0 @waiters-atom)
                                        0)
                       failed-now (long (or (:failed-receipts-count vst) 0))
-                      verr-now (long @validator-event-error-count)
+                      verr-now (long (or (:validator-event-error-count @runtime-metrics-atom) 0))
                       http-5xx-now (long (or (:http-5xx-count rtm) 0))
                       prev-r @prev-rates-atom
                       failed-delta (if prev-r (max 0 (- failed-now (:failed prev-r))) 0)
@@ -7539,7 +7516,7 @@
                                               :snapshot-encode-wall-ms (long (or (:snapshot-encode-wall-ms rtm) 0))
                                               :runtime "nodejs"}
                             :service-counters {:pointer-count (count (get-in inst [:data :pointers] {}))
-                                               :poll-count (long (or (:poll-count @poll-telemetry-atom) 0))
+                                               :poll-count (long (or (get-in rtm [:poll-telemetry :poll-count]) 0))
                                                :active-waiters active-waiters
                                                :http-5xx-last-60s http-5xx-delta
                                                :validator-event-errors verr-now
@@ -8212,7 +8189,9 @@
                 shutting-down? (atom false)
                 shutdown! (fn []
                             (when (compare-and-set! shutting-down? false true)
-                              (reset! shutting-down-global? true)
+                              (swap! runtime-metrics-atom
+                                     status-core/transition-full-node-runtime-metrics
+                                     {:type :mark-shutting-down})
                               (let [wd (js/setTimeout
                                         (fn []
                                           (try
