@@ -200,7 +200,17 @@
                       (str/includes? shared-src "state-root/init-state-root"))))
          (is (str/includes? src "state-root/admit-bounded-peer"))
          (is (str/includes? src "core-infra/put-bounded-peer-ice-pwd"))
-         (is (str/includes? src "state-root/sanitize-state-root-for-persistence"))))))
+         (is (str/includes? src "state-root/sanitize-state-root-for-persistence"))))
+
+     (testing "BIP-048 §5.2 :advanced Closure externs: resources/closure-externs.js declares fs.promises async methods and shell/node.cljs type-hints ^js"
+       (let [ext (slurp (io/file "resources/closure-externs.js"))
+             nsrc (slurp (io/file "src/bitecho/shell/node.cljs"))]
+         (doseq [sym ["NodeExterns.promises" "NodeExterns.mkdir" "NodeExterns.writeFile"
+                      "NodeExterns.chmod" "NodeExterns.rename" "NodeExterns.unlink"
+                      "NodeExterns.resolve"]]
+           (is (str/includes? ext sym) (str "Missing Closure extern: " sym)))
+         (is (str/includes? nsrc "^js node-fsp"))
+         (is (str/includes? nsrc "^js node-fs"))))))
 
 #?(:clj
    (deftest test-phase3-jvm-behavioral-reap-bound-and-telemetry

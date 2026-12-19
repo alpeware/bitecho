@@ -23,18 +23,18 @@
       (subvec v' (- (count v') max-shell-log-entries))
       v')))
 
-(def ^:private node-fs
+(def ^:private ^js node-fs
   (when (exists? js/require)
     (try (js/require "node:fs") (catch :default _ nil))))
 
-(def ^:private node-fsp
-  (when node-fs (.-promises node-fs)))
+(def ^:private ^js node-fsp
+  (when node-fs (.-promises ^js node-fs)))
 
-(def ^:private node-crypto
+(def ^:private ^js node-crypto
   (when (exists? js/require)
     (try (js/require "node:crypto") (catch :default _ nil))))
 
-(def ^:private node-path
+(def ^:private ^js node-path
   (when (exists? js/require)
     (try (js/require "node:path") (catch :default _ nil))))
 
@@ -120,20 +120,21 @@
   "BIP-048 §5.2 shared NodeShell helper: zero-sync-IO async atomic write via `fs.promises`
    (mkdir -> writeFile -> chmod -> rename). Returns a JS Promise resolving to `dest-path`."
   [dest-path data-buf-or-str mode]
-  (let [parent (.dirname node-path dest-path)
-        rand-hex (.toString (.randomBytes node-crypto 6) "hex")
+  (let [^js fsp node-fsp
+        parent (.dirname ^js node-path dest-path)
+        rand-hex (.toString (.randomBytes ^js node-crypto 6) "hex")
         tmp-path (str dest-path ".tmp-" (.-pid js/process) "-" rand-hex)]
-    (-> (.mkdir node-fsp parent #js {:recursive true})
-        (.then (fn [_] (.writeFile node-fsp tmp-path data-buf-or-str)))
+    (-> (.mkdir fsp parent #js {:recursive true})
+        (.then (fn [_] (.writeFile fsp tmp-path data-buf-or-str)))
         (.then (fn [_]
                  (if mode
-                   (-> (.chmod node-fsp tmp-path mode)
+                   (-> (.chmod fsp tmp-path mode)
                        (.catch (fn [_] nil)))
                    nil)))
-        (.then (fn [_] (.rename node-fsp tmp-path dest-path)))
+        (.then (fn [_] (.rename fsp tmp-path dest-path)))
         (.then (fn [_] dest-path))
         (.catch (fn [e]
-                  (-> (.unlink node-fsp tmp-path)
+                  (-> (.unlink fsp tmp-path)
                       (.catch (fn [_] nil))
                       (.then (fn [_] (js/Promise.reject e)))))))))
 
