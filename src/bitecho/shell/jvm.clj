@@ -126,18 +126,29 @@
         (try
           (let [^bytes encoded (fressian/encode-canonical (:durable san))
                 dir-res (when has-path?
-                          (write-atomic-fsync! state-file encoded))]
-            (when (and (map? dir-res) (false? (:ok? dir-res)))
-              (swap! jvm-atom update :telemetry conj-bounded
-                     {:fx/type :fx/telemetry
-                      :op :diagnose
-                      :diagnostic {:code :parent-dir-fsync-failed
-                                   :detail (:detail dir-res)}}))
-            (swap! jvm-atom assoc :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (alength encoded)})
-            (enqueue-events! [{:op :persist/saved
-                               :ingress :shell
-                               :generation (:gen fx)
-                               :seq (:seq fx)}]))
+                          (write-atomic-fsync! state-file encoded))
+                dir-failed? (and (map? dir-res) (false? (:ok? dir-res)))
+                strict-dir? (boolean (:strict-dir-fsync? @jvm-atom))]
+            (when dir-failed?
+              (let [diag-fx {:fx/type :fx/telemetry
+                             :op :diagnose
+                             :diagnostic {:code :parent-dir-fsync-failed
+                                          :detail (:detail dir-res)}}]
+                (when-let [f (:on-telemetry @jvm-atom)]
+                  (f diag-fx))
+                (swap! jvm-atom update :telemetry conj-bounded diag-fx)))
+            (if (and dir-failed? strict-dir?)
+              (enqueue-events! [{:op :persist/failed
+                                 :ingress :shell
+                                 :generation (:gen fx)
+                                 :seq (:seq fx)
+                                 :error :parent-dir-fsync-failed}])
+              (do
+                (swap! jvm-atom assoc :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (alength encoded)})
+                (enqueue-events! [{:op :persist/saved
+                                   :ingress :shell
+                                   :generation (:gen fx)
+                                   :seq (:seq fx)}]))))
           (catch Throwable _
             (enqueue-events! [{:op :persist/failed
                                :ingress :shell
@@ -179,6 +190,7 @@
    (->JvmShell
     (atom {:state-file (:state-file opts)
            :allow-memory-only? (boolean (:allow-memory-only? opts))
+           :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))
            :on-stream-send (:on-stream-send opts)
            :on-telemetry (:on-telemetry opts)
            :last-persist-meta nil

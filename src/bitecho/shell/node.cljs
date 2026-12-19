@@ -221,7 +221,7 @@
     (atom {:state-file (:state-file opts)
            :allow-memory-only? (boolean (:allow-memory-only? opts))
            :strict-dir-fsync? (boolean (:strict-dir-fsync? opts))
-           :voted-epochs-floor (set (or (:initial-voted-epochs opts) #{}))
+           :voted-epochs-floor (set (filter integer? (or (:initial-voted-epochs opts) #{})))
            :on-stream-send (:on-stream-send opts)
            :on-telemetry (:on-telemetry opts)
            :tmp-seq 0

@@ -10,6 +10,7 @@
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
             [bitecho.shell :as shell]
+            #?(:cljs [bitecho.shell.browser-shell :as browser-shell])
             #?(:clj [bitecho.shell.jvm :as jvm-shell])
             #?(:cljs [bitecho.shell.node :as node-shell])
             [bitecho.shell.sim :as sim]
@@ -444,24 +445,97 @@
          (is (str/includes? node-src "\"wx\""))
          (is (str/includes? node-src "EEXIST"))))))
 
+#?(:cljs
+   (deftest browser-shell-sc4-persist-and-fail-closed-test
+     (testing "BIP-048 Wave 2 BrowserShell: IShell 6 families, fail-closed on nil :storage-key, secret rejection, adapter throw -> :persist/failed, and SC-4 crash/restart double-vote refusal"
+       ;; Nil :storage-key fails closed
+       (let [nil-sh (browser-shell/create-browser-shell {})
+             nil-enq (atom [])]
+         (shell/exec-effects!
+          nil-sh
+          [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
+          #(swap! nil-enq into %))
+         (is (= :persist/failed (:op (first @nil-enq))))
+         (is (= :missing-storage-key (:error (first @nil-enq)))))
+       ;; Secret key rejected fail-closed before adapter write
+       (let [writes (atom 0)
+             adapter {:save! (fn [_k _bytes] (swap! writes inc))
+                      :load (fn [_k] nil)}
+             sec-sh (browser-shell/create-browser-shell {:storage-key "bitecho-browser-state-v1"
+                                                         :persist-adapter adapter})
+             sec-enq (atom [])]
+         (shell/exec-effects!
+          sec-sh
+          [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :privkey "SECRET"}}]
+          #(swap! sec-enq into %))
+         (is (= :persist/failed (:op (first @sec-enq))))
+         (is (= :secret-persist-rejected (:error (first @sec-enq))))
+         (is (= 0 @writes)))
+       ;; Throwing persist adapter fails closed with :persist/failed
+       (let [bad-sh (browser-shell/create-browser-shell {:storage-key "bitecho-browser-state-v1"
+                                                         :persist-adapter {:save! (fn [_ _] (throw (js/Error. "quota-exceeded")))
+                                                                           :load (fn [_] nil)}})
+             bad-enq (atom [])]
+         (shell/exec-effects!
+          bad-sh
+          [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1}}]
+          #(swap! bad-enq into %))
+         (is (= :persist/failed (:op (first @bad-enq))))
+         (is (= :persist-io-failed (:error (first @bad-enq)))))
+       ;; Real SC-4 persist-before-vote + crash/restart double-vote refusal via pluggable adapter
+       (let [store (atom {})
+             adapter {:save! (fn [k bytes] (swap! store assoc k bytes))
+                      :load (fn [k] (get @store k))}
+             bsh (browser-shell/create-browser-shell {:storage-key "bitecho-browser-state-v1"
+                                                      :persist-adapter adapter})
+             rt (runtime/create-runtime {:epoch 700 :voted-epochs #{699}} bsh)]
+         (runtime/enqueue-events!
+          rt
+          [{:op :vote/propose
+            :ingress :shell
+            :genesis-cid sample-genesis-cid
+            :epoch 701
+            :block-hash "blk-701"
+            :stream-id "bft-mesh"
+            :vote-envelope {:type :streamlet/vote :epoch 701 :block-hash "blk-701"}}])
+         (is (= 1 (count (browser-shell/sent-stream-frames bsh))))
+         (let [restored (browser-shell/load-durable-state bsh)
+               rt2 (runtime/create-runtime restored bsh)]
+           (is (= #{699 701} (set (:voted-epochs restored))))
+           (is (empty? (schema/find-forbidden-persist-keys restored)))
+           (runtime/enqueue-events!
+            rt2
+            [{:op :vote/propose
+              :ingress :shell
+              :genesis-cid sample-genesis-cid
+              :epoch 701
+              :block-hash "blk-701-equiv"
+              :stream-id "bft-mesh"
+              :vote-envelope {:type :streamlet/vote :epoch 701 :block-hash "blk-701-equiv"}}])
+           (is (= 1 (count (browser-shell/sent-stream-frames bsh))))
+           (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented]))))))))
+
 #?(:clj
    (deftest sc1-wave2-static-atom-purity-ci-gate-test
-     (testing "SC-1 CI gate: shell.cljc has 0 atoms; runtime.cljc, shell/sim.cljc, shell/jvm.clj, and shell/node.cljs each have <= 1 root atom and 0 wall-clock/unseeded-rand calls"
+     (testing "SC-1 CI gate: shell.cljc has 0 atoms; runtime.cljc, shell/sim.cljc, shell/jvm.clj, shell/node.cljs, and shell/browser_shell.cljs each have <= 1 root atom and 0 wall-clock/unseeded-rand calls"
        (let [shell-src (slurp "src/bitecho/shell.cljc")
              rt-src (slurp "src/bitecho/runtime.cljc")
              sim-src (slurp "src/bitecho/shell/sim.cljc")
              jvm-src (slurp "src/bitecho/shell/jvm.clj")
-             node-src (slurp "src/bitecho/shell/node.cljs")]
+             node-src (slurp "src/bitecho/shell/node.cljs")
+             browser-src (slurp "src/bitecho/shell/browser_shell.cljs")]
          (is (= 0 (count (re-seq #"\(\s*atom\b" shell-src))) "shell.cljc must have 0 atoms")
          (is (<= (count (re-seq #"\(\s*atom\b" rt-src)) 1) "runtime.cljc must have <= 1 root atom")
          (is (<= (count (re-seq #"\(\s*atom\b" sim-src)) 1) "shell/sim.cljc must have <= 1 root atom")
          (is (<= (count (re-seq #"\(\s*atom\b" jvm-src)) 1) "shell/jvm.clj must have <= 1 root atom")
          (is (<= (count (re-seq #"\(\s*atom\b" node-src)) 1) "shell/node.cljs must have <= 1 root atom")
+         (is (<= (count (re-seq #"\(\s*atom\b" browser-src)) 1) "shell/browser_shell.cljs must have <= 1 root atom")
          (doseq [[label src] [["shell.cljc" shell-src]
                               ["runtime.cljc" rt-src]
                               ["shell/sim.cljc" sim-src]
                               ["shell/jvm.clj" jvm-src]
-                              ["shell/node.cljs" node-src]]]
+                              ["shell/node.cljs" node-src]
+                              ["shell/browser_shell.cljs" browser-src]]]
            (is (not (re-find #"System/currentTimeMillis|js/Date\.now|\.now\s+js/Date" src))
                (str label " must have 0 wall-clock calls"))
            (is (not (re-find #"\(\s*rand\b|\(\s*rand-int\b|\(\s*rand-nth\b" src))
