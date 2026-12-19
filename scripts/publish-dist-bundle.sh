@@ -31,17 +31,15 @@ trap 'rm -f "$TMP_SHA_FILE"' EXIT
 printf '%s  %s\n' "$EXPECTED_SHA" "$BASENAME" > "$TMP_SHA_FILE"
 
 echo "[publish-dist-bundle] Publishing ${DIST_PATH} (sha256=${EXPECTED_SHA}) to ${SUBNET_ID}..."
-node "$LIGHT_NODE_CJS" light-node ctl \
+node "$LIGHT_NODE_CJS" ctl put \
   --state-dir "$STATE_DIR" \
-  --cmd artifact-put \
   --subnet-id "$SUBNET_ID" \
   --path "$DIST_PATH" \
   --file "$BUNDLE_FILE"
 
 echo "[publish-dist-bundle] Publishing ${DIST_PATH}.sha256 to ${SUBNET_ID}..."
-node "$LIGHT_NODE_CJS" light-node ctl \
+node "$LIGHT_NODE_CJS" ctl put \
   --state-dir "$STATE_DIR" \
-  --cmd artifact-put \
   --subnet-id "$SUBNET_ID" \
   --path "${DIST_PATH}.sha256" \
   --file "$TMP_SHA_FILE"

@@ -34,6 +34,7 @@
             [bitecho.bug-jvm-ctl-put-relay-send-failed-test]
             [bitecho.bug-offer-consensus-burn-test]
             [bitecho.capability-publish-and-cross-subnet-query-test]
+            [bitecho.cold-start-keybox-hydration-test]
             [bitecho.contagion.core-test]
             [bitecho.core.anchoring-test]
             [bitecho.core.bip043-test]
@@ -301,6 +302,7 @@
                'bitecho.node-mesh-open-peers-test
                'bitecho.node18-webcrypto-and-daemon-execargv-test
                'bitecho.capability-publish-and-cross-subnet-query-test
+               'bitecho.cold-start-keybox-hydration-test
                'bitecho.tracker-dashboard-test
                'bitecho.statusz-dashboard-test
                'bitecho.mcp-bridge-test

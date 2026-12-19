@@ -4511,29 +4511,6 @@
                 (and (pos? burn) (some? (:balance acct)))
                 (update-in [:account :balance] - burn))})))
 
-(defn resolve-outbound-broadcast-epoch-key
-  "Pure lookup of the active unsealed epoch master key for `sub-id` from `[:keybox-keyring :subnets]`.
-   Returns:
-   - `nil` when `sub-id` is NOT tracked in `[:keybox-keyring :subnets]` (cleartext-allowed subnet),
-   - `{:status :ready :key-epoch <pos-long> :epoch-master-key <32-byte-array>}` when ready, or
-   - `{:status :missing-key :key-epoch <pos-long|nil>}` when `sub-id` IS keyring-tracked but its
-     active epoch key is missing or malformed (callers MUST fail closed without cleartext fallback)."
-  [state sub-id]
-  (when-let [norm-sub (when (and (string? sub-id) (not (str/blank? sub-id)))
-                        (str/lower-case (str/trim sub-id)))]
-    (let [sub-st (get-in state [:keybox-keyring :subnets norm-sub])]
-      (when (map? sub-st)
-        (let [cur-ep (:current-key-epoch sub-st)
-              ep-k (when (and (integer? cur-ep) (pos? (long cur-ep))) (long cur-ep))
-              raw-entry (when ep-k (or (get-in sub-st [:keys ep-k]) (get-in sub-st [:keys (str ep-k)])))
-              ep-key (if (map? raw-entry) (:epoch-master-key raw-entry) raw-entry)]
-          (if (and ep-k (bytes? ep-key) (= 32 (fressian/count-bytes ep-key)))
-            {:status :ready
-             :key-epoch ep-k
-             :epoch-master-key ep-key}
-            {:status :missing-key
-             :key-epoch ep-k}))))))
-
 (defn- resolve-subnet-policy-map
   [state sub-id]
   (when (and (map? state) (string? sub-id) (not (str/blank? sub-id)))
@@ -4559,6 +4536,47 @@
      (and (subnet-encrypted-members? state sub-id)
           (true? (or (:confidentiality/reject-cleartext? pol)
                      (:reject-cleartext? pol)))))))
+
+(defn resolve-outbound-broadcast-epoch-key
+  "Pure lookup of the active unsealed epoch master key for `sub-id` from `[:keybox-keyring :subnets]`.
+   Returns:
+   - `nil` when `sub-id` is NOT tracked in `[:keybox-keyring :subnets]`, `:keybox-known-epochs`,
+     or `:subnet-policies` (`:confidentiality/mode :encrypted-members`) (cleartext-allowed subnet),
+   - `{:status :ready :key-epoch <pos-long> :epoch-master-key <32-byte-array>}` when ready, or
+   - `{:status :missing-key :key-epoch <pos-long|nil>}` when `sub-id` IS keyring-tracked, known-encrypted,
+     or policy-encrypted but its active epoch key is missing or not yet hydrated after cold-start/restart
+     (callers MUST fail closed without cleartext fallback)."
+  [state sub-id]
+  (when-let [norm-sub (when (and (string? sub-id) (not (str/blank? sub-id)))
+                        (str/lower-case (str/trim sub-id)))]
+    (let [sub-st (get-in state [:keybox-keyring :subnets norm-sub])]
+      (if (map? sub-st)
+        (let [cur-ep (:current-key-epoch sub-st)
+              ep-k (when (and (integer? cur-ep) (pos? (long cur-ep))) (long cur-ep))
+              raw-entry (when ep-k (or (get-in sub-st [:keys ep-k]) (get-in sub-st [:keys (str ep-k)])))
+              ep-key (if (map? raw-entry) (:epoch-master-key raw-entry) raw-entry)]
+          (if (and ep-k (bytes? ep-key) (= 32 (fressian/count-bytes ep-key)))
+            {:status :ready
+             :key-epoch ep-k
+             :epoch-master-key ep-key}
+            {:status :missing-key
+             :key-epoch ep-k}))
+        ;; Cold-start guard (Vector seq 1268): if `:keybox-keyring` was stripped on restart
+        ;; but `:keybox-known-epochs` or `:subnet-policies` knows this subnet is encrypted,
+        ;; fail closed with `:missing-key` instead of silently downgrading to cleartext.
+        (let [known (get-in state [:keybox-known-epochs norm-sub])
+              known-ep (when (map? known) (parse-long-safe (:key-epoch known) 0))
+              pol (resolve-subnet-policy-map state norm-sub)
+              pol-min (when (map? pol)
+                        (parse-long-safe (or (:confidentiality/min-key-epoch pol)
+                                             (:min-key-epoch pol))
+                                         0))
+              enc-pol? (subnet-encrypted-members? state norm-sub)]
+          (when (or (and (integer? known-ep) (pos? (long known-ep)))
+                    enc-pol?)
+            (let [eff-ep (max (long (or known-ep 0)) (long (or pol-min 0)))]
+              {:status :missing-key
+               :key-epoch (when (pos? eff-ep) eff-ep)})))))))
 
 (defn plan-keybox-boot-hydration
   "Pure boot/unlock planner for eager `:http/fetch-keybox-bundle` hydration across subscribed
@@ -4759,17 +4777,40 @@
 
                    (or (= :missing-key (:status active-key))
                        (and reject-clear? (nil? active-key)))
-                     ;; Axiom M1 / Lumen M1 / Pre-Flip-#3 guard: keyring-tracked or :reject-cleartext? true
-                     ;; subnet with missing/unhydrated epoch key MUST fail closed (never downgrade to cleartext
-                     ;; and never deduct burn).
-                   (let [known-ep (or (:key-epoch active-key)
-                                      (get-in state [:keybox-known-epochs (str/lower-case (str/trim sub-id)) :key-epoch]))
+                     ;; Axiom M1 / Lumen M1 / Cold-start guard: keyring-tracked, known-encrypted,
+                     ;; or :reject-cleartext? true subnet with missing/unhydrated epoch key MUST
+                     ;; fail closed (never downgrade to cleartext and never deduct burn) AND emit
+                     ;; a rate-limited :http/fetch-keybox-bundle effect so hydration starts immediately.
+                   (let [norm-sub (str/lower-case (str/trim sub-id))
+                         known-map (get-in state [:keybox-known-epochs norm-sub])
+                         known-ep (or (:key-epoch active-key)
+                                      (when (map? known-map) (:key-epoch known-map)))
+                         target-ep (max 1 (long (or known-ep 1)))
+                         min-ep (max 1 (long (or (when (map? known-map) (:min-key-epoch known-map)) 1)))
+                         kr0 (or (:keybox-keyring state) (sb/init-keybox-keyring-state))
+                         admit-res (sb/admit-keybox-fetch kr0 norm-sub target-ep true now-ms)
+                         next-kr (:state admit-res)
+                         prev-rl (long (or (get-in kr0 [:diagnostics :keybox-fetch-rate-limited]) 0))
+                         next-rl (long (or (get-in next-kr [:diagnostics :keybox-fetch-rate-limited]) 0))
+                         rl-delta (max 0 (- next-rl prev-rl))
                          diag {:effect :diagnose
                                :reason :encrypted-broadcast-missing-key
                                :subnet-id sub-id
-                               :key-epoch known-ep}]
+                               :key-epoch known-ep}
+                         fetch-eff (when (:admitted? admit-res)
+                                     {:effect :http/fetch-keybox-bundle
+                                      :subnet-id norm-sub
+                                      :key-epoch target-ep
+                                      :path (sb/keybox-bundle-path norm-sub target-ep)
+                                      :min-key-epoch min-ep
+                                      :trigger :outbound-missing-key})
+                         st' (-> state
+                                 (assoc :keybox-keyring next-kr)
+                                 (update-in [:diagnostics :encrypted-broadcast-missing-key] (fnil inc 0))
+                                 (cond-> (pos? rl-delta)
+                                   (update-in [:diagnostics :keybox-fetch-rate-limited] (fnil + 0) rl-delta)))]
                      {:ok? false
-                      :state (update-in state [:diagnostics :encrypted-broadcast-missing-key] (fnil inc 0))
+                      :state st'
                       :response {"ok" false
                                  "error" "encrypted-broadcast-missing-key"
                                  "subnet_id" sub-id
@@ -4777,7 +4818,7 @@
                                  "mesh_submitted" false
                                  "p2p" false
                                  "peers_targeted" 0}
-                      :effects [diag]
+                      :effects (if fetch-eff [diag fetch-eff] [diag])
                       :net-envelopes []
                       :stdout-events []})
 
