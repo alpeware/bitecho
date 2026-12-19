@@ -26,13 +26,9 @@
       "src/bitecho/node_main.cljs"
       #{"process-runtime-atom"}
       "src/bitecho/shell/browser.cljc"
-      #{"*browser-cache-diagnostics*"
-        "*browser-cache-index*"
-        "*in-memory-idb-blob-cache*"
-        "*in-memory-idb-store*"}
+      #{"browser-storage-runtime-atom"}
       "src/bitecho/shell/http.clj"
-      #{"default-storage-metering-atom"
-        "default-voucher-ledger-atom"}
+      #{"default-http-runtime-atom"}
       "src/bitecho/shell/light_node.clj"
       #{"jvm-light-runtime-atom"}
       "src/bitecho/shell/light_node_shared.cljc"

@@ -1144,25 +1144,64 @@
                       [sid (dissoc s :p2p)]))))
           sessions)))
 
-(defonce ^{:doc "In-memory storage map fallback for environments without native IndexedDB."
-           :dynamic true}
+(defonce ^:private browser-storage-runtime-atom
+  (atom {:idb-store {}
+         :idb-blob-cache {}
+         :cache-index (cache/init-cache-index)
+         :cache-diagnostics {}}))
+
+(defn- storage-runtime-cursor
+  "Zero-atom `IDeref`/`IAtom` (CLJ) or `IDeref`/`IReset`/`ISwap` (CLJS) lens
+   into single-authority `browser-storage-runtime-atom`."
+  [k]
+  #?(:clj
+     (reify
+       clojure.lang.IDeref
+       (deref [_] (get @browser-storage-runtime-atom k))
+       clojure.lang.IAtom
+       (reset [_ v] (swap! browser-storage-runtime-atom assoc k v) v)
+       (swap [_ f] (get (swap! browser-storage-runtime-atom update k f) k))
+       (swap [_ f a] (get (swap! browser-storage-runtime-atom update k f a) k))
+       (swap [_ f a b] (get (swap! browser-storage-runtime-atom update k f a b) k))
+       (swap [_ f x y args]
+         (get (swap! browser-storage-runtime-atom #(assoc % k (apply f (get % k) x y args))) k))
+       (compareAndSet [_ o n]
+         (let [ok? (volatile! false)]
+           (swap! browser-storage-runtime-atom
+                  #(if (= (get % k) o) (do (vreset! ok? true) (assoc % k n)) (do (vreset! ok? false) %)))
+           @ok?)))
+     :cljs
+     (reify
+       IDeref
+       (-deref [_] (get @browser-storage-runtime-atom k))
+       IReset
+       (-reset! [_ v] (swap! browser-storage-runtime-atom assoc k v) v)
+       ISwap
+       (-swap! [_ f] (get (swap! browser-storage-runtime-atom update k f) k))
+       (-swap! [_ f a] (get (swap! browser-storage-runtime-atom update k f a) k))
+       (-swap! [_ f a b] (get (swap! browser-storage-runtime-atom update k f a b) k))
+       (-swap! [_ f a b xs]
+         (get (swap! browser-storage-runtime-atom #(assoc % k (apply f (get % k) a b xs))) k)))))
+
+(def ^{:doc "In-memory storage map fallback cursor into `browser-storage-runtime-atom`."
+       :dynamic true}
   *in-memory-idb-store*
-  (atom {}))
+  (storage-runtime-cursor :idb-store))
 
-(defonce ^{:doc "In-memory lossy blob cache fallback for environments without native IndexedDB (BIP-025 §2.5)."
-           :dynamic true}
+(def ^{:doc "In-memory lossy blob cache fallback cursor into `browser-storage-runtime-atom` (BIP-025 §2.5)."
+       :dynamic true}
   *in-memory-idb-blob-cache*
-  (atom {}))
+  (storage-runtime-cursor :idb-blob-cache))
 
-(defonce ^{:doc "Pure Sans-IO local cache index for browser blob cache eviction & telemetry (BIP-025 F1)."
-           :dynamic true}
+(def ^{:doc "Pure Sans-IO local cache index cursor into `browser-storage-runtime-atom` (BIP-025 F1)."
+       :dynamic true}
   *browser-cache-index*
-  (atom (cache/init-cache-index)))
+  (storage-runtime-cursor :cache-index))
 
-(defonce ^{:doc "Counted Rule 5 diagnostics for browser blob cache operations (BIP-025 F1 & F5)."
-           :dynamic true}
+(def ^{:doc "Counted Rule 5 diagnostics cursor into `browser-storage-runtime-atom` (BIP-025 F1 & F5)."
+       :dynamic true}
   *browser-cache-diagnostics*
-  (atom {}))
+  (storage-runtime-cursor :cache-diagnostics))
 
 (defn clear-in-memory-blob-cache!
   "Resets in-memory browser blob cache fallback, cache index, and cache diagnostics (for tests)."
@@ -1611,11 +1650,11 @@
   "Applies a connection lifecycle event to conn-atom via pure transition-conn reducer,
    then executes any returned effects outside the state transition (Rule 4)."
   [conn-atom event effect-handler-fn]
-  (let [effects-box (atom nil)]
+  (let [effects-box (volatile! nil)]
     (swap! conn-atom
            (fn [curr-conn]
              (let [[next-conn effects] (transition-conn curr-conn event)]
-               (reset! effects-box effects)
+               (vreset! effects-box effects)
                next-conn)))
     (when effect-handler-fn
       (doseq [eff @effects-box]

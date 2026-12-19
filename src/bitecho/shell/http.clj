@@ -1500,11 +1500,36 @@
                                         :now-ms now-ms})))))))
       (catch Exception _ nil))))
 
-(defonce ^:private default-voucher-ledger-atom
-  (atom (transport-rpc/init-voucher-ledger-state)))
+(defonce ^:private default-http-runtime-atom
+  (atom {:voucher-ledger (transport-rpc/init-voucher-ledger-state)
+         :storage-metering (transport-rpc/init-storage-metering-state)}))
 
-(defonce ^:private default-storage-metering-atom
-  (atom (transport-rpc/init-storage-metering-state)))
+(defn- http-runtime-cursor
+  [k]
+  (reify
+    clojure.lang.IDeref
+    (deref [_] (get @default-http-runtime-atom k))
+    clojure.lang.IAtom
+    (reset [_ v] (swap! default-http-runtime-atom assoc k v) v)
+    (swap [_ f] (get (swap! default-http-runtime-atom update k f) k))
+    (swap [_ f a] (get (swap! default-http-runtime-atom update k f a) k))
+    (swap [_ f a b] (get (swap! default-http-runtime-atom update k f a b) k))
+    (swap [_ f x y args]
+      (get (swap! default-http-runtime-atom #(assoc % k (apply f (get % k) x y args))) k))
+    (compareAndSet [_ o n]
+      (let [ok? (volatile! false)]
+        (swap! default-http-runtime-atom
+               #(if (= (get % k) o) (do (vreset! ok? true) (assoc % k n)) (do (vreset! ok? false) %)))
+        @ok?))))
+
+(def ^:private default-voucher-ledger-atom (http-runtime-cursor :voucher-ledger))
+(def ^:private default-storage-metering-atom (http-runtime-cursor :storage-metering))
+
+(defn- swap-state-result!
+  [a f]
+  (let [box (volatile! nil)]
+    (swap! a (fn [st] (let [r (f st)] (vreset! box r) (:state r))))
+    @box))
 
 (defn- apply-storage-rpc-metering!
   "Applies pure `transport-rpc/reduce-storage-rpc-metering` against `meter-atom`
@@ -1570,45 +1595,24 @@
      :handlers
      {:relay-send
       (fn [p]
-        (let [now-ms (System/currentTimeMillis)
-              box (atom nil)]
-          (swap! relay-atom
-                 (fn [st]
-                   (let [r (relay/reduce-relay st {:type :relay-submit :envelope (:envelope p) :now-ms now-ms})]
-                     (reset! box r)
-                     (:state r))))
-          (let [r @box]
-            (if (:ok? r)
-              {:ok? true :data (:response r)}
-              {:ok? false :error (or (:error r) :relay-submit-failed)}))))
+        (let [r (swap-state-result! relay-atom #(relay/reduce-relay % {:type :relay-submit :envelope (:envelope p) :now-ms (System/currentTimeMillis)}))]
+          (if (:ok? r)
+            {:ok? true :data (:response r)}
+            {:ok? false :error (or (:error r) :relay-submit-failed)})))
 
       :relay-poll
       (fn [p]
-        (let [now-ms (System/currentTimeMillis)
-              box (atom nil)]
-          (swap! relay-atom
-                 (fn [st]
-                   (let [r (relay/reduce-relay st (assoc p :type :relay-poll :now-ms now-ms))]
-                     (reset! box r)
-                     (:state r))))
-          (let [r @box]
-            (if (:ok? r)
-              {:ok? true :data (:response r)}
-              {:ok? false :error (or (:error r) :relay-poll-failed)}))))
+        (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (assoc p :type :relay-poll :now-ms (System/currentTimeMillis))))]
+          (if (:ok? r)
+            {:ok? true :data (:response r)}
+            {:ok? false :error (or (:error r) :relay-poll-failed)})))
 
       :relay-ack
       (fn [p]
-        (let [now-ms (System/currentTimeMillis)
-              box (atom nil)]
-          (swap! relay-atom
-                 (fn [st]
-                   (let [r (relay/reduce-relay st (assoc p :type :relay-ack :now-ms now-ms))]
-                     (reset! box r)
-                     (:state r))))
-          (let [r @box]
-            (if (:ok? r)
-              {:ok? true :data (:response r)}
-              {:ok? false :error (or (:error r) :relay-ack-failed)}))))
+        (let [r (swap-state-result! relay-atom #(relay/reduce-relay % (assoc p :type :relay-ack :now-ms (System/currentTimeMillis))))]
+          (if (:ok? r)
+            {:ok? true :data (:response r)}
+            {:ok? false :error (or (:error r) :relay-ack-failed)})))
 
       :chain-state
       (fn [p]
@@ -1993,13 +1997,7 @@
                                                             "rpc_res_hex" (:rpc-res-hex rpc-out)}
                                                      (:error rpc-res) (assoc "error" (name (:error rpc-res)))))})))
                (let [now-ms (System/currentTimeMillis)
-                     res-box (atom nil)
-                     _ (swap! relay-atom
-                              (fn [st]
-                                (let [r (relay/reduce-relay st {:type :relay-submit :envelope env :now-ms now-ms})]
-                                  (reset! res-box r)
-                                  (:state r))))
-                     r @res-box]
+                     r (swap-state-result! relay-atom #(relay/reduce-relay % {:type :relay-submit :envelope env :now-ms now-ms}))]
                  (if (:ok? r)
                    (do
                      (maybe-ingest-artifact-envelope! subnet-runtime env now-ms)
@@ -2158,13 +2156,7 @@
                                         :signature signature
                                         :now-ms now-ms}
                                  subnets (assoc :subnets subnets))
-                    res-box (atom nil)
-                    _ (swap! relay-atom
-                             (fn [st]
-                               (let [r (relay/reduce-relay st poll-event)]
-                                 (reset! res-box r)
-                                 (:state r))))
-                    r @res-box]
+                    r (swap-state-result! relay-atom #(relay/reduce-relay % poll-event))]
                 (if-not (:ok? r)
                   (send-response exchange
                                  {:response/status 403
@@ -2330,13 +2322,7 @@
                                        :signature signature
                                        :now-ms now-ms}
                                 (pos? ack-bseq) (assoc :ack-broadcast-seq ack-bseq))
-                    res-box (atom nil)
-                    _ (swap! relay-atom
-                             (fn [st]
-                               (let [r (relay/reduce-relay st ack-event)]
-                                 (reset! res-box r)
-                                 (:state r))))
-                    r @res-box]
+                    r (swap-state-result! relay-atom #(relay/reduce-relay % ack-event))]
                 (if-not (:ok? r)
                   (send-response exchange
                                  {:response/status 403
@@ -2482,13 +2468,7 @@
          subnet-key (dns-proto/ip->subnet-key remote-ip)
          now-ms (System/currentTimeMillis)]
      (if (and limiter-atom
-              (let [res-box (atom nil)
-                    _ (swap! limiter-atom
-                             (fn [st]
-                               (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
-                                 (reset! res-box r)
-                                 (:state r))))
-                    rl-res @res-box]
+              (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
                 (and rl-res (not (:allowed? rl-res)))))
        (send-response exchange
                       {:response/status 429
@@ -2526,13 +2506,7 @@
         subnet-key (dns-proto/ip->subnet-key remote-ip)
         now-ms (System/currentTimeMillis)]
     (if (and limiter-atom
-             (let [res-box (atom nil)
-                   _ (swap! limiter-atom
-                            (fn [st]
-                              (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
-                                (reset! res-box r)
-                                (:state r))))
-                   rl-res @res-box]
+             (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
                (and rl-res (not (:allowed? rl-res)))))
       (send-response exchange
                      {:response/status 429
@@ -2551,13 +2525,7 @@
                           (get query-params "network_uri")
                           (:network-uri config)
                           "devnet.bitecho.org")
-              res-box (atom nil)
-              _ (swap! faucet-atom
-                       (fn [st]
-                         (let [res (faucet/issue-faucet-challenge st {:network-uri net-uri} now-ms)]
-                           (reset! res-box res)
-                           (:state res))))
-              ch (:challenge @res-box)]
+              ch (:challenge (swap-state-result! faucet-atom #(faucet/issue-faucet-challenge % {:network-uri net-uri} now-ms)))]
           (send-response exchange
                          {:response/status 200
                           :response/headers {"Content-Type" "application/json; charset=utf-8"}
@@ -2605,13 +2573,7 @@
                                        :authenticator-verified? false}
                                 voucher-comm (assoc :voucher-commitment voucher-comm)
                                 attestation (assoc :attestation attestation))
-                    res-box (atom nil)
-                    _ (swap! faucet-atom
-                             (fn [st]
-                               (let [res (faucet/reduce-faucet-claim st claim-req now-ms)]
-                                 (reset! res-box res)
-                                 (:state res))))
-                    claim-res @res-box]
+                    claim-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-claim % claim-req now-ms))]
                 (if-not (:ok? claim-res)
                   (send-response exchange
                                  {:response/status 400
@@ -2702,13 +2664,7 @@
                              (some? (get body-json "max_per_epoch_bps")) (assoc :max-per-epoch-bps (get body-json "max_per_epoch_bps"))
                              (some? (get body-json "ttl_epochs")) (assoc :ttl-epochs (get body-json "ttl_epochs"))
                              attestation (assoc :attestation attestation))
-                    res-box (atom nil)
-                    _ (swap! faucet-atom
-                             (fn [st]
-                               (let [res (faucet/reduce-faucet-spend-dac-issue st sd-req now-ms)]
-                                 (reset! res-box res)
-                                 (:state res))))
-                    sd-res @res-box]
+                    sd-res (swap-state-result! faucet-atom #(faucet/reduce-faucet-spend-dac-issue % sd-req now-ms))]
                 (if-not (:ok? sd-res)
                   (send-response exchange
                                  {:response/status (if (= :faucet-spend-dac-disabled (:error sd-res)) 403 400)
@@ -3559,13 +3515,7 @@
                              :response/body (if (= method :HEAD) nil "ok\n")})
 
              :else
-             (let [res-box (atom nil)
-                   _ (swap! limiter-atom
-                            (fn [st]
-                              (let [r (dns-proto/check-and-consume st subnet-key 1.0 now-ms)]
-                                (reset! res-box r)
-                                (:state r))))
-                   rl-res @res-box]
+             (let [rl-res (swap-state-result! limiter-atom #(dns-proto/check-and-consume % subnet-key 1.0 now-ms))]
                (if-not (:allowed? rl-res)
                  (let [retry-s (max 1 (long (Math/ceil (/ (long (:retry-after-ms rl-res 1000)) 1000.0))))]
                    (infra/apply-shell-event! shell-atom {:type :drop :reason :https-rate-limited :detail subnet-key})
@@ -3586,13 +3536,8 @@
                                   :else 0)]
                    (if (pos? body-len)
                      (let [month-key (.format (SimpleDateFormat. "yyyy-MM") (Date. now-ms))
-                           eg-ok (atom true)
-                           _ (swap! limiter-atom
-                                    (fn [st]
-                                      (let [r (dns-proto/record-egress st body-len month-key)]
-                                        (reset! eg-ok (:allowed? r))
-                                        (:state r))))]
-                       (if-not @eg-ok
+                           eg-res (swap-state-result! limiter-atom #(dns-proto/record-egress % body-len month-key))]
+                       (if-not (:allowed? eg-res)
                          (do
                            (infra/apply-shell-event! shell-atom {:type :drop :reason :monthly-egress-exceeded})
                            (send-response exchange
