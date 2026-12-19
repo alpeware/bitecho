@@ -112,22 +112,24 @@
 
 (defn has-bool-flag?
   "Returns true iff boolean `flag` resolves to true in `args` before the `--` end-of-options
-   sentinel (`BIP-048` Wave 2 Patch 10). Uses last-wins precedence on duplicates, skips value
-   arguments of `schema/value-taking-cli-flags`, and treats only literal `flag` or `flag=true`
-   as true (invalid `flag=<val>` never parses true)."
+   sentinel (`BIP-048` Wave 2 Patch 10 + Wave 2.5 Patch 4 L2). Matches `flag` case-insensitively,
+   uses last-wins precedence on duplicates, skips value arguments of `schema/value-taking-cli-flags`,
+   and treats only literal `flag` or `flag=true` as true (invalid `flag=<val>` never parses true)."
   [args flag]
   (let [v (vec args)
         n (count v)
-        eq-prefix (str flag "=")]
+        norm-flag (str/lower-case (str flag))
+        eq-prefix (str norm-flag "=")]
     (loop [i 0
            acc false]
       (if (>= i n)
         acc
-        (let [t (nth v i)]
+        (let [t (nth v i)
+              lt (when (string? t) (str/lower-case t))]
           (cond
             (= t "--") acc
-            (= t flag) (recur (inc i) true)
-            (and (string? t) (str/starts-with? t eq-prefix))
+            (= lt norm-flag) (recur (inc i) true)
+            (and lt (str/starts-with? lt eq-prefix))
             (let [parsed (parse-bool-flag-value (subs t (count eq-prefix)))]
               (recur (inc i) (if (boolean? parsed) parsed false)))
             (and (string? t) (contains? schema/value-taking-cli-flags t))

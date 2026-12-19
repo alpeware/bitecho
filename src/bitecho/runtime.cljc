@@ -49,106 +49,136 @@
   [rt-state]
   (sanitize-persist-durable (:durable rt-state)))
 
-(defn- norm-id
-  [v]
-  (when (string? v)
-    (let [s (str/lower-case (str/trim v))]
-      (when-not (str/blank? s) s))))
+(defn- parse-binding-id
+  [m k]
+  (if-not (contains? m k)
+    {:state :absent :value nil}
+    (let [v (get m k)]
+      (cond
+        (nil? v) {:state :absent :value nil}
+        (and (string? v) (not (str/blank? v))) {:state :valid :value (str/lower-case (str/trim v))}
+        :else {:state :malformed :value v}))))
 
 (defn validate-cold-start-keystore-state
-  "SC-4c (`BIP-048` §8): Cold-start keystore-state desync guard.
-   `keystore.enc.edn` is the sole secret source on boot/restore; if persisted state
-   records a principal/pubkey that differs from the unlocked keystore (or keystore is
-   missing while persisted state is bound to a principal/pubkey), fails closed with
-   `:keystore-state-desync` / `:keystore-missing-for-state` (never silently regenerating)."
-  [{:keys [keystore-principal keystore-pubkey state-principal state-pubkey]}]
-  (let [kp (norm-id keystore-principal)
-        sp (norm-id state-principal)
-        kk (norm-id keystore-pubkey)
-        sk (norm-id state-pubkey)]
+  "SC-4c (`BIP-048` §8 + Wave 2.5 Patch 4 M1): Cold-start keystore-state desync guard.
+   `keystore.enc.edn` is the sole secret source on boot/restore; fails closed on:
+   - malformed non-string/blank principal or pubkey bindings (`:malformed-state-binding`),
+   - any bound state principal/pubkey lacking its counterpart keystore principal/pubkey
+     (`:keystore-missing-for-state`),
+   - any principal or pubkey mismatch (`:keystore-state-desync`)."
+  [opts]
+  (let [m (if (map? opts) opts {})
+        kp (parse-binding-id m :keystore-principal)
+        sp (parse-binding-id m :state-principal)
+        kk (parse-binding-id m :keystore-pubkey)
+        sk (parse-binding-id m :state-pubkey)]
     (cond
-      (and sp (nil? kp))
+      (some #(= :malformed (:state %)) [kp sp kk sk])
+      {:ok? false
+       :error :malformed-state-binding
+       :diagnose {:fx/type :fx/diagnose
+                  :code :malformed-state-binding}}
+
+      (and (= :valid (:state sp)) (not= :valid (:state kp)))
       {:ok? false
        :error :keystore-missing-for-state
-       :state-principal sp
+       :state-principal (:value sp)
        :diagnose {:fx/type :fx/diagnose
                   :code :keystore-missing-for-state
-                  :state-principal sp}}
+                  :state-principal (:value sp)}}
 
-      (and sk (nil? kk) (nil? kp))
+      (and (= :valid (:state sk)) (not= :valid (:state kk)))
       {:ok? false
        :error :keystore-missing-for-state
-       :state-pubkey sk
+       :state-pubkey (:value sk)
        :diagnose {:fx/type :fx/diagnose
                   :code :keystore-missing-for-state
-                  :state-pubkey sk}}
+                  :state-pubkey (:value sk)}}
 
-      (and kp sp (not= kp sp))
+      (and (= :valid (:state kp)) (= :valid (:state sp)) (not= (:value kp) (:value sp)))
       {:ok? false
        :error :keystore-state-desync
-       :keystore-principal kp
-       :state-principal sp
+       :keystore-principal (:value kp)
+       :state-principal (:value sp)
        :diagnose {:fx/type :fx/diagnose
                   :code :keystore-state-desync
-                  :keystore-principal kp
-                  :state-principal sp}}
+                  :keystore-principal (:value kp)
+                  :state-principal (:value sp)}}
 
-      (and kk sk (not= kk sk))
+      (and (= :valid (:state kk)) (= :valid (:state sk)) (not= (:value kk) (:value sk)))
       {:ok? false
        :error :keystore-state-desync
-       :keystore-pubkey kk
-       :state-pubkey sk
+       :keystore-pubkey (:value kk)
+       :state-pubkey (:value sk)
        :diagnose {:fx/type :fx/diagnose
                   :code :keystore-state-desync
-                  :keystore-pubkey kk
-                  :state-pubkey sk}}
+                  :keystore-pubkey (:value kk)
+                  :state-pubkey (:value sk)}}
 
       :else
       {:ok? true})))
+
+(defn- normalize-node-role
+  [role]
+  (cond
+    (keyword? role) (keyword (str/lower-case (name role)))
+    (and (string? role) (not (str/blank? role))) (keyword (str/lower-case (str/trim role)))
+    :else nil))
 
 (defn- volatile-tmp-path?
   [dir]
   (when (and (string? dir) (not (str/blank? dir)))
     (let [norm (-> (str/trim dir)
+                   str/lower-case
                    (str/replace #"\\+" "/")
                    (str/replace #"/+" "/")
+                   (str/replace #"^\./" "")
                    (str/replace #"/$" ""))]
       (boolean (or (= norm "/tmp")
                    (str/starts-with? norm "/tmp/")
+                   (= norm "/private/tmp")
+                   (str/starts-with? norm "/private/tmp/")
                    (= norm "/var/tmp")
                    (str/starts-with? norm "/var/tmp/")
                    (= norm "/dev/shm")
-                   (str/starts-with? norm "/dev/shm/"))))))
+                   (str/starts-with? norm "/dev/shm/")
+                   (= norm "/run/user")
+                   (str/starts-with? norm "/run/user/")
+                   (= norm "tmp")
+                   (str/starts-with? norm "tmp/"))))))
 
 (defn validate-state-dir-durability
-  "SC-4c (`BIP-048` §8): Volatile `/tmp` state-dir prohibition scoped to validator/relay
-   nodes (fails closed `:volatile-state-dir-prohibited`), while permitting ephemeral
-   `:light-node` runs with a counted `:ephemeral-tmp-state-dir` diagnostic warning."
+  "SC-4c (`BIP-048` §8 + Wave 2.5 Patch 4 L1): Volatile `/tmp` state-dir prohibition.
+   Normalizes string/keyword `:node-role` and fails closed (`:volatile-state-dir-prohibited`)
+   for non-`:light-node` roles (including nil/unknown roles), while permitting ephemeral
+   `:light-node` runs with a counted `:ephemeral-tmp-state-dir` diagnostic warning.
+   Wiring shells should pass canonicalized/realpath state-dir paths."
   [{:keys [node-role state-dir]}]
-  (let [volatile? (volatile-tmp-path? state-dir)]
+  (let [volatile? (volatile-tmp-path? state-dir)
+        role (normalize-node-role node-role)]
     (cond
       (not volatile?)
       {:ok? true}
 
-      (contains? #{:validator :relay :production :full-node} node-role)
-      {:ok? false
-       :error :volatile-state-dir-prohibited
-       :node-role node-role
-       :state-dir state-dir
-       :diagnose {:fx/type :fx/diagnose
-                  :code :volatile-state-dir-prohibited
-                  :node-role node-role
-                  :state-dir state-dir}}
-
-      :else
+      (= :light-node role)
       {:ok? true
        :warning :ephemeral-tmp-state-dir
-       :node-role node-role
+       :node-role role
        :state-dir state-dir
        :diagnose {:fx/type :fx/diagnose
                   :severity :info
                   :code :ephemeral-tmp-state-dir
-                  :node-role node-role
+                  :node-role role
+                  :state-dir state-dir}}
+
+      :else
+      {:ok? false
+       :error :volatile-state-dir-prohibited
+       :node-role role
+       :state-dir state-dir
+       :diagnose {:fx/type :fx/diagnose
+                  :code :volatile-state-dir-prohibited
+                  :node-role role
                   :state-dir state-dir}})))
 
 (defn- normalize-diag-fx

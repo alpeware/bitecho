@@ -567,4 +567,37 @@
       (is (= :invalid-cli-flags (:mode p-case)))
       (is (= "invalid-bool-flag-value" (get-in p-case [:cli-flag-error "error"])))
       (is (= :serve (:mode p-proxy)))
-      (is (nil? (:proxy p-proxy))))))
+      (is (nil? (:proxy p-proxy))))
+    ;; Wave 2.5 Patch 4 (Axiom seq 2616 + Prism seq 18 M1/L1/L2):
+    ;; M1: partial/malformed bindings fail closed; pubkey mismatch fails closed
+    (is (= :keystore-missing-for-state
+           (:error (runtime/validate-cold-start-keystore-state
+                    {:keystore-principal "echp1aaa" :keystore-pubkey nil
+                     :state-principal "echp1aaa" :state-pubkey "pk-1"}))))
+    (is (= :keystore-missing-for-state
+           (:error (runtime/validate-cold-start-keystore-state
+                    {:keystore-principal "echp1aaa" :state-pubkey "pk-1"}))))
+    (is (= :malformed-state-binding
+           (:error (runtime/validate-cold-start-keystore-state
+                    {:keystore-principal "echp1aaa" :state-principal 12345}))))
+    (is (= :malformed-state-binding
+           (:error (runtime/validate-cold-start-keystore-state
+                    {:keystore-principal "echp1aaa" :state-principal "   "}))))
+    (is (= :keystore-state-desync
+           (:error (runtime/validate-cold-start-keystore-state
+                    {:keystore-principal "echp1aaa" :keystore-pubkey "pk-1"
+                     :state-principal "echp1aaa" :state-pubkey "pk-2"}))))
+    ;; L1: string/nil role normalization + /private/tmp, /run/user/*, relative tmp/, case variants
+    (is (= :volatile-state-dir-prohibited
+           (:error (runtime/validate-state-dir-durability {:node-role "validator" :state-dir "/TMP/node"}))))
+    (is (= :volatile-state-dir-prohibited
+           (:error (runtime/validate-state-dir-durability {:node-role nil :state-dir "/private/tmp/ns1"}))))
+    (is (= :volatile-state-dir-prohibited
+           (:error (runtime/validate-state-dir-durability {:node-role :validator :state-dir "tmp/node"}))))
+    (is (= :volatile-state-dir-prohibited
+           (:error (runtime/validate-state-dir-durability {:node-role :relay :state-dir "/run/user/1000/node"}))))
+    (is (= :ephemeral-tmp-state-dir
+           (:warning (runtime/validate-state-dir-durability {:node-role "light-node" :state-dir "/private/tmp/ln"}))))
+    ;; L2: case-insensitive bool flag consistency
+    (is (true? (ln-args/has-bool-flag? ["ctl" "status" "--Autonomous=true"] "--autonomous")))
+    (is (false? (ln-args/has-bool-flag? ["ctl" "status" "--Autonomous=true" "--autonomous=false"] "--autonomous")))))
