@@ -7,6 +7,7 @@
      burn-floor and settlement-asset inheritance (Lumen F-1), and `:streamlet-bft` admission."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -49,32 +50,37 @@
   (let [canonical-bytes (fressian/encode-canonical (dissoc (or manifest {}) :genesis-cid))]
     (str/lower-case (crypto/sha256-hex canonical-bytes))))
 
+(def valid-consensus-modes
+  "Permitted subnet consensus modes (`Axiom 1B L2`)."
+  #{nil :none :streamlet-bft})
+
+(defn- normalize-asset-id
+  [asset-id]
+  (if (and (vector? asset-id) (= 2 (count asset-id)) (string? (first asset-id)))
+    [(str/lower-case (first asset-id)) (second asset-id)]
+    asset-id))
+
 (defn validate-split-policy
   "Validates a paid subnet's `:split-bps` map (`{:burn-bps :operator-bps :subnet-bps}`)
-   and `:treasury-principal` fail-closed.
-   - Enforces `burn-bps >= 2500`, non-negative integer shares, sum == `10000`.
-   - Enforces non-nil valid `:treasury-principal` whenever `subnet-bps > 0` (`Lumen F-1`)."
+   and `:treasury-principal` fail-closed by delegating to `bitecho.physics.receipt/validate-split-policy`
+   (`Nexus 1B L1`, `Lumen 1B L1`)."
   [split-bps treasury-principal]
-  (let [b (:burn-bps split-bps)
-        o (:operator-bps split-bps)
-        s (:subnet-bps split-bps)]
-    (cond
-      (not (and (map? split-bps)
-                (integer? b) (integer? o) (integer? s)
-                (not (neg? b)) (not (neg? o)) (not (neg? s))))
-      {:ok? false :error :invalid-split-bps}
+  (if-not (map? split-bps)
+    {:ok? false :error :invalid-split-bps}
+    (let [s (:subnet-bps split-bps)
+          res (receipt/validate-split-policy (assoc split-bps :treasury-principal treasury-principal))]
+      (cond
+        (and (integer? s) (pos? s) (not (schema/valid-principal? treasury-principal)))
+        {:ok? false :error :missing-treasury-principal}
 
-      (< b min-burn-floor-bps)
-      {:ok? false :error :invalid-burn-floor-bps}
+        (:ok? res)
+        {:ok? true}
 
-      (not= bps-denominator (+ b o s))
-      {:ok? false :error :invalid-split-bps}
+        (= :invalid-burn-floor-bps (:error res))
+        {:ok? false :error :invalid-burn-floor-bps}
 
-      (and (pos? s) (not (schema/valid-principal? treasury-principal)))
-      {:ok? false :error :missing-treasury-principal}
-
-      :else
-      {:ok? true})))
+        :else
+        {:ok? false :error :invalid-split-bps}))))
 
 (defn validate-manifest
   "Validates a `SubnetManifest` map `m` against optional `carrier-policy`
@@ -111,6 +117,9 @@
        (not (contains? valid-modes mode))
        {:ok? false :error :invalid-subnet-mode}
 
+       (not (contains? valid-consensus-modes (:consensus m)))
+       {:ok? false :error :invalid-consensus-mode}
+
        (not (and (map? adm) (contains? valid-admission-kinds (:kind adm))))
        {:ok? false :error :invalid-admission-kind}
 
@@ -133,6 +142,14 @@
        {:ok? false :error :missing-carrier}
 
        (and (= :overlay mode)
+            (some? carrier-policy)
+            (or (not (map? carrier-policy))
+                (nil? (:genesis-cid carrier-policy))
+                (nil? (:asset-id carrier-policy))
+                (not (schema/nat-int-val? (:burn-floor carrier-policy)))))
+       {:ok? false :error :incomplete-carrier-policy}
+
+       (and (= :overlay mode)
             (map? carrier-policy)
             (some? (:genesis-cid carrier-policy))
             (not= (str/lower-case (str (:subnet/carrier m)))
@@ -148,7 +165,8 @@
        (and (= :overlay mode)
             (map? carrier-policy)
             (some? (:asset-id carrier-policy))
-            (not= asset-id (:asset-id carrier-policy)))
+            (not= (normalize-asset-id asset-id)
+                  (normalize-asset-id (:asset-id carrier-policy))))
        {:ok? false :error :invalid-carrier-asset-override}
 
        (and (= :overlay mode)

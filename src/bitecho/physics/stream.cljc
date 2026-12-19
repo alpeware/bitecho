@@ -90,7 +90,7 @@
              :state st'
              :effects [{:effect :fx/diagnose :reason :stream-not-open :stream-id stream-id}]})
 
-          (< ev-gen cur-gen)
+          (or (not (integer? generation)) (not= ev-gen cur-gen))
           (let [st' (-> state
                         (update-in [:diagnostics :dropped] (fnil inc 0))
                         (update-in [:diagnostics :stale-generation-ignored] (fnil inc 0)))]
@@ -102,7 +102,7 @@
                         :reason :stale-generation-ignored
                         :genesis-cid genesis-cid
                         :stream-id stream-id
-                        :event-generation ev-gen
+                        :event-generation generation
                         :current-generation cur-gen}]})
 
           :else
@@ -142,7 +142,7 @@
            :state state
            :effects [{:effect :fx/diagnose :reason :stream-not-open :stream-id stream-id}]}
 
-          (< ev-gen cur-gen)
+          (or (not (integer? generation)) (not= ev-gen cur-gen))
           (let [st' (-> state
                         (update-in [:diagnostics :dropped] (fnil inc 0))
                         (update-in [:diagnostics :stale-generation-ignored] (fnil inc 0)))]
@@ -153,7 +153,7 @@
                         :reason :stale-generation-ignored
                         :genesis-cid genesis-cid
                         :stream-id stream-id
-                        :event-generation ev-gen
+                        :event-generation generation
                         :current-generation cur-gen}]})
 
           :else

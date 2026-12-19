@@ -21,9 +21,11 @@
             [bitecho.economy.burn :as burn]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle-ops :as puzzle]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.economy.treasury :as treasury]
             [bitecho.fressian :as fressian]
             [bitecho.murmur.core :as murmur]
+            [bitecho.physics.receipt :as receipt]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.sieve.core :as sieve]
             [bitecho.streamlet.core :as streamlet]
@@ -258,6 +260,9 @@
       :bounty-escrows {}
       :settled-escrow-ids #{}
       :settled-escrow-order []
+      ;; BIP-049 Wave 2A: Physics receipt policy & O(1) HWM rollup ledger
+      :physics-receipt-policy (receipt/init-physics-receipt-policy (or (:physics-receipt-policy cfg) {}))
+      :rollup-ledger (rollup/init-rollup-ledger)
       ;; Subnet & Economy configuration (Milestone 12 / D23)
       :subnet-id (str (or (:subnet-id cfg) "global"))
       :network-uri (or (config/resolve-network-uri cfg)
@@ -5655,6 +5660,107 @@
       {:state (update-in state [:diagnostics :stale-ledger-sync-response] (fnil inc 0))
        :commands [{:type :diagnose :effect :diagnose :reason :stale-ledger-sync-response}]})))
 
+(defn- credit-echo-ledger
+  [state principal amt]
+  (if (and (some? principal) (integer? amt) (pos? amt))
+    (let [pid (resolve-ledger-id state principal)
+          acct (get-in state [:ledger pid] (account/map->AccountState {:balance 0 :seq 0 :deps []}))]
+      (assoc-in state [:ledger pid] (assoc acct :balance (+ (long (or (:balance acct) 0)) amt))))
+    state))
+
+(defn- apply-lock-rollup-escrow
+  [state event]
+  (let [r-ledger (or (:rollup-ledger state) (rollup/init-rollup-ledger))
+        res (rollup/lock-dac-escrow r-ledger event)]
+    (if-not (:ok? res)
+      (let [err (:error res)]
+        {:state (update-in state [:diagnostics err] (fnil inc 0))
+         :commands [{:type :diagnose :effect :diagnose :reason err :dac-id (:dac-id event)}]})
+      (let [asset-id (:asset-id event)
+            cap (long (:cap event))
+            payer (:payer event)]
+        (if (= :ECHO asset-id)
+          (let [pid (resolve-ledger-id state payer)
+                acct (get-in state [:ledger pid])
+                bal (long (or (:balance acct) 0))]
+            (if (< bal cap)
+              {:state (update-in state [:diagnostics :insufficient-balance-for-rollup-escrow] (fnil inc 0))
+               :commands [{:type :diagnose :effect :diagnose :reason :insufficient-balance-for-rollup-escrow
+                           :dac-id (:dac-id event) :balance bal :required cap}]}
+              {:state (-> state
+                          (assoc-in [:ledger pid] (assoc acct :balance (- bal cap)))
+                          (assoc :rollup-ledger (:ledger res)))
+               :commands []}))
+          {:state (assoc state :rollup-ledger (:ledger res))
+           :commands []})))))
+
+(defn- apply-rollup-subnet-charges
+  [state event]
+  (let [vouchers (vec (or (:vouchers event) (when-let [v (:voucher event)] [v]) []))
+        split-policy (or (get-in state [:config :default-split-policy])
+                         receipt/default-split-policy)
+        min-amt (or (get-in state [:config :min-rollup-amt]) 1)
+        closeout? (boolean (:closeout? event))
+        cur-ep (long (or (:epoch state) 0))]
+    (reduce
+     (fn [{:keys [state commands]} v]
+       (let [r-ledger (or (:rollup-ledger state) (rollup/init-rollup-ledger))
+             res (rollup/settle-rollup-voucher
+                  r-ledger v
+                  {:split-policy split-policy
+                   :min-rollup-amt min-amt
+                   :closeout? closeout?
+                   :current-epoch cur-ep})]
+         (if-not (:ok? res)
+           (let [err (:error res)]
+             {:state (update-in state [:diagnostics err] (fnil inc 0))
+              :commands (conj commands {:type :diagnose :effect :diagnose :reason err :dac-id (:dac-id v)})})
+           (let [{:keys [ledger asset-id operator-credit subnet-credit echo-burn-for-mint]} res
+                 treasury (:treasury-principal split-policy)
+                 st1 (assoc state :rollup-ledger ledger)
+                 st2 (if (= :ECHO asset-id)
+                       (-> st1
+                           (credit-echo-ledger (:operator v) operator-credit)
+                           (credit-echo-ledger treasury subnet-credit)
+                           (update :total-burned (fnil + 0) echo-burn-for-mint)
+                           (update-in [:epoch-burns cur-ep] (fnil + 0) echo-burn-for-mint))
+                       st1)]
+             {:state st2 :commands commands}))))
+     {:state state :commands []}
+     vouchers)))
+
+(defn- apply-refund-rollup-escrow
+  [state event]
+  (let [r-ledger (or (:rollup-ledger state) (rollup/init-rollup-ledger))
+        cur-ep (long (or (:epoch state) 0))
+        res (rollup/refund-expired-escrow r-ledger (:dac-id event) cur-ep)]
+    (if-not (:ok? res)
+      (let [err (:error res)]
+        {:state (update-in state [:diagnostics err] (fnil inc 0))
+         :commands [{:type :diagnose :effect :diagnose :reason err :dac-id (:dac-id event)}]})
+      (let [st1 (assoc state :rollup-ledger (:ledger res))
+            st2 (if (= :ECHO (:asset-id res))
+                  (credit-echo-ledger st1 (:payer res) (:refunded-amt res))
+                  st1)]
+        {:state st2 :commands []}))))
+
+(defn- apply-transition-physics-receipt-policy
+  [state event]
+  (let [pol (or (:physics-receipt-policy state) (receipt/init-physics-receipt-policy))
+        p-ev (assoc (or (:policy-event event) event)
+                    :current-epoch (long (or (:epoch state) 0)))
+        ctx {:w4-ms-members (or (get-in state [:config :w4-ms-members]) [])
+             :threshold (or (get-in state [:config :w4-ms-threshold]) 2)}
+        [pol' fx] (receipt/transition-physics-receipt-policy pol p-ev ctx)
+        st' (reduce (fn [s f]
+                      (if (= :diagnose (:effect f))
+                        (update-in s [:diagnostics (or (:reason f) :physics-policy-diagnose)] (fnil inc 0))
+                        s))
+                    (assoc state :physics-receipt-policy pol')
+                    fx)]
+    {:state st'
+     :commands (mapv #(assoc % :type :diagnose) fx)}))
+
 (defn handle-event
   "Pure root reducer. Takes the current state and an event,
    returns a map with :state (new state) and :commands (side-effects to perform)."
@@ -5664,7 +5770,7 @@
         net-uri (state-network-uri state)]
     (cond
       (and (some? event-subnet)
-           (not (contains? #{:bounty-create :bounty-settle} (:type event)))
+           (not (contains? #{:bounty-create :bounty-settle :lock-rollup-escrow :rollup-subnet-charges} (:type event)))
            (not= (str event-subnet) "*")
            (not= (str state-subnet) "*")
            (not (config/equivalent-subnet-id? event-subnet state-subnet net-uri)))
@@ -5954,4 +6060,8 @@
         :on-deliver (handle-on-deliver state event)
         :submit-vouchers (handle-submit-vouchers state event)
         :receive-transcript-sig (handle-receive-transcript-sig state event)
+        :lock-rollup-escrow (apply-lock-rollup-escrow state event)
+        :rollup-subnet-charges (apply-rollup-subnet-charges state event)
+        :refund-rollup-escrow (apply-refund-rollup-escrow state event)
+        :transition-physics-receipt-policy (apply-transition-physics-receipt-policy state event)
         {:state state :commands []}))))

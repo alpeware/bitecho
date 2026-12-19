@@ -4,7 +4,8 @@
    BIP-B `L1-G5` padded-wire-byte metering, and `2-of-3 W4_MS` `:physics-receipt-policy`
    ratchet with bounded `:frozen-rollback` circuit breaker.
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded randomness (`SC-1`, `SC-5`)."
-  (:require [bitecho.schema :as schema]))
+  (:require [bitecho.schema :as schema]
+            [clojure.string :as str]))
 
 (def max-safe-integer
   "IEEE-754 / JS `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), enforced identically on JVM and CLJS."
@@ -25,6 +26,13 @@
 (def default-min-cooldown-epochs
   "Explicit default cooldown epochs after `:emergency-freeze` before `:enforce` may be re-armed (`Prism seq 33 L1`)."
   32)
+
+(def default-split-policy
+  "Canonical fallback split policy when no subnet treasury split is configured (`Axiom 2A L1`)."
+  {:burn-bps 2500
+   :operator-bps 7500
+   :subnet-bps 0
+   :treasury-principal nil})
 
 (defn safe-nat-int?
   "True iff `x` is an integer in `[0, max-safe-integer]`."
@@ -142,7 +150,7 @@
 (defn- quorum-authorized?
   [{:keys [verified-signers]} {:keys [w4-ms-members threshold] :or {threshold 2}}]
   (let [valid (filter #(contains? (set w4-ms-members) %) (set verified-signers))]
-    (>= (count valid) (max 1 (long threshold)))))
+    (>= (count valid) (max 2 (long (or threshold 2))))))
 
 (defn enforcement-active?
   "True iff `:physics-receipt-policy` is in `:enforce` mode and `current-epoch >= activation-epoch`."
@@ -180,7 +188,8 @@
                       :current-epoch cur-ep
                       :rearm-earliest-epoch rearm-earliest}]]
 
-            (and (enforcement-active? policy cur-ep)
+            (and (= :enforce (:mode policy))
+                 (integer? (:activation-epoch policy))
                  (> act-ep (:activation-epoch policy)))
             [policy [{:effect :diagnose
                       :reason :policy-downgrade-rejected
@@ -233,19 +242,142 @@
 
         [policy [{:effect :diagnose :reason :unknown-policy-event :event-type ev-type}]]))))
 
+(def valid-voucher-services
+  "Canonical metered service domains for `:economy/voucher` channels."
+  #{:storage :relay :directory :datalog :cap})
+
+(defn normalize-genesis-cid
+  "Normalizes a 64-char hex `:genesis-cid` to lowercase if string."
+  [cid]
+  (if (string? cid) (str/lower-case cid) cid))
+
+(defn voucher-channel-key
+  "Canonical O(1) high-water-mark channel key `[payer operator genesis-cid asset-id dac-id service]`."
+  [{:keys [payer operator genesis-cid asset-id dac-id service]}]
+  [payer operator (normalize-genesis-cid genesis-cid) asset-id dac-id service])
+
+(defn settle-voucher-on-ledger
+  "Validates and atomically settles an `:economy/voucher` high-water-mark increment against locked DAC escrow.
+   Single source of truth shared by `bitecho.economy.rollup/settle-rollup-voucher` and
+   `evaluate-subnet-payment-admission` (`Axiom 1A M1`)."
+  [ledger voucher {:keys [split-policy min-rollup-amt closeout? current-epoch]
+                   :or {min-rollup-amt 1 closeout? false}}]
+  (let [dac-id (:dac-id voucher)
+        escrow (get-in ledger [:escrows dac-id])
+        v-gen-cid (normalize-genesis-cid (:genesis-cid voucher))
+        e-gen-cid (normalize-genesis-cid (:genesis-cid escrow))
+        ch-key (voucher-channel-key voucher)
+        {:keys [settled-seq settled-amt]} (or (get-in ledger [:channels ch-key])
+                                              {:settled-seq 0 :settled-amt 0})
+        v-seq (:seq voucher)
+        v-cum (:cumulative-amt voucher)
+        v-svc (:service voucher)]
+    (cond
+      (not (and (map? voucher) (= :economy/voucher (:entity/type voucher))))
+      {:ok? false :error :invalid-voucher}
+
+      (nil? escrow)
+      {:ok? false :error :rollup-unknown-escrow :dac-id dac-id}
+
+      (:refunded? escrow)
+      {:ok? false :error :rollup-escrow-refunded :dac-id dac-id}
+
+      (not (contains? valid-voucher-services v-svc))
+      {:ok? false :error :invalid-voucher-service :service v-svc}
+
+      (not= (:asset-id voucher) (:asset-id escrow))
+      {:ok? false :error :rollup-asset-mismatch}
+
+      (or (not= (:subnet-id voucher) (:subnet-id escrow))
+          (not= v-gen-cid e-gen-cid))
+      {:ok? false :error :rollup-subnet-mismatch}
+
+      (or (not= (:operator voucher) (:operator escrow))
+          (not= (:payer voucher) (:payer escrow)))
+      {:ok? false :error :rollup-operator-mismatch}
+
+      (and (integer? current-epoch)
+           (> current-epoch (+ (:expiry-epoch escrow) (:settlement-grace-epochs escrow))))
+      {:ok? false :error :rollup-escrow-expired}
+
+      (or (not (integer? v-cum)) (neg? v-cum) (> v-cum max-safe-integer))
+      {:ok? false :error :rollup-amount-exceeds-safe-int}
+
+      (or (not (integer? v-seq))
+          (<= v-seq settled-seq)
+          (<= v-cum settled-amt))
+      {:ok? false :error :rollup-voucher-stale
+       :settled-seq settled-seq
+       :settled-amt settled-amt
+       :voucher-seq v-seq
+       :voucher-cumulative-amt v-cum}
+
+      :else
+      (let [delta-amt (- v-cum settled-amt)
+            remaining (- (:cap escrow) (:spent escrow))]
+        (cond
+          (> delta-amt remaining)
+          {:ok? false :error :rollup-insufficient-escrow
+           :delta-amt delta-amt
+           :remaining-escrow remaining}
+
+          (and (not closeout?) (integer? min-rollup-amt) (< delta-amt min-rollup-amt))
+          {:ok? false :error :rollup-below-min-threshold
+           :delta-amt delta-amt
+           :min-rollup-amt min-rollup-amt}
+
+          :else
+          (let [split-res (split-rollup-charge delta-amt split-policy {:asset-id (:asset-id escrow)})]
+            (if-not (:ok? split-res)
+              split-res
+              (let [{:keys [burned operator-credit subnet-credit asset-id echo-burn-for-mint]} split-res
+                    treasury (:treasury-principal split-policy)
+                    ledger' (-> ledger
+                                (update-in [:escrows dac-id :spent] + delta-amt)
+                                (assoc-in [:channels ch-key] {:settled-seq v-seq :settled-amt v-cum})
+                                (update-in [:operator-credits [(:operator escrow) asset-id]] (fnil + 0) operator-credit)
+                                (cond-> (and (some? treasury) (pos? subnet-credit))
+                                  (update-in [:subnet-credits [treasury asset-id]] (fnil + 0) subnet-credit))
+                                (update-in [:burned-by-asset asset-id] (fnil + 0) burned))]
+                {:ok? true
+                 :ledger ledger'
+                 :channel-key ch-key
+                 :delta-amt delta-amt
+                 :burned burned
+                 :operator-credit operator-credit
+                 :subnet-credit subnet-credit
+                 :echo-burn-for-mint echo-burn-for-mint
+                 :asset-id asset-id}))))))))
+
 (defn evaluate-subnet-payment-admission
   "Evaluates payment admission for a subnet event against `:physics-receipt-policy` (`BIP-049 §2.4`, `S-BIP049-R5`).
    - Free/zero-burn events (`burn-floor <= 0`) pass immediately.
-   - Escrow-backed `:economy/voucher` events with `delta-amt >= burn-floor` pass with `:physics-receipt-admitted`.
+   - When `:rollup-ledger` is provided alongside `:voucher`, settles and verifies the voucher via
+     `settle-voucher-on-ledger` (`Axiom 1A M1`), enforcing `delta-amt >= burn-floor`.
    - Raw `{:burn ...}` events pass via `:legacy-receipt-shimmed` before `:activation-epoch` or in `:shadow`/`:frozen-rollback`,
      and fail closed with `:missing-physics-receipt` on paid `:overlay` subnets once `:enforce` is active."
-  [policy {:keys [subnet-mode burn-floor current-epoch event]}]
+  [policy {:keys [subnet-mode burn-floor current-epoch event rollup-ledger split-policy]}]
   (let [floor (if (and (integer? burn-floor) (pos? burn-floor)) burn-floor 0)
         voucher (:voucher event)
         raw-burn (if (integer? (:burn event)) (:burn event) 0)]
     (cond
       (zero? floor)
       {:ok? true :telemetry :zero-burn-admitted}
+
+      (and (map? voucher)
+           (= :economy/voucher (:entity/type voucher))
+           (map? rollup-ledger))
+      (let [settle-res (settle-voucher-on-ledger
+                        rollup-ledger
+                        voucher
+                        {:split-policy (or split-policy default-split-policy)
+                         :min-rollup-amt floor
+                         :current-epoch current-epoch})]
+        (if (:ok? settle-res)
+          (assoc settle-res
+                 :telemetry :physics-receipt-admitted
+                 :voucher voucher)
+          settle-res))
 
       (and (map? voucher)
            (= :economy/voucher (:entity/type voucher))

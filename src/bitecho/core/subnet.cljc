@@ -20,7 +20,9 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as subnet-broadcast]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.fressian :as fressian]
+            [bitecho.physics.receipt :as receipt]
             [bitecho.rendezvous.core :as rendezvous]
             [clojure.set :as set]
             [clojure.string :as str]))
@@ -598,6 +600,8 @@
                      :admitted-members anchors
                      :leader-election le-state
                      :burned-ech 0
+                     :physics-receipt-policy (receipt/init-physics-receipt-policy (or (:physics-receipt-policy opts) {}))
+                     :rollup-ledger (or (:rollup-ledger opts) (rollup/init-rollup-ledger))
                      :anchoring-creds (or (:anchoring-creds opts) (:subnet/anchoring policy))
                      :anchoring-state {:last-anchor-seq 0
                                        :last-child-epoch 0
@@ -606,7 +610,10 @@
                      :diagnostics {:gate-rejected 0
                                    :insufficient-burn 0
                                    :policy-rejected 0
-                                   :anchor-rejected 0}}})))))
+                                   :anchor-rejected 0
+                                   :legacy-receipt-shimmed 0
+                                   :physics-receipt-admitted 0
+                                   :missing-physics-receipt 0}}})))))
 
 (defn pointer-verify-ctx
   "Builds a `bitecho.core.data/verify-pointer` context map from subnet `instance` state,
@@ -847,25 +854,49 @@
           (let [econ (:subnet/economy policy)
                 econ-mode (:economy/mode econ :none)
                 burn-floor (long (:economy/burn-floor econ 0))
-                provided-burn (long (or (:burn event) 0))]
-            (if (and (not= econ-mode :none)
-                     (contains? #{:put-blob :publish-pointer} etype)
-                     (< provided-burn burn-floor))
-              (let [diag {:effect :diagnose
-                          :reason :insufficient-subnet-burn
+                provided-burn (long (or (:burn event) 0))
+                paid-op? (and (not= econ-mode :none)
+                              (contains? #{:put-blob :publish-pointer} etype))
+                pay-res (if paid-op?
+                          (receipt/evaluate-subnet-payment-admission
+                           (or (:physics-receipt-policy instance)
+                               (receipt/init-physics-receipt-policy))
+                           {:subnet-mode (or (:subnet/mode policy) :overlay)
+                            :burn-floor burn-floor
+                            :current-epoch (long (or (:epoch event) (:current-epoch event) (:current-epoch instance) 0))
+                            :rollup-ledger (:rollup-ledger instance)
+                            :split-policy (:economy/split-policy econ)
+                            :event event})
+                          {:ok? true :telemetry :zero-burn-admitted})]
+            (if-not (:ok? pay-res)
+              (let [raw-err (:error pay-res)
+                    err (if (= :insufficient-burn-floor raw-err) :insufficient-burn raw-err)
+                    diag-key (if (= :insufficient-burn err) :insufficient-burn err)
+                    diag {:effect :diagnose
+                          :reason (if (= :insufficient-burn err) :insufficient-subnet-burn err)
                           :subnet sid
                           :required burn-floor
                           :provided provided-burn}]
-                {:state (update-in instance [:diagnostics :insufficient-burn] (fnil inc 0))
+                {:state (update-in instance [:diagnostics diag-key] (fnil inc 0))
                  :applied? false
-                 :error :insufficient-burn
+                 :error err
                  :effects [diag]})
               (let [admitted-member (:member adm)
+                    tel (:telemetry pay-res)
                     inst0 (if (= :self-path-owner-blob (:admission-via adm))
                             (gc-expired-self-owner-blobs instance policy now-ms)
                             instance)
                     inst1 (cond-> inst0
-                            (and (not= econ-mode :none) (pos? provided-burn))
+                            (and paid-op? (= :legacy-receipt-shimmed tel))
+                            (update-in [:diagnostics :legacy-receipt-shimmed] (fnil inc 0))
+
+                            (and paid-op? (= :physics-receipt-admitted tel))
+                            (update-in [:diagnostics :physics-receipt-admitted] (fnil inc 0))
+
+                            (and paid-op? (map? (:ledger pay-res)))
+                            (assoc :rollup-ledger (:ledger pay-res))
+
+                            (and paid-op? (= :legacy-receipt-shimmed tel) (pos? provided-burn))
                             (update :burned-ech (fnil + 0) provided-burn))]
                 (case etype
                   :put-blob

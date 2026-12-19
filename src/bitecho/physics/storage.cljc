@@ -82,11 +82,20 @@
       :else
       {:ok? true :cid (str/lower-case cid) :size-bytes n})))
 
+(def valid-storage-modes
+  "Permitted `:storage/put` write modes (`Axiom 1B L3`)."
+  #{:full :delta :chunk-manifest})
+
+(def valid-retention-policies
+  "Permitted `:storage/put` retention policies (`Axiom 1B L3`)."
+  #{:retention/latest :retention/archive})
+
 (defn apply-put
   "Pure reducer for `:storage/put` (`:full`, `:delta`, or `:chunk-manifest`):
-   Validates chunk bounds + SHA-256 + `lumen-0196` equivocation, updates `:pointers`,
-   `:pointer-chains`, `:pointer-archives`, and `:pinned-cids`, and returns
-   `{:ok? bool :state new-state :effects [...] :error kw}`."
+   Validates chunk bounds + SHA-256 + `lumen-0196` equivocation + mode/retention enums,
+   handles idempotent `:delta` retries without duplicating chains (`Lumen 1B L2`),
+   updates `:pointers`, `:pointer-chains`, `:pointer-archives`, `:pinned-cids`, and GCs
+   unpinned `:blobs` (`Axiom 1B L1`), returning `{:ok? bool :state new-state :effects [...] :error kw}`."
   [state {:keys [subnet path mode leader-term cid prev-cid bytes retention-policy envelope-bytes]
           :or {mode :full leader-term 1}
           :as ev}]
@@ -95,6 +104,18 @@
         k [subnet path]
         chunk-check (validate-chunk cid bytes)]
     (cond
+      (not (contains? valid-storage-modes mode))
+      {:ok? false
+       :error :invalid-storage-mode
+       :state state
+       :effects [{:effect :fx/diagnose :reason :invalid-storage-mode :mode mode}]}
+
+      (not (contains? valid-retention-policies eff-policy))
+      {:ok? false
+       :error :invalid-retention-policy
+       :state state
+       :effects [{:effect :fx/diagnose :reason :invalid-retention-policy :retention-policy eff-policy}]}
+
       (or (not (schema/non-blank-string? subnet))
           (not (schema/non-blank-string? path)))
       {:ok? false
@@ -124,6 +145,10 @@
             cur-seq (long (or (:seq cur-head) 0))
             new-term (long leader-term)
             new-seq (long (or ptr-seq 0))
+            idempotent? (and cur-head
+                             (= cur-term new-term)
+                             (= cur-seq new-seq)
+                             (= (:cid cur-head) norm-cid))
             equivocation? (and cur-head
                                (= cur-term new-term)
                                (= cur-seq new-seq)
@@ -152,6 +177,13 @@
            :state state
            :effects [{:effect :fx/diagnose :reason :stale-pointer-seq :subnet subnet :path path :seq new-seq}]}
 
+          idempotent?
+          {:ok? true
+           :cid norm-cid
+           :idempotent? true
+           :state state
+           :effects []}
+
           :else
           (let [entry {:cid norm-cid
                        :prev-cid prev-cid
@@ -177,7 +209,10 @@
                         (assoc-in [:pointer-archives k] archive)
                         (cond-> (pos? evict-count)
                           (update-in [:diagnostics :archive-entry-evicted] (fnil + 0) evict-count)))
-                st2 (assoc st1 :pinned-cids (recompute-pinned-cids st1))
+                pinned (recompute-pinned-cids st1)
+                st2 (-> st1
+                        (assoc :pinned-cids pinned)
+                        (update :blobs select-keys pinned))
                 evict-fx (mapv (fn [e]
                                  {:effect :fx/diagnose
                                   :reason :archive-entry-evicted
