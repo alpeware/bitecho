@@ -341,3 +341,99 @@
     (doseq [op [:bridge/escrow-lock :bridge/escrow-unlock :bridge/swap
                 :bridge/htlc-lock :bridge/htlc-claim :bridge/htlc-refund]]
       (is (contains? schema/verb-registry op) (str "Missing verb: " op)))))
+
+(deftest wave2-hardening-axiom-m1-l1-l2-l3-test
+  (let [maker-kp (make-kp)
+        taker-kp (make-kp)
+        maker (:pub-hex maker-kp)
+        taker (:pub-hex taker-kp)]
+    (testing "Axiom/Lumen L1: aliased taker == operator == treasury aggregates credits before safe-add overflow check"
+      (let [q (make-signed-quote maker-kp {:quote-id "q-alias-ovf" :rate-num 1 :rate-den 1
+                                           :min-amt 10 :max-amt 1000 :expiry-epoch 150 :fee-bps 1000})
+            ;; out-gross=100, fee=10 -> out-net=90, operator+treasury credits add onto taker
+            ;; Pre-state balance = MAX - 92: individual legs (90, <=5, <=5) pass alone,
+            ;; but aggregated sum exceeds MAX_SAFE_INTEGER and MUST fail closed!
+            l0 (fx/init-fx-ledger {:balances {[taker :ECHO] 1000
+                                              [taker token-asset] (- receipt/max-safe-integer 92)}
+                                   :escrow {[maker token-asset] 1000}})
+            res (fx/execute-atomic-swap l0 q
+                                        {:taker taker :in-amt 100 :min-out-amt 1
+                                         :operator taker :subnet-treasury taker}
+                                        {:network-uri net-uri :subnet-id sub-id :current-epoch 100})]
+        (is (false? (:ok? res)))
+        (is (= :fx-balance-overflow (:error res)))))
+
+    (testing "Axiom L2: expiry-based pruning of :consumed-quotes and :used-hashlocks"
+      (let [q (make-signed-quote maker-kp {:quote-id "q-prune-1" :expiry-epoch 120})
+            l0 (fx/init-fx-ledger {:balances {[taker :ECHO] 500}
+                                   :escrow {[maker token-asset] 1000}})
+            r1 (fx/execute-atomic-swap l0 q {:taker taker :in-amt 100 :min-out-amt 1}
+                                       {:network-uri net-uri :subnet-id sub-id :current-epoch 100})
+            pruned-before (fx/prune-consumed-quotes (:ledger r1) {:current-epoch 120})
+            pruned-after (fx/prune-consumed-quotes (:ledger r1) {:current-epoch 121})]
+        (is (:ok? r1))
+        (is (contains? (:consumed-quotes pruned-before) "q-prune-1"))
+        (is (not (contains? (:consumed-quotes pruned-after) "q-prune-1"))))
+      (let [p1 (fressian/utf8->bytes "33333333333333333333333333333333")
+            h1 (str/lower-case (crypto/sha256-hex p1))
+            hl0 (htlc/init-htlc-ledger {[maker :ECHO] 500})
+            lk (htlc/lock-htlc hl0 {:htlc-id "hp-1" :sender maker :receiver taker
+                                    :asset-id :ECHO :amount 100 :hashlock h1
+                                    :timelock-epoch 120 :current-epoch 100})
+            cl (htlc/claim-htlc (:ledger lk) {:htlc-id "hp-1" :caller taker :preimage p1 :current-epoch 110})
+            pruned (htlc/prune-settled-htlcs (:ledger cl) {:current-epoch 130 :retain-epochs 5 :prune-expired-hashlocks? true})]
+        (is (:ok? cl))
+        (is (not (contains? (:used-hashlocks pruned) h1)))))
+
+    (testing "Axiom/Lumen L3: HTLC hex-normalizes principals preventing case-variant self-swap and cap bypass"
+      (let [maker-upper (str/upper-case maker)
+            p1 (fressian/utf8->bytes "44444444444444444444444444444444")
+            h1 (str/lower-case (crypto/sha256-hex p1))
+            p2 (fressian/utf8->bytes "55555555555555555555555555555555")
+            h2 (str/lower-case (crypto/sha256-hex p2))
+            hl0 (htlc/init-htlc-ledger {[maker-upper :ECHO] 1000})
+            self-res (htlc/lock-htlc hl0 {:htlc-id "h-self-case" :sender maker :receiver maker-upper
+                                          :asset-id :ECHO :amount 10 :hashlock h1
+                                          :timelock-epoch 120 :current-epoch 100})
+            lk1 (htlc/lock-htlc hl0 {:htlc-id "h-cap-1" :sender maker :receiver taker
+                                     :asset-id :ECHO :amount 10 :hashlock h1
+                                     :timelock-epoch 120 :current-epoch 100 :max-active-per-principal 1})
+            lk2 (htlc/lock-htlc (:ledger lk1) {:htlc-id "h-cap-2" :sender maker-upper :receiver taker
+                                               :asset-id :ECHO :amount 10 :hashlock h2
+                                               :timelock-epoch 120 :current-epoch 100 :max-active-per-principal 1})]
+        (is (= :htlc-self-swap-rejected (:error self-res)))
+        (is (:ok? lk1))
+        (is (= :htlc-active-cap-exceeded (:error lk2)))))
+
+    (testing "Axiom M1: kernel :bridge/config overrides spoofed event epoch/TTL and enforces :authenticated-principal"
+      (let [q (make-signed-quote maker-kp {:quote-id "q-spoof-ep" :expiry-epoch 150})
+            k0 (kernel/init-kernel-state
+                {:bridge/config {:current-epoch 200
+                                 :network-uri net-uri
+                                 :subnet-id sub-id
+                                 :require-authenticated-principal? true}
+                 :bridge/fx (fx/init-fx-ledger {:balances {[taker :ECHO] 500}
+                                                :escrow {[maker token-asset] 1000}})})
+            ;; Spoofing event :current-epoch 100 cannot execute quote expired at authoritative epoch 200
+            [_ fx-exp] (kernel/step-one k0 {:op :bridge/swap
+                                            :genesis-cid genesis-cid
+                                            :quote q
+                                            :taker taker
+                                            :authenticated-principal taker
+                                            :in-amt 100
+                                            :network-uri net-uri
+                                            :subnet-id sub-id
+                                            :current-epoch 100
+                                            :max-quote-ttl-epochs 999999})
+            ;; Missing or mismatched :authenticated-principal fails closed with :bridge-unauthorized-principal
+            [_ fx-unauth] (kernel/step-one k0 {:op :bridge/swap
+                                               :genesis-cid genesis-cid
+                                               :quote q
+                                               :taker taker
+                                               :authenticated-principal maker
+                                               :in-amt 100
+                                               :network-uri net-uri
+                                               :subnet-id sub-id
+                                               :current-epoch 100})]
+        (is (= :fx-quote-expired (:code (first fx-exp))))
+        (is (= :bridge-unauthorized-principal (:code (first fx-unauth))))))))

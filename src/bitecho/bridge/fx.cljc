@@ -250,12 +250,32 @@
 (defn init-fx-ledger
   "Initializes a pure 0-atom FX swap ledger with maker escrow and consumed-quote tracking."
   ([] (init-fx-ledger {}))
-  ([{:keys [balances escrow consumed-quotes burned]}]
-   {:balances (or balances {})
-    :escrow (or escrow {})
+  ([{:keys [balances escrow consumed-quotes consumed-quote-expiries burned]}]
+   {:balances (into {} (map (fn [[[p a] v]] [[(normalize-hex p) (normalize-asset-id a)] v])) (or balances {}))
+    :escrow (into {} (map (fn [[[p a] v]] [[(normalize-hex p) (normalize-asset-id a)] v])) (or escrow {}))
     :consumed-quotes (or consumed-quotes #{})
+    :consumed-quote-expiries (or consumed-quote-expiries {})
     :burned (or burned {})
     :echo-burn-for-mint 0}))
+
+(defn prune-consumed-quotes
+  "Purely prunes consumed quote IDs whose `:expiry-epoch < current-epoch` (`Axiom L2`).
+   Since expired quotes are already rejected by `current-epoch > expiry-epoch`, pruning them
+   is strictly replay-safe and prevents cheap-quote cap exhaustion."
+  [ledger {:keys [current-epoch]}]
+  (if (or (not (integer? current-epoch)) (< current-epoch 0))
+    ledger
+    (let [exp-map (or (:consumed-quote-expiries ledger) {})
+          expired-ids (into #{}
+                            (keep (fn [[qid exp]]
+                                    (when (and (integer? exp) (< exp current-epoch))
+                                      qid)))
+                            exp-map)]
+      (if (empty? expired-ids)
+        ledger
+        (-> ledger
+            (update :consumed-quotes #(apply disj (or % #{}) expired-ids))
+            (update :consumed-quote-expiries #(apply dissoc (or % {}) expired-ids)))))))
 
 (defn lock-maker-escrow
   "Atomically moves `amount` of `asset-id` from `maker`'s balance into maker bridge escrow."
@@ -339,7 +359,11 @@
   [ledger quote {:keys [taker in-amt min-out-amt operator subnet-treasury] :or {min-out-amt 1}}
    {:keys [network-uri subnet-id current-epoch generation split-policy max-quote-ttl-epochs]
     :or {generation 1 max-quote-ttl-epochs default-max-quote-ttl-epochs}}]
-  (let [norm-taker (normalize-hex taker)
+  (let [ledger (if (and (integer? current-epoch)
+                        (>= (count (:consumed-quotes ledger)) default-max-consumed-quotes))
+                 (prune-consumed-quotes ledger {:current-epoch current-epoch})
+                 ledger)
+        norm-taker (normalize-hex taker)
         norm-maker (normalize-hex (:maker quote))
         norm-op (when operator (normalize-hex operator))
         norm-tr (when subnet-treasury (normalize-hex subnet-treasury))
@@ -358,13 +382,16 @@
       (fx-fail :fx-consumed-quotes-cap-exceeded generation {:count (count (:consumed-quotes ledger))})
 
       :else
-      (let [ev (evaluate-quote quote {:in-amt in-amt :min-out-amt min-out-amt}
+      (let [eff-ttl (if (and (integer? max-quote-ttl-epochs) (pos? (long max-quote-ttl-epochs)))
+                      (min (long max-quote-ttl-epochs) default-max-quote-ttl-epochs)
+                      default-max-quote-ttl-epochs)
+            ev (evaluate-quote quote {:in-amt in-amt :min-out-amt min-out-amt}
                                {:network-uri network-uri
                                 :subnet-id subnet-id
                                 :current-epoch current-epoch
                                 :generation generation
                                 :split-policy split-policy
-                                :max-quote-ttl-epochs max-quote-ttl-epochs})]
+                                :max-quote-ttl-epochs eff-ttl})]
         (if-not (:ok? ev)
           ev
           (let [norm-in (normalize-asset-id (:asset-in quote))
@@ -374,12 +401,22 @@
                 {:keys [burned operator-credit subnet-credit echo-burn-for-mint]} (:fee-split ev)
                 taker-in-bal (long (get-in ledger [:balances [norm-taker norm-in]] 0))
                 maker-esc (long (get-in ledger [:escrow [norm-maker norm-out]] 0))
-                maker-in-bal (long (get-in ledger [:balances [norm-maker norm-in]] 0))
-                taker-out-bal (long (get-in ledger [:balances [norm-taker norm-out]] 0))
                 op-pk (or norm-op norm-maker)
                 tr-pk (or norm-tr norm-maker)
-                op-bal (long (get-in ledger [:balances [op-pk norm-out]] 0))
-                tr-bal (long (get-in ledger [:balances [tr-pk norm-out]] 0))
+                ;; Aggregate all credits per [principal asset] before safe-add check (Axiom L1)
+                credit-deltas (reduce (fn [acc [k amt]]
+                                        (if (pos? amt)
+                                          (update acc k (fnil + 0) amt)
+                                          acc))
+                                      {}
+                                      [[[norm-maker norm-in] in-amt]
+                                       [[norm-taker norm-out] out-net]
+                                       [[op-pk norm-out] operator-credit]
+                                       [[tr-pk norm-out] subnet-credit]])
+                credits-safe? (every? (fn [[k total-delta]]
+                                        (let [cur (long (get-in ledger [:balances k] 0))]
+                                          (safe-add-ok? cur total-delta)))
+                                      credit-deltas)
                 burned-cur (long (get-in ledger [:burned norm-out] 0))
                 echo-burn-cur (long (or (:echo-burn-for-mint ledger) 0))]
             (cond
@@ -389,25 +426,21 @@
               (< taker-in-bal in-amt)
               (fx-fail :fx-insufficient-taker-balance generation {:balance taker-in-bal :required in-amt})
 
-              (or (not (safe-add-ok? maker-in-bal in-amt))
-                  (not (safe-add-ok? taker-out-bal out-net))
-                  (not (safe-add-ok? op-bal operator-credit))
-                  (not (safe-add-ok? tr-bal subnet-credit))
+              (or (not credits-safe?)
                   (not (safe-add-ok? burned-cur burned))
                   (not (safe-add-ok? echo-burn-cur echo-burn-for-mint)))
               (fx-fail :fx-balance-overflow generation {:quote-id qid})
 
               :else
-              (let [ledger' (-> ledger
-                                (update :consumed-quotes conj qid)
-                                (assoc-in [:balances [norm-taker norm-in]] (- taker-in-bal in-amt))
-                                (assoc-in [:balances [norm-maker norm-in]] (+ maker-in-bal in-amt))
-                                (assoc-in [:escrow [norm-maker norm-out]] (- maker-esc out-gross))
-                                (update-in [:balances [norm-taker norm-out]] (fnil + 0) out-net)
-                                (cond-> (pos? operator-credit)
-                                  (update-in [:balances [op-pk norm-out]] (fnil + 0) operator-credit))
-                                (cond-> (pos? subnet-credit)
-                                  (update-in [:balances [tr-pk norm-out]] (fnil + 0) subnet-credit))
+              (let [base-ledger (-> ledger
+                                    (update :consumed-quotes conj qid)
+                                    (assoc-in [:consumed-quote-expiries qid] (:expiry-epoch quote))
+                                    (assoc-in [:balances [norm-taker norm-in]] (- taker-in-bal in-amt))
+                                    (assoc-in [:escrow [norm-maker norm-out]] (- maker-esc out-gross)))
+                    ledger' (-> (reduce-kv (fn [l k delta]
+                                             (update-in l [:balances k] (fnil + 0) delta))
+                                           base-ledger
+                                           credit-deltas)
                                 (cond-> (pos? burned)
                                   (update-in [:burned norm-out] (fnil + 0) burned))
                                 (cond-> (pos? echo-burn-for-mint)

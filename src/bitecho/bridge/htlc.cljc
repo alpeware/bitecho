@@ -76,31 +76,44 @@
         :else
         {:ok? true :delta (- timelock-in timelock-out)}))))
 
+(defn- normalize-asset-id
+  [asset-id]
+  (if (and (vector? asset-id) (= 2 (count asset-id)) (string? (first asset-id)))
+    [(str/lower-case (first asset-id)) (second asset-id)]
+    asset-id))
+
 (defn init-htlc-ledger
-  "Initializes a pure HTLC ledger `{:balances {[principal asset] amt} :htlcs {} :used-hashlocks #{}}`."
+  "Initializes a pure HTLC ledger `{:balances {[principal asset] amt} :htlcs {} :used-hashlocks #{}}`
+   with lowercase hex-normalized principal keys (`Axiom L3`)."
   ([] (init-htlc-ledger {}))
   ([initial-balances]
-   {:balances (or initial-balances {})
+   {:balances (into {} (map (fn [[[p a] v]] [[(normalize-hex p) (normalize-asset-id a)] v])) (or initial-balances {}))
     :htlcs {}
-    :used-hashlocks #{}}))
+    :used-hashlocks #{}
+    :used-hashlock-expiries {}}))
 
 (defn- active-htlc-count
   [ledger sender]
-  (reduce-kv (fn [acc _ entry]
-               (if (and (= :locked (:status entry)) (= sender (:sender entry)))
-                 (inc acc)
-                 acc))
-             0
-             (:htlcs ledger)))
+  (let [norm-sender (normalize-hex sender)]
+    (reduce-kv (fn [acc _ entry]
+                 (if (and (= :locked (:status entry)) (= norm-sender (normalize-hex (:sender entry))))
+                   (inc acc)
+                   acc))
+               0
+               (:htlcs ledger))))
 
 (defn lock-htlc
   "Atomically locks `:amount` of `:asset-id` from `:sender` into an epoch-timelocked HTLC.
-   Enforces non-negative epochs (`Lumen L2`), per-principal active cap (`Axiom L2`, `Lumen L3`),
-   duplicate `:htlc-id` / `:hashlock` rejection, self-swap rejection, and balance checks."
+   Enforces lowercase hex-normalized principals (`Axiom L3`), non-negative epochs (`Lumen L2`),
+   per-principal active cap (`Axiom L2`, `Lumen L3`), duplicate `:htlc-id` / `:hashlock` rejection,
+   self-swap rejection, and balance checks."
   [ledger {:keys [htlc-id sender receiver asset-id amount hashlock timelock-epoch current-epoch pair-role max-active-per-principal]
            :or {pair-role :initiator max-active-per-principal default-max-active-htlcs-per-principal}}]
-  (let [norm-hl (normalize-hex hashlock)
-        bal (long (get-in ledger [:balances [sender asset-id]] 0))
+  (let [norm-sender (normalize-hex sender)
+        norm-receiver (normalize-hex receiver)
+        norm-asset (normalize-asset-id asset-id)
+        norm-hl (normalize-hex hashlock)
+        bal (long (get-in ledger [:balances [norm-sender norm-asset]] 0))
         eff-cap (if (and (integer? max-active-per-principal) (pos? (long max-active-per-principal)))
                   (long max-active-per-principal)
                   default-max-active-htlcs-per-principal)]
@@ -111,13 +124,13 @@
       (contains? (:htlcs ledger) htlc-id)
       {:ok? false :error :htlc-duplicate-id :htlc-id htlc-id}
 
-      (not (and (schema/valid-principal? sender) (schema/valid-principal? receiver)))
+      (not (and (schema/valid-principal? norm-sender) (schema/valid-principal? norm-receiver)))
       {:ok? false :error :htlc-invalid-principal}
 
-      (= sender receiver)
+      (= norm-sender norm-receiver)
       {:ok? false :error :htlc-self-swap-rejected}
 
-      (or (not (schema/valid-asset-id? asset-id)) (= :none asset-id))
+      (or (not (schema/valid-asset-id? norm-asset)) (= :none norm-asset))
       {:ok? false :error :htlc-invalid-asset}
 
       (or (not (integer? amount)) (< amount 1))
@@ -142,8 +155,8 @@
       (> timelock-epoch (+ current-epoch max-timelock-horizon-epochs))
       {:ok? false :error :htlc-timelock-horizon-exceeded}
 
-      (>= (active-htlc-count ledger sender) eff-cap)
-      {:ok? false :error :htlc-active-cap-exceeded :sender sender :cap eff-cap}
+      (>= (active-htlc-count ledger norm-sender) eff-cap)
+      {:ok? false :error :htlc-active-cap-exceeded :sender norm-sender :cap eff-cap}
 
       (< bal amount)
       {:ok? false :error :htlc-insufficient-balance :balance bal :required amount}
@@ -151,26 +164,28 @@
       :else
       (let [entry {:entity/type :bridge/htlc
                    :htlc-id htlc-id
-                   :sender sender
-                   :receiver receiver
-                   :asset-id asset-id
+                   :sender norm-sender
+                   :receiver norm-receiver
+                   :asset-id norm-asset
                    :amount amount
                    :hashlock norm-hl
                    :timelock-epoch timelock-epoch
                    :pair-role pair-role
                    :status :locked}
             ledger' (-> ledger
-                        (assoc-in [:balances [sender asset-id]] (- bal amount))
+                        (assoc-in [:balances [norm-sender norm-asset]] (- bal amount))
                         (assoc-in [:htlcs htlc-id] entry)
-                        (update :used-hashlocks conj norm-hl))]
+                        (update :used-hashlocks conj norm-hl)
+                        (assoc-in [:used-hashlock-expiries norm-hl] timelock-epoch))]
         {:ok? true :htlc entry :ledger ledger'}))))
 
 (defn claim-htlc
   "Claims a `:locked` HTLC strictly before `:timelock-epoch` (`0 <= current-epoch < timelock-epoch`)
    by presenting the exact 32-byte `:preimage` whose lowercase `SHA-256` equals `:hashlock`.
-   Enforces `<= receipt/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
+   Enforces lowercase hex-normalized caller (`Axiom L3`) and `<= receipt/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
   [ledger {:keys [htlc-id caller preimage current-epoch]}]
-  (let [entry (get-in ledger [:htlcs htlc-id])]
+  (let [entry (get-in ledger [:htlcs htlc-id])
+        norm-caller (normalize-hex caller)]
     (cond
       (nil? entry)
       {:ok? false :error :htlc-not-found :htlc-id htlc-id}
@@ -178,7 +193,7 @@
       (not= :locked (:status entry))
       {:ok? false :error :htlc-already-settled :status (:status entry)}
 
-      (not= caller (:receiver entry))
+      (not= norm-caller (normalize-hex (:receiver entry)))
       {:ok? false :error :htlc-unauthorized-claim}
 
       (or (not (integer? current-epoch)) (< current-epoch 0))
@@ -194,7 +209,7 @@
       {:ok? false :error :htlc-preimage-mismatch}
 
       :else
-      (let [k [(:receiver entry) (:asset-id entry)]
+      (let [k [(normalize-hex (:receiver entry)) (normalize-asset-id (:asset-id entry))]
             cur-bal (long (get-in ledger [:balances k] 0))
             amt (:amount entry)]
         (if-not (safe-add-ok? cur-bal amt)
@@ -226,7 +241,7 @@
        :current-epoch current-epoch :timelock-epoch (:timelock-epoch entry)}
 
       :else
-      (let [k [(:sender entry) (:asset-id entry)]
+      (let [k [(normalize-hex (:sender entry)) (normalize-asset-id (:asset-id entry))]
             cur-bal (long (get-in ledger [:balances k] 0))
             amt (:amount entry)]
         (if-not (safe-add-ok? cur-bal amt)
@@ -239,19 +254,40 @@
 
 (defn prune-settled-htlcs
   "Purely prunes settled (`:claimed` / `:refunded`) HTLC records older than `retain-epochs`
-   while preserving all `:locked` entries and `:used-hashlocks` replay protection (`Axiom L2`, `Lumen L3`)."
-  [ledger {:keys [current-epoch retain-epochs] :or {retain-epochs 0}}]
+   while preserving all `:locked` entries (`Axiom L2`, `Lumen L3`). When `:prune-expired-hashlocks?`
+   is true, also prunes `:used-hashlocks` whose `:timelock-epoch <= (- current-epoch retain-epochs)`
+   and have no active `:locked` HTLC."
+  [ledger {:keys [current-epoch retain-epochs prune-expired-hashlocks?]
+           :or {retain-epochs 0 prune-expired-hashlocks? false}}]
   (if (or (not (integer? current-epoch)) (< current-epoch 0)
           (not (integer? retain-epochs)) (< retain-epochs 0))
     ledger
-    (update ledger :htlcs
-            (fn [htlcs]
-              (into {}
-                    (remove (fn [[_ entry]]
-                              (and (not= :locked (:status entry))
-                                   (integer? (:settled-epoch entry))
-                                   (>= (- current-epoch (:settled-epoch entry)) retain-epochs))))
-                    htlcs)))))
+    (let [pruned-htlcs (into {}
+                             (remove (fn [[_ entry]]
+                                       (and (not= :locked (:status entry))
+                                            (integer? (:settled-epoch entry))
+                                            (>= (- current-epoch (:settled-epoch entry)) retain-epochs))))
+                             (:htlcs ledger))
+          ledger' (assoc ledger :htlcs pruned-htlcs)]
+      (if-not prune-expired-hashlocks?
+        ledger'
+        (let [active-hls (into #{}
+                               (keep (fn [[_ entry]]
+                                       (when (= :locked (:status entry)) (:hashlock entry))))
+                               pruned-htlcs)
+              exp-map (or (:used-hashlock-expiries ledger') {})
+              expired-hls (into #{}
+                                (keep (fn [[hl tl]]
+                                        (when (and (integer? tl)
+                                                   (not (contains? active-hls hl))
+                                                   (>= (- current-epoch tl) retain-epochs))
+                                          hl)))
+                                exp-map)]
+          (if (empty? expired-hls)
+            ledger'
+            (-> ledger'
+                (update :used-hashlocks #(apply disj (or % #{}) expired-hls))
+                (update :used-hashlock-expiries #(apply dissoc (or % {}) expired-hls)))))))))
 
 ;; =============================================================================
 ;; Single-Reducer Generation-Tagged Bridge Lifecycle (`Rule 4`, `Rule 5`)

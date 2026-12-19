@@ -261,7 +261,7 @@
           :maker :principal
           :asset-id :asset-id
           :amount :pos-int}
-    :opt {}}
+    :opt {:authenticated-principal :principal}}
 
    :bridge/escrow-unlock
    {:doc "Unlock unused maker bridge escrow back to maker balance (BIP-051 Wave 2)."
@@ -271,7 +271,7 @@
           :maker :principal
           :asset-id :asset-id
           :amount :pos-int}
-    :opt {}}
+    :opt {:authenticated-principal :principal}}
 
    :bridge/swap
    {:doc "Execute atomic same-ledger cross-asset swap consuming a signed `:bridge/quote` (BIP-051 Wave 2)."
@@ -288,7 +288,8 @@
           :operator :principal
           :subnet-treasury :principal
           :split-policy :map
-          :max-quote-ttl-epochs :pos-int}}
+          :max-quote-ttl-epochs :pos-int
+          :authenticated-principal :principal}}
 
    :bridge/htlc-lock
    {:doc "Lock an epoch-timelocked cross-domain HTLC leg (BIP-051 Wave 2, gated on S-BIP051-R2x)."
@@ -304,7 +305,8 @@
           :timelock-epoch :pos-int
           :current-epoch :nat-int}
     :opt {:pair-role :keyword
-          :max-active-per-principal :pos-int}}
+          :max-active-per-principal :pos-int
+          :authenticated-principal :principal}}
 
    :bridge/htlc-claim
    {:doc "Claim a locked cross-domain HTLC strictly before `:timelock-epoch` with 32-byte preimage."
@@ -315,7 +317,7 @@
           :caller :principal
           :preimage :bytes
           :current-epoch :nat-int}
-    :opt {}}
+    :opt {:authenticated-principal :principal}}
 
    :bridge/htlc-refund
    {:doc "Refund a locked cross-domain HTLC strictly at/after `:timelock-epoch`."
@@ -324,7 +326,7 @@
           :genesis-cid :genesis-cid
           :htlc-id :string
           :current-epoch :nat-int}
-    :opt {}}})
+    :opt {:authenticated-principal :principal}}})
 
 (def legacy-cli-aliases
   "Pure data alias table mapping legacy BIP-005 CLI verbs onto canonical `verb-registry` ops."

@@ -233,104 +233,156 @@
            :req-id (:req-id event)
            :error (:error event)}]])
 
+(defn- norm-principal-hex [p]
+  (when (string? p) (str/lower-case (str/trim p))))
+
+(defn- bridge-principal-authorized?
+  "Enforces authenticated principal binding (`Axiom M1`) whenever `:authenticated-principal`
+   is stamped on the event or `[:durable :bridge/config :require-authenticated-principal?]` is true."
+  [state event expected-principal]
+  (let [cfg (get-in state [:durable :bridge/config])
+        require-auth? (boolean (:require-authenticated-principal? cfg))
+        auth-pk (:authenticated-principal event)]
+    (cond
+      (some? auth-pk) (= (norm-principal-hex auth-pk) (norm-principal-hex expected-principal))
+      require-auth? false
+      :else true)))
+
 (defmethod apply-verb :bridge/escrow-lock
   [state event]
-  (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
-        res (bridge-fx/lock-maker-escrow fx-ledger event)]
-    (if (:ok? res)
-      [(assoc-in state [:durable :bridge/fx] (:ledger res))
-       [{:fx/type :fx/telemetry
-         :op :emit-event
-         :event {:type :bridge/escrow-locked
-                 :maker (:maker event)
-                 :asset-id (:asset-id event)
-                 :amount (:amount event)}}]]
-      [state [{:fx/type :fx/diagnose
-               :code (:error res)
-               :detail (dissoc res :ok? :error)}]])))
+  (if-not (bridge-principal-authorized? state event (:maker event))
+    [state [{:fx/type :fx/diagnose
+             :code :bridge-unauthorized-principal
+             :op :bridge/escrow-lock}]]
+    (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
+          res (bridge-fx/lock-maker-escrow fx-ledger event)]
+      (if (:ok? res)
+        [(assoc-in state [:durable :bridge/fx] (:ledger res))
+         [{:fx/type :fx/telemetry
+           :op :emit-event
+           :event {:type :bridge/escrow-locked
+                   :maker (:maker event)
+                   :asset-id (:asset-id event)
+                   :amount (:amount event)}}]]
+        [state [{:fx/type :fx/diagnose
+                 :code (:error res)
+                 :detail (dissoc res :ok? :error)}]]))))
 
 (defmethod apply-verb :bridge/escrow-unlock
   [state event]
-  (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
-        res (bridge-fx/unlock-maker-escrow fx-ledger event)]
-    (if (:ok? res)
-      [(assoc-in state [:durable :bridge/fx] (:ledger res))
-       [{:fx/type :fx/telemetry
-         :op :emit-event
-         :event {:type :bridge/escrow-unlocked
-                 :maker (:maker event)
-                 :asset-id (:asset-id event)
-                 :amount (:amount event)}}]]
-      [state [{:fx/type :fx/diagnose
-               :code (:error res)
-               :detail (dissoc res :ok? :error)}]])))
+  (if-not (bridge-principal-authorized? state event (:maker event))
+    [state [{:fx/type :fx/diagnose
+             :code :bridge-unauthorized-principal
+             :op :bridge/escrow-unlock}]]
+    (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
+          res (bridge-fx/unlock-maker-escrow fx-ledger event)]
+      (if (:ok? res)
+        [(assoc-in state [:durable :bridge/fx] (:ledger res))
+         [{:fx/type :fx/telemetry
+           :op :emit-event
+           :event {:type :bridge/escrow-unlocked
+                   :maker (:maker event)
+                   :asset-id (:asset-id event)
+                   :amount (:amount event)}}]]
+        [state [{:fx/type :fx/diagnose
+                 :code (:error res)
+                 :detail (dissoc res :ok? :error)}]]))))
 
 (defmethod apply-verb :bridge/swap
   [state event]
-  (let [fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
-        res (bridge-fx/execute-atomic-swap
-             fx-ledger
-             (:quote event)
-             {:taker (:taker event)
-              :in-amt (:in-amt event)
-              :min-out-amt (or (:min-out-amt event) 1)
-              :operator (:operator event)
-              :subnet-treasury (:subnet-treasury event)}
-             {:network-uri (:network-uri event)
-              :subnet-id (:subnet-id event)
-              :current-epoch (:current-epoch event)
-              :generation (or (:generation event) 1)
-              :split-policy (:split-policy event)
-              :max-quote-ttl-epochs (:max-quote-ttl-epochs event)})]
-    (if (:ok? res)
-      [(assoc-in state [:durable :bridge/fx] (:ledger res))
-       [{:fx/type :fx/telemetry
-         :op :emit-event
-         :event {:type :bridge/swapped
-                 :quote-id (:quote-id res)
-                 :in-amt (:in-amt res)
-                 :out-gross (:out-gross res)
-                 :out-net (:out-net res)}}]]
-      [state (if (seq (:effects res))
-               (:effects res)
-               [{:fx/type :fx/diagnose
-                 :code (:error res)
-                 :detail (dissoc res :ok? :error)}])])))
+  (if-not (bridge-principal-authorized? state event (:taker event))
+    [state [{:fx/type :fx/diagnose
+             :code :bridge-unauthorized-principal
+             :op :bridge/swap}]]
+    (let [cfg (get-in state [:durable :bridge/config])
+          fx-ledger (or (get-in state [:durable :bridge/fx]) (bridge-fx/init-fx-ledger))
+          ;; Authoritative state/config fields override event-supplied trust fields (Axiom M1)
+          eff-epoch (if (integer? (:current-epoch cfg)) (:current-epoch cfg) (:current-epoch event))
+          eff-net (or (:network-uri cfg) (:network-uri event))
+          eff-sub (or (:subnet-id cfg) (:subnet-id event))
+          eff-policy (or (:split-policy cfg) (:split-policy event))
+          eff-op (or (:operator cfg) (:operator event))
+          eff-tr (or (:subnet-treasury cfg) (:subnet-treasury event))
+          eff-ttl (if (integer? (:max-quote-ttl-epochs cfg))
+                    (min (long (:max-quote-ttl-epochs cfg)) bridge-fx/default-max-quote-ttl-epochs)
+                    bridge-fx/default-max-quote-ttl-epochs)
+          res (bridge-fx/execute-atomic-swap
+               fx-ledger
+               (:quote event)
+               {:taker (:taker event)
+                :in-amt (:in-amt event)
+                :min-out-amt (or (:min-out-amt event) 1)
+                :operator eff-op
+                :subnet-treasury eff-tr}
+               {:network-uri eff-net
+                :subnet-id eff-sub
+                :current-epoch eff-epoch
+                :generation (or (:generation event) 1)
+                :split-policy eff-policy
+                :max-quote-ttl-epochs eff-ttl})]
+      (if (:ok? res)
+        [(assoc-in state [:durable :bridge/fx] (:ledger res))
+         [{:fx/type :fx/telemetry
+           :op :emit-event
+           :event {:type :bridge/swapped
+                   :quote-id (:quote-id res)
+                   :in-amt (:in-amt res)
+                   :out-gross (:out-gross res)
+                   :out-net (:out-net res)}}]]
+        [state (if (seq (:effects res))
+                 (:effects res)
+                 [{:fx/type :fx/diagnose
+                   :code (:error res)
+                   :detail (dissoc res :ok? :error)}])]))))
 
 (defmethod apply-verb :bridge/htlc-lock
   [state event]
-  (let [htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
-        res (bridge-htlc/lock-htlc htlc-ledger event)]
-    (if (:ok? res)
-      [(assoc-in state [:durable :bridge/htlc] (:ledger res))
-       [{:fx/type :fx/telemetry
-         :op :emit-event
-         :event {:type :bridge/htlc-locked
-                 :htlc-id (:htlc-id event)
-                 :amount (:amount event)}}]]
-      [state [{:fx/type :fx/diagnose
-               :code (:error res)
-               :detail (dissoc res :ok? :error)}]])))
+  (if-not (bridge-principal-authorized? state event (:sender event))
+    [state [{:fx/type :fx/diagnose
+             :code :bridge-unauthorized-principal
+             :op :bridge/htlc-lock}]]
+    (let [cfg (get-in state [:durable :bridge/config])
+          eff-epoch (if (integer? (:current-epoch cfg)) (:current-epoch cfg) (:current-epoch event))
+          htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
+          res (bridge-htlc/lock-htlc htlc-ledger (assoc event :current-epoch eff-epoch))]
+      (if (:ok? res)
+        [(assoc-in state [:durable :bridge/htlc] (:ledger res))
+         [{:fx/type :fx/telemetry
+           :op :emit-event
+           :event {:type :bridge/htlc-locked
+                   :htlc-id (:htlc-id event)
+                   :amount (:amount event)}}]]
+        [state [{:fx/type :fx/diagnose
+                 :code (:error res)
+                 :detail (dissoc res :ok? :error)}]]))))
 
 (defmethod apply-verb :bridge/htlc-claim
   [state event]
-  (let [htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
-        res (bridge-htlc/claim-htlc htlc-ledger event)]
-    (if (:ok? res)
-      [(assoc-in state [:durable :bridge/htlc] (:ledger res))
-       [{:fx/type :fx/telemetry
-         :op :emit-event
-         :event {:type :bridge/htlc-claimed
-                 :htlc-id (:htlc-id res)
-                 :amount (:amount res)}}]]
-      [state [{:fx/type :fx/diagnose
-               :code (:error res)
-               :detail (dissoc res :ok? :error)}]])))
+  (if-not (bridge-principal-authorized? state event (:caller event))
+    [state [{:fx/type :fx/diagnose
+             :code :bridge-unauthorized-principal
+             :op :bridge/htlc-claim}]]
+    (let [cfg (get-in state [:durable :bridge/config])
+          eff-epoch (if (integer? (:current-epoch cfg)) (:current-epoch cfg) (:current-epoch event))
+          htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
+          res (bridge-htlc/claim-htlc htlc-ledger (assoc event :current-epoch eff-epoch))]
+      (if (:ok? res)
+        [(assoc-in state [:durable :bridge/htlc] (:ledger res))
+         [{:fx/type :fx/telemetry
+           :op :emit-event
+           :event {:type :bridge/htlc-claimed
+                   :htlc-id (:htlc-id res)
+                   :amount (:amount res)}}]]
+        [state [{:fx/type :fx/diagnose
+                 :code (:error res)
+                 :detail (dissoc res :ok? :error)}]]))))
 
 (defmethod apply-verb :bridge/htlc-refund
   [state event]
-  (let [htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
-        res (bridge-htlc/refund-htlc htlc-ledger event)]
+  (let [cfg (get-in state [:durable :bridge/config])
+        eff-epoch (if (integer? (:current-epoch cfg)) (:current-epoch cfg) (:current-epoch event))
+        htlc-ledger (or (get-in state [:durable :bridge/htlc]) (bridge-htlc/init-htlc-ledger))
+        res (bridge-htlc/refund-htlc htlc-ledger (assoc event :current-epoch eff-epoch))]
     (if (:ok? res)
       [(assoc-in state [:durable :bridge/htlc] (:ledger res))
        [{:fx/type :fx/telemetry
