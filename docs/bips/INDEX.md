@@ -38,6 +38,7 @@ Complete registry of committed Bitecho Improvement Proposals (**BIP-000** throug
 | **BIP-044** | D88 / `v0.23.34` | `:consented` | [`bip-044-chunked-put-get.edn`](bip-044-chunked-put-get.edn) ([Spec](BIP-044.md) `b31e321303fbe6b48118cd10cc409956d98cd4e7086f1d5f0428e3c4934c5e00`) | `a70bc3654f990046d641c9d5bca579e41aa95af4b05238cf70c5b12e59f037a5` |
 | **BIP-050** | Wave 1a / `v0.23.35` | `:stage-1-consented` | [`bip-050-datalog-telemetry-vcs.edn`](bip-050-datalog-telemetry-vcs.edn) ([Spec](BIP-050.md) `67132c29002a245ca0653c63159364074d17550590331ee8c81fb3d5d8d9a5cf`) | `f6c58887e87b3c7077e7830fdd125b8f2e7f92db31d42ebb9707402e8e1a6146` |
 | **BIP-051** | Wave 1 / `v0.23.36` | `:stage-1-consented` | [`bip-051-bridge-fx-htlc.edn`](bip-051-bridge-fx-htlc.edn) ([Spec](BIP-051.md) `e57987c6053e2abf65b2ef95c54b2d0c3e7b1f90ea55e667eefdc81bc4138013`) | `b1ddcaaab76835e6dc3dc3fe8788d657da65320ac147d0c169f0d77493b21e04` |
+| **BIP-052** | Wave 1 / `v0.23.36` | `:stage-1-consented` | [`bip-052-cap-vcs.edn`](bip-052-cap-vcs.edn) ([Spec](BIP-052.md) `d14eb8d1038ceb80d41dae938fded336e901463ff42ade7eb9c60a9e17bbf215`) | `cf1e9a3a7b9f1a5839da28602f1d2d3f825ec82906e00e32843797301afdfc82` |
 
 ## Active Staged Rollouts
 
