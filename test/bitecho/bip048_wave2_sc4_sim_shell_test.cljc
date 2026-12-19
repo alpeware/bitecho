@@ -513,7 +513,78 @@
               :stream-id "bft-mesh"
               :vote-envelope {:type :streamlet/vote :epoch 701 :block-hash "blk-701-equiv"}}])
            (is (= 1 (count (browser-shell/sent-stream-frames bsh))))
-           (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented]))))))))
+           (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented])))))
+
+       (testing "Patch 9 M1: async/Promise :save! adapter fails closed with :async-adapter-unsupported (zero :persist/saved)"
+         (let [events (atom [])
+               async-adapter {:save! (fn [_ _] (js/Promise.resolve true))
+                              :load (fn [_] nil)}
+               bsh (browser-shell/create-browser-shell {:storage-key "bitecho.test.async"
+                                                        :persist-adapter async-adapter})]
+           (shell/exec-effects!
+            bsh
+            [{:fx/type :fx/persist :gen 1 :seq 1 :durable {:epoch 10 :voted-epochs #{10}}}]
+            (fn [evs] (swap! events into evs)))
+           (is (= 1 (count @events)))
+           (is (= :persist/failed (:op (first @events))))
+           (is (= :async-adapter-unsupported (:error (first @events))))
+           (is (some #(= :browser-shell-async-adapter-rejected (:cause %))
+                     (:telemetry @(:state-atom bsh))))))
+
+       (testing "Patch 9 M2: monotonic 1024-bounded :voted-epochs floor union & per-principal :storage-key"
+         (let [store (atom {})
+               adapter {:save! (fn [k u8] (swap! store assoc k u8))
+                        :load (fn [k] (get @store k))}
+               bsh (browser-shell/create-browser-shell {:principal-id "echp1testprincipal"
+                                                        :persist-adapter adapter
+                                                        :initial-voted-epochs #{100 101 "bad"}})
+               events (atom [])]
+           (is (= "bitecho.sc4.durable.echp1testprincipal" (:storage-key @(:state-atom bsh))))
+           (is (= #{100 101} (:voted-epochs-floor @(:state-atom bsh))))
+           (shell/exec-effects!
+            bsh
+            [{:fx/type :fx/persist :gen 1 :seq 1 :durable {:epoch 102 :voted-epochs #{102}}}]
+            (fn [evs] (swap! events into evs)))
+           (is (= :persist/saved (:op (first @events))))
+           (let [loaded (browser-shell/load-durable-state bsh)]
+             (is (= #{100 101 102} (:voted-epochs loaded))))
+           (let [huge (set (range 1 1200))]
+             (shell/exec-effects!
+              bsh
+              [{:fx/type :fx/persist :gen 1 :seq 2 :durable {:epoch 1199 :voted-epochs huge}}]
+              (fn [_] nil))
+             (let [loaded (browser-shell/load-durable-state bsh)]
+               (is (= 1024 (count (:voted-epochs loaded))))
+               (is (contains? (:voted-epochs loaded) 1199))
+               (is (not (contains? (:voted-epochs loaded) 1)))))))
+
+       (testing "Patch 9 L1/L2: hook exception isolation, unknown :fx/type diagnose, :allow-memory-only?, bounded CAS, and load-durable-state forbidden-key throw"
+         (let [events (atom [])
+               bsh (browser-shell/create-browser-shell
+                    {:allow-memory-only? true
+                     :on-stream-send (fn [_] (throw (js/Error. "stream-hook-boom")))
+                     :on-telemetry (fn [_] (throw (js/Error. "telemetry-hook-boom")))})]
+           (shell/exec-effects!
+            bsh
+            [{:fx/type :fx/stream :stream-id "s1" :payload {:a 1}}
+             {:fx/type :fx/telemetry :level :info :cause :probe}
+             {:fx/type :fx/unknown-kind :foo 1}
+             {:fx/type :fx/persist :gen 1 :seq 1 :durable {:epoch 5 :voted-epochs #{5}}}]
+            (fn [evs] (swap! events into evs)))
+           (is (= 1 (count (browser-shell/sent-stream-frames bsh))))
+           (is (= :persist/saved (:op (first @events))))
+           (let [causes (set (map :cause (:telemetry @(:state-atom bsh))))]
+             (is (contains? causes :on-stream-send-hook-failed))
+             (is (contains? causes :on-telemetry-hook-failed))
+             (is (contains? causes :unknown-fx-type))))
+         (let [bad-bytes (fressian/encode-canonical {:epoch 1 :private-key "secret"})
+               bsh-bad (browser-shell/create-browser-shell
+                        {:storage-key "bitecho.test.secret"
+                         :persist-adapter {:save! (fn [_ _] nil)
+                                           :load (fn [_] bad-bytes)}})]
+           (is (thrown? js/Error (browser-shell/load-durable-state bsh-bad)))
+           (is (some #(= :browser-shell-load-durable-failed (:cause %))
+                     (:telemetry @(:state-atom bsh-bad)))))))))
 
 #?(:clj
    (deftest sc1-wave2-static-atom-purity-ci-gate-test
