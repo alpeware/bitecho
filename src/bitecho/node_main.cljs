@@ -3334,16 +3334,17 @@
                  (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
                  (let [stage (or (:stage rpc-res) :storage-rpc)
                        status (or (:status rpc-res) 402)
+                       eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
                        err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})
                        st' (-> (errors/record-error-diagnostic @state-atom err)
                                (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
-                   (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "rpc-" (name (or (:error rpc-res) :failed)) "-" status)})
+                   (emit-stderr-diagnose! {:reason :backup-publish-failed :detail (str "rpc-" (name (or eff-rpc-err :failed)) "-" status)})
                    (reset! state-atom st')
                    (when state-file (try (save-light-state-async! state-file st') (catch :default _ nil)))
                    (cb {:ok? false
                         :state st'
                         :response (cond-> (errors/canonical-error->wire err)
-                                    (:error rpc-res) (assoc "rpc_error" (name (:error rpc-res))))}))
+                                    eff-rpc-err (assoc "rpc_error" (name eff-rpc-err)))}))
 
                  :else
                  (legacy-backup!))))
@@ -5310,13 +5311,15 @@
                (when cb (cb {:ok? true :endpoints [base-url] :transport (:transport rpc-res)}))
 
                (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
-               (when cb
-                 (cb {:ok? false
-                      :error "artifact-storage-rpc-failed"
-                      :status (or (:status rpc-res) 402)
-                      :detail (name (or (:error rpc-res) :payment-required))
-                      :relay-url base-url
-                      :cid (or (get resp "cid") (:cid resp))}))
+               (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res) :payment-required)]
+                 (when cb
+                   (cb {:ok? false
+                        :error "artifact-storage-rpc-failed"
+                        :status (or (:status rpc-res) 402)
+                        :detail (name eff-rpc-err)
+                        :rpc_error (name eff-rpc-err)
+                        :relay-url base-url
+                        :cid (or (get resp "cid") (:cid resp))})))
 
                :else
                (legacy-upload!))))

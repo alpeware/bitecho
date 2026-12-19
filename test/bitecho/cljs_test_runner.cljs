@@ -108,6 +108,7 @@
             [bitecho.index.datalog-rolodex-test]
             [bitecho.index.datalog-test]
             [bitecho.index.entity-envelope-test]
+            [bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test]
             [bitecho.live-tracker-artifact-fold-test]
             [bitecho.lumen0196-sync-stale-pointer-cache-test]
             [bitecho.marketplace-datalog-bounty-sci-test]
@@ -295,6 +296,7 @@
                'bitecho.browser-bundle-sci-split-test
                'bitecho.http-compression-test
                'bitecho.live-tracker-artifact-fold-test
+               'bitecho.l2b-backup-put-and-jvm-put-storage-rpc-test
                'bitecho.lumen0196-sync-stale-pointer-cache-test
                'bitecho.economy.bootstrap-sunset-test
                'bitecho.ultra-pilot-p1-cli-onboarding-test

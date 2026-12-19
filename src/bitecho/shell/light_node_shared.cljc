@@ -2011,17 +2011,52 @@
     (when-let [base (relay/normalize-relay-base-url http-url)]
       (str base "/relay/v1/send"))))
 
+(defn- extract-http-rpc-error
+  "Pure helper extracting structured `:rpc-error`, `:rpc-res`, and `:detail` from a
+   non-2xx `/relay/v1/send` response `body-map` so callers surface semantic refusals
+   (e.g. HTTP 400 `:unauthorized-pointer-path`) instead of opaque `:http-rpc-non-2xx`."
+  [body-map]
+  (when (map? body-map)
+    (let [res-hex (or (get body-map "rpc_res_hex") (:rpc_res_hex body-map))
+          decoded (when (and (string? res-hex) (not (str/blank? res-hex)))
+                    (try
+                      (when-let [raw-bytes (fressian/hex->bytes res-hex)]
+                        (fressian/decode-wire raw-bytes))
+                      (catch #?(:clj Throwable :cljs :default) _
+                        nil)))
+          valid-res (when (and (map? decoded) (:ok? (rpc/validate-rpc-res decoded)))
+                      decoded)
+          raw-err (or (:error valid-res)
+                      (get body-map "error")
+                      (:error body-map)
+                      (get body-map "rpc_error")
+                      (:rpc_error body-map))
+          norm-err (cond
+                     (keyword? raw-err) raw-err
+                     (and (string? raw-err) (not (str/blank? raw-err))) (keyword (str/trim raw-err))
+                     :else nil)
+          detail (or (get body-map "detail") (:detail body-map))]
+      (cond-> {}
+        (some? norm-err) (assoc :rpc-error norm-err)
+        (some? detail) (assoc :detail detail)
+        (some? valid-res) (assoc :rpc-res valid-res)))))
+
 (defn decode-http-rpc-response
   "Pure cross-platform decoder for `POST /relay/v1/send` JSON responses carrying
    binary Fressian `rpc_res_hex` or JSON `:rpc-res` fields. Fails closed on
-   transport errors, non-2xx HTTP status, corrupt hex/Fressian, or invalid `:rpc-res`."
+   transport errors, non-2xx HTTP status, corrupt hex/Fressian, or invalid `:rpc-res`,
+   preserving structured `:rpc-error`/`:detail`/`:rpc-res` on non-2xx responses."
   [{:keys [status body-map error]}]
   (cond
     error
     {:ok? false :error :http-rpc-transport-error :detail error}
 
     (and (number? status) (not (<= 200 status 299)))
-    {:ok? false :error :http-rpc-non-2xx :status status}
+    (let [{:keys [rpc-error rpc-res detail]} (extract-http-rpc-error body-map)]
+      (cond-> {:ok? false :error :http-rpc-non-2xx :status status}
+        (some? rpc-error) (assoc :rpc-error rpc-error)
+        (some? detail) (assoc :detail detail)
+        (some? rpc-res) (assoc :rpc-res rpc-res)))
 
     (not (map? body-map))
     {:ok? false :error :invalid-http-rpc-json}
@@ -2136,7 +2171,10 @@
                                       :transport transport
                                       :fallback? (boolean fallback?)
                                       :error (or (:error raw-out) :rpc-transport-failed)}
-                               (number? (:status raw-out)) (assoc :status (:status raw-out)))
+                               (number? (:status raw-out)) (assoc :status (:status raw-out))
+                               (some? (:rpc-error raw-out)) (assoc :rpc-error (:rpc-error raw-out))
+                               (some? (:rpc-res raw-out)) (assoc :rpc-res (:rpc-res raw-out))
+                               (some? (:detail raw-out)) (assoc :detail (:detail raw-out)))
 
                              (not (:ok? (rpc/validate-rpc-res rpc-res)))
                              {:ok? false
@@ -2292,26 +2330,45 @@
        (not (contains? #{:http :wire} (:transport net-receipt)))))
 
 (defn storage-rpc-payment-or-enforce-error?
-  "Returns true when a Storage-RPC failure map represents HTTP 402 or a canonical
-   payment / Spend-DAC / enforcement refusal that callers must fail closed on
-   rather than masking behind a legacy HTTP 402 upload fallback."
+  "Returns true when a Storage-RPC failure map represents HTTP 402, a decoded
+   Storage-RPC `:rpc-res` 4xx refusal (400/402/403/409/413/422), or a canonical
+   payment / Spend-DAC / enforcement / storage-pointer semantic refusal (e.g.
+   `:unauthorized-pointer-path`, `:pointer-seq-stale`) that callers must fail closed
+   on rather than masking behind a legacy HTTP 402 upload fallback."
   [rpc-res]
   (let [status (:status rpc-res)
-        err (:error rpc-res)]
+        err (:error rpc-res)
+        rpc-err (:rpc-error rpc-res)
+        has-decoded-rpc-res? (map? (:rpc-res rpc-res))
+        storage-semantic-errors #{:payment-required
+                                  :storage-rpc-enforcement-required
+                                  :spend-dac-denied
+                                  :voucher-required
+                                  :voucher-missing
+                                  :voucher-expired
+                                  :voucher-exhausted
+                                  :voucher-replay
+                                  :voucher-invalid
+                                  :unauthorized-pointer-path
+                                  :unauthorized-namespace
+                                  :pointer-seq-stale
+                                  :pointer-authority-mismatch
+                                  :invalid-pointer-signature
+                                  :invalid-pointer-put
+                                  :pointer-put-rejected
+                                  :invalid-cid
+                                  :cid-mismatch
+                                  :blob-too-large
+                                  :payload-too-large
+                                  :forbidden}
+        direct-refusal-errors (conj storage-semantic-errors :insufficient-burn)]
     (and (map? rpc-res)
          (false? (:ok? rpc-res))
          (or (= 402 status)
-             (contains? #{:payment-required
-                          :storage-rpc-enforcement-required
-                          :insufficient-burn
-                          :spend-dac-denied
-                          :voucher-required
-                          :voucher-missing
-                          :voucher-expired
-                          :voucher-exhausted
-                          :voucher-replay
-                          :voucher-invalid}
-                        err)))))
+             (and has-decoded-rpc-res?
+                  (contains? #{400 402 403 409 413 422} status))
+             (contains? direct-refusal-errors err)
+             (contains? storage-semantic-errors rpc-err)))))
 
 (defn storage-rpc-put-artifact!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Orchestrates signed `:blob-put-chunk` (for

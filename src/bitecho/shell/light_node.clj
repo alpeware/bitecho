@@ -1580,17 +1580,18 @@
           (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
           (let [stage (or (:stage rpc-res) :storage-rpc)
                 status (or (:status rpc-res) 402)
+                eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res))
                 diag {:effect :diagnose
                       :reason :backup-publish-failed
                       :stage stage
                       :status status
-                      :error (:error rpc-res)}
+                      :error eff-rpc-err}
                 err (errors/canonical-error :storage-publish-failed {:stage (name stage) :status status})
                 st' (-> (errors/record-error-diagnostic state err)
                         (update-in [:diagnostics :backup-publish-failed] (fnil inc 0)))]
             {:ok? false
              :error :storage-publish-failed
-             :rpc-error (:error rpc-res)
+             :rpc-error eff-rpc-err
              :stage stage
              :status status
              :state st'
@@ -3569,7 +3570,7 @@
              :error "artifact-storage-rpc-failed"
              :detail {:endpoint base-url
                       :stage (:stage rpc-try)
-                      :rpc_error (when (:error rpc-try) (name (:error rpc-try)))}}
+                      :rpc_error (when-let [re (or (:rpc-error rpc-try) (:error rpc-try))] (name re))}}
 
             :else
             (let [parse-json-safe (fn [s]
