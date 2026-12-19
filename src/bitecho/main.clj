@@ -617,6 +617,18 @@
       (finally
         (infra/stop-subnet-runtime! runtime)))))
 
+(defn light-node-result->exit-code
+  "Pure exit-code mapper for JVM `light-node` CLI invocations (`BIP-048` Wave 2 Patch 7 / Axiom M1).
+   Returns `1` for fail-closed `unknown-cli-flag` rejections across all modes (`serve`, `mcp`,
+   `wait-event`, `daemon`, `ctl`, `one-shot`) and for `wait-event` `{:ok? false}`, else `0`."
+  [rest-args res]
+  (if (and (map? res)
+           (or (= "unknown-cli-flag" (get res "error"))
+               (and (= "wait-event" (first rest-args))
+                    (false? (:ok? res)))))
+    1
+    0))
+
 (defn -main
   "Main CLI entrypoint."
   [& args]
@@ -677,11 +689,10 @@
       (cmd-fund-agent rest-args)
 
       "light-node"
-      (let [res (light-node/run-light-node-cli! rest-args)]
-        (when (and (= "wait-event" (first rest-args))
-                   (map? res)
-                   (false? (:ok? res)))
-          (System/exit 1)))
+      (let [res (light-node/run-light-node-cli! rest-args)
+            code (light-node-result->exit-code rest-args res)]
+        (when (pos? code)
+          (System/exit code)))
 
       "sign-directory-pop"
       (cmd-sign-directory-pop rest-args)

@@ -9,7 +9,9 @@
   (:require [bitecho.kernel :as kernel]
             [bitecho.light-node.args :as ln-args]
             [bitecho.light-node.cli :as cli]
+            #?(:clj [bitecho.main :as main])
             [bitecho.schema :as schema]
+            #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
             #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
@@ -435,3 +437,27 @@
        (do
          (is (str/includes? (slurp "src/bitecho/shell/light_node.clj") ":invalid-cli-flags"))
          (is (str/includes? (slurp "src/bitecho/node_main.cljs") ":invalid-cli-flags"))))))
+
+(deftest w2-p7-jvm-exit1-and-bool-sentinel-test
+  (testing "W2 Patch 7 (Axiom M1 + Lumen L1): args/has-bool-flag? honors '--' sentinel and --flag=true/false, empty --state-dir= falls back to default, and JVM main exits 1 on unknown-cli-flag"
+    (is (true? (ln-args/has-bool-flag? ["serve" "--require-pqc"] "--require-pqc")))
+    (is (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=true"] "--require-pqc")))
+    (is (false? (ln-args/has-bool-flag? ["serve" "--require-pqc=false"] "--require-pqc")))
+    (is (false? (ln-args/has-bool-flag? ["serve" "--" "--require-pqc"] "--require-pqc")))
+    (let [p-sent (ln-args/parse-light-node-args
+                  ["serve" "--" "--require-pqc"]
+                  {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})
+          p-empty (ln-args/parse-light-node-args
+                   ["status" "--state-dir="]
+                   {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})]
+      (is (not (:require-pqc? p-sent)))
+      (is (= "/tmp/def" (:state-dir p-empty))))
+    #?(:clj
+       (let [bad-res (with-out-str (jvm-ln/run-light-node-cli! ["serve" "--require-pqcc"]))
+             res-map (let [r (atom nil)]
+                       (with-out-str (reset! r (jvm-ln/run-light-node-cli! ["serve" "--require-pqcc"])))
+                       @r)]
+         (is (str/includes? bad-res "unknown-cli-flag"))
+         (is (= 1 (main/light-node-result->exit-code ["serve" "--require-pqcc"] res-map)))
+         (is (= 1 (main/light-node-result->exit-code ["wait-event"] {:ok? false})))
+         (is (= 0 (main/light-node-result->exit-code ["status"] {"ok" true})))))))

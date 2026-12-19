@@ -41,6 +41,22 @@
             (and (string? t) (str/starts-with? t eq-prefix)) (subs t (count eq-prefix))
             :else (recur (inc i))))))))
 
+(defn has-bool-flag?
+  "Returns true iff boolean `flag` appears in `args` before the `--` end-of-options sentinel
+   (either as `flag` or `flag=<val>` where `<val>` is not `false`)."
+  [args flag]
+  (let [eq-prefix (str flag "=")]
+    (loop [toks args]
+      (if (empty? toks)
+        false
+        (let [t (first toks)]
+          (cond
+            (= t "--") false
+            (= t flag) true
+            (and (string? t) (str/starts-with? t eq-prefix))
+            (not= "false" (str/lower-case (str/trim (subs t (count eq-prefix)))))
+            :else (recur (rest toks))))))))
+
 (defn extract-long-flag
   "Extracts a long integer flag value from `args`, returning `default-val` if absent/invalid."
   [args flag default-val]
@@ -185,7 +201,9 @@
         first-non-flag (if top-sub
                          (:subverb top-sub)
                          first-tok)
-        help? (boolean (or (some #{"--help" "-h"} clean-args) (= first-non-flag "help")))
+        help? (boolean (or (has-bool-flag? clean-args "--help")
+                           (has-bool-flag? clean-args "-h")
+                           (= first-non-flag "help")))
         help-verb (when help?
                     (if (= first-non-flag "help")
                       (let [after-help (rest (drop-while #(not= % "help") clean-args))
@@ -199,16 +217,16 @@
                                  (not (str/starts-with? first-non-flag "-"))
                                  (not= first-non-flag "help"))
                         first-non-flag)))
-        mcp? (boolean (or (some #{"--mcp"} clean-args) (= first-non-flag "mcp")))
+        mcp? (boolean (or (has-bool-flag? clean-args "--mcp") (= first-non-flag "mcp")))
         verb (cond help? "help" mcp? "mcp" :else (or first-non-flag default-verb))
-        no-poll? (boolean (some #{"--no-poll"} clean-args))
+        no-poll? (has-bool-flag? clean-args "--no-poll")
         ctl? (= verb "ctl")
         serve? (= verb "serve")
         wait-event? (= verb "wait-event")
-        keep-alive-eof? (boolean (some #{"--keep-alive-eof"} clean-args))
-        foreground? (boolean (some #{"--foreground"} clean-args))
-        no-stdio? (boolean (some #{"--no-stdio"} clean-args))
-        serve-daemon? (and serve? (boolean (some #{"--daemon"} clean-args)))
+        keep-alive-eof? (has-bool-flag? clean-args "--keep-alive-eof")
+        foreground? (has-bool-flag? clean-args "--foreground")
+        no-stdio? (has-bool-flag? clean-args "--no-stdio")
+        serve-daemon? (and serve? (has-bool-flag? clean-args "--daemon"))
         ctl-sub (when ctl?
                   (cli/extract-subverb-and-args (if top-sub
                                                   (:subargs top-sub)
@@ -223,21 +241,21 @@
                               (vec (rest clean-args))))
         ctl-ensure? (and ctl? (= (:subverb ctl-sub) "ensure"))
         default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"
-        state-dir (or (extract-flag-value clean-args "--state-dir" nil) default-state-dir)
-        bootstrap-path (or (extract-flag-value clean-args "--bootstrap" nil) default-bootstrap)
-        autonomous? (boolean (some #{"--autonomous"} clean-args))
-        no-auto-sync? (boolean (some #{"--no-auto-sync"} clean-args))
-        explicit-auto-sync? (boolean (some #{"--auto-sync"} clean-args))
+        state-dir (or (not-empty (extract-flag-value clean-args "--state-dir" nil)) default-state-dir)
+        bootstrap-path (or (not-empty (extract-flag-value clean-args "--bootstrap" nil)) default-bootstrap)
+        autonomous? (has-bool-flag? clean-args "--autonomous")
+        no-auto-sync? (has-bool-flag? clean-args "--no-auto-sync")
+        explicit-auto-sync? (has-bool-flag? clean-args "--auto-sync")
         auto-sync? (and (not no-auto-sync?) (or explicit-auto-sync? serve?))
-        relay-only? (boolean (some #{"--relay-only"} clean-args))
-        sync? (boolean (some #{"--sync"} clean-args))
+        relay-only? (has-bool-flag? clean-args "--relay-only")
+        sync? (has-bool-flag? clean-args "--sync")
         connect? (cond
-                   (some #{"--no-connect"} clean-args) false
-                   (some #{"--connect"} clean-args) true
+                   (has-bool-flag? clean-args "--no-connect") false
+                   (has-bool-flag? clean-args "--connect") true
                    :else nil)
         sync-interval-ms (extract-long-flag clean-args "--sync-interval-ms" (when auto-sync? 15000))
-        no-auto-reg? (boolean (some #{"--no-auto-register-home-set"} clean-args))
-        explicit-auto-reg? (boolean (some #{"--auto-register-home-set"} clean-args))
+        no-auto-reg? (has-bool-flag? clean-args "--no-auto-register-home-set")
+        explicit-auto-reg? (has-bool-flag? clean-args "--auto-register-home-set")
         auto-register-home-set? (and (not no-auto-reg?) (or explicit-auto-reg? (and serve? autonomous?)))
         home-set-price (extract-long-flag clean-args "--price" (when auto-register-home-set? 10))
         control-port (extract-long-flag clean-args "--control-port" (if serve? 5020 nil))
@@ -267,11 +285,11 @@
         pin-version (extract-flag-value clean-args "--pin-version" nil)
         auto-update-pointer (extract-flag-value clean-args "--auto-update-pointer" nil)
         auto-update-interval-ms (extract-long-flag clean-args "--auto-update-interval-ms" nil)
-        auto-update-force-http? (boolean (some #{"--auto-update-force-http"} clean-args))
+        auto-update-force-http? (has-bool-flag? clean-args "--auto-update-force-http")
         deploy-crl-url (extract-flag-value clean-args "--deploy-crl-url" nil)
         revoked-deploy-auths (parse-csv-pubkey-set-flag clean-args "--revoked-deploy-authorities")
         min-config-seq-floor (extract-long-flag clean-args "--min-config-seq-floor" nil)
-        enforce-deploy-quorum? (boolean (some #{"--enforce-deploy-quorum"} clean-args))
+        enforce-deploy-quorum? (has-bool-flag? clean-args "--enforce-deploy-quorum")
         raw-deploy-channel (extract-flag-value clean-args "--deploy-channel" nil)
         deploy-channel (when (and (string? raw-deploy-channel) (not (str/blank? raw-deploy-channel)))
                          (let [k (keyword (str/lower-case (str/trim raw-deploy-channel)))]
@@ -301,11 +319,11 @@
         keystore-passphrase-file (or (extract-flag-value clean-args "--keystore-passphrase-file" nil)
                                      (extract-flag-value clean-args "--passphrase-file" nil))
         backup-slot (extract-flag-value clean-args "--slot" nil)
-        reset-network-state? (boolean (some #(= % "--reset-network-state") clean-args))
+        reset-network-state? (has-bool-flag? clean-args "--reset-network-state")
         principal-id (extract-flag-value clean-args "--principal-id" nil)
         sig-alg (extract-flag-value clean-args "--sig-alg" nil)
-        require-pqc-identity? (boolean (some #{"--require-pqc-identity"} clean-args))
-        require-pqc? (boolean (some #{"--require-pqc"} clean-args))
+        require-pqc-identity? (has-bool-flag? clean-args "--require-pqc-identity")
+        require-pqc? (has-bool-flag? clean-args "--require-pqc")
         trusted-dac-anchors-spec (flags/parse-trusted-dac-anchors-arg clean-args)
         trusted-dac-anchors (when (= :set (:action trusted-dac-anchors-spec))
                               (set (map #(or (light-core/normalize-pubkey-hex %) %)
@@ -314,7 +332,7 @@
         turn-username (extract-flag-value clean-args "--turn-username" nil)
         turn-password (extract-flag-value clean-args "--turn-password" nil)
         turn-realm (extract-flag-value clean-args "--turn-realm" nil)
-        turn-force-relay? (boolean (some #{"--turn-force-relay"} clean-args))
+        turn-force-relay? (has-bool-flag? clean-args "--turn-force-relay")
         turn-config (when (or turn-server turn-username turn-password turn-realm turn-force-relay?)
                       (let [[h p] (when turn-server (str/split turn-server #":" 2))]
                         {:server-host (or h "127.0.0.1")
