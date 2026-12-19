@@ -294,7 +294,7 @@
            :excess excess
            :valid-flags valid-flags})))))
 
-(def ^:private value-taking-cli-flags
+(def value-taking-cli-flags
   "Flags whose immediately following token is a string/numeric/payload value rather than another CLI flag."
   #{"--message" "--text" "--data" "--data-hex" "--payload-hex" "--reason" "--query"
     "--path" "--file" "--out" "--out-file" "--in" "--in-file" "--cid" "--state-dir"

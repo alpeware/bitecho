@@ -618,14 +618,15 @@
         (infra/stop-subnet-runtime! runtime)))))
 
 (defn light-node-result->exit-code
-  "Pure exit-code mapper for JVM `light-node` CLI invocations (`BIP-048` Wave 2 Patch 7 / Axiom M1).
-   Returns `1` for fail-closed `unknown-cli-flag` rejections across all modes (`serve`, `mcp`,
-   `wait-event`, `daemon`, `ctl`, `one-shot`) and for `wait-event` `{:ok? false}`, else `0`."
-  [rest-args res]
+  "Pure exit-code mapper for JVM `light-node` CLI invocations (`BIP-048` Wave 2 Patch 7 + Patch 10).
+   Returns `1` for any fail-closed CLI error map (`{\"ok\" false}`, `{:ok? false}`,
+   `unknown-cli-flag`, or `invalid-bool-flag-value`) across all modes, else `0`."
+  [_rest-args res]
   (if (and (map? res)
-           (or (= "unknown-cli-flag" (get res "error"))
-               (and (= "wait-event" (first rest-args))
-                    (false? (:ok? res)))))
+           (or (false? (get res "ok"))
+               (false? (:ok? res))
+               (= "unknown-cli-flag" (get res "error"))
+               (= "invalid-bool-flag-value" (get res "error"))))
     1
     0))
 

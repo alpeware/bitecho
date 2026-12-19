@@ -506,23 +506,33 @@
                  (get tokens (flag->str-k flag))
                  (get tokens (flag->snake-k flag))
                  (get tokens flag)))
-    (let [eq-prefix (str flag "=")]
-      (loop [toks tokens]
-        (if (empty? toks)
-          false
-          (let [t (first toks)]
+    (let [v (vec tokens)
+          n (count v)
+          eq-prefix (str flag "=")
+          valued? (contains? schema/value-taking-cli-flags flag)]
+      (loop [i 0
+             acc false]
+        (if (>= i n)
+          acc
+          (let [t (nth v i)]
             (cond
               (= t "--")
-              false
+              acc
 
               (= t flag)
-              true
+              (recur (inc i) true)
 
               (and (string? t) (str/starts-with? t eq-prefix))
-              (not= "false" (str/lower-case (str/trim (subs t (count eq-prefix)))))
+              (if valued?
+                (recur (inc i) true)
+                (let [s (str/lower-case (str/trim (subs t (count eq-prefix))))]
+                  (recur (inc i) (= s "true"))))
+
+              (and (string? t) (contains? schema/value-taking-cli-flags t))
+              (recur (+ i 2) acc)
 
               :else
-              (recur (rest toks)))))))))
+              (recur (inc i) acc))))))))
 
 (defn- parse-tokens-into-opts-and-args
   [tokens]

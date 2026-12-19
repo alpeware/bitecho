@@ -41,21 +41,103 @@
             (and (string? t) (str/starts-with? t eq-prefix)) (subs t (count eq-prefix))
             :else (recur (inc i))))))))
 
+(def bool-cli-flags
+  "Canonical set of boolean flags recognized by `parse-light-node-args` (`BIP-048` Wave 2 Patch 10)."
+  #{"--help" "-h" "--mcp" "--no-poll" "--keep-alive-eof" "--foreground" "--no-stdio"
+    "--daemon" "--autonomous" "--no-auto-sync" "--auto-sync" "--relay-only" "--sync"
+    "--no-connect" "--connect" "--no-auto-register-home-set" "--auto-register-home-set"
+    "--auto-update-force-http" "--enforce-deploy-quorum" "--reset-network-state"
+    "--require-pqc-identity" "--require-pqc" "--turn-force-relay"})
+
+(defn parse-bool-flag-value
+  "Pure strict parser for `--bool-flag=<val>` (`BIP-048` Wave 2 Patch 10 / Axiom+Prism M1).
+   Accepts ONLY case/whitespace-insensitive `true` or `false`; returns `:invalid` for any
+   other value (including empty string, `0`, `1`, `no`, `off`, or typos)."
+  [raw-val]
+  (let [s (str/lower-case (str/trim (str (or raw-val ""))))]
+    (cond
+      (= s "true") true
+      (= s "false") false
+      :else :invalid)))
+
+(defn validate-bool-flag-values
+  "Pure strict validator for `--bool=<val>` tokens before the `--` sentinel (`BIP-048` Wave 2 Patch 10).
+   Skips value arguments of `schema/value-taking-cli-flags` (e.g. `--message \"--autonomous=foo\"`).
+   Returns `{:ok? true :verb norm-verb}` or fail-closed `{:ok? false :error :invalid-bool-flag-value ...}`."
+  [verb tokens]
+  (let [norm-verb (if (and (string? verb) (not (str/blank? verb)))
+                    (str/lower-case (str/trim verb))
+                    "")
+        toks (vec (map str (or tokens [])))
+        n (count toks)
+        invalid (loop [i 0
+                       acc []]
+                  (if (>= i n)
+                    acc
+                    (let [t (nth toks i)]
+                      (cond
+                        (= t "--")
+                        acc
+
+                        (and (str/includes? t "=")
+                             (or (str/starts-with? t "--")
+                                 (schema/single-dash-flag-token? t)))
+                        (let [idx (str/index-of t "=")
+                              flag-name (subs t 0 idx)
+                              raw-val (subs t (inc idx))]
+                          (if (and (contains? bool-cli-flags flag-name)
+                                   (= :invalid (parse-bool-flag-value raw-val)))
+                            (recur (inc i) (conj acc t))
+                            (recur (inc i) acc)))
+
+                        (contains? schema/value-taking-cli-flags t)
+                        (recur (+ i 2) acc)
+
+                        :else
+                        (recur (inc i) acc)))))
+        invalid-distinct (vec (distinct invalid))]
+    (if (empty? invalid-distinct)
+      {:ok? true :verb norm-verb}
+      {:ok? false
+       :error :invalid-bool-flag-value
+       :verb norm-verb
+       :invalid-flags invalid-distinct
+       :hint (str "Invalid boolean flag value(s) for '" norm-verb "': "
+                  (str/join ", " invalid-distinct)
+                  ". Boolean flags accept only '=true' or '=false'.")
+       :diagnose {:effect :diagnose
+                  :reason :invalid-bool-flag-value
+                  :verb norm-verb
+                  :invalid-flags invalid-distinct}})))
+
 (defn has-bool-flag?
-  "Returns true iff boolean `flag` appears in `args` before the `--` end-of-options sentinel
-   (either as `flag` or `flag=<val>` where `<val>` is not `false`)."
+  "Returns true iff boolean `flag` resolves to true in `args` before the `--` end-of-options
+   sentinel (`BIP-048` Wave 2 Patch 10). Uses last-wins precedence on duplicates, skips value
+   arguments of `schema/value-taking-cli-flags`, and treats only literal `flag` or `flag=true`
+   as true (invalid `flag=<val>` never parses true)."
   [args flag]
-  (let [eq-prefix (str flag "=")]
-    (loop [toks args]
-      (if (empty? toks)
-        false
-        (let [t (first toks)]
+  (let [v (vec args)
+        n (count v)
+        eq-prefix (str flag "=")]
+    (loop [i 0
+           acc false]
+      (if (>= i n)
+        acc
+        (let [t (nth v i)]
           (cond
-            (= t "--") false
-            (= t flag) true
+            (= t "--") acc
+            (= t flag) (recur (inc i) true)
             (and (string? t) (str/starts-with? t eq-prefix))
-            (not= "false" (str/lower-case (str/trim (subs t (count eq-prefix)))))
-            :else (recur (rest toks))))))))
+            (let [parsed (parse-bool-flag-value (subs t (count eq-prefix)))]
+              (recur (inc i) (if (boolean? parsed) parsed false)))
+            (and (string? t) (contains? schema/value-taking-cli-flags t))
+            (recur (+ i 2) acc)
+            :else (recur (inc i) acc)))))))
+
+(defn- extract-non-empty-flag
+  "Like `extract-flag-value`, but treats empty `--flag=` as absent and falls back to `default-val`."
+  [args flag default-val]
+  (or (not-empty (extract-flag-value args flag nil)) default-val))
 
 (defn extract-long-flag
   "Extracts a long integer flag value from `args`, returning `default-val` if absent/invalid."
@@ -241,8 +323,8 @@
                               (vec (rest clean-args))))
         ctl-ensure? (and ctl? (= (:subverb ctl-sub) "ensure"))
         default-bootstrap "https://bitecho.org/devnet/bootstrap.txt"
-        state-dir (or (not-empty (extract-flag-value clean-args "--state-dir" nil)) default-state-dir)
-        bootstrap-path (or (not-empty (extract-flag-value clean-args "--bootstrap" nil)) default-bootstrap)
+        state-dir (extract-non-empty-flag clean-args "--state-dir" default-state-dir)
+        bootstrap-path (extract-non-empty-flag clean-args "--bootstrap" default-bootstrap)
         autonomous? (has-bool-flag? clean-args "--autonomous")
         no-auto-sync? (has-bool-flag? clean-args "--no-auto-sync")
         explicit-auto-sync? (has-bool-flag? clean-args "--auto-sync")
@@ -260,18 +342,18 @@
         home-set-price (extract-long-flag clean-args "--price" (when auto-register-home-set? 10))
         control-port (extract-long-flag clean-args "--control-port" (if serve? 5020 nil))
         mcp-port (extract-long-flag clean-args "--mcp-port" nil)
-        mcp-host (extract-flag-value clean-args "--mcp-host" nil)
+        mcp-host (extract-non-empty-flag clean-args "--mcp-host" nil)
         raw-skew (extract-long-flag clean-args "--max-epoch-skew" nil)
         max-epoch-skew (when raw-skew (max 1 (long raw-skew)))
-        cmd-file (extract-flag-value clean-args "--cmd-file" nil)
-        events-out (extract-flag-value clean-args "--events-out" nil)
-        wait-session-id (or (extract-flag-value clean-args "--session-id" nil)
-                            (extract-flag-value clean-args "--session" nil))
+        cmd-file (extract-non-empty-flag clean-args "--cmd-file" nil)
+        events-out (extract-non-empty-flag clean-args "--events-out" nil)
+        wait-session-id (or (extract-non-empty-flag clean-args "--session-id" nil)
+                            (extract-non-empty-flag clean-args "--session" nil))
         min-seq (extract-long-flag clean-args "--min-seq" nil)
         min-broadcast-seq (extract-long-flag clean-args "--min-broadcast-seq" nil)
         min-balance (extract-long-flag clean-args "--min-balance" nil)
         after-ts (extract-long-flag clean-args "--after-ts" nil)
-        transport-str (extract-flag-value clean-args "--transport" "udp")
+        transport-str (extract-non-empty-flag clean-args "--transport" "udp")
         transport (case (str/lower-case transport-str)
                     "tcp" :tcp
                     "connect" :connect
@@ -279,14 +361,14 @@
         timeout-ms (extract-long-flag clean-args "--timeout-ms" nil)
         ingress-tcp-port (extract-long-flag clean-args "--ingress-tcp-port" nil)
         p2p-udp-port (extract-long-flag clean-args "--p2p-udp-port" nil)
-        stun-servers (extract-flag-value clean-args "--stun-servers" nil)
+        stun-servers (extract-non-empty-flag clean-args "--stun-servers" nil)
         proxy-cli (extract-flag-value clean-args "--proxy" nil)
         proxy-url (resolve-proxy-url proxy-cli getenv)
-        pin-version (extract-flag-value clean-args "--pin-version" nil)
-        auto-update-pointer (extract-flag-value clean-args "--auto-update-pointer" nil)
+        pin-version (extract-non-empty-flag clean-args "--pin-version" nil)
+        auto-update-pointer (extract-non-empty-flag clean-args "--auto-update-pointer" nil)
         auto-update-interval-ms (extract-long-flag clean-args "--auto-update-interval-ms" nil)
         auto-update-force-http? (has-bool-flag? clean-args "--auto-update-force-http")
-        deploy-crl-url (extract-flag-value clean-args "--deploy-crl-url" nil)
+        deploy-crl-url (extract-non-empty-flag clean-args "--deploy-crl-url" nil)
         revoked-deploy-auths (parse-csv-pubkey-set-flag clean-args "--revoked-deploy-authorities")
         min-config-seq-floor (extract-long-flag clean-args "--min-config-seq-floor" nil)
         enforce-deploy-quorum? (has-bool-flag? clean-args "--enforce-deploy-quorum")
@@ -296,7 +378,7 @@
                            (when (contains? #{:canary :active :root} k) k)))
         deploy-grace-until-epoch (extract-long-flag clean-args "--deploy-grace-until-epoch" nil)
         max-config-seq-floor-jump (extract-long-flag clean-args "--max-config-seq-floor-jump" nil)
-        cold-root-recovery-cid (extract-flag-value clean-args "--cold-root-recovery-cid" nil)
+        cold-root-recovery-cid (extract-non-empty-flag clean-args "--cold-root-recovery-cid" nil)
         max-cache-bytes (extract-long-flag clean-args "--max-cache-bytes" nil)
         min-free-disk-bytes (extract-long-flag clean-args "--min-free-disk-bytes" nil)
         min-free-disk-pct (extract-long-flag clean-args "--min-free-disk-pct" nil)
@@ -310,28 +392,28 @@
         relay-urls-raw (cli/extract-relay-urls clean-args)
         relay-urls (when (seq relay-urls-raw)
                      (vec (keep relay/normalize-valid-relay-url relay-urls-raw)))
-        relay-cli (or (extract-flag-value clean-args "--relay-url" nil)
+        relay-cli (or (extract-non-empty-flag clean-args "--relay-url" nil)
                       (first relay-urls))
         relay-url (resolve-relay-url relay-cli getenv)
-        subnet-id (extract-flag-value clean-args "--subnet-id" nil)
+        subnet-id (extract-non-empty-flag clean-args "--subnet-id" nil)
         subscribe-subnets (or (extract-flag-value clean-args "--subscribe-subnets" nil)
                               (extract-flag-value clean-args "--subnets" nil))
-        keystore-passphrase-file (or (extract-flag-value clean-args "--keystore-passphrase-file" nil)
-                                     (extract-flag-value clean-args "--passphrase-file" nil))
-        backup-slot (extract-flag-value clean-args "--slot" nil)
+        keystore-passphrase-file (or (extract-non-empty-flag clean-args "--keystore-passphrase-file" nil)
+                                     (extract-non-empty-flag clean-args "--passphrase-file" nil))
+        backup-slot (extract-non-empty-flag clean-args "--slot" nil)
         reset-network-state? (has-bool-flag? clean-args "--reset-network-state")
-        principal-id (extract-flag-value clean-args "--principal-id" nil)
-        sig-alg (extract-flag-value clean-args "--sig-alg" nil)
+        principal-id (extract-non-empty-flag clean-args "--principal-id" nil)
+        sig-alg (extract-non-empty-flag clean-args "--sig-alg" nil)
         require-pqc-identity? (has-bool-flag? clean-args "--require-pqc-identity")
         require-pqc? (has-bool-flag? clean-args "--require-pqc")
         trusted-dac-anchors-spec (flags/parse-trusted-dac-anchors-arg clean-args)
         trusted-dac-anchors (when (= :set (:action trusted-dac-anchors-spec))
                               (set (map #(or (light-core/normalize-pubkey-hex %) %)
                                         (:anchors trusted-dac-anchors-spec))))
-        turn-server (extract-flag-value clean-args "--turn-server" nil)
-        turn-username (extract-flag-value clean-args "--turn-username" nil)
-        turn-password (extract-flag-value clean-args "--turn-password" nil)
-        turn-realm (extract-flag-value clean-args "--turn-realm" nil)
+        turn-server (extract-non-empty-flag clean-args "--turn-server" nil)
+        turn-username (extract-non-empty-flag clean-args "--turn-username" nil)
+        turn-password (extract-non-empty-flag clean-args "--turn-password" nil)
+        turn-realm (extract-non-empty-flag clean-args "--turn-realm" nil)
         turn-force-relay? (has-bool-flag? clean-args "--turn-force-relay")
         turn-config (when (or turn-server turn-username turn-password turn-realm turn-force-relay?)
                       (let [[h p] (when turn-server (str/split turn-server #":" 2))]
@@ -351,7 +433,11 @@
                     :else :one-shot)
         mode-flag-check (when (contains? #{:serve :mcp :wait-event :daemon} base-mode)
                           (cli/validate-ctl-flags (or verb (name base-mode)) clean-args))
-        invalid-flags? (and (map? mode-flag-check) (false? (:ok? mode-flag-check)))
+        unknown-flags? (and (map? mode-flag-check) (false? (:ok? mode-flag-check)))
+        bool-flag-check (when (and (not help?) (not unknown-flags?))
+                          (validate-bool-flag-values (or verb (name base-mode)) clean-args))
+        invalid-bools? (and (map? bool-flag-check) (false? (:ok? bool-flag-check)))
+        invalid-flags? (or unknown-flags? invalid-bools?)
         eff-mode (if invalid-flags? :invalid-cli-flags base-mode)]
     (cond-> {:mode eff-mode
              :verb verb
@@ -373,12 +459,17 @@
                         (cond-> m
                           (and subnet-id (nil? (get m "subnet_id"))) (assoc "subnet_id" subnet-id)))}
       help-verb (assoc :help-verb help-verb)
-      invalid-flags? (assoc :cli-flag-error {"ok" false
+      unknown-flags? (assoc :cli-flag-error {"ok" false
                                              "error" "unknown-cli-flag"
                                              "verb" (:verb mode-flag-check)
                                              "unknown_flags" (:unknown-flags mode-flag-check)
                                              "valid_flags" (:valid-flags mode-flag-check)
                                              "hint" (:hint mode-flag-check)})
+      invalid-bools? (assoc :cli-flag-error {"ok" false
+                                             "error" "invalid-bool-flag-value"
+                                             "verb" (:verb bool-flag-check)
+                                             "invalid_flags" (:invalid-flags bool-flag-check)
+                                             "hint" (:hint bool-flag-check)})
       no-poll? (assoc :no-poll? true)
       relay-only? (assoc :relay-only? true)
       control-port (assoc :control-port control-port)

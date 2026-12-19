@@ -461,3 +461,60 @@
          (is (= 1 (main/light-node-result->exit-code ["serve" "--require-pqcc"] res-map)))
          (is (= 1 (main/light-node-result->exit-code ["wait-event"] {:ok? false})))
          (is (= 0 (main/light-node-result->exit-code ["status"] {"ok" true})))))))
+
+(deftest w2-p10-strict-bool-values-last-wins-and-empty-flags-prop-test
+  (testing "W2 Patch 10 (Axiom+Prism M1/L1/L2): bool flags strictly accept only true/false, last occurrence wins on duplicates, empty string flags fall back to nil/default, and JVM exit-code maps all ok=false errors to 1"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [flag (gen/elements ["--autonomous" "--require-pqc" "--reset-network-state" "--auto-sync" "--relay-only"])
+                              bad-val (gen/elements ["" "0" "1" "no" "off" "yes" "garbage" "tru" "fals"])
+                              mode-argv (gen/elements [["serve"] ["mcp"] ["wait-event"] ["ctl" "status"] ["status"]])]
+                             (let [bad-tok (str flag "=" bad-val)
+                                   argv-bad (conj mode-argv bad-tok)
+                                   p-bad (ln-args/parse-light-node-args
+                                          argv-bad
+                                          {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})
+                                   ;; Value-taking flag containing a bool-looking string must NOT trigger bool rejection
+                                   v-ok (ln-args/validate-bool-flag-values "broadcast" ["--message" bad-tok])
+                                   ;; Post-sentinel token must NOT trigger bool rejection
+                                   s-ok (ln-args/validate-bool-flag-values "serve" ["serve" "--" bad-tok])]
+                               (and (false? (ln-args/has-bool-flag? argv-bad flag))
+                                    (= :invalid-cli-flags (:mode p-bad))
+                                    (= "invalid-bool-flag-value" (get-in p-bad [:cli-flag-error "error"]))
+                                    (= [bad-tok] (get-in p-bad [:cli-flag-error "invalid_flags"]))
+                                    (true? (:ok? v-ok))
+                                    (true? (:ok? s-ok)))))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res)))
+    ;; Last-wins duplicate precedence
+    (is (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc"] "--require-pqc")))
+    (is (true? (ln-args/has-bool-flag? ["serve" "--require-pqc=false" "--require-pqc=true"] "--require-pqc")))
+    (is (false? (ln-args/has-bool-flag? ["serve" "--require-pqc" "--require-pqc=false"] "--require-pqc")))
+    (is (false? (ln-args/has-bool-flag? ["serve" "--require-pqc=true" "--require-pqc=false"] "--require-pqc")))
+    ;; Value-taking flag argument does not flip boolean flag
+    (is (false? (ln-args/has-bool-flag? ["broadcast" "--message" "--require-pqc"] "--require-pqc")))
+    ;; L2: empty string flags do not leak "" downstream
+    (let [p-empties (ln-args/parse-light-node-args
+                     ["serve" "--pin-version=" "--principal-id=" "--sig-alg=" "--deploy-crl-url=" "--transport="]
+                     {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})]
+      (is (= :serve (:mode p-empties)))
+      (is (nil? (:pin-version p-empties)))
+      (is (nil? (:principal-id p-empties)))
+      (is (nil? (:sig-alg p-empties)))
+      (is (nil? (:deploy-crl-url p-empties)))
+      (is (= :udp (:transport p-empties))))
+    ;; L1: behavioral JVM run-light-node-cli! for invalid bool & other modes + generic ok=false exit 1
+    #?(:clj
+       (let [run-capture (fn [argv]
+                           (let [r (atom nil)
+                                 s (with-out-str (reset! r (jvm-ln/run-light-node-cli! argv)))]
+                             {:out s :res @r}))
+             bool-bad (run-capture ["serve" "--require-pqc=0"])
+             mcp-bad (run-capture ["mcp" "--unknown-mcp-flag"])
+             wait-bad (run-capture ["wait-event" "--unknown-wait-flag"])]
+         (is (str/includes? (:out bool-bad) "invalid-bool-flag-value"))
+         (is (= 1 (main/light-node-result->exit-code ["serve" "--require-pqc=0"] (:res bool-bad))))
+         (is (= 1 (main/light-node-result->exit-code ["mcp" "--unknown-mcp-flag"] (:res mcp-bad))))
+         (is (= 1 (main/light-node-result->exit-code ["wait-event" "--unknown-wait-flag"] (:res wait-bad))))
+         (is (= 1 (main/light-node-result->exit-code ["status"] {"ok" false "error" "some-other-error"})))
+         (is (= 1 (main/light-node-result->exit-code ["status"] {:ok? false})))))))
