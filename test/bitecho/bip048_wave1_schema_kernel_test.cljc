@@ -10,6 +10,7 @@
             [bitecho.light-node.args :as ln-args]
             [bitecho.light-node.cli :as cli]
             #?(:clj [bitecho.main :as main])
+            [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -518,3 +519,52 @@
          (is (= 1 (main/light-node-result->exit-code ["wait-event" "--unknown-wait-flag"] (:res wait-bad))))
          (is (= 1 (main/light-node-result->exit-code ["status"] {"ok" false "error" "some-other-error"})))
          (is (= 1 (main/light-node-result->exit-code ["status"] {:ok? false})))))))
+
+(deftest w25-sc4c-keystore-state-desync-and-tmp-guard-prop-test
+  (testing "BIP-048 Wave 2.5 SC-4c: mismatched keystore/state principal or pubkey fails closed :keystore-state-desync; /tmp prohibited for validators/relays and warned for ephemeral light-nodes; Patch 10 L1/L2 case-typo bool & --proxy= handled"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [p1 (gen/elements ["echp1aaa" "echp1bbb" "echp1ccc"])
+                              p2 (gen/elements ["echp1ddd" "echp1eee" "echp1fff"])
+                              tmp-dir (gen/elements ["/tmp" "/tmp/validator" "/var/tmp/node" "/dev/shm/state"])
+                              safe-dir (gen/elements ["/var/lib/bitecho/ns1" "/home/user/.bitecho/light-node"])]
+                             (let [ok-match (runtime/validate-cold-start-keystore-state
+                                             {:keystore-principal p1 :state-principal p1})
+                                   bad-desync (runtime/validate-cold-start-keystore-state
+                                               {:keystore-principal p1 :state-principal p2})
+                                   bad-missing (runtime/validate-cold-start-keystore-state
+                                                {:keystore-principal nil :state-principal p1})
+                                   val-tmp (runtime/validate-state-dir-durability
+                                            {:node-role :validator :state-dir tmp-dir})
+                                   rel-tmp (runtime/validate-state-dir-durability
+                                            {:node-role :relay :state-dir tmp-dir})
+                                   ln-tmp (runtime/validate-state-dir-durability
+                                           {:node-role :light-node :state-dir tmp-dir})
+                                   val-safe (runtime/validate-state-dir-durability
+                                             {:node-role :validator :state-dir safe-dir})]
+                               (and (true? (:ok? ok-match))
+                                    (false? (:ok? bad-desync))
+                                    (= :keystore-state-desync (:error bad-desync))
+                                    (= :keystore-state-desync (get-in bad-desync [:diagnose :code]))
+                                    (false? (:ok? bad-missing))
+                                    (= :keystore-missing-for-state (:error bad-missing))
+                                    (false? (:ok? val-tmp))
+                                    (= :volatile-state-dir-prohibited (:error val-tmp))
+                                    (false? (:ok? rel-tmp))
+                                    (true? (:ok? ln-tmp))
+                                    (= :ephemeral-tmp-state-dir (:warning ln-tmp))
+                                    (true? (:ok? val-safe))
+                                    (nil? (:warning val-safe)))))
+               :seed 20261219)]
+      (is (:pass? res) (pr-str res)))
+    ;; Patch 10 L1/L2: case-typo'd bool flag fails closed in ctl/one-shot; --proxy= falls back to nil
+    (let [p-case (ln-args/parse-light-node-args
+                  ["ctl" "status" "--Autonomous=garbage"]
+                  {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})
+          p-proxy (ln-args/parse-light-node-args
+                   ["serve" "--proxy="]
+                   {:getenv (constantly nil) :default-state-dir "/tmp/def" :default-verb "status"})]
+      (is (= :invalid-cli-flags (:mode p-case)))
+      (is (= "invalid-bool-flag-value" (get-in p-case [:cli-flag-error "error"])))
+      (is (= :serve (:mode p-proxy)))
+      (is (nil? (:proxy p-proxy))))))

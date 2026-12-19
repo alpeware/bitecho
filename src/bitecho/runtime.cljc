@@ -7,7 +7,8 @@
    - 0 wall-clock calls, 0 unseeded rand (`SC-1`, `SC-5`)."
   (:require [bitecho.kernel :as kernel]
             [bitecho.schema :as schema]
-            [bitecho.shell :as shell]))
+            [bitecho.shell :as shell]
+            [clojure.string :as str]))
 
 (def ^:private ephemeral-only-keys
   "Keys that MUST never be serialized to disk (`SC-4a`)."
@@ -47,6 +48,108 @@
    leakage fail-closed."
   [rt-state]
   (sanitize-persist-durable (:durable rt-state)))
+
+(defn- norm-id
+  [v]
+  (when (string? v)
+    (let [s (str/lower-case (str/trim v))]
+      (when-not (str/blank? s) s))))
+
+(defn validate-cold-start-keystore-state
+  "SC-4c (`BIP-048` §8): Cold-start keystore-state desync guard.
+   `keystore.enc.edn` is the sole secret source on boot/restore; if persisted state
+   records a principal/pubkey that differs from the unlocked keystore (or keystore is
+   missing while persisted state is bound to a principal/pubkey), fails closed with
+   `:keystore-state-desync` / `:keystore-missing-for-state` (never silently regenerating)."
+  [{:keys [keystore-principal keystore-pubkey state-principal state-pubkey]}]
+  (let [kp (norm-id keystore-principal)
+        sp (norm-id state-principal)
+        kk (norm-id keystore-pubkey)
+        sk (norm-id state-pubkey)]
+    (cond
+      (and sp (nil? kp))
+      {:ok? false
+       :error :keystore-missing-for-state
+       :state-principal sp
+       :diagnose {:fx/type :fx/diagnose
+                  :code :keystore-missing-for-state
+                  :state-principal sp}}
+
+      (and sk (nil? kk) (nil? kp))
+      {:ok? false
+       :error :keystore-missing-for-state
+       :state-pubkey sk
+       :diagnose {:fx/type :fx/diagnose
+                  :code :keystore-missing-for-state
+                  :state-pubkey sk}}
+
+      (and kp sp (not= kp sp))
+      {:ok? false
+       :error :keystore-state-desync
+       :keystore-principal kp
+       :state-principal sp
+       :diagnose {:fx/type :fx/diagnose
+                  :code :keystore-state-desync
+                  :keystore-principal kp
+                  :state-principal sp}}
+
+      (and kk sk (not= kk sk))
+      {:ok? false
+       :error :keystore-state-desync
+       :keystore-pubkey kk
+       :state-pubkey sk
+       :diagnose {:fx/type :fx/diagnose
+                  :code :keystore-state-desync
+                  :keystore-pubkey kk
+                  :state-pubkey sk}}
+
+      :else
+      {:ok? true})))
+
+(defn- volatile-tmp-path?
+  [dir]
+  (when (and (string? dir) (not (str/blank? dir)))
+    (let [norm (-> (str/trim dir)
+                   (str/replace #"\\+" "/")
+                   (str/replace #"/+" "/")
+                   (str/replace #"/$" ""))]
+      (boolean (or (= norm "/tmp")
+                   (str/starts-with? norm "/tmp/")
+                   (= norm "/var/tmp")
+                   (str/starts-with? norm "/var/tmp/")
+                   (= norm "/dev/shm")
+                   (str/starts-with? norm "/dev/shm/"))))))
+
+(defn validate-state-dir-durability
+  "SC-4c (`BIP-048` §8): Volatile `/tmp` state-dir prohibition scoped to validator/relay
+   nodes (fails closed `:volatile-state-dir-prohibited`), while permitting ephemeral
+   `:light-node` runs with a counted `:ephemeral-tmp-state-dir` diagnostic warning."
+  [{:keys [node-role state-dir]}]
+  (let [volatile? (volatile-tmp-path? state-dir)]
+    (cond
+      (not volatile?)
+      {:ok? true}
+
+      (contains? #{:validator :relay :production :full-node} node-role)
+      {:ok? false
+       :error :volatile-state-dir-prohibited
+       :node-role node-role
+       :state-dir state-dir
+       :diagnose {:fx/type :fx/diagnose
+                  :code :volatile-state-dir-prohibited
+                  :node-role node-role
+                  :state-dir state-dir}}
+
+      :else
+      {:ok? true
+       :warning :ephemeral-tmp-state-dir
+       :node-role node-role
+       :state-dir state-dir
+       :diagnose {:fx/type :fx/diagnose
+                  :severity :info
+                  :code :ephemeral-tmp-state-dir
+                  :node-role node-role
+                  :state-dir state-dir}})))
 
 (defn- normalize-diag-fx
   "Converts `:fx/diagnose` effects into canonical `:fx/telemetry` `:diagnose`

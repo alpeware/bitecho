@@ -83,7 +83,7 @@
                              (or (str/starts-with? t "--")
                                  (schema/single-dash-flag-token? t)))
                         (let [idx (str/index-of t "=")
-                              flag-name (subs t 0 idx)
+                              flag-name (str/lower-case (subs t 0 idx))
                               raw-val (subs t (inc idx))]
                           (if (and (contains? bool-cli-flags flag-name)
                                    (= :invalid (parse-bool-flag-value raw-val)))
@@ -362,7 +362,7 @@
         ingress-tcp-port (extract-long-flag clean-args "--ingress-tcp-port" nil)
         p2p-udp-port (extract-long-flag clean-args "--p2p-udp-port" nil)
         stun-servers (extract-non-empty-flag clean-args "--stun-servers" nil)
-        proxy-cli (extract-flag-value clean-args "--proxy" nil)
+        proxy-cli (extract-non-empty-flag clean-args "--proxy" nil)
         proxy-url (resolve-proxy-url proxy-cli getenv)
         pin-version (extract-non-empty-flag clean-args "--pin-version" nil)
         auto-update-pointer (extract-non-empty-flag clean-args "--auto-update-pointer" nil)
