@@ -5,7 +5,8 @@
    - `bitecho.shell.sim` deterministic `SimShell` with crash/restart & fault injection
    - Mandatory `v0.23.28` `state.fressian` downgrade compatibility & zero-`:ephemeral`-on-disk gate
    - `SC-1` static CI atom-budget check (`0` atoms in `shell.cljc`, `<= 1` root atom in `runtime.cljc` & `sim.cljc`)."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.core.infra :as core-infra]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.runtime :as runtime]
             [bitecho.schema :as schema]
@@ -584,7 +585,94 @@
                                            :load (fn [_] bad-bytes)}})]
            (is (thrown? js/Error (browser-shell/load-durable-state bsh-bad)))
            (is (some #(= :browser-shell-load-durable-failed (:cause %))
-                     (:telemetry @(:state-atom bsh-bad)))))))))
+                     (:telemetry @(:state-atom bsh-bad)))))
+         ;; Patch 9 L1/L2 follow-up: repeat load-failed diagnose, blank storage-key fallback, charset validation, CAS eviction diagnose
+         (let [bad-bytes (fressian/encode-canonical {:epoch 1 :private-key "secret"})
+               bsh-rep (browser-shell/create-browser-shell
+                        {:storage-key ""
+                         :principal-id "echp1validprincipal"
+                         :persist-adapter {:save! (fn [_ _] nil)
+                                           :load (fn [_] bad-bytes)}})]
+           (is (= "bitecho.sc4.durable.echp1validprincipal" (:storage-key @(:state-atom bsh-rep))))
+           (is (nil? (browser-shell/principal-storage-key "bad/principal id")))
+           (is (thrown? js/Error (browser-shell/load-durable-state bsh-rep)))
+           (is (thrown? js/Error (browser-shell/load-durable-state bsh-rep)))
+           (is (= 2 (count (filter #(= :browser-shell-load-durable-failed (:cause %))
+                                   (:telemetry @(:state-atom bsh-rep)))))))
+         (let [bsh-cas (browser-shell/create-browser-shell {:allow-memory-only? true})]
+           (shell/exec-effects!
+            bsh-cas
+            (mapv (fn [i] {:fx/type :fx/cas :op :put-chunk :cid (str "cid-" i) :bytes [i]})
+                  (range 258))
+            (fn [_] nil))
+           (is (= 256 (count (:cas @(:state-atom bsh-cas)))))
+           (is (= 2 (count (filter #(= :browser-shell-cas-evicted (:cause %))
+                                   (:telemetry @(:state-atom bsh-cas)))))))))))
+
+(deftest lumen0198-config-pointer-public-blob-acl-prop-test
+  (testing "lumen-0198: extract-config-pointer-public-cids & resolve-public-config-asset-cids admit public config/* deploy assets while rejecting private/non-config/malformed CIDs fail-closed"
+    (let [hex-char-gen (gen/elements (vec "0123456789abcdef"))
+          cid-gen (gen/fmap #(apply str %) (gen/vector hex-char-gen 64))
+          res (tc/quick-check
+               40
+               (prop/for-all [ln-cid cid-gen
+                              fn-cid cid-gen
+                              br-cid cid-gen
+                              priv-cid cid-gen
+                              man-cid cid-gen
+                              priv-man-cid cid-gen]
+                             (let [pub-manifest (pr-str {:code-target-cid ln-cid
+                                                         :light-node-cid ln-cid
+                                                         :full-node-cid fn-cid
+                                                         :browser-cid br-cid
+                                                         :bogus-cid "not-a-cid"})
+                                   priv-manifest (pr-str {:light-node-cid priv-cid})
+                                   inst {:subnet-id "bitecho.org/infra"
+                                         :pointers {["bitecho.org/infra" "config/devnet/canary.edn"]
+                                                    {:pointer/subnet "bitecho.org/infra"
+                                                     :pointer/path "config/devnet/canary.edn"
+                                                     :pointer/target man-cid}
+                                                    ["bitecho.org/dev" "config/devnet/canary.edn"]
+                                                    {:pointer/subnet "bitecho.org/dev"
+                                                     :pointer/path "config/devnet/canary.edn"
+                                                     :pointer/target priv-man-cid}}}
+                                   blobs {man-cid pub-manifest
+                                          priv-man-cid priv-manifest}
+                                   pub-cids (core-infra/resolve-public-config-asset-cids inst #(get blobs %))
+                                   acl-ln (core-infra/evaluate-blob-read-acl
+                                           {:cid ln-cid
+                                            :matching-ptrs []
+                                            :default-subnet "bitecho.org/infra"
+                                            :public-blob-cids pub-cids
+                                            :enforce-read-acl? true})
+                                   acl-priv (core-infra/evaluate-blob-read-acl
+                                             {:cid priv-cid
+                                              :matching-ptrs []
+                                              :default-subnet "bitecho.org/infra"
+                                              :public-blob-cids pub-cids
+                                              :enforce-read-acl? true})
+                                   enf-ln (core-infra/evaluate-http-artifact-enforcement
+                                           {:method "GET"
+                                            :path (str "/artifact/v1/blob/" ln-cid)
+                                            :metering-mode :enforce
+                                            :public-blob-cids pub-cids})]
+                               (and (= #{ln-cid fn-cid br-cid} pub-cids)
+                                    (true? (:admitted? acl-ln))
+                                    (true? (:admitted? enf-ln))
+                                    (or (= priv-cid ln-cid)
+                                        (= priv-cid fn-cid)
+                                        (= priv-cid br-cid)
+                                        (false? (:admitted? acl-priv))))))
+               :seed 20261219)]
+      (is (:pass? res) (pr-str res)))
+    ;; Corrupt / missing manifest EDN must fail closed (return empty set, never throw)
+    (let [inst {:subnet-id "bitecho.org/infra"
+                :pointers {["bitecho.org/infra" "config/devnet/canary.edn"]
+                           {:pointer/subnet "bitecho.org/infra"
+                            :pointer/path "config/devnet/canary.edn"
+                            :pointer/target sample-genesis-cid}}}]
+      (is (= #{} (core-infra/resolve-public-config-asset-cids inst (constantly "{:broken"))))
+      (is (= #{} (core-infra/resolve-public-config-asset-cids inst (constantly nil)))))))
 
 #?(:clj
    (deftest sc1-wave2-static-atom-purity-ci-gate-test

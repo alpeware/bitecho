@@ -45,10 +45,13 @@
       merged)))
 
 (defn principal-storage-key
-  "Derives a per-principal namespaced browser storage key for durable `SC-4` state."
+  "Derives a per-principal namespaced browser storage key for durable `SC-4` state.
+   Validates safe charset `[A-Za-z0-9._:-]+` and returns nil fail-closed otherwise."
   [principal-id]
   (when (and (string? principal-id) (not (str/blank? principal-id)))
-    (str "bitecho.sc4.durable." (str/trim principal-id))))
+    (let [trimmed (str/trim principal-id)]
+      (when (re-matches #"^[A-Za-z0-9._:-]+$" trimmed)
+        (str "bitecho.sc4.durable." trimmed)))))
 
 (defn- record-diagnose!
   [browser-atom cause detail]
@@ -73,7 +76,11 @@
       (let [evict-cid (first order')]
         (-> st
             (assoc :cas (assoc (dissoc cas evict-cid) cid payload))
-            (assoc :cas-order (subvec order' 1))))
+            (assoc :cas-order (subvec order' 1))
+            (update :telemetry conj-bounded {:fx/type :fx/telemetry
+                                             :level :diagnose
+                                             :cause :browser-shell-cas-evicted
+                                             :detail evict-cid})))
       (-> st
           (assoc :cas (assoc cas cid payload))
           (assoc :cas-order order')))))
@@ -115,13 +122,14 @@
                   (swap! browser-atom update :voted-epochs-floor
                          merge-and-prune-voted-epochs (:voted-epochs durable)))
                 durable)
-              (do
-                (record-diagnose! browser-atom :browser-shell-load-durable-failed (:code san))
-                (throw (ex-info "Forbidden keys found in durable browser state" san))))))
+              (throw (ex-info "Forbidden keys found in durable browser state"
+                              (assoc san :browser-shell-forbidden-keys? true))))))
         (catch :default ex
-          (when-not (some #(= :browser-shell-load-durable-failed (:cause %))
-                          (:telemetry @browser-atom))
-            (record-diagnose! browser-atom :browser-shell-load-durable-failed (ex-message ex)))
+          (let [data (ex-data ex)
+                detail (if (:browser-shell-forbidden-keys? data)
+                         (:code data)
+                         (ex-message ex))]
+            (record-diagnose! browser-atom :browser-shell-load-durable-failed detail))
           (throw ex))))))
 
 (defn- execute-browser-effect!
@@ -255,7 +263,10 @@
   ([]
    (create-browser-shell {}))
   ([opts]
-   (let [resolved-key (or (:storage-key opts)
+   (let [explicit-key (when (and (string? (:storage-key opts))
+                                 (not (str/blank? (:storage-key opts))))
+                        (str/trim (:storage-key opts)))
+         resolved-key (or explicit-key
                           (principal-storage-key (:principal-id opts)))
          init-floor (merge-and-prune-voted-epochs #{} (:initial-voted-epochs opts))]
      (->BrowserShell

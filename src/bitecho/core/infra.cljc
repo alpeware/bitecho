@@ -15,6 +15,7 @@
             [bitecho.core.wave-c :as wave-c]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [clojure.edn :as edn]
             [clojure.string :as str])
   #?(:clj (:import [java.net URLDecoder]
                    [java.nio.charset StandardCharsets])))
@@ -1997,6 +1998,64 @@
   (boolean
    (some #(public-web-artifact-path? (:subnet %) (:path %))
          (matching-hosted-pointers-for-cid inst cid))))
+
+(def ^:private config-pointer-public-asset-keys
+  [:code-target-cid :light-node-cid :full-node-cid :browser-cid])
+
+(defn extract-config-pointer-public-cids
+  "Pure helper (`lumen-0198`) extracting normalized 64-hex deploy asset CIDs
+   (`:code-target-cid`, `:light-node-cid`, `:full-node-cid`, `:browser-cid`) from
+   a parsed `config/*` deploy manifest EDN map. Ignores nil/malformed values fail-closed."
+  [manifest-map]
+  (if-not (map? manifest-map)
+    #{}
+    (into #{}
+          (keep (fn [k]
+                  (let [v (get manifest-map k)
+                        ncid (normalize-cid v)]
+                    (when (valid-cid? ncid) ncid))))
+          config-pointer-public-asset-keys)))
+
+(defn public-config-pointer-targets
+  "Pure helper (`lumen-0198`) returning the set of normalized manifest CIDs targeted by
+   hosted pointers in `inst` whose `(subnet, path)` is a public `config/*` artifact
+   (satisfying `public-web-artifact-path?` with clean path starting with `\"config/\"`)."
+  [inst]
+  (let [raw-ptrs (merge (get-in inst [:data :pointers] {}) (:pointers inst {}))]
+    (into #{}
+          (keep (fn [[k ptr]]
+                  (let [subnet (or (:pointer/subnet ptr)
+                                   (when (vector? k) (str (first k)))
+                                   (:subnet-id inst))
+                        path (or (:pointer/path ptr)
+                                 (if (vector? k) (str (second k)) (str k)))
+                        clean (sanitize-web-subpath path)
+                        target (normalize-cid (:pointer/target ptr))]
+                    (when (and (valid-cid? target)
+                               (some? clean)
+                               (str/starts-with? clean "config/")
+                               (public-web-artifact-path? subnet clean))
+                      target))))
+          raw-ptrs)))
+
+(defn resolve-public-config-asset-cids
+  "Pure helper (`lumen-0198`) resolving all deploy bundle CIDs referenced by public
+   `config/*` pointers in `inst` using `read-blob-utf8-fn` (`(fn [cid] -> utf8-str-or-nil)`).
+   Fails closed (returns empty/partial set, never throws) on missing or malformed EDN."
+  [inst read-blob-utf8-fn]
+  (if-not (fn? read-blob-utf8-fn)
+    #{}
+    (reduce
+     (fn [acc manifest-cid]
+       (try
+         (let [raw (read-blob-utf8-fn manifest-cid)]
+           (if (and (string? raw) (not (str/blank? raw)))
+             (into acc (extract-config-pointer-public-cids (edn/read-string raw)))
+             acc))
+         (catch #?(:clj Exception :cljs :default) _
+           acc)))
+     #{}
+     (public-config-pointer-targets inst))))
 
 (defn keybox-bundle-artifact-path?
   "Pure predicate returning true iff `artifact-path` is a canonical BIP B §6 epoch keybox

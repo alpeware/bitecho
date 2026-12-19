@@ -2342,6 +2342,41 @@
       :method (keyword method)
       :replicated? replicated?})))
 
+(defn- read-local-config-blob-utf8
+  "Reads a small (`<= 65536 B`) local config manifest blob by CID from hot cache or disk
+   for `lumen-0198` public-blob-cid resolution. Returns nil on missing/oversized/IO error."
+  [rt inst cid]
+  (let [ncid (core-infra/normalize-cid cid)
+        hot-bs (get-in inst [:data :blobs :entries ncid :bytes])]
+    (cond
+      (and hot-bs (<= (.-length hot-bs) 65536))
+      (.toString (u8->buf hot-bs) "utf8")
+
+      (string? (:state-dir rt))
+      (try
+        (when-let [p (blob-file-path (:state-dir rt) ncid)]
+          (when (.existsSync node-fs p)
+            (let [st (.statSync node-fs p)]
+              (when (<= (.-size st) 65536)
+                (.readFileSync node-fs p "utf8")))))
+        (catch :default _
+          nil))
+
+      :else nil)))
+
+(defn- effective-public-blob-cids
+  "Unions configured `:public-blob-cids` with deploy asset CIDs referenced by public
+   `config/*` pointers (`lumen-0198`)."
+  [rt inst meter-policy]
+  (let [base (or (get-in rt [:config :public-blob-cids])
+                 (:public-blob-cids meter-policy))
+        from-cfg (core-infra/resolve-public-config-asset-cids
+                  inst
+                  #(read-local-config-blob-utf8 rt inst %))]
+    (if (seq from-cfg)
+      (into (set (or base #{})) from-cfg)
+      base)))
+
 (defn- check-artifact-read-acl!
   "BIP A Wave 2 (U5): Verifies `X-Bitecho-Read-Sig` headers and evaluates pure
    `core-infra/evaluate-artifact-read-acl` for `/artifact/v1/{list,pointer,blob}`."
@@ -2565,6 +2600,7 @@
                           :path clean-path
                           :subnet (or q-subnet "")
                           :now-ms now-ms})
+              pub-blob-cids (effective-public-blob-cids rt inst meter-policy)
               read-acl (core-infra/evaluate-blob-read-acl
                         {:cid ncid
                          :matching-ptrs matching-ptrs
@@ -2574,8 +2610,7 @@
                          :reader-pubkey (:reader read-auth)
                          :read-auth-ok? (:ok? read-auth)
                          :read-auth-error (:error read-auth)
-                         :public-blob-cids (or (get-in rt [:config :public-blob-cids])
-                                               (:public-blob-cids meter-policy))
+                         :public-blob-cids pub-blob-cids
                          :current-epoch (current-finalized-epoch rt)
                          :enforce-read-acl? (get-in rt [:config :enforce-read-acl?] true)})]
           (when (and (:shell-atom rt) (:diagnose read-acl))
@@ -2588,8 +2623,7 @@
                              :metering-mode (:metering-mode meter-policy)
                              :replicated? false
                              :peer-auth-verified? false
-                             :public-blob-cids (or (get-in rt [:config :public-blob-cids])
-                                                   (:public-blob-cids meter-policy))
+                             :public-blob-cids pub-blob-cids
                              :public-web-pointer-target? (= :public-web (:policy read-acl))
                              :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target?
                                                             matching-ptrs
