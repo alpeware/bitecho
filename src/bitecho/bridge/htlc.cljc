@@ -82,12 +82,25 @@
     [(str/lower-case (first asset-id)) (second asset-id)]
     asset-id))
 
+(defn- normalize-balance-map
+  "Normalizes `[principal asset]` keys to lowercase hex and merge-sums colliding case-variant
+   entries (`Axiom seq 2661 L1`) so funds are never silently dropped by last-wins `into {}`."
+  [m]
+  (reduce-kv
+   (fn [acc [p a] v]
+     (let [k [(normalize-hex p) (normalize-asset-id a)]
+           cur (long (get acc k 0))
+           amt (long (or v 0))]
+       (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) receipt/max-safe-integer))))
+   {}
+   (or m {})))
+
 (defn init-htlc-ledger
   "Initializes a pure HTLC ledger `{:balances {[principal asset] amt} :htlcs {} :used-hashlocks #{}}`
-   with lowercase hex-normalized principal keys (`Axiom L3`)."
+   with lowercase hex-normalized principal keys and merge-summed case collisions (`Axiom L1/L3`)."
   ([] (init-htlc-ledger {}))
   ([initial-balances]
-   {:balances (into {} (map (fn [[[p a] v]] [[(normalize-hex p) (normalize-asset-id a)] v])) (or initial-balances {}))
+   {:balances (normalize-balance-map initial-balances)
     :htlcs {}
     :used-hashlocks #{}
     :used-hashlock-expiries {}}))
@@ -221,8 +234,9 @@
             {:ok? true :htlc-id htlc-id :amount amt :ledger ledger'}))))))
 
 (defn refund-htlc
-  "Refunds a `:locked` HTLC strictly at/after `:timelock-epoch` (`current-epoch >= timelock-epoch`)
-   back to `:sender` (exclusive boundary with `claim-htlc`, `Axiom/Prism L1`).
+  "Permissionlessly refunds a `:locked` HTLC strictly at/after `:timelock-epoch`
+   (`current-epoch >= timelock-epoch`) back to `:sender` (exclusive boundary with `claim-htlc`,
+   `Axiom/Prism L1`). Permissionless by design because funds strictly return to `:sender` (`Axiom L3`).
    Enforces `<= receipt/max-safe-integer` credit sum guard (`Vector L2`, `Lumen L2`)."
   [ledger {:keys [htlc-id current-epoch]}]
   (let [entry (get-in ledger [:htlcs htlc-id])]
@@ -255,8 +269,9 @@
 (defn prune-settled-htlcs
   "Purely prunes settled (`:claimed` / `:refunded`) HTLC records older than `retain-epochs`
    while preserving all `:locked` entries (`Axiom L2`, `Lumen L3`). When `:prune-expired-hashlocks?`
-   is true, also prunes `:used-hashlocks` whose `:timelock-epoch <= (- current-epoch retain-epochs)`
-   and have no active `:locked` HTLC."
+   is true, also prunes `:used-hashlocks` whose `:timelock-epoch <= (- current-epoch (max min-safety-delta-epochs retain-epochs))`
+   and have no active `:locked` HTLC, ensuring revealed preimages are never freed within the
+   cross-domain safety delta (`Axiom seq 2661 L3`)."
   [ledger {:keys [current-epoch retain-epochs prune-expired-hashlocks?]
            :or {retain-epochs 0 prune-expired-hashlocks? false}}]
   (if (or (not (integer? current-epoch)) (< current-epoch 0)
@@ -271,7 +286,8 @@
           ledger' (assoc ledger :htlcs pruned-htlcs)]
       (if-not prune-expired-hashlocks?
         ledger'
-        (let [active-hls (into #{}
+        (let [eff-hl-retain (max min-safety-delta-epochs (long retain-epochs))
+              active-hls (into #{}
                                (keep (fn [[_ entry]]
                                        (when (= :locked (:status entry)) (:hashlock entry))))
                                pruned-htlcs)
@@ -280,7 +296,7 @@
                                 (keep (fn [[hl tl]]
                                         (when (and (integer? tl)
                                                    (not (contains? active-hls hl))
-                                                   (>= (- current-epoch tl) retain-epochs))
+                                                   (>= (- current-epoch tl) eff-hl-retain))
                                           hl)))
                                 exp-map)]
           (if (empty? expired-hls)

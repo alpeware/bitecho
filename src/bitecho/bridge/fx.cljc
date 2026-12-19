@@ -247,12 +247,27 @@
 ;; Wave 2: Pure Maker Escrow & Atomic Same-Ledger `:bridge/swap` (`BIP-051 §2.3, §3.1`)
 ;; =============================================================================
 
+(defn- normalize-balance-map
+  "Normalizes `[principal asset]` keys to lowercase hex and merge-sums colliding case-variant
+   entries (`Axiom seq 2661 L1`) so funds are never silently dropped by last-wins `into {}`."
+  [m]
+  (reduce-kv
+   (fn [acc [p a] v]
+     (let [k [(normalize-hex p) (normalize-asset-id a)]
+           cur (long (get acc k 0))
+           amt (long (or v 0))]
+       (assoc acc k (if (safe-add-ok? cur amt) (+ cur amt) max-safe-integer))))
+   {}
+   (or m {})))
+
 (defn init-fx-ledger
-  "Initializes a pure 0-atom FX swap ledger with maker escrow and consumed-quote tracking."
+  "Initializes a pure 0-atom FX swap ledger with maker escrow and consumed-quote tracking.
+   Note (`Axiom L2`): pre-patch legacy `:consumed-quotes` entries lacking `:consumed-quote-expiries`
+   are intentionally retained conservatively until explicitly backfilled."
   ([] (init-fx-ledger {}))
   ([{:keys [balances escrow consumed-quotes consumed-quote-expiries burned]}]
-   {:balances (into {} (map (fn [[[p a] v]] [[(normalize-hex p) (normalize-asset-id a)] v])) (or balances {}))
-    :escrow (into {} (map (fn [[[p a] v]] [[(normalize-hex p) (normalize-asset-id a)] v])) (or escrow {}))
+   {:balances (normalize-balance-map balances)
+    :escrow (normalize-balance-map escrow)
     :consumed-quotes (or consumed-quotes #{})
     :consumed-quote-expiries (or consumed-quote-expiries {})
     :burned (or burned {})

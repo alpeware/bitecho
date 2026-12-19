@@ -381,9 +381,24 @@
                                     :asset-id :ECHO :amount 100 :hashlock h1
                                     :timelock-epoch 120 :current-epoch 100})
             cl (htlc/claim-htlc (:ledger lk) {:htlc-id "hp-1" :caller taker :preimage p1 :current-epoch 110})
-            pruned (htlc/prune-settled-htlcs (:ledger cl) {:current-epoch 130 :retain-epochs 5 :prune-expired-hashlocks? true})]
+            pruned (htlc/prune-settled-htlcs (:ledger cl) {:current-epoch 136 :retain-epochs 5 :prune-expired-hashlocks? true})
+            not-yet-pruned (htlc/prune-settled-htlcs (:ledger cl) {:current-epoch 130 :retain-epochs 0 :prune-expired-hashlocks? true})]
         (is (:ok? cl))
+        ;; Axiom seq 2661 L3: retain-epochs clamped to >= min-safety-delta-epochs (16)
+        (is (contains? (:used-hashlocks not-yet-pruned) h1))
         (is (not (contains? (:used-hashlocks pruned) h1)))))
+
+    (testing "Axiom seq 2661 L1: init-fx-ledger & init-htlc-ledger merge-sum colliding case-variant keys"
+      (let [maker-upper (str/upper-case maker)
+            fx-l (fx/init-fx-ledger {:balances {[maker :ECHO] 100
+                                                [maker-upper :ECHO] 200}
+                                     :escrow {[maker token-asset] 50
+                                              [maker-upper token-asset] 75}})
+            hl-l (htlc/init-htlc-ledger {[maker :ECHO] 100
+                                         [maker-upper :ECHO] 200})]
+        (is (= 300 (get-in fx-l [:balances [maker :ECHO]])))
+        (is (= 125 (get-in fx-l [:escrow [maker token-asset]])))
+        (is (= 300 (get-in hl-l [:balances [maker :ECHO]])))))
 
     (testing "Axiom/Lumen L3: HTLC hex-normalizes principals preventing case-variant self-swap and cap bypass"
       (let [maker-upper (str/upper-case maker)
