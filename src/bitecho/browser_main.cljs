@@ -2130,8 +2130,10 @@
       (swap! node-atom assoc :light-state (:state reg-res))
       (doseq [env (:net-envelopes reg-res)]
         (try (.send dc (fressian/encode-wire env)) (catch :default _ nil)))))
-  ;; Fast-path 4-of-6 HTTPS relay chain-state quorum sync (BIP-007)
-  (when (= nid "node1")
+  ;; Fast-path 4-of-6 HTTPS/wire chain-state quorum sync (BIP-007 / FOLLOWUP-BROWSER-WEBRTC-RPC-TIMEOUT-FALLBACK):
+  ;; Trigger on infra aggregator open (ns1..ns3) rather than standalone validator node1 so wire :chain-state
+  ;; hits a peer hosting snapshot aggregation (while send-chain-state-query! below still queries every peer).
+  (when (contains? #{"ns1" "ns2" "ns3"} nid)
     (try
       (fetch-relay-chain-state! (or (when (and (exists? js/window) (.-location js/window) (.-origin (.-location js/window)))
                                       (let [o (str (.-origin (.-location js/window)))]

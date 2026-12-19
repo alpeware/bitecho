@@ -409,3 +409,34 @@
                                       (and (= "http" badge-transport)
                                            (contains? #{"target-peer-not-open" "wire-rpc-failed"} badge-cause)))))))]
       (is (:pass? res) (pr-str res)))))
+
+;; =============================================================================
+;; 8. FOLLOWUP-BROWSER-WEBRTC-RPC-TIMEOUT-FALLBACK (Lumen seq 127)
+;; =============================================================================
+
+(deftest choose-statusz-transport-prefers-infra-aggregators-prop-test
+  (testing "When target-peer-id is nil and any infra aggregator (ns1..ns3) is open alongside standalone validators (node1..node3), choose-statusz-transport prefers ns1..ns3"
+    (let [infra-set #{"ns1" "ns2" "ns3"}
+          res (tc/quick-check
+               60
+               (prop/for-all [open-peers gen-nonempty-open-peers]
+                             (let [decision (browser/choose-statusz-transport
+                                             {:open-peers open-peers
+                                              :target-peer-id nil
+                                              :relay-only? false
+                                              :wire-failed? false})
+                                   open-infra (set (filter infra-set open-peers))]
+                               (and (= :wire (:transport decision))
+                                    (if (seq open-infra)
+                                      (= (first (sort open-infra)) (:peer-id decision))
+                                      (= (first (sort open-peers)) (:peer-id decision))))))
+               :seed 20261218)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest standalone-validator-rpc-nil-guard-and-browser-trigger-wiring-test
+  (testing "full_node_main.cljs nil-guards :epoch-atom in current-finalized-epoch, wraps :rpc-req dispatch in try/catch with :wire-rpc-dispatch-failed, and browser_main.cljs triggers chain-state RPC on infra aggregator open"
+    (let [fnm (slurp "src/bitecho/full_node_main.cljs")
+          bmain (slurp "src/bitecho/browser_main.cljs")]
+      (is (str/includes? fnm "(when-let [ea (:epoch-atom rt)] @ea)"))
+      (is (str/includes? fnm ":wire-rpc-dispatch-failed"))
+      (is (str/includes? bmain "(contains? #{\"ns1\" \"ns2\" \"ns3\"} nid)")))))

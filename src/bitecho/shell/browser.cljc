@@ -2646,10 +2646,13 @@
        :diagnose nil}
 
       (and (nil? target) (seq open-set) (not wire-failed?))
-      {:transport :wire
-       :peer-id (first (sort open-set))
-       :fallback? false
-       :diagnose nil}
+      (let [open-infra (set (filter infra-aggregator-peer-ids open-set))]
+        {:transport :wire
+         :peer-id (if (seq open-infra)
+                    (first (sort open-infra))
+                    (first (sort open-set)))
+         :fallback? false
+         :diagnose nil})
 
       :else
       {:transport :http

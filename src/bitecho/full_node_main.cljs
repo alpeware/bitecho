@@ -1671,14 +1671,18 @@
 
 (defn- current-finalized-epoch
   "Returns the live consensus finalized epoch from the embedded validator state,
-   falling back to `:epoch-atom` if standalone (fixes BIP-018-SOAK-F2 follower lag)."
+   falling back to `(:state-atom rt)` or `(:epoch-atom rt)` if standalone
+   (fixes BIP-018-SOAK-F2 follower lag and standalone validator nil `:epoch-atom`)."
   [rt]
   (let [vnode (:validator-node rt)
         vst (when (and vnode (:state-atom vnode)) @(:state-atom vnode))
+        rst (when-let [sa (:state-atom rt)] @sa)
         v-fin (long (or (:last-executed-finalized-epoch vst)
                         (:finalized-epoch vst)
+                        (:last-executed-finalized-epoch rst)
+                        (:finalized-epoch rst)
                         0))
-        rt-ep (long (or @(:epoch-atom rt) 0))]
+        rt-ep (long (or (when-let [ea (:epoch-atom rt)] @ea) 0))]
     (max v-fin rt-ep)))
 
 (defonce ^:private passthrough-registry-atom
@@ -6083,11 +6087,25 @@
                                                     :node_id (name (or (:node-id effective-rt) (:node-id ctx) :ns3))}))))))
 
                                           :else
-                                          (let [rpc-ctx (-> (build-full-node-rpc-ctx effective-rt effective-relay state-atom)
-                                                            (assoc :verified-sender sender
-                                                                   :require-verified-sender? true))
-                                                rpc-res (transport-rpc/dispatch-rpc-request :wire unwrapped rpc-ctx)]
-                                            (send-rpc-res! rpc-res))))
+                                          (try
+                                            (let [rpc-ctx (-> (build-full-node-rpc-ctx effective-rt effective-relay state-atom)
+                                                              (assoc :verified-sender sender
+                                                                     :require-verified-sender? true))
+                                                  rpc-res (transport-rpc/dispatch-rpc-request :wire unwrapped rpc-ctx)]
+                                              (send-rpc-res! rpc-res))
+                                            (catch :default e
+                                              (let [detail (or (when e (.-message e)) (str e))]
+                                                (log-diagnostic! {:effect :diagnose
+                                                                  :reason :wire-rpc-dispatch-failed
+                                                                  :req-id (:req-id unwrapped)
+                                                                  :op (:op unwrapped)
+                                                                  :detail detail})
+                                                (send-rpc-res!
+                                                 (transport-rpc/make-rpc-res
+                                                  (:req-id unwrapped)
+                                                  false
+                                                  {:error :wire-rpc-dispatch-failed
+                                                   :detail detail})))))))
 
                                       chunk-req?
                                       (let [req-cid (str (:cid unwrapped))
