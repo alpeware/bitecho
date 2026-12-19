@@ -86,16 +86,18 @@
         path (:path event)
         cid (:cid event)
         ptr (when (and ps sub path) (get-in ps [:pointers [sub path]]))
-        blob (when ps (get-in ps [:blobs (or cid (:cid ptr))]))]
-    (if (or ptr blob)
+        cid-matches-ptr? (or (nil? cid) (nil? ptr) (= cid (:cid ptr)))
+        lookup-cid (when cid-matches-ptr? (or cid (:cid ptr)))
+        blob (when (and ps lookup-cid) (get-in ps [:blobs lookup-cid]))]
+    (if (and blob cid-matches-ptr?)
       [state [{:fx/type :fx/telemetry
                :op :rpc-reply
-               :payload {:cid (or (:cid ptr) (:cid blob))
+               :payload {:cid (:cid blob)
                          :pointer ptr
                          :size-bytes (:size-bytes blob)}}]]
       [state [{:fx/type :fx/cas
                :op :get-chunk
-               :cid cid
+               :cid (or cid (:cid ptr))
                :subnet-uri sub
                :path path}]])))
 

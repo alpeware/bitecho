@@ -333,4 +333,12 @@
         (is (false? (:applied? r-spoof-ledger)))
         (is (= :rollup-unknown-escrow (:error r-spoof-ledger)))
         (is (= l0 (:rollup-ledger (:state r-spoof-ledger)))
-            "Fabricated event :rollup-ledger must never overwrite real instance ledger")))))
+            "Fabricated event :rollup-ledger must never overwrite real instance ledger"))
+      ;; Lumen/Axiom 2A M1: when :current-epoch is pinned on instance, event :epoch 0 MUST NOT bypass :enforce
+      (let [inst-pinned (assoc inst-enf :current-epoch 25)
+            r-spoof-ep (subnet/reduce-subnet
+                        inst-pinned
+                        {:type :put-blob :burn 100 :epoch 0 :now-ms 6000
+                         :blob {:blob/cid (:cid c2) :blob/bytes (:bytes c2) :blob/media-type "application/octet-stream"}})]
+        (is (false? (:applied? r-spoof-ep)))
+        (is (= :missing-physics-receipt (:error r-spoof-ep)))))))

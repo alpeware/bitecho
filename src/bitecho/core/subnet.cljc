@@ -863,7 +863,7 @@
                                (receipt/init-physics-receipt-policy))
                            {:subnet-mode (or (:subnet/mode policy) :overlay)
                             :burn-floor burn-floor
-                            :current-epoch (long (or (:epoch event) (:current-epoch event) (:current-epoch instance) 0))
+                            :current-epoch (long (or (:current-epoch instance) (:epoch event) (:current-epoch event) 0))
                             :rollup-ledger (:rollup-ledger instance)
                             :split-policy (:economy/split-policy econ)
                             :event event})

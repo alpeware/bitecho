@@ -10,6 +10,7 @@
             [bitecho.physics.receipt :as receipt]
             [bitecho.schema :as schema]
             [bitecho.transport.rpc :as rpc]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -150,4 +151,28 @@
                   (true? (:ok? sp))
                   (= rpc-cost (+ (:burned sp) (:operator-credit sp) (:subnet-credit sp))))))
           res (tc/quick-check 60 prop-fn)]
-      (is (:pass? res) (pr-str res)))))
+      (is (:pass? res) (pr-str res))))
+  (testing "Axiom/Lumen 2B M1 & L2: :storage/get falls back to :fx/cas when blob missing or CID differs, and invalid :split-policy increments diagnostic"
+    (let [bs #?(:clj (.getBytes "wave2c-blob" "UTF-8") :cljs (.encode (js/TextEncoder.) "wave2c-blob"))
+          cid (str/lower-case (crypto/sha256-hex bs))
+          other-cid (apply str (repeat 64 "f"))
+          k0 (kernel/init-kernel-state)
+          [k1 _] (kernel/step-one k0 {:op :storage/put :genesis-cid sample-genesis :subnet-uri "bitecho.org/obs" :path "p/1" :cid cid :bytes bs :seq 1})
+          ;; Missing local blob (pointer only) -> must emit :fx/cas :get-chunk, NOT telemetry with nil :size-bytes
+          k-no-blob (assoc-in k1 [:durable :physics/storage :blobs] {})
+          [_ fx-missing] (kernel/step-one k-no-blob {:op :storage/get :genesis-cid sample-genesis :subnet-uri "bitecho.org/obs" :path "p/1"})
+          ;; Explicit :cid differing from cached pointer -> must emit :fx/cas :get-chunk for requested cid
+          [_ fx-mismatch] (kernel/step-one k1 {:op :storage/get :genesis-cid sample-genesis :subnet-uri "bitecho.org/obs" :path "p/1" :cid other-cid})
+          ;; Invalid split-policy (< 2500 burn-bps) -> counted :invalid-receipt-split-policy diagnostic
+          [st-bad res-bad] (rpc/reduce-storage-rpc-metering
+                            (rpc/init-storage-metering-state)
+                            {:op :blob-put-chunk :sender "aa" :cid cid :bytes-count 1024
+                             :voucher-balance 100 :voucher-present? true :voucher-verified? true}
+                            {:metering-mode :enforce :write-ech-per-kib 1 :asset-id :ECHO
+                             :split-policy {:burn-bps 100 :operator-bps 9900 :subnet-bps 0}})]
+      (is (= :fx/cas (:fx/type (first fx-missing))))
+      (is (= :get-chunk (:op (first fx-missing))))
+      (is (= :fx/cas (:fx/type (first fx-mismatch))))
+      (is (= other-cid (:cid (first fx-mismatch))))
+      (is (false? (get-in res-bad [:receipt-split :ok?])))
+      (is (= 1 (get-in st-bad [:diagnostics :invalid-receipt-split-policy]))))))

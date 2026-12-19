@@ -1487,25 +1487,29 @@
                          :required-ech raw-cost
                          :balance-ech bal
                          :voucher-failed? v-failed?})]
-        [(if commit?
-           (cond-> (-> (record-dedupe-key st dedupe-key max-entries)
-                       (update-in [:diagnostics :charged] (fnil inc 0))
-                       (update-in [:diagnostics :total-charged-ech] (fnil + 0) raw-cost)
-                       (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost))
-             v-ok? (update-in [:diagnostics :voucher-auth-ok] (fnil inc 0)))
-           st)
-         (cond-> {:ok? true
-                  :mode :enforce
-                  :idempotent-hit? false
-                  :charged-ech raw-cost
-                  :would-charge-ech raw-cost
-                  :voucher-verified? v-ok?}
-           (map? (:split-policy policy))
-           (assoc :receipt-split
-                  (phys-receipt/split-rollup-charge
-                   raw-cost
-                   (:split-policy policy)
-                   {:asset-id (or (:asset-id policy) :ECHO)})))]))))
+        (let [split-res (when (map? (:split-policy policy))
+                          (phys-receipt/split-rollup-charge
+                           raw-cost
+                           (:split-policy policy)
+                           {:asset-id (or (:asset-id policy) :ECHO)}))
+              split-invalid? (and (map? split-res) (false? (:ok? split-res)))]
+          [(if commit?
+             (cond-> (-> (record-dedupe-key st dedupe-key max-entries)
+                         (update-in [:diagnostics :charged] (fnil inc 0))
+                         (update-in [:diagnostics :total-charged-ech] (fnil + 0) raw-cost)
+                         (update-in [:diagnostics :total-would-charge-ech] (fnil + 0) raw-cost))
+               v-ok? (update-in [:diagnostics :voucher-auth-ok] (fnil inc 0))
+               split-invalid? (update-in [:diagnostics :invalid-receipt-split-policy] (fnil inc 0)))
+             (cond-> st
+               split-invalid? (update-in [:diagnostics :invalid-receipt-split-policy] (fnil inc 0))))
+           (cond-> {:ok? true
+                    :mode :enforce
+                    :idempotent-hit? false
+                    :charged-ech raw-cost
+                    :would-charge-ech raw-cost
+                    :voucher-verified? v-ok?}
+             (some? split-res)
+             (assoc :receipt-split split-res))])))))
 
 ;; =============================================================================
 ;; 7. Unified Server-Side RPC Dispatcher (Identical Across `:wire` & `:http`)
