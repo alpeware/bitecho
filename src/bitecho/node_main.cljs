@@ -32,6 +32,7 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.shell.node :as node-shell]
             [bitecho.snapshot.core :as snap]
             [bitecho.state.root :as state-root]
             [bitecho.status.core :as status-core]
@@ -1513,50 +1514,7 @@
 ;; 3. Atomic `state.fressian` & `node-identity.edn` Persistence (`0600`)
 ;; =============================================================================
 
-(defn- write-bytes-atomic!
-  [target-file u8-or-buf]
-  (let [dir (.dirname node-path (str target-file))
-        _ (.mkdirSync node-fs dir #js {:recursive true})
-        tmp-file (.join node-path dir (str ".tmp-" (.-pid js/process) "-" (js/Date.now) "-" (rand-int 1000000)))
-        buf (if (js/Buffer.isBuffer u8-or-buf)
-              u8-or-buf
-              (js/Buffer.from u8-or-buf))]
-    (try
-      (let [fd (.openSync node-fs tmp-file "w" 8r600)]
-        (try
-          (.writeSync node-fs fd buf 0 (.-length buf))
-          (.fsyncSync node-fs fd)
-          (finally
-            (.closeSync node-fs fd))))
-      (try (.chmodSync node-fs tmp-file 8r600) (catch :default _ nil))
-      (.renameSync node-fs tmp-file (str target-file))
-      true
-      (finally
-        (when (.existsSync node-fs tmp-file)
-          (try (.unlinkSync node-fs tmp-file) (catch :default _ nil)))))))
-
 (def ^:private light-state-writers-atom (cursor process-runtime-atom [:writers]))
-
-(defn- write-bytes-atomic-async!
-  "Zero-Sync-IO async atomic write via `fs.promises` with `0600` permissions (BIP-014 / P-ASYNC-2)."
-  [target-file u8-or-buf]
-  (let [target-str (str target-file)
-        dir (.dirname node-path target-str)
-        tmp-file (.join node-path dir (str ".tmp-" (.-pid js/process) "-" (js/Date.now) "-" (rand-int 1000000)))
-        buf (if (js/Buffer.isBuffer u8-or-buf)
-              u8-or-buf
-              (js/Buffer.from u8-or-buf))]
-    (-> (.mkdir node-fsp dir #js {:recursive true})
-        (.then (fn [_] (.writeFile node-fsp tmp-file buf #js {:mode 8r600})))
-        (.then (fn [_]
-                 (-> (.chmod node-fsp tmp-file 8r600)
-                     (.catch (fn [_] nil)))))
-        (.then (fn [_] (.rename node-fsp tmp-file target-str)))
-        (.then (fn [_] true))
-        (.catch (fn [e]
-                  (-> (.unlink node-fsp tmp-file)
-                      (.catch (fn [_] nil))
-                      (.then (fn [_] (js/Promise.reject e)))))))))
 
 (def ^{:doc "BIP-025 §5.3 / BIP-039 Wave A: Cursor into single-authority process-runtime-atom for Node.js light-node storage, cache index, and latency ring buffers."}
   light-runtime-telemetry-atom
@@ -1864,7 +1822,7 @@
                               (state-root/sanitize-state-root-for-persistence st-to-save)
                               (when use-scratch? {:reusable-writer light-snapshot-scratch-writer}))
                      encoded-len (fressian/count-bytes encoded)]
-                 (-> (write-bytes-atomic-async! path-key encoded)
+                 (-> (node-shell/atomic-write-file-async! path-key encoded 0600)
                      (.then (fn [_]
                               (release-scratch!)
                               (let [save-ms (monotonic-elapsed-ms t0-ns)
@@ -1942,7 +1900,7 @@
         (swap! light-runtime-telemetry-atom update-in [:diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
         false)
       (let [encoded (light-core/encode-light-state (state-root/sanitize-state-root-for-persistence state))]
-        (write-bytes-atomic! (str state-file) encoded)
+        (node-shell/atomic-write-file! (str state-file) encoded 0600)
         true))))
 
 (def ^:private light-state-barrier-chains-atom (cursor process-runtime-atom [:barrier-chains]))
@@ -2053,7 +2011,7 @@
                  (catch :default _ false)))
         {:ok? true :cid norm-cid :skipped? true :path dest}
         (do
-          (write-bytes-atomic! dest bs)
+          (node-shell/atomic-write-file! (str dest) bs 0600)
           {:ok? true :cid norm-cid :skipped? false :path dest})))))
 
 (defn save-cache-index!
@@ -2061,7 +2019,7 @@
   [state-dir cache-index]
   (let [idx-path (.join node-path (str state-dir) "cache" "index.fressian")
         encoded (fressian/encode-wire-uncompressed cache-index)]
-    (write-bytes-atomic! idx-path encoded)
+    (node-shell/atomic-write-file! (str idx-path) encoded 0600)
     {:ok? true :bytes (fressian/count-bytes encoded) :path idx-path}))
 
 (defn write-cache-blob-async!
@@ -2070,7 +2028,7 @@
   [state-dir cid bs]
   (if-let [[shard norm-cid] (cache/cid-shard-relpath cid)]
     (let [dest (.join node-path (str state-dir) "cache" "blobs" shard norm-cid)]
-      (-> (write-bytes-atomic-async! dest bs)
+      (-> (node-shell/atomic-write-file-async! (str dest) bs 0600)
           (.then (fn [_] {:ok? true :cid norm-cid :path dest}))
           (.catch (fn [e]
                     (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-write-failed] (fnil inc 0))
@@ -2082,7 +2040,7 @@
   [state-dir cache-index]
   (let [idx-path (.join node-path (str state-dir) "cache" "index.fressian")
         encoded (fressian/encode-wire-uncompressed cache-index)]
-    (-> (write-bytes-atomic-async! idx-path encoded)
+    (-> (node-shell/atomic-write-file-async! (str idx-path) encoded 0600)
         (.then (fn [_] {:ok? true :bytes (fressian/count-bytes encoded) :path idx-path}))
         (.catch (fn [e]
                   (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-index-write-failed] (fnil inc 0))
@@ -2114,6 +2072,77 @@
           (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-unlink-failed] (fnil inc 0))
           false)))))
 
+(defn- apply-cache-effects*
+  [state-file state cache-effects opts {:keys [put-blob! delete-blob! save-index! collect-promise!]}]
+  (let [state-dir (.dirname node-path (str state-file))
+        pinned (set (or (:pinned-cids state) #{}))
+        active (into #{} (keep :pointer/target) (vals (or (:pointers state) {})))
+        max-bytes (long (or (:max-cache-bytes opts)
+                            (:cache-budget-bytes @light-runtime-telemetry-atom)
+                            cache/default-max-cache-bytes))
+        idx0 (or (:cache-index @light-runtime-telemetry-atom) (cache/init-cache-index))
+        [idx1 st1]
+        (reduce
+         (fn [[idx st] eff]
+           (case (:effect eff)
+             :cache-put
+             (let [cid (cache/normalize-cid (:cid eff))
+                   blob (:blob eff)
+                   bs (or (:blob/bytes blob) (:bytes eff))
+                   sz (long (or (:size-bytes eff) (when bs (fressian/count-bytes bs)) 0))
+                   mt (or (:media-type eff) (:blob/media-type blob) "application/octet-stream")]
+               (if (and (string? cid) (some? bs))
+                 (let [res (put-blob! state-dir cid bs)
+                       _ (when collect-promise! (collect-promise! res))
+                       tier (or (:tier eff) (cache/classify-tier cid pinned active))
+                       idx' (cache/record-put idx {:cid cid
+                                                   :size-bytes sz
+                                                   :media-type mt
+                                                   :tier tier})]
+                   [idx' st])
+                 [idx st]))
+
+             (:cache-evict :cache-delete)
+             (let [cid (:cid eff)]
+               (if (string? cid)
+                 (do
+                   (delete-blob! state-dir cid)
+                   (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-evicted] (fnil inc 0))
+                   [(cache/record-evict idx cid)
+                    (update-in st [:diagnostics :cache-blob-evicted] (fnil inc 0))])
+                 [idx st]))
+
+             [idx st]))
+         [idx0 state]
+         cache-effects)
+        ev-res (cache/plan-evictions idx1 {:max-cache-bytes max-bytes
+                                           :pinned-cids pinned
+                                           :active-pointer-cids active})
+        index (:cache-index ev-res)
+        effects (:effects ev-res)
+        st2 (reduce
+             (fn [st eff]
+               (case (:effect eff)
+                 (:cache-evict :cache-delete)
+                 (let [cid (:cid eff)]
+                   (when (string? cid)
+                     (delete-blob! state-dir cid))
+                   st)
+
+                 :diagnose
+                 (if-let [r (:reason eff)]
+                   (do
+                     (swap! light-runtime-telemetry-atom update-in [:diagnostics r] (fnil inc 0))
+                     (update-in st [:diagnostics r] (fnil inc 0)))
+                   st)
+
+                 st))
+             st1
+             effects)]
+    (swap! light-runtime-telemetry-atom assoc :cache-index index)
+    (save-index! state-dir index)
+    st2))
+
 (defn execute-cache-effects!
   "BIP-025 §2.1-2.3 (F1/F8/F9): Strictly non-blocking async hot-path drainer for pure reducer
    `:cache-effects` (`:cache-put`, `:cache-evict`, `:cache-delete`).
@@ -2124,81 +2153,19 @@
   ([state-file state cache-effects opts]
    (if (or (nil? state-file) (str/blank? (str state-file)) (empty? cache-effects))
      state
-     (let [state-dir (.dirname node-path (str state-file))
-           pinned (set (or (:pinned-cids state) #{}))
-           active (into #{} (keep :pointer/target) (vals (or (:pointers state) {})))
-           max-bytes (long (or (:max-cache-bytes opts)
-                               (:cache-budget-bytes @light-runtime-telemetry-atom)
-                               cache/default-max-cache-bytes))
-           max-hot (long (or (:max-inline-hot-blobs opts) 0))
+     (let [max-hot (long (or (:max-inline-hot-blobs opts) 0))
            state-atom (:state-atom opts)
-           idx0 (or (:cache-index @light-runtime-telemetry-atom) (cache/init-cache-index))
-           write-promises (make-io-cell [])
-           [idx1 st1]
-           (reduce
-            (fn [[idx st] eff]
-              (case (:effect eff)
-                :cache-put
-                (let [cid (cache/normalize-cid (:cid eff))
-                      blob (:blob eff)
-                      bs (or (:blob/bytes blob) (:bytes eff))
-                      sz (long (or (:size-bytes eff) (when bs (fressian/count-bytes bs)) 0))
-                      mt (or (:media-type eff) (:blob/media-type blob) "application/octet-stream")]
-                  (if (and (string? cid) (some? bs))
-                    (let [p (write-cache-blob-async! state-dir cid bs)
-                          _ (swap! write-promises conj p)
-                          tier (or (:tier eff) (cache/classify-tier cid pinned active))
-                          idx' (cache/record-put idx {:cid cid
-                                                      :size-bytes sz
-                                                      :media-type mt
-                                                      :tier tier})]
-                      [idx' st])
-                    [idx st]))
-
-                (:cache-evict :cache-delete)
-                (let [cid (:cid eff)]
-                  (if (string? cid)
-                    (do
-                      (delete-cache-blob-async! state-dir cid)
-                      (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-evicted] (fnil inc 0))
-                      [(cache/record-evict idx cid)
-                       (update-in st [:diagnostics :cache-blob-evicted] (fnil inc 0))])
-                    [idx st]))
-
-                [idx st]))
-            [idx0 state]
-            cache-effects)
-           ev-res (cache/plan-evictions idx1 {:max-cache-bytes max-bytes
-                                              :pinned-cids pinned
-                                              :active-pointer-cids active})
-           index (:cache-index ev-res)
-           effects (:effects ev-res)
-           st2 (reduce
-                (fn [st eff]
-                  (case (:effect eff)
-                    (:cache-evict :cache-delete)
-                    (let [cid (:cid eff)]
-                      (when (string? cid)
-                        (delete-cache-blob-async! state-dir cid))
-                      st)
-
-                    :diagnose
-                    (if-let [r (:reason eff)]
-                      (do
-                        (swap! light-runtime-telemetry-atom update-in [:diagnostics r] (fnil inc 0))
-                        (update-in st [:diagnostics r] (fnil inc 0)))
-                      st)
-
-                    st))
-                st1
-                effects)
-           ps @write-promises]
-       (swap! light-runtime-telemetry-atom assoc :cache-index index)
-       (save-cache-index-async! state-dir index)
+           ps-arr #js []
+           st2 (apply-cache-effects*
+                state-file state cache-effects opts
+                {:put-blob! write-cache-blob-async!
+                 :delete-blob! delete-cache-blob-async!
+                 :save-index! save-cache-index-async!
+                 :collect-promise! #(.push ps-arr %)})]
        ;; BIP-025 F8: Retain inline hot copy until async blob writes settle cleanly.
-       (if (and state-atom (seq ps))
+       (if (and state-atom (pos? (.-length ps-arr)))
          (do
-           (-> (.all js/Promise (clj->js ps))
+           (-> (.all js/Promise ps-arr)
                (.then (fn [results]
                         (when (every? #(true? (:ok? %)) (array-seq results))
                           (swap! state-atom cache/prune-inline-hot-blobs max-hot))))
@@ -2214,72 +2181,11 @@
   ([state-file state cache-effects opts]
    (if (or (nil? state-file) (str/blank? (str state-file)) (empty? cache-effects))
      state
-     (let [state-dir (.dirname node-path (str state-file))
-           pinned (set (or (:pinned-cids state) #{}))
-           active (into #{} (keep :pointer/target) (vals (or (:pointers state) {})))
-           max-bytes (long (or (:max-cache-bytes opts)
-                               (:cache-budget-bytes @light-runtime-telemetry-atom)
-                               cache/default-max-cache-bytes))
-           idx0 (or (:cache-index @light-runtime-telemetry-atom) (cache/init-cache-index))
-           [idx1 st1]
-           (reduce
-            (fn [[idx st] eff]
-              (case (:effect eff)
-                :cache-put
-                (let [cid (cache/normalize-cid (:cid eff))
-                      blob (:blob eff)
-                      bs (or (:blob/bytes blob) (:bytes eff))
-                      sz (long (or (:size-bytes eff) (when bs (fressian/count-bytes bs)) 0))
-                      mt (or (:media-type eff) (:blob/media-type blob) "application/octet-stream")]
-                  (if (and (string? cid) (some? bs))
-                    (let [_ (write-cache-blob! state-dir cid bs)
-                          tier (or (:tier eff) (cache/classify-tier cid pinned active))
-                          idx' (cache/record-put idx {:cid cid
-                                                      :size-bytes sz
-                                                      :media-type mt
-                                                      :tier tier})]
-                      [idx' st])
-                    [idx st]))
-
-                (:cache-evict :cache-delete)
-                (let [cid (:cid eff)]
-                  (if (string? cid)
-                    (do
-                      (delete-cache-blob! state-dir cid)
-                      (swap! light-runtime-telemetry-atom update-in [:diagnostics :cache-blob-evicted] (fnil inc 0))
-                      [(cache/record-evict idx cid)
-                       (update-in st [:diagnostics :cache-blob-evicted] (fnil inc 0))])
-                    [idx st]))
-
-                [idx st]))
-            [idx0 state]
-            cache-effects)
-           ev-res (cache/plan-evictions idx1 {:max-cache-bytes max-bytes
-                                              :pinned-cids pinned
-                                              :active-pointer-cids active})
-           index (:cache-index ev-res)
-           effects (:effects ev-res)
-           st2 (reduce
-                (fn [st eff]
-                  (case (:effect eff)
-                    (:cache-evict :cache-delete)
-                    (let [cid (:cid eff)]
-                      (when (string? cid)
-                        (delete-cache-blob! state-dir cid))
-                      st)
-
-                    :diagnose
-                    (if-let [r (:reason eff)]
-                      (do
-                        (swap! light-runtime-telemetry-atom update-in [:diagnostics r] (fnil inc 0))
-                        (update-in st [:diagnostics r] (fnil inc 0)))
-                      st)
-
-                    st))
-                st1
-                effects)]
-       (swap! light-runtime-telemetry-atom assoc :cache-index index)
-       (try (save-cache-index! state-dir index) (catch :default _ nil))
+     (let [st2 (apply-cache-effects*
+                state-file state cache-effects opts
+                {:put-blob! write-cache-blob!
+                 :delete-blob! delete-cache-blob!
+                 :save-index! (fn [sd idx] (try (save-cache-index! sd idx) (catch :default _ nil)))})]
        (cache/prune-inline-hot-blobs st2 (or (:max-inline-hot-blobs opts) 0))))))
 
 (defn hydrate-cache-blob!
@@ -2402,61 +2308,6 @@
         rpc-pk (or (:pubkey-hex opts) (:pubkey opts))
         rpc-sk (:privkey-bytes opts)
         has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))
-        fetch-blob-or-done!
-        (fn [cid]
-          (if-not (and cid (string? cid) (not (str/blank? cid)))
-            (cb @state-atom)
-            (let [hyd (if state-file
-                        (hydrate-cache-blob! state-file @state-atom cid opts)
-                        {:hit? false :state @state-atom})]
-              (if (:hit? hyd)
-                (cb (cache/inject-hydrated-blob (:state hyd) cid (:bytes hyd)))
-                (if-not base
-                  (cb (:state hyd))
-                  (let [legacy-blob-get!
-                        (fn []
-                          (let [sub-for-auth (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
-                                blob-path (str "/artifact/v1/blob/" cid)
-                                hdrs (when has-rpc-creds?
-                                       (node-read-auth-headers rpc-pk rpc-sk "GET" blob-path sub-for-auth))]
-                            (http-get-bytes!
-                             (str base blob-path (when (and sub-for-auth (not (str/blank? (str sub-for-auth))))
-                                                   (str "?subnet=" (js/encodeURIComponent (str sub-for-auth)))))
-                             nil 15000 (when hdrs {:headers hdrs})
-                             (fn [res]
-                               (if-not (:ok? res)
-                                 (cb @state-atom)
-                                 (let [u8 (crypto/compact-u8 (:bytes res))
-                                       actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
-                                   (if (not= actual-cid cid)
-                                     (do
-                                       (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
-                                       (cb @state-atom))
-                                     (do
-                                       (when state-dir
-                                         (try (write-cache-blob! state-dir cid u8) (catch :default _ nil)))
-                                       (cb (cache/inject-hydrated-blob @state-atom cid u8))))))))))]
-                    (if has-rpc-creds?
-                      (ln-shared/storage-rpc-get-blob!
-                       state-atom
-                       {:cid cid
-                        :subnet (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
-                        :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-                        :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
-                       {:pubkey-hex rpc-pk
-                        :privkey-bytes rpc-sk
-                        :relay-url base
-                        :relay-only? true
-                        :wire-available? false}
-                       {:send-http-rpc! node-http-rpc-sender!}
-                       (fn [rpc-res]
-                         (if (:ok? rpc-res)
-                           (let [u8 (crypto/compact-u8 (:bytes rpc-res))]
-                             (when state-dir
-                               (try (write-cache-blob! state-dir cid u8) (catch :default _ nil)))
-                             (cb (cache/inject-hydrated-blob @state-atom cid u8)))
-                           (legacy-blob-get!))))
-                      (legacy-blob-get!))))))))
         sync? (boolean (or (true? (get cmd-map "sync"))
                            (true? (:sync cmd-map))
                            (true? (:sync? cmd-map))))
@@ -2475,85 +2326,86 @@
         hot-blob? (boolean (and fallback-cid
                                 (or (get-in @state-atom [:artifact-blobs fallback-cid])
                                     (get-in @state-atom [:blobs fallback-cid]))))
-        fetch-synced-blob!
-        (fn [target-cid]
+        fetch-blob!
+        (fn [target-cid sync-mark?]
           (if-not (and target-cid (string? target-cid) (not (str/blank? target-cid)))
             (cb @state-atom)
-            (let [done-cb (fn [st]
-                            (if (or (get-in st [:artifact-blobs target-cid])
-                                    (get-in st [:blobs target-cid]))
-                              (cb (vary-meta st assoc :bitecho/sync-completed? true))
-                              (cb st)))]
-              (if-let [hot (or (get-in @state-atom [:artifact-blobs target-cid])
-                               (get-in @state-atom [:blobs target-cid]))]
+            (let [done-cb (if sync-mark?
+                            (fn [st]
+                              (if (or (get-in st [:artifact-blobs target-cid])
+                                      (get-in st [:blobs target-cid]))
+                                (cb (vary-meta st assoc :bitecho/sync-completed? true))
+                                (cb st)))
+                            cb)
+                  commit-blob! (fn [u8]
+                                 (when state-dir
+                                   (try (write-cache-blob! state-dir target-cid u8) (catch :default _ nil)))
+                                 (done-cb (cache/inject-hydrated-blob @state-atom target-cid u8)))
+                  hot (when sync-mark?
+                        (or (get-in @state-atom [:artifact-blobs target-cid])
+                            (get-in @state-atom [:blobs target-cid])))]
+              (if hot
                 (done-cb (cache/inject-hydrated-blob @state-atom target-cid hot))
                 (let [hyd (if state-file
                             (hydrate-cache-blob! state-file @state-atom target-cid opts)
                             {:hit? false :state @state-atom})]
                   (if (:hit? hyd)
                     (done-cb (cache/inject-hydrated-blob (:state hyd) target-cid (:bytes hyd)))
-                    (let [orig-cb cb]
-                      (if-not base
-                        (orig-cb (:state hyd))
-                        (let [legacy-blob-get!
-                              (fn []
-                                (let [sub-for-auth (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
-                                      blob-path (str "/artifact/v1/blob/" target-cid)
-                                      hdrs (when has-rpc-creds?
-                                             (node-read-auth-headers rpc-pk rpc-sk "GET" blob-path sub-for-auth))]
-                                  (http-get-bytes!
-                                   (str base blob-path (when (and sub-for-auth (not (str/blank? (str sub-for-auth))))
-                                                         (str "?subnet=" (js/encodeURIComponent (str sub-for-auth)))))
-                                   nil 15000 (when hdrs {:headers hdrs})
-                                   (fn [res]
-                                     (if-not (:ok? res)
-                                       (orig-cb @state-atom)
-                                       (let [u8 (crypto/compact-u8 (:bytes res))
-                                             actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
-                                         (if (not= actual-cid target-cid)
-                                           (do
-                                             (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
-                                             (orig-cb @state-atom))
-                                           (do
-                                             (when state-dir
-                                               (try (write-cache-blob! state-dir target-cid u8) (catch :default _ nil)))
-                                             (done-cb (cache/inject-hydrated-blob @state-atom target-cid u8))))))))))]
-                          (if has-rpc-creds?
-                            (ln-shared/storage-rpc-get-blob!
-                             state-atom
-                             {:cid target-cid
-                              :subnet (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
-                              :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
-                              :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
-                             {:pubkey-hex rpc-pk
-                              :privkey-bytes rpc-sk
-                              :relay-url base
-                              :relay-only? true
-                              :wire-available? false}
-                             {:send-http-rpc! node-http-rpc-sender!}
-                             (fn [rpc-res]
-                               (if (:ok? rpc-res)
-                                 (let [u8 (crypto/compact-u8 (:bytes rpc-res))]
-                                   (when state-dir
-                                     (try (write-cache-blob! state-dir target-cid u8) (catch :default _ nil)))
-                                   (done-cb (cache/inject-hydrated-blob @state-atom target-cid u8)))
-                                 (legacy-blob-get!))))
-                            (legacy-blob-get!)))))))))))]
+                    (if-not base
+                      (cb (:state hyd))
+                      (let [sub-for-auth (or (get cmd-map "subnet_id") (:subnet-id cmd-map) (:subnet-id @state-atom))
+                            legacy-blob-get!
+                            (fn []
+                              (let [blob-path (str "/artifact/v1/blob/" target-cid)
+                                    hdrs (when has-rpc-creds?
+                                           (node-read-auth-headers rpc-pk rpc-sk "GET" blob-path sub-for-auth))]
+                                (http-get-bytes!
+                                 (str base blob-path (when (and sub-for-auth (not (str/blank? (str sub-for-auth))))
+                                                       (str "?subnet=" (js/encodeURIComponent (str sub-for-auth)))))
+                                 nil 15000 (when hdrs {:headers hdrs})
+                                 (fn [res]
+                                   (if-not (:ok? res)
+                                     (cb @state-atom)
+                                     (let [u8 (crypto/compact-u8 (:bytes res))
+                                           actual-cid (try (data/compute-cid u8) (catch :default _ nil))]
+                                       (if (not= actual-cid target-cid)
+                                         (do
+                                           (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                                           (cb @state-atom))
+                                         (commit-blob! u8))))))))]
+                        (if has-rpc-creds?
+                          (ln-shared/storage-rpc-get-blob!
+                           state-atom
+                           {:cid target-cid
+                            :subnet sub-for-auth
+                            :voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+                            :spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))}
+                           {:pubkey-hex rpc-pk
+                            :privkey-bytes rpc-sk
+                            :relay-url base
+                            :relay-only? true
+                            :wire-available? false}
+                           {:send-http-rpc! node-http-rpc-sender!}
+                           (fn [rpc-res]
+                             (if (:ok? rpc-res)
+                               (commit-blob! (crypto/compact-u8 (:bytes rpc-res)))
+                               (legacy-blob-get!))))
+                          (legacy-blob-get!))))))))))]
     (cond
       explicit-cid
       (if-let [hot (or (get-in @state-atom [:artifact-blobs explicit-cid])
                        (get-in @state-atom [:blobs explicit-cid]))]
         (cb (cache/inject-hydrated-blob @state-atom explicit-cid hot))
-        (fetch-blob-or-done! explicit-cid))
+        (fetch-blob! explicit-cid false))
 
       (and (not sync?) fallback-cid)
       (if hot-blob?
         (cb @state-atom)
-        (fetch-blob-or-done! fallback-cid))
+        (fetch-blob! fallback-cid false))
 
       (not (and base norm-path))
       (if fallback-cid
-        (if hot-blob? (cb @state-atom) (fetch-blob-or-done! fallback-cid))
+        (if hot-blob? (cb @state-atom) (fetch-blob! fallback-cid false))
         (cb @state-atom))
 
       :else
@@ -2568,10 +2420,10 @@
                     hyd @hb]
                 (cond
                   (:ok? hyd)
-                  (fetch-synced-blob! (:cid hyd))
+                  (fetch-blob! (:cid hyd) true)
 
                   (= :stale-remote-pointer (:error hyd))
-                  (fetch-synced-blob! fallback-cid)
+                  (fetch-blob! fallback-cid true)
 
                   :else
                   (on-invalid))))
@@ -2585,11 +2437,11 @@
                  url 10000 hdrs
                  (fn [body]
                    (if-not (and (string? body) (not (str/blank? body)))
-                     (fetch-synced-blob! fallback-cid)
+                     (fetch-blob! fallback-cid true)
                      (let [parsed (or (try (edn/read-string body) (catch :default _ nil))
                                       (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
                            raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))]
-                       (apply-remote-pointer! raw-ptr #(fetch-synced-blob! fallback-cid))))))))]
+                       (apply-remote-pointer! raw-ptr #(fetch-blob! fallback-cid true))))))))]
         (if has-rpc-creds?
           (ln-shared/storage-rpc-pointer-get!
            state-atom
@@ -2995,7 +2847,7 @@
                :file-size (fn [sf] (if (.existsSync node-fs (str sf)) (.-size (.statSync node-fs (str sf))) 0))
                :write-cache-blob! write-cache-blob!
                :save-cache-index! save-cache-index!
-               :write-state-atomic! (fn [sf bs] (write-bytes-atomic! (str sf) bs))
+               :write-state-atomic! #(node-shell/atomic-write-file! (str %1) %2 0600)
                :inc-diag! (fn [_] nil)})]
      (when (:migrated? res)
        (swap! light-runtime-telemetry-atom assoc
@@ -3035,7 +2887,7 @@
                (when (light-core/legacy-v0238-state? decoded)
                  (let [bak-path (str state-file ".v0238.bak")]
                    (when-not (.existsSync node-fs bak-path)
-                     (try (write-bytes-atomic! bak-path buf) (catch :default _ nil)))))
+                     (try (node-shell/atomic-write-file! bak-path buf 0600) (catch :default _ nil)))))
                (let [migrated-v0238 (light-core/migrate-light-state decoded)
                      mig-res (migrate-legacy-state-file! (str state-file) migrated-v0238 opts)]
                  (if (:ok? mig-res)
@@ -3072,6 +2924,14 @@
       (let [env-pw (aget (.-env js/process) "BITECHO_KEYSTORE_PASSPHRASE")]
         {:passphrase (when (and (string? env-pw) (not (str/blank? env-pw))) env-pw)
          :diagnostics []}))))
+
+(defn- write-sealed-keystore!
+  [enc-file ks-opts verify?]
+  (let [sealed-ks (kp/seal-keystore-edn ks-opts)]
+    (node-shell/atomic-write-file! (str enc-file) (pr-str sealed-ks) 0600)
+    (when verify?
+      (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8"))
+                            (:passphrase ks-opts)))))
 
 (defn load-or-create-light-identity!
   "Loads or creates persistent light-node identity in `<state-dir>/identity/` with `0600` permissions,
@@ -3180,17 +3040,17 @@
                                  :key (:key-pem edn-data)
                                  :fingerprint fp}}]
            (if-not (str/blank? (str passphrase))
-             (let [sealed-ks (kp/seal-keystore-edn {:pubkey (:pubkey-hex edn-data)
-                                                    :seed-bytes seed
-                                                    :passphrase passphrase
-                                                    :iterations kdf-iters
-                                                    :created-ms (.now js/Date)
-                                                    :metadata {:cert-pem (:cert-pem edn-data)
-                                                               :key-pem (:key-pem edn-data)
-                                                               :fingerprint fp
-                                                               :ice-creds (:ice-creds edn-data)}})
-                   _ (write-bytes-atomic! enc-file (js/Buffer.from (pr-str sealed-ks) "utf8"))
-                   verify-open (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8")) passphrase)]
+             (let [verify-open (write-sealed-keystore! enc-file
+                                                       {:pubkey (:pubkey-hex edn-data)
+                                                        :seed-bytes seed
+                                                        :passphrase passphrase
+                                                        :iterations kdf-iters
+                                                        :created-ms (.now js/Date)
+                                                        :metadata {:cert-pem (:cert-pem edn-data)
+                                                                   :key-pem (:key-pem edn-data)
+                                                                   :fingerprint fp
+                                                                   :ice-creds (:ice-creds edn-data)}}
+                                                       true)]
                (when-not (:ok? verify-open)
                  (throw (ex-info "Keystore migration verification failed"
                                  {:error :keystore-unlock-failed})))
@@ -3241,13 +3101,14 @@
                                           :ice-creds ice-creds}
                                          (:metadata-patch fresh-pqc))
                             (:ok? fresh-kem) (merge (:metadata-patch fresh-kem)))
-                   sealed-ks (kp/seal-keystore-edn {:pubkey pub-hex
-                                                    :seed-bytes seed
-                                                    :passphrase passphrase
-                                                    :iterations kdf-iters
-                                                    :created-ms (.now js/Date)
-                                                    :metadata meta-m})
-                   _ (write-bytes-atomic! enc-file (js/Buffer.from (pr-str sealed-ks) "utf8"))
+                   _ (write-sealed-keystore! enc-file
+                                             {:pubkey pub-hex
+                                              :seed-bytes seed
+                                              :passphrase passphrase
+                                              :iterations kdf-iters
+                                              :created-ms (.now js/Date)
+                                              :metadata meta-m}
+                                             false)
                    provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
                    pqc-live {:principal-id (:principal-id fresh-pqc)
                              :sig-alg (:sig-alg fresh-pqc)
@@ -3282,7 +3143,7 @@
                                :key-pem key-pem
                                :fingerprint fp
                                :ice-creds ice-creds}
-                 _ (write-bytes-atomic! identity-file (js/Buffer.from (pr-str data-to-save) "utf8"))
+                 _ (node-shell/atomic-write-file! (str identity-file) (pr-str data-to-save) 0600)
                  provider (kp/make-memory-key-provider seed :legacy-file-0600)]
              {:node-id :light-node
               :key-provider provider
@@ -3578,16 +3439,16 @@
               _ (.mkdirSync node-fs identity-dir #js {:recursive true})
               enc-file (.join node-path identity-dir "keystore.enc.edn")
               seed (kp/extract-ed25519-seed (:privkey-bytes identity))
-              sealed-ks (kp/seal-keystore-edn {:pubkey (:pubkey-hex identity)
-                                               :seed-bytes seed
-                                               :passphrase passphrase
-                                               :created-ms (.now js/Date)
-                                               :metadata {:cert-pem (get-in identity [:cert-data :cert])
-                                                          :key-pem (get-in identity [:cert-data :key])
-                                                          :fingerprint (:fingerprint identity)
-                                                          :ice-creds (:ice-creds identity)}})
-              _ (write-bytes-atomic! enc-file (js/Buffer.from (pr-str sealed-ks) "utf8"))
-              verify-open (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8")) passphrase)]
+              verify-open (write-sealed-keystore! enc-file
+                                                  {:pubkey (:pubkey-hex identity)
+                                                   :seed-bytes seed
+                                                   :passphrase passphrase
+                                                   :created-ms (.now js/Date)
+                                                   :metadata {:cert-pem (get-in identity [:cert-data :cert])
+                                                              :key-pem (get-in identity [:cert-data :key])
+                                                              :fingerprint (:fingerprint identity)
+                                                              :ice-creds (:ice-creds identity)}}
+                                                  true)]
           (if-not (:ok? verify-open)
             (cb {:ok? false
                  :state @state-atom
@@ -3697,13 +3558,13 @@
                                           :fingerprint (:fingerprint identity)
                                           :ice-creds (:ice-creds identity)}
                                          (:metadata-patch bundle))
-                      sealed-ks (kp/seal-keystore-edn {:pubkey (:pubkey-hex identity)
-                                                       :seed-bytes seed
-                                                       :passphrase passphrase
-                                                       :created-ms (.now js/Date)
-                                                       :metadata meta-merged})
-                      _ (write-bytes-atomic! enc-file (js/Buffer.from (pr-str sealed-ks) "utf8"))
-                      verify-open (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8")) passphrase)
+                      verify-open (write-sealed-keystore! enc-file
+                                                          {:pubkey (:pubkey-hex identity)
+                                                           :seed-bytes seed
+                                                           :passphrase passphrase
+                                                           :created-ms (.now js/Date)
+                                                           :metadata meta-merged}
+                                                          true)
                       verify-mldsa (when (:ok? verify-open) (kp/open-keystore-mldsa65 verify-open))]
                   (if-not (and (:ok? verify-open) (:ok? verify-mldsa) (:present? verify-mldsa))
                     (cb {:ok? false
@@ -3823,7 +3684,7 @@
                   (if-not (:modified? prov)
                     true
                     (do
-                      (write-bytes-atomic! enc-file (js/Buffer.from (pr-str (:keystore-map prov)) "utf8"))
+                      (node-shell/atomic-write-file! (str enc-file) (pr-str (:keystore-map prov)) 0600)
                       (let [reopen (try (kp/open-keystore-edn (edn/read-string (.readFileSync node-fs enc-file "utf8")) passphrase)
                                         (catch :default _ nil))
                             rekem (when (:ok? reopen) (kp/open-keystore-kem-keys reopen))]
@@ -5338,7 +5199,7 @@
                     (.update %)
                     (.digest "hex")
                     str/lower-case)
-   :write-bytes-atomic! write-bytes-atomic!})
+   :write-bytes-atomic! #(node-shell/atomic-write-file! (str %1) %2 0600)})
 
 (defn- enrich-artifact-cmd-map
   [verb cmd-map]
@@ -5346,7 +5207,7 @@
 
 (defn- maybe-write-artifact-out-file!
   "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
-   (`write-bytes-atomic!`) and returns `{:applied? true :ok? true :response <compact-receipt>}`.
+   (`node-shell/atomic-write-file!`) and returns `{:applied? true :ok? true :response <compact-receipt>}`.
    On error, fails closed with canonical `:artifact-out-write-failed` + counted Rule 5 `:diagnose`."
   [verb cmd-map resp state-atom]
   (ln-shared/maybe-write-artifact-out-file! verb cmd-map resp state-atom node-artifact-io))
@@ -5549,6 +5410,37 @@
                                           (str "cid-mismatch:" got-cid "!=" expected-cid))})))))))]
      (attempt! 0))))
 
+(defn- run-bounded-workers!
+  "BIP-048 §5.2: Runs `total-count` indexed async tasks with bounded concurrency `max-conc`.
+   `start-item!` receives `(idx on-ok! on-fail! cancelled?)`; invokes `on-all-done!` once all complete."
+  [total-count max-conc start-item! on-all-done!]
+  (if (<= total-count 0)
+    (on-all-done!)
+    (let [state #js {:next 0 :inflight 0 :done 0 :failed false}
+          cancelled? (fn [] (.-failed state))]
+      (letfn [(on-ok! []
+                (set! (.-inflight state) (dec (.-inflight state)))
+                (when-not (.-failed state)
+                  (let [dc (inc (.-done state))]
+                    (set! (.-done state) dc)
+                    (if (= dc total-count)
+                      (on-all-done!)
+                      (pump!)))))
+              (on-fail! [report!]
+                (set! (.-inflight state) (dec (.-inflight state)))
+                (when-not (.-failed state)
+                  (set! (.-failed state) true)
+                  (report!)))
+              (pump! []
+                (while (and (not (.-failed state))
+                            (< (.-inflight state) max-conc)
+                            (< (.-next state) total-count))
+                  (let [idx (.-next state)]
+                    (set! (.-next state) (inc idx))
+                    (set! (.-inflight state) (inc (.-inflight state)))
+                    (start-item! idx on-ok! on-fail! cancelled?))))]
+        (pump!)))))
+
 (defn- handle-node-artifact-put-chunked!
   "BIP-044 / BIP-017a Node.js light-node handler for `artifact-put-chunked`:
    - Slices `--file` via pure `chunk-const/plan-chunk-slices` (never base64-inlines over ctl).
@@ -5605,10 +5497,6 @@
             (if (and (map? chunk-metas) (:read-error chunk-metas))
               (fail! "file-read-failed" (:read-error chunk-metas))
               (let [total-sha256 (.digest total-hasher "hex")
-                    next-idx (make-io-cell 0)
-                    in-flight (make-io-cell 0)
-                    failed? (make-io-cell false)
-                    done-count (make-io-cell 0)
                     total-chunks (count chunk-metas)
                     close-fd! (fn [] (try (.closeSync node-fs fd) (catch :default _ nil)))
                     on-all-chunks-uploaded!
@@ -5698,37 +5586,25 @@
                                                        "artifact-pointer-upload-failed")
                                                      (or error (str "http-" status ":" body))
                                                      {"status" status "cid" blob-cid "manifest_cid" mcid})))))))))))))))]
-                (letfn [(pump! []
-                          (while (and (not @failed?)
-                                      (< @in-flight max-conc)
-                                      (< @next-idx total-chunks))
-                            (let [idx @next-idx]
-                              (swap! next-idx inc)
-                              (swap! in-flight inc)
-                              (let [{:keys [offset size cid]} (nth chunk-metas idx)
-                                    buf (.alloc js/Buffer size)
-                                    nread (.readSync node-fs fd buf 0 size offset)]
-                                (if (not= nread size)
-                                  (do
-                                    (reset! failed? true)
-                                    (close-fd!)
-                                    (fail! "file-read-failed" (str "short-read-chunk-" idx)))
-                                  (upload-blob-with-retry!
-                                   base-url buf "application/octet-stream" cid chunk-const/default-max-retries-per-chunk
-                                   (:privkey-bytes identity) owner-pk
-                                   (fn [cres]
-                                     (swap! in-flight dec)
-                                     (when-not @failed?
-                                       (if-not (:ok? cres)
-                                         (do
-                                           (reset! failed? true)
-                                           (close-fd!)
-                                           (fail! "chunk-upload-failed" (:error cres) {"chunk_index" idx "chunk_cid" cid}))
-                                         (let [dc (swap! done-count inc)]
-                                           (if (= dc total-chunks)
-                                             (on-all-chunks-uploaded!)
-                                             (pump!))))))))))))]
-                  (pump!))))))))))
+                (run-bounded-workers!
+                 total-chunks max-conc
+                 (fn [idx on-ok! on-fail! cancelled?]
+                   (let [{:keys [offset size cid]} (nth chunk-metas idx)
+                         buf (.alloc js/Buffer size)
+                         nread (.readSync node-fs fd buf 0 size offset)]
+                     (if (not= nread size)
+                       (on-fail! #(do (close-fd!) (fail! "file-read-failed" (str "short-read-chunk-" idx))))
+                       (upload-blob-with-retry!
+                        base-url buf "application/octet-stream" cid chunk-const/default-max-retries-per-chunk
+                        (:privkey-bytes identity) owner-pk
+                        (fn [cres]
+                          (when-not (cancelled?)
+                            (if (:ok? cres)
+                              (on-ok!)
+                              (on-fail! #(do (close-fd!)
+                                             (fail! "chunk-upload-failed" (:error cres)
+                                                    {"chunk_index" idx "chunk_cid" cid}))))))))))
+                 on-all-chunks-uploaded!)))))))))
 
 (defn- handle-node-artifact-get-chunked!
   "BIP-044 / BIP-017a Node.js light-node handler for `artifact-get-chunked`:
@@ -5777,26 +5653,22 @@
                                conc-clamp (chunk-const/clamp-cap :concurrency chunk-const/max-fetch-concurrency-940mb req-conc)
                                max-conc (max 1 (long (:value conc-clamp)))
                                results-arr (js/Array. total-chunks)
-                               next-idx (make-io-cell 0)
-                               in-flight (make-io-cell 0)
-                               done-count (make-io-cell 0)
-                               failed? (make-io-cell false)
                                finish-assembly!
                                (fn []
                                  (let [hasher (.createHash node-crypto "sha256")
                                        write-out? (and (string? out-file) (not (str/blank? out-file)))
                                        tmp-out (when write-out? (str out-file ".tmp." (.now js/Date)))
-                                       fd-ref (make-io-cell nil)]
+                                       fd-box #js {:fd nil}]
                                    (try
                                      (when tmp-out
-                                       (reset! fd-ref (.openSync node-fs tmp-out "w")))
+                                       (set! (.-fd fd-box) (.openSync node-fs tmp-out "w")))
                                      (dotimes [i total-chunks]
                                        (let [buf (aget results-arr i)]
                                          (.update hasher buf)
-                                         (when-let [fd @fd-ref] (.writeSync node-fs fd buf))))
-                                     (when-let [fd @fd-ref]
+                                         (when-let [fd (.-fd fd-box)] (.writeSync node-fs fd buf))))
+                                     (when-let [fd (.-fd fd-box)]
                                        (.closeSync node-fs fd)
-                                       (reset! fd-ref nil))
+                                       (set! (.-fd fd-box) nil))
                                      (let [got-sha (.digest hasher "hex")]
                                        (if (not= got-sha expected-sha)
                                          (do
@@ -5812,10 +5684,10 @@
                                                                         "chunks_count" total-chunks}
                                                                  write-out? (assoc "out_file" out-file))}))))
                                      (catch :default e
-                                       (when-let [fd @fd-ref] (try (.closeSync node-fs fd) (catch :default _ nil)))
+                                       (when-let [fd (.-fd fd-box)] (try (.closeSync node-fs fd) (catch :default _ nil)))
                                        (when tmp-out (try (.unlinkSync node-fs tmp-out) (catch :default _ nil)))
                                        (fail! "assemble-failed" (.-message e))))))]
-                           (letfn [(fetch-one! [idx attempt]
+                           (letfn [(fetch-one! [idx attempt on-ok! on-fail! cancelled?]
                                      (let [ch (nth chunks idx)
                                            cid (get ch "cid")
                                            exp-sz (long (get ch "size"))
@@ -5828,36 +5700,26 @@
                                                           (.digest (.update (.createHash node-crypto "sha256") bytes) "hex"))
                                                 ok? (and (= 200 status) bytes (= (.-length bytes) exp-sz) (= got-cid cid))]
                                             (cond
-                                              @failed? nil
+                                              (cancelled?) (on-ok!)
 
                                               ok?
                                               (do
                                                 (aset results-arr idx bytes)
-                                                (swap! in-flight dec)
-                                                (let [dc (swap! done-count inc)]
-                                                  (if (= dc total-chunks)
-                                                    (finish-assembly!)
-                                                    (pump!))))
+                                                (on-ok!))
 
                                               (< attempt chunk-const/default-max-retries-per-chunk)
-                                              (js/setTimeout #(fetch-one! idx (inc attempt)) (* 250 (inc attempt)))
+                                              (js/setTimeout #(fetch-one! idx (inc attempt) on-ok! on-fail! cancelled?)
+                                                             (* 250 (inc attempt)))
 
                                               :else
-                                              (do
-                                                (reset! failed? true)
-                                                (swap! in-flight dec)
-                                                (fail! "chunk-fetch-failed"
-                                                       (or error (str "http-" status "-cid-" got-cid))
-                                                       {"chunk_index" idx "chunk_cid" cid}))))))))
-                                   (pump! []
-                                     (while (and (not @failed?)
-                                                 (< @in-flight max-conc)
-                                                 (< @next-idx total-chunks))
-                                       (let [idx @next-idx]
-                                         (swap! next-idx inc)
-                                         (swap! in-flight inc)
-                                         (fetch-one! idx 0))))]
-                             (pump!))))))))))]
+                                              (on-fail! #(fail! "chunk-fetch-failed"
+                                                                (or error (str "http-" status "-cid-" got-cid))
+                                                                {"chunk_index" idx "chunk_cid" cid}))))))))]
+                             (run-bounded-workers!
+                              total-chunks max-conc
+                              (fn [idx on-ok! on-fail! cancelled?]
+                                (fetch-one! idx 0 on-ok! on-fail! cancelled?))
+                              finish-assembly!))))))))))]
         (cond
           (and (string? raw-cid) (re-matches #"^[0-9a-fA-F]{64}$" (str/trim raw-cid)))
           (fetch-manifest! (str/lower-case (str/trim raw-cid)))
@@ -6153,7 +6015,7 @@
                              "events_out" canon-events-out}
                   json-str (write-json-str ctrl-info)]
               (try
-                (write-bytes-atomic! ctrl-file (js/Buffer.from json-str "utf8"))
+                (node-shell/atomic-write-file! ctrl-file json-str 0600)
                 (catch :default _ nil))))]
       (.once server "error"
              (fn [err]
@@ -6187,16 +6049,6 @@
       (.write stdout "" (fn [] (.exit js/process code)))
       (.exit js/process code))))
 
-(defn- write-utf8-atomic!
-  [path content]
-  (try
-    (let [tmp-path (str path ".tmp." (.-pid js/process) "." (js/Date.now))]
-      (.writeFileSync node-fs tmp-path content "utf8")
-      (.renameSync node-fs tmp-path path)
-      {:ok? true})
-    (catch :default e
-      {:ok? false :error (.-message e)})))
-
 (defn run-ctl!
   "Executes a CLI command against a running light-node daemon via loopback control socket on Node.js.
    BIP-039 Wave B (Lumen L4): supports `--cmd-file <json>` without a positional subverb."
@@ -6215,7 +6067,12 @@
      {:emit! (fn [p] (emit-json-line! p))
       :emit-raw! (fn [s] (println s))
       :finish! (fn [_r code] (exit-after-stdout-drain! code))
-      :write-utf8! write-utf8-atomic!
+      :write-utf8! (fn [p s]
+                     (try
+                       (node-shell/atomic-write-file! p s 0600)
+                       {:ok? true}
+                       (catch :default e
+                         {:ok? false :error (.-message e)})))
       :control-exists? (fn [sd] (.existsSync node-fs (.join node-path sd "control.json")))
       :read-control-json (fn [sd]
                            (try (parse-json-safe (.readFileSync node-fs (.join node-path sd "control.json") "utf8"))
