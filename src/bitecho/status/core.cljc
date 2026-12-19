@@ -1320,10 +1320,12 @@
         (some? metering-wire) (assoc "storage_rpc_metering" metering-wire)))))
 
 (defn init-full-node-runtime-metrics
-  "BIP-048 Wave 2.5 Patch 5 (Pure Sans-IO, Rule 4):
-   Initializes the single-authority full-node runtime metrics, status cache/rate-limiter,
-   shutdown flag, scratch-buffer guard, and off-heap attribution anchor state."
-  [{:keys [status-rate-limiter scratch-guard]}]
+  "BIP-048 Wave 2.5 Patch 5 + §5.2 Slice A1-1 (Pure Sans-IO, Rule 4):
+   Initializes the single-authority full-node root state map (metrics, status cache/rate-limiter,
+   shutdown flag, scratch-buffer guard, off-heap attribution anchor, obs-router, defense-state,
+   peer replication queue, passthrough registry, subnet policies, and persistence caches)."
+  [{:keys [status-rate-limiter scratch-guard obs-router defense-state
+           peer-replication-queue default-storage-metering default-voucher-ledger]}]
   {:loop-lag-samples []
    :snapshot-encode-samples []
    :last-snapshot-encode-ms 0
@@ -1349,7 +1351,22 @@
    :scratch-guard scratch-guard
    :runtime-baseline-ab nil
    :post-gc-anchor {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}
-   :attr-gap-hysteresis-high? false})
+   :attr-gap-hysteresis-high? false
+   :obs-router obs-router
+   :defense-state defense-state
+   :peer-replication-queue peer-replication-queue
+   :active-subnet-policies {}
+   :default-storage-metering default-storage-metering
+   :default-voucher-ledger default-voucher-ledger
+   :mesh-chunk-read-active 0
+   :peer-mesh-chunk-handlers {}
+   :passthrough-registry {:next-id 1
+                          :active-pairs {}
+                          :draining-order []
+                          :active-timers 0}
+   :last-saved-snapshots {}
+   :validator-writer-atoms {}
+   :anon-agent-id-seq 0})
 
 (defn transition-full-node-runtime-metrics
   "BIP-048 Wave 2.5 Patch 5 (Pure Sans-IO, Rule 4):

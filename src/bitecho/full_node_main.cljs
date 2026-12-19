@@ -84,11 +84,6 @@
   "Current Node.js Full / Infra Node release version."
   config/version)
 
-(def ^:private obs-router-atom (atom (obs/init-sink-router {:node-id "full-node"})))
-(def ^:private defense-state-atom
-  (atom (defense/init-defense-state
-         {:cookie-secret (.toString (.randomBytes node-crypto 32) "hex")})))
-
 (def ^:private peer-http-agent
   "BIP-027 S6.4: Dedicated bounded outbound `http.Agent` for peer heartbeats & control plane."
   (let [AgentCtor (.-Agent ^js node-http)
@@ -109,10 +104,6 @@
                         :maxFreeSockets (:max-free-sockets cfg)
                         :timeout (:timeout-ms cfg)})))
 
-(def ^:private peer-replication-queue-atom
-  "Single-authority bounded per-peer replication queue state (Rules 4, 5)."
-  (atom (core-infra/init-peer-replication-queue)))
-
 (def ^:private peer-https-agent
   "BIP-028 Phase 1: Dedicated bounded outbound `https.Agent` (replaces unbounded `https.globalAgent`)."
   (let [AgentCtor (.-Agent ^js node-https)
@@ -122,10 +113,28 @@
                         :maxFreeSockets (:max-free-sockets cfg)
                         :timeout (:timeout-ms cfg)})))
 
-(def ^:private runtime-metrics-atom
+(defonce ^:private runtime-metrics-atom
   (atom (status-core/init-full-node-runtime-metrics
          {:status-rate-limiter (incident/init-status-rate-limiter)
-          :scratch-guard (state-root/init-scratch-buffer-guard)})))
+          :scratch-guard (state-root/init-scratch-buffer-guard)
+          :obs-router (obs/init-sink-router {:node-id "full-node"})
+          :defense-state (defense/init-defense-state
+                          {:cookie-secret (.toString (.randomBytes node-crypto 32) "hex")})
+          :peer-replication-queue (core-infra/init-peer-replication-queue)
+          :default-storage-metering (transport-rpc/init-storage-metering-state)
+          :default-voucher-ledger (transport-rpc/init-voucher-ledger-state)})))
+
+(defn- root-key-cursor
+  "Non-nil `IDeref`/`ISwap` cursor backed by `(get @runtime-metrics-atom k)` (zero extra atoms)."
+  [k]
+  (reify
+    IDeref
+    (-deref [_] (get @runtime-metrics-atom k))
+    ISwap
+    (-swap! [_ f] (get (swap! runtime-metrics-atom update k f) k))
+    (-swap! [_ f a] (get (swap! runtime-metrics-atom update k f a) k))
+    (-swap! [_ f a b] (get (swap! runtime-metrics-atom update k f a b) k))
+    (-swap! [_ f a b xs] (get (swap! runtime-metrics-atom update k #(apply f % a b xs)) k))))
 
 (defn- running-bundle-sha256
   "Computes and caches the SHA-256 hex digest of the currently executing Node.js bundle once."
@@ -164,13 +173,14 @@
                                            :diag-reason :event-loop-lag-high})]
                     (swap! runtime-metrics-atom
                            (fn [m]
-                             (cond-> (assoc m :loop-lag-samples next-ring)
-                               (seq effs) (update-in [:diagnostics :event-loop-lag-high] (fnil inc 0)))))
-                    (swap! defense-state-atom
-                           (fn [dst]
-                             (first (defense/update-adaptive-pressure
-                                     dst {:event-loop-lag-ms lag
-                                          :now-ms now})))))))
+                             (-> m
+                                 (assoc :loop-lag-samples next-ring)
+                                 (cond-> (seq effs) (update-in [:diagnostics :event-loop-lag-high] (fnil inc 0)))
+                                 (update :defense-state
+                                         (fn [dst]
+                                           (first (defense/update-adaptive-pressure
+                                                   dst {:event-loop-lag-ms lag
+                                                        :now-ms now}))))))))))
               1000)]
       (when (.-unref iv) (.unref iv)))))
 
@@ -216,19 +226,18 @@
                          {:node-id node-id
                           :poll-queue-depth (long (:poll-count poll-t 0))
                           :active-waiters (long (or active-waiters 0))
-                          :dropped (long (:dropped @obs-router-atom 0))})]
+                          :dropped (long (get-in @runtime-metrics-atom [:obs-router :dropped] 0))})]
           (swap! runtime-metrics-atom
-                 status-core/transition-full-node-runtime-metrics
-                 {:type :poll-sample :now-ms now-ms :heap-used (.-heapUsed mem)})
-          (swap! obs-router-atom
-                 (fn [r]
-                   (first (obs/route-records r [rt-rec relay-rec] {:disk {:ok? true} :network {:ok? true}})))))))
+                 (fn [rm]
+                   (-> rm
+                       (status-core/transition-full-node-runtime-metrics
+                        {:type :poll-sample :now-ms now-ms :heap-used (.-heapUsed mem)})
+                       (update :obs-router
+                               (fn [r]
+                                 (first (obs/route-records r [rt-rec relay-rec] {:disk {:ok? true} :network {:ok? true}}))))))))))
     (catch :default _ nil)))
 
 (declare apply-mesh-conn-event! apply-shell-event! fetch-validator-chain-state-snapshots! forward-gossip-to-agents! start-validator-mesh-node! step-validator-event!)
-
-(defonce ^:private active-subnet-policies-atom
-  (atom {}))
 
 (defn- sample-v8-max-old-space-mb
   "BIP-027 S5: Returns effective V8 heap_size_limit in MiB from `v8.getHeapStatistics()`."
@@ -506,45 +515,6 @@
          (log-diagnostic! eff)))
      @shell-atom)))
 
-(defn- atomic-write-file!
-  "Explicit boot/SIGTERM-only synchronous atomic write helper (BIP-014 exception).
-   All runtime hot paths MUST use `atomic-write-file-async!`."
-  [dest-path data-buf-or-str mode]
-  (let [parent (.dirname node-path dest-path)
-        _ (when-not (.existsSync node-fs parent)
-            (.mkdirSync node-fs parent #js {:recursive true}))
-        rand-hex (.toString (.randomBytes node-crypto 6) "hex")
-        tmp-path (str dest-path ".tmp-" (.-pid js/process) "-" rand-hex)]
-    (try
-      (.writeFileSync node-fs tmp-path data-buf-or-str)
-      (when mode
-        (try (.chmodSync node-fs tmp-path mode) (catch :default _ nil)))
-      (.renameSync node-fs tmp-path dest-path)
-      (catch :default e
-        (try (when (.existsSync node-fs tmp-path) (.unlinkSync node-fs tmp-path)) (catch :default _ nil))
-        (throw e)))))
-
-(defn- atomic-write-file-async!
-  "Zero-Sync-IO async atomic write via `fs.promises`: mkdir -> writeFile -> chmod -> rename.
-   Returns a JS Promise resolving to `dest-path` (BIP-014 / P-ASYNC-2)."
-  [dest-path data-buf-or-str mode]
-  (let [parent (.dirname node-path dest-path)
-        rand-hex (.toString (.randomBytes node-crypto 6) "hex")
-        tmp-path (str dest-path ".tmp-" (.-pid js/process) "-" rand-hex)]
-    (-> (.mkdir node-fsp parent #js {:recursive true})
-        (.then (fn [_] (.writeFile node-fsp tmp-path data-buf-or-str)))
-        (.then (fn [_]
-                 (if mode
-                   (-> (.chmod node-fsp tmp-path mode)
-                       (.catch (fn [_] nil)))
-                   nil)))
-        (.then (fn [_] (.rename node-fsp tmp-path dest-path)))
-        (.then (fn [_] dest-path))
-        (.catch (fn [e]
-                  (-> (.unlink node-fsp tmp-path)
-                      (.catch (fn [_] nil))
-                      (.then (fn [_] (js/Promise.reject e)))))))))
-
 ;; =============================================================================
 ;; 2. AES-256-GCM TLS Secret & Decryption (Exact JVM Parity with shell/infra.clj)
 ;; =============================================================================
@@ -607,16 +577,6 @@
 ;; 3. Disk-Backed Blob CAS (`blobs/<2>/<cid>`) & Fressian Pointer Snapshot
 ;; =============================================================================
 
-(defn- blob-file-path [state-dir cid]
-  (let [ncid (core-infra/normalize-cid cid)]
-    (when (core-infra/valid-cid? ncid)
-      (.join node-path state-dir "blobs" (subs ncid 0 2) ncid))))
-
-(defn- blob-meta-path [state-dir cid]
-  (let [ncid (core-infra/normalize-cid cid)]
-    (when (core-infra/valid-cid? ncid)
-      (.join node-path state-dir "blobs" (subs ncid 0 2) (str ncid ".meta.edn")))))
-
 (defn- write-disk-blob-async!
   "Zero-Sync-IO async CAS blob persistence (`fs.promises`) returning a JS Promise
    that resolves to `{:ok? true :cid ... :path ...}` or `{:ok? false :error ... :detail ...}`.
@@ -637,15 +597,15 @@
            (do
              (apply-shell-event! shell-atom {:type :diagnose :reason :blob-cid-mismatch :expected ncid :actual actual})
              (js/Promise.resolve {:ok? false :error :blob-cid-mismatch :detail "blob-cid-mismatch"}))
-           (let [dest (blob-file-path state-dir ncid)
-                 mdest (blob-meta-path state-dir ncid)
+           (let [dest (node-shell/blob-file-path state-dir ncid)
+                 mdest (node-shell/blob-meta-path state-dir ncid)
                  buf (u8->buf bs)
                  meta-str (pr-str {:media-type mt :size (.-length buf)})]
              (-> (.access node-fsp dest)
-                 (.catch (fn [_] (atomic-write-file-async! dest buf nil)))
+                 (.catch (fn [_] (node-shell/atomic-write-file-async! dest buf nil)))
                  (.then (fn [_]
                           (-> (.access node-fsp mdest)
-                              (.catch (fn [_] (atomic-write-file-async! mdest meta-str nil))))))
+                              (.catch (fn [_] (node-shell/atomic-write-file-async! mdest meta-str nil))))))
                  (.then (fn [_] {:ok? true :cid ncid :path dest}))
                  (.catch (fn [e]
                            (let [msg (or (.-message e) (str e))]
@@ -663,8 +623,6 @@
   {:ok? true :cid (core-infra/normalize-cid (:blob/cid blob))})
 
 (def ^:private max-concurrent-mesh-chunk-reads 2)
-(defonce ^:private mesh-chunk-read-active-atom (atom 0))
-(defonce ^:private peer-mesh-chunk-handlers-atom (atom {}))
 
 (defn- read-disk-blob-slice-async!
   "Bounded positional `fs.promises.open` + `fh.read` CAS chunk reader (`<= 192 KiB` default for
@@ -679,12 +637,12 @@
          max-len (long (or (:max-len opts) deploy/default-mesh-chunk-size-bytes))
          req-len (max 1 (min max-len (long (or length deploy/default-mesh-chunk-size-bytes))))
          dirs (vec (distinct (remove str/blank? (if (sequential? state-dirs) state-dirs [state-dirs]))))
-         paths (vec (keep #(blob-file-path % ncid) dirs))]
+         paths (vec (keep #(node-shell/blob-file-path % ncid) dirs))]
      (cond
        (empty? paths)
        (cb {:ok? false :error :not-found})
 
-       (>= @mesh-chunk-read-active-atom max-concurrent-mesh-chunk-reads)
+       (>= (long (or (:mesh-chunk-read-active @runtime-metrics-atom) 0)) max-concurrent-mesh-chunk-reads)
        (do
          (when shell-atom
            (apply-shell-event! shell-atom {:type :diagnose :reason :mesh-chunk-read-throttled :cid ncid}))
@@ -692,11 +650,12 @@
 
        :else
        (do
-         (swap! mesh-chunk-read-active-atom inc)
-         (let [released? (atom false)
+         (swap! runtime-metrics-atom update :mesh-chunk-read-active (fnil inc 0))
+         (let [released? (volatile! false)
                release! (fn []
-                          (when (compare-and-set! released? false true)
-                            (swap! mesh-chunk-read-active-atom #(max 0 (dec %)))))
+                          (when-not @released?
+                            (vreset! released? true)
+                            (swap! runtime-metrics-atom update :mesh-chunk-read-active #(max 0 (dec (long (or % 0)))))))
                try-path! (fn try-path! [idx]
                            (if (>= idx (count paths))
                              (do
@@ -752,8 +711,8 @@
   "Zero-Sync-IO async CAS blob read (`fs.promises`), invoking `(cb result-map)`."
   [state-dir cid shell-atom cb]
   (let [ncid (core-infra/normalize-cid cid)
-        fpath (blob-file-path state-dir ncid)
-        mpath (blob-meta-path state-dir ncid)]
+        fpath (node-shell/blob-file-path state-dir ncid)
+        mpath (node-shell/blob-meta-path state-dir ncid)]
     (if-not fpath
       (cb {:ok? false :error :blob-not-found})
       (-> (.readFile node-fsp fpath)
@@ -787,8 +746,8 @@
    Runtime HTTP handlers use `read-disk-blob-async!`."
   [state-dir cid shell-atom]
   (let [ncid (core-infra/normalize-cid cid)
-        fpath (blob-file-path state-dir ncid)
-        mpath (blob-meta-path state-dir ncid)]
+        fpath (node-shell/blob-file-path state-dir ncid)
+        mpath (node-shell/blob-meta-path state-dir ncid)]
     (if-not (and fpath (.existsSync node-fs fpath))
       {:ok? false :error :blob-not-found}
       (try
@@ -825,7 +784,7 @@
                       (map? (:operational-params subnet-state))
                       (assoc :operational-params (:operational-params subnet-state)))
             encoded (fressian/encode-canonical payload)]
-        (-> (atomic-write-file-async! dest (u8->buf encoded) nil)
+        (-> (node-shell/atomic-write-file-async! dest (u8->buf encoded) nil)
             (.catch (fn [e]
                       (apply-shell-event! shell-atom
                                           {:type :diagnose
@@ -961,7 +920,7 @@
                                                       :seed-bytes seed
                                                       :passphrase passphrase
                                                       :created-ms (.now js/Date)})
-                     _ (atomic-write-file! enc-file (pr-str sealed-ks) 0600)
+                     _ (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)
                      verify-open (kp/open-keystore-edn (read-ed-map enc-file) passphrase)]
                  (when-not (:ok? verify-open)
                    (throw (ex-info "Keystore migration verification failed" {:error :keystore-unlock-failed})))
@@ -989,7 +948,7 @@
                                                       :seed-bytes seed
                                                       :passphrase passphrase
                                                       :created-ms (.now js/Date)})
-                     _ (atomic-write-file! enc-file (pr-str sealed-ks) 0600)]
+                     _ (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)]
                  {:pk-hex pk-hex
                   :sk-hex sk-hex
                   :key-provider (kp/make-memory-key-provider seed :encrypted-keystore-0600)
@@ -1036,7 +995,7 @@
                                                                :key-pem key-pem
                                                                :fingerprint fp
                                                                :ice-creds ice-creds}})]
-               (atomic-write-file! enc-file (pr-str sealed-ks) 0600)))
+               (node-shell/atomic-write-file! enc-file (pr-str sealed-ks) 0600)))
          needs-write? (and (:write-plaintext? ed-res)
                            (or (not (and (map? id-map)
                                          (:pubkey-hex id-map)
@@ -1048,14 +1007,14 @@
                                (not= ice-creds (:ice-creds id-map))))]
      (when needs-write?
        (try
-         (atomic-write-file! id-file
-                             (pr-str {:pubkey-hex pk-hex
-                                      :privkey-hex sk-hex
-                                      :cert-pem cert-pem
-                                      :key-pem key-pem
-                                      :fingerprint fp
-                                      :ice-creds ice-creds})
-                             0600)
+         (node-shell/atomic-write-file! id-file
+                                        (pr-str {:pubkey-hex pk-hex
+                                                 :privkey-hex sk-hex
+                                                 :cert-pem cert-pem
+                                                 :key-pem key-pem
+                                                 :fingerprint fp
+                                                 :ice-creds ice-creds})
+                                        0600)
          (catch :default e
            (when shell-atom
              (apply-shell-event! shell-atom {:type :diagnose :reason :identity-write-failed :detail (.-message e)})))))
@@ -1105,7 +1064,7 @@
             (cb {:ok? true
                  :cid ncid
                  :blob (:blob r1)
-                 :file-path (blob-file-path (:state-dir rt) ncid)})
+                 :file-path (node-shell/blob-file-path (:state-dir rt) ncid)})
             (read-disk-blob-async!
              (:state-dir rt) ncid (:shell-atom rt)
              (fn [disk-res]
@@ -1141,7 +1100,7 @@
             {:ok? true
              :cid ncid
              :blob (:blob r1)
-             :file-path (blob-file-path (:state-dir rt) ncid)}
+             :file-path (node-shell/blob-file-path (:state-dir rt) ncid)}
             (let [disk-res (read-disk-blob! (:state-dir rt) ncid (:shell-atom rt))]
               (if (:ok? disk-res)
                 (do
@@ -1319,11 +1278,11 @@
   (let [d (long (max 250 (min 30000 (or delay-ms 2000))))]
     (js/setTimeout
      (fn []
-       (let [eff-box (atom nil)]
-         (swap! peer-replication-queue-atom
+       (let [eff-box (volatile! nil)]
+         (swap! runtime-metrics-atom update :peer-replication-queue
                 (fn [q]
                   (let [r (core-infra/drain-peer-replication q (.now js/Date))]
-                    (reset! eff-box (:effects r))
+                    (vreset! eff-box (:effects r))
                     (:queue r))))
          (dispatch-peer-replication-effects! rt @eff-box)))
      d)))
@@ -1344,15 +1303,15 @@
           :on-complete
           (fn [outcome]
             (let [now-ms (.now js/Date)
-                  eff-box (atom nil)]
-              (swap! peer-replication-queue-atom
+                  eff-box (volatile! nil)]
+              (swap! runtime-metrics-atom update :peer-replication-queue
                      (fn [q]
                        (let [r (core-infra/complete-peer-replication q peer req-id outcome now-ms)]
-                         (reset! eff-box (:effects r))
+                         (vreset! eff-box (:effects r))
                          (:queue r))))
               (dispatch-peer-replication-effects! rt @eff-box)
               (when (and (not (:ok? outcome))
-                         (seq (get-in @peer-replication-queue-atom [:peers peer :pending])))
+                         (seq (get-in @runtime-metrics-atom [:peer-replication-queue :peers peer :pending])))
                 (schedule-peer-replication-drain! rt (or (:retry-after-ms outcome) 2000)))))}))
 
       nil)))
@@ -1371,11 +1330,11 @@
                     :endpoint endpoint
                     :headers hdrs
                     :payload-buf payload-buf}
-              eff-box (atom nil)]
-          (swap! peer-replication-queue-atom
+              eff-box (volatile! nil)]
+          (swap! runtime-metrics-atom update :peer-replication-queue
                  (fn [q]
                    (let [r (core-infra/enqueue-peer-replication q peer-id item now-ms)]
-                     (reset! eff-box (:effects r))
+                     (vreset! eff-box (:effects r))
                      (:queue r))))
           (dispatch-peer-replication-effects! rt @eff-box))))))
 
@@ -1671,12 +1630,6 @@
         rt-ep (long (or (when-let [ea (:epoch-atom rt)] @ea) 0))]
     (max v-fin rt-ep)))
 
-(defonce ^:private passthrough-registry-atom
-  (atom {:next-id 1
-         :active-pairs {}
-         :draining-order []
-         :active-timers 0}))
-
 (defn- count-proc-self-fds []
   (try
     (when (.existsSync node-fs "/proc/self/fd")
@@ -1693,7 +1646,7 @@
                        (array-seq handles)))))
     (catch :default _ nil)))
 
-(declare snapshot-scratch-writer measure-ab-bytes-dedup sample-or-init-runtime-baseline-ab-bytes maybe-refresh-post-gc-anchor! default-storage-metering-atom default-voucher-ledger-atom)
+(declare snapshot-scratch-writer measure-ab-bytes-dedup sample-or-init-runtime-baseline-ab-bytes maybe-refresh-post-gc-anchor!)
 
 (defn- build-statusz-payload
   [rt limiter-atom http-shell-atom dns-shell-atom smtp-shell-atom]
@@ -1710,8 +1663,8 @@
                      :array-buffers-bytes (.-arrayBuffers m)})
                   (catch :default _ nil))
         max-old-space-mb (sample-v8-max-old-space-mb)
-        pt-reg @passthrough-registry-atom
         rt-metrics @runtime-metrics-atom
+        pt-reg (:passthrough-registry rt-metrics)
         blob-store (get-in sub [:data :blobs])
         vnode (:validator-node rt)
         missing-sources (atom [])
@@ -1958,13 +1911,13 @@
                 :cache-entries (count (or (:entries blob-store) {}))
                 :cache-budget-bytes (long (or (:max-hot-bytes blob-store) 0))}
       :defense (defense/defense-status-summary
-                 @defense-state-atom
+                 (:defense-state rt-metrics)
                  {:relay-legs-active (long (or live-agent-conns-cnt 0))
                   :now-ms (.now js/Date)})
       :storage-rpc-metering (transport-rpc/storage-metering-status-summary
-                             @(or (:storage-metering-atom rt) default-storage-metering-atom)
+                             (if-let [ma (:storage-metering-atom rt)] @ma (:default-storage-metering rt-metrics))
                              (transport-rpc/resolve-storage-metering-policy (:config rt))
-                             @(or (:voucher-ledger-atom rt) default-voucher-ledger-atom))
+                             (if-let [va (:voucher-ledger-atom rt)] @va (:default-voucher-ledger rt-metrics)))
       :latency {:event-loop-lag-ms (:loop-lag-samples rt-metrics)
                 :snapshot-encode-ms (:snapshot-encode-samples rt-metrics)}})))
 
@@ -2307,17 +2260,33 @@
                      (send-resolved-blob! req res disk-direct method extra-headers limiter-atom)
                      (send-text! res 404 "Not Found\n" method))))))))))))
 
+(defn- eval-http-defense!
+  "Evaluates unauthenticated HTTP ingress defense against `:defense-state` in `runtime-metrics-atom`."
+  [remote-ip route now-ms]
+  (let [dec-box (volatile! nil)]
+    (swap! runtime-metrics-atom update :defense-state
+           (fn [dst]
+             (let [[def-st def-dec _] (defense/evaluate-request
+                                       dst {:source-id remote-ip
+                                            :traffic-class :unauthenticated-ingress
+                                            :authenticated? false
+                                            :route route
+                                            :now-ms now-ms})]
+               (vreset! dec-box (:action def-dec))
+               def-st)))
+    @dec-box))
+
 (defn- check-artifact-http-pressure!
   [_rt method replicated? now-ms]
   (let [samples (:loop-lag-samples @runtime-metrics-atom)
         latest-lag (long (or (last samples) 0))
-        p-box (atom nil)
-        _ (swap! defense-state-atom
+        p-box (volatile! nil)
+        _ (swap! runtime-metrics-atom update :defense-state
                  (fn [dst]
                    (let [[dst' p-map p-effs] (defense/update-adaptive-pressure
                                               dst {:event-loop-lag-ms latest-lag
                                                    :now-ms now-ms})]
-                     (reset! p-box [p-map p-effs])
+                     (vreset! p-box [p-map p-effs])
                      dst')))
         [p-map p-effs] @p-box]
     (doseq [eff p-effs]
@@ -2340,7 +2309,7 @@
 
       (string? (:state-dir rt))
       (try
-        (when-let [p (blob-file-path (:state-dir rt) ncid)]
+        (when-let [p (node-shell/blob-file-path (:state-dir rt) ncid)]
           (when (.existsSync node-fs p)
             (let [st (.statSync node-fs p)]
               (when (<= (.-size st) 65536)
@@ -2688,8 +2657,8 @@
                                   r1 @r-box]
                               (if (:hit? r1)
                                 (serve-full-or-range-from-mem! (:blob r1))
-                                (let [fpath (blob-file-path (:state-dir rt) ncid)
-                                      mpath (blob-meta-path (:state-dir rt) ncid)]
+                                (let [fpath (node-shell/blob-file-path (:state-dir rt) ncid)
+                                      mpath (node-shell/blob-meta-path (:state-dir rt) ncid)]
                                   (if-not fpath
                                     (send-json! res 404 {:ok false :error "blob-not-found" :cid cid})
                                     (-> (.stat node-fsp fpath)
@@ -3144,15 +3113,7 @@
                remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
                def-action (if (:replicated? rep-auth)
                             :allow
-                            (let [[def-st def-dec _] (defense/evaluate-request
-                                                      @defense-state-atom
-                                                      {:source-id remote-ip
-                                                       :traffic-class :unauthenticated-ingress
-                                                       :authenticated? false
-                                                       :route "/relay/v1/send"
-                                                       :now-ms (.now js/Date)})]
-                              (reset! defense-state-atom def-st)
-                              (:action def-dec)))]
+                            (eval-http-defense! remote-ip "/relay/v1/send" (.now js/Date)))]
            (cond
              (not (:ok? rep-auth))
              (do
@@ -3237,15 +3198,7 @@
              {:type :poll-inc})
       (sample-node-runtime-telemetry! (or (:node-id rt) "infra") (count @waiters-atom))
       (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
-            def-action (let [[def-st def-dec _] (defense/evaluate-request
-                                                 @defense-state-atom
-                                                 {:source-id remote-ip
-                                                  :traffic-class :unauthenticated-ingress
-                                                  :authenticated? false
-                                                  :route "/relay/v1/poll"
-                                                  :now-ms (.now js/Date)})]
-                         (reset! defense-state-atom def-st)
-                         (:action def-dec))
+            def-action (eval-http-defense! remote-ip "/relay/v1/poll" (.now js/Date))
             process-poll!
             (fn [body-buf exceeded?]
               (if (contains? #{:ban :drop} def-action)
@@ -3491,15 +3444,7 @@
     (cond
       (= method "POST")
       (let [remote-ip (or (some-> req .-socket .-remoteAddress) "unknown")
-            def-action (let [[def-st def-dec _] (defense/evaluate-request
-                                                 @defense-state-atom
-                                                 {:source-id remote-ip
-                                                  :traffic-class :unauthenticated-ingress
-                                                  :authenticated? false
-                                                  :route "/directory/v1"
-                                                  :now-ms now-ms})]
-                         (reset! defense-state-atom def-st)
-                         (:action def-dec))]
+            def-action (eval-http-defense! remote-ip "/directory/v1" now-ms)]
         (cond
           (contains? #{:ban :drop} def-action)
           (send-json! res 429 {:ok false :error "rate-limited" :action (name def-action)})
@@ -3630,15 +3575,8 @@
               (js->clj (js/JSON.parse s) :keywordize-keys true))))
       (catch :default _ nil))))
 
-(defonce ^:private default-voucher-ledger-atom
-  (atom (transport-rpc/init-voucher-ledger-state)))
-
-(defonce ^:private default-storage-metering-atom
-  (atom (transport-rpc/init-storage-metering-state)))
-
 (defn- apply-storage-rpc-metering!
-  "Applies pure `transport-rpc/reduce-storage-rpc-metering` against `meter-atom`
-   (default `:metering-mode :shadow`, zero voucher secrets logged)."
+  "Applies pure `transport-rpc/reduce-storage-rpc-metering` against `meter-atom`."
   [meter-atom ev policy]
   (let [res-box (volatile! nil)]
     (swap! meter-atom
@@ -3648,23 +3586,19 @@
                st')))
     @res-box))
 
-(defn- build-full-node-rpc-ctx
+(defn build-full-node-rpc-ctx
   "BIP-039 Wave C/D (H1/H2/L3) + BIP-038 Gate 4 (Axiom H1) + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 2:
    Unified RPC handler context shared identically between HTTP `POST /relay/v1/send` (`:http`)
-   and UDP/DataChannel wire listeners (`:wire`).
-   Populates `:current-epoch`, `:trusted-dac-anchors`, `:revoked-dacs`, `:voucher-ledger-atom`,
-   and `:storage-metering-atom` so Spend-DAC verification and storage metering cannot be bypassed."
+   and UDP/DataChannel wire listeners (`:wire`)."
   [rt relay-atom state-atom]
   (let [now-ms (.now js/Date)
         inst (when-let [sa (or (:subnet-atom rt) state-atom)] @sa)
         sid-default (or (get-in inst [:policy :subnet/id]) "global")
         cur-ep (current-finalized-epoch rt)
         anchors (transport-rpc/resolve-trusted-dac-anchors (:config rt) inst)
-        revoked (or (get-in inst [:data :revoked-dacs])
-                    (:revoked-dacs inst)
-                    #{})
-        meter-atom (or (:storage-metering-atom rt) default-storage-metering-atom)
-        voucher-atom (or (:voucher-ledger-atom rt) default-voucher-ledger-atom)
+        revoked (or (get-in inst [:data :revoked-dacs]) (:revoked-dacs inst) #{})
+        meter-atom (or (:storage-metering-atom rt) (root-key-cursor :default-storage-metering))
+        voucher-atom (or (:voucher-ledger-atom rt) (root-key-cursor :default-voucher-ledger))
         meter-policy (transport-rpc/resolve-storage-metering-policy (:config rt))
         check-voucher (fn [op auth-ctx]
                         (transport-rpc/verify-storage-rpc-voucher-balance
@@ -4714,7 +4648,8 @@
    All socket/stream/timer bindings are explicitly `^js`-hinted so Closure `:advanced`
    never mangles `.unpipe`, `.removeAllListeners`, `.writableFinished`, `.destroy`, or `.end`."
   [^js client-sock ^js backend-sock shell-atom]
-  (let [pair-id (str "pt-" (:next-id (swap! passthrough-registry-atom update :next-id inc)))
+  (let [pair-id (str "pt-" (get-in (swap! runtime-metrics-atom update-in [:passthrough-registry :next-id] (fnil inc 0))
+                                   [:passthrough-registry :next-id]))
         pair-atom (atom (core-infra/init-passthrough-pair {:generation 1 :pair-id pair-id}))
         drain-started-at-atom (atom nil)
         drain-timer-atom (atom nil)
@@ -4726,7 +4661,7 @@
         clear-timer! (fn []
                        (when-let [t @drain-timer-atom]
                          (reset! drain-timer-atom nil)
-                         (swap! passthrough-registry-atom update :active-timers #(max 0 (dec (long (or % 0)))))
+                         (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long (or % 0)))))
                          (js/clearTimeout t)))
         cleanup-pair! (fn []
                         (clear-timer!)
@@ -4746,7 +4681,7 @@
                           (when (.-destroyed backend-sock)
                             (try (.removeAllListeners backend-sock)
                                  (catch :default e (diag-cleanup-err! "rm-all-backend" e)))))
-                        (swap! passthrough-registry-atom
+                        (swap! runtime-metrics-atom update :passthrough-registry
                                (fn [reg]
                                  (-> reg
                                      (update :active-pairs dissoc pair-id)
@@ -4761,24 +4696,24 @@
                                      (catch :default e (diag-cleanup-err! "destroy-backend" e))))
                               (cleanup-pair!))
         step! (fn step! [ev]
-                (let [effs-box (atom [])
+                (let [effs-box (volatile! [])
                       prev-phase (:phase @pair-atom)]
                   (swap! pair-atom
                          (fn [st]
                            (let [[st' effs] (core-infra/transition-passthrough-pair st ev)]
-                             (reset! effs-box effs)
+                             (vreset! effs-box effs)
                              st')))
                   (let [next-phase (:phase @pair-atom)]
                     (when (and (not= prev-phase :draining) (= next-phase :draining))
                       (reset! drain-started-at-atom (.now js/Date))
-                      (let [cap-res-box (atom nil)]
-                        (swap! passthrough-registry-atom
+                      (let [cap-res-box (volatile! nil)]
+                        (swap! runtime-metrics-atom update :passthrough-registry
                                (fn [reg]
                                  (let [r (core-infra/enforce-draining-pair-cap
                                           (:draining-order reg)
                                           pair-id
                                           core-infra/default-max-draining-pairs)]
-                                   (reset! cap-res-box r)
+                                   (vreset! cap-res-box r)
                                    (assoc reg :draining-order (:draining-order r)))))
                         (when-let [cap-res @cap-res-box]
                           (doseq [ce (:effects cap-res)]
@@ -4786,7 +4721,7 @@
                               :diagnose
                               (apply-shell-event! shell-atom {:type :drop :reason (:reason ce) :detail (str (:evicted-pair-id ce))})
                               :force-destroy-pair
-                              (when-let [f (get-in @passthrough-registry-atom [:active-pairs (:pair-id ce)])]
+                              (when-let [f (get-in @runtime-metrics-atom [:passthrough-registry :active-pairs (:pair-id ce)])]
                                 (f))
                               nil)))))
                     (when (= next-phase :closed)
@@ -4819,11 +4754,11 @@
                                      (fn []
                                        (when @drain-timer-atom
                                          (reset! drain-timer-atom nil)
-                                         (swap! passthrough-registry-atom update :active-timers #(max 0 (dec (long (or % 0))))))
+                                         (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] #(max 0 (dec (long (or % 0))))))
                                        (step! {:type :drain-timeout :side side :generation 1}))
                                      ms)]
                           (when (.-unref t) (.unref t))
-                          (swap! passthrough-registry-atom update :active-timers (fnil inc 0))
+                          (swap! runtime-metrics-atom update-in [:passthrough-registry :active-timers] (fnil inc 0))
                           (reset! drain-timer-atom t)))
 
                       :diagnose
@@ -4834,8 +4769,8 @@
 
                       nil))))]
     ;; Register in body (NEVER via `_ (swap! ...)` in let bindings, which causes V8's shared
-    ;; Context to retain the entire prior `@passthrough-registry-atom` snapshot transitively!)
-    (swap! passthrough-registry-atom assoc-in [:active-pairs pair-id] force-destroy-both!)
+    ;; Context to retain the entire prior `@runtime-metrics-atom` snapshot transitively!)
+    (swap! runtime-metrics-atom assoc-in [:passthrough-registry :active-pairs pair-id] force-destroy-both!)
     (.on client-sock "drain"
          (fn []
            (when (= :draining (:phase @pair-atom))
@@ -5002,7 +4937,7 @@
                                                  :date-str date-str
                                                  :raw-eml (:data-str deliver-eff)})
         mail-dir (.join node-path (:state-dir rt) "mail")
-        _ (-> (atomic-write-file-async! (.join node-path mail-dir (str now-ms "-" msg-id ".eml")) full-eml 0600)
+        _ (-> (node-shell/atomic-write-file-async! (.join node-path mail-dir (str now-ms "-" msg-id ".eml")) full-eml 0600)
               (.catch (fn [e]
                         (apply-shell-event! (:shell-atom rt)
                                             {:type :diagnose :reason :smtp-disk-write-failed :detail (or (.-message e) (str e))}))))
@@ -5138,18 +5073,15 @@
 ;; 9. Full Validator Mesh & Fressian State Persistence Engine (Node.js Parity)
 ;; =============================================================================
 
-(defonce ^:private last-saved-snapshots (atom {}))
-(defonce ^:private validator-writer-atoms (atom {}))
-
 (defn- get-validator-writer-atom
   [state-dir node-id keep-epochs min-keep]
   (let [k (str state-dir "::" (snap/sanitize-node-id node-id))]
-    (or (get @validator-writer-atoms k)
+    (or (get-in @runtime-metrics-atom [:validator-writer-atoms k])
         (let [a (atom (snap/init-writer-state {:node-id node-id
                                                :keep-epochs (or keep-epochs snap/default-keep-epochs)
                                                :min-keep (or min-keep snap/default-min-keep)}))]
-          (swap! validator-writer-atoms assoc k a)
-          (get @validator-writer-atoms k)))))
+          (swap! runtime-metrics-atom assoc-in [:validator-writer-atoms k] a)
+          (get-in @runtime-metrics-atom [:validator-writer-atoms k])))))
 
 (defn- prune-validator-snapshots-async!
   [state-dir writer-atom eff]
@@ -5481,12 +5413,12 @@
                (let [snap-bytes (fressian/count-bytes encoded-u8)
                      _ (record-snapshot-encode-telemetry! cpu-ms wall-ms snap-bytes)
                      buf (u8->buf encoded-u8)]
-                 (-> (atomic-write-file-async! dest-path buf 0600)
+                 (-> (node-shell/atomic-write-file-async! dest-path buf 0600)
                      (.then (fn [_]
                               (release-scratch!)
                               (let [now-ms (.now js/Date)
                                     next-effs (atom [])]
-                                (swap! last-saved-snapshots
+                                (swap! runtime-metrics-atom update :last-saved-snapshots
                                        (fn [m]
                                          (-> m
                                              (assoc-in [path-key :saved-at-ms] now-ms)
@@ -5539,7 +5471,7 @@
              state-dir (.dirname node-path path-key)
              nid (or node-id (:node-id state) (:node/id state) "node")
              now-ms (.now js/Date)
-             prev-entry (get @last-saved-snapshots path-key)
+             prev-entry (get-in @runtime-metrics-atom [:last-saved-snapshots path-key])
              last-saved-ms (long (or (:saved-at-ms prev-entry) 0))
              curr-fin-ep (long (or (:last-executed-finalized-epoch state) (:epoch state) 0))
              should-save? (obs/should-persist-validator-snapshot?
@@ -5549,7 +5481,7 @@
                             :min-interval-ms 60000})]
          (if-not should-save?
            (do
-             (swap! last-saved-snapshots update-in [path-key :skipped-clean] (fnil inc 0))
+             (swap! runtime-metrics-atom update :last-saved-snapshots update-in [path-key :skipped-clean] (fnil inc 0))
              true)
            (if force?
              ;; BIP-027 S2: Fresh-skip check + cooperative chunked encode with <= 5000 ms abort deadline
@@ -5575,9 +5507,9 @@
                     (fn [encoded-u8 encode-ms]
                       (let [snap-bytes (fressian/count-bytes encoded-u8)]
                         (record-snapshot-encode-telemetry! encode-ms snap-bytes)
-                        (-> (atomic-write-file-async! dest-path (u8->buf encoded-u8) 0600)
+                        (-> (node-shell/atomic-write-file-async! dest-path (u8->buf encoded-u8) 0600)
                             (.then (fn [_]
-                                     (swap! last-saved-snapshots
+                                     (swap! runtime-metrics-atom update :last-saved-snapshots
                                             (fn [m]
                                               (-> m
                                                   (assoc-in [path-key :saved-at-ms] (.now js/Date))
@@ -5690,14 +5622,14 @@
    agent-conns frozen-evt exclude-sender
    {:apply-event! apply-mesh-conn-event!
     :require-established? true
-    :subnet-policies @active-subnet-policies-atom}))
+    :subnet-policies (:active-subnet-policies @runtime-metrics-atom)}))
 
 (defn- replay-cached-gossip-to-agent!
   [state-atom agent-conns conn-key]
   (mesh-shared/replay-cached-gossip-to-agent!
    (when state-atom @state-atom) agent-conns conn-key
    {:apply-event! apply-mesh-conn-event!
-    :subnet-policies @active-subnet-policies-atom}))
+    :subnet-policies (:active-subnet-policies @runtime-metrics-atom)}))
 
 (defn- send-net-out-cmd!
   [ctx cmd]
@@ -5864,7 +5796,7 @@
                                (send-res! (deploy/serve-mesh-blob-chunk nil msg)))))
       :on-chunk-res! (fn [msg]
                        (when-let [req-id (:req-id msg)]
-                         (when-let [handler (get @peer-mesh-chunk-handlers-atom req-id)]
+                         (when-let [handler (get-in @runtime-metrics-atom [:peer-mesh-chunk-handlers req-id])]
                            (try
                              (handler msg)
                              (catch :default e
@@ -5895,8 +5827,6 @@
       :on-reconnect-error! (fn [pid e]
                              (log-diagnostic! {:effect :diagnose :reason :peer-reconnect-error :peer pid :detail (.-message e)}))})))
 
-(defonce ^:private anon-agent-id-seq (atom 0))
-
 (defn- make-agent-connection-handler
   [ctx peer-ice-pwds]
   (let [{:keys [state-atom agent-conns identity]} ctx]
@@ -5909,8 +5839,8 @@
                          (core-mesh/live-agent-conns-count @agent-conns)
                          0)
             now-ms (.now js/Date)
-            conn-def-box (atom nil)
-            _ (swap! defense-state-atom
+            conn-def-box (volatile! nil)
+            _ (swap! runtime-metrics-atom update :defense-state
                      (fn [dst]
                        (let [[dst0 _ p-effs] (defense/update-adaptive-pressure
                                               dst {:relay-legs-active active-cnt
@@ -5921,13 +5851,13 @@
                                                           :now-ms now-ms})]
                          (if (not= :allow (:action ck-dec))
                            (do
-                             (reset! conn-def-box [ck-dec (into (vec p-effs) ck-effs)])
+                             (vreset! conn-def-box [ck-dec (into (vec p-effs) ck-effs)])
                              dst1)
                            (let [[dst2 dec effs] (defense/evaluate-dtls-ingress-connect
                                                   dst1 {:transport-ip remote-ip
                                                         :route "/dtls/agent-connect"
                                                         :now-ms now-ms})]
-                             (reset! conn-def-box [dec (into (into (vec p-effs) ck-effs) effs)])
+                             (vreset! conn-def-box [dec (into (into (vec p-effs) ck-effs) effs)])
                              dst2)))))
             [conn-dec conn-effs] @conn-def-box
             _ (doseq [eff conn-effs]
@@ -5942,7 +5872,7 @@
             (try (api/close! agent-node) (catch :default _ nil)))
 
           :else
-          (let [conn-key (atom [:anon (swap! anon-agent-id-seq inc)])
+          (let [conn-key (atom [:anon (:anon-agent-id-seq (swap! runtime-metrics-atom update :anon-agent-id-seq (fnil inc 0)))])
                 init-gen (inc (long (reduce max 0 (map #(long (or (:generation %) 0)) (vals (or (when agent-conns @agent-conns) {}))))))
                 node-gen (atom init-gen)]
             (try (api/set-max-message-size! agent-node) (catch :default _ nil))
@@ -5986,8 +5916,8 @@
                                           (string? payload) (.-length payload)
                                           :else 0))
                           auth? (not (core-mesh/anon-conn-key? @conn-key))
-                          frame-def-box (atom nil)
-                          _ (swap! defense-state-atom
+                          frame-def-box (volatile! nil)
+                          _ (swap! runtime-metrics-atom update :defense-state
                                    (fn [dst]
                                      (let [[dst' dec effs] (defense/evaluate-dtls-ingress-frame
                                                             dst {:transport-ip remote-ip
@@ -5995,7 +5925,7 @@
                                                                  :authenticated? auth?
                                                                  :route "/dtls/agent-frame"
                                                                  :now-ms (.now js/Date)})]
-                                       (reset! frame-def-box [dec effs])
+                                       (vreset! frame-def-box [dec effs])
                                        dst')))
                           [frame-dec frame-effs] @frame-def-box
                           _ (doseq [eff frame-effs]
@@ -6006,15 +5936,15 @@
                         (let [unwrapped (core-mesh/unwrap-authenticated-agent-event payload)]
                           (if-not unwrapped
                             (do
-                              (let [inv-box (atom nil)]
-                                (swap! defense-state-atom
+                              (let [inv-box (volatile! nil)]
+                                (swap! runtime-metrics-atom update :defense-state
                                        (fn [dst]
                                          (let [[dst' dec effs] (defense/record-dtls-invalid-frame
                                                                 dst {:transport-ip remote-ip
                                                                      :authenticated? auth?
                                                                      :route "/dtls/agent-frame"
                                                                      :now-ms (.now js/Date)})]
-                                           (reset! inv-box [dec effs])
+                                           (vreset! inv-box [dec effs])
                                            dst')))
                                 (let [[inv-dec inv-effs] @inv-box]
                                   (doseq [eff inv-effs]
@@ -6199,7 +6129,7 @@
                                       :else
                                       (let [conf-ok? (if (= (:type unwrapped) :receive-gossip)
                                                        (let [cr (relay/check-gossip-wire-confidentiality
-                                                                 @active-subnet-policies-atom
+                                                                 (:active-subnet-policies @runtime-metrics-atom)
                                                                  (:payload evt))]
                                                          (when-not (:ok? cr)
                                                            (log-diagnostic!
@@ -6688,7 +6618,7 @@
                         peer-settled? (atom false)
                         chunk-timer (atom nil)
                         cleanup-peer! (fn []
-                                        (swap! peer-mesh-chunk-handlers-atom dissoc req-id)
+                                        (swap! runtime-metrics-atom update :peer-mesh-chunk-handlers dissoc req-id)
                                         (when-let [t @chunk-timer]
                                           (js/clearTimeout t)
                                           (reset! chunk-timer nil)))
@@ -6733,7 +6663,7 @@
                                                       (get-in step [:next-req :length])
                                                       chunk-ms
                                                       false))))))]
-                    (swap! peer-mesh-chunk-handlers-atom assoc req-id on-res)
+                    (swap! runtime-metrics-atom update :peer-mesh-chunk-handlers assoc req-id on-res)
                     (send-chunk! 0 chunk-bytes probe-ms false)))))]
         (reset! overall-timer (js/setTimeout #(finish! {:ok? false :reason :mesh-total-timeout}) total-ms))
         (try-peer! 0 nil)))))
@@ -7106,7 +7036,7 @@
               :relay-atom (:relay-atom opts)}
          _ (when persist?
              (if loaded-state
-               (swap! last-saved-snapshots assoc (str snapshot-file)
+               (swap! runtime-metrics-atom update :last-saved-snapshots assoc (str snapshot-file)
                       {:saved-at-ms (.now js/Date)
                        :finalized-epoch (long (or (:last-executed-finalized-epoch initial-state) 0))
                        :saved-count 0})
@@ -7908,7 +7838,7 @@
             relay-opts (let [base (or (get-in config [:http :relay]) {})
                              merged-pols (merge-with merge (:subnet-policies config) (:subnet-policies base))]
                          (when (seq merged-pols)
-                           (reset! active-subnet-policies-atom merged-pols))
+                           (swap! runtime-metrics-atom assoc :active-subnet-policies merged-pols))
                          (cond-> base
                            (seq merged-pols) (assoc :subnet-policies merged-pols)))
             relay-atom (atom (relay/init-relay-state relay-opts))
@@ -8335,7 +8265,7 @@
    (let [cfg (merge (read-config-file-or-exit! config-file) extra-opts)
          merged-pols (merge-with merge (:subnet-policies cfg) (get-in cfg [:http :relay :subnet-policies]))
          _ (when (seq merged-pols)
-             (reset! active-subnet-policies-atom merged-pols))
+             (swap! runtime-metrics-atom assoc :active-subnet-policies merged-pols))
          node (start-validator-mesh-node!
                cfg
                {:on-ready (fn [{:keys [http-port]}]
@@ -8431,7 +8361,7 @@
         kp-map {:pubkey-hex pub-hex :privkey-hex priv-hex}]
     (if output-file
       (do
-        (atomic-write-file! output-file (pr-str kp-map) 0600)
+        (node-shell/atomic-write-file! output-file (pr-str kp-map) 0600)
         (println (str "Wrote keypair to " output-file))
         (println (str "Ed25519 Pubkey: " pub-hex)))
       (do
@@ -8474,7 +8404,7 @@
         (when-not (:ok? res)
           (fail! (or (:error res) :mldsa65-provision-failed) (get-in res [:diagnose :detail])))
         (when (:modified? res)
-          (atomic-write-file! enc-file (pr-str (:keystore-map res)) 0600)
+          (node-shell/atomic-write-file! enc-file (pr-str (:keystore-map res)) 0600)
           ;; Re-read from disk to confirm atomic write integrity fail-closed
           (let [disk-ks (try (edn/read-string (.readFileSync node-fs enc-file "utf8"))
                              (catch :default _ nil))

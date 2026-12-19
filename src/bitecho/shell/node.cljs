@@ -8,7 +8,8 @@
      exclusive `\"wx\"` (`O_EXCL`, `0600`) sibling temp file with EEXIST retry
      and full write loop (`M2`), `fs.fsyncSync`, `fs.renameSync`, and parent-dir
      `fs.fsyncSync` with counted failure diagnostics (`M1`)."
-  (:require [bitecho.fressian :as fressian]
+  (:require [bitecho.core.infra :as core-infra]
+            [bitecho.fressian :as fressian]
             [bitecho.runtime :as runtime]
             [bitecho.shell :as shell]
             [clojure.string :as str]))
@@ -25,6 +26,13 @@
 (def ^:private node-fs
   (when (exists? js/require)
     (try (js/require "node:fs") (catch :default _ nil))))
+
+(def ^:private node-fsp
+  (when node-fs (.-promises node-fs)))
+
+(def ^:private node-crypto
+  (when (exists? js/require)
+    (try (js/require "node:crypto") (catch :default _ nil))))
 
 (def ^:private node-path
   (when (exists? js/require)
@@ -74,7 +82,7 @@
             (throw (ex-info "Short write returned 0 bytes" {:error :short-write})))
           (recur (+ offset written)))))))
 
-(defn- write-atomic-fsync!
+(defn write-atomic-fsync!
   "Writes Uint8Array `byte-arr` to `target-path` via exclusive `\"wx\"` (`0600`)
    sibling temp file + full write loop + `fs.fsyncSync` + `fs.renameSync` + parent-dir fsync."
   [target-path byte-arr tmp-seq]
@@ -97,6 +105,51 @@
       (catch :default e
         (try (.unlinkSync node-fs tmp-path) (catch :default _ nil))
         (throw e)))))
+
+(defn atomic-write-file!
+  "BIP-048 §5.2 shared NodeShell helper: explicit boot/SIGTERM-only synchronous atomic write
+   delegating to `write-atomic-fsync!` (`O_EXCL`, `0600`, `fsyncSync`, rename, parent-dir fsync)."
+  [dest-path data-buf-or-str _mode]
+  (let [buf (if (string? data-buf-or-str)
+              (.from js/Buffer data-buf-or-str "utf8")
+              data-buf-or-str)]
+    (write-atomic-fsync! dest-path buf (.toString (.randomBytes node-crypto 6) "hex"))
+    dest-path))
+
+(defn atomic-write-file-async!
+  "BIP-048 §5.2 shared NodeShell helper: zero-sync-IO async atomic write via `fs.promises`
+   (mkdir -> writeFile -> chmod -> rename). Returns a JS Promise resolving to `dest-path`."
+  [dest-path data-buf-or-str mode]
+  (let [parent (.dirname node-path dest-path)
+        rand-hex (.toString (.randomBytes node-crypto 6) "hex")
+        tmp-path (str dest-path ".tmp-" (.-pid js/process) "-" rand-hex)]
+    (-> (.mkdir node-fsp parent #js {:recursive true})
+        (.then (fn [_] (.writeFile node-fsp tmp-path data-buf-or-str)))
+        (.then (fn [_]
+                 (if mode
+                   (-> (.chmod node-fsp tmp-path mode)
+                       (.catch (fn [_] nil)))
+                   nil)))
+        (.then (fn [_] (.rename node-fsp tmp-path dest-path)))
+        (.then (fn [_] dest-path))
+        (.catch (fn [e]
+                  (-> (.unlink node-fsp tmp-path)
+                      (.catch (fn [_] nil))
+                      (.then (fn [_] (js/Promise.reject e)))))))))
+
+(defn blob-file-path
+  "BIP-048 §5.2 shared NodeShell helper: canonical sharded CAS path `<state-dir>/blobs/<2>/<cid>`."
+  [state-dir cid]
+  (let [ncid (core-infra/normalize-cid cid)]
+    (when (core-infra/valid-cid? ncid)
+      (.join node-path state-dir "blobs" (subs ncid 0 2) ncid))))
+
+(defn blob-meta-path
+  "BIP-048 §5.2 shared NodeShell helper: canonical sharded CAS metadata path `<state-dir>/blobs/<2>/<cid>.meta.edn`."
+  [state-dir cid]
+  (let [ncid (core-infra/normalize-cid cid)]
+    (when (core-infra/valid-cid? ncid)
+      (.join node-path state-dir "blobs" (subs ncid 0 2) (str ncid ".meta.edn")))))
 
 (defn load-durable-state
   "Loads, decodes, and sanitizes a canonical Fressian `state.fressian` file from disk.

@@ -11,7 +11,8 @@
             #?(:clj [bitecho.shell.light-node :as jvm-light])
             #?(:clj [bitecho.shell.mesh :as jvm-mesh])
             #?(:clj [bitecho.shell.persistence :as jvm-persistence])
-            #?(:clj [clojure.java.io :as io])))
+            #?(:clj [clojure.java.io :as io])
+            #?(:cljs [bitecho.full-node-main :as full-node-main])))
 
 #?(:clj
    (def ^:private known-top-level-atom-inventory
@@ -23,19 +24,7 @@
         "anchor-state-atom"
         "browser-runtime-atom"}
       "src/bitecho/full_node_main.cljs"
-      #{"active-subnet-policies-atom"
-        "obs-router-atom"
-        "default-storage-metering-atom"
-        "default-voucher-ledger-atom"
-        "defense-state-atom"
-        "peer-replication-queue-atom"
-        "runtime-metrics-atom"
-        "mesh-chunk-read-active-atom"
-        "peer-mesh-chunk-handlers-atom"
-        "passthrough-registry-atom"
-        "last-saved-snapshots"
-        "validator-writer-atoms"
-        "anon-agent-id-seq"}
+      #{"runtime-metrics-atom"}
       "src/bitecho/node_main.cljs"
       #{"process-runtime-atom"}
       "src/bitecho/shell/browser.cljc"
@@ -330,3 +319,15 @@
                    false)))))
           res (tc/quick-check 60 prop-fn)]
       (is (:pass? res) (str "Full-node runtime-metrics shell-diet property failed: " (pr-str res))))))
+
+#?(:cljs
+   (deftest test-full-node-rpc-ctx-default-cursors-no-nil-deref
+     (testing "BIP-048 §5.2 Slice A1-1 r2 (Lumen H1): build-full-node-rpc-ctx on empty rt returns non-nil :voucher-ledger-atom cursor and :statusz handler succeeds without nil deref"
+       (let [ctx (full-node-main/build-full-node-rpc-ctx {} nil nil)
+             v-atom (:voucher-ledger-atom ctx)
+             st-res ((get-in ctx [:handlers :statusz]) {})]
+         (is (some? v-atom) ":voucher-ledger-atom must be non-nil even when rt omits it")
+         (is (map? @v-atom) ":voucher-ledger-atom must deref to voucher ledger state map")
+         (is (true? (:ok? st-res)) ":statusz handler must succeed without nil-deref")
+         (is (map? (get-in st-res [:data :storage_rpc_metering]))
+             ":statusz payload must include :storage_rpc_metering summary")))))
