@@ -309,3 +309,49 @@
              (is (= spec-cid (:spec-cid edn-doc)))
              (is (str/includes? idx-txt spec-cid))
              (is (str/includes? idx-txt edn-cid))))))))
+
+(deftest s-bip050-wave1a-hardening-l1-l2-l3-test
+  (testing "Axiom L1: check-floor-release-generation fails closed on omitted/nil marker-mode or marker-fsynced?"
+    (let [pf {:release-generation 9 :floor-epoch 400 :pointer-floor 400 :known-head-floors {}}
+          nil-mode (sroot/check-floor-release-generation pf 5 {:lkg-recovery? true
+                                                               :marker-mode nil
+                                                               :marker-fsynced? true
+                                                               :chain-state-qc {:verified? true :finalized-epoch 500}})
+          nil-fsync (sroot/check-floor-release-generation pf 5 {:lkg-recovery? true
+                                                                :marker-mode "0600"
+                                                                :marker-fsynced? nil
+                                                                :chain-state-qc {:verified? true :finalized-epoch 500}})]
+      (is (false? (:ok? nil-mode)))
+      (is (= :lkg-recovery-marker-unhygienic (:error nil-mode)))
+      (is (false? (:ok? nil-fsync)))
+      (is (= :lkg-recovery-marker-unhygienic (:error nil-fsync)))))
+
+  (testing "Axiom L2: verify-trusted-root-manifest pins sunset <=90d/<=100k, threshold<=members, genesis committee & required :manifest/sha256"
+    (let [m (valid-sample-manifest 1)
+          with-resign #(assoc % :manifest/sha256 (sroot/trusted-root-manifest-digest %))
+          over-days (with-resign (assoc-in m [:witness-sunset :max-days] 9999))
+          over-ep (with-resign (assoc-in m [:witness-sunset :max-epochs] 100001))
+          bad-thresh (with-resign (assoc-in m [:trusted-witness-committee :threshold] 4))
+          bad-gen (with-resign (assoc-in m [:genesis-validator-committee :members] []))
+          no-sha (dissoc m :manifest/sha256)]
+      (is (= :trusted-root-manifest-unavailable (:error (sroot/verify-trusted-root-manifest over-days))))
+      (is (= :trusted-root-manifest-unavailable (:error (sroot/verify-trusted-root-manifest over-ep))))
+      (is (= :untrusted-witness-committee (:error (sroot/verify-trusted-root-manifest bad-thresh))))
+      (is (= :trusted-root-manifest-unavailable (:error (sroot/verify-trusted-root-manifest bad-gen))))
+      (is (= :trusted-root-manifest-unavailable (:error (sroot/verify-trusted-root-manifest no-sha))))))
+
+  (testing "Axiom L3: plan-mode-b-floor-reseed ignores limit relaxation, drops future timestamps & bounds peer tracker"
+    (let [tracker-with-future {"peer-x" [5000 99999999 6000]}
+          r1 (sroot/plan-mode-b-floor-reseed tracker-with-future "peer-x" 7000 1 {:max-rebootstrap-per-peer-window 999
+                                                                                  :rebootstrap-window-ms 10})
+          r2 (sroot/plan-mode-b-floor-reseed (:tracker r1) "peer-x" 7001 1 {:max-rebootstrap-per-peer-window 999})
+          r3 (sroot/plan-mode-b-floor-reseed (:tracker r2) "peer-x" 7002 1 {:max-rebootstrap-per-peer-window 999})
+          expired-and-stale {"expired-peer" [1 2 3]}]
+      (is (true? (:ok? r1)))
+      (is (true? (:ok? r2)))
+      (is (false? (:ok? r3)) "Caller must NOT relax canonical 4/60000ms cap")
+      (is (= :mode-b-floor-reseed-rate-limited (:error r3)))
+      (is (every? #(<= % 7000) (get-in r1 [:tracker "peer-x"])))
+      (let [pruned (sroot/plan-mode-b-floor-reseed expired-and-stale "live-peer" 200000 1)]
+        (is (not (contains? (:tracker pruned) "expired-peer")))))))
+

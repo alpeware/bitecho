@@ -11,9 +11,11 @@
    - `S-BIP050-R4`: Validator mount forbidden (`:validator-forbidden-capability`) & hard limit ceilings."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cap.datalog :as cap-dl]
+            [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.state.root :as sroot]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -284,3 +286,131 @@
       (is (= :datalog-limit-ceiling-exceeded (:error r-bad)))
       (is (= #{:witness-max-verify-us :witness-anchor-interval-epochs}
              cap-dl/wave1b-reserved-limit-keys)))))
+
+(deftest s-bip050-wave1a1-hardening-l1-l2-l3-test
+  (testing "Axiom L1: validate-datalog-limits supports partial override maps and verifier/stepper enforce limits internally"
+    (is (true? (:ok? (cap-dl/validate-datalog-limits {:scan-chunk-tuples 64}))))
+    (is (false? (:ok? (cap-dl/validate-datalog-limits {:scan-chunk-tuples 0}))))
+    (let [{:keys [query response ctx]} (make-valid-fixture)
+          bad-limits {:max-concurrent-sessions 99}
+          r-ver (cap-dl/verify-mode-b-response query response (assoc ctx :limits bad-limits))
+          r-cur (cap-dl/init-scan-cursor [] {} bad-limits)]
+      (is (= :datalog-limit-ceiling-exceeded (:error r-ver)))
+      (is (= :datalog-limit-ceiling-exceeded (:error r-cur)))
+      (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
+                   (cap-dl/init-datalog-conn {:limits bad-limits})))))
+
+  (testing "Axiom L2: QC network domain binding rejects cross-network replay & :epoch-effective > qc-epoch rejects early descriptor"
+    (let [{:keys [query response ctx v1 v2]} (make-valid-fixture)
+          bad-net-anchors (assoc (:trusted-root-anchors ctx) :network-uri "mainnet.bitecho.org")
+          bad-net-ctx (-> ctx
+                          (assoc :trusted-root-anchors bad-net-anchors)
+                          (assoc :expected-trust-root-digest (cap-dl/trust-root-digest bad-net-anchors)))
+          r-net (cap-dl/verify-mode-b-response query response bad-net-ctx)
+          good-net-qc {:source :validator
+                       :epoch 102
+                       :signatures (mapv (fn [kp]
+                                           {:pubkey (:pub-hex kp)
+                                            :sig (crypto/sign-canonical (:private kp)
+                                                                        (cap-dl/chain-state-qc-signing-tuple "mainnet.bitecho.org" 102))})
+                                         [v1 v2])}
+          r-ok-net (cap-dl/verify-mode-b-response query response (assoc bad-net-ctx :chain-state-qc good-net-qc))
+          root1 (make-kp)
+          gen-cid (apply str (repeat 64 "a"))
+          consent-cid (apply str (repeat 64 "b"))
+          root-ms {:threshold 1 :pubkeys [(:pub-hex root1)]}
+          desc-fields {:network-uri "devnet.bitecho.org"
+                       :network-genesis-cid gen-cid
+                       :version 2
+                       :not-before-epoch 50
+                       :epoch-finalized 80
+                       :epoch-effective 200
+                       :quorum-threshold 2
+                       :consent-round-cid consent-cid
+                       :committee [(:pub-hex v1) (:pub-hex v2)]
+                       :retention-policy {:max-entries 10 :max-bytes 4096 :rotate-every-entries 5 :ttl-epochs 100}
+                       :storage-accounting {:bytes-at-rest 256 :cache-incentive :free-self-hosted :payer-pubkey (:pub-hex root1) :fee-ech 0}}
+          future-desc (circle/create-validator-set-descriptor desc-fields [{:pubkey (:pub-hex root1) :privkey (:private root1)}])
+          active-desc (circle/create-validator-set-descriptor (assoc desc-fields :epoch-effective 90) [{:pubkey (:pub-hex root1) :privkey (:private root1)}])
+          desc-root-ctx {:root-owner-multisig root-ms :network-uri "devnet.bitecho.org" :network-genesis-cid gen-cid}
+          r-fut-desc (cap-dl/verify-mode-b-response query response (assoc ctx :committee-chain [future-desc] :root-ctx desc-root-ctx))
+          r-ok-desc (cap-dl/verify-mode-b-response query response (assoc ctx :committee-chain [active-desc] :root-ctx desc-root-ctx))]
+      (is (= :chain-state-quorum-epoch-missing (:error r-net)))
+      (is (true? (:ok? r-ok-net)))
+      (is (= :chain-state-quorum-epoch-missing (:error r-fut-desc)))
+      (is (= :validator-descriptor-epoch-out-of-range (get-in r-fut-desc [:effects 0 :detail])))
+      (is (true? (:ok? r-ok-desc)) (pr-str r-ok-desc))))
+
+  (testing "Lumen L1/L2 + Nexus L1: canonical state.root manifest accepted + sunset checked + forged tuples & swapped proof pointer fail closed"
+    (let [{:keys [w1 w2 w3 v1 v2 v3 blob-cid query response ctx]} (make-valid-fixture)
+          canon-anchors {:schema-version "bitecho.trusted-root-anchors/v1"
+                         :release-generation 2
+                         :network-uri "devnet.bitecho.org"
+                         :genesis-validator-committee
+                         {:committee-id "C_0-devnet"
+                          :threshold 2
+                          :members [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]}
+                         :trusted-witness-committee
+                         {:threshold 2
+                          :operator-independence-certified? true
+                          :commercial-operators-excluded #{:indexer :relay :carrier}
+                          :members [{:witness/operator-id "op-a"
+                                     :operator-kind :non-commercial-independent
+                                     :disjoint-from-commercial-operators #{:indexer :relay :carrier}
+                                     :commercial-affiliation :none
+                                     :pubkey (:pub-hex w1)}
+                                    {:witness/operator-id "op-b"
+                                     :operator-kind :non-commercial-independent
+                                     :disjoint-from-commercial-operators #{:indexer :relay :carrier}
+                                     :commercial-affiliation :none
+                                     :pubkey (:pub-hex w2)}
+                                    {:witness/operator-id "op-c"
+                                     :operator-kind :non-commercial-independent
+                                     :disjoint-from-commercial-operators #{:indexer :relay :carrier}
+                                     :commercial-affiliation :none
+                                     :pubkey (:pub-hex w3)}]}
+                         :witness-sunset {:policy :whichever-first :max-days 90 :max-epochs 100000 :blocks-wave1b-without-permissionless-election? true}
+                         :trusted-dac-anchors []}
+          canon-ctx (-> ctx
+                        (dissoc :expected-trust-root-digest)
+                        (assoc :trusted-root-anchors canon-anchors))
+          canon-ctx-dig (assoc-in canon-ctx [:trusted-root-anchors :manifest/sha256]
+                                  (sroot/trusted-root-manifest-digest canon-anchors))
+          r-canon (cap-dl/verify-mode-b-response query response canon-ctx-dig)
+          r-sunset (cap-dl/verify-mode-b-response query response (assoc canon-ctx-dig :elapsed-days-since-pin 91))
+          forged-tuples-resp (assoc response :tuples [{:cap/id "c1" :cap/price 999999 :source-cid blob-cid}])
+          r-forged (cap-dl/verify-mode-b-response query forged-tuples-resp ctx)
+          swapped-ptr-resp (assoc-in response [:proofs blob-cid :pointer :pointer/seq] 99)
+          r-swapped-ptr (cap-dl/verify-mode-b-response query swapped-ptr-resp ctx)
+          no-ptr-proof-resp (update-in response [:proofs blob-cid :pointer] dissoc :pointer/proof)
+          r-no-ptr-proof (cap-dl/verify-mode-b-response query no-ptr-proof-resp ctx)]
+      (is (true? (:ok? r-canon)) (pr-str r-canon))
+      (is (= :mode-b-witness-pin-sunset-expired (:error r-sunset)))
+      (is (= :mode-b-proof-invalid (:error r-forged)))
+      (is (= :mode-b-proof-invalid (:error r-swapped-ptr)))
+      (is (= :mode-b-proof-invalid (:error r-no-ptr-proof)))))
+
+  (testing "Axiom L3: partial-chunk scan progress on budget, future tick rejection, wedged diag dedup, and stale eval-timeout rejection"
+    (let [datoms (mapv (fn [i] {:e i :a :cap/id :v i}) (range 100))
+          cur0 (cap-dl/init-scan-cursor datoms {:where [{:attr :a :op := :val :cap/id}] :fuel-budget 80} {:scan-chunk-tuples 64})
+          [t1 c1] (cap-dl/scan-step cur0)
+          [t2 res2] (cap-dl/scan-step c1)]
+      (is (= :more t1))
+      (is (= :done t2))
+      (is (= :datalog-fuel-exceeded (:error res2)))
+      (is (= 80 (:fuel-used res2)))
+      (is (= 80 (count (:partial-tuples res2)))))
+    (let [st0 (cap-dl/init-datalog-conn {:limits (assoc cap-dl/default-datalog-limits :max-reap-ms 5000)})
+          [st1 _] (cap-dl/transition st0 {:type :start-session :session-id "s1" :proof-bytes 10 :unsealed-bytes 10 :now-ms 1000})
+          [st-fut fx-fut] (cap-dl/transition st1 {:type :logical-tick :generation 999 :now-ms 2000})
+          [st-stale-to fx-stale-to] (cap-dl/transition st1 {:type :eval-timeout :session-id "s1" :generation 0})
+          [st2 _] (cap-dl/transition st1 {:type :bump-generation :now-ms 1500})
+          [st3 fx-w1] (cap-dl/transition st2 {:type :logical-tick :generation (:generation st2) :now-ms 7000})
+          [st4 fx-w2] (cap-dl/transition st3 {:type :logical-tick :generation (:generation st3) :now-ms 8000})]
+      (is (= :stale-logical-tick-ignored (get-in fx-fut [0 :code])))
+      (is (= :stale-datalog-worker-callback-ignored (get-in fx-stale-to [0 :code])))
+      (is (= 1 (get-in st-stale-to [:datalog :active-slots])))
+      (is (= 1 (count (filter #(= :datalog-reaper-wedged (:code %)) fx-w1))))
+      (is (= 0 (count (filter #(= :datalog-reaper-wedged (:code %)) fx-w2))))
+      (is (= 1 (get-in st4 [:datalog :active-slots])))
+      (is (= (:generation st0) (:generation st-fut))))))

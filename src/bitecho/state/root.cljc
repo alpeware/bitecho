@@ -644,7 +644,8 @@
 (def default-mode-b-floor-limits
   "Canonical Mode B floor re-seeding rate limits (`BIP-050 §3.1`)."
   {:max-rebootstrap-per-peer-window 4
-   :rebootstrap-window-ms 60000})
+   :rebootstrap-window-ms 60000
+   :max-tracked-peers 1024})
 
 (def lkg-recovery-marker-spec
   "Contract for single-use operator rollback reset marker `<state-dir>/lkg-recovery.marker` (`Prism L2`).
@@ -662,6 +663,21 @@
    (and (string? s)
         (or (re-matches #"^302a300506032b6570032100[0-9a-fA-F]{64}$" s)
             (str/starts-with? s "echp1")))))
+
+(defn- valid-genesis-committee?
+  [gc]
+  (let [members (when (map? gc) (:members gc))
+        threshold (when (map? gc) (:threshold gc))]
+    (and (map? gc)
+         (string? (:committee-id gc))
+         (not (str/blank? (:committee-id gc)))
+         (sequential? members)
+         (>= (count members) 1)
+         (integer? threshold)
+         (>= (long threshold) 1)
+         (<= (long threshold) (count members))
+         (every? valid-spki-or-principal? members)
+         (= (count members) (count (distinct (map str/lower-case members)))))))
 
 (defn trusted-root-manifest-digest
   "Computes canonical lowercase 64-hex SHA-256 digest of a `:trusted-root-anchors` manifest map
@@ -728,13 +744,14 @@
              sunset-ok? (and (map? sunset)
                              (= :whichever-first (:policy sunset))
                              (integer? (:max-days sunset))
-                             (pos? (long (:max-days sunset)))
+                             (<= 1 (long (:max-days sunset)) 90)
                              (integer? (:max-epochs sunset))
-                             (pos? (long (:max-epochs sunset))))
+                             (<= 1 (long (:max-epochs sunset)) 100000))
              wc (:trusted-witness-committee manifest)
              threshold (long (or (:threshold wc) 0))]
          (cond
-           (or (and emb-str (not= emb-str computed))
+           (or (not emb-str)
+               (not= emb-str computed)
                (and exp-str (not= exp-str computed)))
            (diagnose-fail :trusted-root-manifest-unavailable
                           {:phase :boot
@@ -742,10 +759,12 @@
                            :expected-digest (or exp-str emb-str)
                            :computed-digest computed})
 
-           (not sunset-ok?)
+           (or (not sunset-ok?)
+               (not (valid-genesis-committee? (:genesis-validator-committee manifest))))
            (diagnose-fail :trusted-root-manifest-unavailable {:phase :boot :generation gen-ctx})
 
            (or (< threshold 2)
+               (> threshold (count (:members wc)))
                (not (true? (:operator-independence-certified? wc)))
                (not (valid-witness-members? (:members wc) commercial-operators)))
            (diagnose-fail :untrusted-witness-committee
@@ -864,8 +883,8 @@
                       :persisted-generation (long persisted-gen)
                       :last-error :release-generation-mismatch})
 
-      (or (not= "0600" (or marker-mode "0600"))
-          (false? marker-fsynced?))
+      (or (not= "0600" marker-mode)
+          (not (true? marker-fsynced?)))
       (diagnose-fail :lkg-recovery-marker-unhygienic
                      {:generation active-gen
                       :persisted-generation (long persisted-gen)
@@ -904,32 +923,48 @@
                     :recovered-floor-epoch new-floor}]}))))
 
 (defn plan-mode-b-floor-reseed
-  "Sliding-window unpaid cold-floor rebootstrap rate limiter (`BIP-050 §2.5`, `Prism F-2`).
-   Enforces `[:max-rebootstrap-per-peer-window :rebootstrap-window-ms]` (`4 / 60000ms`),
-   emitting `:mode-b-floor-reseed` on budget or `:mode-b-floor-reseed-rate-limited` on excess."
+  "Sliding-window unpaid cold-floor rebootstrap rate limiter (`BIP-050 §2.5`, `Prism F-2`, `Axiom L3`).
+   Enforces `[:max-rebootstrap-per-peer-window <= 4, :rebootstrap-window-ms >= 60000ms]`,
+   drops future timestamps, prunes expired entries across all peers, and bounds tracker cardinality."
   ([reseed-tracker peer-key now-ms active-generation]
    (plan-mode-b-floor-reseed reseed-tracker peer-key now-ms active-generation nil))
   ([reseed-tracker peer-key now-ms active-generation limits]
-   (let [max-per-win (long (or (:max-rebootstrap-per-peer-window limits)
-                               (:max-rebootstrap-per-peer-window default-mode-b-floor-limits)))
-         win-ms (long (or (:rebootstrap-window-ms limits)
-                          (:rebootstrap-window-ms default-mode-b-floor-limits)))
+   (let [max-per-win (min (long (:max-rebootstrap-per-peer-window default-mode-b-floor-limits))
+                          (max 1 (long (or (:max-rebootstrap-per-peer-window limits)
+                                           (:max-rebootstrap-per-peer-window default-mode-b-floor-limits)))))
+         win-ms (max (long (:rebootstrap-window-ms default-mode-b-floor-limits))
+                     (long (or (:rebootstrap-window-ms limits)
+                               (:rebootstrap-window-ms default-mode-b-floor-limits))))
+         max-peers (min (long (:max-tracked-peers default-mode-b-floor-limits))
+                        (max 1 (long (or (:max-tracked-peers limits)
+                                         (:max-tracked-peers default-mode-b-floor-limits)))))
          now (long now-ms)
          cutoff (- now win-ms)
-         prior (vec (filter #(>= (long %) cutoff) (get (or reseed-tracker {}) peer-key [])))
+         keep-in-win (fn [ts-coll]
+                       (vec (filter #(let [t (long %)] (and (>= t cutoff) (<= t now))) ts-coll)))
+         cleaned (reduce-kv (fn [acc p ts-coll]
+                              (let [kept (keep-in-win ts-coll)]
+                                (if (seq kept) (assoc acc p kept) acc)))
+                            {}
+                            (or reseed-tracker {}))
+         prior (get cleaned peer-key [])
          gen (long (or active-generation 1))]
      (if (< (count prior) max-per-win)
-       {:ok? true
-        :tracker (assoc (or reseed-tracker {}) peer-key (conj prior now))
-        :effects [{:effect :fx/diagnose
-                   :code :mode-b-floor-reseed
-                   :phase :accepted
-                   :peer peer-key
-                   :generation gen
-                   :last-error nil}]}
+       (let [updated (assoc cleaned peer-key (conj prior now))
+             bounded (if (> (count updated) max-peers)
+                       (into {} (take-last max-peers (sort-by #(apply max 0 (val %)) updated)))
+                       updated)]
+         {:ok? true
+          :tracker bounded
+          :effects [{:effect :fx/diagnose
+                     :code :mode-b-floor-reseed
+                     :phase :accepted
+                     :peer peer-key
+                     :generation gen
+                     :last-error nil}]})
        {:ok? false
         :error :mode-b-floor-reseed-rate-limited
-        :tracker (assoc (or reseed-tracker {}) peer-key prior)
+        :tracker cleaned
         :effects [{:effect :fx/diagnose
                    :code :mode-b-floor-reseed-rate-limited
                    :phase :aborted
