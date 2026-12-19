@@ -46,14 +46,36 @@
             [goog.object :as gobj]))
 
 (defonce
-  ^{:doc "Global atom holding active Human Anchor state for browser UI."}
-  anchor-state-atom
-  (atom nil))
+  ^{:doc "BIP-048 §5.2 Slice B2/B3: Single-authority browser shell runtime root atom consolidating
+  all 14 former process-global atoms (`14 -> 1`)."}
+  browser-runtime-atom
+  (atom {:anchor-state nil
+         :active-node nil
+         :ui-listeners []
+         :event-listeners {}
+         :event-listener-next-id 0
+         :event-seq 0
+         :pending-wire-rpcs {:next-id 0 :pending {}}
+         :keepalive-timers {}
+         :redial-timer nil
+         :auto-sync {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil}
+         :tab-lock {:release-fn nil :channel nil :tab-id nil}
+         :sci-load-promise nil
+         :updater nil
+         :broadcast-channel-bridge nil}))
 
-(defonce
-  ^{:doc "Atom holding reference to the most recently created light node atom."}
-  active-node-atom
-  (atom nil))
+(defn- runtime-cursor [k]
+  (reify
+    IDeref (-deref [_] (get @browser-runtime-atom k))
+    IReset (-reset! [_ v] (swap! browser-runtime-atom assoc k v) v)
+    ISwap
+    (-swap! [_ f] (get (swap! browser-runtime-atom update k f) k))
+    (-swap! [_ f a] (get (swap! browser-runtime-atom update k f a) k))
+    (-swap! [_ f a b] (get (swap! browser-runtime-atom update k f a b) k))
+    (-swap! [_ f a b xs] (get (swap! browser-runtime-atom update k #(apply f % a b xs)) k))))
+
+(def anchor-state-atom "Zero-atom cursor into `browser-runtime-atom` `:anchor-state`." (runtime-cursor :anchor-state))
+(def active-node-atom "Zero-atom cursor into `browser-runtime-atom` `:active-node`." (runtime-cursor :active-node))
 
 (def default-authority-pubkey
   "Pinned Directory Authority public key for bitecho.org devnet."
@@ -90,24 +112,6 @@
   "Default well-known petnames for devnet authorities and key peers."
   {"axiom" "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8"
    "nexus" "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"})
-
-(defonce
-  ^{:doc "BIP-048 §5.2 Slice B2: Single-authority browser shell runtime root atom consolidating
-  12 former process-global atoms (UI/event listeners, wire RPCs, keepalive/redial timers,
-  auto-sync runtime, tab-lock runtime, SCI loader promise, updater, BroadcastChannel bridge)."}
-  browser-runtime-atom
-  (atom {:ui-listeners []
-         :event-listeners {}
-         :event-listener-next-id 0
-         :event-seq 0
-         :pending-wire-rpcs {:next-id 0 :pending {}}
-         :keepalive-timers {}
-         :redial-timer nil
-         :auto-sync {:timer nil :abort-ctrl nil :online-fn nil :vis-fn nil}
-         :tab-lock {:release-fn nil :channel nil :tab-id nil}
-         :sci-load-promise nil
-         :updater nil
-         :broadcast-channel-bridge nil}))
 
 (declare get-status fetch-relay-chain-state! start-browser-auto-sync! start-browser-tab-lock! release-browser-tab-lock! hydrate-browser-kem-member-keys! provision-kem-keys! rotate-kem-keys! browser-artifact-base-url)
 (declare start-browser-relay-poll!)
@@ -283,13 +287,13 @@
             (hydrate-browser-kem-member-keys! na)
             (hydrate-browser-live-mldsa65! na)
             (when (map? (:kem-member-keys @na))
-              (let [plan-atom (atom nil)]
+              (let [plan-atom (volatile! nil)]
                 (swap! na
                        (fn [curr]
                          (let [p (light-core/plan-keybox-boot-hydration (:light-state curr)
                                                                         {:now-ms (.now js/Date)
                                                                          :bypass-rate-limit? true})]
-                           (reset! plan-atom p)
+                           (vreset! plan-atom p)
                            (assoc curr :light-state (:state p)))))
                 (when (seq (:effects @plan-atom))
                   (execute-browser-wire-keybox-effects! na (:effects @plan-atom)))))
@@ -323,7 +327,7 @@
                                        browser/normalize-restored-light-state
                                        #{"bitecho.org/dev" "bitecho.org/team" "bitecho.org/infra"
                                          "devnet.bitecho.org"}))]
-          (let [reconciled? (atom false)]
+          (let [reconciled? (volatile! false)]
             (swap! node-atom
                    (fn [curr]
                      (let [curr-kp (:keypair curr)
@@ -338,7 +342,7 @@
                            final-light (:state rec)
                            final-sub (or (:subnet-id final-light) (:subnet-id curr) config/default-network-uri)]
                        (when (:reconciled? rec)
-                         (reset! reconciled? true))
+                         (vreset! reconciled? true))
                        (-> curr
                            (merge clean-loaded)
                            (assoc :subnet-id final-sub)
@@ -1384,7 +1388,7 @@
    executing effects outside `swap!`, and notifying UI listeners on lifecycle/diagnostic changes."
   [node-atom peer-id event effect-handler-fn]
   (when node-atom
-    (let [effects-box (atom nil)]
+    (let [effects-box (volatile! nil)]
       (swap! node-atom
              (fn [curr]
                (let [mesh0 (or (:mesh-conns curr) (browser/initial-mesh-conns-state))
@@ -1392,7 +1396,7 @@
                      primary-conn (or (get-in mesh1 [:peers "node1"])
                                       (get-in mesh1 [:peers (str peer-id)])
                                       (:conn curr))]
-                 (reset! effects-box effs)
+                 (vreset! effects-box effs)
                  (cond-> (assoc curr :mesh-conns mesh1)
                    primary-conn (assoc :conn primary-conn)))))
       (let [effs @effects-box]
@@ -1650,7 +1654,7 @@
                                            :conn-atom p2p-conn-atom
                                            :session-id sid
                                            :generation my-gen}
-                                effs-box (atom [])]
+                                effs-box (volatile! [])]
                             (swap! node-atom
                                    (fn [st]
                                      (let [cur (or (:p2p-channels st) {})
@@ -1661,7 +1665,7 @@
                                                         new-entry
                                                         {:max-peers state-root/default-max-p2p-peers
                                                          :registry-name :shell/p2p-channels})]
-                                       (reset! effs-box effs)
+                                       (vreset! effs-box effs)
                                        (assoc st :p2p-channels (with-meta (:entries reg') {::p2p-order (:order reg')})))))
                             (doseq [eff @effs-box]
                               (case (:effect eff)
@@ -1823,7 +1827,7 @@
                      path (:path eff)
                      commit!
                      (fn [outcome]
-                       (let [res-atom (atom nil)]
+                       (let [res-atom (volatile! nil)]
                          (swap! node-atom
                                 (fn [curr]
                                   (let [c (light-core/commit-keybox-bundle-fetch-outcome (:light-state curr) eff outcome)
@@ -1857,7 +1861,7 @@
                                                        base-hist
                                                        replayed-bcasts))
                                                     (vec (or (:chat-history curr) [])))]
-                                    (reset! res-atom c)
+                                    (vreset! res-atom c)
                                     (-> curr
                                         (assoc :light-state (:state c))
                                         (assoc :chat-history next-hist)))))
@@ -2102,12 +2106,21 @@
               q-env (light-core/build-chain-state-query-envelope pubkey privkey {:nonce nonce})]
           (try (.send dc (fressian/encode-wire q-env)) (catch :default _ nil)))))))
 
+(defn- default-relay-origin
+  []
+  (or (when (and (exists? js/window) (.-location js/window) (.-origin (.-location js/window)))
+        (let [o (str (.-origin (.-location js/window)))]
+          (when (str/starts-with? o "http") o)))
+      "https://ns1.bitecho.org"))
+
+(defn- clear-interval! [t] (when t (try (js/clearInterval t) (catch :default _ nil))))
+(defn- close-active-channels! [na]
+  (doseq [[_id dc] (:active-channels @na)] (when dc (try (.close dc) (catch :default _ nil)))))
+
 (defn- clear-mesh-timers!
   []
-  (doseq [[_nid tid] (:keepalive-timers @browser-runtime-atom)]
-    (try (js/clearInterval tid) (catch :default _ nil)))
-  (when-let [old-rt (:redial-timer @browser-runtime-atom)]
-    (try (js/clearInterval old-rt) (catch :default _ nil)))
+  (doseq [[_nid tid] (:keepalive-timers @browser-runtime-atom)] (clear-interval! tid))
+  (clear-interval! (:redial-timer @browser-runtime-atom))
   (swap! browser-runtime-atom assoc :keepalive-timers {} :redial-timer nil))
 
 (defn- dispatch-redial-event!
@@ -2149,23 +2162,18 @@
   ;; hits a peer hosting snapshot aggregation (while send-chain-state-query! below still queries every peer).
   (when (contains? #{"ns1" "ns2" "ns3"} nid)
     (try
-      (fetch-relay-chain-state! (or (when (and (exists? js/window) (.-location js/window) (.-origin (.-location js/window)))
-                                      (let [o (str (.-origin (.-location js/window)))]
-                                        (if (str/starts-with? o "http") o "https://ns1.bitecho.org")))
-                                    "https://ns1.bitecho.org")
-                                {:node-atom node-atom})
+      (fetch-relay-chain-state! (default-relay-origin) {:node-atom node-atom})
       (catch :default _ nil)))
   ;; Query chain state from validator so 4-of-6 BFT quorum syncs epoch and account
   (send-chain-state-query! node-atom dc)
   ;; Keepalive + epoch/balance sync every 5s (clear any previous interval for nid first)
-  (when-let [old-timer (get-in @browser-runtime-atom [:keepalive-timers nid])]
-    (try (js/clearInterval old-timer) (catch :default _ nil)))
+  (clear-interval! (get-in @browser-runtime-atom [:keepalive-timers nid]))
   (let [timer-id (js/setInterval (fn []
                                    (if (and dc (= (.-readyState dc) "open"))
                                      (send-chain-state-query! node-atom dc)
                                      (do
                                        (when-let [tid (get-in @browser-runtime-atom [:keepalive-timers nid])]
-                                         (try (js/clearInterval tid) (catch :default _ nil))
+                                         (clear-interval! tid)
                                          (swap! browser-runtime-atom update :keepalive-timers dissoc nid))
                                        ;; Rule 5: If browser DC closed without onclose transitioning peer, record it loudly
                                        (let [peer-st (get-in @node-atom [:mesh-conns :peers nid])]
@@ -2229,9 +2237,7 @@
        (let [node-atom (or @active-node-atom (init-node nil))
              _opts-map opts-map
              _ (clear-mesh-timers!)
-             _ (doseq [[_nid old-dc] (:active-channels @node-atom)]
-                 (when old-dc
-                   (try (.close old-dc) (catch :default _ nil))))
+             _ (close-active-channels! node-atom)
              _ (swap! node-atom (fn [curr]
                                   (-> curr
                                       (assoc :active-channels {}
@@ -2281,10 +2287,7 @@
                                   (notify-ui-listeners!))
                    :on-deliver-message (fn [env]
                                          (handle-inbound-wire-envelope! node-atom env))})))
-             relay-origin (or (when (and (exists? js/window) (.-location js/window) (.-origin (.-location js/window)))
-                                (let [o (str (.-origin (.-location js/window)))]
-                                  (if (str/starts-with? o "http") o "https://ns1.bitecho.org")))
-                              "https://ns1.bitecho.org")]
+             relay-origin (default-relay-origin)]
        ;; Dial all 6 validators (node1..ns3) through single-authority mesh-conns for 4-of-6 BFT quorum
          (let [eff-nodes (or (:nodes target-desc) default-bootstrap-nodes)]
            (doseq [nid [:node1 :node2 :node3 :ns1 :ns2 :ns3]]
@@ -2586,7 +2589,7 @@
   "Tears down browser background auto-sync timers, listeners, and in-flight AbortController (BIP-022 Stage B Row 5)."
   [node-atom]
   (let [{:keys [timer abort-ctrl online-fn vis-fn]} (:auto-sync @browser-runtime-atom)]
-    (when timer (try (js/clearInterval timer) (catch :default _ nil)))
+    (clear-interval! timer)
     (when abort-ctrl
       (try
         (when-let [abort-fn (aget abort-ctrl "abort")]
@@ -2642,14 +2645,13 @@
         (notify-ui-listeners!))
 
       :cancel-timer
-      (when-let [t (get-in @browser-runtime-atom [:auto-sync :timer])]
-        (try (js/clearInterval t) (catch :default _ nil))
+      (do
+        (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
         (swap! browser-runtime-atom assoc-in [:auto-sync :timer] nil))
 
       :reschedule-timer
       (when-let [interval-ms (:interval-ms eff)]
-        (when-let [t (get-in @browser-runtime-atom [:auto-sync :timer])]
-          (try (js/clearInterval t) (catch :default _ nil)))
+        (clear-interval! (get-in @browser-runtime-atom [:auto-sync :timer]))
         (let [new-timer (js/setInterval
                          (fn []
                            (when (and node-atom @node-atom)
@@ -2686,10 +2688,10 @@
                             "https://ns3.bitecho.org"])
               ctrl (when (exists? js/AbortController) (js/AbortController.))
               _ (swap! browser-runtime-atom assoc-in [:auto-sync :abort-ctrl] ctrl)
-              timed-out? (atom false)
+              timed-out? (volatile! false)
               to-id (js/setTimeout
                      (fn []
-                       (reset! timed-out? true)
+                       (vreset! timed-out? true)
                        (when ctrl
                          (try
                            (when-let [abort-fn (aget ctrl "abort")]
@@ -4125,11 +4127,8 @@
     (stop-browser-auto-sync! na)
     (clear-mesh-timers!)
     (when (and na @na)
-      (when-let [t (:relay-poll-timer @na)]
-        (try (js/clearInterval t) (catch :default _ nil)))
-      (doseq [[_id dc] (:active-channels @na)]
-        (when dc
-          (try (.close dc) (catch :default _ nil))))
+      (clear-interval! (:relay-poll-timer @na))
+      (close-active-channels! na)
       (let [peers-snap (get-in @na [:mesh-conns :peers])]
         (doseq [[pid pconn] peers-snap]
           (let [next-gen (inc (long (or (:generation pconn) 0)))]
@@ -4164,8 +4163,7 @@
     (stop-browser-auto-sync! na)
     (release-browser-tab-lock! na)
     (when (and na @na)
-      (when-let [t (:relay-poll-timer @na)]
-        (try (js/clearInterval t) (catch :default _ nil)))
+      (clear-interval! (:relay-poll-timer @na))
       (let [channels (:active-channels @na)]
         (doseq [[_id dc] channels]
           (when dc
@@ -6371,11 +6369,11 @@
                                        (reset! done-atom true)
                                        (resolve res-obj)))
                                    (record-pool-event! [ev]
-                                     (let [effs-box (atom [])]
+                                     (let [effs-box (volatile! [])]
                                        (swap! pool-atom
                                               (fn [p]
                                                 (let [[p' effs] (relay-pool/transition p ev)]
-                                                  (reset! effs-box effs)
+                                                  (vreset! effs-box effs)
                                                   p')))
                                        (doseq [d @effs-box]
                                          (emit-diag! d))))

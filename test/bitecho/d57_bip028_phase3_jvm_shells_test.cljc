@@ -20,9 +20,7 @@
       Every top-level `(def`/`(defonce` `(atom ...)` under `src/bitecho/` MUST be
       explicitly inventoried here. Adding an uninventoried top-level atom fails CI."
      {"src/bitecho/browser_main.cljs"
-      #{"active-node-atom"
-        "anchor-state-atom"
-        "browser-runtime-atom"}
+      #{"browser-runtime-atom"}
       "src/bitecho/full_node_main.cljs"
       #{"runtime-metrics-atom"}
       "src/bitecho/node_main.cljs"
