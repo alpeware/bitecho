@@ -28,6 +28,7 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
+            [bitecho.shell.jvm :as jvm-shell]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.updater :as updater]
             [bitecho.snapshot.core :as snap]
@@ -57,18 +58,36 @@
 
 (declare dial-p2p-peer! send-routed-envelopes! fetch-keybox-bundle-jvm! save-light-state-async!)
 
-(defonce ^:private jvm-mesh-chunk-handlers-atom (atom {}))
+(defonce ^{:doc "BIP-048 §5.2 Slice B1: Single-authority JVM light-node process runtime root atom
+  consolidating mesh-chunk handlers, async snapshot writers, storage/latency telemetry,
+  state-load diagnostics, and events-out error counts (5 top-level atoms -> 1)."}
+  jvm-light-runtime-atom
+  (atom {:mesh-chunk-handlers {}
+         :state-writers {}
+         :telemetry {:state-save-ms []
+                     :ctl-ms []
+                     :event-loop-lag-ms []
+                     :state-bytes 0
+                     :cache-index (cache/init-cache-index)
+                     :cache-budget-bytes cache/default-max-cache-bytes
+                     :events-log-bytes 0
+                     :events-log-max-bytes cli/default-max-events-log-bytes
+                     :warn-thresholds status-core/default-latency-thresholds
+                     :diagnostics {}}
+         :load-diagnostics {}
+         :events-out-error-count 0}))
 
 (defn- try-dispatch-jvm-mesh-chunk-res!
   "Intercepts inbound `:artifact-blob-chunk-res` frames strictly by `:req-id` (BIP-022 Stage D.1)."
   [payload]
-  (when (seq @jvm-mesh-chunk-handlers-atom)
-    (let [decoded (try (light-core/thaw-payload payload) (catch Exception _ nil))]
-      (when (and (map? decoded) (= :artifact-blob-chunk-res (:type decoded)))
-        (when-let [req-id (:req-id decoded)]
-          (when-let [^LinkedBlockingQueue q (get @jvm-mesh-chunk-handlers-atom req-id)]
-            (.offer q decoded)
-            true))))))
+  (let [handlers (:mesh-chunk-handlers @jvm-light-runtime-atom)]
+    (when (seq handlers)
+      (let [decoded (try (light-core/thaw-payload payload) (catch Exception _ nil))]
+        (when (and (map? decoded) (= :artifact-blob-chunk-res (:type decoded)))
+          (when-let [req-id (:req-id decoded)]
+            (when-let [^LinkedBlockingQueue q (get handlers req-id)]
+              (.offer q decoded)
+              true)))))))
 
 (defn- fetch-mesh-chunks-jvm!
   "Executes the bounded synchronous BIP-017a mesh chunk pull over the active JVM DataChannel."
@@ -86,7 +105,7 @@
             deadline-ms (+ (System/currentTimeMillis) total-ms)
             pk-hex (or (:pubkey-hex identity) (:pubkey identity))
             priv-bs (:privkey-bytes identity)]
-        (swap! jvm-mesh-chunk-handlers-atom assoc req-id q)
+        (swap! jvm-light-runtime-atom assoc-in [:mesh-chunk-handlers req-id] q)
         (try
           (loop [asm (deploy/init-mesh-chunk-assembly cid chunk-bytes)
                  offset 0
@@ -121,7 +140,7 @@
                                    chunk-ms
                                    false))))))))))
           (finally
-            (swap! jvm-mesh-chunk-handlers-atom dissoc req-id)))))))
+            (swap! jvm-light-runtime-atom update :mesh-chunk-handlers dissoc req-id)))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Shared Process-Wide HTTP Client & UDP Socket Buffer Helpers (P-SOAK-1, P-SOAK-4)
@@ -252,30 +271,6 @@
 
 (defonce ^:private light-state-save-lock (Object.))
 
-(defn- write-state-bytes-atomic!
-  [^java.io.File target-file ^bytes encoded-bytes]
-  (let [dir (or (.getParentFile target-file) (io/file "."))
-        _ (.mkdirs dir)
-        tmp-file (java.io.File/createTempFile "light-state-" ".tmp" dir)]
-    (try
-      (Files/write (.toPath tmp-file) encoded-bytes (into-array java.nio.file.OpenOption []))
-      (with-open [ch (FileChannel/open (.toPath tmp-file) (into-array java.nio.file.OpenOption [StandardOpenOption/WRITE]))]
-        (.force ch true))
-      (try
-        (Files/setPosixFilePermissions (.toPath tmp-file) (PosixFilePermissions/fromString "rw-------"))
-        (catch UnsupportedOperationException _ nil))
-      (try
-        (Files/move (.toPath tmp-file) (.toPath target-file)
-                    (into-array java.nio.file.CopyOption [StandardCopyOption/ATOMIC_MOVE
-                                                          StandardCopyOption/REPLACE_EXISTING]))
-        (catch Exception _
-          (Files/move (.toPath tmp-file) (.toPath target-file)
-                      (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
-      true
-      (finally
-        (when (.exists tmp-file)
-          (try (.delete tmp-file) (catch Exception _ nil)))))))
-
 (def ^:private light-state-async-executor
   (delay
     (Executors/newSingleThreadExecutor
@@ -285,35 +280,22 @@
            (.setName "bitecho-light-state-async-io")
            (.setDaemon true)))))))
 
-(defonce ^:private light-state-writers-atom (atom {}))
-
-(defonce ^{:doc "BIP-025 F1 & F3: JVM light-node storage & latency telemetry state."}
-  jvm-light-telemetry-atom
-  (atom {:state-save-ms []
-         :ctl-ms []
-         :event-loop-lag-ms []
-         :state-bytes 0
-         :cache-index (cache/init-cache-index)
-         :cache-budget-bytes cache/default-max-cache-bytes
-         :events-log-bytes 0
-         :events-log-max-bytes cli/default-max-events-log-bytes
-         :warn-thresholds status-core/default-latency-thresholds
-         :diagnostics {}}))
-
 (defn record-state-save-latency!
-  "BIP-025 §5.3 / F3: Records `save-ms` and `state-bytes` into `jvm-light-telemetry-atom`,
+  "BIP-025 §5.3 / F3: Records `save-ms` and `state-bytes` into `jvm-light-runtime-atom` `:telemetry`,
    emitting counted `:state-save-slow` diagnostic when exceeding threshold."
   ([save-ms state-bytes] (record-state-save-latency! save-ms state-bytes nil))
   ([save-ms state-bytes state-atom]
-   (let [warn-ms (long (or (get-in @jvm-light-telemetry-atom [:warn-thresholds :state-save-ms])
+   (let [tm (:telemetry @jvm-light-runtime-atom)
+         warn-ms (long (or (get-in tm [:warn-thresholds :state-save-ms])
                            (:state-save-ms status-core/default-latency-thresholds)))
          [next-ring effs] (status-core/record-latency-sample
-                           (:state-save-ms @jvm-light-telemetry-atom)
+                           (:state-save-ms tm)
                            save-ms
                            {:max-samples status-core/default-latency-ring-max
                             :warn-ms warn-ms
                             :diag-reason :state-save-slow})]
-     (swap! jvm-light-telemetry-atom
+     (swap! jvm-light-runtime-atom
+            update :telemetry
             (fn [m]
               (cond-> (assoc m :state-save-ms next-ring :state-bytes (long (or state-bytes 0)))
                 (seq effs) (update-in [:diagnostics :state-save-slow] (fnil inc 0)))))
@@ -322,21 +304,23 @@
      effs)))
 
 (defn record-ctl-latency!
-  "BIP-025 §5.3 / F3: Records `ctl-ms` into `jvm-light-telemetry-atom`, emitting counted
+  "BIP-025 §5.3 / F3: Records `ctl-ms` into `jvm-light-runtime-atom` `:telemetry`, emitting counted
    `:ctl-latency-high` diagnostic when exceeding threshold."
   ([ctl-ms] (record-ctl-latency! ctl-ms nil nil))
   ([ctl-ms state-atom] (record-ctl-latency! ctl-ms state-atom nil))
   ([ctl-ms state-atom warn-ms-override]
-   (let [warn-ms (long (or warn-ms-override
-                           (get-in @jvm-light-telemetry-atom [:warn-thresholds :ctl-ms])
+   (let [tm (:telemetry @jvm-light-runtime-atom)
+         warn-ms (long (or warn-ms-override
+                           (get-in tm [:warn-thresholds :ctl-ms])
                            (:ctl-ms status-core/default-latency-thresholds)))
          [next-ring effs] (status-core/record-latency-sample
-                           (:ctl-ms @jvm-light-telemetry-atom)
+                           (:ctl-ms tm)
                            ctl-ms
                            {:max-samples status-core/default-latency-ring-max
                             :warn-ms warn-ms
                             :diag-reason :ctl-latency-high})]
-     (swap! jvm-light-telemetry-atom
+     (swap! jvm-light-runtime-atom
+            update :telemetry
             (fn [m]
               (cond-> (assoc m :ctl-ms next-ring)
                 (seq effs) (update-in [:diagnostics :ctl-latency-high] (fnil inc 0)))))
@@ -373,16 +357,18 @@
    event to `event-out`. Pure inside `swap!` (CAS-retry safe)."
   [state-atom event-out]
   (when-let [os-fd (sample-jvm-os-fd-telemetry)]
-    (let [next-m (swap! jvm-light-telemetry-atom
-                        (fn [m]
-                          (let [[t-st effs] (status-core/evaluate-os-thresholds
-                                             (:os-threshold-state m)
-                                             os-fd)
-                                fp? (boolean (some #(= :fd-pressure-high (:reason %)) effs))]
-                            (cond-> (assoc m
-                                           :os-threshold-state t-st
-                                           :last-fd-pressure-fire? fp?)
-                              fp? (update-in [:diagnostics :fd-pressure-high] (fnil inc 0))))))]
+    (let [next-m (:telemetry
+                  (swap! jvm-light-runtime-atom
+                         update :telemetry
+                         (fn [m]
+                           (let [[t-st effs] (status-core/evaluate-os-thresholds
+                                              (:os-threshold-state m)
+                                              os-fd)
+                                 fp? (boolean (some #(= :fd-pressure-high (:reason %)) effs))]
+                             (cond-> (assoc m
+                                            :os-threshold-state t-st
+                                            :last-fd-pressure-fire? fp?)
+                               fp? (update-in [:diagnostics :fd-pressure-high] (fnil inc 0)))))))]
       (when (:last-fd-pressure-fire? next-m)
         (when state-atom
           (swap! state-atom update-in [:diagnostics :fd-pressure-high] (fnil inc 0)))
@@ -392,11 +378,11 @@
       os-fd)))
 
 (defn build-light-runtime-ctx
-  "BIP-025 F3 / BIP-026 S6.1: Projects live `jvm-light-telemetry-atom` storage and latency telemetry into
+  "BIP-025 F3 / BIP-026 S6.1: Projects live `jvm-light-runtime-atom` `:telemetry` into
    `runtime-ctx` for `status-core/render-status` (`bitecho.status/v1`), including live host usable disk bytes
    and disk-hydrated `:cache-index-bytes`."
   []
-  (let [tm @jvm-light-telemetry-atom
+  (let [tm (:telemetry @jvm-light-runtime-atom)
         cs (cache/cache-storage-summary (:cache-index tm))
         state-dir (or (:state-dir tm) ".")
         disk-idx-bytes (try
@@ -684,19 +670,19 @@
   (when (and (some? state-file) (not (str/blank? (str state-file))))
     (if (true? (:migration-deferred? state))
       (do
-        (swap! jvm-light-telemetry-atom update-in [:diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
+        (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :state-save-deferred-pending-migration] (fnil inc 0))
         false)
       (locking light-state-save-lock
         (let [t0 (System/currentTimeMillis)
               f (io/file state-file)
               sanitized (state-root/sanitize-state-root-for-persistence state)
               encoded (light-core/encode-light-state sanitized)]
-          (write-state-bytes-atomic! f encoded)
+          (jvm-shell/write-atomic-fsync! (.getAbsolutePath f) encoded)
           (record-state-save-latency! (max 0 (- (System/currentTimeMillis) t0)) (alength ^bytes encoded))
           true)))))
 
 (defn- dispatch-light-writer-effects!
-  [state-file writer-atom effects]
+  [path-key effects]
   (doseq [eff effects]
     (when (= :write-snapshot (:effect eff))
       (let [gen (:generation eff)
@@ -705,20 +691,21 @@
         (.execute ^java.util.concurrent.ExecutorService @light-state-async-executor
                   ^Runnable (fn []
                               (let [ok? (try
-                                          (save-light-state! state-file st-to-save)
+                                          (save-light-state! path-key st-to-save)
                                           true
                                           (catch Exception _ false))
-                                    next-effs (atom [])]
-                                (swap! writer-atom
+                                    next-effs (volatile! [])]
+                                (swap! jvm-light-runtime-atom
+                                       update-in [:state-writers path-key]
                                        (fn [wst]
                                          (let [[wst' effs] (snap/transition-writer
-                                                            wst
+                                                            (or wst (snap/init-writer-state {:node-id "light-node"}))
                                                             (if ok?
                                                               {:type :write-succeeded :generation gen :epoch ep}
                                                               {:type :write-failed :generation gen :epoch ep :error :io-error}))]
-                                           (reset! next-effs effs)
+                                           (vreset! next-effs effs)
                                            wst')))
-                                (dispatch-light-writer-effects! state-file writer-atom @next-effs))))))))
+                                (dispatch-light-writer-effects! path-key @next-effs))))))))
 
 (defn save-light-state-async!
   "Coalesces and offloads runtime `state.fressian` writes onto a dedicated daemon I/O thread
@@ -727,30 +714,27 @@
   [state-file state]
   (when (and (some? state-file) (not (str/blank? (str state-file))))
     (let [path-key (str state-file)
-          writer-atom (or (get @light-state-writers-atom path-key)
-                          (let [a (atom (snap/init-writer-state {:node-id "light-node"}))]
-                            (swap! light-state-writers-atom assoc path-key a)
-                            (get @light-state-writers-atom path-key)))
           ep (long (or (:epoch state) 0))
-          effs-box (atom [])]
-      (swap! writer-atom
+          effs-box (volatile! [])]
+      (swap! jvm-light-runtime-atom
+             update-in [:state-writers path-key]
              (fn [wst]
-               (let [[wst' effs] (snap/transition-writer wst {:type :request-write
-                                                              :epoch ep
-                                                              :payload state})]
-                 (reset! effs-box effs)
+               (let [[wst' effs] (snap/transition-writer
+                                  (or wst (snap/init-writer-state {:node-id "light-node"}))
+                                  {:type :request-write
+                                   :epoch ep
+                                   :payload state})]
+                 (vreset! effs-box effs)
                  wst')))
-      (dispatch-light-writer-effects! path-key writer-atom @effs-box)
+      (dispatch-light-writer-effects! path-key @effs-box)
       true)))
 
 (declare execute-conn-effects! apply-conn-event!)
 
-(defonce ^:private light-state-load-diagnostics-atom (atom {}))
-
 (defn get-light-state-load-diagnostics
   "Returns counted diagnostic counters recorded during light-node state loading."
   []
-  @light-state-load-diagnostics-atom)
+  (:load-diagnostics @jvm-light-runtime-atom))
 
 (defn- cache-blobs-root
   [state-dir]
@@ -773,7 +757,7 @@
                  (catch Exception _ false)))
         {:ok? true :cid norm-cid :skipped? true :path (.getAbsolutePath dest)}
         (do
-          (write-state-bytes-atomic! dest bs)
+          (jvm-shell/write-atomic-fsync! (.getAbsolutePath dest) bs)
           {:ok? true :cid norm-cid :skipped? false :path (.getAbsolutePath dest)})))))
 
 (defn save-cache-index!
@@ -781,7 +765,7 @@
   [state-dir cache-index]
   (let [idx-f (cache-index-file state-dir)
         encoded (fressian/encode-wire-uncompressed cache-index)]
-    (write-state-bytes-atomic! idx-f encoded)
+    (jvm-shell/write-atomic-fsync! (.getAbsolutePath idx-f) encoded)
     {:ok? true :bytes (alength ^bytes encoded) :path (.getAbsolutePath idx-f)}))
 
 (defn delete-cache-blob!
@@ -805,7 +789,7 @@
   ([state-dir cache-effects state-atom opts]
    (when (and (some? state-dir) (seq cache-effects))
      (let [max-budget (long (or (:max-cache-bytes opts)
-                                (:cache-budget-bytes @jvm-light-telemetry-atom)
+                                (get-in @jvm-light-runtime-atom [:telemetry :cache-budget-bytes])
                                 cache/default-max-cache-bytes))
            max-hot (long (or (:max-hot-blobs opts) 0))
            st-snap (when state-atom @state-atom)
@@ -821,23 +805,23 @@
                  tier (or (:tier eff) (cache/classify-tier cid pinned active))]
              (when (and cid bs)
                (write-cache-blob! state-dir cid bs)
-               (swap! jvm-light-telemetry-atom update :cache-index cache/record-put
+               (swap! jvm-light-runtime-atom update-in [:telemetry :cache-index] cache/record-put
                       {:cid cid :size-bytes sz :media-type mt :tier tier})))))
        (let [host-free (if (contains? opts :host-free-bytes)
                          (:host-free-bytes opts)
                          (try (.getUsableSpace (io/file state-dir)) (catch Exception _ nil)))
-             ev-res (cache/plan-evictions (:cache-index @jvm-light-telemetry-atom)
+             ev-res (cache/plan-evictions (get-in @jvm-light-runtime-atom [:telemetry :cache-index])
                                           {:max-cache-bytes max-budget
                                            :host-free-bytes host-free
                                            :min-free-disk-bytes (or (:min-free-disk-bytes opts) 0)
                                            :pinned-cids pinned
                                            :active-pointer-cids active})]
-         (swap! jvm-light-telemetry-atom assoc :cache-index (:cache-index ev-res))
+         (swap! jvm-light-runtime-atom assoc-in [:telemetry :cache-index] (:cache-index ev-res))
          (doseq [eff (:effects ev-res)]
            (case (:effect eff)
              :cache-delete (delete-cache-blob! state-dir (:cid eff))
              :diagnose (let [r (:reason eff)]
-                         (swap! jvm-light-telemetry-atom update-in [:diagnostics r] (fnil inc 0))
+                         (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics r] (fnil inc 0))
                          (when state-atom
                            (swap! state-atom update-in [:diagnostics r] (fnil inc 0))))
              nil))
@@ -860,13 +844,13 @@
     (cond
       (nil? norm-cid)
       (do
-        (swap! jvm-light-telemetry-atom update-in [:diagnostics :cache-miss] (fnil inc 0))
+        (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :cache-miss] (fnil inc 0))
         (when state-atom (swap! state-atom update-in [:diagnostics :cache-miss] (fnil inc 0)))
         {:ok? false :error :cache-miss :cid cid})
 
       (some? hot-blob)
       (do
-        (swap! jvm-light-telemetry-atom update :cache-index cache/record-hit norm-cid)
+        (swap! jvm-light-runtime-atom update-in [:telemetry :cache-index] cache/record-hit norm-cid)
         {:ok? true :blob hot-blob :hydrated? false :cid norm-cid})
 
       :else
@@ -877,14 +861,14 @@
                         (let [raw (Files/readAllBytes (.toPath f))]
                           (when (= norm-cid (data/compute-cid raw)) raw))
                         (catch Exception _ nil)))]
-          (let [mt (or (get-in @jvm-light-telemetry-atom [:cache-index :entries norm-cid :media-type])
+          (let [mt (or (get-in @jvm-light-runtime-atom [:telemetry :cache-index :entries norm-cid :media-type])
                        "application/octet-stream")
                 blob {:blob/cid norm-cid :blob/bytes bs :blob/media-type mt}]
-            (swap! jvm-light-telemetry-atom update :cache-index cache/record-hit norm-cid)
-            (try (save-cache-index! state-dir (:cache-index @jvm-light-telemetry-atom)) (catch Exception _ nil))
+            (swap! jvm-light-runtime-atom update-in [:telemetry :cache-index] cache/record-hit norm-cid)
+            (try (save-cache-index! state-dir (get-in @jvm-light-runtime-atom [:telemetry :cache-index])) (catch Exception _ nil))
             {:ok? true :blob blob :hydrated? true :cid norm-cid})
           (do
-            (swap! jvm-light-telemetry-atom update-in [:diagnostics :cache-miss] (fnil inc 0))
+            (swap! jvm-light-runtime-atom update-in [:telemetry :diagnostics :cache-miss] (fnil inc 0))
             (when state-atom (swap! state-atom update-in [:diagnostics :cache-miss] (fnil inc 0)))
             {:ok? false :error :cache-miss :cid norm-cid}))))))
 
@@ -1349,8 +1333,8 @@
      :file-size (fn [sf] (let [f (io/file sf)] (if (.exists f) (.length f) 0)))
      :write-cache-blob! write-cache-blob!
      :save-cache-index! save-cache-index!
-     :write-state-atomic! (fn [sf bs] (write-state-bytes-atomic! (io/file sf) bs))
-     :inc-diag! (fn [k] (swap! light-state-load-diagnostics-atom update k (fnil inc 0)))})))
+     :write-state-atomic! (fn [sf bs] (jvm-shell/write-atomic-fsync! (str sf) bs))
+     :inc-diag! (fn [k] (swap! jvm-light-runtime-atom update-in [:load-diagnostics k] (fnil inc 0)))})))
 
 (defn load-light-state!
   "Loads persisted light-node state strictly from `state.fressian`.
@@ -1369,7 +1353,7 @@
                           :reason :legacy-nippy-snapshot-rejected
                           :error "legacy-nippy-snapshot-rejected"
                           :state-file (str f)}]
-                 (swap! light-state-load-diagnostics-atom update :legacy-nippy-snapshot-rejected (fnil inc 0))
+                 (swap! jvm-light-runtime-atom update-in [:load-diagnostics :legacy-nippy-snapshot-rejected] (fnil inc 0))
                  (when-let [st-atom (:state-atom opts)]
                    (when (instance? clojure.lang.IAtom st-atom)
                      (swap! st-atom update-in [:diagnostics :legacy-nippy-snapshot-rejected] (fnil inc 0))))
@@ -1389,7 +1373,7 @@
                               :error "local-state-corrupt-fallback"
                               :state-file (str f)
                               :detail (if (map? decoded) (:__corrupt_error__ decoded) "non-map-fressian-root")}]
-                     (swap! light-state-load-diagnostics-atom update :local-state-corrupt-fallback (fnil inc 0))
+                     (swap! jvm-light-runtime-atom update-in [:load-diagnostics :local-state-corrupt-fallback] (fnil inc 0))
                      (when-let [d-atom (:diagnostics-atom opts)]
                        (when (instance? clojure.lang.IAtom d-atom)
                          (swap! d-atom conj eff)))
@@ -1406,7 +1390,7 @@
                      (when (light-core/legacy-v0238-state? decoded)
                        (let [bak-f (io/file (str (.getAbsolutePath f) ".v0238.bak"))]
                          (when-not (.exists bak-f)
-                           (try (write-state-bytes-atomic! bak-f b) (catch Exception _ nil)))))
+                           (try (jvm-shell/write-atomic-fsync! (.getAbsolutePath bak-f) b) (catch Exception _ nil)))))
                      (let [migrated-v0238 (light-core/migrate-light-state decoded)
                            mig-res (migrate-legacy-state-file! (str f) migrated-v0238 opts)]
                        (if (:ok? mig-res)
@@ -1948,7 +1932,7 @@
                                     :iterations (long (or (:kdf-iterations opts) kp/min-kdf-iterations))
                                     :created-ms (long (or (:created-ms existing-open) (System/currentTimeMillis)))
                                     :metadata new-meta})
-                        _ (write-state-bytes-atomic! enc-file (.getBytes (pr-str sealed-ks) "UTF-8"))
+                        _ (jvm-shell/write-atomic-fsync! (.getAbsolutePath enc-file) (.getBytes (pr-str sealed-ks) "UTF-8"))
                         verify-open (try (kp/open-keystore-edn (edn/read-string (slurp enc-file)) passphrase)
                                          (catch Exception _ nil))
                         verify-mldsa (when (:ok? verify-open) (kp/open-keystore-mldsa65 verify-open))]
@@ -2054,7 +2038,7 @@
                     (if-not (:modified? prov)
                       true
                       (do
-                        (write-state-bytes-atomic! enc-file (.getBytes (pr-str (:keystore-map prov)) "UTF-8"))
+                        (jvm-shell/write-atomic-fsync! (.getAbsolutePath enc-file) (.getBytes (pr-str (:keystore-map prov)) "UTF-8"))
                         (let [reopen (try (kp/open-keystore-edn (edn/read-string (slurp enc-file)) passphrase)
                                           (catch Exception _ nil))
                               rekem (when (:ok? reopen) (kp/open-keystore-kem-keys reopen))]
@@ -2763,10 +2747,11 @@
 
 (defn record-jvm-runtime-root-telemetry!
   "BIP-039 Wave D (L1): Records live JVM connection phase, generation, and in-flight
-   RPC count into `jvm-light-telemetry-atom` so `build-light-runtime-ctx` projects live
+   RPC count into `jvm-light-runtime-atom` `:telemetry` so `build-light-runtime-ctx` projects live
    `:runtime-root` state instead of idle defaults."
   [{:keys [conn-phase conn-generation pending-rpc-count]}]
-  (swap! jvm-light-telemetry-atom
+  (swap! jvm-light-runtime-atom
+         update :telemetry
          (fn [tm]
            (cond-> (or tm {})
              (some? conn-phase) (assoc :conn-phase conn-phase)
@@ -3018,8 +3003,6 @@
                        (assoc data "timestamp_ms" (System/currentTimeMillis)))]
         (spit f (str (json/write-str enriched) "\n") :append true)))))
 
-(defonce ^:private events-out-error-count-atom (atom 0))
-
 (defn- emit-json-line!
   "Writes a data object as a JSON line to the dedicated print writer, and optionally mirrors to events-out-path.
    Never swallows `append-event-jsonl!` I/O errors silently (Rule 5 / BIP-020 Catch 4)."
@@ -3035,7 +3018,7 @@
      (try
        (append-event-jsonl! events-out-path data)
        (catch Exception e
-         (swap! events-out-error-count-atom inc)
+         (swap! jvm-light-runtime-atom update :events-out-error-count (fnil inc 0))
          (when state-atom
            (swap! state-atom (fn [st]
                                (-> st
@@ -3490,7 +3473,7 @@
                           (let [f (io/file out-file)]
                             (when (.isDirectory f)
                               (throw (ex-info "Target --out path is a directory" {:out-file out-file})))
-                            (write-state-bytes-atomic! f raw-bytes)))})
+                            (jvm-shell/write-atomic-fsync! (.getAbsolutePath f) raw-bytes)))})
 
 (defn- enrich-artifact-cmd-map
   ([verb cmd-map]

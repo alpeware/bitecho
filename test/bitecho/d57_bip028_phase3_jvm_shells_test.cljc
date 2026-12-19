@@ -58,11 +58,7 @@
       #{"default-storage-metering-atom"
         "default-voucher-ledger-atom"}
       "src/bitecho/shell/light_node.clj"
-      #{"jvm-mesh-chunk-handlers-atom"
-        "light-state-writers-atom"
-        "jvm-light-telemetry-atom"
-        "light-state-load-diagnostics-atom"
-        "events-out-error-count-atom"}
+      #{"jvm-light-runtime-atom"}
       "src/bitecho/shell/light_node_shared.cljc"
       #{"storage-rpc-req-seq"}
       "src/bitecho/shell/mesh.clj"

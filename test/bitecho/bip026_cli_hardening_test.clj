@@ -586,19 +586,19 @@
             "S6.1: JVM build-light-runtime-ctx MUST report integer :host-free-disk-bytes"))
       ;; F-WS3-3: Disk-hydrated :cache-index-bytes from <state-dir>/cache/index.fressian
       (let [sd (temp-dir "bip026-cache-idx-bytes-")
-            prev-tm @jvm-light/jvm-light-telemetry-atom]
+            prev-tm (:telemetry @jvm-light/jvm-light-runtime-atom)]
         (try
           (let [cache-dir (io/file sd "cache")
                 idx-file (io/file cache-dir "index.fressian")
                 payload (byte-array (repeat 137 (byte 42)))]
             (.mkdirs cache-dir)
             (Files/write (.toPath idx-file) payload (make-array java.nio.file.OpenOption 0))
-            (swap! jvm-light/jvm-light-telemetry-atom assoc :state-dir (.getAbsolutePath sd))
+            (swap! jvm-light/jvm-light-runtime-atom assoc-in [:telemetry :state-dir] (.getAbsolutePath sd))
             (let [ctx (jvm-light/build-light-runtime-ctx)]
               (is (= 137 (get-in ctx [:storage :cache-index-bytes]))
                   "F-WS3-3: JVM build-light-runtime-ctx MUST hydrate :cache-index-bytes from <state-dir>/cache/index.fressian")))
           (finally
-            (reset! jvm-light/jvm-light-telemetry-atom prev-tm)
+            (swap! jvm-light/jvm-light-runtime-atom assoc :telemetry prev-tm)
             (delete-tree! sd))))
       (is (and (str/includes? node-src "\"index.fressian\"")
                (str/includes? node-src "disk-idx-bytes"))

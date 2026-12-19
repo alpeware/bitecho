@@ -15,8 +15,8 @@
             [clojure.string :as str])
   (:import [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
-           [java.nio.file Files Paths StandardCopyOption StandardOpenOption]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.file AtomicMoveNotSupportedException Files Paths StandardCopyOption StandardOpenOption]
+           [java.nio.file.attribute FileAttribute PosixFilePermissions]))
 
 (def ^:private max-shell-log-entries 256)
 
@@ -41,9 +41,11 @@
       (catch Throwable t
         {:ok? false :detail (or (.getMessage t) (str t))}))))
 
-(defn- write-atomic-fsync!
-  "Writes `byte-arr` to `target-path` via unique sibling temp file (`L1`) +
-   `FileChannel.force(true)` + `ATOMIC_MOVE` + parent-dir fsync (`M2`).
+(defn write-atomic-fsync!
+  "BIP-048 §5.2 shared JVM atomic persistence helper (`SC-4`):
+   Writes `byte-arr` to `target-path` via unique sibling temp file (`L1`) +
+   `FileChannel.force(true)` + `0600` POSIX permissions + `ATOMIC_MOVE`
+   (with `REPLACE_EXISTING` fallback) + parent-dir fsync (`M2`).
    Returns the parent-dir fsync result map `{:ok? ...}`."
   [^String target-path ^bytes byte-arr]
   (let [dst-path (.toAbsolutePath (Paths/get target-path (make-array String 0)))
@@ -62,11 +64,20 @@
           (while (.hasRemaining buf)
             (.write ch buf))
           (.force ch true)))
-      (Files/move tmp-path
-                  dst-path
-                  (into-array StandardCopyOption
-                              [StandardCopyOption/ATOMIC_MOVE
-                               StandardCopyOption/REPLACE_EXISTING]))
+      (try
+        (Files/setPosixFilePermissions tmp-path (PosixFilePermissions/fromString "rw-------"))
+        (catch UnsupportedOperationException _ nil))
+      (try
+        (Files/move tmp-path
+                    dst-path
+                    (into-array StandardCopyOption
+                                [StandardCopyOption/ATOMIC_MOVE
+                                 StandardCopyOption/REPLACE_EXISTING]))
+        (catch AtomicMoveNotSupportedException _
+          (Files/move tmp-path
+                      dst-path
+                      (into-array StandardCopyOption
+                                  [StandardCopyOption/REPLACE_EXISTING]))))
       (fsync-parent-dir! parent-path)
       (catch Throwable t
         (try (Files/deleteIfExists tmp-path) (catch Throwable _ nil))

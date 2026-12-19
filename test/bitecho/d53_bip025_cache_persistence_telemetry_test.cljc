@@ -790,7 +790,7 @@
              c2 (data/compute-cid b2)
              c3 (data/compute-cid b3)]
          (try
-           (swap! shell-light/jvm-light-telemetry-atom assoc :cache-index (cache/init-cache-index) :diagnostics {})
+           (swap! shell-light/jvm-light-runtime-atom update :telemetry assoc :cache-index (cache/init-cache-index) :diagnostics {})
            (let [st-atom (atom {:blobs {c1 b1 c2 b2 c3 b3}
                                 :pinned-cids #{}
                                 :pointers {}
@@ -800,7 +800,7 @@
                        {:effect :cache-put :cid c3 :bytes b3 :size-bytes 2048 :media-type "application/octet-stream"}]
                  _ (shell-light/execute-cache-effects! (.getAbsolutePath tmp-dir) effs st-atom {:max-cache-bytes 4500})
                  st1 @st-atom
-                 idx (:cache-index @shell-light/jvm-light-telemetry-atom)
+                 idx (get-in @shell-light/jvm-light-runtime-atom [:telemetry :cache-index])
                  retained-cids (set (keys (:entries idx)))
                  evicted-cids (clojure.set/difference #{c1 c2 c3} retained-cids)
                  idx-file (io/file tmp-dir "cache" "index.fressian")]
@@ -823,7 +823,7 @@
                (is (true? (:ok? hyd-hit)))
                (is (true? (:hydrated? hyd-hit)))
                (is (= ret-cid (data/compute-cid (if (map? (:blob hyd-hit)) (:blob/bytes (:blob hyd-hit)) (:blob hyd-hit)))))
-               (is (= 2 (get-in @shell-light/jvm-light-telemetry-atom [:cache-index :entries ret-cid :freq])))
+               (is (= 2 (get-in @shell-light/jvm-light-runtime-atom [:telemetry :cache-index :entries ret-cid :freq])))
                (is (false? (:ok? hyd-miss)))
                (is (= :cache-miss (:error hyd-miss)))
                (is (pos? (get-in @st-atom [:diagnostics :cache-miss] 0)))))
@@ -1192,7 +1192,7 @@
              pk-hex (fressian/bytes->hex (:public-key kp))
              priv (:private-key kp)]
          (try
-           (swap! shell-light/jvm-light-telemetry-atom assoc :cache-index (cache/init-cache-index) :diagnostics {})
+           (swap! shell-light/jvm-light-runtime-atom update :telemetry assoc :cache-index (cache/init-cache-index) :diagnostics {})
            (let [st0 (light-core/init-light-state {:pubkey-hex pk-hex} {})
                  put-res (light-core/handle-command st0 {"cmd" "artifact-put" "path" "docs/hello.txt" "text" "hello-bip025-f7-jvm"} priv)
                  cid (get-in put-res [:response "cid"])
@@ -1207,7 +1207,7 @@
                    get-res (light-core/handle-command st-for-read get-cmd priv)]
                (is (true? (get-in get-res [:response "ok"])))
                (is (= "hello-bip025-f7-jvm" (get-in get-res [:response "text"])))
-               (is (= 2 (get-in @shell-light/jvm-light-telemetry-atom [:cache-index :entries cid :freq]))
+               (is (= 2 (get-in @shell-light/jvm-light-runtime-atom [:telemetry :cache-index :entries cid :freq]))
                    "Production JVM artifact-get read-through bumps GDSF :freq")
                (is (nil? (get-in @st-atom [:blobs cid])) "state-atom remains pruned after read-through")))
            (finally
