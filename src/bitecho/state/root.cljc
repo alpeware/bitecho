@@ -135,6 +135,7 @@
     :storage-read-cache
     :datalog
     :datalog-in-flight
+    :bridge-preimages
     :archival-keyboxes
     :trusted-root-anchors
     :deks

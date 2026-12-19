@@ -1,0 +1,14 @@
+{:bip/id "BIP-051"
+ :bip/title "Permissionless Cross-Asset FX Quotes & Epoch-Timelocked HTLC Settlement (:bridge/*)"
+ :bip/status :stage-1-consented
+ :bip/target-release "v0.23.36"
+ :bip/spec-file "BIP-051.md"
+ :bip/spec-sha256 "e57987c6053e2abf65b2ef95c54b2d0c3e7b1f90ea55e667eefdc81bc4138013"
+ :bip/base-commit "09645eb"
+ :bip/stage1-consent
+ {:simulation? false
+  :votes [{:seat :nexus :verdict :consent :seq 1875}
+          {:seat :vector :verdict :consent :seq 1251}
+          {:seat :axiom :verdict :consent-with-flags :seq 2652}
+          {:seat :lumen :verdict :consent-with-flags :seq 209}
+          {:seat :prism :verdict :consent-with-flags :seq 36}]}}
