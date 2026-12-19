@@ -326,6 +326,13 @@
              st-res ((get-in ctx [:handlers :statusz]) {})]
          (is (some? v-atom) ":voucher-ledger-atom must be non-nil even when rt omits it")
          (is (map? @v-atom) ":voucher-ledger-atom must deref to voucher ledger state map")
+         (let [orig @v-atom]
+           (try
+             (is (= (assoc orig :probe true) (reset! v-atom (assoc orig :probe true)))
+                 "Axiom L1: root-key-cursor must implement IReset")
+             (is (true? (:probe @v-atom)))
+             (finally
+               (reset! v-atom orig))))
          (is (true? (:ok? st-res)) ":statusz handler must succeed without nil-deref")
          (is (map? (get-in st-res [:data :storage_rpc_metering]))
              ":statusz payload must include :storage_rpc_metering summary")))))
