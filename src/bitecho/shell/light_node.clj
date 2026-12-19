@@ -77,6 +77,9 @@
          :load-diagnostics {}
          :events-out-error-count 0}))
 
+(defn- call-sync-cb! [f]
+  (let [box (volatile! nil)] (f #(vreset! box %)) @box))
+
 (defn- try-dispatch-jvm-mesh-chunk-res!
   "Intercepts inbound `:artifact-blob-chunk-res` frames strictly by `:req-id` (BIP-022 Stage D.1)."
   [payload]
@@ -353,7 +356,7 @@
 (defn check-jvm-fd-pressure!
   "Evaluates live process FD utilization via pure `status-core/evaluate-os-thresholds`.
    On rising-edge `>= 75%` pressure (latched until `< 60%`), increments `:diagnostics :fd-pressure-high`
-   in `jvm-light-telemetry-atom` and `state-atom` (Rule 5) and emits a structured `fd-pressure-high`
+   in `jvm-light-runtime-atom` and `state-atom` (Rule 5) and emits a structured `fd-pressure-high`
    event to `event-out`. Pure inside `swap!` (CAS-retry safe)."
   [state-atom event-out]
   (when-let [os-fd (sample-jvm-os-fd-telemetry)]
@@ -467,8 +470,8 @@
      (if-not (and base (string? cid) (not (str/blank? cid)))
        {:ok? false :error "missing-artifact" :attempted (if base [base] [])}
        (let [rpc-hit (when (and (string? rpc-pk) (bytes? rpc-sk))
-                       (let [box (atom nil)]
-                         (ln-shared/storage-rpc-get-blob!
+                       (call-sync-cb!
+                        #(ln-shared/storage-rpc-get-blob!
                           state-atom
                           {:cid cid
                            :subnet (:subnet rpc-opts)
@@ -480,8 +483,7 @@
                            :relay-only? true
                            :wire-available? false}
                           {:send-http-rpc! jvm-http-rpc-sender!}
-                          #(reset! box %))
-                         @box))]
+                          %)))]
          (if (:ok? rpc-hit)
            (let [^bytes bs (:bytes rpc-hit)
                  blob (data/make-blob bs)]
@@ -549,22 +551,22 @@
            {:ok? false :error :pointer-not-found}
            (let [base (first rem)
                  rpc-res (when (and (string? rpc-pk) (bytes? rpc-sk))
-                           (let [box (atom nil)]
-                             (ln-shared/storage-rpc-pointer-get!
-                              state-atom
-                              {:subnet (or norm-sub config/default-network-uri)
-                               :path norm-path
-                               :voucher (:voucher rpc-opts)
-                               :spend-dac-id (:spend-dac-id rpc-opts)}
-                              {:pubkey-hex rpc-pk
-                               :privkey-bytes rpc-sk
-                               :relay-url base
-                               :relay-only? true
-                               :wire-available? false}
-                              {:send-http-rpc! jvm-http-rpc-sender!}
-                              #(reset! box %))
-                             (when (:ok? @box)
-                               (let [raw-ptr (or (get-in @box [:data :pointer]) (:data @box))
+                           (let [res (call-sync-cb!
+                                      #(ln-shared/storage-rpc-pointer-get!
+                                        state-atom
+                                        {:subnet (or norm-sub config/default-network-uri)
+                                         :path norm-path
+                                         :voucher (:voucher rpc-opts)
+                                         :spend-dac-id (:spend-dac-id rpc-opts)}
+                                        {:pubkey-hex rpc-pk
+                                         :privkey-bytes rpc-sk
+                                         :relay-url base
+                                         :relay-only? true
+                                         :wire-available? false}
+                                        {:send-http-rpc! jvm-http-rpc-sender!}
+                                        %))]
+                             (when (:ok? res)
+                               (let [raw-ptr (or (get-in res [:data :pointer]) (:data res))
                                      hyd (if state-atom
                                            (let [hb (volatile! nil)]
                                              (swap! state-atom
@@ -578,9 +580,9 @@
                                             norm-sub norm-path raw-ptr))]
                                  (cond
                                    (:ok? hyd)
-                                   {:ok? true :pointer (:pointer hyd) :source (str base "/relay/v1/send") :transport (:transport @box)}
+                                   {:ok? true :pointer (:pointer hyd) :source (str base "/relay/v1/send") :transport (:transport res)}
                                    (= :stale-remote-pointer (:error hyd))
-                                   {:ok? false :stale? true :pointer (:pointer hyd) :source (str base "/relay/v1/send") :transport (:transport @box)}
+                                   {:ok? false :stale? true :pointer (:pointer hyd) :source (str base "/relay/v1/send") :transport (:transport res)}
                                    :else nil)))))
                  res (or rpc-res
                          (let [eff-sub (or norm-sub config/default-network-uri)
@@ -646,11 +648,11 @@
                                       (assoc :trusted-stewards (get-in @state-atom [:bootstrap :stewards])))}
                       {:ok? false
                        :error (keyword (or (:error blob-res) (:error ptr-res) :keybox-bundle-fetch-failed))})
-            res-atom (atom nil)]
+            res-atom (volatile! nil)]
         (swap! state-atom
                (fn [st]
                  (let [c (light-core/commit-keybox-bundle-fetch-outcome st eff outcome)]
-                   (reset! res-atom c)
+                   (vreset! res-atom c)
                    (:state c))))
         (when-let [c @res-atom]
           (doseq [ev (:stdout-events c)]
@@ -780,7 +782,7 @@
 (defn execute-cache-effects!
   "BIP-025 F1: Drains pure `:cache-effects` (`:cache-put`) emitted by `light_node/core` reducers:
    1. Writes each blob atomically to `<state-dir>/cache/blobs/<2>/<cid>` (`0600`).
-   2. Records entry in `jvm-light-telemetry-atom` `:cache-index` via `cache/record-put`.
+   2. Records entry in `jvm-light-runtime-atom` `:telemetry :cache-index` via `cache/record-put`.
    3. Runs `cache/plan-evictions`, unlinks evicted files from disk, and emits counted `:diagnose` events.
    4. Persists `<state-dir>/cache/index.fressian`.
    5. Bounds/drops live `:blobs` in `state-atom` (`cache/prune-inline-hot-blobs`) so RSS stays flat."
@@ -891,7 +893,7 @@
          raw-cid (or (get cmd-map "cid") (:cid cmd-map))
          explicit-cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
                         (str/lower-case (str/trim raw-cid)))
-         sync-attempted? (atom false)]
+         sync-attempted? (volatile! false)]
      (when (and (= eff-verb "artifact-get")
                 (seq urls)
                 (nil? explicit-cid)
@@ -902,7 +904,7 @@
                            (:subnet-id cmd-map) (:subnet-id @state-atom) config/default-network-uri)
                ptr-res (fetch-and-hydrate-artifact-pointer! state-atom urls req-sub req-path rpc-opts)]
            (when (or (:ok? ptr-res) (:stale? ptr-res))
-             (reset! sync-attempted? true)))))
+             (vreset! sync-attempted? true)))))
      (let [st @state-atom
            chain-cids (if state-dir (cache/resolve-read-chain-cids st eff-verb cmd-map) [])
            hyd-st (if (seq chain-cids)
@@ -972,7 +974,7 @@
                                  queries (vec (for [s subs p prefixes] [s p]))
                                  cap-id (:capability-id plan)
                                  req-provider (:provider plan)
-                                 any-list-ok? (atom false)]
+                                 any-list-ok? (volatile! false)]
                              (doseq [[q-sub q-prefix] queries]
                                (let [list-url (str base "/artifact/v1/list?subnet="
                                                    (java.net.URLEncoder/encode (str q-sub) "UTF-8")
@@ -988,7 +990,7 @@
                                                   (try (edn/read-string body) (catch Exception _ nil))))]
                                  (if-not (or (map? parsed) (sequential? parsed))
                                    (swap! state-atom update-in [:diagnostics :remote-capability-list-failed] (fnil inc 0))
-                                   (let [_ (reset! any-list-ok? true)
+                                   (let [_ (vreset! any-list-ok? true)
                                          raw-entries (or (when (map? parsed)
                                                            (or (get parsed "pointers") (:pointers parsed)
                                                                (get parsed "entries") (:entries parsed)))
@@ -1538,8 +1540,8 @@
                                            :spend-dac-id spend-dac-id})
 
                       can-default-rpc?
-                      (let [box (atom nil)]
-                        (ln-shared/storage-rpc-put-artifact!
+                      (call-sync-cb!
+                       #(ln-shared/storage-rpc-put-artifact!
                          nil
                          {:blob blob
                           :pointer ptr
@@ -1554,8 +1556,7 @@
                           :state-snapshot (or storage-rpc-state-snapshot
                                               (select-keys state [:epoch :spend-dacs :faucet-spend-dacs]))}
                          {:send-http-rpc! jvm-http-rpc-sender!}
-                         #(reset! box %))
-                        @box)
+                         %))
 
                       :else nil)
             finish-ok (fn [transport]
@@ -2641,10 +2642,10 @@
   ([conn-atom event]
    (apply-conn-event! conn-atom event nil))
   ([conn-atom event opts]
-   (let [effects-ref (atom [])]
+   (let [effects-ref (volatile! [])]
      (swap! conn-atom (fn [conn]
                         (let [[new-conn effects] (transition-conn conn event)]
-                          (reset! effects-ref effects)
+                          (vreset! effects-ref effects)
                           new-conn)))
      (execute-conn-effects! @effects-ref opts)
      @conn-atom)))
@@ -2826,11 +2827,11 @@
           (cb (if all-ok?
                 true
                 (or first-err false)))
-          (let [res-box (atom nil)
+          (let [res-box (volatile! nil)
                 _ (try
-                    (sfn (first rem) #(reset! res-box %))
+                    (sfn (first rem) #(vreset! res-box %))
                     (catch clojure.lang.ArityException _
-                      (reset! res-box {:ok? (boolean (sfn (first rem)))})))
+                      (vreset! res-box {:ok? (boolean (sfn (first rem)))})))
                 res @res-box
                 ok? (if (map? res) (true? (:ok? res)) (true? res))
                 perm? (and (map? res) (true? (:permanent? res)))]
@@ -3305,7 +3306,7 @@
    cleanup outside the `swap!`, and counting `:diagnose` effects in `state-atom`."
   [peers-atom peer-id entry max-peers registry-name state-atom]
   (when peers-atom
-    (let [effs-ref (atom [])]
+    (let [effs-ref (volatile! [])]
       (swap! peers-atom
              (fn [cur]
                (let [cur-map (or cur {})
@@ -3317,7 +3318,7 @@
                       reg peer-id entry
                       {:max-peers max-peers
                        :registry-name registry-name})]
-                 (reset! effs-ref effs)
+                 (vreset! effs-ref effs)
                  (with-meta (:entries next-reg) {::order (:order next-reg)}))))
       (doseq [eff @effs-ref]
         (case (:effect eff)
@@ -3336,12 +3337,12 @@
   "BIP-028 Phase 3: Bounded FIFO (max 512) admission into light-node `peer-ice-pwds`."
   [pwds-atom ufrag pwd owner state-atom]
   (when pwds-atom
-    (let [diags-ref (atom [])]
+    (let [diags-ref (volatile! [])]
       (swap! pwds-atom
              (fn [cur]
                (let [[pwds' effs]
                      (core-infra/put-bounded-peer-ice-pwd cur ufrag pwd owner 512)]
-                 (reset! diags-ref effs)
+                 (vreset! diags-ref effs)
                  pwds')))
       (doseq [d @diags-ref]
         (when (and state-atom (:reason d))
@@ -3542,8 +3543,8 @@
                                      (and (bytes? (:blob/bytes blob))
                                           (<= (alength ^bytes (:blob/bytes blob))
                                               chunk-const/max-rpc-storage-chunk-bytes))))
-                        (let [box (atom nil)]
-                          (ln-shared/storage-rpc-put-artifact!
+                        (call-sync-cb!
+                         #(ln-shared/storage-rpc-put-artifact!
                            nil
                            {:blob (when needs-blob? blob)
                             :pointer ptr
@@ -3557,8 +3558,7 @@
                             :wire-available? false
                             :state-snapshot (:storage-rpc-state-snapshot resp)}
                            {:send-http-rpc! jvm-http-rpc-sender!}
-                           #(reset! box %))
-                          @box))]
+                           %)))]
           (cond
             (:ok? rpc-try)
             {:ok? true :endpoints [base-url] :confirmed-replicas [base-url] :transport (:transport rpc-try)}
@@ -3635,7 +3635,7 @@
 
 (defn- maybe-write-artifact-out-file!
   "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
-   (`0600` + `fsync` + `.tmp` rename via `write-state-bytes-atomic!`) and returns
+   (`0600` + `fsync` + `.tmp` rename via `jvm-shell/write-atomic-fsync!`) and returns
    `{:applied? true :ok? true :response <compact-receipt>}`.
    On any write or verification error, fails closed with canonical `:artifact-out-write-failed`
    and counted Rule 5 `:diagnose` (zero silent catch)."
@@ -4775,11 +4775,11 @@
                              (:kem-member-keys identity)))
                 (future
                   (try
-                    (let [plan-atom (atom nil)]
+                    (let [plan-atom (volatile! nil)]
                       (swap! state-atom
                              (fn [st]
                                (let [p (light-core/plan-keybox-boot-hydration st {:now-ms (System/currentTimeMillis)})]
-                                 (reset! plan-atom p)
+                                 (vreset! plan-atom p)
                                  (:state p))))
                       (doseq [eff (:effects @plan-atom)]
                         (when (= :http/fetch-keybox-bundle (:effect eff))
