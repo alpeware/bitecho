@@ -14,6 +14,7 @@
             #?(:cljs [bitecho.shell.node :as node-shell])
             [bitecho.shell.sim :as sim]
             [bitecho.streamlet.core :as streamlet]
+            #?(:clj [clojure.string :as str])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -350,6 +351,32 @@
              (is (= :persist/failed (:op (first @sec-enq))))
              (is (= :secret-persist-rejected (:error (first @sec-enq))))
              (is (not (.existsSync fs secret-file))))
+           ;; Allow-memory-only opt-in succeeds without :state-file
+           (let [mem-sh (node-shell/create-node-shell {:allow-memory-only? true})
+                 mem-enq (atom [])]
+             (shell/exec-effects!
+              mem-sh
+              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1 :voted-epochs #{1}}}]
+              #(swap! mem-enq into %))
+             (is (= :persist/saved (:op (first @mem-enq)))))
+           ;; Unwritable target directory fails closed with :persist-io-failed
+           (let [bad-sh (node-shell/create-node-shell {:state-file tmp-dir})
+                 bad-enq (atom [])]
+             (shell/exec-effects!
+              bad-sh
+              [{:fx/type :fx/persist :op :save-root :gen 1 :seq 1 :durable {:epoch 1}}]
+              #(swap! bad-enq into %))
+             (is (= :persist/failed (:op (first @bad-enq))))
+             (is (= :persist-io-failed (:error (first @bad-enq)))))
+           ;; Monotonic floor union (Axiom M2): shrunk :voted-epochs must NEVER regress persisted epochs on disk
+           (let [floor-file (.join path tmp-dir "mono-floor.fressian")
+                 msh (node-shell/create-node-shell {:state-file floor-file
+                                                    :strict-dir-fsync? true
+                                                    :initial-voted-epochs #{598 599}})]
+             (is (true? (:ok? (node-shell/persist-durable-barrier! msh {:epoch 600 :voted-epochs #{600}}))))
+             (is (true? (:ok? (node-shell/persist-durable-barrier! msh {:epoch 601 :voted-epochs #{601}}))))
+             (let [disk-floor (node-shell/load-durable-state floor-file)]
+               (is (= #{598 599 600 601} (set (:voted-epochs disk-floor))))))
            ;; Real SC-4 persist-before-vote + crash/restart double-vote refusal
            (let [nsh (node-shell/create-node-shell {:state-file state-file})
                  rt (runtime/create-runtime {:epoch 600 :voted-epochs #{599}} nsh)]
@@ -381,6 +408,41 @@
                (is (= 1 (get-in @(:state-atom rt2) [:diagnostics :causes :double-vote-prevented])))))
            (finally
              (.rmSync fs tmp-dir #js {:recursive true :force true})))))))
+
+(deftest sc4-validator-vote-floor-helpers-and-wiring-test
+  (testing "Pure SC-4 validator vote-shaped-command?, vote-command-epoch, and merge-voted-floor-into-state prevent double-vote when 60s snapshot lags behind voted-floor.fressian"
+    (is (true? (runtime/vote-shaped-command? {:type :send-vote :vote {:epoch 42}})))
+    (is (true? (runtime/vote-shaped-command? {:type :send-propose :block {:epoch nil}})))
+    (is (false? (runtime/vote-shaped-command? {:type :send-gossip :payload {}})))
+    (is (= 42 (runtime/vote-command-epoch {:type :send-vote :vote {:epoch 42 :block-hash "b42"}})))
+    (is (= 43 (runtime/vote-command-epoch {:type :send-propose :block {:epoch 43 :parent-hash "genesis"}})))
+    (is (nil? (runtime/vote-command-epoch {:type :send-gossip :payload {}})))
+    (let [kp (crypto/generate-keypair)
+          stale-snap {:epoch 100
+                      :voted-epochs #{99 100}
+                      :blocks {}
+                      :notarized-blocks #{}
+                      :keypair {:public (:public-key kp) :private (:private-key kp)}}
+          floor-disk {:epoch 101 :voted-epochs #{100 101}}
+          merged (runtime/merge-voted-floor-into-state stale-snap floor-disk)
+          blk-101 (streamlet/->Block 101 "genesis" [] "proposer")
+          blk-102 (streamlet/->Block 102 "genesis" [] "proposer")]
+      (is (= #{99 100 101} (:voted-epochs merged)))
+      (is (nil? (streamlet/cast-vote merged blk-101)) "Merged floor must refuse double-vote on epoch 101 even when 60s snapshot was at 100")
+      (is (some? (streamlet/cast-vote merged blk-102)) "Merged floor must allow fresh epoch 102")))
+
+  #?(:clj
+     (testing "Live SC-4 wiring in full_node_main.cljs and NodeShell wx+write-loop hardening"
+       (let [fnm (slurp "src/bitecho/full_node_main.cljs")
+             node-src (slurp "src/bitecho/shell/node.cljs")]
+         (is (str/includes? fnm "merge-voted-floor-into-state"))
+         (is (str/includes? fnm ":sc4-vote-persist-failed"))
+         (is (str/includes? fnm ":sc4-vote-barrier-missing"))
+         (is (str/includes? fnm ":sc4-vote-floor-corrupt-halt"))
+         (is (str/includes? fnm ":strict-dir-fsync? true"))
+         (is (str/includes? fnm "vote-barrier-shell"))
+         (is (str/includes? node-src "\"wx\""))
+         (is (str/includes? node-src "EEXIST"))))))
 
 #?(:clj
    (deftest sc1-wave2-static-atom-purity-ci-gate-test

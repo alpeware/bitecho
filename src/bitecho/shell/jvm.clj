@@ -18,20 +18,33 @@
            [java.nio.file Files Paths StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute FileAttribute]))
 
+(def ^:private max-shell-log-entries 256)
+
+(defn- conj-bounded
+  [v item]
+  (let [v' (conj (or v []) item)]
+    (if (> (count v') max-shell-log-entries)
+      (subvec v' (- (count v') max-shell-log-entries))
+      v')))
+
 (defn- fsync-parent-dir!
-  "Fsyncs `parent-path` after `ATOMIC_MOVE` so rename durability survives power loss (`M2`)."
+  "Fsyncs `parent-path` after `ATOMIC_MOVE` so rename durability survives power loss (`M2`).
+   Returns `{:ok? true}` or `{:ok? false :detail ...}` (never silently swallowed, `M1`)."
   [^java.nio.file.Path parent-path]
-  (when parent-path
+  (if-not parent-path
+    {:ok? true}
     (try
       (with-open [dir-ch (FileChannel/open parent-path
                                            (into-array StandardOpenOption [StandardOpenOption/READ]))]
         (.force dir-ch true))
-      (catch Throwable _
-        nil))))
+      {:ok? true}
+      (catch Throwable t
+        {:ok? false :detail (or (.getMessage t) (str t))}))))
 
 (defn- write-atomic-fsync!
   "Writes `byte-arr` to `target-path` via unique sibling temp file (`L1`) +
-   `FileChannel.force(true)` + `ATOMIC_MOVE` + parent-dir fsync (`M2`)."
+   `FileChannel.force(true)` + `ATOMIC_MOVE` + parent-dir fsync (`M2`).
+   Returns the parent-dir fsync result map `{:ok? ...}`."
   [^String target-path ^bytes byte-arr]
   (let [dst-path (.toAbsolutePath (Paths/get target-path (make-array String 0)))
         parent-path (.getParent dst-path)
@@ -79,7 +92,7 @@
     (do
       (when-let [f (:on-stream-send @jvm-atom)]
         (f fx))
-      (swap! jvm-atom update :sent-stream-frames conj fx))
+      (swap! jvm-atom update :sent-stream-frames conj-bounded fx))
 
     :fx/cas
     (case (:op fx)
@@ -111,9 +124,15 @@
 
         :else
         (try
-          (let [^bytes encoded (fressian/encode-canonical (:durable san))]
-            (when has-path?
-              (write-atomic-fsync! state-file encoded))
+          (let [^bytes encoded (fressian/encode-canonical (:durable san))
+                dir-res (when has-path?
+                          (write-atomic-fsync! state-file encoded))]
+            (when (and (map? dir-res) (false? (:ok? dir-res)))
+              (swap! jvm-atom update :telemetry conj-bounded
+                     {:fx/type :fx/telemetry
+                      :op :diagnose
+                      :diagnostic {:code :parent-dir-fsync-failed
+                                   :detail (:detail dir-res)}}))
             (swap! jvm-atom assoc :last-persist-meta {:gen (:gen fx) :seq (:seq fx) :bytes (alength encoded)})
             (enqueue-events! [{:op :persist/saved
                                :ingress :shell
@@ -127,16 +146,16 @@
                                :error :persist-io-failed}])))))
 
     :fx/crypto
-    (swap! jvm-atom update :crypto-requests conj fx)
+    (swap! jvm-atom update :crypto-requests conj-bounded fx)
 
     :fx/timer
-    (swap! jvm-atom update :timers conj fx)
+    (swap! jvm-atom update :timers conj-bounded fx)
 
     :fx/telemetry
     (do
       (when-let [f (:on-telemetry @jvm-atom)]
         (f fx))
-      (swap! jvm-atom update :telemetry conj fx))
+      (swap! jvm-atom update :telemetry conj-bounded fx))
 
     nil))
 

@@ -163,6 +163,36 @@
     (let [[st' fx] (kernel/step-one rt-state event)]
       (normalize-diag-fx st' fx))))
 
+(defn vote-shaped-command?
+  "SC-4: Returns true iff `cmd` is a BFT consensus vote/proposal command (`:send-vote` or `:send-propose`)
+   that MUST pass through the durable persist-before-vote barrier before network transmission."
+  [cmd]
+  (boolean (and (map? cmd)
+                (contains? #{:send-vote :send-propose} (:type cmd)))))
+
+(defn vote-command-epoch
+  "SC-4: Extracts the integer epoch from an outbound BFT consensus command
+   (`:send-vote` or `:send-propose`), or returns `nil` for non-vote commands."
+  [cmd]
+  (when (map? cmd)
+    (let [ep (case (:type cmd)
+               :send-vote (get-in cmd [:vote :epoch])
+               :send-propose (get-in cmd [:block :epoch])
+               nil)]
+      (when (safe-long-int? ep)
+        (long ep)))))
+
+(defn merge-voted-floor-into-state
+  "SC-4 boot merge: unions durable `:voted-epochs` from `voted-floor.fressian`
+   into a restored validator `state` map so a lagged 60s snapshot can never cause
+   post-restart equivocation."
+  [state floor-durable]
+  (let [base (if (map? state) state {})
+        floor-voted (set (filter safe-long-int? (or (:voted-epochs floor-durable) #{})))
+        base-voted (set (or (:voted-epochs base) #{}))
+        merged-voted (into base-voted (map long floor-voted))]
+    (assoc base :voted-epochs merged-voted)))
+
 (defn step-runtime
   "Pure batch runtime transition: `(step-runtime rt-state events) -> {:state rt-state' :effects shell-fx}`."
   [rt-state events]

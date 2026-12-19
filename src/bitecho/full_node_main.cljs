@@ -50,7 +50,9 @@
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.observability.core :as obs]
             [bitecho.ops.incident :as incident]
+            [bitecho.runtime :as bip048-rt]
             [bitecho.shell.mesh-shared :as mesh-shared]
+            [bitecho.shell.node :as node-shell]
             [bitecho.snapshot.core :as snap]
             [bitecho.state-machine :as sm]
             [bitecho.state.root :as state-root]
@@ -5746,7 +5748,25 @@
                       (or (= (:type cmd) :diagnose) (= (:effect cmd) :diagnose))
                       (log-diagnostic! cmd)
                       (core-mesh/is-network-command? cmd)
-                      (send-net-out-cmd! ctx cmd)
+                      (if (and persist? (bip048-rt/vote-shaped-command? cmd))
+                        (let [vote-ep (bip048-rt/vote-command-epoch cmd)
+                              vsh (:vote-barrier-shell ctx)]
+                          (if (and vote-ep vsh)
+                            (let [floor-durable {:epoch vote-ep
+                                                 :voted-epochs (conj (set (or (:voted-epochs new-state) #{})) vote-ep)}
+                                  p-res (node-shell/persist-durable-barrier! vsh floor-durable)]
+                              (if (:ok? p-res)
+                                (send-net-out-cmd! ctx cmd)
+                                (log-diagnostic! {:effect :diagnose
+                                                  :reason :sc4-vote-persist-failed
+                                                  :epoch vote-ep
+                                                  :cmd-type (:type cmd)
+                                                  :error (:error p-res)})))
+                            (log-diagnostic! {:effect :diagnose
+                                              :reason :sc4-vote-barrier-missing
+                                              :epoch vote-ep
+                                              :cmd-type (:type cmd)})))
+                        (send-net-out-cmd! ctx cmd))
                       :else
                       (swap! queue-atom conj cmd)))))
               (recur (inc steps)))))
@@ -7016,12 +7036,34 @@
              (.mkdirSync node-fs state-dir #js {:recursive true}))
          identity (or (:identity opts) (load-or-create-node-identity! state-dir node-id))
          transport (or (:transport opts) (:transport config) :datachannel)
+         persist? (get opts :persist? true)
          snapshot-file (or (:snapshot-file opts)
                            (.join node-path state-dir "state" (str "snapshot-" (snap/sanitize-node-id node-id) ".edn")))
+         vote-floor-file (.join node-path (.dirname node-path (str snapshot-file))
+                                (str "voted-floor-" (snap/sanitize-node-id node-id) ".fressian"))
+         loaded-floor (when (and persist? (.existsSync node-fs vote-floor-file))
+                        (try
+                          (node-shell/load-durable-state vote-floor-file)
+                          (catch :default e
+                            (log-diagnostic! {:effect :diagnose
+                                              :reason :sc4-vote-floor-corrupt-halt
+                                              :file vote-floor-file
+                                              :detail (or (.-message e) (str e))})
+                            (throw e))))
+         vote-barrier-shell (when persist?
+                              (node-shell/create-node-shell
+                               {:state-file vote-floor-file
+                                :strict-dir-fsync? true
+                                :initial-voted-epochs (:voted-epochs loaded-floor)
+                                :on-telemetry (fn [fx]
+                                                (log-diagnostic! (or (:diagnostic fx) fx)))}))
          loaded-state (load-validator-state-from-disk snapshot-file node-id)
-         initial-state (if loaded-state
-                         (core-mesh/rebind-restored-state loaded-state config identity)
-                         (core-mesh/build-initial-node-state config identity))
+         initial-state (let [base (if loaded-state
+                                    (core-mesh/rebind-restored-state loaded-state config identity)
+                                    (core-mesh/build-initial-node-state config identity))]
+                         (if loaded-floor
+                           (bip048-rt/merge-voted-floor-into-state base loaded-floor)
+                           base))
          state-atom (atom initial-state)
          peer-conns (atom {})
          agent-conns (atom {})
@@ -7031,13 +7073,13 @@
          nodes-cfg (get cluster-cfg :nodes {})
          sorted-ids (vec (sort-by name (keys nodes-cfg)))
          node-idx (into {} (map-indexed (fn [i k] [k i]) sorted-ids))
-         persist? (get opts :persist? true)
          ctx {:node-id node-id
               :config config
               :identity identity
               :transport transport
               :state-atom state-atom
               :snapshot-file snapshot-file
+              :vote-barrier-shell vote-barrier-shell
               :persist? persist?
               :peer-conns peer-conns
               :agent-conns agent-conns
