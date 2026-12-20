@@ -6814,31 +6814,40 @@
                                (when (and bundle-path tmp-p)
                                  (-> write-p
                                      (.then (fn [_]
-                                              (.execFile node-child-process
-                                                         (.-execPath js/process)
-                                                         (clj->js (light-rt/build-node-spawn-args
-                                                                   (array-seq (.-execArgv js/process))
-                                                                   tmp-p
-                                                                   ["--self-test"]))
-                                                         #js {:timeout 15000}
-                                                         (fn [err stdout _stderr]
-                                                           (let [ok? (and (nil? err)
-                                                                          (try
-                                                                            (true? (aget (js/JSON.parse (str stdout)) "ok"))
-                                                                            (catch :default _ false)))]
-                                                             (if-not ok?
-                                                               (dispatch! {:type :health-check-result :healthy? false :generation gen})
-                                                               (let [lkg-p (str bundle-path ".lkg")]
-                                                                 (-> (.copyFile fsp bundle-path lkg-p)
-                                                                     (.catch (fn [_] nil))
-                                                                     (.then (fn [_] (.rename fsp tmp-p bundle-path)))
-                                                                     (.then (fn [_]
-                                                                              (log-diagnostic! {:effect :auto-update-applied :node-id nid :cid cid :restarting true})
-                                                                              (when stop-fn! (try (stop-fn!) (catch :default _ nil)))
-                                                                              (.exit js/process 0)))
-                                                                     (.catch (fn [e]
-                                                                               (log-diagnostic! {:effect :diagnose :reason :full-update-swap-failed :node-id nid :detail (.-message e)})
-                                                                               (dispatch! {:type :health-check-result :healthy? false :generation gen})))))))))))
+                                              (let [active-tr (or (:manifest (state-root/verify-boot-trusted-root {:source :bundled}))
+                                                                  state-root/bundled-trusted-root-manifest)
+                                                    staged-str (try (.readFileSync node-fs tmp-p "utf8") (catch :default _ nil))
+                                                    pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
+                                                (if-not (:ok? pupd-res)
+                                                  (let [err-k (or (:error pupd-res) :pupd1-trust-root-mismatch)]
+                                                    (swap! runtime-metrics-atom update-in [:diagnostics err-k] (fnil inc 0))
+                                                    (log-diagnostic! {:effect :diagnose :reason err-k :node-id nid :preserve_active true :preserve_lkg true})
+                                                    (dispatch! {:type :health-check-result :healthy? false :generation gen}))
+                                                  (.execFile node-child-process
+                                                             (.-execPath js/process)
+                                                             (clj->js (light-rt/build-node-spawn-args
+                                                                       (array-seq (.-execArgv js/process))
+                                                                       tmp-p
+                                                                       ["--self-test"]))
+                                                             #js {:timeout 15000}
+                                                             (fn [err stdout _stderr]
+                                                               (let [ok? (and (nil? err)
+                                                                              (try
+                                                                                (true? (aget (js/JSON.parse (str stdout)) "ok"))
+                                                                                (catch :default _ false)))]
+                                                                 (if-not ok?
+                                                                   (dispatch! {:type :health-check-result :healthy? false :generation gen})
+                                                                   (let [lkg-p (str bundle-path ".lkg")]
+                                                                     (-> (.copyFile fsp bundle-path lkg-p)
+                                                                         (.catch (fn [_] nil))
+                                                                         (.then (fn [_] (.rename fsp tmp-p bundle-path)))
+                                                                         (.then (fn [_]
+                                                                                  (log-diagnostic! {:effect :auto-update-applied :node-id nid :cid cid :restarting true})
+                                                                                  (when stop-fn! (try (stop-fn!) (catch :default _ nil)))
+                                                                                  (.exit js/process 0)))
+                                                                         (.catch (fn [e]
+                                                                                   (log-diagnostic! {:effect :diagnose :reason :full-update-swap-failed :node-id nid :detail (.-message e)})
+                                                                                   (dispatch! {:type :health-check-result :healthy? false :generation gen})))))))))))))
                                      (.catch (fn [_]
                                                (dispatch! {:type :health-check-result :healthy? false :generation gen}))))))
 
@@ -7572,6 +7581,48 @@
               (update-in st [:diagnostics (or (:error r) :cold-root-recovery-rejected)] (fnil inc 0)))
             r]))))))
 
+(defn- resolve-full-node-boot-trusted-root
+  [cfg]
+  (let [explicit-path (or (:trusted-root-manifest-path cfg)
+                          (aget (.-env js/process) "BITECHO_TRUSTED_ROOT_MANIFEST"))
+        bundle-cand (try (.-filename js/module) (catch :default _ nil))
+        lkg-cand (or (:lkg-path cfg)
+                     (when bundle-cand (str bundle-cand ".lkg"))
+                     (when-let [sd (:state-dir cfg)] (.join ^js node-path sd "bitecho-full-node.cjs.lkg")))
+        has-lkg? (boolean (and lkg-cand (.existsSync node-fs lkg-cand)))
+        parse-edn-file (fn [p]
+                         (try
+                           (let [m (edn/read-string (.readFileSync node-fs p "utf8"))]
+                             (when (map? m) m))
+                           (catch :default _ nil)))]
+    (cond
+      (contains? cfg :trusted-root-manifest)
+      {:source :config :manifest (:trusted-root-manifest cfg) :has-lkg? has-lkg?}
+
+      (and (string? explicit-path) (not (str/blank? explicit-path)))
+      {:source :override
+       :manifest (when (.existsSync node-fs explicit-path) (parse-edn-file explicit-path))
+       :has-lkg? has-lkg?}
+
+      (.existsSync node-fs "resources/trusted-root-anchors.edn")
+      {:source :disk :manifest (parse-edn-file "resources/trusted-root-anchors.edn") :has-lkg? has-lkg?}
+
+      :else
+      (let [ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
+        {:source :bundled :manifest (when (:ok? ext) (:manifest ext)) :has-lkg? has-lkg?}))))
+
+(defn verify-full-node-boot-trusted-root!
+  "Verifies `:trusted-root-anchors` at Node.js full/infra-node boot (`W2.1`), failing closed with
+   counted `:trusted-root-manifest-unavailable` / `:untrusted-witness-committee` and `.lkg` retention."
+  ([] (verify-full-node-boot-trusted-root! {}))
+  ([cfg]
+   (let [{:keys [source manifest has-lkg?]} (resolve-full-node-boot-trusted-root cfg)]
+     (state-root/verify-boot-trusted-root
+      manifest
+      (cond-> {:source source :has-lkg? has-lkg?}
+        (:expected-trust-root-digest cfg) (assoc :expected-digest (:expected-trust-root-digest cfg))
+        (:commercial-operators cfg) (assoc :commercial-operators (:commercial-operators cfg)))))))
+
 (defn start-infra-node!
   "Starts the complete Node.js infra-node stack (`runtime`, `dns`, `http`, `https`+`CONNECT`, `smtp`, `diag`, `heartbeat`).
    Enforces OS-atomic `serve.lock` single-instance guard (BIP-022 Stage B Row 10)."
@@ -7579,17 +7630,31 @@
   (let [state-dir (or (:state-dir config) ".bitecho-node-infra")
         _ (when-not (.existsSync node-fs state-dir)
             (.mkdirSync node-fs state-dir #js {:recursive true}))
-        lock-res (if (:skip-single-instance-lock? config)
-                   {:ok? true
-                    :locked-pid (.-pid js/process)
-                    :lock-state (assoc (lock-core/init-lock-state {:mode :pid-file
-                                                                   :lock-id (.join ^js node-path state-dir "serve.lock")
-                                                                   :self-id (.-pid js/process)
-                                                                   :runtime "full-node"})
-                                       :role :single
-                                       :holder-pid (.-pid js/process))}
-                   (acquire-full-node-lock! state-dir))]
-    (if-not (:ok? lock-res)
+        tr-boot (verify-full-node-boot-trusted-root! (assoc config :state-dir state-dir))
+        lock-res (when (:ok? tr-boot)
+                   (if (:skip-single-instance-lock? config)
+                     {:ok? true
+                      :locked-pid (.-pid js/process)
+                      :lock-state (assoc (lock-core/init-lock-state {:mode :pid-file
+                                                                     :lock-id (.join ^js node-path state-dir "serve.lock")
+                                                                     :self-id (.-pid js/process)
+                                                                     :runtime "full-node"})
+                                         :role :single
+                                         :holder-pid (.-pid js/process))}
+                     (acquire-full-node-lock! state-dir)))]
+    (cond
+      (not (:ok? tr-boot))
+      (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
+        (swap! runtime-metrics-atom update-in [:diagnostics err-k] (fnil inc 0))
+        (log-diagnostic! {:effect :diagnose
+                          :reason err-k
+                          :lkg_recovery_action (:lkg-recovery-action tr-boot)
+                          :lkg_available (:lkg-available? tr-boot)})
+        (if (:embedded? config)
+          {:ok? false :error err-k}
+          (.exit js/process 1)))
+
+      (not (:ok? lock-res))
       (do
         (println (js/JSON.stringify
                   (clj->js (merge (errors/canonical-error->wire
@@ -7602,6 +7667,8 @@
                                    "locked_pid" (:locked-pid lock-res)
                                    "diagnose" "duplicate-serve-instance-rejected"}))))
         (.exit js/process 1))
+
+      :else
       (let [my-lock-pid (:locked-pid lock-res)
             my-lock-token (:token lock-res)
             lock-state (:lock-state lock-res)
@@ -8135,6 +8202,15 @@
    (cmd-run! config-file nil))
   ([config-file extra-opts]
    (let [cfg (merge (read-config-file-or-exit! config-file) extra-opts)
+         tr-boot (verify-full-node-boot-trusted-root! cfg)
+         _ (when-not (:ok? tr-boot)
+             (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
+               (swap! runtime-metrics-atom update-in [:diagnostics err-k] (fnil inc 0))
+               (log-diagnostic! {:effect :diagnose
+                                 :reason err-k
+                                 :lkg_recovery_action (:lkg-recovery-action tr-boot)
+                                 :lkg_available (:lkg-available? tr-boot)})
+               (.exit js/process 1)))
          merged-pols (merge-with merge (:subnet-policies cfg) (get-in cfg [:http :relay :subnet-policies]))
          _ (when (seq merged-pols)
              (swap! runtime-metrics-atom assoc :active-subnet-policies merged-pols))

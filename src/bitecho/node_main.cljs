@@ -6463,34 +6463,47 @@
                                (when (and bundle-path tmp-p)
                                  (-> write-p
                                      (.then (fn [_]
-                                              (.execFile node-child-process
-                                                         (.-execPath js/process)
-                                                         (clj->js (light-rt/build-node-spawn-args
-                                                                   (array-seq (.-execArgv js/process))
-                                                                   tmp-p
-                                                                   ["--help"]))
-                                                         #js {:timeout 10000}
-                                                         (fn [err _stdout _stderr]
-                                                           (if err
-                                                             (dispatch! {:type :health-check-result :healthy? false :generation gen})
-                                                             (let [lkg-p (str bundle-path ".lkg")]
-                                                               (-> (.copyFile node-fsp bundle-path lkg-p)
-                                                                   (.catch (fn [_] nil))
-                                                                   (.then (fn [_] (.rename node-fsp tmp-p bundle-path)))
-                                                                   (.then (fn [_]
-                                                                            (when save-state-fn! (save-state-fn!))
-                                                                            (when stop-all! (stop-all!))
-                                                                            (emit-json-line! {"event" "auto-update-applied"
-                                                                                              "cid" cid
-                                                                                              "restarting" true}
-                                                                                             events-out)
-                                                                            (.exit js/process 0)))
-                                                                   (.catch (fn [e]
-                                                                             (emit-json-line! {"event" "auto-update-diagnose"
-                                                                                               "reason" "atomic-swap-failed"
-                                                                                               "detail" (.-message e)}
-                                                                                              events-out)
-                                                                             (dispatch! {:type :health-check-result :healthy? false :generation gen}))))))))))
+                                              (let [active-tr (or (:manifest (state-root/verify-boot-trusted-root {:source :bundled}))
+                                                                  state-root/bundled-trusted-root-manifest)
+                                                    staged-str (try (.readFileSync node-fs tmp-p "utf8") (catch :default _ nil))
+                                                    pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
+                                                (if-not (:ok? pupd-res)
+                                                  (let [err-k (or (:error pupd-res) :pupd1-trust-root-mismatch)]
+                                                    (swap! light-runtime-telemetry-atom update-in [:diagnostics err-k] (fnil inc 0))
+                                                    (emit-json-line! {"event" "auto-update-diagnose"
+                                                                      "reason" (name err-k)
+                                                                      "preserve_active" true
+                                                                      "preserve_lkg" true}
+                                                                     events-out)
+                                                    (dispatch! {:type :health-check-result :healthy? false :generation gen}))
+                                                  (.execFile node-child-process
+                                                             (.-execPath js/process)
+                                                             (clj->js (light-rt/build-node-spawn-args
+                                                                       (array-seq (.-execArgv js/process))
+                                                                       tmp-p
+                                                                       ["--help"]))
+                                                             #js {:timeout 10000}
+                                                             (fn [err _stdout _stderr]
+                                                               (if err
+                                                                 (dispatch! {:type :health-check-result :healthy? false :generation gen})
+                                                                 (let [lkg-p (str bundle-path ".lkg")]
+                                                                   (-> (.copyFile node-fsp bundle-path lkg-p)
+                                                                       (.catch (fn [_] nil))
+                                                                       (.then (fn [_] (.rename node-fsp tmp-p bundle-path)))
+                                                                       (.then (fn [_]
+                                                                                (when save-state-fn! (save-state-fn!))
+                                                                                (when stop-all! (stop-all!))
+                                                                                (emit-json-line! {"event" "auto-update-applied"
+                                                                                                  "cid" cid
+                                                                                                  "restarting" true}
+                                                                                                 events-out)
+                                                                                (.exit js/process 0)))
+                                                                       (.catch (fn [e]
+                                                                                 (emit-json-line! {"event" "auto-update-diagnose"
+                                                                                                   "reason" "atomic-swap-failed"
+                                                                                                   "detail" (.-message e)}
+                                                                                                  events-out)
+                                                                                 (dispatch! {:type :health-check-result :healthy? false :generation gen}))))))))))))
                                      (.catch (fn [_]
                                                (dispatch! {:type :health-check-result :healthy? false :generation gen}))))))
 
@@ -6702,6 +6715,48 @@
            (when (and pid-ok? tok-ok?)
              (try (.unlinkSync ^js node-fs lock-path) (catch :default _ false)))))))))
 
+(defn- resolve-node-boot-trusted-root
+  [opts]
+  (let [explicit-path (or (:trusted-root-manifest-path opts)
+                          (aget (.-env js/process) "BITECHO_TRUSTED_ROOT_MANIFEST"))
+        bundle-cand (try (.-filename js/module) (catch :default _ nil))
+        lkg-cand (or (:lkg-path opts)
+                     (when bundle-cand (str bundle-cand ".lkg"))
+                     (when-let [sd (:state-dir opts)] (.join ^js node-path sd "bitecho-light-node.cjs.lkg")))
+        has-lkg? (boolean (and lkg-cand (.existsSync node-fs lkg-cand)))
+        parse-edn-file (fn [p]
+                         (try
+                           (let [m (edn/read-string (.readFileSync node-fs p "utf8"))]
+                             (when (map? m) m))
+                           (catch :default _ nil)))]
+    (cond
+      (contains? opts :trusted-root-manifest)
+      {:source :config :manifest (:trusted-root-manifest opts) :has-lkg? has-lkg?}
+
+      (and (string? explicit-path) (not (str/blank? explicit-path)))
+      {:source :override
+       :manifest (when (.existsSync node-fs explicit-path) (parse-edn-file explicit-path))
+       :has-lkg? has-lkg?}
+
+      (.existsSync node-fs "resources/trusted-root-anchors.edn")
+      {:source :disk :manifest (parse-edn-file "resources/trusted-root-anchors.edn") :has-lkg? has-lkg?}
+
+      :else
+      (let [ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
+        {:source :bundled :manifest (when (:ok? ext) (:manifest ext)) :has-lkg? has-lkg?}))))
+
+(defn verify-node-boot-trusted-root!
+  "Verifies `:trusted-root-anchors` at Node.js light-node boot (`W2.1`), failing closed with
+   counted `:trusted-root-manifest-unavailable` / `:untrusted-witness-committee` and `.lkg` retention."
+  ([] (verify-node-boot-trusted-root! {}))
+  ([opts]
+   (let [{:keys [source manifest has-lkg?]} (resolve-node-boot-trusted-root opts)]
+     (state-root/verify-boot-trusted-root
+      manifest
+      (cond-> {:source source :has-lkg? has-lkg?}
+        (:expected-trust-root-digest opts) (assoc :expected-digest (:expected-trust-root-digest opts))
+        (:commercial-operators opts) (assoc :commercial-operators (:commercial-operators opts)))))))
+
 (defn run-serve!
   "Runs the Node.js light node in continuous JSONL `serve` mode reading STDIN (and optional `--cmd-file`)
    and writing STDOUT (and optional `--events-out`). Enforces OS-atomic `serve.lock` (Row 10),
@@ -6709,22 +6764,40 @@
   [opts]
   (let [state-dir (:state-dir opts)
         events-out (:events-out opts)
-        lock-res (if (:skip-single-instance-lock? opts)
-                   {:ok? true
-                    :locked-pid (.-pid js/process)
-                    :lock-state (assoc (lock-core/init-lock-state {:mode :pid-file
-                                                                   :lock-id (.join ^js node-path state-dir "serve.lock")
-                                                                   :self-id (.-pid js/process)
-                                                                   :runtime "nodejs"})
-                                       :role :single
-                                       :holder-pid (.-pid js/process))}
-                   (acquire-serve-lock! state-dir opts))]
-    (if-not (:ok? lock-res)
+        tr-boot (verify-node-boot-trusted-root! opts)
+        lock-res (when (:ok? tr-boot)
+                   (if (:skip-single-instance-lock? opts)
+                     {:ok? true
+                      :locked-pid (.-pid js/process)
+                      :lock-state (assoc (lock-core/init-lock-state {:mode :pid-file
+                                                                     :lock-id (.join ^js node-path state-dir "serve.lock")
+                                                                     :self-id (.-pid js/process)
+                                                                     :runtime "nodejs"})
+                                         :role :single
+                                         :holder-pid (.-pid js/process))}
+                     (acquire-serve-lock! state-dir opts)))]
+    (cond
+      (not (:ok? tr-boot))
+      (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
+        (swap! light-runtime-telemetry-atom update-in [:diagnostics err-k] (fnil inc 0))
+        (emit-json-line! {"ok" false
+                          "event" "diagnose"
+                          "reason" (name err-k)
+                          "lkg_recovery_action" (name (or (:lkg-recovery-action tr-boot) :fail-closed))
+                          "lkg_available" (boolean (:lkg-available? tr-boot))}
+                         events-out)
+        (if (:embedded? opts)
+          {:ok? false :error err-k}
+          (.exit js/process 1)))
+
+      (not (:ok? lock-res))
       (do
         (emit-json-line!
          (light-rt/build-duplicate-serve-error-event lock-res (.join ^js node-path state-dir "serve.lock"))
          events-out)
         (.exit js/process 1))
+
+      :else
       (let [my-lock-pid (:locked-pid lock-res)
             my-lock-token (:token lock-res)
             lock-state (:lock-state lock-res)
@@ -7396,38 +7469,50 @@
   "Zero-glue process supervisor managing the Node.js light-node serve daemon,
    delegating shared orchestration to `ln-shared/run-daemon!`."
   [opts]
-  (ln-shared/run-daemon!
-   opts
-   {:ensure-dir! (fn [sd] (when-not (.existsSync node-fs sd) (.mkdirSync node-fs sd #js {:recursive true})))
-    :emit! (fn [m] (emit-json-line! m))
-    :check-status! check-daemon-status
-    :read-daemon-pid (fn [sd]
-                       (let [pf (.join node-path sd "daemon.pid") cf (.join node-path sd "control.json")]
-                         (or (when (.existsSync node-fs pf) (try (js/parseInt (str/trim (.readFileSync node-fs pf "utf8")) 10) (catch :default _ nil)))
-                             (when (.existsSync node-fs cf) (try (get (parse-json-safe (.readFileSync node-fs cf "utf8")) "pid") (catch :default _ nil))))))
-    :kill-pid-and-clean! (fn [sd pid on-done]
-                           (try (.kill js/process (long pid) "SIGTERM") (catch :default _ nil))
-                           (doseq [f [(.join node-path sd "daemon.pid") (.join node-path sd "control.json")]]
-                             (when (.existsSync node-fs f) (try (.unlinkSync node-fs f) (catch :default _ nil))))
-                           (on-done))
-    :spawn-serve! (fn [sd serve-args]
-                    (let [pf (.join node-path sd "daemon.pid")
-                          lf (.join node-path sd "daemon.log")
-                          out-fd (.openSync node-fs lf "a")
-                          script (aget (.-argv js/process) 1)
-                          child (.spawn node-child-process (.-execPath js/process)
-                                        (clj->js (light-rt/build-node-spawn-args
-                                                  (array-seq (.-execArgv js/process))
-                                                  script
-                                                  (into ["light-node"] serve-args)))
-                                        #js {:detached true :stdio #js ["ignore" out-fd out-fd]})
-                          pid (.-pid child)]
-                      (.unref child)
-                      (.writeFileSync node-fs pf (str pid "\n") "utf8")
-                      {:pid pid :alive? #(pid-alive? pid)
-                       :log-tail-fn #(try (.readFileSync node-fs lf "utf8") (catch :default _ ""))}))
-    :delay! (fn [ms f] (js/setTimeout f ms))}
-   (fn [res] (.exit js/process (if (false? (get res "ok")) 1 0)))))
+  (let [tr-boot (verify-node-boot-trusted-root! opts)]
+    (if-not (:ok? tr-boot)
+      (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
+        (swap! light-runtime-telemetry-atom update-in [:diagnostics err-k] (fnil inc 0))
+        (emit-json-line! {"ok" false
+                          "event" "diagnose"
+                          "reason" (name err-k)
+                          "lkg_recovery_action" (name (or (:lkg-recovery-action tr-boot) :fail-closed))
+                          "lkg_available" (boolean (:lkg-available? tr-boot))})
+        (if (:embedded? opts)
+          {:ok? false :error err-k}
+          (.exit js/process 1)))
+      (ln-shared/run-daemon!
+       opts
+       {:ensure-dir! (fn [sd] (when-not (.existsSync node-fs sd) (.mkdirSync node-fs sd #js {:recursive true})))
+        :emit! (fn [m] (emit-json-line! m))
+        :check-status! check-daemon-status
+        :read-daemon-pid (fn [sd]
+                           (let [pf (.join node-path sd "daemon.pid") cf (.join node-path sd "control.json")]
+                             (or (when (.existsSync node-fs pf) (try (js/parseInt (str/trim (.readFileSync node-fs pf "utf8")) 10) (catch :default _ nil)))
+                                 (when (.existsSync node-fs cf) (try (get (parse-json-safe (.readFileSync node-fs cf "utf8")) "pid") (catch :default _ nil))))))
+        :kill-pid-and-clean! (fn [sd pid on-done]
+                               (try (.kill js/process (long pid) "SIGTERM") (catch :default _ nil))
+                               (doseq [f [(.join node-path sd "daemon.pid") (.join node-path sd "control.json")]]
+                                 (when (.existsSync node-fs f) (try (.unlinkSync node-fs f) (catch :default _ nil))))
+                               (on-done))
+        :spawn-serve! (fn [sd serve-args]
+                        (let [pf (.join node-path sd "daemon.pid")
+                              lf (.join node-path sd "daemon.log")
+                              out-fd (.openSync node-fs lf "a")
+                              script (aget (.-argv js/process) 1)
+                              child (.spawn node-child-process (.-execPath js/process)
+                                            (clj->js (light-rt/build-node-spawn-args
+                                                      (array-seq (.-execArgv js/process))
+                                                      script
+                                                      (into ["light-node"] serve-args)))
+                                            #js {:detached true :stdio #js ["ignore" out-fd out-fd]})
+                              pid (.-pid child)]
+                          (.unref child)
+                          (.writeFileSync node-fs pf (str pid "\n") "utf8")
+                          {:pid pid :alive? #(pid-alive? pid)
+                           :log-tail-fn #(try (.readFileSync node-fs lf "utf8") (catch :default _ ""))}))
+        :delay! (fn [ms f] (js/setTimeout f ms))}
+       (fn [res] (.exit js/process (if (false? (get res "ok")) 1 0)))))))
 
 (defn- init-mcp-context!
   "Shared startup hydration for stdio `run-mcp!` and Streamable HTTP `run-mcp-http!`."

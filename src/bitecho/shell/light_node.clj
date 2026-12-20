@@ -4589,15 +4589,36 @@
                          (PrintWriter. (java.io.StringWriter.) true)
                          (PrintWriter. System/out true)))
         events-out (:events-out opts)
-        lock-res (if (:skip-single-instance-lock? opts)
-                   {:ok? true :locked-pid (current-jvm-pid)}
-                   (acquire-serve-lock! state-dir opts))]
-    (if-not (:ok? lock-res)
+        tr-boot (updater/verify-boot-trusted-root! opts)
+        lock-res (when (:ok? tr-boot)
+                   (if (:skip-single-instance-lock? opts)
+                     {:ok? true :locked-pid (current-jvm-pid)}
+                     (acquire-serve-lock! state-dir opts)))]
+    (cond
+      (not (:ok? tr-boot))
+      (let [err-code (or (:error tr-boot) :trusted-root-manifest-unavailable)]
+        (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics err-code] (fnil inc 0))
+        (emit-json-line! out-writer
+                         {"ok" false
+                          "event" "diagnose"
+                          "reason" (name err-code)
+                          "lkg_recovery_action" (name (or (:lkg-recovery-action tr-boot) :fail-closed))
+                          "lkg_available" (boolean (:lkg-available? tr-boot))}
+                         events-out)
+        {:ok? false
+         :error err-code
+         :lkg-recovery-action (:lkg-recovery-action tr-boot)
+         :lkg-available? (boolean (:lkg-available? tr-boot))
+         :effects (:effects tr-boot)})
+
+      (not (:ok? lock-res))
       (do
         (emit-json-line! out-writer
                          (light-rt/build-duplicate-serve-error-event lock-res (str (io/file state-dir "serve.lock")))
                          events-out)
         lock-res)
+
+      :else
       (let [my-lock-pid (:locked-pid lock-res)
             my-lock-token (:token lock-res)
             lock-state (:lock-state lock-res)
@@ -5019,47 +5040,63 @@
   "Zero-glue process supervisor managing the light-node serve daemon,
    delegating shared orchestration to `ln-shared/run-daemon!`."
   [opts]
-  (let [out-writer (PrintWriter. System/out true)]
-    (ln-shared/run-daemon!
-     opts
-     {:ensure-dir! (fn [sd] (let [d (io/file sd)] (when-not (.exists d) (.mkdirs d))))
-      :emit! (fn [m] (emit-json-line! out-writer m))
-      :check-status! (fn [sd on-st] (on-st (check-daemon-status sd)))
-      :read-daemon-pid (fn [sd]
-                         (let [pf (io/file sd "daemon.pid") cf (io/file sd "control.json")]
-                           (or (when (.exists pf) (try (Long/parseLong (str/trim (slurp pf))) (catch Exception _ nil)))
-                               (when (.exists cf) (try (get (json/read-str (slurp cf)) "pid") (catch Exception _ nil))))))
-      :kill-pid-and-clean! (fn [sd pid on-done]
-                             (try
-                               (let [ph-opt (ProcessHandle/of (long pid))]
-                                 (when (.isPresent ph-opt)
-                                   (let [ph (.get ph-opt)]
-                                     (.destroy ph)
-                                     (try (.get (.onExit ph) 3 TimeUnit/SECONDS)
-                                          (catch Exception _ (.destroyForcibly ph))))))
-                               (catch Exception _ nil))
-                             (doseq [f [(io/file sd "daemon.pid") (io/file sd "control.json")]]
-                               (when (.exists f) (try (.delete f) (catch Exception _ nil))))
-                             (on-done))
-      :spawn-serve! (fn [sd serve-args]
-                      (let [pf (io/file sd "daemon.pid")
-                            lf (io/file sd "daemon.log")
-                            cmd (into [(str (System/getProperty "java.home") "/bin/java")
-                                       "--enable-native-access=ALL-UNNAMED"
-                                       "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
-                                       "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"
-                                       "-cp" (System/getProperty "java.class.path")
-                                       "clojure.main" "-m" "bitecho.main" "light-node"]
-                                      serve-args)
-                            proc (.start (doto (ProcessBuilder. (into-array String cmd))
-                                           (.redirectErrorStream true)
-                                           (.redirectOutput (ProcessBuilder$Redirect/appendTo lf))))
-                            pid (.pid proc)]
-                        (spit pf (str pid "\n"))
-                        {:pid pid :alive? #(.isAlive proc) :exit-code-fn #(.exitValue proc)
-                         :log-tail-fn #(try (slurp lf) (catch Exception _ ""))}))
-      :delay! (fn [ms f] (Thread/sleep (long ms)) (f))}
-     clojure.core/identity)))
+  (let [out-writer (PrintWriter. System/out true)
+        tr-boot (updater/verify-boot-trusted-root! opts)]
+    (if-not (:ok? tr-boot)
+      (let [err-code (or (:error tr-boot) :trusted-root-manifest-unavailable)
+            res {:ok? false
+                 :error err-code
+                 :lkg-recovery-action (:lkg-recovery-action tr-boot)
+                 :lkg-available? (boolean (:lkg-available? tr-boot))
+                 :effects (:effects tr-boot)}]
+        (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics err-code] (fnil inc 0))
+        (emit-json-line! out-writer
+                         {"ok" false
+                          "event" "diagnose"
+                          "reason" (name err-code)
+                          "lkg_recovery_action" (name (or (:lkg-recovery-action tr-boot) :fail-closed))
+                          "lkg_available" (boolean (:lkg-available? tr-boot))})
+        res)
+      (ln-shared/run-daemon!
+       opts
+       {:ensure-dir! (fn [sd] (let [d (io/file sd)] (when-not (.exists d) (.mkdirs d))))
+        :emit! (fn [m] (emit-json-line! out-writer m))
+        :check-status! (fn [sd on-st] (on-st (check-daemon-status sd)))
+        :read-daemon-pid (fn [sd]
+                           (let [pf (io/file sd "daemon.pid") cf (io/file sd "control.json")]
+                             (or (when (.exists pf) (try (Long/parseLong (str/trim (slurp pf))) (catch Exception _ nil)))
+                                 (when (.exists cf) (try (get (json/read-str (slurp cf)) "pid") (catch Exception _ nil))))))
+        :kill-pid-and-clean! (fn [sd pid on-done]
+                               (try
+                                 (let [ph-opt (ProcessHandle/of (long pid))]
+                                   (when (.isPresent ph-opt)
+                                     (let [ph (.get ph-opt)]
+                                       (.destroy ph)
+                                       (try (.get (.onExit ph) 3 TimeUnit/SECONDS)
+                                            (catch Exception _ (.destroyForcibly ph))))))
+                                 (catch Exception _ nil))
+                               (doseq [f [(io/file sd "daemon.pid") (io/file sd "control.json")]]
+                                 (when (.exists f) (try (.delete f) (catch Exception _ nil))))
+                               (on-done))
+        :spawn-serve! (fn [sd serve-args]
+                        (let [pf (io/file sd "daemon.pid")
+                              lf (io/file sd "daemon.log")
+                              cmd (into [(str (System/getProperty "java.home") "/bin/java")
+                                         "--enable-native-access=ALL-UNNAMED"
+                                         "--add-exports=java.base/sun.security.tools.keytool=ALL-UNNAMED"
+                                         "--add-exports=java.base/sun.security.x509=ALL-UNNAMED"
+                                         "-cp" (System/getProperty "java.class.path")
+                                         "clojure.main" "-m" "bitecho.main" "light-node"]
+                                        serve-args)
+                              proc (.start (doto (ProcessBuilder. (into-array String cmd))
+                                             (.redirectErrorStream true)
+                                             (.redirectOutput (ProcessBuilder$Redirect/appendTo lf))))
+                              pid (.pid proc)]
+                          (spit pf (str pid "\n"))
+                          {:pid pid :alive? #(.isAlive proc) :exit-code-fn #(.exitValue proc)
+                           :log-tail-fn #(try (slurp lf) (catch Exception _ ""))}))
+        :delay! (fn [ms f] (Thread/sleep (long ms)) (f))}
+       clojure.core/identity))))
 
 (defn- init-jvm-mcp-context
   "Initializes shared identity, bootstrap, state-atom, relay URL, and IO adapters for JVM MCP modes."

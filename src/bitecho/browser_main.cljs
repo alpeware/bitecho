@@ -751,7 +751,32 @@
                                                    principal-id (assoc :principal-id principal-id)
                                                    sig-alg (assoc :sig-alg sig-alg)))
          subnet-id (:subnet-id init-light)
-         light-st (cond-> (assoc init-light :petnames default-petnames :petname-meta {} :max-epoch-skew 15)
+         tr-boot (let [app-rel (or (:appRelease opts-map) (:app-release opts-map))
+                       tr-m (or (:trustedRootManifest opts-map) (:trusted-root-manifest opts-map))
+                       ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
+                   (if app-rel
+                     (state-root/verify-app-release-bound-trust-root
+                      nil app-rel (or tr-m (:manifest ext)) {:mode :boot :require-bound? true})
+                     (state-root/verify-boot-trusted-root
+                      (or tr-m (:manifest ext))
+                      {:source (if tr-m :config :bundled)})))
+         _ (when-not (:ok? tr-boot)
+             (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
+               (swap! browser-runtime-atom
+                      (fn [rt]
+                        (-> rt
+                            (assoc-in [:updater :last-error] err-k)
+                            (update-in [:updater :diagnostics :dropped] (fnil inc 0))
+                            (update-in [:updater :diagnostics :causes err-k] (fnil inc 0)))))
+               (throw (ex-info (str "Trusted-root boot verification failed: " (name err-k))
+                               {:error err-k :effects (:effects tr-boot)}))))
+         light-st (cond-> (assoc init-light
+                                 :trusted-root {:digest (:digest tr-boot)
+                                                :release-generation (:release-generation tr-boot)
+                                                :app-release-cid (:app-release-cid tr-boot)}
+                                 :petnames default-petnames
+                                 :petname-meta {}
+                                 :max-epoch-skew 15)
                     relay-url (assoc :relay-url relay-url)
                     (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths)))
          conn-state (browser/initial-conn-state {:peer-id node-id :subnet-id subnet-id})
@@ -2214,12 +2239,33 @@
                              (get-in cur-node [:light-state :finalized-epoch])
                              (get-in cur-node [:light-state :current-epoch])
                              0))
+         tr-boot (let [app-rel (or (:appRelease opts-map) (:app-release opts-map))
+                       tr-m (or (:trustedRootManifest opts-map) (:trusted-root-manifest opts-map))
+                       ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
+                   (if app-rel
+                     (state-root/verify-app-release-bound-trust-root
+                      nil app-rel (or tr-m (:manifest ext)) {:mode :boot :require-bound? true})
+                     (state-root/verify-boot-trusted-root
+                      (or tr-m (:manifest ext))
+                      {:source (if tr-m :config :bundled)})))
          v-res (light-core/verify-bootstrap-descriptor
                 (:authority v-opts)
                 target-desc
                 cur-epoch
                 (select-keys v-opts [:require-pqc-identity?]))]
-     (if-not (:ok? v-res)
+     (cond
+       (not (:ok? tr-boot))
+       (let [err-key (:error tr-boot)
+             cause-str (if (keyword? err-key) (name err-key) (str (or err-key "trusted-root-manifest-unavailable")))]
+         (when-let [na @active-node-atom]
+           (swap! na (fn [st]
+                       (-> st
+                           (update-in [:light-state :diagnostics :trusted-root-manifest-unavailable] (fnil inc 0))
+                           (assoc-in [:light-state :diagnostics :last-error] cause-str))))
+           (notify-ui-listeners!))
+         (clj->js {:ok false :error "trusted-root-manifest-unavailable" :cause cause-str}))
+
+       (not (:ok? v-res))
        (let [err-key (:error v-res)
              cause-str (cond
                          (keyword? err-key) (name err-key)
@@ -2234,6 +2280,8 @@
                                      (str "untrusted-bootstrap-descriptor:" cause-str)))))
            (notify-ui-listeners!))
          (clj->js {:ok false :error "untrusted-bootstrap-descriptor" :cause cause-str}))
+
+       :else
        (let [node-atom (or @active-node-atom (init-node nil))
              _opts-map opts-map
              _ (clear-mesh-timers!)
@@ -4647,133 +4695,225 @@
                                     (try (get-epoch-fn) (catch :default _ nil))
                                     (:currentEpoch opts))]
                            (when (and (integer? ep) (pos? ep)) ep)))
-        st0 (deploy/init-light-updater-state
-             (cond-> {:node-id "browser"
-                      :artifact-role :browser
-                      :current-version config/version
-                      :current-cid (:currentCid opts)
-                      :pointer-url pointer-url
-                      :pinned-version (:pinVersion opts)
-                      :trusted-deploy-authorities (:trustedAuthorities opts)
-                      :poll-interval-ms poll-ms}
-               (and (string? crl-url) (not (str/blank? crl-url))) (assoc :crl-url crl-url)
-               (some? (:requirePqcIdentity opts)) (assoc :require-pqc-identity? (boolean (:requirePqcIdentity opts)))
-               (some? (:enforceDeployQuorum opts)) (assoc :enforce-deploy-quorum? (boolean (:enforceDeployQuorum opts)))
-               (some? (:deployChannel opts)) (assoc :deploy-channel (:deployChannel opts))
-               (some? (:deployGraceUntilEpoch opts)) (assoc :deploy-grace-until-epoch (:deployGraceUntilEpoch opts))
-               (some? (:maxConfigSeqFloorJump opts)) (assoc :max-config-seq-floor-jump (:maxConfigSeqFloorJump opts))
-               (seq (:revokedAuthorities opts)) (assoc :revoked-deploy-authorities (set (:revokedAuthorities opts)))
-               (some? (:minConfigSeqFloor opts)) (assoc :min-config-seq-floor (:minConfigSeqFloor opts))
-               (some? persisted-pol) (assoc :persisted-policy persisted-pol)))
-        _ (swap! browser-runtime-atom assoc :updater st0)
-        dispatch!
-        (fn dispatch! [ev]
-          (let [effs-box (volatile! [])]
-            (swap! browser-runtime-atom
-                   update :updater
-                   (fn [st]
-                     (let [[st' effs] (deploy/reduce-light-update-tick st ev)]
-                       (vreset! effs-box effs)
-                       st')))
-            (doseq [eff @effs-box]
-              (case (:effect eff)
-                :fetch-pointer
-                (let [gen (:generation eff)]
-                  (when (and pointer-url (exists? js/fetch))
-                    (-> (js/fetch pointer-url #js {:cache "no-store"})
-                        (.then (fn [resp] (when (.-ok resp) (.text resp))))
-                        (.then (fn [txt]
-                                 (when txt
-                                   (let [ptr (try (edn/read-string txt) (catch :default _ nil))
-                                         cur-ep (read-cur-epoch)]
-                                     (when (map? ptr)
-                                       (dispatch! (cond-> {:type :pointer-seen :pointer ptr :generation gen}
-                                                    (integer? cur-ep) (assoc :epoch cur-ep))))))))
-                        (.catch (fn [_] nil)))))
+        tr-app-rel (or (:appRelease opts) (:app-release opts))
+        tr-manifest-opt (or (:trustedRootManifest opts) (:trusted-root-manifest opts))
+        tr-digest-opt (or (:trustedRootDigest opts) (:trusted-root-digest opts))
+        tr-gen-opt (or (:releaseGeneration opts) (:release-generation opts))
+        tr-rel-cid (or (:appReleaseCid opts) (:app-release-cid opts))
+        tr-comm-ops (or (:commercialOperators opts) (:commercial-operators opts))
+        tr-lkg-cid (or (:lkgReleaseCid opts) (:lkg-release-cid opts))
+        tr-bound? (or tr-app-rel tr-digest-opt tr-gen-opt tr-rel-cid)
+        boot-tr (if tr-bound?
+                  (state-root/verify-app-release-bound-trust-root
+                   nil
+                   (or tr-app-rel
+                       (cond-> {}
+                         tr-rel-cid (assoc :release-cid tr-rel-cid)
+                         tr-digest-opt (assoc :trusted-root-digest tr-digest-opt)
+                         (some? tr-gen-opt) (assoc :release-generation tr-gen-opt)))
+                   (or tr-manifest-opt
+                       (:manifest (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)))
+                   {:mode :boot
+                    :expected-release-cid tr-rel-cid
+                    :commercial-operators tr-comm-ops
+                    :require-bound? (boolean (or tr-digest-opt (some? tr-gen-opt)))})
+                  (state-root/verify-boot-trusted-root
+                   (or tr-manifest-opt
+                       (:manifest (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)))
+                   (cond-> {:source (if tr-manifest-opt :config :bundled)
+                            :has-lkg? (boolean (or tr-lkg-cid (:currentCid opts)))}
+                     tr-comm-ops (assoc :commercial-operators tr-comm-ops))))
+        st0 (cond-> (deploy/init-light-updater-state
+                     (cond-> {:node-id "browser"
+                              :artifact-role :browser
+                              :current-version config/version
+                              :current-cid (:currentCid opts)
+                              :pointer-url pointer-url
+                              :pinned-version (:pinVersion opts)
+                              :trusted-deploy-authorities (:trustedAuthorities opts)
+                              :poll-interval-ms poll-ms}
+                       (and (string? crl-url) (not (str/blank? crl-url))) (assoc :crl-url crl-url)
+                       (some? (:requirePqcIdentity opts)) (assoc :require-pqc-identity? (boolean (:requirePqcIdentity opts)))
+                       (some? (:enforceDeployQuorum opts)) (assoc :enforce-deploy-quorum? (boolean (:enforceDeployQuorum opts)))
+                       (some? (:deployChannel opts)) (assoc :deploy-channel (:deployChannel opts))
+                       (some? (:deployGraceUntilEpoch opts)) (assoc :deploy-grace-until-epoch (:deployGraceUntilEpoch opts))
+                       (some? (:maxConfigSeqFloorJump opts)) (assoc :max-config-seq-floor-jump (:maxConfigSeqFloorJump opts))
+                       (seq (:revokedAuthorities opts)) (assoc :revoked-deploy-authorities (set (:revokedAuthorities opts)))
+                       (some? (:minConfigSeqFloor opts)) (assoc :min-config-seq-floor (:minConfigSeqFloor opts))
+                       (some? persisted-pol) (assoc :persisted-policy persisted-pol)))
+              (:ok? boot-tr)
+              (assoc :active-trusted-root (:manifest boot-tr)
+                     :verified-trust-root-digest (:digest boot-tr)
+                     :verified-release-generation (:release-generation boot-tr)
+                     :verified-app-release-cid (:app-release-cid boot-tr))
+              (not (:ok? boot-tr))
+              (-> (assoc :phase :blocked
+                         :last-error (or (:error boot-tr) :trusted-root-manifest-unavailable))
+                  (update-in [:diagnostics :dropped] (fnil inc 0))
+                  (update-in [:diagnostics :causes (or (:error boot-tr) :trusted-root-manifest-unavailable)] (fnil inc 0))))
+        _ (swap! browser-runtime-atom assoc :updater st0)]
+    (when (:ok? boot-tr)
+      (let [dispatch!
+            (fn dispatch! [ev]
+              (let [effs-box (volatile! [])]
+                (swap! browser-runtime-atom
+                       update :updater
+                       (fn [st]
+                         (let [[st' effs] (deploy/reduce-light-update-tick st ev)]
+                           (vreset! effs-box effs)
+                           st')))
+                (doseq [eff @effs-box]
+                  (case (:effect eff)
+                    :fetch-pointer
+                    (let [gen (:generation eff)]
+                      (when (and pointer-url (exists? js/fetch))
+                        (-> (js/fetch pointer-url #js {:cache "no-store"})
+                            (.then (fn [resp] (when (.-ok resp) (.text resp))))
+                            (.then (fn [txt]
+                                     (when txt
+                                       (let [ptr (try (edn/read-string txt) (catch :default _ nil))
+                                             cur-ep (read-cur-epoch)]
+                                         (when (map? ptr)
+                                           (dispatch! (cond-> {:type :pointer-seen :pointer ptr :generation gen}
+                                                        (integer? cur-ep) (assoc :epoch cur-ep))))))))
+                            (.catch (fn [_] nil)))))
 
-                :fetch-crl
-                (let [gen (:generation eff)
-                      from-poll? (boolean (:from-poll? eff))
-                      fetch-url (:crl-url eff)
-                      fail-crl! (fn [reason]
-                                  (let [cur-ep (read-cur-epoch)]
-                                    (dispatch! (cond-> {:type :crl-fetch-failed
-                                                        :reason reason
-                                                        :url fetch-url
-                                                        :from-poll? from-poll?
-                                                        :generation gen}
-                                                 (some? cur-ep) (assoc :epoch cur-ep)))))]
-                  (if (and (string? fetch-url) (not (str/blank? fetch-url)) (exists? js/fetch))
-                    (-> (js/fetch fetch-url #js {:cache "no-store"})
-                        (.then (fn [resp]
-                                 (if (.-ok resp)
-                                   (.text resp)
-                                   (do
-                                     (fail-crl! (keyword (str "fetch-crl-http-" (.-status resp))))
-                                     nil))))
-                        (.then (fn [txt]
-                                 (when (some? txt)
-                                   (let [crl (try (edn/read-string txt) (catch :default _ nil))
-                                         cur-ep (read-cur-epoch)]
-                                     (if (map? crl)
-                                       (dispatch! (cond-> {:type :apply-crl
-                                                           :crl crl
-                                                           :from-poll? from-poll?
-                                                           :generation gen}
-                                                    (some? cur-ep) (assoc :epoch cur-ep)))
-                                       (fail-crl! :malformed-crl-edn))))))
-                        (.catch (fn [_]
-                                  (fail-crl! :fetch-crl-network-error))))
-                    (fail-crl! :fetch-crl-unavailable)))
+                    :fetch-crl
+                    (let [gen (:generation eff)
+                          from-poll? (boolean (:from-poll? eff))
+                          fetch-url (:crl-url eff)
+                          fail-crl! (fn [reason]
+                                      (let [cur-ep (read-cur-epoch)]
+                                        (dispatch! (cond-> {:type :crl-fetch-failed
+                                                            :reason reason
+                                                            :url fetch-url
+                                                            :from-poll? from-poll?
+                                                            :generation gen}
+                                                     (some? cur-ep) (assoc :epoch cur-ep)))))]
+                      (if (and (string? fetch-url) (not (str/blank? fetch-url)) (exists? js/fetch))
+                        (-> (js/fetch fetch-url #js {:cache "no-store"})
+                            (.then (fn [resp]
+                                     (if (.-ok resp)
+                                       (.text resp)
+                                       (do
+                                         (fail-crl! (keyword (str "fetch-crl-http-" (.-status resp))))
+                                         nil))))
+                            (.then (fn [txt]
+                                     (when (some? txt)
+                                       (let [crl (try (edn/read-string txt) (catch :default _ nil))
+                                             cur-ep (read-cur-epoch)]
+                                         (if (map? crl)
+                                           (dispatch! (cond-> {:type :apply-crl
+                                                               :crl crl
+                                                               :from-poll? from-poll?
+                                                               :generation gen}
+                                                        (some? cur-ep) (assoc :epoch cur-ep)))
+                                           (fail-crl! :malformed-crl-edn))))))
+                            (.catch (fn [_]
+                                      (fail-crl! :fetch-crl-network-error))))
+                        (fail-crl! :fetch-crl-unavailable)))
 
-                :persist-updater-policy
-                (when (map? (:policy eff))
-                  (if (and (exists? js/localStorage) js/localStorage)
-                    (try
-                      (.setItem js/localStorage policy-storage-key (pr-str (:policy eff)))
-                      (catch :default _
+                    :persist-updater-policy
+                    (when (map? (:policy eff))
+                      (if (and (exists? js/localStorage) js/localStorage)
+                        (try
+                          (.setItem js/localStorage policy-storage-key (pr-str (:policy eff)))
+                          (catch :default _
+                            (swap! browser-runtime-atom
+                                   update :updater
+                                   (fn [st]
+                                     (-> st
+                                         (assoc :last-error :persist-updater-policy-failed)
+                                         (update-in [:diagnostics :causes :persist-updater-policy-failed] (fnil inc 0)))))))
                         (swap! browser-runtime-atom
                                update :updater
                                (fn [st]
                                  (-> st
-                                     (assoc :last-error :persist-updater-policy-failed)
-                                     (update-in [:diagnostics :causes :persist-updater-policy-failed] (fnil inc 0)))))))
-                    (swap! browser-runtime-atom
-                           update :updater
-                           (fn [st]
-                             (-> st
-                                 (assoc :last-error :persist-updater-policy-unavailable)
-                                 (update-in [:diagnostics :causes :persist-updater-policy-unavailable] (fnil inc 0)))))))
+                                     (assoc :last-error :persist-updater-policy-unavailable)
+                                     (update-in [:diagnostics :causes :persist-updater-policy-unavailable] (fnil inc 0)))))))
 
-                :fetch-bundle-blob
-                (let [gen (:generation eff)
-                      cid (:cid eff)
-                      blob-url (deploy/build-blob-fetch-url pointer-url cid)]
-                  (when (and blob-url (exists? js/fetch))
-                    (-> (js/fetch blob-url #js {:cache "no-store"})
-                        (.then (fn [resp] (when (.-ok resp) (.arrayBuffer resp))))
-                        (.then (fn [ab]
-                                 (when ab
-                                   (dispatch! {:type :blob-fetched
-                                               :cid cid
-                                               :bytes (js/Uint8Array. ab)
-                                               :generation gen}))))
-                        (.catch (fn [_] nil)))))
+                    :fetch-bundle-blob
+                    (let [gen (:generation eff)
+                          cid (:cid eff)
+                          blob-url (deploy/build-blob-fetch-url pointer-url cid)]
+                      (when (and blob-url (exists? js/fetch))
+                        (-> (js/fetch blob-url #js {:cache "no-store"})
+                            (.then (fn [resp] (when (.-ok resp) (.arrayBuffer resp))))
+                            (.then (fn [ab]
+                                     (when ab
+                                       (dispatch! {:type :blob-fetched
+                                                   :cid cid
+                                                   :bytes (js/Uint8Array. ab)
+                                                   :generation gen}))))
+                            (.catch (fn [_] nil)))))
 
-                :atomic-swap-and-restart-light-node
-                (let [cid (:cid eff)
-                      pending (get-in @browser-runtime-atom [:updater :pending-update])]
-                  (when on-ready
-                    (try (on-ready (clj->js {:version (:target-version pending) :cid cid})) (catch :default _ nil)))
-                  (when (and auto-reload? (exists? js/window) (.-location js/window))
-                    (.reload (.-location js/window))))
+                    :stage-light-bundle
+                    (swap! browser-runtime-atom assoc-in [:updater :staged-bundle]
+                           {:cid (:cid eff) :bytes (:bytes eff) :target-version (:target-version eff)})
 
-                nil))))
-        t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 5000)
-        iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
-    (fn []
-      (js/clearTimeout t0)
-      (js/clearInterval iv))))
+                    :restore-lkg-light-bundle
+                    (swap! browser-runtime-atom update :updater dissoc :staged-bundle)
+
+                    :atomic-swap-and-restart-light-node
+                    (let [gen (:generation eff)
+                          cid (:cid eff)
+                          pending (get-in @browser-runtime-atom [:updater :pending-update])
+                          staged (get-in @browser-runtime-atom [:updater :staged-bundle])
+                          active-tr (or (get-in @browser-runtime-atom [:updater :active-trusted-root])
+                                        state-root/bundled-trusted-root-manifest)
+                          ptr (:pointer pending)
+                          inc-rel (or (:app-release ptr) (:appRelease ptr)
+                                      (:app-release opts) (:appRelease opts)
+                                      ptr)
+                          inc-carrier (or (:bytes staged)
+                                          (:trusted-root-manifest ptr)
+                                          (:trusted-root-anchors ptr))
+                          exp-rel-cid (or (:app-release-cid ptr) (:appReleaseCid ptr)
+                                          (:app-release-cid opts) (:appReleaseCid opts))
+                          bound? (or (:trusted-root-digest inc-rel) (get inc-rel "trusted_root_digest")
+                                     (:release-generation inc-rel) (get inc-rel "release_generation")
+                                     exp-rel-cid)
+                          pupd-res (if bound?
+                                     (state-root/verify-app-release-bound-trust-root
+                                      active-tr
+                                      inc-rel
+                                      inc-carrier
+                                      (cond-> {:mode :pupd1}
+                                        exp-rel-cid (assoc :expected-release-cid exp-rel-cid)))
+                                     (state-root/plan-pupd1-pre-swap-trust-root-check active-tr inc-carrier {}))]
+                      (if-not (:ok? pupd-res)
+                        (let [err-k (or (:error pupd-res) :pupd1-trust-root-mismatch)]
+                          (swap! browser-runtime-atom update :updater
+                                 (fn [u]
+                                   (-> u
+                                       (dissoc :staged-bundle)
+                                       (assoc :last-error err-k)
+                                       (update-in [:diagnostics :dropped] (fnil inc 0))
+                                       (update-in [:diagnostics :causes err-k] (fnil inc 0)))))
+                          (dispatch! {:type :health-check-result :healthy? false :generation gen}))
+                        (do
+                          (swap! browser-runtime-atom update :updater
+                                 (fn [u]
+                                   (cond-> (assoc u :active-trusted-root (:manifest pupd-res))
+                                     (:app-release-cid pupd-res) (assoc :verified-app-release-cid (:app-release-cid pupd-res))
+                                     (:trusted-root-digest pupd-res) (assoc :verified-trust-root-digest (:trusted-root-digest pupd-res))
+                                     (:release-generation pupd-res) (assoc :verified-release-generation (:release-generation pupd-res)))))
+                          (when on-ready
+                            (try (on-ready (clj->js {:version (:target-version pending)
+                                                     :cid cid
+                                                     :releaseGeneration (:release-generation pupd-res)
+                                                     :trustedRootDigest (:digest pupd-res)}))
+                                 (catch :default _ nil)))
+                          (when (and auto-reload? (exists? js/window) (.-location js/window))
+                            (.reload (.-location js/window))))))
+
+                    nil))))
+            t0 (js/setTimeout #(dispatch! {:type :poll-tick}) 5000)
+            iv (js/setInterval #(dispatch! {:type :poll-tick}) poll-ms)]
+        (fn []
+          (js/clearTimeout t0)
+          (js/clearInterval iv)))
+      (fn [] nil))))
 
 (def api
   "Global BitechoBrowser API object with Closure :advanced-safe string property exports (Priority 4 & BIP-006 Part 2)."

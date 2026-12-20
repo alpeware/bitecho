@@ -115,7 +115,15 @@
    + optional co-located validator, 3-node `clj-datachannel` peer mesh, `dns`, `http`, `smtp`, and `acme` shells) from `cfg`.
    Fails fast (`F-B2`) on multi-node configs lacking an explicit shared `:tls-secret` / `:tls-secret-file`."
   [cfg]
-  (let [state-dir (or (:state-dir cfg) "data/infra")
+  (let [tr-boot (updater/verify-boot-trusted-root! cfg)
+        _ (when-not (:ok? tr-boot)
+            (throw (ex-info (str "Trusted-root boot verification failed: "
+                                 (name (or (:error tr-boot) :trusted-root-manifest-unavailable)))
+                            {:error (or (:error tr-boot) :trusted-root-manifest-unavailable)
+                             :lkg-recovery-action (:lkg-recovery-action tr-boot)
+                             :lkg-available? (:lkg-available? tr-boot)
+                             :effects (:effects tr-boot)})))
+        state-dir (or (:state-dir cfg) "data/infra")
         node-id (or (:node/id cfg) (:node-id cfg) :ns1)
         node-id (if (keyword? node-id) node-id (keyword (str node-id)))
         ident (infra/load-or-create-infra-peer-identity! state-dir node-id)
@@ -305,6 +313,15 @@
          (println (str "Error: config file not found: " config-file)))
        (System/exit 1))
      (let [cfg (merge (edn/read-string (slurp f)) extra-opts)
+           tr-boot (updater/verify-boot-trusted-root! cfg)
+           _ (when-not (:ok? tr-boot)
+               (binding [*out* *err*]
+                 (println (json/write-str
+                           {:event "diagnose"
+                            :reason (name (or (:error tr-boot) :trusted-root-manifest-unavailable))
+                            :lkg_recovery_action (name (or (:lkg-recovery-action tr-boot) :fail-closed))
+                            :lkg_available (boolean (:lkg-available? tr-boot))})))
+               (System/exit 1))
            node (mesh/start-mesh-node! cfg)
            _ (when-let [rec-cid (:cold-root-recovery-cid cfg)]
                (when-let [sa (:state-atom node)]

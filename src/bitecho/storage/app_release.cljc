@@ -9,6 +9,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.state.root :as state-root]
             [bitecho.storage.chunk-constants :as cc]
             #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]))
@@ -511,18 +512,55 @@
                                        {:lkg-release-cid lkg-cid})
 
                           :else
-                          {:ok? true
-                           :release-cid (:release-cid sig-res)
-                           :seq (long rel-seq)
-                           :genesis-anchor-cid rel-genesis
-                           :headers-config-cid hdr-cid
-                           :headers (:headers hdr-res)
-                           :assets (:assets asset-res)
-                           :bytes-at-rest active-bytes
-                           :signers (:signers sig-res)
-                           :lkg-release-cid lkg-cid
-                           :release release
-                           :effects []})))))))))))))
+                          (let [decl-digest (get-field release :trusted-root-digest "trusted_root_digest" "trusted-root-digest")
+                                decl-gen (get-field release :release-generation "release_generation" "release-generation")
+                                decl-manifest (get-field release
+                                                         :trusted-root-manifest "trusted_root_manifest" "trusted-root-manifest"
+                                                         :trusted-root-anchors "trusted_root_anchors" "trusted-root-anchors")
+                                exp-rel-cid (:expected-release-cid opts)
+                                trust-bound? (or (some? decl-digest)
+                                                 (some? decl-gen)
+                                                 (some? decl-manifest)
+                                                 (some? (:trusted-root-manifest opts))
+                                                 (some? (:active-trust-root-manifest opts))
+                                                 (some? exp-rel-cid))
+                                browser-js-bytes (some-> (get norm-assets "bitecho-browser.js")
+                                                         :cid
+                                                         blobs-by-cid)
+                                tr-res (when trust-bound?
+                                         (state-root/verify-app-release-bound-trust-root
+                                          (:active-trust-root-manifest opts)
+                                          release
+                                          (or (:trusted-root-manifest opts)
+                                              decl-manifest
+                                              browser-js-bytes)
+                                          (cond-> {:mode :pupd1
+                                                   :computed-release-cid (:release-cid sig-res)
+                                                   :commercial-operators (:commercial-operators opts)
+                                                   :elapsed-days-since-pin (:elapsed-days-since-pin opts)
+                                                   :elapsed-epochs-since-pin (:elapsed-epochs-since-pin opts)}
+                                            exp-rel-cid (assoc :expected-release-cid exp-rel-cid))))]
+                            (if (and trust-bound? (not (:ok? tr-res)))
+                              {:ok? false
+                               :error (:error tr-res)
+                               :reason (name (or (get-in tr-res [:effects 0 :cause]) (:error tr-res)))
+                               :effects (:effects tr-res)}
+                              (cond-> {:ok? true
+                                       :release-cid (:release-cid sig-res)
+                                       :seq (long rel-seq)
+                                       :genesis-anchor-cid rel-genesis
+                                       :headers-config-cid hdr-cid
+                                       :headers (:headers hdr-res)
+                                       :assets (:assets asset-res)
+                                       :bytes-at-rest active-bytes
+                                       :signers (:signers sig-res)
+                                       :lkg-release-cid lkg-cid
+                                       :release release
+                                       :effects []}
+                                (:trusted-root-digest tr-res)
+                                (assoc :trusted-root-digest (:trusted-root-digest tr-res))
+                                (:release-generation tr-res)
+                                (assoc :release-generation (:release-generation tr-res))))))))))))))))))
 
 ;; =============================================================================
 ;; 6. Single-Authority Generation-Tagged Release Reducer (Rules 4 & 5)

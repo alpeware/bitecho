@@ -6,6 +6,7 @@
    decisions to pure `.cljc` `bitecho.deploy.core/reduce-light-update-tick`."
   (:require [bitecho.config :as config]
             [bitecho.deploy.core :as deploy]
+            [bitecho.state.root :as state-root]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str])
@@ -107,21 +108,108 @@
                                              (str/includes? (str/lower-case (.getMessage e)) "aborted"))))
         :error (or (.getMessage e) (str e))}))))
 
+(defn resolve-boot-trusted-root-manifest
+  "Resolves JVM boot `:trusted-root-anchors` manifest from explicit option, config/env path,
+   classpath resource, repo `resources/trusted-root-anchors.edn`, or compile-time embedded carrier."
+  [opts]
+  (let [explicit-path (or (:trusted-root-manifest-path opts)
+                          (System/getenv "BITECHO_TRUSTED_ROOT_MANIFEST"))
+        lkg-cand (or (:lkg-path opts)
+                     (when-let [jp (:jar-path opts)] (str jp ".lkg"))
+                     (when-let [sd (:state-dir opts)] (str (io/file sd "bitecho.jar.lkg"))))
+        has-lkg? (boolean (and lkg-cand (.exists (io/file (str lkg-cand)))))
+        parse-edn-file (fn [src]
+                         (try
+                           (edn/read-string (slurp src))
+                           (catch Exception _ nil)))]
+    (cond
+      (contains? opts :trusted-root-manifest)
+      {:source :config :manifest (:trusted-root-manifest opts) :has-lkg? has-lkg?}
+
+      (and (string? explicit-path) (not (str/blank? explicit-path)))
+      (let [f (io/file explicit-path)]
+        {:source :override
+         :manifest (when (.exists f) (parse-edn-file f))
+         :has-lkg? has-lkg?})
+
+      :else
+      (let [res (io/resource "trusted-root-anchors.edn")
+            disk-f (io/file "resources/trusted-root-anchors.edn")]
+        (cond
+          res {:source :classpath :manifest (parse-edn-file res) :has-lkg? has-lkg?}
+          (.exists disk-f) {:source :disk :manifest (parse-edn-file disk-f) :has-lkg? has-lkg?}
+          :else {:source :bundled :manifest state-root/bundled-trusted-root-manifest :has-lkg? has-lkg?})))))
+
+(defn verify-boot-trusted-root!
+  "Verifies `:trusted-root-anchors` at JVM boot (`W2.1`), failing closed with counted
+   `:trusted-root-manifest-unavailable` / `:untrusted-witness-committee` and safe `.lkg` retention."
+  ([] (verify-boot-trusted-root! {}))
+  ([opts]
+   (let [{:keys [source manifest has-lkg?]} (resolve-boot-trusted-root-manifest opts)]
+     (state-root/verify-boot-trusted-root
+      manifest
+      (cond-> {:source source :has-lkg? has-lkg?}
+        (:expected-trust-root-digest opts) (assoc :expected-digest (:expected-trust-root-digest opts))
+        (:commercial-operators opts) (assoc :commercial-operators (:commercial-operators opts)))))))
+
+(defn read-jar-trusted-root-manifest
+  "Reads `trusted-root-anchors.edn` from a staged JVM uberjar BEFORE swapping active JAR on disk."
+  [^Path jar-path]
+  (when jar-path
+    (try
+      (with-open [jf (java.util.jar.JarFile. (.toFile jar-path))]
+        (when-let [entry (or (.getJarEntry jf "trusted-root-anchors.edn")
+                             (.getJarEntry jf "resources/trusted-root-anchors.edn"))]
+          (with-open [is (.getInputStream jf entry)]
+            (let [parsed (edn/read-string (slurp is :encoding "UTF-8"))]
+              (when (map? parsed) parsed)))))
+      (catch Exception _ nil))))
+
+(defn verify-staged-jar-trust-root
+  "Pre-swap P-UPD-1 gate on a staged JVM JAR (`W2.1`). Reads `trusted-root-anchors.edn` from
+   the staged JAR without executing untrusted JAR code and enforces `verify-pupd1-trust-root-update`."
+  ([^Path staged-jar]
+   (verify-staged-jar-trust-root staged-jar {}))
+  ([^Path staged-jar {:keys [active-manifest commercial-operators expected-digest
+                             elapsed-days-since-pin elapsed-epochs-since-pin]}]
+   (let [cur-m (or active-manifest
+                   (:manifest (verify-boot-trusted-root! {}))
+                   state-root/bundled-trusted-root-manifest)
+         incoming-m (read-jar-trusted-root-manifest staged-jar)]
+     (state-root/plan-pupd1-pre-swap-trust-root-check
+      cur-m
+      incoming-m
+      (cond-> {}
+        expected-digest (assoc :expected-digest expected-digest)
+        commercial-operators (assoc :commercial-operators commercial-operators)
+        elapsed-days-since-pin (assoc :elapsed-days-since-pin elapsed-days-since-pin)
+        elapsed-epochs-since-pin (assoc :elapsed-epochs-since-pin elapsed-epochs-since-pin))))))
+
 (defn- verify-staged-jar!
-  "Pre-swap health gate: spawns `java -jar <staged-jar> light-node --help` with a 15s timeout."
+  "Pre-swap health & P-UPD-1 trust-root gate (`W2.1`): validates incoming JAR `trusted-root-anchors.edn`
+   via `plan-pupd1-pre-swap-trust-root-check` BEFORE spawning `java -jar <staged-jar> light-node --help`
+   with a 15s timeout."
   [^Path staged-jar]
-  (try
-    (let [java-bin (str (System/getProperty "java.home") "/bin/java")
-          pb (ProcessBuilder. ^java.util.List [java-bin "-jar" (str staged-jar) "light-node" "--help"])
-          _ (.redirectErrorStream pb true)
-          proc (.start pb)
-          finished? (.waitFor proc 15 TimeUnit/SECONDS)]
-      (if finished?
-        (zero? (.exitValue proc))
-        (do
-          (.destroyForcibly proc)
-          false)))
-    (catch Exception _ false)))
+  (let [tr-res (verify-staged-jar-trust-root staged-jar {})]
+    (if-not (:ok? tr-res)
+      (do
+        (binding [*out* *err*]
+          (println (str "{\"event\":\"auto-update-diagnose\",\"reason\":\""
+                        (name (or (:error tr-res) :pupd1-trust-root-mismatch))
+                        "\",\"preserve_active\":true,\"preserve_lkg\":true}")))
+        false)
+      (try
+        (let [java-bin (str (System/getProperty "java.home") "/bin/java")
+              pb (ProcessBuilder. ^java.util.List [java-bin "-jar" (str staged-jar) "light-node" "--help"])
+              _ (.redirectErrorStream pb true)
+              proc (.start pb)
+              finished? (.waitFor proc 15 TimeUnit/SECONDS)]
+          (if finished?
+            (zero? (.exitValue proc))
+            (do
+              (.destroyForcibly proc)
+              false)))
+        (catch Exception _ false)))))
 
 (defn- load-persisted-updater-policy-jvm
   [state-dir]

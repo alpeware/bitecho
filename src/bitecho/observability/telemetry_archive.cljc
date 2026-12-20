@@ -45,9 +45,9 @@
   "Global cumulative plaintext ceiling across concurrent archival range sessions (16 MiB)."
   16777216)
 
-(def ^:const max-entitlement-epoch-span
-  "Maximum inclusive epoch span allowed on a `:reader-entitlement` capability (`Axiom L2`)."
-  512)
+(def max-entitlement-epoch-span
+  "Single canonical alias of `sb/max-entitlement-epoch-span` (`Axiom seq 2673 L2`)."
+  sb/max-entitlement-epoch-span)
 
 #?(:cljs
    (def ^:private hex-lut
