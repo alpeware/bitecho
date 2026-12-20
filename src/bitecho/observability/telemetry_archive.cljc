@@ -45,6 +45,10 @@
   "Global cumulative plaintext ceiling across concurrent archival range sessions (16 MiB)."
   16777216)
 
+(def ^:const max-entitlement-epoch-span
+  "Maximum inclusive epoch span allowed on a `:reader-entitlement` capability (`Axiom L2`)."
+  512)
+
 #?(:cljs
    (def ^:private hex-lut
      (let [arr (make-array 256)
@@ -286,12 +290,20 @@
                         (sealed/chacha-poly-open snap-dek (:nonce snap) (:ciphertext snap) aad))]
          (if-not (fressian/bytes? pt-bytes)
            (arch-fail :telemetry-decrypt-failed {:snapshot-cid snap-cid})
-           (try
-             (assoc (fcore/decode pt-bytes)
-                    :snapshot-cid snap-cid
-                    :ok? true)
-             (catch #?(:clj Exception :cljs :default) _
-               (arch-fail :telemetry-decrypt-failed {:snapshot-cid snap-cid})))))))))
+           (let [pt-len (fressian/count-bytes pt-bytes)
+                 hdr-len (:unsealed-bytes snap)]
+             (if-not (and (integer? hdr-len) (= pt-len (long hdr-len)))
+               (arch-fail :telemetry-chain-broken {:reason :unsealed-bytes-mismatch
+                                                   :snapshot-cid snap-cid
+                                                   :header-bytes hdr-len
+                                                   :actual-bytes pt-len})
+               (try
+                 (assoc (fcore/decode pt-bytes)
+                        :snapshot-cid snap-cid
+                        :unsealed-bytes pt-len
+                        :ok? true)
+                 (catch #?(:clj Exception :cljs :default) _
+                   (arch-fail :telemetry-decrypt-failed {:snapshot-cid snap-cid})))))))))))
 
 ;; =============================================================================
 ;; 3. Fast Marginal Merkle Inclusion & Bounded `reconstruct-range`
@@ -418,36 +430,48 @@
                        (let [unsealed (unseal-telemetry-snapshot snap reader {:kem-provider eff-kem})]
                          (if-not (:ok? unsealed)
                            unsealed
-                           (recur (when-let [p (:prev-cid snap)] (str/lower-case (str/trim (str p))))
-                                  (conj seen cur-cid)
-                                  (conj acc unsealed)
-                                  next-total
-                                  next-bcache)))))))))))))))
+                           (let [actual-len (long (or (:unsealed-bytes unsealed) 0))
+                                 actual-next (+ total-bytes actual-len)]
+                             (if (or (> actual-next lim-bytes)
+                                     (> (+ glob-used actual-next) global-max-unsealed-bytes))
+                               (arch-fail :telemetry-range-cap-exceeded {:reason :max-unsealed-bytes
+                                                                         :total-bytes actual-next})
+                               (recur (when-let [p (:prev-cid snap)] (str/lower-case (str/trim (str p))))
+                                      (conj seen cur-cid)
+                                      (conj acc unsealed)
+                                      actual-next
+                                      next-bcache)))))))))))))))))
 
 ;; =============================================================================
 ;; 4. Signed Reader Entitlement & Keybox-First Write Recovery (`§3.2`, `Prism seq 43 L3`)
 ;; =============================================================================
 
 (defn reader-entitlement-signing-tuple
-  "Domain-separated canonical signing tuple for historical archival decrypt permission (`Axiom L2`)."
-  [{:keys [subnet-id reader-pubkey epoch-range nonce]}]
+  "Domain-separated canonical signing tuple for historical archival decrypt permission (`Axiom L2`).
+   Binds optional `:expires-at-epoch` when supplied; callers enforce `<= max-entitlement-epoch-span` (`512`)."
+  [{:keys [subnet-id reader-pubkey epoch-range nonce expires-at-epoch]}]
   (let [norm-sub (sb/normalize-subnet-id subnet-id)
         norm-pk (or (witness/normalize-witness-pubkey reader-pubkey)
                     (some-> reader-pubkey str/lower-case str/trim))
         from-ep (long (first epoch-range))
-        to-ep (long (second epoch-range))]
-    ["bitecho-archival-decrypt-v1" norm-sub norm-pk from-ep to-ep (str nonce)]))
+        to-ep (long (second epoch-range))
+        base ["bitecho-archival-decrypt-v1" norm-sub norm-pk from-ep to-ep (str nonce)]]
+    (if (some? expires-at-epoch)
+      (conj base (long expires-at-epoch))
+      base)))
 
 (defn sign-reader-entitlement
   "Constructs a signed `:reader-entitlement` proof for 4-arity `resolve-decrypt-epoch-key`."
-  ([kp {:keys [subnet-id epoch-range nonce]}]
-   (sign-reader-entitlement kp {:subnet-id subnet-id :epoch-range epoch-range :nonce nonce} nil))
-  ([kp {:keys [subnet-id epoch-range nonce]} dsa-provider]
-   (let [ent {:subnet-id (sb/normalize-subnet-id subnet-id)
-              :reader-pubkey (:pub-hex kp)
-              :epoch-range [(long (first epoch-range)) (long (second epoch-range))]
-              :nonce (str nonce)
-              :sig-alg (or (:alg kp) :ed25519)}
+  ([kp req]
+   (sign-reader-entitlement kp req nil))
+  ([kp {:keys [subnet-id epoch-range nonce expires-at-epoch]} dsa-provider]
+   (let [ent (cond-> {:subnet-id (sb/normalize-subnet-id subnet-id)
+                      :reader-pubkey (:pub-hex kp)
+                      :epoch-range [(long (first epoch-range)) (long (second epoch-range))]
+                      :nonce (str nonce)
+                      :sig-alg (or (:alg kp) :ed25519)}
+               (some? expires-at-epoch)
+               (assoc :expires-at-epoch (long expires-at-epoch)))
          sig (witness/sign-canonical-witness kp (reader-entitlement-signing-tuple ent) dsa-provider)]
      (assoc ent :sig sig))))
 

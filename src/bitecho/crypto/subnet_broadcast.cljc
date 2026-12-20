@@ -1947,14 +1947,22 @@
                    (verify-archival-merkle-inclusion mp m-root norm-sub snap-cid))
           true)))))
 
+(def ^:const max-entitlement-epoch-span
+  "Maximum inclusive epoch span permitted on archival `:reader-entitlement` grants (`Axiom L2`)."
+  512)
+
 (defn resolve-decrypt-epoch-key
   "Resolves the 32-byte `epoch-master-key` for `(subnet-id, key-epoch)` from `keyring`.
    - 3-arity (`:allow-historical-epochs? false` default): strict live lookup in `[:subnets norm-sub :keys]`;
      rejects malformed inputs and revoked epochs `< min-key-epoch` (`:encrypted-broadcast-epoch-revoked`).
    - 4-arity (opt-in `BIP-050 Wave 1b`): when `:allow-historical-epochs? true`, verifies signed
-     `:reader-entitlement` + `:subnet-policy` ACL (`:forbidden-archival-keybox` if unauthorized; paid
-     `vault-spend-dac` alone is never sufficient), verifies non-backdating historical witness proofs
-     (`:unwitnessed-historical-snapshot`), and reads strictly from isolated `[:archival-keyboxes norm-sub ep-k]`."
+     `:reader-entitlement` (`0 < from-ep <= to-ep`, span `<= max-entitlement-epoch-span` (`512`) or tighter
+     `:max-entitlement-epoch-span`, optional `:expires-at-epoch >= chain-state-qc :epoch`) + `:subnet-policy` ACL
+     (`:forbidden-archival-keybox` if unauthorized; paid `vault-spend-dac` alone is never sufficient), always
+     executes non-backdating `verify-archival-witness-chain-proof` (`:unwitnessed-historical-snapshot`), and reads
+     strictly from isolated `[:archival-keyboxes norm-sub ep-k]`.
+   - Trust boundary (`Axiom L1`): `:archival-keyboxes`, `:subnet-policy`, `:trusted-root-anchors`, and
+     `:max-entitlement-epoch-span` MUST be local shell/governance-authenticated inputs, never client-supplied."
   ([keyring subnet-id key-epoch]
    (try
      (let [norm-sub (normalize-subnet-id subnet-id)]
@@ -2003,21 +2011,38 @@
                            (long (first ep-range)))
                  to-ep (when (and (vector? ep-range) (= 2 (count ep-range)) (safe-int64? (second ep-range)))
                          (long (second ep-range)))
+                 req-span (safe-get opts :max-entitlement-epoch-span)
+                 eff-max-span (if (safe-int64? req-span)
+                                (max 1 (min max-entitlement-epoch-span (long req-span)))
+                                max-entitlement-epoch-span)
+                 has-exp? (and (map? ent) (contains? ent :expires-at-epoch))
+                 exp-ep (when has-exp? (safe-get ent :expires-at-epoch))
+                 qc-ep (safe-get (safe-get opts :chain-state-qc) :epoch)
+                 exp-ok? (if-not has-exp?
+                           true
+                           (and (safe-int64? exp-ep)
+                                (pos? (long exp-ep))
+                                (safe-int64? qc-ep)
+                                (<= (long qc-ep) (long exp-ep))))
                  nonce (safe-get ent :nonce)
                  ent-sig (safe-get ent :sig)
-                 ent-tuple (when (and ent-sub reader-pk from-ep to-ep (string? nonce) (not (str/blank? nonce)))
-                             ["bitecho-archival-decrypt-v1" ent-sub reader-pk from-ep to-ep nonce])
+                 ent-tuple (when (and ent-sub reader-pk from-ep to-ep
+                                      (or (not has-exp?) (safe-int64? exp-ep))
+                                      (string? nonce) (not (str/blank? nonce)))
+                             (cond-> ["bitecho-archival-decrypt-v1" ent-sub reader-pk from-ep to-ep nonce]
+                               has-exp? (conj (long exp-ep))))
                  ent-ok? (and ent-tuple
                               (= ent-sub norm-sub)
+                              (pos? from-ep)
+                              (<= from-ep to-ep)
+                              (<= (inc (- to-ep from-ep)) eff-max-span)
                               (<= from-ep ep-k to-ep)
+                              exp-ok?
                               (verify-archival-tuple-sig reader-pk ent-tuple ent-sig req-pqc? dsa-prov)
                               (reader-authorized-by-subnet-policy? sub-pol reader-pk))]
              (if-not ent-ok?
                (fail-diag :forbidden-archival-keybox {:subnet-id norm-sub :key-epoch ep-k})
-               (let [verifier-fn (safe-get opts :archival-verifier-fn)
-                     witness-ok? (if (fn? verifier-fn)
-                                   (true? (:ok? (verifier-fn norm-sub ep-k opts)))
-                                   (true? (verify-archival-witness-chain-proof norm-sub ep-k opts)))]
+               (let [witness-ok? (true? (verify-archival-witness-chain-proof norm-sub ep-k opts))]
                  (if-not witness-ok?
                    (fail-diag :unwitnessed-historical-snapshot {:subnet-id norm-sub :key-epoch ep-k})
                    (let [arch-map (or (safe-get opts :archival-keyboxes)

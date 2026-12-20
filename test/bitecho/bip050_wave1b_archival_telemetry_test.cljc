@@ -557,3 +557,115 @@
                  " us (verified=" med-verified-us " base=" med-base-us ")"))
         (is (<= med-verified-us #?(:clj 500.0 :cljs 800.0))
             (str "Expected total reconstruct-range <= budget, got " med-verified-us " us; samples=" verified-us))))))
+
+(deftest s-bip050-r3-stage2-hardening-archival-bytes-and-entitlement-test
+  (testing "Nexus L2 (real plaintext byte cap) + Axiom L1 (:archival-verifier-fn removed) + Axiom L2 (entitlement span & expiry)"
+    (let [seed #?(:clj (byte-array (map unchecked-byte (range 32)))
+                  :cljs (js/Uint8Array. (clj->js (vec (range 32)))))
+          ks0 (kp/seal-keystore-edn {:pubkey nil :seed-bytes seed :passphrase "test-pass-hard" :created-ms 1})
+          steward (make-ed-kp "steward-hard")
+          reader (make-kem-member "reader-hard")
+          auth-reader (make-ed-kp "auth-reader-hard")
+          wchain (setup-witness-chain)
+          subnet-id (:subnet-id wchain)
+          policy {:subnet/id subnet-id
+                  :subnet/gate {:gate/mode :permissioned
+                                :gate/admission :allowlist
+                                :gate/trust-anchors #{(:pub-hex auth-reader)}}
+                  :subnet/path-acl [{:pattern "telemetry/*"
+                                     :principal {:type :allowlist :signers #{(:pub-hex auth-reader)}}}]}
+          mk1 (crypto/sha256 (fressian/utf8->bytes "epoch-master-hard-1"))
+          ks-arch (kp/store-archival-keybox ks0 "test-pass-hard"
+                                            {:subnet-id subnet-id
+                                             :key-epoch 1
+                                             :epoch-master-key mk1
+                                             :bundle-cid (apply str (repeat 64 "b"))})
+          loaded-arch (kp/load-archival-keyboxes (kp/open-keystore-edn (:keystore ks-arch) "test-pass-hard"))
+          b1 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id subnet-id
+                        :key-epoch 1
+                        :min-key-epoch 1
+                        :reason :scheduled
+                        :epoch-master-key mk1
+                        :members [reader]
+                        :stewards [{:pubkey (:pub-hex steward) :privkey (:private steward)}]}))
+          b1-cid (sb/keybox-bundle-cid b1)
+          b2 (:bundle (sb/seal-epoch-keybox-bundle
+                       {:subnet-id subnet-id
+                        :key-epoch 2
+                        :min-key-epoch 2
+                        :prev-bundle-cid b1-cid
+                        :reason :revocation
+                        :epoch-master-key (crypto/sha256 (fressian/utf8->bytes "epoch-master-hard-2"))
+                        :members [reader]
+                        :stewards [{:pubkey (:pub-hex steward) :privkey (:private steward)}]}))
+          r-ap1 (sb/apply-verified-keybox-bundle (sb/init-keybox-keyring-state) b1 reader {:trusted-stewards #{(:pub-hex steward)}})
+          r-ap2 (sb/apply-verified-keybox-bundle (:state r-ap1) b2 reader {:trusted-stewards #{(:pub-hex steward)}})
+          padded-digest (assoc (obs/build-telemetry-digest {:node-id "n-hard" :head-epoch 313220 :finalized-epoch 313218})
+                               :extra-padding (apply str (repeat 1024 "p")))
+          snap (tarchive/seal-telemetry-snapshot
+                {:subnet-id subnet-id
+                 :key-epoch 1
+                 :epoch-finalized 313218
+                 :witness-epoch 313220
+                 :prev-cid nil
+                 :digest padded-digest
+                 :reader reader})
+          forged-snap (assoc snap :unsealed-bytes 0)
+          unseal-forged (tarchive/unseal-telemetry-snapshot forged-snap reader)
+          range-forged (tarchive/reconstruct-range
+                        (:snapshot-cid snap)
+                        {(:snapshot-cid snap) forged-snap}
+                        reader
+                        {:max-unsealed-bytes 200 :skip-witness-verify? true})
+          range-glob-exceeded (tarchive/reconstruct-range
+                               (:snapshot-cid snap)
+                               {(:snapshot-cid snap) snap}
+                               reader
+                               {:global-used-bytes (- tarchive/global-max-unsealed-bytes 100)
+                                :skip-witness-verify? true})
+          arch-proof (make-witnessed-snapshot-proof auth-reader subnet-id (:d1 wchain) (:kps-by-pub wchain) snap 313220)
+          base-opts {:allow-historical-epochs? true
+                     :archival-keyboxes loaded-arch
+                     :subnet-policy policy
+                     :archival-proof arch-proof
+                     :snapshot-cid (:snapshot-cid snap)
+                     :witness-chain [(:d1 wchain) (:d2 wchain)]
+                     :chain-state-qc (:qc2 wchain)
+                     :trusted-root-anchors {:network-uri (:net-uri wchain)
+                                            :genesis-validator-committee (:val-pks wchain)}}
+          ent-ok (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "n-ok"})
+          ent-single (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 1] :nonce "n-1"})
+          ent-wide (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 600] :nonce "n-wide"})
+          ent-inv (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [2 1] :nonce "n-inv"})
+          ent-zero (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [0 2] :nonce "n-zero"})
+          ent-expired (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "n-exp" :expires-at-epoch 313334})
+          ent-fresh (tarchive/sign-reader-entitlement auth-reader {:subnet-id subnet-id :epoch-range [1 2] :nonce "n-fresh" :expires-at-epoch 313335})
+          bypass-res (sb/resolve-decrypt-epoch-key
+                      (:state r-ap2) subnet-id 1
+                      {:allow-historical-epochs? true
+                       :archival-keyboxes loaded-arch
+                       :reader-entitlement ent-ok
+                       :subnet-policy policy
+                       :archival-verifier-fn (constantly {:ok? true})})
+          wide-res (sb/resolve-decrypt-epoch-key (:state r-ap2) subnet-id 1 (assoc base-opts :reader-entitlement ent-wide))
+          inv-res (sb/resolve-decrypt-epoch-key (:state r-ap2) subnet-id 1 (assoc base-opts :reader-entitlement ent-inv))
+          zero-res (sb/resolve-decrypt-epoch-key (:state r-ap2) subnet-id 1 (assoc base-opts :reader-entitlement ent-zero))
+          tight-fail (sb/resolve-decrypt-epoch-key (:state r-ap2) subnet-id 1 (assoc base-opts :reader-entitlement ent-ok :max-entitlement-epoch-span 1))
+          tight-ok (sb/resolve-decrypt-epoch-key (:state r-ap2) subnet-id 1 (assoc base-opts :reader-entitlement ent-single :max-entitlement-epoch-span 1))
+          expired-res (sb/resolve-decrypt-epoch-key (:state r-ap2) subnet-id 1 (assoc base-opts :reader-entitlement ent-expired))
+          fresh-res (sb/resolve-decrypt-epoch-key (:state r-ap2) subnet-id 1 (assoc base-opts :reader-entitlement ent-fresh))]
+      (is (true? (:ok? r-ap2)))
+      (is (false? (:ok? unseal-forged)))
+      (is (= :telemetry-chain-broken (:error unseal-forged)))
+      (is (false? (:ok? range-forged)))
+      (is (= :telemetry-range-cap-exceeded (:error range-glob-exceeded)))
+      (is (= :unwitnessed-historical-snapshot (:error bypass-res)))
+      (is (= :forbidden-archival-keybox (:error wide-res)))
+      (is (= :forbidden-archival-keybox (:error inv-res)))
+      (is (= :forbidden-archival-keybox (:error zero-res)))
+      (is (= :forbidden-archival-keybox (:error tight-fail)))
+      (is (true? (:ok? tight-ok)) (pr-str tight-ok))
+      (is (= :forbidden-archival-keybox (:error expired-res)))
+      (is (true? (:ok? fresh-res)) (pr-str fresh-res)))))
+

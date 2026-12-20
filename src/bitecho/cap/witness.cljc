@@ -446,7 +446,10 @@
              commercial-capabilities))))
 
 (defn verify-witness-candidate
-  "Verifies a self-registered witness candidate fail-closed against all 6 `Draft 2 §2.2` invariants."
+  "Verifies a self-registered witness candidate fail-closed against all 6 `Draft 2 §2.2` invariants.
+   Trust boundary (`Axiom L1`): `:chain-snapshot` and `:policy` MUST be shell/governance-authenticated
+   inputs, never client- or wire-supplied. Without `:devnet? true` in `:policy`, `:min-witness-bond-ech`
+   cannot be lowered below `(:min-witness-bond-ech default-witness-election-params)` (`10000 ECHO`)."
   ([cand]
    (verify-witness-candidate cand {}))
   ([cand {:keys [chain-snapshot policy committee-valid-until-epoch target-epoch
@@ -458,7 +461,13 @@
          bp (:bond-proof cand)
          ecid (str (or (:escrow-cid bp) ""))
          esc (get-in chain-snapshot [:escrows ecid])
-         min-bond (long (:min-witness-bond-ech eff-pol))
+         pol-bond (if (integer? (:min-witness-bond-ech eff-pol))
+                    (long (:min-witness-bond-ech eff-pol))
+                    (long (:min-witness-bond-ech default-witness-election-params)))
+         min-bond (if (true? (:devnet? eff-pol))
+                    (max 1 pol-bond)
+                    (max (long (:min-witness-bond-ech default-witness-election-params))
+                         pol-bond))
          valid-until (long (or committee-valid-until-epoch (:registered-epoch cand) 0))
          req-roles #{:carrier :relay :indexer}
          disj-set (set (:disjoint-from-commercial-operators cand))]
@@ -554,14 +563,14 @@
 ;; =============================================================================
 
 (defn extract-qc-digest
-  "Extracts verified root digest from validator `:chain-state-qc` (`Nexus N1`),
-   failing closed (`:witness-election-qc-missing`) if unverified or missing."
+  "Extracts verified root digest from validator `:chain-state-qc` (`Nexus N1` + `Nexus L1`),
+   requiring explicit upstream `(true? (:verified? final-qc))` and failing closed
+   (`:witness-election-qc-missing`) if unverified or missing."
   [final-qc]
   (when (and (map? final-qc)
              (= :validator (:source final-qc))
              (integer? (:epoch final-qc))
-             (or (true? (:verified? final-qc))
-                 (seq (:signatures final-qc))))
+             (true? (:verified? final-qc)))
     (let [raw-digest (or (:qc-hash final-qc)
                          (:state-root final-qc)
                          (crypto/sha256-hex (fressian/encode-canonical final-qc)))]

@@ -565,3 +565,56 @@
             sorted (vec (sort timings-ms))
             median-ms (nth sorted 3)]
         (is (<= median-ms 4.5) (str "Expected median 4-of-5 ML-DSA-65 batch verify <= 4.5ms, got " median-ms "ms; samples=" sorted))))))
+
+(deftest s-bip050-r3-stage2-hardening-witness-trust-and-qc-test
+  (testing "Nexus L1 (strict :verified? QC) + Axiom L1 (:min-witness-bond-ech floor unless :devnet? true)"
+    (let [fx (build-pool-fixture 7 false)
+          pool-res (witness/build-verified-candidate-pool
+                    (:candidates fx)
+                    {:chain-snapshot (:chain-snapshot fx)
+                     :committee-valid-until-epoch 313334
+                     :target-epoch 313206})
+          eligible (:pool pool-res)
+          unverified-sigs-qc {:source :validator
+                              :epoch 313200
+                              :qc-hash (get-in fx [:final-qc :qc-hash])
+                              :signatures [{:pubkey "aa" :sig "bb"}]}
+          false-sigs-qc (assoc unverified-sigs-qc :verified? false)
+          elect-unverified (witness/derive-elected-witness-committee
+                            eligible
+                            {:network-uri (:network-uri fx)
+                             :subnet-id (:subnet-id fx)
+                             :final-qc unverified-sigs-qc
+                             :genesis-cid (:genesis-cid fx)
+                             :desired-k 5})
+          elect-false (witness/derive-elected-witness-committee
+                       eligible
+                       {:network-uri (:network-uri fx)
+                        :subnet-id (:subnet-id fx)
+                        :final-qc false-sigs-qc
+                        :genesis-cid (:genesis-cid fx)
+                        :desired-k 5})
+          low-kp (make-ed-kp "low-bond-cand")
+          low-ecid "esc-low-bond"
+          low-cand (make-candidate-entry low-kp "op-low" "prefix-low" low-ecid 313200 313360 {:amount 50})
+          low-esc (make-locked-bond (:pub-hex low-kp) low-ecid 313200 313360 50)
+          snap-low {:escrows {low-ecid low-esc}}
+          low-prod-res (witness/verify-witness-candidate
+                        low-cand
+                        {:chain-snapshot snap-low
+                         :policy {:min-witness-bond-ech 10}
+                         :committee-valid-until-epoch 313334
+                         :target-epoch 313206})
+          low-dev-res (witness/verify-witness-candidate
+                       low-cand
+                       {:chain-snapshot snap-low
+                        :policy {:min-witness-bond-ech 10 :devnet? true}
+                        :committee-valid-until-epoch 313334
+                        :target-epoch 313206})]
+      (is (nil? (witness/extract-qc-digest unverified-sigs-qc)))
+      (is (nil? (witness/extract-qc-digest false-sigs-qc)))
+      (is (= :witness-election-qc-missing (:error elect-unverified)))
+      (is (= :witness-election-qc-missing (:error elect-false)))
+      (is (= :witness-insufficient-bond (:error low-prod-res)))
+      (is (true? (:ok? low-dev-res)) (pr-str low-dev-res)))))
+
