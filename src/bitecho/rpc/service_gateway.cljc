@@ -1,0 +1,928 @@
+(ns bitecho.rpc.service-gateway
+  "BIP-057 Phase 1a: Pure Sans-IO Unified Paid RPC Service Gateway (`Rule 2`, `Rule 4`, `Rule 5`).
+   - Zero atoms, zero I/O, zero static `sci.core`/`edamame` requires (`FEAT-BROWSER-BUNDLE-SCI-SPLIT`).
+   - Dependency direction strictly `plugin_rpc -> service-gateway` (never reverse).
+   - Implements:
+     * Canonical Fressian hashing (`canonical-payload-sha256`, `compute-local-service-spec-hash`,
+       `compute-quote-hash`, `compute-receipt-id`) — never `pr-str`.
+     * Dual-signed settlement receipts (`:caller-auth` binding `[req-id payload-sha256]` + `:provider-sig`)
+       with `BIP-049` `min-burn-floor-bps = 2500` (`physics/receipt/split-rollup-charge`) on `:escrow`.
+     * Faucet Spend-DAC `:escrow` block (`:rpc-faucet-escrow-forbidden`) and deferred `:transfer`
+       fail-closed (`:rpc-settlement-mode-unsupported`).
+     * Two-phase `:reserve -> :commit / :release` reducer `(transition-gateway state event)` with
+       `<= 1` active reserve per `BIP-049` HWM channel, `<= 2` per `(sender, service-id)` for `:burn`,
+       per-service reserve TTL, queue-promotion liveness re-check, lifecycle `:release-service-reserves`,
+       and late/stale-generation response suppression (`:rpc-late-commit-dropped`).
+     * 3-table WAL replay (`:channel-hwm`, `:active-reserves`, `:committed-receipts` pinning unclaimed
+       `:escrow`), boot-time active reserve sweep, torn-tail truncation vs interior-corruption halt,
+       and escrow refund guard (`can-refund-escrow?`)."
+  (:require
+   [bitecho.crypto :as crypto]
+   [bitecho.fressian :as fressian]
+   [bitecho.physics.receipt :as receipt]
+   [bitecho.transport.rpc :as rpc]
+   [clojure.edn :as edn]
+   [clojure.string :as str]))
+
+(def quote-schema
+  "Canonical schema keyword for `BIP-057` RPC quotes."
+  :bitecho.rpc.quote/v1)
+(def settlement-receipt-schema
+  "Canonical schema keyword for dual-signed `BIP-057` settlement receipts."
+  :bitecho.rpc.settlement-receipt/v1)
+
+(def max-safe-integer
+  "JS/CLJS safe integer ceiling (`2^53 - 1`)."
+  receipt/max-safe-integer)
+(def min-burn-floor-bps
+  "Hard protocol burn floor (`2500 bps` = 25%) for `:escrow` settlements."
+  receipt/min-burn-floor-bps)
+(def default-committed-ring-cap
+  "Default FIFO ring capacity for cached committed receipts (excluding pinned unclaimed `:escrow`)."
+  2048)
+(def default-active-reserve-cap
+  "Default hard cap on total concurrent `:active-reserves` before fail-closed `:rpc-reserve-table-full`."
+  256)
+(def default-max-burn-reserves-per-caller
+  "Default max concurrent `:burn` reserves per `(sender, service-id)`."
+  2)
+(def max-hwm-reserves-per-channel
+  "Strict `<= 1` concurrent reserve limit per `BIP-049` HWM channel (`Lumen #1` / `Prism M3`)."
+  1)
+(def default-reserve-ttl-ms
+  "Default reserve TTL (`60s >= 9 * 5s + 15s`), overridable per service."
+  60000)
+(def default-wal-compaction-records
+  "Default WAL compaction trigger in records (`Prism L2`)."
+  8192)
+(def default-wal-compaction-bytes
+  "Default WAL compaction trigger in bytes (`4 MiB`, `Prism L2`)."
+  (* 4 1024 1024))
+
+(def supported-settlement-modes
+  "Active Phase 1–2 settlement modes (`:transfer` deferred fail-closed)."
+  #{:burn :escrow})
+(def supported-pricing-models
+  "Supported RPC pricing models (`:escrow` Phase 1 constrained to `:flat`)."
+  #{:flat :fuel-ceiling})
+
+(defn- diag
+  [reason extra]
+  (merge {:effect :diagnose :type :diagnose :reason reason} extra))
+
+(defn- fail-ev
+  [state reason extra]
+  [(update-in state [:diagnostics reason] (fnil inc 0))
+   [(diag reason extra)]])
+
+(defn- norm-cid64
+  [v]
+  (when (some? v)
+    (let [s (str/lower-case (str/trim (str v)))]
+      (when (re-matches #"[0-9a-f]{64}" s) s))))
+
+(defn- norm-str
+  [v]
+  (when (some? v)
+    (let [s (str/trim (str v))]
+      (when-not (str/blank? s) s))))
+
+(defn safe-ech-int?
+  "True iff `x` is a non-negative integer within `[0, max-safe-integer]`."
+  [x]
+  (receipt/safe-nat-int? x))
+
+(defn safe-pos-seq?
+  "True iff `x` is a positive integer within `[1, max-safe-integer]`."
+  [x]
+  (boolean (and (integer? x) (>= x 1) (<= x max-safe-integer))))
+
+(defn canonical-payload-sha256
+  "Canonical SHA-256 hex digest of `payload` via `fressian/encode-canonical` (never `pr-str`)."
+  [payload]
+  (crypto/sha256-hex (fressian/encode-canonical payload)))
+
+(defn compute-local-service-spec-hash
+  "BIP-057 §4.2 (`Axiom L1`): Canonical Phase 1 `local-service-spec-hash`."
+  [{:keys [service-id version manifest-cid ops settlement-mode recipient-principal]}]
+  (crypto/sha256-hex
+   (fressian/encode-canonical
+    ["bitecho-rpc-local-spec-v1"
+     {:service-id (str service-id)
+      :version (long (or version 1))
+      :manifest-cid (norm-cid64 manifest-cid)
+      :ops (vec (sort (map str (or ops []))))
+      :settlement-mode settlement-mode
+      :recipient-principal (rpc/canonical-principal-str recipient-principal)}])))
+
+(defn make-quote
+  "Constructs a canonical `bitecho.rpc.quote/v1` map."
+  [{:keys [service-id op manifest-cid descriptor-hash pricing-model max-price-ech
+           settlement-mode recipient-principal quoted-epoch quote-expires-epoch]}]
+  {:schema quote-schema
+   :service-id (str service-id)
+   :op op
+   :manifest-cid (norm-cid64 manifest-cid)
+   :descriptor-hash (norm-cid64 descriptor-hash)
+   :pricing-model (or pricing-model :flat)
+   :max-price-ech (long (or max-price-ech 0))
+   :settlement-mode settlement-mode
+   :recipient-principal (when recipient-principal (rpc/canonical-principal-str recipient-principal))
+   :quoted-epoch (long (or quoted-epoch 0))
+   :quote-expires-epoch (long (or quote-expires-epoch 0))})
+
+(defn compute-quote-hash
+  "Canonical SHA-256 hex digest of a `bitecho.rpc.quote/v1` map."
+  [quote-map]
+  (crypto/sha256-hex
+   (fressian/encode-canonical
+    ["bitecho-rpc-quote-v1" (make-quote quote-map)])))
+
+(defn canonical-caller-auth-payload
+  "Canonical signing payload for `:caller-auth` binding `[req-id payload-sha256]` (`Axiom M1`)."
+  [{:keys [channel-id holder recipient-principal settlement-mode max-price-ech seq quote-hash req-id payload-sha256]}]
+  ["bitecho-rpc-caller-auth-v1"
+   {:channel-id (str channel-id)
+    :holder (rpc/canonical-principal-str holder)
+    :recipient-principal (when recipient-principal (rpc/canonical-principal-str recipient-principal))
+    :settlement-mode settlement-mode
+    :max-price-ech (long (or max-price-ech 0))
+    :seq (long (or seq 0))
+    :quote-hash (norm-cid64 quote-hash)
+    :req-id (str req-id)
+    :payload-sha256 (norm-cid64 payload-sha256)}])
+
+(defn sign-caller-auth
+  "Signs a caller payment authorization (`:caller-auth`) over canonical Fressian bytes."
+  [privkey-bytes auth-map]
+  (let [canonical-map (second (canonical-caller-auth-payload auth-map))
+        msg (fressian/encode-canonical (canonical-caller-auth-payload canonical-map))
+        sig-hex (fressian/bytes->hex (crypto/sign privkey-bytes msg))]
+    (assoc canonical-map :sig sig-hex :holder-pubkey (str (:holder auth-map)))))
+
+(defn- hex->pk-bytes
+  [pk-str]
+  (when (string? pk-str)
+    (let [s (str/lower-case (str/trim pk-str))]
+      (when (and (even? (count s)) (re-matches #"[0-9a-f]+" s))
+        (try (fressian/hex->bytes s)
+             (catch #?(:clj Throwable :cljs :default) _ nil))))))
+
+(defn verify-caller-auth
+  "Verifies a caller-signed `:caller-auth` against expected request/quote/payload fields (`Axiom M1`)."
+  [caller-auth {:keys [channel-id holder recipient-principal settlement-mode max-price-ech quote-hash req-id payload-sha256]}]
+  (if-not (map? caller-auth)
+    {:ok? false :error :rpc-caller-auth-missing}
+    (let [sig-hex (:sig caller-auth)
+          pk-hex (or (:holder-pubkey caller-auth) (:holder caller-auth))
+          pk-bytes (hex->pk-bytes pk-hex)
+          sig-bytes (hex->pk-bytes sig-hex)
+          auth-seq (:seq caller-auth)
+          auth-max (:max-price-ech caller-auth)
+          exp-holder (rpc/canonical-principal-str holder)
+          exp-rec (when recipient-principal (rpc/canonical-principal-str recipient-principal))]
+      (cond
+        (not (and pk-bytes sig-bytes))
+        {:ok? false :error :rpc-caller-auth-invalid}
+
+        (not (safe-pos-seq? auth-seq))
+        {:ok? false :error :rpc-caller-auth-invalid-seq}
+
+        (not (safe-ech-int? auth-max))
+        {:ok? false :error :rpc-caller-auth-invalid-price}
+
+        (or (not= (str (:channel-id caller-auth)) (str channel-id))
+            (not= (rpc/canonical-principal-str (:holder caller-auth)) exp-holder)
+            (not= (rpc/canonical-principal-str pk-hex) exp-holder)
+            (not= (when (:recipient-principal caller-auth)
+                    (rpc/canonical-principal-str (:recipient-principal caller-auth)))
+                  exp-rec)
+            (not= (:settlement-mode caller-auth) settlement-mode)
+            (not= (long auth-max) (long max-price-ech))
+            (not= (norm-cid64 (:quote-hash caller-auth)) (norm-cid64 quote-hash))
+            (not= (str (:req-id caller-auth)) (str req-id))
+            (not= (norm-cid64 (:payload-sha256 caller-auth)) (norm-cid64 payload-sha256)))
+        {:ok? false :error :rpc-caller-auth-mismatch}
+
+        :else
+        (let [msg (fressian/encode-canonical (canonical-caller-auth-payload caller-auth))
+              ok? (try (boolean (crypto/verify pk-bytes msg sig-bytes))
+                       (catch #?(:clj Throwable :cljs :default) _ false))]
+          (if ok?
+            {:ok? true :seq (long auth-seq) :max-price-ech (long auth-max)}
+            {:ok? false :error :rpc-caller-auth-invalid-sig}))))))
+
+(defn compute-receipt-id
+  "BIP-057 §4.4 (`Twin A L2`): Provider-scoped canonical `:receipt-id`."
+  [{:keys [provider-principal sender service-id op req-id dac-id voucher-nonce]}]
+  (crypto/sha256-hex
+   (fressian/encode-canonical
+    ["bitecho-rpc-receipt-id-v1"
+     (rpc/canonical-principal-str provider-principal)
+     (rpc/canonical-principal-str sender)
+     (str service-id)
+     (str op)
+     (str req-id)
+     (str dac-id)
+     (str voucher-nonce)])))
+
+(defn- settlement-receipt-signing-body
+  [receipt]
+  (dissoc receipt :provider-sig))
+
+(defn sign-settlement-receipt
+  "Signs a `bitecho.rpc.settlement-receipt/v1` body with provider's key."
+  [provider-privkey receipt-body]
+  (let [body (assoc receipt-body :schema settlement-receipt-schema)
+        msg (fressian/encode-canonical ["bitecho-rpc-settlement-receipt-v1" (settlement-receipt-signing-body body)])
+        sig-hex (if provider-privkey
+                  (fressian/bytes->hex (crypto/sign provider-privkey msg))
+                  nil)]
+    (assoc body :provider-sig sig-hex)))
+
+(defn verify-settlement-receipt
+  "Verifies a dual-signed `bitecho.rpc.settlement-receipt/v1`:
+   - Both `:caller-auth` AND `:provider-sig` must verify cryptographically (`Twin A H2`).
+   - Canonical `:provider-principal == provider-pubkey` and recomputed `:receipt-id == compute-receipt-id` (`Lumen M3`).
+   - `actual-charge-ech <= quoted-ceiling-ech <= MAX_SAFE_INTEGER`.
+   - For `:escrow`, enforces overflow-safe `quot`/`rem` `burn-ech >= ceil(actual * 2500 / 10000)` and exact conservation (`Lumen H1`).
+   - For `:burn`, enforces `burn-ech == actual` and `provider-credit-ech == 0` (`Lumen M3`)."
+  [receipt {:keys [provider-pubkey]}]
+  (if-not (map? receipt)
+    {:ok? false :error :invalid-receipt}
+    (let [pk-bytes (hex->pk-bytes provider-pubkey)
+          sig-bytes (hex->pk-bytes (:provider-sig receipt))
+          actual (:actual-charge-ech receipt)
+          ceiling (:quoted-ceiling-ech receipt)
+          burn-ech (:burn-ech receipt)
+          credit-ech (:provider-credit-ech receipt)
+          mode (:settlement-mode receipt)
+          exp-prov (rpc/canonical-principal-str provider-pubkey)
+          rec-prov (rpc/canonical-principal-str (:provider-principal receipt))]
+      (cond
+        (not= settlement-receipt-schema (:schema receipt))
+        {:ok? false :error :invalid-receipt-schema}
+
+        (not (and pk-bytes sig-bytes))
+        {:ok? false :error :invalid-provider-sig}
+
+        (or (nil? exp-prov) (not= rec-prov exp-prov))
+        {:ok? false :error :provider-principal-mismatch}
+
+        (not= (:receipt-id receipt) (compute-receipt-id receipt))
+        {:ok? false :error :receipt-id-mismatch}
+
+        (not (and (safe-ech-int? actual) (safe-ech-int? ceiling) (<= actual ceiling)))
+        {:ok? false :error :invalid-charge-amount}
+
+        (not (and (safe-ech-int? burn-ech) (safe-ech-int? credit-ech)))
+        {:ok? false :error :invalid-split-amounts}
+
+        (and (= :burn mode)
+             (or (not= (long burn-ech) (long actual))
+                 (not= (long credit-ech) 0)))
+        {:ok? false :error :invalid-burn-split}
+
+        (and (= :escrow mode)
+             (let [q (quot (long actual) receipt/bps-denominator)
+                   r (rem (long actual) receipt/bps-denominator)
+                   min-burn (+ (* q min-burn-floor-bps)
+                               (quot (+ (* r min-burn-floor-bps) (dec receipt/bps-denominator))
+                                     receipt/bps-denominator))]
+               (or (< (long burn-ech) min-burn)
+                   (not= (+ (long burn-ech) (long credit-ech)) (long actual)))))
+        {:ok? false :error :burn-floor-violated}
+
+        :else
+        (let [ca-res (verify-caller-auth
+                      (:caller-auth receipt)
+                      {:channel-id (:dac-id receipt)
+                       :holder (:sender receipt)
+                       :recipient-principal (:recipient-principal receipt)
+                       :settlement-mode mode
+                       :max-price-ech ceiling
+                       :quote-hash (:quote-hash receipt)
+                       :req-id (:req-id receipt)
+                       :payload-sha256 (:payload-sha256 receipt)})
+              msg (fressian/encode-canonical ["bitecho-rpc-settlement-receipt-v1" (settlement-receipt-signing-body receipt)])
+              prov-ok? (try (boolean (crypto/verify pk-bytes msg sig-bytes))
+                            (catch #?(:clj Throwable :cljs :default) _ false))]
+          (cond
+            (not (:ok? ca-res))
+            {:ok? false :error (:error ca-res)}
+
+            (not prov-ok?)
+            {:ok? false :error :invalid-provider-sig}
+
+            :else
+            {:ok? true :receipt-id (:receipt-id receipt)}))))))
+
+(defn init-gateway-state
+  "Initializes single-authority pure Sans-IO gateway state (`Rule 4`, 0 atoms)."
+  [{:keys [provider-principal provider-privkey committed-ring-cap active-reserve-cap]}]
+  {:generation 1
+   :paid-admission-halted? false
+   :provider-principal (when provider-principal (rpc/canonical-principal-str provider-principal))
+   :provider-privkey provider-privkey
+   :committed-ring-cap (long (or committed-ring-cap default-committed-ring-cap))
+   :active-reserve-cap (long (or active-reserve-cap default-active-reserve-cap))
+   :lease-seq 0
+   :services {}
+   :channel-hwm {}
+   :active-reserves {}
+   :active-by-idemp {}
+   :committed-receipts {}
+   :committed-order []
+   :wal-record-count 0
+   :diagnostics {}})
+
+(defn- active-reserved-for-channel
+  [state channel-id]
+  (reduce (fn [acc [_ r]]
+            (if (= (:channel-id r) channel-id)
+              (+ acc (long (:reserved-ech r)))
+              acc))
+          0
+          (:active-reserves state)))
+
+(defn- active-count-for-channel
+  [state channel-id]
+  (reduce (fn [acc [_ r]]
+            (if (= (:channel-id r) channel-id) (inc acc) acc))
+          0
+          (:active-reserves state)))
+
+(defn- active-count-for-caller-service
+  [state sender service-id]
+  (reduce (fn [acc [_ r]]
+            (if (and (= (:sender r) sender) (= (:service-id r) service-id)) (inc acc) acc))
+          0
+          (:active-reserves state)))
+
+(defn- record-committed-receipt
+  "Inserts `entry` into `:committed-receipts` enforcing ring cap `committed-ring-cap`
+   while NEVER evicting pinned unclaimed `:escrow` receipts (`Twin B L2`)."
+  [state idemp-key entry]
+  (let [cap (long (or (:committed-ring-cap state) default-committed-ring-cap))
+        order1 (conj (vec (:committed-order state)) idemp-key)
+        rcpts1 (assoc (:committed-receipts state) idemp-key entry)]
+    (if (<= (count order1) cap)
+      (assoc state :committed-receipts rcpts1 :committed-order order1)
+      (loop [ord order1
+             rmap rcpts1
+             kept []]
+        (if (or (empty? ord) (<= (+ (count kept) (count ord)) cap))
+          (assoc state :committed-receipts rmap :committed-order (into kept ord))
+          (let [k (first ord)
+                e (get rmap k)]
+            (if (:pinned-unclaimed-escrow? e)
+              (recur (subvec ord 1) rmap (conj kept k))
+              (recur (subvec ord 1) (dissoc rmap k) kept))))))))
+
+(defn- active-seq-in-flight?
+  [state channel-id vseq]
+  (boolean
+   (some (fn [[_ r]]
+           (and (= (:channel-id r) channel-id)
+                (= (long (:seq r)) (long vseq))))
+         (:active-reserves state))))
+
+(defn can-refund-escrow?
+  "BIP-057 §4.3 (`Axiom M3` / `Prism M3` / `Lumen H2`): Returns `false` if EITHER an active
+   in-flight reserve exists on `channel-id` OR any pinned unclaimed `:escrow` receipt exists
+   for `channel-id` within its claim window (`current-epoch <= claim-deadline-epoch`),
+   blocking caller refund so provider cannot execute-then-go-unpaid."
+  [state channel-id current-epoch]
+  (let [cur-ep (long (or current-epoch 0))
+        has-active? (boolean (some (fn [[_ r]] (= channel-id (:channel-id r)))
+                                   (:active-reserves state)))
+        has-pinned? (boolean (some (fn [[_ entry]]
+                                     (and (:pinned-unclaimed-escrow? entry)
+                                          (= channel-id (get-in entry [:receipt :dac-id]))
+                                          (<= cur-ep (long (or (:claim-deadline-epoch entry) max-safe-integer)))))
+                                   (:committed-receipts state)))]
+    (not (or has-active? has-pinned?))))
+
+(defn needs-wal-compaction?
+  "BIP-057 §4.3 (`Prism L2`): Returns true when WAL exceeds record or byte compaction threshold."
+  [state wal-bytes]
+  (boolean
+   (or (>= (long (or (:wal-record-count state) 0)) default-wal-compaction-records)
+       (>= (long (or wal-bytes 0)) default-wal-compaction-bytes))))
+
+(defn- release-lease
+  [state lease-id]
+  (if-let [r (get-in state [:active-reserves lease-id])]
+    (-> state
+        (update :active-reserves dissoc lease-id)
+        (update :active-by-idemp dissoc (:idemp-key r)))
+    state))
+
+(defn transition-gateway
+  "Single pure Sans-IO state transition reducer `(transition-gateway state event) -> [new-state effects]`."
+  [state event]
+  (case (:type event)
+    :register-service
+    (let [svc (:service event)
+          sid (norm-str (:service-id svc))
+          price (or (:price-ech svc) 0)
+          mode (:settlement-mode svc)
+          pmodel (or (:pricing-model svc) :flat)
+          raw-ttl (:reserve-ttl-ms svc)
+          ttl-ok? (or (nil? raw-ttl)
+                      (and (integer? raw-ttl) (>= raw-ttl 1000) (<= raw-ttl 3600000)))
+          sp (or (:split-policy svc) receipt/default-split-policy)
+          sp-res (receipt/validate-split-policy sp)]
+      (cond
+        (nil? sid)
+        (fail-ev state :rpc-invalid-service {:service-id (:service-id svc)})
+
+        (not (safe-ech-int? price))
+        (fail-ev state :rpc-invalid-price {:service-id sid :price-ech price})
+
+        (not ttl-ok?)
+        (fail-ev state :rpc-invalid-reserve-ttl {:service-id sid :reserve-ttl-ms raw-ttl})
+
+        (and (pos? (long price)) (not (contains? supported-settlement-modes mode)))
+        (fail-ev state :rpc-settlement-mode-unsupported {:service-id sid :settlement-mode mode})
+
+        (not (contains? supported-pricing-models pmodel))
+        (fail-ev state :rpc-pricing-model-unsupported {:service-id sid :pricing-model pmodel})
+
+        (and (pos? (long price)) (= :escrow mode) (not= :flat pmodel))
+        (fail-ev state :rpc-escrow-flat-only {:service-id sid :pricing-model pmodel})
+
+        (and (pos? (long price)) (= :escrow mode) (nil? (rpc/canonical-principal-str (:recipient-principal svc))))
+        (fail-ev state :rpc-missing-recipient-principal {:service-id sid})
+
+        (and (pos? (long price)) (= :escrow mode) (not (:ok? sp-res)))
+        (fail-ev state :rpc-invalid-split-policy {:service-id sid :detail (:error sp-res)})
+
+        (and (pos? (long price)) (= :escrow mode) (not= 0 (long (or (:subnet-bps sp) 0))))
+        (fail-ev state :rpc-unsupported-subnet-split {:service-id sid :subnet-bps (:subnet-bps sp)})
+
+        :else
+        (let [norm-svc (-> svc
+                           (assoc :service-id sid
+                                  :price-ech (long price)
+                                  :pricing-model pmodel
+                                  :reserve-ttl-ms (long (or raw-ttl default-reserve-ttl-ms))
+                                  :split-policy sp)
+                           (update :recipient-principal #(when % (rpc/canonical-principal-str %))))
+              next-gen (inc (long (or (:generation state) 1)))]
+          [(-> state
+               (assoc :generation next-gen)
+               (assoc-in [:services sid] norm-svc))
+           []])))
+
+    :admit-paid-rpc
+    (let [sender (rpc/canonical-principal-str (:sender event))
+          sid (norm-str (:service-id event))
+          op (:op event)
+          req-id (norm-str (:req-id event))
+          svc (get-in state [:services sid])
+          now-ms (long (or (:now-ms event) 0))
+          cur-ep (long (or (:current-epoch event) 0))
+          payload-sha (canonical-payload-sha256 (:payload event))
+          idemp-key [sender sid op req-id]]
+      (cond
+        (nil? sender)
+        (fail-ev state :rpc-unverified-sender {:service-id sid :op op})
+
+        (or (nil? sid) (nil? req-id))
+        (fail-ev state :rpc-invalid-request {:service-id sid :req-id req-id})
+
+        (nil? svc)
+        (fail-ev state :rpc-service-not-registered {:service-id sid})
+
+        ;; Free path (:price-ech == 0) requires zero payment & zero WAL
+        (zero? (long (:price-ech svc)))
+        [state [{:effect :dispatch-gateway-service
+                 :free? true
+                 :generation (:generation state)
+                 :sender sender
+                 :service-id sid
+                 :op op
+                 :req-id req-id
+                 :payload (:payload event)
+                 :payload-sha256 payload-sha}]]
+
+        (true? (:paid-admission-halted? state))
+        (fail-ev state :rpc-paid-admission-halted {:service-id sid})
+
+        ;; Idempotency hit on committed receipt
+        (contains? (:committed-receipts state) idemp-key)
+        (let [entry (get-in state [:committed-receipts idemp-key])]
+          (if (= (:payload-sha256 entry) payload-sha)
+            [state [{:effect :return-cached-gateway-response
+                     :idempotent-replay? true
+                     :sender sender
+                     :service-id sid
+                     :op op
+                     :req-id req-id
+                     :result (:response entry)
+                     :settlement-receipt (:receipt entry)}]]
+            (fail-ev state :rpc-idempotency-payload-mismatch {:service-id sid :req-id req-id})))
+
+        ;; Duplicate in-flight reserve
+        (contains? (:active-by-idemp state) idemp-key)
+        (fail-ev state :rpc-request-in-flight {:service-id sid :req-id req-id})
+
+        :else
+        (let [payment (:payment event)
+              mode (:settlement-mode svc)
+              pmodel (:pricing-model svc)
+              eff-price (long (:price-ech svc))
+              q (:quote-binding payment)
+              max-p (:max-price-ech payment)
+              caller-auth (:caller-auth payment)
+              ev-ch-id (norm-str (:channel-id event))
+              pay-dac-id (norm-str (:dac-id payment))
+              channel-id (or ev-ch-id pay-dac-id)
+              ch-cap (or (:channel-cap event) 0)
+              ch-exp (long (or (:channel-expiry-epoch event) (+ cur-ep 1000)))
+              reserve-amt (if (= :flat pmodel) eff-price (if (safe-ech-int? max-p) (long max-p) 0))
+              q-quoted-ep (when (map? q) (:quoted-epoch q))
+              q-exp-ep (when (map? q) (:quote-expires-epoch q))
+              q-max-p (when (map? q) (:max-price-ech q))]
+          (cond
+            (nil? (:provider-privkey state))
+            (fail-ev state :rpc-missing-provider-key {:service-id sid})
+
+            (not (map? payment))
+            (fail-ev state :rpc-payment-required {:service-id sid :price-ech eff-price})
+
+            (and ev-ch-id pay-dac-id (not= ev-ch-id pay-dac-id))
+            (fail-ev state :rpc-channel-id-mismatch {:service-id sid :channel-id ev-ch-id :dac-id pay-dac-id})
+
+            (and (= :escrow mode) (true? (:faucet-dac? event)))
+            (fail-ev state :rpc-faucet-escrow-forbidden {:service-id sid :channel-id channel-id})
+
+            (not (and (safe-ech-int? max-p) (safe-ech-int? ch-cap)))
+            (fail-ev state :rpc-invalid-price {:service-id sid :max-price-ech max-p})
+
+            (> eff-price (long max-p))
+            (fail-ev state :rpc-price-exceeded {:service-id sid :effective-price-ech eff-price :max-price-ech max-p})
+
+            (not (and (map? q)
+                      (safe-ech-int? q-quoted-ep)
+                      (safe-ech-int? q-exp-ep)
+                      (safe-ech-int? q-max-p)
+                      (<= (long q-quoted-ep) (long q-exp-ep))
+                      (<= (long q-quoted-ep) cur-ep)))
+            (fail-ev state :rpc-quote-binding-mismatch {:service-id sid :detail :invalid-quote-bounds})
+
+            (> cur-ep (long q-exp-ep))
+            (fail-ev state :rpc-quote-expired {:service-id sid :current-epoch cur-ep :quote-expires-epoch (long q-exp-ep)})
+
+            (or (not= (str (:service-id q)) sid)
+                (not= (:op q) op)
+                (not= (norm-cid64 (:manifest-cid q)) (norm-cid64 (:manifest-cid svc)))
+                (not= (norm-cid64 (:descriptor-hash q)) (norm-cid64 (:descriptor-hash svc)))
+                (not= (:settlement-mode q) mode)
+                (not= (when (:recipient-principal q) (rpc/canonical-principal-str (:recipient-principal q)))
+                      (:recipient-principal svc))
+                (not= (:pricing-model q) pmodel)
+                (not= (long q-max-p) (long max-p)))
+            (fail-ev state :rpc-quote-binding-mismatch {:service-id sid :op op})
+
+            (nil? channel-id)
+            (fail-ev state :rpc-missing-channel-id {:service-id sid})
+
+            (>= (count (:active-reserves state)) (long (:active-reserve-cap state)))
+            (fail-ev state :rpc-reserve-table-full {:service-id sid})
+
+            (and (= :escrow mode)
+                 (>= (active-count-for-channel state channel-id) max-hwm-reserves-per-channel))
+            (fail-ev state :rpc-hwm-channel-busy {:service-id sid :channel-id channel-id})
+
+            (and (= :burn mode)
+                 (>= (active-count-for-caller-service state sender sid) default-max-burn-reserves-per-caller))
+            (fail-ev state :rpc-caller-concurrency-limit {:service-id sid :sender sender})
+
+            :else
+            (let [q-hash (compute-quote-hash q)
+                  ca-res (verify-caller-auth
+                          caller-auth
+                          {:channel-id channel-id
+                           :holder sender
+                           :recipient-principal (:recipient-principal svc)
+                           :settlement-mode mode
+                           :max-price-ech max-p
+                           :quote-hash q-hash
+                           :req-id req-id
+                           :payload-sha256 payload-sha})
+                  prior-hwm (long (get-in state [:channel-hwm channel-id :seq] 0))
+                  prior-spent (long (get-in state [:channel-hwm channel-id :spent] 0))
+                  in-flight-ech (active-reserved-for-channel state channel-id)
+                  rem-bal (- (long ch-cap) (+ prior-spent in-flight-ech))]
+              (cond
+                (not (:ok? ca-res))
+                (fail-ev state :rpc-caller-auth-invalid {:service-id sid :detail (:error ca-res)})
+
+                (or (<= (long (:seq ca-res)) prior-hwm)
+                    (active-seq-in-flight? state channel-id (:seq ca-res)))
+                (fail-ev state :rpc-voucher-replay {:service-id sid :channel-id channel-id :seq (:seq ca-res) :hwm prior-hwm})
+
+                (< rem-bal reserve-amt)
+                (fail-ev state :rpc-insufficient-balance {:service-id sid :required reserve-amt :remaining rem-bal})
+
+                :else
+                (let [next-lseq (inc (long (or (:lease-seq state) 0)))
+                      lease-id (str "lease-" (:generation state) "-" next-lseq)
+                      ttl-ms (long (or (:reserve-ttl-ms svc) default-reserve-ttl-ms))
+                      lease {:lease-id lease-id
+                             :idemp-key idemp-key
+                             :generation (:generation state)
+                             :channel-id channel-id
+                             :channel-expiry-epoch ch-exp
+                             :sender sender
+                             :service-id sid
+                             :op op
+                             :req-id req-id
+                             :payload-sha256 payload-sha
+                             :settlement-mode mode
+                             :pricing-model pmodel
+                             :recipient-principal (:recipient-principal svc)
+                             :manifest-cid (:manifest-cid svc)
+                             :descriptor-hash (:descriptor-hash svc)
+                             :split-policy (:split-policy svc)
+                             :quoted-ceiling-ech (long max-p)
+                             :reserved-ech reserve-amt
+                             :seq (:seq ca-res)
+                             :quote-hash q-hash
+                             :caller-auth caller-auth
+                             :dac-id (str (or (:dac-id payment) channel-id))
+                             :voucher-nonce (str (or (:voucher-nonce payment) req-id))
+                             :expires-at-ms (+ now-ms ttl-ms)}
+                      wal-rec {:kind :reserve :lease lease :now-ms now-ms}
+                      st' (-> state
+                              (assoc :lease-seq next-lseq)
+                              (assoc-in [:active-reserves lease-id] lease)
+                              (assoc-in [:active-by-idemp idemp-key] lease-id)
+                              (update :wal-record-count (fnil inc 0)))]
+                  [st'
+                   [{:effect :wal-append-fsync :record wal-rec}
+                    {:effect :dispatch-gateway-service
+                     :free? false
+                     :lease-id lease-id
+                     :generation (:generation state)
+                     :sender sender
+                     :service-id sid
+                     :op op
+                     :req-id req-id
+                     :payload (:payload event)
+                     :payload-sha256 payload-sha}]])))))))
+
+    :check-reserve-liveness
+    (let [lease-id (:lease-id event)
+          now-ms (long (or (:now-ms event) 0))
+          lease (get-in state [:active-reserves lease-id])]
+      (if (and lease (< now-ms (long (:expires-at-ms lease))))
+        [state [{:effect :reserve-alive :lease-id lease-id}]]
+        (let [st' (release-lease state lease-id)]
+          [(update-in st' [:diagnostics :rpc-reserve-expired] (fnil inc 0))
+           [(diag :rpc-reserve-expired {:lease-id lease-id})]])))
+
+    :complete-paid-rpc
+    (let [lease-id (:lease-id event)
+          ev-gen (:generation event)
+          now-ms (long (or (:now-ms event) 0))
+          cur-ep (long (or (:current-epoch event) 0))
+          lease (get-in state [:active-reserves lease-id])]
+      (cond
+        (or (nil? lease)
+            (>= now-ms (long (:expires-at-ms lease)))
+            (not (and (integer? ev-gen) (= (long ev-gen) (long (:generation lease))))))
+        (let [st' (release-lease state lease-id)]
+          [(update-in st' [:diagnostics :rpc-late-commit-dropped] (fnil inc 0))
+           [(diag :rpc-late-commit-dropped {:lease-id lease-id :ok? (:ok? event)})]])
+
+        (not (true? (:ok? event)))
+        (let [st' (-> (release-lease state lease-id)
+                      (update :wal-record-count (fnil inc 0))
+                      (update-in [:diagnostics :rpc-reserve-released] (fnil inc 0)))
+              wal-rec {:kind :release :lease-id lease-id :reason (or (:error event) :handler-failed) :now-ms now-ms}]
+          [st'
+           [{:effect :wal-append-fsync :record wal-rec}
+            (diag :rpc-reserve-released {:lease-id lease-id :error (:error event)})
+            {:effect :send-gateway-error
+             :sender (:sender lease)
+             :service-id (:service-id lease)
+             :op (:op lease)
+             :req-id (:req-id lease)
+             :error (or (:error event) :rpc-handler-failed)}]])
+
+        :else
+        (let [reserved (long (:reserved-ech lease))
+              raw-actual (if (= :flat (:pricing-model lease))
+                           reserved
+                           (long (or (:actual-charge-ech event) reserved)))
+              actual (min reserved (max 0 raw-actual))
+              mode (:settlement-mode lease)
+              [burn-ech credit-ech]
+              (if (= :escrow mode)
+                (let [sp (receipt/split-rollup-charge actual (:split-policy lease))]
+                  [(long (:burned sp)) (long (:operator-credit sp))])
+                [actual 0])
+              result-sha (canonical-payload-sha256 (:result event))
+              rcpt-id (compute-receipt-id
+                       {:provider-principal (:provider-principal state)
+                        :sender (:sender lease)
+                        :service-id (:service-id lease)
+                        :op (:op lease)
+                        :req-id (:req-id lease)
+                        :dac-id (:dac-id lease)
+                        :voucher-nonce (:voucher-nonce lease)})
+              rcpt-body {:schema settlement-receipt-schema
+                         :receipt-id rcpt-id
+                         :provider-principal (:provider-principal state)
+                         :sender (:sender lease)
+                         :recipient-principal (:recipient-principal lease)
+                         :settlement-mode mode
+                         :service-id (:service-id lease)
+                         :op (:op lease)
+                         :req-id (:req-id lease)
+                         :payload-sha256 (:payload-sha256 lease)
+                         :result-sha256 result-sha
+                         :quote-hash (:quote-hash lease)
+                         :descriptor-hash (:descriptor-hash lease)
+                         :manifest-cid (:manifest-cid lease)
+                         :pricing-model (:pricing-model lease)
+                         :quoted-ceiling-ech (:quoted-ceiling-ech lease)
+                         :actual-charge-ech actual
+                         :burn-ech burn-ech
+                         :provider-credit-ech credit-ech
+                         :fuel-used (long (or (:fuel-used event) 0))
+                         :dac-id (:dac-id lease)
+                         :voucher-nonce (:voucher-nonce lease)
+                         :epoch cur-ep
+                         :caller-auth (:caller-auth lease)}
+              signed-rcpt (sign-settlement-receipt (:provider-privkey state) rcpt-body)
+              ch-id (:channel-id lease)
+              prior-spent (long (get-in state [:channel-hwm ch-id :spent] 0))
+              prior-seq (long (get-in state [:channel-hwm ch-id :seq] 0))
+              new-hwm {:seq (max prior-seq (long (:seq lease)))
+                       :spent (+ prior-spent actual)
+                       :expiry-epoch (:channel-expiry-epoch lease)}
+              claim-deadline (long (or (:claim-deadline-epoch event) (+ cur-ep 100)))
+              commit-entry {:receipt signed-rcpt
+                            :response (:result event)
+                            :payload-sha256 (:payload-sha256 lease)
+                            :pinned-unclaimed-escrow? (= :escrow mode)
+                            :claim-deadline-epoch claim-deadline}
+              wal-rec {:kind :commit
+                       :lease-id lease-id
+                       :idemp-key (:idemp-key lease)
+                       :channel-id ch-id
+                       :hwm new-hwm
+                       :entry commit-entry
+                       :now-ms now-ms}
+              st' (-> (release-lease state lease-id)
+                      (assoc-in [:channel-hwm ch-id] new-hwm)
+                      (record-committed-receipt (:idemp-key lease) commit-entry)
+                      (update :wal-record-count (fnil inc 0)))]
+          [st'
+           [{:effect :wal-append-fsync :record wal-rec}
+            {:effect :send-gateway-response
+             :sender (:sender lease)
+             :service-id (:service-id lease)
+             :op (:op lease)
+             :req-id (:req-id lease)
+             :result (:result event)
+             :settlement-receipt signed-rcpt}]])))
+
+    :release-service-reserves
+    (let [sid (norm-str (:service-id event))
+          reason (or (:reason event) :plugin-cancelled-by-lifecycle)
+          matching (filter (fn [[_ r]] (= (:service-id r) sid)) (:active-reserves state))]
+      (reduce (fn [[st fx] [lid _]]
+                [(-> (release-lease st lid)
+                     (update :wal-record-count (fnil inc 0))
+                     (update-in [:diagnostics :rpc-reserve-released] (fnil inc 0)))
+                 (conj fx
+                       {:effect :wal-append-fsync :record {:kind :release :lease-id lid :reason reason}}
+                       (diag :rpc-reserve-released {:lease-id lid :service-id sid :reason reason}))])
+              [state []]
+              matching))
+
+    :sweep-expired-reserves
+    (let [now-ms (long (or (:now-ms event) 0))
+          expired (filter (fn [[_ r]] (>= now-ms (long (:expires-at-ms r)))) (:active-reserves state))]
+      (reduce (fn [[st fx] [lid _]]
+                [(-> (release-lease st lid)
+                     (update-in [:diagnostics :rpc-reserve-expired] (fnil inc 0)))
+                 (conj fx (diag :rpc-reserve-expired {:lease-id lid}))])
+              [state []]
+              expired))
+
+    :mark-escrow-settled
+    (let [k (:idemp-key event)]
+      (if (contains? (:committed-receipts state) k)
+        [(-> state
+             (assoc-in [:committed-receipts k :pinned-unclaimed-escrow?] false)
+             (update :wal-record-count (fnil inc 0)))
+         [{:effect :wal-append-fsync :record {:kind :escrow-settled :idemp-key k}}]]
+        [state []]))
+
+    :prune-expired-channels
+    (let [cur-ep (long (or (:current-epoch event) 0))
+          kept (into {}
+                     (filter (fn [[_ v]] (>= (long (or (:expiry-epoch v) max-safe-integer)) cur-ep)))
+                     (:channel-hwm state))]
+      [(assoc state :channel-hwm kept) []])
+
+    (fail-ev state :rpc-unknown-gateway-event {:event-type (:type event)})))
+
+(defn replay-wal-lines
+  "BIP-057 §4.3 (`Lumen #3`, `Prism M2/L1`): Pure WAL boot recovery from a sequence of EDN lines.
+   - Parses with `(edn/read-string {:readers {}} ...)`.
+   - Incomplete final line (torn tail) is trimmed with counted `:rpc-wal-torn-tail-trimmed`.
+   - Any interior corruption halts paid admission fail-closed (`:paid-admission-halted? true`,
+     counted `:rpc-receipts-load-failed`).
+   - Immediately sweeps/expires all loaded `:active-reserves` on boot (`:rpc-reserve-boot-expired`)
+     because in-flight executors did not survive restart."
+  [init-opts lines now-ms]
+  (let [non-blank (vec (remove #(or (nil? %) (str/blank? (str %))) (or lines [])))
+        total (count non-blank)]
+    (loop [idx 0
+           st (init-gateway-state init-opts)
+           diags []]
+      (if (>= idx total)
+        ;; Boot-expire all surviving active reserves (in-flight executors did not survive restart)
+        (let [surviving (keys (:active-reserves st))]
+          (if (empty? surviving)
+            {:state st :diagnostics diags}
+            (let [[st2 d2]
+                  (reduce (fn [[acc-st acc-d] lid]
+                            [(-> (release-lease acc-st lid)
+                                 (update-in [:diagnostics :rpc-reserve-boot-expired] (fnil inc 0)))
+                             (conj acc-d (diag :rpc-reserve-boot-expired {:lease-id lid :now-ms now-ms}))])
+                          [st diags]
+                          surviving)]
+              {:state st2 :diagnostics d2})))
+        (let [line (nth non-blank idx)
+              last-line? (= idx (dec total))
+              parsed (try {:ok? true :val (edn/read-string {:readers {}} line)}
+                          (catch #?(:clj Throwable :cljs :default) e
+                            {:ok? false :err (str e)}))]
+          (if-not (:ok? parsed)
+            (if last-line?
+              ;; Torn final line -> trim cleanly & continue to boot sweep
+              (recur (inc idx)
+                     (update-in st [:diagnostics :rpc-wal-torn-tail-trimmed] (fnil inc 0))
+                     (conj diags (diag :rpc-wal-torn-tail-trimmed {:line-index idx})))
+              ;; Interior corruption -> fail closed, halt paid admission!
+              {:state (-> st
+                          (assoc :paid-admission-halted? true)
+                          (update-in [:diagnostics :rpc-receipts-load-failed] (fnil inc 0)))
+               :diagnostics (conj diags (diag :rpc-receipts-load-failed {:line-index idx :detail (:err parsed)}))})
+            (let [rec (:val parsed)]
+              (if-not (and (map? rec) (keyword? (:kind rec)))
+                (if last-line?
+                  (recur (inc idx)
+                         (update-in st [:diagnostics :rpc-wal-torn-tail-trimmed] (fnil inc 0))
+                         (conj diags (diag :rpc-wal-torn-tail-trimmed {:line-index idx})))
+                  {:state (-> st
+                              (assoc :paid-admission-halted? true)
+                              (update-in [:diagnostics :rpc-receipts-load-failed] (fnil inc 0)))
+                   :diagnostics (conj diags (diag :rpc-receipts-load-failed {:line-index idx :detail :invalid-record}))})
+                (let [valid-rec? (case (:kind rec)
+                                   :reserve (and (map? (:lease rec)) (string? (get-in rec [:lease :lease-id])))
+                                   :commit (and (string? (:lease-id rec)) (vector? (:idemp-key rec)) (string? (:channel-id rec)) (map? (:hwm rec)) (map? (:entry rec)))
+                                   :release (string? (:lease-id rec))
+                                   :escrow-settled (vector? (:idemp-key rec))
+                                   false)]
+                  (if-not valid-rec?
+                    (if last-line?
+                      (recur (inc idx)
+                             (update-in st [:diagnostics :rpc-wal-torn-tail-trimmed] (fnil inc 0))
+                             (conj diags (diag :rpc-wal-torn-tail-trimmed {:line-index idx :kind (:kind rec)})))
+                      {:state (-> st
+                                  (assoc :paid-admission-halted? true)
+                                  (update-in [:diagnostics :rpc-receipts-load-failed] (fnil inc 0)))
+                       :diagnostics (conj diags (diag :rpc-receipts-load-failed {:line-index idx :detail :unknown-or-malformed-wal-record :kind (:kind rec)}))})
+                    (let [st' (case (:kind rec)
+                                :reserve
+                                (let [lease (:lease rec)]
+                                  (-> st
+                                      (update :lease-seq (fnil inc 0))
+                                      (assoc-in [:active-reserves (:lease-id lease)] lease)
+                                      (assoc-in [:active-by-idemp (:idemp-key lease)] (:lease-id lease))
+                                      (update :wal-record-count (fnil inc 0))))
+
+                                :commit
+                                (-> (release-lease st (:lease-id rec))
+                                    (assoc-in [:channel-hwm (:channel-id rec)] (:hwm rec))
+                                    (record-committed-receipt (:idemp-key rec) (:entry rec))
+                                    (update :wal-record-count (fnil inc 0)))
+
+                                :release
+                                (-> (release-lease st (:lease-id rec))
+                                    (update :wal-record-count (fnil inc 0)))
+
+                                :escrow-settled
+                                (cond-> (update st :wal-record-count (fnil inc 0))
+                                  (contains? (:committed-receipts st) (:idemp-key rec))
+                                  (assoc-in [:committed-receipts (:idemp-key rec) :pinned-unclaimed-escrow?] false)))]
+                      (recur (inc idx) st' diags))))))))))))

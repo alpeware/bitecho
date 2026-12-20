@@ -35,6 +35,7 @@
             [bitecho.bip053-pr2-e2ee-peer-rpc-and-shells-test]
             [bitecho.bip056-wave1-plugin-rpc-test]
             [bitecho.bip056-wave2-sci-plugin-and-cli-test]
+            [bitecho.bip057-phase1a-service-gateway-test]
             [bitecho.bip057-pre-gate-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
