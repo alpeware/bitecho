@@ -174,7 +174,8 @@
 (deftest s-bip056-r2-static-ast-reader-and-metering-test
   (testing "Rejects Y-combinator, anonymous fn, direct & mutual recursion, forbidden ops, ReDoS regex, #= read-eval, untrusted tags"
     (let [bad-sources
-          [["anonymous-fn-y-comb" "(defn handle [ctx p] ((fn [f x] (f f x)) (fn [f x] (f f x)) 1))" :plugin-forbidden-symbol]
+          [["anonymous-fn-y-comb" "(defn handle [ctx p] ((fn [f x] (f f x)) (fn [f x] (f f x)) 1))" :plugin-invalid-call-head]
+           ["anonymous-fn-literal" "(defn handle [ctx p] (fn [x] x))" :plugin-forbidden-symbol]
            ["direct-recursion" "(defn f [x] (f x)) (defn handle [ctx p] {:ok? true :data {:v (f 1)}})" :plugin-recursion-forbidden]
            ["mutual-recursion" "(defn f [x] (g x)) (defn g [x] (f x)) (defn handle [ctx p] {:ok? true :data {:v (f 1)}})" :plugin-recursion-forbidden]
            ["apply-banned" "(defn handle [ctx p] {:ok? true :data {:v (apply + [1 2])}})" :plugin-forbidden-symbol]
@@ -583,3 +584,118 @@
       (is (false? (:ok? r-no-sub)))
       (is (true? (:ok? r-dac-ok)))
       (is (= :plugin-describe-disabled (:reason (first (filter #(= :diagnose (:effect %)) fx-desc-off))))))))
+
+;; =============================================================================
+;; Lumen Stage-2 r1 Adversarial Probe Regressions (M1, M2, M3, L1, L2, L3)
+;; =============================================================================
+
+(deftest lumen-r1-adversarial-regressions-test
+  (testing "M1: rejects :or destructuring defaults, value-position op aliasing, and computed call heads"
+    (let [probes
+          [["defn-or-default" "(defn handle [ctx {:keys [a] :or {a (js/eval \"1\")}}] a)" :plugin-invalid-binding-pattern]
+           ["let-or-default" "(defn handle [ctx p] (let [{:keys [a] :or {a (apply + [1 2])}} p] a))" :plugin-invalid-binding-pattern]
+           ["alias-mapv-val" "(defn handle [ctx p] (let [m mapv] (m inc [1 2])))" :plugin-forbidden-symbol]
+           ["computed-call-head" "(defn handle [ctx p] ((get p :f) ctx p))" :plugin-invalid-call-head]
+           ["local-call-head" "(defn handle [ctx p] (p 1 2))" :plugin-forbidden-symbol]]]
+      (doseq [[label src expected] probes]
+        (let [r (prpc/validate-plugin-source src)]
+          (is (false? (:ok? r)) (str label " must fail"))
+          (is (= expected (:error r)) (str label " got " (pr-str r)))))))
+
+  (testing "L3: parameter shadowing a defn name does not falsely trigger :plugin-recursion-forbidden"
+    (let [r (prpc/validate-plugin-source "(defn handle [handle p] {:ok? true :data {:v (+ handle 1)}})")]
+      (is (true? (:ok? r)) (pr-str r))))
+
+  (testing "M2 + M3 + L1: concurrent pending duplicate req-id, lifecycle in-flight drain, and :max-output-bytes enforcement"
+    (let [b (make-bundle {:requested-capabilities #{:cap/kv-scoped}})
+          op-pol {:granted-capabilities #{:cap/kv-scoped}
+                  :bounds {:max-output-bytes 256}
+                  :caller-policy {:required-subnet "bitecho.org/dev"}}
+          [s1 _] (prpc/transition-plugin-registry
+                  (prpc/init-plugin-registry)
+                  {:type :install-plugin
+                   :manifest-bytes (:manifest-bytes b)
+                   :expected-manifest-cid (:manifest-cid b)
+                   :source-bytes (:source-bytes b)
+                   :expected-authority pk-auth-a
+                   :actual-authority pk-auth-a
+                   :operator-policy op-pol
+                   :now-ms 1000})
+          [s2 _] (prpc/transition-plugin-registry s1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
+          [s3 _] (prpc/transition-plugin-registry
+                  s2 {:type :admit-invoke
+                      :sender pk-caller-1
+                      :member-subnets #{"bitecho.org/dev"}
+                      :op :plugin.echo-calc/set
+                      :req-id "dup-1"
+                      :payload {:n 1}
+                      :now-ms 1010})
+          ;; M2: same req-id in-flight with DIFFERENT payload -> :plugin-idempotency-payload-mismatch
+          [s4 fx-diff] (prpc/transition-plugin-registry
+                        s3 {:type :admit-invoke
+                            :sender pk-caller-1
+                            :member-subnets #{"bitecho.org/dev"}
+                            :op :plugin.echo-calc/set
+                            :req-id "dup-1"
+                            :payload {:n 999}
+                            :now-ms 1011})
+          ;; M2: same req-id in-flight with SAME payload -> :plugin-invoke-already-in-flight
+          [s5 fx-same] (prpc/transition-plugin-registry
+                        s4 {:type :admit-invoke
+                            :sender pk-caller-1
+                            :member-subnets #{"bitecho.org/dev"}
+                            :op :plugin.echo-calc/set
+                            :req-id "dup-1"
+                            :payload {:n 1}
+                            :now-ms 1012})
+          ;; L1: oversized output > 256 bytes rejected with :plugin-output-too-large & KV untouched
+          [s6 fx-big] (prpc/transition-plugin-registry
+                       s5 {:type :complete-invoke
+                           :service-id "echo-calc"
+                           :op :plugin.echo-calc/set
+                           :sender pk-caller-1
+                           :req-id "dup-1"
+                           :generation (:generation s5)
+                           :ok? true
+                           :data {:big (apply str (repeat 400 "x"))}
+                           :next-state {:should-not-commit true}
+                           :now-ms 1015})
+          ;; M3: admit new req, disable plugin (bumps gen), confirm in-flight is cleared & re-enable works!
+          [s7 _] (prpc/transition-plugin-registry
+                  s6 {:type :admit-invoke
+                      :sender pk-caller-1
+                      :member-subnets #{"bitecho.org/dev"}
+                      :op :plugin.echo-calc/eval
+                      :req-id "flight-2"
+                      :payload {:n 2}
+                      :now-ms 1020})
+          [s8 fx-dis] (prpc/transition-plugin-registry s7 {:type :disable-plugin :service-id "echo-calc" :now-ms 1021})
+          [s9 _] (prpc/transition-plugin-registry s8 {:type :enable-plugin :service-id "echo-calc" :now-ms 1022})
+          [_ fx-after] (prpc/transition-plugin-registry
+                        s9 {:type :admit-invoke
+                            :sender pk-caller-1
+                            :member-subnets #{"bitecho.org/dev"}
+                            :op :plugin.echo-calc/eval
+                            :req-id "flight-3"
+                            :payload {:n 3}
+                            :now-ms 1023})]
+      (is (= :plugin-idempotency-payload-mismatch (:reason (first (filter #(= :diagnose (:effect %)) fx-diff)))))
+      (is (= :plugin-invoke-already-in-flight (:reason (first (filter #(= :diagnose (:effect %)) fx-same)))))
+      (is (empty? (get-in s5 [:plugins "echo-calc" :queue])))
+      (is (= :plugin-output-too-large (:reason (first (filter #(= :diagnose (:effect %)) fx-big)))))
+      (is (nil? (get-in s6 [:plugins "echo-calc" :kv-state])))
+      (is (nil? (get-in s8 [:plugins "echo-calc" :in-flight])))
+      (is (some #(= :plugin-cancelled-by-lifecycle (:reason %)) fx-dis))
+      (is (= :execute-plugin-invoke (:effect (first fx-after))))))
+
+  (testing "L2: scope-artifact-ro-request rejects .. traversal and empty/omitted :allowed-prefixes"
+    (let [r-trav (prpc/scope-artifact-ro-request
+                  {:allowed-subnets #{"bitecho.org/dev"} :allowed-prefixes ["plans/"]}
+                  #{"bitecho.org/dev"}
+                  {:subnet "bitecho.org/dev" :path "plans/../secrets/k.edn"})
+          r-empty (prpc/scope-artifact-ro-request
+                   {:allowed-subnets #{"bitecho.org/dev"} :allowed-prefixes []}
+                   #{"bitecho.org/dev"}
+                   {:subnet "bitecho.org/dev" :path "plans/x.edn"})]
+      (is (= :plugin-artifact-ro-invalid-path (:error r-trav)))
+      (is (= :plugin-artifact-ro-prefix-denied (:error r-empty))))))

@@ -182,33 +182,62 @@
                     {:message (peer-rpc/sanitize-error-detail
                                #?(:clj (.getMessage e) :cljs (.-message e)))}))))))
 
-(defn- collect-binding-syms
-  "Extracts local binding symbols from a `defn` param vector or `let` binding target."
+(defn- validate-binding-pattern
+  "Validates a `defn` parameter or `let` LHS destructuring pattern (`Lumen M1`).
+   Permits plain symbols, vectors of valid patterns, or maps containing ONLY
+   `:keys` (vector of plain symbols) and optional `:as` (plain symbol).
+   Explicitly forbids `:or` default expressions and arbitrary map keys."
   [pat]
   (cond
-    (symbol? pat) (if (= '& pat) #{} #{pat})
-    (vector? pat) (reduce into #{} (map collect-binding-syms pat))
+    (and (symbol? pat) (nil? (namespace pat)) (not= '& pat))
+    {:ok? true :syms #{pat}}
+
+    (vector? pat)
+    (reduce
+     (fn [acc elem]
+       (if-not (:ok? acc)
+         (reduced acc)
+         (let [r (validate-binding-pattern elem)]
+           (if-not (:ok? r)
+             (reduced r)
+             {:ok? true :syms (into (:syms acc) (:syms r))}))))
+     {:ok? true :syms #{}}
+     pat)
+
     (map? pat)
     (reduce-kv
      (fn [acc k v]
-       (cond
-         (= :keys k) (into acc (filter symbol? v))
-         (= :as k) (if (symbol? v) (conj acc v) acc)
-         (symbol? k) (conj acc k)
-         :else acc))
-     #{}
+       (if-not (:ok? acc)
+         (reduced acc)
+         (cond
+           (and (= :keys k) (vector? v) (every? #(and (symbol? %) (nil? (namespace %))) v))
+           {:ok? true :syms (into (:syms acc) v)}
+
+           (and (= :as k) (symbol? v) (nil? (namespace v)))
+           {:ok? true :syms (conj (:syms acc) v)}
+
+           :else
+           (reduced (fail-diag :plugin-invalid-binding-pattern
+                               {:key (pr-str k) :detail "only-plain-keys-and-as-allowed"})))))
+     {:ok? true :syms #{}}
      pat)
-    :else #{}))
+
+    :else
+    (fail-diag :plugin-invalid-binding-pattern {:pattern (pr-str pat)})))
 
 (defn- validate-ast-form
-  "Walks a form validating AST node budget, explicit symbol allowlist, `Axiom L1`
-   `mapv`/`filterv`/`reduce` fn-arg restriction, and collecting calls to top-level `defn`s."
+  "Walks a form validating AST node budget, explicit symbol allowlist, `Lumen M1`
+   strict call-head & binding-pattern hygiene, `Axiom L1` `mapv`/`filterv`/`reduce`
+   fn-arg restriction, and collecting calls to top-level `defn`s."
   [form locals defn-names node-count]
   (let [c1 (inc node-count)]
     (cond
       (> c1 max-ast-nodes)
       (fail-diag :plugin-ast-limit {:max-ast-nodes max-ast-nodes})
 
+      ;; Value-position symbol: ONLY local variables are valid in value position!
+      ;; `special-forms`, `higher-order-collection-ops`, `defn-names`, and core fns
+      ;; cannot be aliased or passed around as first-class values (`Lumen M1`, `L3`).
       (symbol? form)
       (let [ns-part (namespace form)]
         (cond
@@ -216,10 +245,8 @@
               (and ns-part (str/starts-with? ns-part "java")))
           (fail-diag :plugin-forbidden-symbol {:symbol (str form)})
 
-          (or (contains? locals form)
-              (contains? defn-names form)
-              (contains? allowed-core-symbols form))
-          {:ok? true :nodes c1 :calls (if (contains? defn-names form) #{form} #{})}
+          (contains? locals form)
+          {:ok? true :nodes c1 :calls #{}}
 
           :else
           (fail-diag :plugin-forbidden-symbol {:symbol (str form)})))
@@ -240,13 +267,16 @@
                        (fn [acc [lhs rhs]]
                          (if-not (:ok? acc)
                            (reduced acc)
-                           (let [r (validate-ast-form rhs (:locals acc) defn-names (:nodes acc))]
-                             (if-not (:ok? r)
-                               (reduced r)
-                               {:ok? true
-                                :nodes (:nodes r)
-                                :locals (into (:locals acc) (collect-binding-syms lhs))
-                                :calls (into (:calls acc) (:calls r))}))))
+                           (let [pat-res (validate-binding-pattern lhs)]
+                             (if-not (:ok? pat-res)
+                               (reduced pat-res)
+                               (let [r (validate-ast-form rhs (:locals acc) defn-names (:nodes acc))]
+                                 (if-not (:ok? r)
+                                   (reduced r)
+                                   {:ok? true
+                                    :nodes (:nodes r)
+                                    :locals (into (:locals acc) (:syms pat-res))
+                                    :calls (into (:calls acc) (:calls r))}))))))
                        {:ok? true :nodes c1 :locals locals :calls #{}}
                        (partition 2 bindings))]
                   (if-not (:ok? b-res)
@@ -290,22 +320,41 @@
                    {:ok? true :nodes (inc c1) :calls init-calls}
                    rest-args))))
 
+            ;; Call head MUST be a keyword lookup (`(:k m)`) OR a non-local symbol
+            ;; in `defn-names` or `allowed-core-symbols` (excluding `defn`).
+            ;; Computed heads like `((get p :f) ...)` or local fn aliases fail closed (`Lumen M1`).
             :else
-            (let [h-res (validate-ast-form head locals defn-names c1)]
-              (if-not (:ok? h-res)
-                h-res
-                (reduce
-                 (fn [acc elem]
-                   (if-not (:ok? acc)
-                     (reduced acc)
-                     (let [r (validate-ast-form elem locals defn-names (:nodes acc))]
-                       (if-not (:ok? r)
-                         (reduced r)
-                         {:ok? true
-                          :nodes (:nodes r)
-                          :calls (into (:calls acc) (:calls r))}))))
-                 h-res
-                 tail))))))
+            (let [head-ns (when (symbol? head) (namespace head))
+                  js-java-head? (boolean (and head-ns (or (str/starts-with? head-ns "js")
+                                                          (str/starts-with? head-ns "java"))))
+                  valid-sym-head? (and (symbol? head)
+                                       (not js-java-head?)
+                                       (not= 'defn head)
+                                       (not (contains? locals head))
+                                       (or (contains? defn-names head)
+                                           (contains? allowed-core-symbols head)))
+                  valid-kw-head? (keyword? head)]
+              (cond
+                (and (symbol? head) (not valid-sym-head?))
+                (fail-diag :plugin-forbidden-symbol {:symbol (str head)})
+
+                (not (or valid-sym-head? valid-kw-head?))
+                (fail-diag :plugin-invalid-call-head {:head (pr-str head)})
+
+                :else
+                (let [init-calls (if (and valid-sym-head? (contains? defn-names head)) #{head} #{})]
+                  (reduce
+                   (fn [acc elem]
+                     (if-not (:ok? acc)
+                       (reduced acc)
+                       (let [r (validate-ast-form elem locals defn-names (:nodes acc))]
+                         (if-not (:ok? r)
+                           (reduced r)
+                           {:ok? true
+                            :nodes (:nodes r)
+                            :calls (into (:calls acc) (:calls r))}))))
+                   {:ok? true :nodes (inc c1) :calls init-calls}
+                   tail)))))))
 
       (map? form)
       (reduce-kv
@@ -433,25 +482,28 @@
                       (fn [acc {:keys [name params body]}]
                         (if-not (:ok? acc)
                           (reduced acc)
-                          (let [locals (collect-binding-syms params)
-                                body-res
-                                (reduce
-                                 (fn [bacc expr]
-                                   (if-not (:ok? bacc)
-                                     (reduced bacc)
-                                     (let [r (validate-ast-form expr locals defn-names (:nodes bacc))]
-                                       (if-not (:ok? r)
-                                         (reduced r)
-                                         {:ok? true
-                                          :nodes (:nodes r)
-                                          :calls (into (:calls bacc) (:calls r))}))))
-                                 {:ok? true :nodes (:nodes acc) :calls #{}}
-                                 body)]
-                            (if-not (:ok? body-res)
-                              (reduced body-res)
-                              {:ok? true
-                               :nodes (:nodes body-res)
-                               :graph (assoc (:graph acc) name (:calls body-res))}))))
+                          (let [pat-res (validate-binding-pattern params)]
+                            (if-not (:ok? pat-res)
+                              (reduced pat-res)
+                              (let [locals (:syms pat-res)
+                                    body-res
+                                    (reduce
+                                     (fn [bacc expr]
+                                       (if-not (:ok? bacc)
+                                         (reduced bacc)
+                                         (let [r (validate-ast-form expr locals defn-names (:nodes bacc))]
+                                           (if-not (:ok? r)
+                                             (reduced r)
+                                             {:ok? true
+                                              :nodes (:nodes r)
+                                              :calls (into (:calls bacc) (:calls r))}))))
+                                     {:ok? true :nodes (:nodes acc) :calls #{}}
+                                     body)]
+                                (if-not (:ok? body-res)
+                                  (reduced body-res)
+                                  {:ok? true
+                                   :nodes (:nodes body-res)
+                                   :graph (assoc (:graph acc) name (:calls body-res))}))))))
                       {:ok? true :nodes 0 :graph {}}
                       (:defns parsed-defns))]
                  (if-not (:ok? ast-res)
@@ -659,7 +711,7 @@
    - Dual-CID verification (`SHA-256(manifest-bytes) == expected-manifest-cid` AND
      `SHA-256(source-bytes) == (:source-cid manifest)`).
    - Pinned authority check (`expected-authority == actual-authority`).
-   - Reserved service-id guard, explicit `:plugin/<service-id>/<op>` + `:readonly?` check.
+   - Reserved service-id guard, explicit `:plugin.<service-id>/<op>` + `:readonly?` check.
    - Closed 4-cap enum (rejects `:cap/subprocess-allowlisted`, `:cap/devops-admin`, etc.).
    - Fail-closed billing guard (`:price-ech > 0` -> `:plugin-billing-not-wired`).
    - Static safe-reader + acyclic AST validation of `source-bytes`."
@@ -812,11 +864,21 @@
       :else
       {:ok? true :sender pk :via (if dac-ok? :dac :policy)})))
 
+(defn- safe-artifact-ro-path?
+  "Rejects leading `/`, `..` segments, backslashes, or control characters (`Lumen L2`)."
+  [p]
+  (and (string? p)
+       (not (str/blank? p))
+       (not (str/starts-with? p "/"))
+       (nil? (re-find #"[\u0000-\u001f\\]" p))
+       (not-any? #(= ".." %) (str/split p #"/"))))
+
 (defn scope-artifact-ro-request
-  "Validates a `:cap/artifact-ro` fetch request (`Axiom M3` + `Prism M2`):
+  "Validates a `:cap/artifact-ro` fetch request (`Axiom M3`, `Prism M2`, `Lumen L2`):
    - Enforces CID XOR path (never both).
    - Enforces subnet authorized for BOTH operator and caller.
-   - Enforces operator path prefix allowlist when `:path` is used.
+   - Rejects `..` traversal / leading `/` / control chars and requires non-empty
+     operator `:allowed-prefixes` when `:path` is used (fail-closed).
    - Clamps `:max-bytes <= 192 KiB` and `:timeout-ms <= 2,000 ms`."
   [operator-artifact-policy caller-authorized-subnets {:keys [cid path subnet max-bytes timeout-ms]}]
   (let [op-subs (set (or (:allowed-subnets operator-artifact-policy) #{}))
@@ -832,7 +894,10 @@
       (not (contains? eff-subs subnet))
       (fail-diag :plugin-artifact-ro-subnet-denied {:subnet subnet})
 
-      (and has-path? (seq prefixes) (not (some #(str/starts-with? path %) prefixes)))
+      (and has-path? (not (safe-artifact-ro-path? path)))
+      (fail-diag :plugin-artifact-ro-invalid-path {:path path})
+
+      (and has-path? (or (empty? prefixes) (not (some #(str/starts-with? path %) prefixes))))
       (fail-diag :plugin-artifact-ro-prefix-denied {:path path})
 
       :else
@@ -933,6 +998,44 @@
    :duration-ms (long (or duration-ms 0))
    :ts-ms (long (or now-ms 0))})
 
+(defn- cancel-pending-for-service
+  "Drains `:in-flight` and `:queue` on generation-bumping lifecycle transitions (`Lumen M3`)
+   so an orphaned `:in-flight` slot can never permanently wedge a service."
+  [st svc p]
+  (let [pending (cond-> []
+                  (:in-flight p) (conj (:in-flight p))
+                  (seq (:queue p)) (into (:queue p)))
+        cancel-fx (mapv (fn [rec]
+                          {:effect :send-peer-rpc-res
+                           :service-id svc
+                           :op (:op rec)
+                           :sender (:sender rec)
+                           :req-id (:req-id rec)
+                           :response {:ok? false :error :plugin-cancelled-by-lifecycle}})
+                        pending)
+        st1 (if (seq pending)
+              (reduce (fn [acc _] (inc-diag acc :plugin-cancelled-by-lifecycle)) st pending)
+              st)
+        diag-fx (mapv (fn [rec]
+                        {:effect :diagnose
+                         :type :diagnose
+                         :reason :plugin-cancelled-by-lifecycle
+                         :service-id svc
+                         :req-id (:req-id rec)})
+                      pending)]
+    [st1 (into cancel-fx diag-fx)]))
+
+(defn- find-pending-invoke
+  "Returns matching pending request in `:in-flight` or `:queue` for `[pk op req-id]` (`Lumen M2`)."
+  [p pk op req-id]
+  (let [match? (fn [r]
+                 (and (map? r)
+                      (= pk (:sender r))
+                      (= op (:op r))
+                      (= req-id (:req-id r))))]
+    (or (when (match? (:in-flight p)) (:in-flight p))
+        (some #(when (match? %) %) (:queue p)))))
+
 (defn transition-plugin-registry
   "Pure single-authority reducer `(transition-plugin-registry state event) -> [new-state effects]`.
    Enforces stale-generation rejection, dual-CID/authority pinning, anti-downgrade + `.lkg`
@@ -985,7 +1088,9 @@
                       entry (if existing
                               (-> existing
                                   (assoc :lkg (:active existing)
-                                         :active bundle))
+                                         :active bundle
+                                         :in-flight nil
+                                         :queue []))
                               {:service-id svc
                                :enabled? false
                                :active bundle
@@ -996,29 +1101,43 @@
                                :queue []
                                :applied-req-ids {}
                                :applied-order []})
-                      st' (-> st
+                      [st-c cancel-fx] (if existing
+                                         (cancel-pending-for-service st svc existing)
+                                         [st []])
+                      st' (-> st-c
                               (assoc-in [:plugins svc] entry)
                               (update :generation inc))]
-                  [st' [{:effect :persist-plugin-pins
-                         :pins (build-durable-pins (:plugins st'))}]])))))
+                  [st' (into [{:effect :persist-plugin-pins
+                               :pins (build-durable-pins (:plugins st'))}]
+                             cancel-fx)])))))
 
         :enable-plugin
-        (let [svc (:service-id event)]
-          (if-not (get-in st [:plugins svc])
+        (let [svc (:service-id event)
+              p (get-in st [:plugins svc])]
+          (if-not p
             (fail :plugin-not-found {:service-id svc})
-            (let [st' (-> st
+            (let [[st-c cancel-fx] (cancel-pending-for-service st svc p)
+                  st' (-> st-c
                           (assoc-in [:plugins svc :enabled?] true)
+                          (assoc-in [:plugins svc :in-flight] nil)
+                          (assoc-in [:plugins svc :queue] [])
                           (update :generation inc))]
-              [st' [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]])))
+              [st' (into [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]
+                         cancel-fx)])))
 
         :disable-plugin
-        (let [svc (:service-id event)]
-          (if-not (get-in st [:plugins svc])
+        (let [svc (:service-id event)
+              p (get-in st [:plugins svc])]
+          (if-not p
             (fail :plugin-not-found {:service-id svc})
-            (let [st' (-> st
+            (let [[st-c cancel-fx] (cancel-pending-for-service st svc p)
+                  st' (-> st-c
                           (assoc-in [:plugins svc :enabled?] false)
+                          (assoc-in [:plugins svc :in-flight] nil)
+                          (assoc-in [:plugins svc :queue] [])
                           (update :generation inc))]
-              [st' [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]])))
+              [st' (into [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]
+                         cancel-fx)])))
 
         :rollback-plugin
         (let [svc (:service-id event)
@@ -1027,20 +1146,27 @@
             (nil? p) (fail :plugin-not-found {:service-id svc})
             (nil? (:lkg p)) (fail :plugin-no-lkg-available {:service-id svc})
             :else
-            (let [st' (-> st
+            (let [[st-c cancel-fx] (cancel-pending-for-service st svc p)
+                  st' (-> st-c
                           (assoc-in [:plugins svc :active] (:lkg p))
                           (assoc-in [:plugins svc :lkg] nil)
+                          (assoc-in [:plugins svc :in-flight] nil)
+                          (assoc-in [:plugins svc :queue] [])
                           (update :generation inc))]
-              [st' [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]])))
+              [st' (into [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]
+                         cancel-fx)])))
 
         :remove-plugin
-        (let [svc (:service-id event)]
-          (if-not (get-in st [:plugins svc])
+        (let [svc (:service-id event)
+              p (get-in st [:plugins svc])]
+          (if-not p
             (fail :plugin-not-found {:service-id svc})
-            (let [st' (-> st
+            (let [[st-c cancel-fx] (cancel-pending-for-service st svc p)
+                  st' (-> st-c
                           (update :plugins dissoc svc)
                           (update :generation inc))]
-              [st' [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]])))
+              [st' (into [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]
+                         cancel-fx)])))
 
         :describe-plugins
         (let [pk (norm-pk (:sender event))]
@@ -1113,7 +1239,8 @@
               (if-not (:ok? auth)
                 (fail (:error auth) (:detail auth))
                 (let [idem-key [pk svc op req-id]
-                      cached (get-in p [:applied-req-ids idem-key])]
+                      cached (get-in p [:applied-req-ids idem-key])
+                      pending-dup (when-not cached (find-pending-invoke p pk op req-id))]
                   (cond
                     (and cached (= payload-sha (:payload-sha256 cached)))
                     [st [{:effect :return-cached-plugin-response
@@ -1125,6 +1252,14 @@
 
                     cached
                     (fail :plugin-idempotency-payload-mismatch
+                          {:service-id svc :op op :sender pk :req-id req-id})
+
+                    (and pending-dup (not= payload-sha (:payload-sha256 pending-dup)))
+                    (fail :plugin-idempotency-payload-mismatch
+                          {:service-id svc :op op :sender pk :req-id req-id :pending? true})
+
+                    pending-dup
+                    (fail :plugin-invoke-already-in-flight
                           {:service-id svc :op op :sender pk :req-id req-id})
 
                     (nil? (:in-flight p))
@@ -1180,18 +1315,23 @@
             (let [op (:op inflight)
                   kv-granted? (contains? (get-in p [:active :effective-capabilities]) :cap/kv-scoped)
                   max-st-bytes (get-in p [:active :effective-bounds :max-state-bytes] default-state-bytes)
+                  max-out-bytes (get-in p [:active :effective-bounds :max-output-bytes] default-output-bytes)
                   next-st (:next-state event)
+                  redacted-data (when (true? (:ok? event))
+                                  (peer-rpc/sanitize-repl-snapshot (or (:data event) {})))
+                  output-too-big? (and (true? (:ok? event))
+                                       (> (utf8-byte-len (pr-str redacted-data)) max-out-bytes))
                   next-st-too-big? (and (true? (:ok? event))
+                                        (not output-too-big?)
                                         kv-granted?
                                         (some? next-st)
                                         (> (utf8-byte-len (pr-str next-st)) max-st-bytes))
-                  eff-ok? (and (true? (:ok? event)) (not next-st-too-big?))
+                  eff-ok? (and (true? (:ok? event)) (not output-too-big?) (not next-st-too-big?))
                   eff-err (cond
+                            output-too-big? :plugin-output-too-large
                             next-st-too-big? :plugin-state-too-large
                             (not eff-ok?) (or (:error event) :plugin-exec-failed)
                             :else nil)
-                  redacted-data (when eff-ok?
-                                  (peer-rpc/sanitize-repl-snapshot (or (:data event) {})))
                   resp (if eff-ok?
                          {:ok? true :data redacted-data}
                          {:ok? false :error eff-err})
@@ -1232,6 +1372,7 @@
                        (and eff-ok? kv-granted? (contains? event :next-state))
                        (assoc :kv-state next-st))
                   st' (cond-> (assoc-in st [:plugins svc] p')
+                        output-too-big? (inc-diag :plugin-output-too-large)
                         next-st-too-big? (inc-diag :plugin-state-too-large))
                   fx (cond-> [{:effect :send-peer-rpc-res
                                :service-id svc
@@ -1254,6 +1395,8 @@
                                 :alloc-bytes (:alloc-bytes event)
                                 :duration-ms (:duration-ms event)
                                 :now-ms (:now-ms event)})]
+                       output-too-big?
+                       (conj {:effect :diagnose :type :diagnose :reason :plugin-output-too-large :service-id svc})
                        next-st-too-big?
                        (conj {:effect :diagnose :type :diagnose :reason :plugin-state-too-large :service-id svc})
                        (seq next-exec-fx)
