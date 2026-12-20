@@ -296,7 +296,7 @@
    "--wait-open-ms" "--block" "--until-event" "--help" "--mcp" "--mcp-port" "--mcp-host"
    "--invariant-diff-edn" "--jurisdiction-map" "--human-anchor-sunset" "--bip-cid"
    "--path" "--cid" "--file" "--out" "--local-only" "--hex" "--seq" "--authority" "--prefix" "--endpoint" "--candidates"
-   "--media-type" "--enable-mealy-rpc" "--mealy-workspace-roots" "--mealy-allow-unsandboxed" "--mealy-dev-members" "--req-id"
+   "--media-type" "--enable-peer-devops-admin" "--enable-mealy-rpc" "--mealy-workspace-roots" "--mealy-allow-unsandboxed" "--mealy-dev-members" "--req-id"
    "--nickname" "--name" "--domain"
    "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms" "--auto-update-force-http" "--trusted-deploy-authorities"
    "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"

@@ -37,6 +37,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.data.json :as json]
@@ -58,6 +59,81 @@
            [java.nio.file.attribute PosixFilePermission PosixFilePermissions]
            [java.time Duration]
            [java.util.concurrent Executors LinkedBlockingQueue ThreadFactory TimeUnit]))
+
+(defn execute-structured-devops-plan!
+  "BIP-053 M1 structured host-ops executor for JVM light-node shell.
+   Strictly gated behind `:enable-peer-devops-admin? true` (default OFF).
+   Re-validates via `peer-rpc/build-structured-devops-plan`, spawns directly via
+   `ProcessBuilder` (zero shell), bounded timeout & max-bytes, and redacts secrets."
+  [opts op payload req-id idem-key]
+  (let [plan (peer-rpc/build-structured-devops-plan
+              op
+              payload
+              {:enable-peer-devops-admin? (true? (:enable-peer-devops-admin? opts))
+               :req-id req-id
+               :idempotency-key idem-key})]
+    (if-not (:ok? plan)
+      plan
+      (try
+        (let [^java.util.List cmd-list (into [(:bin plan)] (:argv plan))
+              pb (doto (ProcessBuilder. cmd-list)
+                   (.redirectErrorStream true))
+              proc (.start pb)
+              max-bytes (long (or (:max-bytes plan) 65536))
+              timeout-ms (long (or (:timeout-ms plan) 10000))
+              finished? (.waitFor proc timeout-ms TimeUnit/MILLISECONDS)]
+          (if-not finished?
+            (do
+              (.destroyForcibly proc)
+              {:ok? false
+               :op (:op plan)
+               :error :devops-admin-exec-timeout})
+            (let [raw-bytes (with-open [is (.getInputStream proc)]
+                              (.readNBytes is (int (min max-bytes 65536))))
+                  out (String. ^bytes raw-bytes StandardCharsets/UTF_8)
+                  exit-code (.exitValue proc)]
+              (if (zero? exit-code)
+                {:ok? true
+                 :op (:op plan)
+                 :idempotency-key (:idempotency-key plan)
+                 :output (peer-rpc/redact-string-secrets out)}
+                {:ok? false
+                 :op (:op plan)
+                 :error :devops-admin-exec-failed
+                 :exit-code exit-code
+                 :detail (peer-rpc/sanitize-error-detail (peer-rpc/redact-string-secrets out))}))))
+        (catch Exception e
+          {:ok? false
+           :op (:op plan)
+           :error :devops-admin-exec-failed
+           :detail (peer-rpc/sanitize-error-detail
+                    (peer-rpc/redact-string-secrets (or (.getMessage e) (str e))))})))))
+
+(defn- handle-devops-rpc-exec-request!
+  [opts send-reply-fn! req-evt]
+  (when (true? (:enable-peer-devops-admin? opts))
+    (let [op-str (str (or (get req-evt "op") ""))
+          op-kw (peer-rpc/normalize-op op-str)
+          sid-wire (get req-evt "session_id")
+          req-id (get req-evt "req_id")
+          idem-key (get req-evt "idempotency_key")
+          raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
+          res (execute-structured-devops-plan! opts op-kw raw-payload req-id idem-key)]
+      (send-reply-fn!
+       (cond-> {"cmd" "rpc-respond"
+                "session_id" sid-wire
+                "req_id" req-id
+                "op" op-str
+                "ok" (boolean (:ok? res))
+                "now_ms" (System/currentTimeMillis)}
+         idem-key (assoc "idempotency_key" idem-key)
+         (:ok? res) (assoc "result" (peer-rpc/redact-devops-response
+                                     {:op op-kw
+                                      :idempotency-key (:idempotency-key res)
+                                      :output (:output res)}))
+         (not (:ok? res)) (assoc "error" (if (keyword? (:error res))
+                                           (name (:error res))
+                                           (str (or (:error res) "devops-admin-exec-failed")))))))))
 
 (declare dial-p2p-peer! send-routed-envelopes! fetch-keybox-bundle-jvm! save-light-state-async!)
 
@@ -4791,6 +4867,8 @@
                         (not= (:state floor-rec) initial-state))
                 (try (save-light-state! state-file initial-state) (catch Exception _ nil)))
             state-atom (atom initial-state)
+            _ (when (true? (:enable-peer-devops-admin? opts))
+                (swap! state-atom light-core/enable-peer-devops-admin-policy))
             _ (when (and (:pending-corrupt-auto-restore? @state-atom) (not= (:connect? opts) false))
                 (maybe-auto-restore-corrupt-state!
                  state-atom identity state-file
@@ -4799,7 +4877,29 @@
             conn-atom (atom (init-conn-state))
             _ (alter-meta! state-atom assoc :conn-atom conn-atom)
             _ (load-transport-floor! conn-atom state-dir nil)
-            event-out (fn [ev] (emit-json-line! out-writer ev events-out))
+            devops-reply-fn! (fn [cmd-map]
+                               (let [skey (or (:privkey-bytes identity) (:key-provider identity))
+                                     res-atom (atom nil)]
+                                 (swap! state-atom
+                                        (fn [st]
+                                          (let [r (light-core/handle-command st cmd-map skey)]
+                                            (reset! res-atom r)
+                                            (:state r))))
+                                 (when-let [r @res-atom]
+                                   (let [envs (:net-envelopes r)
+                                         conn @conn-atom]
+                                     (when (seq envs)
+                                       (send-routed-envelopes! envs (:send-fn conn) nil nil state-atom skey))
+                                     (when state-file
+                                       (try (save-light-state-async! state-file @state-atom)
+                                            (catch Exception _ nil)))))))
+            event-out (fn [ev]
+                        (emit-json-line! out-writer ev events-out)
+                        (when (and (true? (:enable-peer-devops-admin? opts))
+                                   (map? ev)
+                                   (= "peer-rpc-exec-request" (get ev "event"))
+                                   (str/starts-with? (str (get ev "op")) "devops/"))
+                          (handle-devops-rpc-exec-request! opts devops-reply-fn! ev)))
             serve-cmd-lock (Object.)
             conn-opts-atom (atom nil)
             reconnect-fn (fn []

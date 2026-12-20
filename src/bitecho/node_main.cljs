@@ -40,6 +40,7 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.mealy-rpc :as mealy-rpc]
+            [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
@@ -6959,6 +6960,69 @@
       (catch :default _
         (try (.kill js/process pid "SIGKILL") (catch :default _ nil))))))
 
+(defn execute-structured-devops-plan!
+  "BIP-053 M1 structured host-ops executor for Node light-node shell.
+   Strictly gated behind `:enable-peer-devops-admin? true` (default OFF).
+   Re-validates via `peer-rpc/build-structured-devops-plan`, spawns with `shell: false`,
+   bounded timeout & maxBuffer, and scrubs secrets via `peer-rpc/redact-string-secrets`."
+  [opts op payload req-id idem-key]
+  (let [plan (peer-rpc/build-structured-devops-plan
+              op
+              payload
+              {:enable-peer-devops-admin? (true? (:enable-peer-devops-admin? opts))
+               :req-id req-id
+               :idempotency-key idem-key})]
+    (if-not (:ok? plan)
+      plan
+      (try
+        (let [out (.execFileSync node-child-process
+                                 (:bin plan)
+                                 (clj->js (:argv plan))
+                                 #js {"encoding" "utf8"
+                                      "timeout" (:timeout-ms plan)
+                                      "maxBuffer" (:max-bytes plan)
+                                      "shell" false})]
+          {:ok? true
+           :op (:op plan)
+           :idempotency-key (:idempotency-key plan)
+           :output (peer-rpc/redact-string-secrets (str out))})
+        (catch :default e
+          {:ok? false
+           :op (:op plan)
+           :error :devops-admin-exec-failed
+           :detail (peer-rpc/sanitize-error-detail
+                    (peer-rpc/redact-string-secrets (or (.-message e) (str e))))})))))
+
+(defn- handle-devops-rpc-exec-request!
+  "Opt-in Node shell executor for `:devops/*` `peer-rpc-exec-request` events (BIP-053 M1).
+   ONLY runs when `(:enable-peer-devops-admin? opts)` is explicitly `true` (default OFF).
+   Executes the allowlisted non-shell plan and replies via `send-reply-fn!` (which atomically
+   records the redacted response into `:peer-rpc-state`'s bounded idempotency cache)."
+  [opts send-reply-fn! req-evt]
+  (when (true? (:enable-peer-devops-admin? opts))
+    (let [op-str (str (or (get req-evt "op") ""))
+          op-kw (peer-rpc/normalize-op op-str)
+          sid-wire (get req-evt "session_id")
+          req-id (get req-evt "req_id")
+          idem-key (get req-evt "idempotency_key")
+          raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
+          res (execute-structured-devops-plan! opts op-kw raw-payload req-id idem-key)]
+      (send-reply-fn!
+       (cond-> {"cmd" "rpc-respond"
+                "session_id" sid-wire
+                "req_id" req-id
+                "op" op-str
+                "ok" (boolean (:ok? res))
+                "now_ms" (.now js/Date)}
+         idem-key (assoc "idempotency_key" idem-key)
+         (:ok? res) (assoc "result" (peer-rpc/redact-devops-response
+                                     {:op op-kw
+                                      :idempotency-key (:idempotency-key res)
+                                      :output (:output res)}))
+         (not (:ok? res)) (assoc "error" (if (keyword? (:error res))
+                                           (name (:error res))
+                                           (str (or (:error res) "devops-admin-exec-failed")))))))))
+
 (defn- handle-mealy-rpc-exec-request!
   "Opt-in Node shell executor for `:mealy/*` `peer-rpc-exec-request` events (BIP-054 PR 2).
    Uses single-authority `runtime-atom` (`[:mealy-rpc]`), shell-minted CSPRNG session IDs,
@@ -7275,6 +7339,8 @@
                        state-atom (cursor runtime-atom [:core])
                        _ (when (:enable-mealy-rpc? opts)
                            (swap! state-atom light-core/seed-mealy-rpc-policy (:mealy-dev-members opts)))
+                       _ (when (true? (:enable-peer-devops-admin? opts))
+                           (swap! state-atom light-core/enable-peer-devops-admin-policy))
                        _ (load-transport-floor! (cursor runtime-atom [:conn]) state-dir nil)
                        _ (ln-shared/maybe-auto-restore-corrupt-state!
                           state-atom bootstrap opts
@@ -7314,7 +7380,12 @@
                                               (map? ev)
                                               (= "peer-rpc-exec-request" (get ev "event"))
                                               (str/starts-with? (str (get ev "op")) "mealy/"))
-                                     (handle-mealy-rpc-exec-request! runtime-atom identity mealy-reply-fn! ev)))
+                                     (handle-mealy-rpc-exec-request! runtime-atom identity mealy-reply-fn! ev))
+                                   (when (and (true? (:enable-peer-devops-admin? opts))
+                                              (map? ev)
+                                              (= "peer-rpc-exec-request" (get ev "event"))
+                                              (str/starts-with? (str (get ev "op")) "devops/"))
+                                     (handle-devops-rpc-exec-request! opts mealy-reply-fn! ev)))
                        conn-opts-atom (cursor runtime-atom [:control :conn-opts])
                        reconnect-fn (fn [cb]
                                       (ln-shared/run-serve-reconnect!

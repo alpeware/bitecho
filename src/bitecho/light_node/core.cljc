@@ -12567,24 +12567,54 @@
        :response {"ok" false "error" "invalid-rpc-respond-args"}
        :net-envelopes []
        :stdout-events []}
-      (let [frame (cond-> {:bitecho/type :peer-rpc-res
+      (let [is-devops? (peer-rpc/devops-op? op)
+            sanitized-res (when ok?
+                            (if is-devops?
+                              (peer-rpc/redact-devops-response raw-res)
+                              (peer-rpc/sanitize-repl-snapshot raw-res)))
+            frame (cond-> {:bitecho/type :peer-rpc-res
                            :req-id req-id
                            :ok? ok?
                            :ts-ms now-ms}
                     op (assoc :op op)
-                    ok? (assoc :result (peer-rpc/sanitize-repl-snapshot raw-res))
+                    ok? (assoc :result sanitized-res)
                     (not ok?) (assoc :error (if (keyword? err-val) err-val (keyword (str (or err-val "rpc-error")))))
                     (some? (or (get cmd-map "truncated") (:truncated? cmd-map)))
                     (assoc :truncated? (boolean (or (get cmd-map "truncated") (:truncated? cmd-map))))
                     (integer? (or (get cmd-map "duration_ms") (:duration-ms cmd-map)))
                     (assoc :duration-ms (long (or (get cmd-map "duration_ms") (:duration-ms cmd-map)))))
-            wire-str (peer-rpc/encode-peer-rpc-frame frame)]
+            wire-str (peer-rpc/encode-peer-rpc-frame frame)
+            peer-pk (peer-rpc/normalize-pubkey (get-in state [:sessions session-id :peer]))
+            skip-record? (true? (:skip-devops-record? cmd-map))
+            state1 (if (and is-devops? (not skip-record?) peer-pk)
+                     (let [inflight-k [peer-pk op req-id]
+                           idem-key (or (get cmd-map "idempotency_key")
+                                        (:idempotency-key cmd-map)
+                                        (get-in state [:peer-rpc-devops-inflight inflight-k])
+                                        req-id)
+                           rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
+                           cached-payload (cond-> {:ok? ok? :op op}
+                                            ok? (assoc :result sanitized-res)
+                                            (not ok?) (assoc :error (:error frame)))
+                           [rpc-st' _] (peer-rpc/reduce-peer-rpc-server
+                                        rpc-st
+                                        {:type :record-devops-response
+                                         :sender peer-pk
+                                         :op op
+                                         :req-id req-id
+                                         :idempotency-key idem-key
+                                         :response cached-payload
+                                         :now-ms now-ms})]
+                       (-> state
+                           (assoc :peer-rpc-state rpc-st')
+                           (update :peer-rpc-devops-inflight dissoc inflight-k)))
+                     state)]
         (if-not wire-str
-          {:state state
+          {:state state1
            :response {"ok" false "error" "peer-rpc-response-too-large"}
            :net-envelopes []
            :stdout-events []}
-          (exec-send state
+          (exec-send state1
                      (assoc cmd-map
                             "cmd" "send"
                             "session_id" session-id
@@ -12741,6 +12771,16 @@
        (seq norm-members)
        (assoc-in [:verified-subnet-members "bitecho.org/dev"] (into existing-members norm-members))))))
 
+(defn enable-peer-devops-admin-policy
+  "Explicitly enables `:enable-peer-devops-admin? true` on `:peer-rpc-state`
+   when `--enable-peer-devops-admin` is passed on boot (default OFF, fail-closed)."
+  [state]
+  (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))]
+    (assoc state :peer-rpc-state
+           (-> rpc-st
+               (assoc-in [:policy :enable-peer-devops-admin?] true)
+               (assoc-in [:policy :enable-devops-admin?] true)))))
+
 (defn- handle-peer-rpc-frame-in-session
   [state session-id sender _msg-seq frame ack-env privkey-bytes transport-opts]
   (let [ftype (:bitecho/type frame)
@@ -12760,6 +12800,7 @@
                       :inner-sender (:sender frame)
                       :op (:op frame)
                       :expr (:expr frame)
+                      :payload (:payload frame)
                       :member-subnets verified-subnets
                       :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
                       :now-ms now-ms
@@ -12769,8 +12810,35 @@
             [rpc-st' fx] (peer-rpc/reduce-peer-rpc-server rpc-st admit-ev)
             state1 (assoc state :peer-rpc-state rpc-st')
             exec-fx (some #(when (= :execute-peer-rpc (:effect %)) %) fx)
+            cached-fx (some #(when (= :return-cached-devops-response (:effect %)) %) fx)
             diag-fx (some #(when (= :diagnose (:effect %)) %) fx)]
-        (if-not exec-fx
+        (cond
+          cached-fx
+          (let [cached (:cached-response cached-fx)
+                ok? (if (map? cached) (boolean (:ok? cached)) false)
+                resp (exec-peer-rpc-respond state1
+                                            (cond-> {"session_id" session-id
+                                                     "req_id" (:req-id frame)
+                                                     "op" (:op cached-fx)
+                                                     "ok" ok?
+                                                     "now_ms" now-ms
+                                                     :skip-devops-record? true}
+                                              (and ok? (map? cached)) (assoc "result" (:result cached))
+                                              (not ok?) (assoc "error" (or (when (map? cached) (:error cached))
+                                                                           :devops-admin-idempotency-replay)))
+                                            privkey-bytes)
+                replay-evt {"event" "peer-rpc-devops-cached-replay"
+                            "session_id" session-id
+                            "from" sender
+                            "req_id" (:req-id frame)
+                            "op" (format-peer-rpc-op-str (:op cached-fx))
+                            "idempotency_key" (:idempotency-key cached-fx)
+                            "duplicate" true}]
+            {:state (:state resp)
+             :net-envelopes (into (if ack-env [ack-env] []) (:net-envelopes resp))
+             :stdout-events [replay-evt]})
+
+          (not exec-fx)
           (let [err-k (or (:reason diag-fx) :peer-rpc-denied)
                 resp (exec-peer-rpc-respond state1
                                             {"session_id" session-id
@@ -12778,7 +12846,8 @@
                                              "op" (when (or (keyword? (:op frame)) (string? (:op frame))) (:op frame))
                                              "ok" false
                                              "error" err-k
-                                             "now_ms" now-ms}
+                                             "now_ms" now-ms
+                                             :skip-devops-record? true}
                                             privkey-bytes)
                 st-final (update-in (:state resp) [:diagnostics :peer-rpc-denied] (fnil inc 0))
                 denied-evt {"event" "peer-rpc-denied"
@@ -12790,9 +12859,18 @@
             {:state st-final
              :net-envelopes (into (if ack-env [ack-env] []) (:net-envelopes resp))
              :stdout-events [denied-evt]})
+
+          :else
           (let [exec-res (execute-builtin-peer-rpc state1 frame exec-fx)]
             (if (:async? exec-res)
               (let [op-str (format-peer-rpc-op-str (:op exec-fx))
+                    state2 (if (and (:devops-plan exec-fx) (:idempotency-key exec-fx))
+                             (update state1 :peer-rpc-devops-inflight
+                                     append-bounded-rpc-map
+                                     [(peer-rpc/normalize-pubkey sender) (:op exec-fx) (:req-id frame)]
+                                     (:idempotency-key exec-fx)
+                                     256)
+                             state1)
                     req-evt (cond-> {"event" "peer-rpc-exec-request"
                                      "session_id" session-id
                                      "from" sender
@@ -12802,11 +12880,13 @@
                               (:sci-tier exec-fx) (assoc "tier" (name (:sci-tier exec-fx)))
                               (:expr frame) (assoc "expr" (:expr frame))
                               (some? (:payload frame)) (assoc "payload" (:payload frame))
+                              (:devops-plan exec-fx) (assoc "devops_plan" (:devops-plan exec-fx))
+                              (:idempotency-key exec-fx) (assoc "idempotency_key" (:idempotency-key exec-fx))
                               (:app-origin frame) (assoc "app_origin" (:app-origin frame))
                               (:app-cid frame) (assoc "app_cid" (:app-cid frame))
                               (:capability-scope frame) (assoc "capability_scope" (:capability-scope frame))
                               (:bounds exec-fx) (assoc "bounds" (:bounds exec-fx)))]
-                {:state state1
+                {:state state2
                  :net-envelopes (if ack-env [ack-env] [])
                  :stdout-events [req-evt]})
               (let [resp (exec-peer-rpc-respond state1

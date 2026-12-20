@@ -149,8 +149,26 @@
    :devops-admin 4})
 
 (def allowed-devops-services
-  "Closed allowlist of OpenRC services manageable via `:devops-admin` (zero raw shell)."
-  #{"bitecho-infra" "bitecho-validator"})
+  "Closed allowlist of OpenRC services manageable via `:devops-admin` / `:devops/*` (zero raw shell)."
+  #{"bitecho-infra" "bitecho-validator" "bitecho-faucet" "bitecho-indexer"})
+
+(def allowed-structured-devops-ops
+  "Closed allowlist of structured BIP-053 M1 `:devops/*` host ops (zero raw shell)."
+  #{:devops/service-status
+    :devops/service-restart
+    :devops/portage-dry-run
+    :devops/disk-free
+    :devops/mem-info})
+
+(def mutating-devops-ops
+  "Subset of structured `:devops/*` ops that mutate host state and strictly require an idempotency key."
+  #{:devops/service-restart})
+
+(defn devops-op?
+  "Returns true iff `op` normalizes to a `:devops/*` namespaced keyword."
+  [op]
+  (let [n (normalize-op op)]
+    (and (keyword? n) (= "devops" (namespace n)))))
 
 (def allowed-devops-admin-verbs
   "Closed allowlist of structured host-maintenance verbs for `:devops-admin`."
@@ -353,6 +371,206 @@
       :else
       {:ok? false :error :devops-admin-verb-not-allowed :verb verb})))
 
+(defn- valid-idempotency-key?
+  [k]
+  (and (string? k)
+       (not (str/blank? k))
+       (<= (count (str/trim k)) 128)
+       (nil? (re-find #"[\x00-\x1f\x7f]" k))))
+
+(defn redact-devops-response
+  "Recursively sanitizes sensitive map keys and scrubs secret literals from all strings
+   in a devops host-op response before caching or replying."
+  [x]
+  (letfn [(scrub [v depth]
+            (cond
+              (> depth 12) "[TRUNCATED-DEPTH]"
+              (map? v)
+              (reduce-kv
+               (fn [acc k val]
+                 (if (sensitive-key? k)
+                   acc
+                   (assoc acc k (scrub val (inc depth)))))
+               {}
+               v)
+              (vector? v) (mapv #(scrub % (inc depth)) (take 256 v))
+              (set? v) (into #{} (map #(scrub % (inc depth))) (take 256 v))
+              (seq? v) (mapv #(scrub % (inc depth)) (take 256 v))
+              (string? v) (let [red (redact-string-secrets v)]
+                            (if (> (count red) 4096)
+                              (str (subs red 0 4096) "...[TRUNCATED]")
+                              red))
+              (or (number? v) (boolean? v) (keyword? v) (nil? v) (symbol? v)) v
+              :else (str "<" (type v) ">")))]
+    (scrub x 0)))
+
+(def ^:private service-devops-payload-keys
+  #{:service "service"
+    :idempotency-key "idempotency-key" "idempotency_key"
+    :req-id "req-id" "req_id"})
+
+(def ^:private no-arg-devops-payload-keys
+  #{:idempotency-key "idempotency-key" "idempotency_key"
+    :req-id "req-id" "req_id"})
+
+(defn- extract-payload-idem-key
+  [payload opts]
+  (let [raw (or (when (map? payload)
+                  (or (:idempotency-key payload)
+                      (get payload "idempotency_key")
+                      (get payload "idempotency-key")
+                      (:req-id payload)
+                      (get payload "req_id")
+                      (get payload "req-id")))
+                (:idempotency-key opts)
+                (:req-id opts))]
+    (when (valid-idempotency-key? raw)
+      (str/trim raw))))
+
+(defn validate-devops-op
+  "Pure validator for BIP-053 M1 structured `:devops/*` host ops.
+   Fails closed with `:devops-admin-disabled`, `:devops-op-not-allowed`,
+   `:devops-arg-invalid`, or `:devops-idempotency-key-required`."
+  ([op payload]
+   (validate-devops-op op payload nil))
+  ([op payload opts]
+   (let [norm-op (normalize-op op)
+         fail (fn [err extra]
+                (merge {:ok? false
+                        :error err
+                        :op norm-op
+                        :diagnose (merge {:effect :diagnose :type :diagnose :reason err :op norm-op} extra)}
+                       extra))]
+     (cond
+       (and (map? opts) (contains? opts :enable-peer-devops-admin?) (not (true? (:enable-peer-devops-admin? opts))))
+       (fail :devops-admin-disabled {})
+
+       (not (contains? allowed-structured-devops-ops norm-op))
+       (fail :devops-op-not-allowed {:raw-op op})
+
+       (and (some? payload) (not (map? payload)))
+       (fail :devops-arg-invalid {:detail "payload-must-be-map"})
+
+       :else
+       (let [p (or payload {})
+             service-op? (contains? #{:devops/service-status :devops/service-restart} norm-op)
+             allowed-keys (if service-op? service-devops-payload-keys no-arg-devops-payload-keys)
+             bad-keys (remove #(contains? allowed-keys %) (keys p))
+             mutating? (contains? mutating-devops-ops norm-op)
+             idem-key (extract-payload-idem-key p opts)]
+         (cond
+           (seq bad-keys)
+           (fail :devops-arg-invalid {:unexpected-keys (mapv str bad-keys)})
+
+           service-op?
+           (let [svc (or (:service p) (get p "service"))]
+             (cond
+               (not (and (string? svc) (contains? allowed-devops-services svc)))
+               (fail :devops-arg-invalid {:service svc})
+
+               (and mutating? (nil? idem-key))
+               (fail :devops-idempotency-key-required {:service svc})
+
+               :else
+               {:ok? true
+                :op norm-op
+                :mutating? mutating?
+                :service svc
+                :idempotency-key idem-key}))
+
+           (and mutating? (nil? idem-key))
+           (fail :devops-idempotency-key-required {})
+
+           :else
+           {:ok? true
+            :op norm-op
+            :mutating? mutating?
+            :idempotency-key idem-key}))))))
+
+(defn build-structured-devops-plan
+  "Pure structured host-ops plan & fixed-binary argv builder (BIP-053 M1).
+   Strictly gated behind `:enable-peer-devops-admin? true` (default `false`, fail-closed
+   `:devops-admin-disabled`). NEVER produces shell strings (`:shell false` always)."
+  ([op payload]
+   (build-structured-devops-plan op payload nil))
+  ([op payload opts]
+   (let [norm-op (normalize-op op)]
+     (if-not (true? (:enable-peer-devops-admin? opts))
+       {:ok? false
+        :error :devops-admin-disabled
+        :op norm-op
+        :diagnose {:effect :diagnose :type :diagnose :reason :devops-admin-disabled :op norm-op}}
+       (let [v (validate-devops-op norm-op payload opts)]
+         (if-not (:ok? v)
+           v
+           (case (:op v)
+             :devops/service-status
+             {:ok? true
+              :op :devops/service-status
+              :mutating? false
+              :service (:service v)
+              :idempotency-key (:idempotency-key v)
+              :bin "/sbin/rc-service"
+              :argv [(:service v) "status"]
+              :cmd-argv ["rc-service" (:service v) "status"]
+              :timeout-ms 10000
+              :max-bytes 65536
+              :shell false}
+
+             :devops/service-restart
+             {:ok? true
+              :op :devops/service-restart
+              :mutating? true
+              :service (:service v)
+              :idempotency-key (:idempotency-key v)
+              :bin "/sbin/rc-service"
+              :argv [(:service v) "restart"]
+              :cmd-argv ["rc-service" (:service v) "restart"]
+              :timeout-ms 10000
+              :max-bytes 65536
+              :shell false}
+
+             :devops/portage-dry-run
+             {:ok? true
+              :op :devops/portage-dry-run
+              :mutating? false
+              :idempotency-key (:idempotency-key v)
+              :bin "/usr/bin/emerge"
+              :argv ["-upDN" "--getbinpkgonly" "@world"]
+              :cmd-argv ["emerge" "-upDN" "--getbinpkgonly" "@world"]
+              :timeout-ms 15000
+              :max-bytes 65536
+              :shell false}
+
+             :devops/disk-free
+             {:ok? true
+              :op :devops/disk-free
+              :mutating? false
+              :idempotency-key (:idempotency-key v)
+              :bin "/bin/df"
+              :argv ["-h"]
+              :cmd-argv ["df" "-h"]
+              :timeout-ms 5000
+              :max-bytes 65536
+              :shell false}
+
+             :devops/mem-info
+             {:ok? true
+              :op :devops/mem-info
+              :mutating? false
+              :idempotency-key (:idempotency-key v)
+              :bin "/usr/bin/free"
+              :argv ["-m"]
+              :cmd-argv ["free" "-m"]
+              :timeout-ms 5000
+              :max-bytes 65536
+              :shell false}
+
+             {:ok? false
+              :error :devops-op-not-allowed
+              :op norm-op
+              :diagnose {:effect :diagnose :type :diagnose :reason :devops-op-not-allowed :op norm-op}})))))))
+
 ;; =============================================================================
 ;; 4. Pure Zero-Trust Default-Deny Allowlist Evaluation
 ;; =============================================================================
@@ -361,14 +579,17 @@
   "Returns a canonical fail-closed (default-deny) peer-RPC policy map."
   ([] (init-peer-rpc-policy nil))
   ([opts]
-   {:default-allow #{}
-    :enable-devops-admin? (boolean (:enable-devops-admin? opts))
-    :peers (into {}
-                 (keep (fn [[k v]]
-                         (when-let [nk (normalize-pubkey k)]
-                           [nk v])))
-                 (or (:peers opts) {}))
-    :subnets (or (:subnets opts) {})}))
+   (let [enable-admin? (boolean (or (:enable-peer-devops-admin? opts)
+                                    (:enable-devops-admin? opts)))]
+     {:default-allow #{}
+      :enable-devops-admin? enable-admin?
+      :enable-peer-devops-admin? enable-admin?
+      :peers (into {}
+                   (keep (fn [[k v]]
+                           (when-let [nk (normalize-pubkey k)]
+                             [nk v])))
+                   (or (:peers opts) {}))
+      :subnets (or (:subnets opts) {})})))
 
 (defn- normalize-allow-set
   [allow-coll]
@@ -417,6 +638,11 @@
       (nil? norm-op)
       (fail :peer-rpc-invalid-op {:raw-op op})
 
+      (and (devops-op? norm-op)
+           (not (true? (or (:enable-peer-devops-admin? pol)
+                           (:enable-devops-admin? pol)))))
+      (fail :devops-admin-disabled {})
+
       :else
       (let [peer-grant (get-in pol [:peers auth-pk])
             peer-active? (and (map? peer-grant)
@@ -444,7 +670,9 @@
               (and (= norm-op :sci-eval) (not (contains? valid-sci-tiers tier)))
               (fail :peer-rpc-missing-sci-tier {:grant-source :peer :tier tier})
 
-              (and (= tier :devops-admin) (not (true? (:enable-devops-admin? pol))))
+              (and (= tier :devops-admin)
+                   (not (true? (or (:enable-peer-devops-admin? pol)
+                                   (:enable-devops-admin? pol)))))
               (fail :peer-rpc-devops-admin-disabled {:grant-source :peer})
 
               :else
@@ -461,8 +689,8 @@
           (let [sgrant (:grant matching-subnet)
                 tier (:sci-tier sgrant)]
             (cond
-              ;; Hard invariant: subnet grant can NEVER escalate to :devops-admin
-              (= tier :devops-admin)
+              ;; Hard invariant: subnet grant can NEVER escalate to :devops-admin or :devops/*
+              (or (= tier :devops-admin) (devops-op? norm-op))
               (fail :peer-rpc-subnet-admin-forbidden {:grant-source :subnet
                                                       :subnet-id (:subnet-id matching-subnet)})
 
@@ -491,7 +719,8 @@
 
 (defn init-peer-rpc-server-state
   "Initializes single-authority server-side peer-RPC state (policy, bounded seen-req-ids,
-   bounded per-peer rate-limit buckets, generation counter, and diagnostics)."
+   bounded per-peer rate-limit buckets, bounded devops idempotency ring buffer, generation
+   counter, and diagnostics)."
   ([] (init-peer-rpc-server-state nil))
   ([opts]
    {:generation 1
@@ -499,41 +728,135 @@
     :seen-req-ids {}
     :rate-buckets {}
     :devops-admin-idempotency {}
+    :devops-admin-idempotency-order []
     :replay-window-ms (clamp-long (:replay-window-ms opts) 1000 3600000 default-replay-window-ms)
     :max-seen-req-ids (clamp-long (:max-seen-req-ids opts) 64 16384 default-max-seen-req-ids)
     :max-rate-peers (clamp-long (:max-rate-peers opts) 16 4096 default-max-rate-peers)
-    :max-devops-idempotency (clamp-long (:max-devops-idempotency opts) 64 8192 4096)
+    :max-devops-idempotency (clamp-long (:max-devops-idempotency opts) 1 8192 4096)
     :diagnostics {:allowed 0
                   :denied 0
                   :replayed 0
                   :rate-limited 0
                   :expired 0
+                  :devops-admin-disabled 0
+                  :devops-invalid 0
+                  :devops-idempotency-key-required 0
                   :devops-idempotency-replayed 0
                   :last-error nil}}))
 
+(defn devops-idempotency-cache-key
+  "Returns canonical scoped cache key `[peer-or-global norm-op trimmed-key]`."
+  [peer op idempotency-key]
+  [(or (normalize-pubkey peer) :global)
+   (normalize-op op)
+   (str/trim (str idempotency-key))])
+
+(defn- evict-devops-idempotency-ring
+  [idem order max-cap]
+  (let [cap (max 1 (long (or max-cap 4096)))]
+    (if (<= (count order) cap)
+      [idem order]
+      (let [drop-n (- (count order) cap)
+            evict-keys (subvec order 0 drop-n)
+            keep-order (subvec order drop-n)
+            idem' (apply dissoc idem evict-keys)]
+        [idem' keep-order]))))
+
 (defn check-and-record-devops-idempotency
-  "Pure durable `:devops-admin` `:idempotency-key` deduplication (`Axiom L1`).
-   Survives `seen-req-ids` eviction at 2048 so admin mutations cannot be replayed.
-   Returns `[new-state {:ok? true}]` or `[state {:ok? false :error :devops-admin-idempotency-replay}]`."
-  [state idempotency-key op now-ms]
-  (let [st (or state (init-peer-rpc-server-state))
-        k (when (and (string? idempotency-key) (not (str/blank? idempotency-key)))
-            (str/trim idempotency-key))]
-    (if (nil? k)
-      [st {:ok? false :error :devops-admin-invalid-idempotency-key}]
-      (let [idem (or (:devops-admin-idempotency st) {})
-            max-cap (long (or (:max-devops-idempotency st) 4096))]
-        (if (contains? idem k)
-          [(-> st
-               (update-in [:diagnostics :devops-idempotency-replayed] (fnil inc 0))
-               (assoc-in [:diagnostics :last-error] :devops-admin-idempotency-replay))
-           {:ok? false :error :devops-admin-idempotency-replay :idempotency-key k}]
-          (let [next-idem (assoc idem k {:ts-ms (long (or now-ms 0)) :op op})
-                bounded (if (<= (count next-idem) max-cap)
-                          next-idem
-                          (into {} (take-last max-cap (sort-by #(:ts-ms (val %)) next-idem))))]
-            [(assoc st :devops-admin-idempotency bounded)
-             {:ok? true :idempotency-key k}]))))))
+  "Pure durable `:devops-admin` / `:devops/*` bounded ring-buffer idempotency check (`Axiom L1` / BIP-053 M1).
+   Survives `seen-req-ids` eviction so admin mutations cannot be replayed.
+   - Missing/invalid key -> `[st' {:ok? false :duplicate? false :error :devops-idempotency-key-required :state st'}]`
+   - Replay -> `[st' {:ok? false :duplicate? true :error :devops-admin-idempotency-replay :idempotency-key k :cache-key ck :cached-response ... :state st'}]`
+   - Fresh -> `[st' {:ok? true :duplicate? false :idempotency-key k :cache-key ck :state st'}]`."
+  ([state idempotency-key op now-ms]
+   (check-and-record-devops-idempotency state idempotency-key op now-ms nil))
+  ([state idempotency-key op now-ms opts]
+   (let [st (or state (init-peer-rpc-server-state))
+         k (when (valid-idempotency-key? idempotency-key)
+             (str/trim idempotency-key))]
+     (if (nil? k)
+       (let [st' (-> st
+                     (update-in [:diagnostics :devops-idempotency-key-required] (fnil inc 0))
+                     (assoc-in [:diagnostics :last-error] :devops-idempotency-key-required))]
+         [st' {:ok? false
+               :duplicate? false
+               :error :devops-idempotency-key-required
+               :state st'}])
+       (let [norm-op (normalize-op op)
+             peer (normalize-pubkey (:peer opts))
+             cache-key (devops-idempotency-cache-key peer norm-op k)
+             idem (or (:devops-admin-idempotency st) {})
+             order (vec (or (:devops-admin-idempotency-order st) (keys idem)))
+             max-cap (long (or (:max-devops-idempotency st) 4096))]
+         (if (contains? idem cache-key)
+           (let [entry (get idem cache-key)
+                 st' (-> st
+                         (update-in [:diagnostics :devops-idempotency-replayed] (fnil inc 0))
+                         (assoc-in [:diagnostics :last-error] :devops-admin-idempotency-replay))]
+             [st' {:ok? false
+                   :duplicate? true
+                   :error :devops-admin-idempotency-replay
+                   :idempotency-key k
+                   :cache-key cache-key
+                   :cached-response (:response entry)
+                   :state st'}])
+           (let [entry (cond-> {:ts-ms (long (or now-ms 0))
+                                :op norm-op
+                                :peer peer
+                                :idempotency-key k}
+                         (contains? opts :cached-response)
+                         (assoc :response (redact-devops-response (:cached-response opts))))
+                 [idem' order'] (evict-devops-idempotency-ring
+                                 (assoc idem cache-key entry)
+                                 (conj order cache-key)
+                                 max-cap)
+                 st' (assoc st
+                            :devops-admin-idempotency idem'
+                            :devops-admin-idempotency-order order')]
+             [st' {:ok? true
+                   :duplicate? false
+                   :idempotency-key k
+                   :cache-key cache-key
+                   :state st'}])))))))
+
+(defn record-devops-idempotency-response
+  "Atomically records a secret-redacted devops host-op response into the bounded
+   idempotency ring buffer so subsequent replays return the cached response without
+   re-executing the host operation."
+  ([state idempotency-key op response now-ms]
+   (record-devops-idempotency-response state idempotency-key op response now-ms nil))
+  ([state idempotency-key op response now-ms opts]
+   (let [st (or state (init-peer-rpc-server-state))
+         k (when (valid-idempotency-key? idempotency-key)
+             (str/trim idempotency-key))]
+     (if (nil? k)
+       [st {:ok? false :error :devops-idempotency-key-required}]
+       (let [norm-op (normalize-op op)
+             peer (normalize-pubkey (:peer opts))
+             cache-key (devops-idempotency-cache-key peer norm-op k)
+             idem (or (:devops-admin-idempotency st) {})
+             order (vec (or (:devops-admin-idempotency-order st) (keys idem)))
+             max-cap (long (or (:max-devops-idempotency st) 4096))
+             redacted (redact-devops-response response)
+             existing (get idem cache-key)
+             entry (assoc (or existing {:ts-ms (long (or now-ms 0))
+                                        :op norm-op
+                                        :peer peer
+                                        :idempotency-key k})
+                          :response redacted
+                          :completed-at-ms (long (or now-ms 0)))
+             order1 (if (contains? idem cache-key) order (conj order cache-key))
+             [idem' order'] (evict-devops-idempotency-ring
+                             (assoc idem cache-key entry)
+                             order1
+                             max-cap)
+             st' (assoc st
+                        :devops-admin-idempotency idem'
+                        :devops-admin-idempotency-order order')]
+         [st' {:ok? true
+               :idempotency-key k
+               :cache-key cache-key
+               :cached-response redacted}])))))
 
 (defn- prune-seen-req-ids
   [seen now-ms window-ms max-entries]
@@ -603,11 +926,28 @@
                (update :generation inc))
            [{:effect :audit :event :peer-rpc-grant-revoked :peer pk}]]))
 
+      :record-devops-response
+      (let [now-ms (long (or (:now-ms event) 0))
+            sender (normalize-pubkey (or (:sender event) (:authenticated-sender event)))
+            norm-op (normalize-op (:op event))
+            idem-key (or (:idempotency-key event) (:req-id event))
+            [st' res] (record-devops-idempotency-response
+                       st idem-key norm-op (:response event) now-ms {:peer sender})]
+        (if (:ok? res)
+          [st' []]
+          [st' [{:effect :diagnose
+                 :type :diagnose
+                 :reason (:error res)
+                 :sender sender
+                 :op norm-op}]]))
+
       :admit-req
       (let [now-ms (long (or (:now-ms event) 0))
             req-id (when (and (string? (:req-id event)) (not (str/blank? (:req-id event))))
                      (str/trim (:req-id event)))
             sender (normalize-pubkey (:authenticated-sender event))
+            norm-op (normalize-op (:op event))
+            is-devops? (devops-op? norm-op)
             win-ms (:replay-window-ms st default-replay-window-ms)
             seen1 (prune-seen-req-ids (:seen-req-ids st) now-ms win-ms (:max-seen-req-ids st default-max-seen-req-ids))
             req-ts (:req-ts-ms event)
@@ -632,6 +972,8 @@
             [(-> st
                  (assoc :seen-req-ids seen1)
                  (update-in [:diagnostics diag-k] (fnil inc 0))
+                 (cond-> (= err :devops-admin-disabled)
+                   (update-in [:diagnostics :devops-admin-disabled] (fnil inc 0)))
                  (assoc-in [:diagnostics :last-error] err))
              [(:diagnose auth-res)
               {:effect :audit
@@ -662,6 +1004,108 @@
                                          :now-ms now-ms
                                          :app-origin (:app-origin event)
                                          :capability-scope (:capability-scope event)})}]]
+
+          is-devops?
+          (let [plan (build-structured-devops-plan
+                      norm-op
+                      (:payload event)
+                      {:enable-peer-devops-admin? (true? (or (get-in st [:policy :enable-peer-devops-admin?])
+                                                             (get-in st [:policy :enable-devops-admin?])))
+                       :req-id req-id
+                       :idempotency-key (:idempotency-key event)})]
+            (if-not (:ok? plan)
+              (let [err (:error plan)]
+                [(-> st
+                     (assoc :seen-req-ids seen1)
+                     (update-in [:diagnostics :denied] (fnil inc 0))
+                     (update-in [:diagnostics :devops-invalid] (fnil inc 0))
+                     (cond-> (= err :devops-admin-disabled)
+                       (update-in [:diagnostics :devops-admin-disabled] (fnil inc 0)))
+                     (cond-> (= err :devops-idempotency-key-required)
+                       (update-in [:diagnostics :devops-idempotency-key-required] (fnil inc 0)))
+                     (assoc-in [:diagnostics :last-error] err))
+                 [(assoc (:diagnose plan) :sender sender :req-id req-id)
+                  {:effect :audit
+                   :record (make-audit-record {:sender sender
+                                               :op norm-op
+                                               :tier (:sci-tier auth-res)
+                                               :req-id req-id
+                                               :ok? false
+                                               :error err
+                                               :now-ms now-ms
+                                               :app-origin (:app-origin event)
+                                               :capability-scope (:capability-scope event)})}]])
+              (let [idem-key (or (:idempotency-key plan) req-id)
+                    cache-key (devops-idempotency-cache-key sender norm-op idem-key)]
+                (if (contains? (:devops-admin-idempotency st) cache-key)
+                  ;; Live replay hit: return cached redacted response WITHOUT re-executing host op!
+                  (let [[st-dup dup-res] (check-and-record-devops-idempotency
+                                          (assoc st :seen-req-ids seen1)
+                                          idem-key norm-op now-ms {:peer sender})]
+                    [(-> st-dup
+                         (update-in [:diagnostics :replayed] (fnil inc 0)))
+                     [{:effect :diagnose
+                       :type :diagnose
+                       :reason :devops-admin-idempotency-replay
+                       :sender sender
+                       :op norm-op
+                       :req-id req-id
+                       :idempotency-key idem-key
+                       :duplicate? true}
+                      {:effect :return-cached-devops-response
+                       :req-id req-id
+                       :sender sender
+                       :op norm-op
+                       :idempotency-key idem-key
+                       :cache-key cache-key
+                       :duplicate? true
+                       :cached-response (:cached-response dup-res)}
+                      {:effect :audit
+                       :record (make-audit-record {:sender sender
+                                                   :op norm-op
+                                                   :tier (:sci-tier auth-res)
+                                                   :req-id req-id
+                                                   :ok? true
+                                                   :error :devops-admin-idempotency-replay
+                                                   :now-ms now-ms
+                                                   :app-origin (:app-origin event)
+                                                   :capability-scope (:capability-scope event)})}]])
+                  ;; Fresh devops execution: enforce rate limit BEFORE recording in idempotency ring
+                  (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
+                        peer-ts (get buckets1 sender [])
+                        max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
+                    (if (>= (count peer-ts) max-pm)
+                      [(-> st
+                           (assoc :seen-req-ids seen1 :rate-buckets buckets1)
+                           (update-in [:diagnostics :rate-limited] (fnil inc 0))
+                           (assoc-in [:diagnostics :last-error] :peer-rpc-rate-limited))
+                       [{:effect :diagnose :type :diagnose :reason :peer-rpc-rate-limited :sender sender :req-id req-id}
+                        {:effect :audit
+                         :record (make-audit-record {:sender sender
+                                                     :op norm-op
+                                                     :tier (:sci-tier auth-res)
+                                                     :req-id req-id
+                                                     :ok? false
+                                                     :error :peer-rpc-rate-limited
+                                                     :now-ms now-ms
+                                                     :app-origin (:app-origin event)
+                                                     :capability-scope (:capability-scope event)})}]]
+                      (let [seen2 (assoc seen1 dedup-key now-ms)
+                            buckets2 (assoc buckets1 sender (conj peer-ts now-ms))
+                            [st-idem idem-res] (check-and-record-devops-idempotency
+                                                (assoc st :seen-req-ids seen2 :rate-buckets buckets2)
+                                                idem-key norm-op now-ms {:peer sender})]
+                        [(update-in st-idem [:diagnostics :allowed] (fnil inc 0))
+                         [{:effect :execute-peer-rpc
+                           :req-id req-id
+                           :sender sender
+                           :op norm-op
+                           :sci-tier (:sci-tier auth-res)
+                           :bounds (:bounds auth-res)
+                           :grant-source (:grant-source auth-res)
+                           :devops-plan plan
+                           :idempotency-key (:idempotency-key idem-res)
+                           :cache-key (:cache-key idem-res)}]])))))))
 
           replayed?
           [(-> st
