@@ -232,7 +232,7 @@
         (case h
           :agy
           {:ok? true :bin "agy" :shell? false
-           :args ["--model" m "--output-format" "json" "--print" "--" p]
+           :args ["--model" m "--output-format" "json" (str "--print=" p)]
            :cwd workspace-dir}
 
           :gemini

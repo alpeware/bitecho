@@ -286,7 +286,8 @@
       (is (= :mealy-invalid-model (:error bad)))
       (is (true? (:ok? ok)))
       (is (= "agy" (:bin ok)))
-      (is (false? (:shell? ok))))))
+      (is (false? (:shell? ok)))
+      (is (= ["--model" "gemini-2.5-pro" "--output-format" "json" "--print=hi"] (:args ok))))))
 
 (deftest test-mealy-rpc-owner-isolation-in-flight-turn-and-secret-redaction
   (let [[st1 fxs1] (mealy-rpc/transition

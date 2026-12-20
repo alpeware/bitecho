@@ -7077,7 +7077,9 @@
                         argv (:argv fx)]
                     (if-not (and (:ok? ws-chk) (:ok? argv))
                       (finish-turn! false nil :mealy-workspace-outside-roots {:reason :realpath-check-failed})
-                      (let [raw-env (js->clj (.-env js/process))
+                      (let [raw-env (into {}
+                                          (map (fn [k] [k (gobj/get (.-env js/process) k)])
+                                               (js/Object.keys (.-env js/process))))
                             clean-env (mealy-rpc/scrub-child-env raw-env)
                             proc (.spawn node-child-process
                                          (:bin argv)
