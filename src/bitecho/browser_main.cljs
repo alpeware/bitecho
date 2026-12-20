@@ -6044,7 +6044,7 @@
                     (resolve #js {"ok" true
                                   "cid" (:cid rpc-res)
                                   "bytes" (:bytes rpc-res)
-                                  "contentType" "application/octet-stream"
+                                  "contentType" (or (:media-type rpc-res) "application/octet-stream")
                                   "transport" (name (or (:transport rpc-res) :http))
                                   "error" nil})
                     (try-url! 0 (name (or (:error rpc-res) :storage-rpc-failed)))))))

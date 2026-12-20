@@ -1802,7 +1802,15 @@
                   (:diagnose mres) (assoc :diagnose (:diagnose mres)))
                 (do
                   (commit-voucher-charge! :blob-get-chunk auth-ctx mres)
-                  {:ok? true :data {:cid cid :offset start :length (alength slice) :total_bytes total :bytes slice}}))))))
+                  (let [mt (transport-rpc/normalize-blob-media-type blob)]
+                    {:ok? true
+                     :data {:cid cid
+                            :offset start
+                            :length (alength slice)
+                            :total_bytes total
+                            :media_type mt
+                            :media-type mt
+                            :bytes slice}})))))))
 
       :pointer-put
       (fn [p auth-ctx]

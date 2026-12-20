@@ -565,7 +565,7 @@
                           %)))]
          (if (:ok? rpc-hit)
            (let [^bytes bs (:bytes rpc-hit)
-                 blob (data/make-blob bs)]
+                 blob (data/make-blob bs (or (:media-type rpc-hit) "application/octet-stream"))]
              (when state-dir
                (try (write-cache-blob! state-dir cid bs) (catch Exception _ nil)))
              (when state-atom

@@ -3623,23 +3623,36 @@
         (let [req-cid (or (core-infra/normalize-cid cid) (str cid))
               off (long (or offset 0))
               len (long (or length 0))
-              hot-bytes (get-in inst [:data :blob-store :entries req-cid :bytes])
+              hot-entry (or (get-in inst [:data :blobs :entries req-cid])
+                            (get-in inst [:data :blob-store :entries req-cid]))
+              hot-bytes (or (:blob/bytes hot-entry) (:bytes hot-entry))
+              cands (transport-rpc/disk-blob-candidate-paths
+                     [(:state-dir rt)
+                      (get-in rt [:config :state-dir])
+                      (get-in rt [:config :infra-state-dir])]
+                     req-cid)
+              find-disk-path (fn []
+                               (some (fn [segs]
+                                       (let [p (.apply (.-join node-path) node-path (clj->js segs))]
+                                         (when (.existsSync node-fs p) p)))
+                                     cands))
+              disk-path (when-not (fressian/bytes? hot-bytes) (find-disk-path))
               bytes-u8 (if (fressian/bytes? hot-bytes)
                          hot-bytes
-                         (let [cands (transport-rpc/disk-blob-candidate-paths
-                                      [(:state-dir rt)
-                                       (get-in rt [:config :state-dir])
-                                       (get-in rt [:config :infra-state-dir])]
-                                      req-cid)
-                               disk-path (some (fn [segs]
-                                                 (let [p (.apply (.-join node-path) node-path (clj->js segs))]
-                                                   (when (.existsSync node-fs p) p)))
-                                               cands)]
-                           (when disk-path
-                             (buf->u8 (.readFileSync node-fs disk-path)))))]
+                         (when disk-path
+                           (buf->u8 (.readFileSync node-fs disk-path))))]
           (if-not (fressian/bytes? bytes-u8)
             {:ok? false :error :not-found}
-            (let [total (alength bytes-u8)
+            (let [hot-mt (transport-rpc/normalize-blob-media-type hot-entry)
+                  media-type (if (not= hot-mt "application/octet-stream")
+                               hot-mt
+                               (let [dp (or disk-path (find-disk-path))
+                                     mp (when dp (str dp ".meta.edn"))
+                                     meta-map (when (and mp (.existsSync node-fs mp))
+                                                (try (edn/read-string {:readers {}} (.readFileSync node-fs mp "utf8"))
+                                                     (catch :default _ nil)))]
+                                 (transport-rpc/normalize-blob-media-type meta-map)))
+                  total (alength bytes-u8)
                   end (min total (+ off len))
                   slice (if (< off total) (.subarray bytes-u8 off end) (js/Uint8Array. 0))
                   vchk (check-voucher :blob-get-chunk auth-ctx)
@@ -3666,6 +3679,8 @@
                           :offset off
                           :length (alength slice)
                           :total_bytes total
+                          :media_type media-type
+                          :media-type media-type
                           :eof (>= end total)
                           :bytes slice
                           :bytes_hex (fressian/bytes->hex slice)}}))))))

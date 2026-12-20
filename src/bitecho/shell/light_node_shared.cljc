@@ -2841,7 +2841,7 @@
         slice-limit (long (or max-slices 512))]
     (if (or (nil? expected-cid) (str/blank? expected-cid))
       (on-done {:ok? false :error :invalid-cid})
-      (letfn [(fetch-next! [offset chunks slices-seen last-transport]
+      (letfn [(fetch-next! [offset chunks slices-seen last-transport last-mt]
                 (if (>= slices-seen slice-limit)
                   (let [diag {:effect :diagnose
                               :type :diagnose
@@ -2870,7 +2870,8 @@
                                                    (+ offset chunk-len)))
                              next-offset (+ offset chunk-len)
                              next-chunks (if (pos? chunk-len) (conj chunks chunk-bytes) chunks)
-                             transport (or (:transport res) last-transport)]
+                             transport (or (:transport res) last-transport)
+                             next-mt (rpc/merge-chunk-media-type last-mt data)]
                          (cond
                            (> chunk-len rpc/max-blob-chunk-bytes)
                            (let [diag {:effect :diagnose
@@ -2894,7 +2895,7 @@
                              (on-done {:ok? false :error :blob-slice-stalled :diagnose diag}))
 
                            (< next-offset total-bytes)
-                           (fetch-next! next-offset next-chunks (inc slices-seen) transport)
+                           (fetch-next! next-offset next-chunks (inc slices-seen) transport next-mt)
 
                            :else
                            (let [assembled (concat-byte-chunks next-chunks)
@@ -2903,6 +2904,7 @@
                                (on-done {:ok? true
                                          :cid expected-cid
                                          :bytes assembled
+                                         :media-type next-mt
                                          :size-bytes (byte-len assembled)
                                          :transport transport})
                                (let [diag {:effect :diagnose
@@ -2916,7 +2918,7 @@
                                            :expected-cid expected-cid
                                            :actual-cid actual-cid
                                            :diagnose diag})))))))))))]
-        (fetch-next! 0 [] 0 nil)))))
+        (fetch-next! 0 [] 0 nil nil)))))
 
 (defn storage-rpc-reassemble-chunk-manifest!
   "FIX-STORAGE-RPC-MULTICHUNK-PUT: Reassembles a validated BIP-017a v1 chunk manifest

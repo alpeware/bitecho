@@ -251,3 +251,67 @@
         (is (= :chunk-length-exceeds-mtu (:error @out-box)))
         (is (true? (:fallback-required? @out-box)))
         (is (= 1 (get-in @state-atom [:diagnostics :chunk-length-exceeds-mtu])))))))
+
+(deftest prop-normalize-and-merge-blob-media-type-test
+  (testing "FIX-STORAGE-RPC-BLOB-MEDIA-TYPE: rpc/normalize-blob-media-type sanitizes valid MIME strings and fails closed on CRLF/NUL/oversized/blank inputs"
+    (let [valid-mts ["text/html"
+                     "text/markdown; charset=utf-8"
+                     "application/json"
+                     "application/edn"
+                     "image/png"
+                     "text/plain"]
+          res (tc/quick-check
+               40
+               (prop/for-all [mt (gen/elements valid-mts)
+                              k (gen/elements [:media-type :media_type :blob/media-type "media-type" "media_type"])]
+                             (and (= mt (rpc/normalize-blob-media-type (str "  " mt "  ")))
+                                  (= mt (rpc/normalize-blob-media-type {k mt}))
+                                  (= mt (rpc/merge-chunk-media-type nil {k mt}))
+                                  (= mt (rpc/merge-chunk-media-type "application/octet-stream" {k mt}))
+                                  (= mt (rpc/merge-chunk-media-type mt {:media-type "application/octet-stream"})))))]
+      (is (:pass? res) (pr-str res)))
+    (doseq [bad [nil "" "   " 123
+                 "text/html\r\nX-Injected: 1"
+                 "text/plain\nfoo"
+                 "text/plain\u0000bar"
+                 (apply str (repeat 129 "a"))]]
+      (is (= "application/octet-stream" (rpc/normalize-blob-media-type bad))
+          (str "expected octet-stream fallback for: " (pr-str bad))))
+    (is (= "application/octet-stream" (rpc/merge-chunk-media-type nil {})))))
+
+(deftest storage-rpc-get-blob-propagates-media-type-test
+  (testing "FIX-STORAGE-RPC-BLOB-MEDIA-TYPE: storage-rpc-get-blob! preserves :media-type/:media_type across slices and defaults safely when omitted"
+    (let [id (make-test-identity)
+          raw (make-bytes (map #(mod (* % 17) 256) (range 200000)))
+          cid (crypto/sha256-hex raw)]
+      (doseq [[label chunk-mt expected-mt]
+              [["kebab :media-type on chunk 0" :media-type "text/html"]
+               ["snake :media_type on chunk 0" :media_type "text/markdown; charset=utf-8"]
+               ["omitted metadata falls back to octet-stream" nil "application/octet-stream"]]]
+        (testing label
+          (let [state-atom (atom {:diagnostics {}})
+                out-box (atom nil)]
+            (shared/storage-rpc-get-blob!
+             state-atom
+             {:cid cid :subnet "bitecho.org/dev"}
+             (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
+             {:send-wire-rpc!
+              (fn [_wb rpc-req cb]
+                (let [{:keys [offset length]} (:payload rpc-req)
+                      start (long (or offset 0))
+                      end (min (byte-len raw) (+ start (long (or length rpc/max-blob-chunk-bytes))))
+                      chunk (slice-bytes raw start end)
+                      base {:cid cid
+                            :offset start
+                            :length (byte-len chunk)
+                            :total-bytes (byte-len raw)
+                            :bytes chunk}
+                      data (if (and chunk-mt (zero? start))
+                             (assoc base chunk-mt expected-mt)
+                             base)]
+                  (cb {:ok? true
+                       :rpc-res (rpc/make-rpc-res (:req-id rpc-req) true data nil)})))}
+             #(reset! out-box %))
+            (is (true? (:ok? @out-box)))
+            (is (= cid (:cid @out-box)))
+            (is (= expected-mt (:media-type @out-box)))))))))

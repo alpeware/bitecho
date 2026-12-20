@@ -1132,6 +1132,39 @@
                          [d "blobs" raw]]))
               dirs)))))
 
+(defn normalize-blob-media-type
+  "Pure Sans-IO media-type sanitizer for `:blob-get-chunk` responses.
+   Extracts `:media-type` / `:media_type` / `:blob/media-type` (or a raw string),
+   trims and rejects blank/control-char/oversized (> 128 chars) values, defaulting
+   fail-closed to `\"application/octet-stream\"`."
+  [x]
+  (let [raw (cond
+              (string? x) x
+              (map? x) (or (:media-type x)
+                           (:media_type x)
+                           (:blob/media-type x)
+                           (get x "media-type")
+                           (get x "media_type"))
+              :else nil)
+        s (when (string? raw) (str/trim raw))]
+    (if (and (string? s)
+             (pos? (count s))
+             (<= (count s) 128)
+             (not (re-find #"[\r\n\u0000]" s)))
+      s
+      "application/octet-stream")))
+
+(defn merge-chunk-media-type
+  "Pure Sans-IO accumulator for `:blob-get-chunk` media-type across slices.
+   Preserves the first non-default (`not= \"application/octet-stream\"`) media-type
+   seen across chunks, defaulting to `\"application/octet-stream\"`."
+  [acc-mt chunk-data]
+  (let [prev (normalize-blob-media-type acc-mt)
+        cur (normalize-blob-media-type chunk-data)]
+    (if (not= prev "application/octet-stream")
+      prev
+      cur)))
+
 (defn verify-storage-rpc-voucher-balance
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 4 (Fail-Closed Server Verification):
    Cryptographically validates an attached storage RPC `:spend-dac` voucher via
