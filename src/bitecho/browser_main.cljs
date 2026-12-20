@@ -7415,7 +7415,13 @@
                            :else :deny)
                  tools-raw (or (:allowedTools m) (:allowed-tools m) (:allowed_tools m))
                  origins-raw (or (:allowedOrigins m) (:allowed-origins m) (:allowed_origins m))
-                 subnets-raw (or (:allowedSubnets m) (:allowed-subnets m) (:allowed_subnets m))]
+                 subnets-raw (or (:allowedSubnets m) (:allowed-subnets m) (:allowed_subnets m))
+                 peers-raw (or (:allowedPeers m) (:allowed-peers m) (:allowed_peers m))
+                 ops-raw (or (:allowedOps m) (:allowed-ops m) (:allowed_ops m))
+                 app-origin-raw (or (:appOrigin m) (:app-origin m) (:app_origin m))
+                 app-cid-raw (or (:appCid m) (:app-cid m) (:app_cid m))
+                 cap-scope-raw (or (:capabilityScope m) (:capability-scope m) (:capability_scope m))
+                 mount-nonce-raw (or (:mountNonce m) (:mount-nonce m) (:mount_nonce m))]
              (cond-> {:mutation-policy mut-pol
                       :allow-sandboxed-null-origin? (boolean (or (:sandboxedNullOrigin m)
                                                                  (:allowSandboxedNullOrigin m)
@@ -7427,6 +7433,12 @@
                (some? tools-raw) (assoc :allowed-tools (set (map str tools-raw)))
                (some? origins-raw) (assoc :allowed-origins (set (map str origins-raw)))
                (some? subnets-raw) (assoc :allowed-subnets (set (map str subnets-raw)))
+               (some? peers-raw) (assoc :allowed-peers (set (map str peers-raw)))
+               (some? ops-raw) (assoc :allowed-ops (set (map str ops-raw)))
+               (some? app-origin-raw) (assoc :app-origin (str app-origin-raw))
+               (some? app-cid-raw) (assoc :app-cid (str app-cid-raw))
+               (some? cap-scope-raw) (assoc :capability-scope (str cap-scope-raw))
+               (some? mount-nonce-raw) (assoc :mount-nonce (str mount-nonce-raw))
                (contains? m :allowLoopback) (assoc :allow-loopback? (boolean (:allowLoopback m)))
                (contains? m :allow-loopback?) (assoc :allow-loopback? (boolean (:allow-loopback? m)))
                (contains? m :requireScopedBcReply) (assoc :require-scoped-bc-reply? (boolean (:requireScopedBcReply m)))
@@ -7668,11 +7680,88 @@
                                  "iframe" iframe
                                  "unmount" (gobj/get mounted "unmount")
                                  "stats" (gobj/get mounted "stats")
-                                 "diagnostics" (gobj/get mounted "diagnostics")}))))))))]
+                                 "diagnostics" (gobj/get mounted "diagnostics")}))))))))
+         launch-artifact-app!
+         (fn [container-or-iframe opts]
+           (let [m (cond
+                     (map? opts) opts
+                     (some? opts) (js->clj opts :keywordize-keys true)
+                     :else {})
+                 html-str (str (or (:html m) ""))
+                 claimed-cid (str/lower-case (str/trim (str (or (:cid m) ""))))
+                 computed-cid (when-not (str/blank? html-str)
+                                (crypto/sha256-hex (.encode (js/TextEncoder.) html-str)))
+                 cid-match? (and (not (str/blank? claimed-cid))
+                                 (= claimed-cid computed-cid))
+                 art-chk (if-not cid-match?
+                           {:ok? false :error :artifact-cid-mismatch}
+                           (mcp-bridge/validate-hosted-html-artifact
+                            {:authority (or (:authority m) (:pubkey m))
+                             :path (:path m)
+                             :cid claimed-cid
+                             :media-type (or (:mediaType m) (:media-type m) (:media_type m) "text/html")
+                             :signature-verified? (boolean (or (:signatureVerified m) (:signature-verified? m)))
+                             :html html-str}))]
+             (cond
+               (not (:ok? art-chk))
+               (clj->js {"ok" false "error" (name (:error art-chk))})
+
+               (nil? container-or-iframe)
+               (clj->js {"ok" false "error" "missing-app-container"})
+
+               (not (and (exists? js/crypto) (.-getRandomValues js/crypto)))
+               (clj->js {"ok" false "error" "csprng-unavailable"})
+
+               :else
+               (let [nonce-bytes (js/Uint8Array. 16)
+                     _ (.getRandomValues js/crypto nonce-bytes)
+                     mount-nonce (apply str (map #(-> (.toString % 16) (.padStart 2 "0")) (array-seq nonce-bytes)))
+                     wrapped-html (mcp-bridge/wrap-sandboxed-html-srcdoc html-str)
+                     tag (str/upper-case (str (or (gobj/get container-or-iframe "tagName") "")))
+                     iframe (if (= "IFRAME" tag)
+                              container-or-iframe
+                              (let [el (.createElement js/document "iframe")]
+                                (.appendChild container-or-iframe el)
+                                el))
+                     _ (.setAttribute iframe "sandbox" "allow-scripts")
+                     _ (.setAttribute iframe "referrerpolicy" "no-referrer")
+                     mount-opts (assoc m
+                                       :sandboxedNullOrigin true
+                                       :appOrigin (:app-origin art-chk)
+                                       :appCid (:cid art-chk)
+                                       :mountNonce mount-nonce
+                                       :allowedPeers (or (:allowedPeers m) (:allowed-peers m) [])
+                                       :allowedOps (or (:allowedOps m) (:allowed-ops m) []))
+                     mounted (mount-iframe! iframe mount-opts)]
+                 (if-not (boolean (gobj/get mounted "ok"))
+                   mounted
+                   (do
+                     (.addEventListener iframe "load"
+                                        (fn []
+                                          (when-let [cw (gobj/get iframe "contentWindow")]
+                                            (.postMessage cw
+                                                          (clj->js {"channel" mcp-bridge/mcp-bridge-channel
+                                                                    "type" "init"
+                                                                    "mount_nonce" mount-nonce
+                                                                    "app_origin" (:app-origin art-chk)
+                                                                    "app_cid" (:cid art-chk)})
+                                                          "*"))))
+                     (.setAttribute iframe "srcdoc" wrapped-html)
+                     (clj->js {"ok" true
+                               "appOrigin" (:app-origin art-chk)
+                               "cid" (:cid art-chk)
+                               "grantKey" (:grant-key art-chk)
+                               "mountNonce" mount-nonce
+                               "sandbox" "allow-scripts"
+                               "iframe" iframe
+                               "unmount" (gobj/get mounted "unmount")
+                               "stats" (gobj/get mounted "stats")
+                               "diagnostics" (gobj/get mounted "diagnostics")})))))))]
      #js {"channel" mcp-bridge/mcp-bridge-channel
           "mountIframe" mount-iframe!
           "startBroadcastChannel" start-bc!
           "launchApp" launch-app!
+          "launchArtifactApp" launch-artifact-app!
           "validateAppUrl" (fn [u & [opts]]
                              (let [pol (parse-policy opts)
                                    r (mcp-bridge/validate-app-url u {:self-origin (current-self-origin opts)

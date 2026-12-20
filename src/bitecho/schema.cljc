@@ -126,6 +126,7 @@
           :bytes :bytes
           :subnet-uri :subnet-uri
           :path :string
+          :media-type :string
           :mode :keyword
           :leader-term :nat-int
           :seq :nat-int
@@ -443,7 +444,8 @@
     "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
     "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
     "--head-cid" "--reader-pubkey" "--max-snapshots"
-    "--expr" "--allow" "--tier" "--payload" "--req-id" "--ttl-ms"})
+    "--expr" "--allow" "--tier" "--payload" "--req-id" "--ttl-ms"
+    "--media-type" "--mealy-workspace-roots" "--mealy-dev-members"})
 
 (def cli-verb->schema-op
   "Canonical mapping from CLI verbs to `verb-registry` ops (all values must exist in `verb-registry`)."

@@ -39,6 +39,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.mealy-rpc :as mealy-rpc]
             [bitecho.transport.rpc :as transport-rpc]
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
@@ -6936,6 +6937,201 @@
   [state identity opts]
   (tarchive/reconcile-archival-startup state (:archival-keyboxes identity) (or opts {})))
 
+(defn- resolve-mealy-workspace-roots!
+  "Resolves configured `--mealy-workspace-roots` via `fs.realpathSync` at startup (Lumen L3)."
+  [roots]
+  (->> (or roots [])
+       (keep (fn [r]
+               (try
+                 (let [rp (.realpathSync node-fs (str r))]
+                   (when (.isDirectory (.statSync node-fs rp))
+                     rp))
+                 (catch :default _ nil))))
+       distinct
+       vec))
+
+(defn- kill-mealy-proc-group!
+  "Kills a detached Mealy worker process group cleanly (`process.kill(-pid, SIGKILL)`, Axiom M1)."
+  [pid]
+  (when (and (integer? pid) (pos? pid))
+    (try
+      (.kill js/process (- pid) "SIGKILL")
+      (catch :default _
+        (try (.kill js/process pid "SIGKILL") (catch :default _ nil))))))
+
+(defn- handle-mealy-rpc-exec-request!
+  "Opt-in Node shell executor for `:mealy/*` `peer-rpc-exec-request` events (BIP-054 PR 2).
+   Uses single-authority `runtime-atom` (`[:mealy-rpc]`), shell-minted CSPRNG session IDs,
+   `fs.realpathSync` workspace containment checks, allowlist-scrubbed child env, `shell: false`,
+   and detached process-group cleanup."
+  [runtime-atom identity send-reply-fn! req-evt]
+  (let [op-str (str (or (get req-evt "op") ""))
+        op-kw (keyword op-str)
+        sid-wire (get req-evt "session_id")
+        req-id (get req-evt "req_id")
+        sender (get req-evt "from")
+        verified-subnets (vec (or (get req-evt "member_subnets") []))
+        raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
+        now-ms (.now js/Date)
+        ;; Shell-minted CSPRNG session-id + realpathSync check on :mealy/launch (Axiom M1/L2, Lumen L3)
+        launch-prep
+        (if (= op-kw :mealy/launch)
+          (let [minted-sid (.toString (.randomBytes node-crypto 16) "hex")
+                raw-ws (or (:workspace-dir raw-payload) (get raw-payload "workspace_dir") (get raw-payload "workspace-dir"))
+                real-ws (when (and (string? raw-ws) (not (str/blank? raw-ws)))
+                          (try
+                            (let [rp (.realpathSync node-fs (str/trim raw-ws))]
+                              (when (.isDirectory (.statSync node-fs rp)) rp))
+                            (catch :default _ nil)))
+                raw-h (or (:harness raw-payload) (get raw-payload "harness") :mock)
+                raw-m (or (:model raw-payload) (get raw-payload "model"))
+                raw-ttl (or (:ttl-ms raw-payload) (get raw-payload "ttl_ms") (get raw-payload "ttl-ms"))]
+            {:session-id minted-sid
+             :harness raw-h
+             :model raw-m
+             :workspace-dir (or real-ws "")
+             :ttl-ms raw-ttl})
+          (let [s (or (:session-id raw-payload) (get raw-payload "session_id") (get raw-payload "session-id"))
+                msg (or (:message raw-payload) (get raw-payload "message"))
+                tmo (or (:timeout-ms raw-payload) (get raw-payload "timeout_ms") (get raw-payload "timeout-ms"))
+                since (or (:since-seq raw-payload) (get raw-payload "since_seq") (get raw-payload "since-seq"))
+                lim (or (:limit raw-payload) (get raw-payload "limit"))]
+            (cond-> {}
+              (some? s) (assoc :session-id s)
+              (some? msg) (assoc :message msg)
+              (some? tmo) (assoc :timeout-ms tmo)
+              (some? since) (assoc :since-seq since)
+              (some? lim) (assoc :limit lim))))
+        fxs-cell (make-io-cell [])
+        _ (swap! runtime-atom
+                 (fn [rt]
+                   (let [mst (or (get-in rt [:mealy-rpc :state]) (mealy-rpc/init-state {}))
+                         [mst' fxs] (mealy-rpc/transition
+                                     mst
+                                     {:type :mealy-rpc-request
+                                      :req-id req-id
+                                      :authenticated-sender sender
+                                      :member-subnets verified-subnets
+                                      :op op-kw
+                                      :now-ms now-ms
+                                      :payload launch-prep})]
+                     (reset! fxs-cell fxs)
+                     (assoc-in rt [:mealy-rpc :state] mst'))))
+        exec-fx!
+        (fn exec-fx! [fxs]
+          (doseq [fx fxs]
+            (case (:effect fx)
+              :mealy-rpc-reply
+              (send-reply-fn!
+               (cond-> {"cmd" "rpc-respond"
+                        "session_id" sid-wire
+                        "req_id" (:req-id fx)
+                        "op" (str (namespace (:op fx)) "/" (name (:op fx)))
+                        "ok" (boolean (:ok? fx))
+                        "now_ms" (.now js/Date)}
+                 (:ok? fx) (assoc "result" (:result fx))
+                 (not (:ok? fx)) (assoc "error" (when (:error fx) (name (:error fx))))))
+
+              :kill-mealy-process
+              (let [pid (get-in @runtime-atom [:mealy-rpc :procs (:session-id fx)])]
+                (swap! runtime-atom update-in [:mealy-rpc :procs] dissoc (:session-id fx))
+                (kill-mealy-proc-group! pid))
+
+              :execute-mealy-turn
+              (let [sid (:session-id fx)
+                    gen (:generation fx)
+                    tid (:turn-id fx)
+                    harness (:harness fx)
+                    start-ms (.now js/Date)
+                    finish-turn!
+                    (fn [ok? reply err trace]
+                      (let [out-fxs (make-io-cell [])]
+                        (swap! runtime-atom
+                               (fn [rt]
+                                 (let [mst (or (get-in rt [:mealy-rpc :state]) (mealy-rpc/init-state {}))
+                                       [mst' rfxs] (mealy-rpc/transition
+                                                    mst
+                                                    {:type :mealy-turn-completed
+                                                     :session-id sid
+                                                     :generation gen
+                                                     :turn-id tid
+                                                     :now-ms (.now js/Date)
+                                                     :ok? ok?
+                                                     :reply reply
+                                                     :error err
+                                                     :trace trace
+                                                     :duration-ms (- (.now js/Date) start-ms)})]
+                                   (reset! out-fxs rfxs)
+                                   (-> rt
+                                       (assoc-in [:mealy-rpc :state] mst')
+                                       (update-in [:mealy-rpc :procs] dissoc sid)))))
+                        (exec-fx! @out-fxs)))]
+                (if (= :mock harness)
+                  (finish-turn! true
+                                (str "[mock:" (:model fx) "] " (:message fx))
+                                nil
+                                {:harness :mock :model (:model fx) :workspace (:workspace-dir fx) :turn-seq (:turn-seq fx)})
+                  (let [roots (get-in @runtime-atom [:mealy-rpc :state :workspace-roots] [])
+                        real-cwd (try (.realpathSync node-fs (:workspace-dir fx)) (catch :default _ nil))
+                        ws-chk (when real-cwd (mealy-rpc/validate-workspace-dir real-cwd roots))
+                        argv (:argv fx)]
+                    (if-not (and (:ok? ws-chk) (:ok? argv))
+                      (finish-turn! false nil :mealy-workspace-outside-roots {:reason :realpath-check-failed})
+                      (let [raw-env (js->clj (.-env js/process))
+                            clean-env (mealy-rpc/scrub-child-env raw-env)
+                            proc (.spawn node-child-process
+                                         (:bin argv)
+                                         (clj->js (:args argv))
+                                         #js {:cwd real-cwd
+                                              :env (clj->js clean-env)
+                                              :shell false
+                                              :detached true
+                                              :stdio #js ["ignore" "pipe" "pipe"]})
+                            pid (.-pid proc)
+                            out-buf (make-io-cell "")
+                            err-buf (make-io-cell "")
+                            settled? (make-io-cell false)
+                            tmo-id (js/setTimeout
+                                    (fn []
+                                      (when-not @settled?
+                                        (reset! settled? true)
+                                        (kill-mealy-proc-group! pid)
+                                        (finish-turn! false nil :mealy-turn-timeout {:timeout-ms (:timeout-ms fx)})))
+                                    (:timeout-ms fx))]
+                        (swap! runtime-atom assoc-in [:mealy-rpc :procs sid] pid)
+                        (.on (.-stdout proc) "data"
+                             (fn [chunk]
+                               (swap! out-buf
+                                      (fn [cur]
+                                        (if (>= (count cur) 65536)
+                                          cur
+                                          (let [s (str cur (.toString chunk "utf8"))]
+                                            (if (> (count s) 65536) (subs s 0 65536) s)))))))
+                        (.on (.-stderr proc) "data"
+                             (fn [chunk]
+                               (swap! err-buf
+                                      (fn [cur]
+                                        (if (>= (count cur) 16384)
+                                          cur
+                                          (let [s (str cur (.toString chunk "utf8"))]
+                                            (if (> (count s) 16384) (subs s 0 16384) s)))))))
+                        (.on proc "error" (fn [e]
+                                            (when-not @settled?
+                                              (reset! settled? true)
+                                              (js/clearTimeout tmo-id)
+                                              (finish-turn! false nil :mealy-spawn-failed {:detail (.-message e)}))))
+                        (.on proc "close" (fn [code]
+                                            (when-not @settled?
+                                              (reset! settled? true)
+                                              (js/clearTimeout tmo-id)
+                                              (if (zero? (or code 0))
+                                                (finish-turn! true @out-buf nil {:harness harness :model (:model fx) :exit-code 0})
+                                                (finish-turn! false nil :mealy-turn-failed {:exit-code code :stderr @err-buf}))))))))))
+
+              nil)))]
+    (exec-fx! @fxs-cell)
+    identity))
+
 (defn run-serve!
   "Runs the Node.js light node in continuous JSONL `serve` mode reading STDIN (and optional `--cmd-file`)
    and writing STDOUT (and optional `--events-out`). Enforces OS-atomic `serve.lock` (Row 10),
@@ -7061,6 +7257,12 @@
                                       :conn (init-conn-state)
                                       :sync init-sync
                                       :rpc (transport-rpc/init-rpc-client-state)
+                                      :mealy-rpc {:state (mealy-rpc/init-state
+                                                          {:enabled? (boolean (:enable-mealy-rpc? opts))
+                                                           :workspace-roots (resolve-mealy-workspace-roots! (:mealy-workspace-roots opts))
+                                                           :sandbox-mode :none
+                                                           :allow-unsandboxed? (boolean (:mealy-allow-unsandboxed? opts))})
+                                                  :procs {}}
                                       :p2p {:peers {} :ingress {} :mdns (mdns/init-mdns-table)}
                                       :control {:queue [] :processing? false :shutting-down? false
                                                 :maint-timer nil :stop-updater nil :conn-opts nil
@@ -7069,6 +7271,8 @@
                                                 :polling? false :cmd-offset 0}})
                        _ (swap! runtime-atom assoc :state-root (ln-shared/init-light-state-root (:pubkey-hex identity) :light-node nil))
                        state-atom (cursor runtime-atom [:core])
+                       _ (when (:enable-mealy-rpc? opts)
+                           (swap! state-atom light-core/seed-mealy-rpc-policy (:mealy-dev-members opts)))
                        _ (load-transport-floor! (cursor runtime-atom [:conn]) state-dir nil)
                        _ (ln-shared/maybe-auto-restore-corrupt-state!
                           state-atom bootstrap opts
@@ -7080,7 +7284,35 @@
                                                {"cmd" "backup-restore" "relay_url" auto-relay}
                                                state-atom identity state-dir state-file auto-relay opts on-res))})
                        conn-atom (cursor runtime-atom [:conn])
-                       event-out (fn [ev] (emit-json-line! ev events-out))
+                       mealy-reply-fn! (fn [cmd-map]
+                                         (let [skey (or (:privkey-bytes identity) (:key-provider identity))
+                                               res-cell (make-io-cell nil)]
+                                           (swap! state-atom
+                                                  (fn [st]
+                                                    (let [r (light-core/handle-command st cmd-map skey)]
+                                                      (reset! res-cell r)
+                                                      (:state r))))
+                                           (when-let [r @res-cell]
+                                             (let [envs (:net-envelopes r)
+                                                   conn @conn-atom]
+                                               (when (seq envs)
+                                                 (send-routed-envelopes!
+                                                  envs
+                                                  (:send-fn conn)
+                                                  (cursor runtime-atom [:p2p :peers])
+                                                  (cursor runtime-atom [:p2p :ingress])
+                                                  state-atom
+                                                  skey))
+                                               (when state-file
+                                                 (try (save-light-state-async! state-file @state-atom)
+                                                      (catch :default _ nil)))))))
+                       event-out (fn [ev]
+                                   (emit-json-line! ev events-out)
+                                   (when (and (:enable-mealy-rpc? opts)
+                                              (map? ev)
+                                              (= "peer-rpc-exec-request" (get ev "event"))
+                                              (str/starts-with? (str (get ev "op")) "mealy/"))
+                                     (handle-mealy-rpc-exec-request! runtime-atom identity mealy-reply-fn! ev)))
                        conn-opts-atom (cursor runtime-atom [:control :conn-opts])
                        reconnect-fn (fn [cb]
                                       (ln-shared/run-serve-reconnect!

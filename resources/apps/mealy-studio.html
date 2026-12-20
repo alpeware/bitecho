@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hive / Mealy Studio (BIP-054 Zero-Roll Hosted App)</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --fg: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --ok: #4ade80; --err: #f87171; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, sans-serif; background: var(--bg); color: var(--fg); padding: 16px; }
+    h1 { font-size: 18px; margin: 0 0 12px; color: var(--accent); }
+    .grid { display: grid; grid-template-columns: 320px 1fr; gap: 14px; }
+    .card { background: var(--card); border: 1px solid #334155; border-radius: 8px; padding: 12px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    input, select, textarea, button { width: 100%; background: #0b1220; color: var(--fg); border: 1px solid #334155; border-radius: 6px; padding: 8px; font-size: 13px; }
+    button { background: #0284c7; border-color: #0369a1; font-weight: 600; cursor: pointer; margin-top: 8px; }
+    button.secondary { background: #334155; border-color: #475569; }
+    .row { display: flex; gap: 8px; }
+    .log { height: 260px; overflow-y: auto; background: #0b1220; border: 1px solid #334155; border-radius: 6px; padding: 10px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; }
+    .status { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+    .ok { color: var(--ok); } .err { color: var(--err); }
+  </style>
+</head>
+<body>
+  <h1>Hive / Mealy Studio (BIP-054)</h1>
+  <div class="status" id="status">Waiting for bitecho-mcp-v1 host init handshake...</div>
+  <div class="grid">
+    <div class="card">
+      <label>Target Peer Pubkey (Hex)</label>
+      <input id="peer" placeholder="302a300506032b6570032100...">
+      <label>Harness</label>
+      <select id="harness">
+        <option value="agy">agy (Antigravity Subagent)</option>
+        <option value="gemini">gemini</option>
+        <option value="llama">llama</option>
+        <option value="mock">mock (Dry Run)</option>
+      </select>
+      <label>Model</label>
+      <input id="model" value="gemini-2.5-pro">
+      <label>Workspace Directory</label>
+      <input id="workspace" value="/home/simonpure/src/alpeware/hive">
+      <button id="btnLaunch">Launch Mealy Agent (:mealy/launch)</button>
+      <div class="row">
+        <button id="btnList" class="secondary">List</button>
+        <button id="btnTraces" class="secondary">Traces</button>
+        <button id="btnStop" class="secondary">Stop</button>
+      </div>
+      <label>Active Session ID</label>
+      <input id="sessionId" readonly placeholder="(launch first)">
+    </div>
+    <div class="card">
+      <label>Chat &amp; Structured Traces</label>
+      <div class="log" id="log"></div>
+      <label>Message (:mealy/chat)</label>
+      <textarea id="msg" rows="2" placeholder="Ask the Mealy agent to inspect or run a task..."></textarea>
+      <button id="btnChat">Send Turn</button>
+    </div>
+  </div>
+  <script>
+    (function () {
+      const CHANNEL = "bitecho-mcp-v1";
+      let mountNonce = null;
+      let nextId = 1;
+      const pending = new Map();
+      const $ = (id) => document.getElementById(id);
+      const log = (line) => { const el = $("log"); el.textContent += line + "\n"; el.scrollTop = el.scrollHeight; };
+
+      window.addEventListener("message", (ev) => {
+        if (ev.source !== window.parent) return;
+        const msg = ev.data;
+        if (!msg || msg.channel !== CHANNEL) return;
+        if (msg.type === "init" && typeof msg.mount_nonce === "string") {
+          mountNonce = msg.mount_nonce;
+          $("status").textContent = "Connected via bitecho-mcp-v1 (" + (msg.app_origin || "sandbox") + ")";
+          $("status").className = "status ok";
+          return;
+        }
+        const p = msg.payload;
+        if (p && p.id != null && pending.has(p.id)) {
+          const { resolve } = pending.get(p.id);
+          pending.delete(p.id);
+          resolve(p);
+        }
+      });
+
+      function callCtl(cmd, args) {
+        return new Promise((resolve, reject) => {
+          if (!mountNonce) return reject(new Error("Host init handshake not received"));
+          const id = nextId++;
+          pending.set(id, { resolve, reject });
+          window.parent.postMessage({
+            channel: CHANNEL,
+            mount_nonce: mountNonce,
+            payload: {
+              jsonrpc: "2.0",
+              id,
+              method: "tools/call",
+              params: {
+                name: "bitecho_ctl",
+                arguments: { cmd, args }
+              }
+            }
+          }, "*");
+        });
+      }
+
+      async function callRpc(op, payload) {
+        const peer = $("peer").value.trim();
+        if (!peer) throw new Error("Target peer pubkey is required");
+        const sendRes = await callCtl("rpc", { peer, op, payload });
+        const sc = sendRes?.result?.structuredContent || sendRes?.result || {};
+        const reqId = sc.req_id || sc.reqId;
+        if (!reqId) return sendRes;
+        for (let i = 0; i < 240; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          const poll = await callCtl("rpc-responses", { req_id: reqId });
+          const psc = poll?.result?.structuredContent || poll?.result || {};
+          if (psc.ok === false && psc.error) throw new Error("rpc-responses error: " + psc.error);
+          if (psc.found && psc.response) return psc.response;
+        }
+        throw new Error("Timed out waiting for async peer-rpc-response (" + reqId + ")");
+      }
+
+      $("btnLaunch").onclick = async () => {
+        try {
+          const res = await callRpc("mealy/launch", {
+            harness: $("harness").value,
+            model: $("model").value.trim(),
+            "workspace-dir": $("workspace").value.trim()
+          });
+          log("[launch] " + JSON.stringify(res));
+          const sid = res?.result?.["session-id"] || res?.result?.session_id;
+          if (sid) $("sessionId").value = sid;
+        } catch (e) { log("[error] " + e.message); }
+      };
+      $("btnChat").onclick = async () => {
+        try {
+          const sid = $("sessionId").value.trim();
+          const message = $("msg").value.trim();
+          if (!sid || !message) return;
+          const res = await callRpc("mealy/chat", { "session-id": sid, message });
+          log("[chat] " + JSON.stringify(res));
+        } catch (e) { log("[error] " + e.message); }
+      };
+      $("btnTraces").onclick = async () => {
+        try {
+          const sid = $("sessionId").value.trim();
+          const res = await callRpc("mealy/traces", { "session-id": sid });
+          log("[traces] " + JSON.stringify(res));
+        } catch (e) { log("[error] " + e.message); }
+      };
+      $("btnList").onclick = async () => {
+        try { log("[list] " + JSON.stringify(await callRpc("mealy/list", {}))); }
+        catch (e) { log("[error] " + e.message); }
+      };
+      $("btnStop").onclick = async () => {
+        try {
+          const sid = $("sessionId").value.trim();
+          log("[stop] " + JSON.stringify(await callRpc("mealy/stop", { "session-id": sid })));
+        } catch (e) { log("[error] " + e.message); }
+      };
+    })();
+  </script>
+</body>
+</html>

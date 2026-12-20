@@ -8807,6 +8807,19 @@
     (cond-> {:proof/type :self}
       anchor-dac (assoc :dac anchor-dac))))
 
+(defn infer-artifact-media-type
+  "Resolves artifact media type from explicit `explicit-mt` or file path extension (Lumen M1)."
+  [path explicit-mt]
+  (let [mt (when (and (string? explicit-mt) (not (str/blank? explicit-mt)))
+             (str/trim explicit-mt))
+        lc-path (str/lower-case (str (or path "")))]
+    (cond
+      mt mt
+      (or (str/ends-with? lc-path ".html") (str/ends-with? lc-path ".htm")) "text/html; charset=utf-8"
+      (str/ends-with? lc-path ".md") "text/markdown"
+      (str/ends-with? lc-path ".json") "application/json"
+      :else "application/octet-stream")))
+
 (defn prepare-artifact-put
   "BIP-026 S4.2 (B10): Phase 1 of 2-phase fail-closed `artifact-put`.
    Validates path, payload, sequence monotonicity, and burn sufficiency WITHOUT mutating
@@ -8848,7 +8861,11 @@
            :stdout-events []}
 
           :else
-          (let [blob (data/make-blob bs)
+          (let [explicit-mt (or (get effective-map "media_type")
+                                (get effective-map "media-type")
+                                (:media-type effective-map))
+                media-type (infer-artifact-media-type path explicit-mt)
+                blob (data/make-blob bs media-type)
                 cid (:blob/cid blob)
                 local-prev-seq (long (or (get-in state [:artifact-min-seqs [subnet path]])
                                          (when-let [p (get-in state [:artifact-pointers [subnet path]])]
@@ -9062,7 +9079,11 @@
            :stdout-events []}
 
           :else
-          (let [blob (data/make-blob bs)
+          (let [explicit-mt (or (get effective-map "media_type")
+                                (get effective-map "media-type")
+                                (:media-type effective-map))
+                media-type (infer-artifact-media-type path explicit-mt)
+                blob (data/make-blob bs media-type)
                 cid (:blob/cid blob)
                 local-prev-seq (long (or (get-in st-after-burn [:artifact-min-seqs [subnet path]])
                                          (when-let [p (get-in st-after-burn [:artifact-pointers [subnet path]])]
@@ -10303,7 +10324,7 @@
                       :artifact-path
                       (let [blob-map {:blob/cid cid
                                       :blob/bytes blob-bytes
-                                      :blob/media-type "application/octet-stream"}]
+                                      :blob/media-type (infer-artifact-media-type p-path (:blob/media-type ptr))}]
                         (-> state
                             (assoc-in [:artifact-pointers [p-sub p-path]] ptr)
                             (assoc-in [:pointers [p-sub p-path]] ptr)
@@ -10316,7 +10337,7 @@
                       :storage-path
                       (let [blob-map {:blob/cid cid
                                       :blob/bytes blob-bytes
-                                      :blob/media-type "application/octet-stream"}]
+                                      :blob/media-type (infer-artifact-media-type p-path (:blob/media-type ptr))}]
                         (-> state
                             (assoc-in [:storage-pointers [p-sub p-path]] ptr)
                             (assoc-in [:pointers [p-sub p-path]] ptr)
@@ -12475,6 +12496,7 @@
                     (some? expr) (assoc :expr expr)
                     (some? payload) (assoc :payload payload)
                     (get cmd-map "app_origin") (assoc :app-origin (get cmd-map "app_origin"))
+                    (get cmd-map "app_cid") (assoc :app-cid (get cmd-map "app_cid"))
                     (get cmd-map "capability_scope") (assoc :capability-scope (get cmd-map "capability_scope")))
             wire-str (peer-rpc/encode-peer-rpc-frame frame)]
         (if-not wire-str
@@ -12645,6 +12667,56 @@
     (some? op) (str op)
     :else nil))
 
+(defn verified-member-subnets-for-peer
+  "Returns sorted vector of subnet IDs where `sender-pubkey` is a verified member
+   in local `:subnet-policies`, `[:governance :subnet-policies]`, or `:verified-subnet-members`.
+   Never trusts peer-asserted wire claims (Nexus #2, Lumen M2, Axiom M1)."
+  [state sender-pubkey]
+  (let [norm-sender (normalize-pubkey-hex sender-pubkey)]
+    (if (str/blank? norm-sender)
+      []
+      (let [pol-map (merge (when (map? (get-in state [:governance :subnet-policies]))
+                             (get-in state [:governance :subnet-policies]))
+                           (when (map? (:subnet-policies state))
+                             (:subnet-policies state)))
+            from-pols (keep (fn [[sub-id pol]]
+                              (when (map? pol)
+                                (let [members (set (keep normalize-pubkey-hex
+                                                         (concat (:members pol)
+                                                                 (:stewards pol)
+                                                                 (:authorized-members pol)
+                                                                 (:allowlist pol))))]
+                                  (when (contains? members norm-sender)
+                                    (str sub-id)))))
+                            pol-map)
+            from-verified (keep (fn [[sub-id mset]]
+                                  (when (and (coll? mset)
+                                             (contains? (set (keep normalize-pubkey-hex mset)) norm-sender))
+                                    (str sub-id)))
+                                (or (:verified-subnet-members state) {}))]
+        (vec (sort (distinct (concat from-pols from-verified))))))))
+
+(defn seed-mealy-rpc-policy
+  "Seeds `:peer-rpc-state` with the verified `bitecho.org/dev` subnet allowlist for `:mealy/*`
+   ops when `--enable-mealy-rpc` is configured on boot (Lumen M2/H3; never escalates `:sci-tier`).
+   Optionally seeds locally configured operator-verified `dev-members` pubkeys into
+   `[:verified-subnet-members \"bitecho.org/dev\"]` (never peer-asserted)."
+  ([state]
+   (seed-mealy-rpc-policy state nil))
+  ([state dev-members]
+   (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
+         mealy-ops #{:mealy/launch :mealy/chat :mealy/traces :mealy/stop :mealy/list}
+         existing-allow (set (or (get-in rpc-st [:policy :subnets "bitecho.org/dev" :allow]) #{}))
+         rpc-st' (assoc-in rpc-st [:policy :subnets "bitecho.org/dev"]
+                           (merge (get-in rpc-st [:policy :subnets "bitecho.org/dev"] {})
+                                  {:allow (into existing-allow mealy-ops)
+                                   :require-verified-member? true}))
+         norm-members (set (keep normalize-pubkey-hex (or dev-members [])))
+         existing-members (set (keep normalize-pubkey-hex (get-in state [:verified-subnet-members "bitecho.org/dev"])))]
+     (cond-> (assoc state :peer-rpc-state rpc-st')
+       (seq norm-members)
+       (assoc-in [:verified-subnet-members "bitecho.org/dev"] (into existing-members norm-members))))))
+
 (defn- handle-peer-rpc-frame-in-session
   [state session-id sender _msg-seq frame ack-env privkey-bytes transport-opts]
   (let [ftype (:bitecho/type frame)
@@ -12657,13 +12729,14 @@
     (cond
       (= ftype :peer-rpc-req)
       (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
+            verified-subnets (verified-member-subnets-for-peer state sender)
             admit-ev {:type :admit-req
                       :req-id (:req-id frame)
                       :authenticated-sender sender
                       :inner-sender (:sender frame)
                       :op (:op frame)
                       :expr (:expr frame)
-                      :member-subnets []
+                      :member-subnets verified-subnets
                       :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
                       :now-ms now-ms
                       :req-ts-ms req-ts-ms
@@ -12700,10 +12773,14 @@
                                      "session_id" session-id
                                      "from" sender
                                      "req_id" (:req-id frame)
-                                     "op" op-str}
+                                     "op" op-str
+                                     "member_subnets" verified-subnets}
                               (:sci-tier exec-fx) (assoc "tier" (name (:sci-tier exec-fx)))
                               (:expr frame) (assoc "expr" (:expr frame))
                               (some? (:payload frame)) (assoc "payload" (:payload frame))
+                              (:app-origin frame) (assoc "app_origin" (:app-origin frame))
+                              (:app-cid frame) (assoc "app_cid" (:app-cid frame))
+                              (:capability-scope frame) (assoc "capability_scope" (:capability-scope frame))
                               (:bounds exec-fx) (assoc "bounds" (:bounds exec-fx)))]
                 {:state state1
                  :net-envelopes (if ack-env [ack-env] [])
@@ -12893,6 +12970,17 @@
                          "send" (exec-send state effective-map privkey-bytes)
                          "rpc" (exec-peer-rpc-send state effective-map privkey-bytes)
                          "repl" (exec-peer-rpc-send state effective-map privkey-bytes)
+                         "rpc-responses"
+                         (let [req-id (or (get effective-map "req_id") (get effective-map "req-id") (:req-id effective-map))
+                               entry (when (and (string? req-id) (not (str/blank? req-id)))
+                                       (get-in state [:peer-rpc-responses (str/trim req-id)]))]
+                           {:state state
+                            :response (if (some? entry)
+                                        {"ok" true "found" true "req_id" (str/trim req-id)
+                                         "response" (peer-rpc/sanitize-repl-snapshot entry)}
+                                        {"ok" true "found" false "req_id" req-id})
+                            :net-envelopes []
+                            :stdout-events []})
                          "rpc-policy" (exec-peer-rpc-policy state effective-map)
                          "rpc-respond" (exec-peer-rpc-respond state effective-map privkey-bytes)
                          "inbox" (exec-inbox state effective-map)

@@ -257,11 +257,15 @@
   "BIP-052 VCS (`vcs checkout`, `vcs export-git`) verb desugaring table."
   {"vcs" {:canonical "get" :domain-cmd "vcs"}})
 
+(def peer-rpc-verb-desugar-table
+  "BIP-054 async peer-RPC response polling (`rpc-responses`) verb desugaring table."
+  {"rpc-responses" {:canonical "get" :domain-cmd "rpc-responses"}})
+
 (def all-recognized-cli-verbs-set
   "Union of all 68 legacy verbs, 12 canonical verbs, shell/runner aliases, BIP-016 Rolodex/Memento verbs,
    BIP-017a chunked-artifact verbs, BIP-017b web-release verbs, BIP-022 Stage C backup/identity verbs,
    BIP-038 onboarding faucet-claim verbs, wire-first statusz diagnostic verbs, BIP-050 archival verbs,
-   and BIP-052 VCS verbs."
+   BIP-052 VCS verbs, and BIP-054 peer-RPC response verbs."
   (-> supported-cli-verbs-set
       (into canonical-cli-verbs-set)
       (into (keys legacy-verb-desugar-table))
@@ -273,7 +277,8 @@
       (into (keys faucet-verb-desugar-table))
       (into (keys statusz-verb-desugar-table))
       (into (keys telemetry-archive-verb-desugar-table))
-      (into (keys vcs-verb-desugar-table))))
+      (into (keys vcs-verb-desugar-table))
+      (into (keys peer-rpc-verb-desugar-table))))
 
 (def known-command-flags
   "Inventory of all supported CLI flags across Bitecho shells (Rule 6)."
@@ -291,6 +296,7 @@
    "--wait-open-ms" "--block" "--until-event" "--help" "--mcp" "--mcp-port" "--mcp-host"
    "--invariant-diff-edn" "--jurisdiction-map" "--human-anchor-sunset" "--bip-cid"
    "--path" "--cid" "--file" "--out" "--local-only" "--hex" "--seq" "--authority" "--prefix" "--endpoint" "--candidates"
+   "--media-type" "--enable-mealy-rpc" "--mealy-workspace-roots" "--mealy-allow-unsandboxed" "--mealy-dev-members"
    "--nickname" "--name" "--domain"
    "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms" "--auto-update-force-http" "--trusted-deploy-authorities"
    "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"
@@ -677,6 +683,7 @@
     "--amount" "--text" "--message" "--payload-hex" "--data" "--data-hex"
     "--wait-open-ms" "--until-event"
     "--path" "--cid" "--file" "--out" "--out-file" "--hex" "--seq" "--authority" "--prefix" "--mode"
+    "--media-type" "--mealy-workspace-roots" "--mealy-dev-members"
     "--slot" "--slot-id" "--nickname" "--domain" "--capability-id" "--capability-type"
     "--price-echo" "--burn-floor" "--dac-id" "--holder" "--holder-pubkey" "--cap" "--max-amount"
     "--allowed-ops" "--ttl-epochs" "--expiry-epoch" "--expires-epoch" "--op" "--nonce"
@@ -1160,6 +1167,11 @@
           req-id (assoc "req_id" req-id)
           op (assoc "op" op)
           payload (assoc "result" payload)))
+
+      "rpc-responses"
+      (let [req-id (extract-flag-value clean-tokens "--req-id" nil)]
+        (cond-> {"cmd" "rpc-responses"}
+          req-id (assoc "req_id" req-id)))
 
       "refund-intent"
       (let [eid (or (extract-flag-value clean-tokens "--intent-id" nil)
@@ -2094,6 +2106,7 @@
             auth (or (extract-flag-value clean-tokens "--authority" nil)
                      (extract-flag-value clean-tokens "--pubkey" nil))
             cid (extract-flag-value clean-tokens "--cid" nil)
+            media-type (extract-flag-value clean-tokens "--media-type" nil)
             m {"cmd" "artifact-put" "subnet_id" sub}]
         (-> (cond-> m
               path (assoc "path" path)
@@ -2104,7 +2117,8 @@
               (some? b) (assoc "burn" b)
               relay-url (assoc "relay_url" relay-url)
               auth (assoc "authority" auth)
-              cid (assoc "cid" cid))
+              cid (assoc "cid" cid)
+              media-type (assoc "media_type" media-type))
             (assoc-relay-pool-flags clean-tokens)))
 
       "artifact-get"
@@ -2564,10 +2578,16 @@
         web-release-entry (get web-release-verb-desugar-table raw-verb)
         backup-id-entry (get backup-identity-verb-desugar-table raw-verb)
         faucet-entry (get faucet-verb-desugar-table raw-verb)
-        statusz-entry (get statusz-verb-desugar-table raw-verb)]
+        statusz-entry (get statusz-verb-desugar-table raw-verb)
+        peer-rpc-entry (get peer-rpc-verb-desugar-table raw-verb)]
     (cond
       (some? (get m "canonical_cmd"))
       m
+
+      peer-rpc-entry
+      (assoc m
+             "cmd" (:domain-cmd peer-rpc-entry)
+             "canonical_cmd" (:canonical peer-rpc-entry))
 
       legacy-entry
       (assoc m

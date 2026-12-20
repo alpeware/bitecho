@@ -26,7 +26,8 @@
     "capability-list" "capability-resolve" "inbox" "wait" "wait-event"
     "storage-get" "storage-list" "artifact-get" "artifact-list"
     "escrows" "bounties" "spend-dac-list" "vault-status"
-    "datalog-query" "tracker-live-fold" "bip-status" "petname-list"})
+    "datalog-query" "tracker-live-fold" "bip-status" "petname-list"
+    "rpc-responses"})
 
 (def forbidden-bridge-cmds
   "Commands permanently blocked across untrusted app bridges (never expose raw keys/state dumps
@@ -740,24 +741,57 @@
                     :rpc-req patched-req
                     :diagnostics []})
 
+                   ;; Lumen M1 (SID-SMUGGLE) + Axiom L1: reject explicit session_id/to on peer-allowlisted bridged rpc/repl
                  (and (= tool-name "bitecho_ctl")
                       (contains? #{"rpc" "repl"} (:cmd cls))
-                      (some? (:allowed-peers pol))
-                      (let [nested (stringify-keys-shallow (get raw-args "args"))
-                            peer (or (get nested "peer") (get cmd-map "peer") (get raw-args "peer"))]
-                        (not (contains? (set (map str (:allowed-peers pol))) (str peer)))))
+                      (or (some? (:allowed-peers pol)) (some? (:app-origin pol)))
+                      (let [nested (stringify-keys-shallow (get raw-args "args"))]
+                        (boolean (some (fn [m]
+                                         (some #(let [v (get m %)]
+                                                  (and (some? v) (not (str/blank? (str v)))))
+                                               ["session_id" "session-id" "to"]))
+                                       [raw-args nested]))))
+                 (reject-decision req-id :mcp-bridge-session-smuggle-rejected -32001
+                                  "Explicit session_id/to not permitted on peer-allowlisted bridged RPC"
+                                  :mcp-bridge-session-smuggle-rejected)
+
+                 (and (= tool-name "bitecho_ctl")
+                      (contains? #{"rpc" "repl"} (:cmd cls))
+                      (or (some? (:allowed-peers pol)) (some? (:app-origin pol)))
+                      (let [eff-peers (set (map #(str/lower-case (str/trim (str %))) (or (:allowed-peers pol) #{})))
+                            nested (stringify-keys-shallow (get raw-args "args"))
+                            nested-peer (get nested "peer")
+                            top-peer (get raw-args "peer")
+                            peer-raw (or nested-peer top-peer)
+                            peer-norm (when (string? peer-raw) (str/lower-case (str/trim peer-raw)))
+                            conflict? (and (some? nested-peer) (some? top-peer)
+                                           (not= (str/lower-case (str/trim (str nested-peer)))
+                                                 (str/lower-case (str/trim (str top-peer)))))]
+                        (or conflict?
+                            (nil? peer-norm)
+                            (not (contains? eff-peers peer-norm)))))
                  (reject-decision req-id :mcp-bridge-peer-not-permitted -32001
                                   "Target peer not permitted by app manifest"
                                   :mcp-bridge-peer-not-permitted)
 
                  (and (= tool-name "bitecho_ctl")
                       (contains? #{"rpc" "repl"} (:cmd cls))
-                      (some? (:allowed-ops pol))
-                      (let [nested (stringify-keys-shallow (get raw-args "args"))
-                            op (if (= "repl" (:cmd cls))
-                                 "sci-eval"
-                                 (or (get nested "op") (get cmd-map "op") (get raw-args "op")))]
-                        (not (contains? (set (map str (:allowed-ops pol))) (str op)))))
+                      (or (some? (:allowed-ops pol)) (some? (:app-origin pol)))
+                      (let [norm-op (fn [v]
+                                      (when (some? v)
+                                        (let [s (str/trim (str v))]
+                                          (if (str/starts-with? s ":") (subs s 1) s))))
+                            eff-ops (set (keep norm-op (or (:allowed-ops pol) #{})))
+                            nested (stringify-keys-shallow (get raw-args "args"))
+                            nested-op (norm-op (get nested "op"))
+                            top-op (norm-op (get raw-args "op"))
+                            op-conflict? (and (some? nested-op) (some? top-op) (not= nested-op top-op))
+                            op-norm (if (= "repl" (:cmd cls))
+                                      "sci-eval"
+                                      (or nested-op top-op))]
+                        (or op-conflict?
+                            (nil? op-norm)
+                            (not (contains? eff-ops op-norm)))))
                  (reject-decision req-id :mcp-bridge-op-not-permitted -32001
                                   "RPC operation not permitted by app manifest"
                                   :mcp-bridge-op-not-permitted)
@@ -768,13 +802,20 @@
                  (let [is-bridged-rpc? (and (= tool-name "bitecho_ctl")
                                             (contains? #{"rpc" "repl"} (:cmd cls)))
                        patched-req (if (and is-bridged-rpc?
-                                            (or (:app-origin pol) (:app-cid pol) (:capability-scope pol)))
-                                     (let [nested (stringify-keys-shallow (get raw-args "args"))
+                                            (or (:app-origin pol) (:app-cid pol) (:capability-scope pol)
+                                                (some? (:allowed-peers pol))))
+                                     (let [nested (-> (stringify-keys-shallow (get raw-args "args"))
+                                                      (dissoc "session_id" "session-id" "to"))
+                                           clean-top (dissoc raw-args "app_origin" "app_cid" "capability_scope"
+                                                             "peer" "session_id" "session-id" "to")
+                                           peer-val (or (get nested "peer") (get raw-args "peer"))
                                            stamped (cond-> nested
+                                                     (string? peer-val) (assoc "peer" (str/lower-case (str/trim peer-val)))
                                                      (:app-origin pol) (assoc "app_origin" (str (:app-origin pol)))
                                                      (:app-cid pol) (assoc "app_cid" (str (:app-cid pol)))
                                                      (:capability-scope pol) (assoc "capability_scope" (str (:capability-scope pol))))]
-                                       (assoc-in raw-req ["params" "arguments" "args"] stamped))
+                                       (assoc-in raw-req ["params" "arguments"]
+                                                 (assoc clean-top "args" stamped)))
                                      raw-req)
                        grant-key (when (and (:app-origin pol) (:app-cid pol))
                                    [(str (:app-origin pol)) (str (:app-cid pol))])]

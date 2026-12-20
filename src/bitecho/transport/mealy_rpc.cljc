@@ -250,22 +250,33 @@
            :args ["--model" m "--" p]
            :cwd workspace-dir})))))
 
+(def default-max-reply-bytes
+  "Default maximum UTF-8 byte length of a single `:mealy/chat` reply (Axiom L2)."
+  32768)
+
+(defn- clamp-long
+  [v lo hi default-val]
+  (if (integer? v)
+    (max (long lo) (min (long hi) (long v)))
+    (long default-val)))
+
 (defn init-state
-  "Creates initial single-authority pure Mealy RPC state map (default-deny)."
+  "Creates initial single-authority pure Mealy RPC state map (default-deny, clamped quotas)."
   [& [opts]]
-  (let [o (or opts {})]
+  (let [o (if (map? opts) opts {})]
     {:enabled? (boolean (:enabled? o))
      :workspace-roots (vec (or (:workspace-roots o) []))
      :sandbox-mode (or (:sandbox-mode o) :none)
      :allow-unsandboxed? (boolean (:allow-unsandboxed? o))
      :allowed-models (when-let [am (:allowed-models o)] (set (map str am)))
-     :max-sessions (long (or (:max-sessions o) default-max-sessions))
-     :max-sessions-per-owner (long (or (:max-sessions-per-owner o) default-max-sessions-per-owner))
-     :max-message-bytes (long (or (:max-message-bytes o) default-max-message-bytes))
-     :max-traces-per-session (long (or (:max-traces-per-session o) default-max-traces-per-session))
-     :max-trace-bytes (long (or (:max-trace-bytes o) default-max-trace-bytes))
-     :rate-window-ms (long (or (:rate-window-ms o) default-rate-window-ms))
-     :max-ops-per-owner-per-window (long (or (:max-ops-per-owner-per-window o) default-max-ops-per-owner-per-window))
+     :max-sessions (clamp-long (:max-sessions o) 1 32 default-max-sessions)
+     :max-sessions-per-owner (clamp-long (:max-sessions-per-owner o) 1 16 default-max-sessions-per-owner)
+     :max-message-bytes (clamp-long (:max-message-bytes o) 32 262144 default-max-message-bytes)
+     :max-reply-bytes (clamp-long (:max-reply-bytes o) 256 262144 default-max-reply-bytes)
+     :max-traces-per-session (clamp-long (:max-traces-per-session o) 1 1000 default-max-traces-per-session)
+     :max-trace-bytes (clamp-long (:max-trace-bytes o) 256 65536 default-max-trace-bytes)
+     :rate-window-ms (clamp-long (:rate-window-ms o) 1000 600000 default-rate-window-ms)
+     :max-ops-per-owner-per-window (clamp-long (:max-ops-per-owner-per-window o) 1 500 default-max-ops-per-owner-per-window)
      :generation 1
      :sessions {}
      :owner-rate-windows {}
@@ -317,15 +328,9 @@
       {:truncated? true :preview (subs rendered 0 (min (count rendered) (max 64 (quot max-bytes 2))))}
       redacted)))
 
-(defn- clamp-long
-  [v lo hi default-val]
-  (if (integer? v)
-    (max (long lo) (min (long hi) (long v)))
-    (long default-val)))
-
 (defn- handle-launch
   [st {:keys [req-id authenticated-sender now-ms payload]}]
-  (let [p (or payload {})
+  (let [p (if (map? payload) payload {})
         sid-res (validate-session-id (:session-id p))
         h-res (normalize-harness (or (:harness p) :mock))
         m-res (validate-model (:model p) (:allowed-models st))
@@ -377,7 +382,7 @@
 
 (defn- handle-chat
   [st {:keys [req-id authenticated-sender now-ms payload]}]
-  (let [p (or payload {})
+  (let [p (if (map? payload) payload {})
         sid (:session-id p)
         msg (:message p)
         sess (get-in st [:sessions sid])
@@ -418,10 +423,10 @@
 
 (defn- handle-traces
   [st {:keys [req-id authenticated-sender now-ms payload]}]
-  (let [p (or payload {})
+  (let [p (if (map? payload) payload {})
         sid (:session-id p)
         sess (get-in st [:sessions sid])
-        since-seq (long (or (:since-seq p) 0))
+        since-seq (clamp-long (:since-seq p) 0 1000000000 0)
         lim (clamp-long (:limit p) 1 max-traces-limit default-traces-limit)]
     (cond
       (nil? sess) (deny st req-id :mealy/traces :mealy-session-not-found nil)
@@ -442,7 +447,7 @@
 
 (defn- handle-stop
   [st {:keys [req-id authenticated-sender payload]}]
-  (let [sid (:session-id (or payload {}))
+  (let [sid (:session-id (if (map? payload) payload {}))
         sess (get-in st [:sessions sid])]
     (cond
       (nil? sess) (deny st req-id :mealy/stop :mealy-session-not-found nil)
@@ -481,7 +486,12 @@
        [{:effect :diagnose :type :diagnose :reason :mealy-stale-turn-callback
          :session-id session-id :generation generation :turn-id turn-id}]]
       (let [req-id (:in-flight-req-id sess)
-            clean-reply (when (some? reply) (peer-rpc/redact-string-secrets (str reply)))
+            max-rb (:max-reply-bytes st default-max-reply-bytes)
+            redacted-reply (when (some? reply) (peer-rpc/redact-string-secrets (str reply)))
+            truncated? (boolean (and redacted-reply (> (utf8-byte-len redacted-reply) max-rb)))
+            clean-reply (if truncated?
+                          (str (subs redacted-reply 0 (min (count redacted-reply) (max 64 (quot max-rb 2)))) "...[TRUNCATED]")
+                          redacted-reply)
             trace-entry {:seq (:turn-seq sess)
                          :turn-id turn-id
                          :ts-ms (long (or now-ms 0))

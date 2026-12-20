@@ -48,7 +48,8 @@
     "--no-connect" "--connect" "--no-auto-register-home-set" "--auto-register-home-set"
     "--auto-update-force-http" "--enforce-deploy-quorum" "--reset-network-state"
     "--require-pqc-identity" "--require-pqc" "--turn-force-relay"
-    "--revoke" "--enable-peer-devops-admin"})
+    "--revoke" "--enable-peer-devops-admin"
+    "--enable-mealy-rpc" "--mealy-allow-unsandboxed"})
 
 (defn parse-bool-flag-value
   "Pure strict parser for `--bool-flag=<val>` (`BIP-048` Wave 2 Patch 10 / Axiom+Prism M1).
@@ -419,6 +420,20 @@
         turn-password (extract-non-empty-flag clean-args "--turn-password" nil)
         turn-realm (extract-non-empty-flag clean-args "--turn-realm" nil)
         turn-force-relay? (has-bool-flag? clean-args "--turn-force-relay")
+        enable-mealy-rpc? (has-bool-flag? clean-args "--enable-mealy-rpc")
+        mealy-allow-unsandboxed? (has-bool-flag? clean-args "--mealy-allow-unsandboxed")
+        mealy-workspace-roots-raw (extract-non-empty-flag clean-args "--mealy-workspace-roots" nil)
+        mealy-workspace-roots (when mealy-workspace-roots-raw
+                                (->> (str/split mealy-workspace-roots-raw #",")
+                                     (map str/trim)
+                                     (remove str/blank?)
+                                     vec))
+        mealy-dev-members-raw (extract-non-empty-flag clean-args "--mealy-dev-members" nil)
+        mealy-dev-members (when mealy-dev-members-raw
+                            (->> (str/split mealy-dev-members-raw #",")
+                                 (map str/trim)
+                                 (remove str/blank?)
+                                 vec))
         turn-config (when (or turn-server turn-username turn-password turn-realm turn-force-relay?)
                       (let [[h p] (when turn-server (str/split turn-server #":" 2))]
                         {:server-host (or h "127.0.0.1")
@@ -548,4 +563,8 @@
       (some? max-config-seq-floor-jump) (assoc :max-config-seq-floor-jump max-config-seq-floor-jump)
       relay-url (assoc :relay-url relay-url)
       (seq relay-urls) (assoc :relay-urls relay-urls)
-      turn-config (assoc :turn-config turn-config))))
+      turn-config (assoc :turn-config turn-config)
+      enable-mealy-rpc? (assoc :enable-mealy-rpc? true)
+      mealy-allow-unsandboxed? (assoc :mealy-allow-unsandboxed? true)
+      (seq mealy-workspace-roots) (assoc :mealy-workspace-roots mealy-workspace-roots)
+      (seq mealy-dev-members) (assoc :mealy-dev-members mealy-dev-members))))

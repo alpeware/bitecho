@@ -36,6 +36,7 @@
             [bitecho.bip053-pr1-peer-rpc-policy-and-sci-test]
             [bitecho.bip053-pr2-e2ee-peer-rpc-and-shells-test]
             [bitecho.bip054-pr1-mealy-rpc-and-hosted-html-test]
+            [bitecho.bip054-pr2-shells-and-studio-app-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
@@ -326,6 +327,7 @@
                'bitecho.bip053-pr1-peer-rpc-policy-and-sci-test
                'bitecho.bip053-pr2-e2ee-peer-rpc-and-shells-test
                'bitecho.bip054-pr1-mealy-rpc-and-hosted-html-test
+               'bitecho.bip054-pr2-shells-and-studio-app-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)
