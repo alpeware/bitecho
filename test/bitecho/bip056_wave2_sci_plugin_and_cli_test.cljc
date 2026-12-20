@@ -9,7 +9,8 @@
      `:plugin-step-limit`, `:plugin-call-depth-limit`, literal-delimiter `split`).
    - `S-BIP056-R5`: End-to-end zero-roll lifecycle (`install -> enable -> invoke ->
      upgrade -> rollback -> disable`) + `--enable-plugin-rpc` CLI args/flag inventory."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.core.data :as data]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.args :as light-args]
             [bitecho.light-node.cli :as light-cli]
@@ -351,3 +352,70 @@
       (is (= "plugin" (:verb parsed)))
       (is (true? (get help "ok")) (pr-str help))
       (is (= "plugin" (get help "verb"))))))
+
+(deftest wave2b-pre-enablement-hardening-test
+  (testing "M1: reload-durable-pins restores verified plugins & fails closed on tampered/missing blobs"
+    (let [b1 (make-bundle 1 echo-calc-v1-source)
+          op-pol {:granted-capabilities #{:cap/kv-scoped}
+                  :caller-policy {:required-subnet "bitecho.org/dev" :allow-dac-scope? true}}
+          [r1 _] (prpc/transition-plugin-registry
+                  (prpc/init-plugin-registry {:allow-describe? true})
+                  {:type :install-plugin
+                   :manifest-bytes (:manifest-bytes b1)
+                   :expected-manifest-cid (:manifest-cid b1)
+                   :source-bytes (:source-bytes b1)
+                   :expected-authority pk-auth
+                   :actual-authority pk-auth
+                   :operator-policy op-pol
+                   :now-ms 1000})
+          [_ fx-en] (prpc/transition-plugin-registry r1 {:type :enable-plugin :service-id "echo-calc" :now-ms 1001})
+          pins (:pins (first (filter #(= :persist-plugin-pins (:effect %)) fx-en)))
+          blobs {(:manifest-cid b1) (:manifest-bytes b1)
+                 (:source-cid b1) (:source-bytes b1)}
+          reloaded (prpc/reload-durable-pins {:allow-describe? true} pins blobs 2000)
+          tampered (prpc/reload-durable-pins {:allow-describe? true} pins
+                                             (assoc blobs (:source-cid b1) (fressian/utf8->bytes "(defn handle [c p] {})"))
+                                             2000)]
+      (is (true? (get-in reloaded [:registry :allow-describe?])))
+      (is (true? (get-in reloaded [:registry :plugins "echo-calc" :enabled?])))
+      (is (= (:source b1) (get-in reloaded [:sources (:source-cid b1)])))
+      (is (empty? (:diagnostics reloaded)))
+      (is (nil? (get-in tampered [:registry :plugins "echo-calc"])))
+      (is (= :plugin-source-cid-mismatch (:reason (first (:diagnostics tampered)))))))
+
+  (testing "M2: verify-signed-pointer-for-plugin-install verifies cryptographic pointer signature & target"
+    (let [kp (crypto/generate-keypair)
+          auth-hex (fressian/bytes->hex (:public kp))
+          b1 (make-bundle 1 echo-calc-v1-source)
+          ptr (data/sign-pointer (:private kp)
+                                 {:pointer/subnet "bitecho.org/dev"
+                                  :pointer/path "plugins/echo-calc.edn"
+                                  :pointer/seq 1
+                                  :pointer/authority auth-hex
+                                  :pointer/target (:manifest-cid b1)
+                                  :pointer/leader-term 1
+                                  :pointer/proof {:proof/type :self}})
+          v-ok (prpc/verify-signed-pointer-for-plugin-install ptr (:manifest-cid b1))
+          v-bad-target (prpc/verify-signed-pointer-for-plugin-install ptr (apply str (repeat 64 "0")))
+          v-bad-sig (prpc/verify-signed-pointer-for-plugin-install (assoc ptr :pointer/sig "0000") (:manifest-cid b1))]
+      (is (true? (:ok? v-ok)) (pr-str v-ok))
+      (is (= auth-hex (:actual-authority v-ok)))
+      (is (= :plugin-pointer-target-mismatch (:error v-bad-target)))
+      (is (= :plugin-pointer-signature-invalid (:error v-bad-sig)))))
+
+  (testing "L1 + --plugin-allow-describe: prune-cancelled-reply-routes & opt-in flag"
+    (let [r0 {[pk-caller :plugin.echo-calc/eval "q-1"] {:session-id "s1" :op-str "plugin.echo-calc/eval"}
+              [pk-caller :plugin.echo-calc/eval "q-2"] {:session-id "s2" :op-str "plugin.echo-calc/eval"}}
+          r1 (prpc/prune-cancelled-reply-routes
+              r0 [{:effect :send-peer-rpc-res
+                   :sender pk-caller
+                   :op :plugin.echo-calc/eval
+                   :req-id "q-1"
+                   :response {:ok? false :error :plugin-cancelled-by-lifecycle}}])
+          p-off (light-args/parse-light-node-args ["serve" "--state-dir" "/tmp/x"] {})
+          p-on (light-args/parse-light-node-args ["serve" "--state-dir" "/tmp/x" "--plugin-allow-describe"] {})]
+      (is (= 1 (count r1)))
+      (is (contains? r1 [pk-caller :plugin.echo-calc/eval "q-2"]))
+      (is (not (:plugin-allow-describe? p-off)))
+      (is (true? (:plugin-allow-describe? p-on)))
+      (is (some #{"--plugin-allow-describe"} light-cli/known-command-flags)))))

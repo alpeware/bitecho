@@ -7178,6 +7178,41 @@
         (node-shell/atomic-write-file! pfile (pr-str (or pins {})) 0600))
       (catch :default _ nil))))
 
+(defn- persist-plugin-blob-node!
+  "Persists content-addressed plugin manifest/source bytes under `<state-dir>/plugins/<cid>.blob` (`0600`)."
+  [state-dir cid bytes-u8]
+  (when (and (string? state-dir) (not (str/blank? state-dir)) (string? cid) bytes-u8)
+    (try
+      (let [pdir (.join ^js node-path state-dir "plugins")
+            bfile (.join ^js node-path pdir (str cid ".blob"))]
+        (when-not (.existsSync ^js node-fs pdir)
+          (.mkdirSync ^js node-fs pdir #js {"recursive" true "mode" 0700}))
+        (node-shell/atomic-write-file! bfile (js/Buffer.from bytes-u8) 0600))
+      (catch :default _ nil))))
+
+(defn- load-plugin-pins-node!
+  "Reloads durable `plugins-pins.edn` + content-addressed plugin blobs on boot (`Lumen M1`).
+   Every blob is re-verified `SHA-256 == cid` fail-closed via `plugin-rpc/reload-durable-pins`."
+  [state-dir opts]
+  (let [init-opts {:allow-describe? (true? (:plugin-allow-describe? opts))}
+        pfile (when (and (string? state-dir) (not (str/blank? state-dir)))
+                (.join ^js node-path state-dir "plugins-pins.edn"))]
+    (if-not (and pfile (.existsSync ^js node-fs pfile))
+      {:registry (plugin-rpc/init-plugin-registry init-opts) :sources {} :reply-routes {}}
+      (try
+        (let [pins (edn/read-string (.readFileSync ^js node-fs pfile "utf8"))
+              pdir (.join ^js node-path state-dir "plugins")
+              lookup (fn [cid]
+                       (let [bf (.join ^js node-path pdir (str cid ".blob"))]
+                         (when (.existsSync ^js node-fs bf)
+                           (js/Uint8Array. (.readFileSync ^js node-fs bf)))))
+              reloaded (plugin-rpc/reload-durable-pins init-opts pins lookup (.now js/Date))]
+          {:registry (:registry reloaded)
+           :sources (:sources reloaded)
+           :reply-routes {}})
+        (catch :default _
+          {:registry (plugin-rpc/init-plugin-registry init-opts) :sources {} :reply-routes {}})))))
+
 (defn- parse-caps-csv
   [raw]
   (if (and (string? raw) (not (str/blank? raw)))
@@ -7226,13 +7261,19 @@
                                                   srcs1 (if (and extra-src ok-ev?)
                                                           (assoc srcs0 (:source-cid extra-src) (:source-str extra-src))
                                                           srcs0)
-                                                  srcs2 (prune-unreferenced-plugin-sources nxt srcs1)]
+                                                  srcs2 (prune-unreferenced-plugin-sources nxt srcs1)
+                                                  routes' (plugin-rpc/prune-cancelled-reply-routes
+                                                           (get-in rt [:plugin-rpc :reply-routes]) fx)]
                                               (reset! fx-cell fx)
                                               (-> rt
                                                   (assoc-in [:plugin-rpc :registry] nxt)
-                                                  (assoc-in [:plugin-rpc :sources] srcs2)))))
+                                                  (assoc-in [:plugin-rpc :sources] srcs2)
+                                                  (assoc-in [:plugin-rpc :reply-routes] routes')))))
                               fx @fx-cell
                               diag (first (filter #(= :diagnose (:effect %)) fx))]
+                          (when (and extra-src (not diag))
+                            (persist-plugin-blob-node! state-dir (:manifest-cid extra-src) (:manifest-bytes extra-src))
+                            (persist-plugin-blob-node! state-dir (:source-cid extra-src) (:source-bytes extra-src)))
                           (doseq [f fx]
                             (when (= :persist-plugin-pins (:effect f))
                               (persist-plugin-pins-node! state-dir (:pins f))))
@@ -7267,11 +7308,42 @@
                 sfile (get cmd-map "source_file")
                 mcid (get cmd-map "manifest_cid")
                 auth (get cmd-map "authority")
+                ptr-path (get cmd-map "pointer_path")
+                local-only? (true? (get cmd-map "local_only"))
                 req-sub (get cmd-map "subnet_id")
-                caps (parse-caps-csv (get cmd-map "grant_caps"))]
-            (if-not (and (string? mfile) (string? sfile) (string? mcid) (string? auth))
-              (done-fn {"ok" false "error" "missing-install-args"
-                        "required" ["--file" "--in" "--cid" "--authority"]})
+                caps (parse-caps-csv (get cmd-map "grant_caps"))
+                core-st (:core @rt-atom)]
+            (cond
+              (and (string? ptr-path) (string? mcid) (string? auth) (string? req-sub))
+              (let [ptr (get-in core-st [:artifact-pointers [req-sub ptr-path]])
+                    vptr (plugin-rpc/verify-signed-pointer-for-plugin-install ptr mcid)]
+                (if-not (:ok? vptr)
+                  (done-fn {"ok" false "error" (name (:error vptr)) "detail" (:detail vptr)})
+                  (let [mblob (or (get-in core-st [:artifact-blobs mcid]) (get-in core-st [:blobs mcid]))
+                        mbytes (:blob/bytes mblob)
+                        m-parsed (when mbytes
+                                   (try (edn/read-string (fressian/bytes->utf8 mbytes)) (catch :default _ nil)))
+                        scid (:source-cid m-parsed)
+                        sblob (when scid (or (get-in core-st [:artifact-blobs scid]) (get-in core-st [:blobs scid])))
+                        sbytes (:blob/bytes sblob)
+                        sstr (when sbytes (fressian/bytes->utf8 sbytes))
+                        op-pol {:granted-capabilities caps
+                                :caller-policy {:required-subnet req-sub :allow-dac-scope? true}}]
+                    (if-not (and mbytes sbytes)
+                      (done-fn {"ok" false "error" "plugin-artifact-blobs-not-hydrated"
+                                "manifest_cid" mcid "source_cid" scid})
+                      (apply-ev! {:type :install-plugin
+                                  :manifest-bytes mbytes
+                                  :expected-manifest-cid mcid
+                                  :source-bytes sbytes
+                                  :expected-authority auth
+                                  :actual-authority (:actual-authority vptr)
+                                  :operator-policy op-pol
+                                  :now-ms now-ms}
+                                 {:manifest-cid mcid :manifest-bytes mbytes
+                                  :source-cid scid :source-bytes sbytes :source-str sstr})))))
+
+              (and local-only? (string? mfile) (string? sfile) (string? mcid) (string? auth))
               (try
                 (let [mbytes (js/Uint8Array. (.readFileSync ^js node-fs mfile))
                       sbytes (js/Uint8Array. (.readFileSync ^js node-fs sfile))
@@ -7288,10 +7360,15 @@
                               :actual-authority auth
                               :operator-policy op-pol
                               :now-ms now-ms}
-                             {:source-cid scid :source-str sstr}))
+                             {:manifest-cid mcid :manifest-bytes mbytes
+                              :source-cid scid :source-bytes sbytes :source-str sstr}))
                 (catch :default e
                   (done-fn {"ok" false "error" "plugin-file-read-failed"
-                            "detail" (peer-rpc/sanitize-error-detail (or (.-message e) (str e)))})))))
+                            "detail" (peer-rpc/sanitize-error-detail (or (.-message e) (str e)))})))
+
+              :else
+              (done-fn {"ok" false "error" "missing-install-args"
+                        "required" "either (--path --subnet-id --cid --authority) or (--local-only --file --in --cid --authority)"})))
 
           "enable" (apply-ev! {:type :enable-plugin :service-id svc :now-ms now-ms} nil)
           "disable" (apply-ev! {:type :disable-plugin :service-id svc :now-ms now-ms} nil)
@@ -7384,8 +7461,9 @@
                 (reply! (boolean (:ok? cr)) (:data cr) (:error cr)))
 
               exec-fx
-              ;; Drain initial + any promoted queued `:execute-plugin-invoke` effects (`Lumen H1`)
-              (loop [cur-exec exec-fx]
+              ;; Drain initial + any promoted queued `:execute-plugin-invoke` effects (`Lumen H1`, `Axiom L2`)
+              (loop [cur-exec exec-fx
+                     initial? true]
                 (when cur-exec
                   (let [svc (:service-id cur-exec)
                         rt-snap @runtime-atom
@@ -7393,6 +7471,19 @@
                         src-cid (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :source-cid])
                         src-str (get-in rt-snap [:plugin-rpc :sources src-cid])
                         hsym (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :manifest :handler-symbol])
+                        caller-subs (set (light-core/verified-member-subnets-for-peer cur-core (:sender cur-exec)))
+                        op-art-pol {:allowed-subnets (set (keep identity [(get-in rt-snap [:plugin-rpc :registry :plugins svc :active :effective-caller-policy :required-subnet])]))
+                                    :allowed-prefixes ["plans/" "docs/"]}
+                        art-ro-fn (fn [{:keys [subnet cid path max-bytes]}]
+                                    (let [blob (if cid
+                                                 (or (get-in cur-core [:artifact-blobs cid]) (get-in cur-core [:blobs cid]))
+                                                 (when-let [t (get-in cur-core [:artifact-pointers [subnet path] :pointer/target])]
+                                                   (or (get-in cur-core [:artifact-blobs t]) (get-in cur-core [:blobs t]))))
+                                          bs (:blob/bytes blob)]
+                                      (cond
+                                        (nil? bs) {:ok? false :error :artifact-not-found}
+                                        (> (fressian/count-bytes bs) max-bytes) {:ok? false :error :artifact-too-large}
+                                        :else {:ok? true :text (try (fressian/bytes->utf8 bs) (catch :default _ nil))})))
                         eval-res (if-not (string? src-str)
                                    {:ok? false :error :plugin-source-not-loaded :steps 0 :alloc-bytes 0 :duration-ms 0}
                                    (sci-plugin/eval-plugin-invocation
@@ -7408,6 +7499,9 @@
                                      :payload (:payload cur-exec)
                                      :capabilities (:capabilities cur-exec)
                                      :bounds (:bounds cur-exec)
+                                     :artifact-ro-fn art-ro-fn
+                                     :operator-artifact-policy op-art-pol
+                                     :caller-authorized-subnets caller-subs
                                      :snapshot (when (contains? (:capabilities cur-exec) :cap/snapshot-ro)
                                                  {:status {:finalized-epoch (:finalized-epoch cur-core)
                                                            :version (or (:version cur-core) "unknown")}
@@ -7435,15 +7529,18 @@
                           res-fx (first (filter #(= :send-peer-rpc-res (:effect %)) cfx))
                           next-exec (first (filter #(= :execute-plugin-invoke (:effect %)) cfx))
                           rt-info @route-cell
-                          resp (:response res-fx)]
+                          resp (:response res-fx)
+                          target-sid (or (:session-id rt-info) (when initial? sid-wire))]
                       (when resp
-                        (reply-for! (or (:session-id rt-info) sid-wire)
-                                    (:req-id cur-exec)
-                                    (or (:op-str rt-info) op-str)
-                                    (boolean (:ok? resp))
-                                    (:data resp)
-                                    (:error resp)))
-                      (recur next-exec)))))
+                        (if target-sid
+                          (reply-for! target-sid
+                                      (:req-id cur-exec)
+                                      (or (:op-str rt-info) op-str)
+                                      (boolean (:ok? resp))
+                                      (:data resp)
+                                      (:error resp))
+                          (swap! runtime-atom update-in [:plugin-rpc :registry :diagnostics :plugin-missing-reply-route] (fnil inc 0))))
+                      (recur next-exec false)))))
 
               diag-fx
               (reply! false nil (:reason diag-fx))
@@ -7757,8 +7854,7 @@
                                                            :sandbox-mode :none
                                                            :allow-unsandboxed? (boolean (:mealy-allow-unsandboxed? opts))})
                                                   :procs {}}
-                                      :plugin-rpc {:registry (plugin-rpc/init-plugin-registry)
-                                                   :sources {}}
+                                      :plugin-rpc (load-plugin-pins-node! state-dir opts)
                                       :p2p {:peers {} :ingress {} :mdns (mdns/init-mdns-table)}
                                       :control {:queue [] :processing? false :shutting-down? false
                                                 :maint-timer nil :stop-updater nil :conn-opts nil

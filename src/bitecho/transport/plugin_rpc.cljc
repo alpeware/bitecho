@@ -17,7 +17,8 @@
      realized vectors for `concat`/`keys`/`vals`; literal-substring-only `split`.
    - Scoped idempotency ring buffer keyed by `[sender service-id op req-id]` with
      `:payload-sha256` verification (`:plugin-idempotency-payload-mismatch`)."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.core.data :as data]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.set :as set]
@@ -971,7 +972,7 @@
       (assoc-in [:diagnostics :last-error] reason)))
 
 (defn- build-durable-pins
-  "Extracts non-secret durable pin descriptors for `plugins-pins.edn` (`Prism L2`)."
+  "Extracts non-secret durable pin descriptors for `plugins-pins.edn` (`Prism L2`, `M1`)."
   [plugins]
   (into {}
         (map (fn [[svc p]]
@@ -980,8 +981,50 @@
                      :source-cid (get-in p [:active :source-cid])
                      :authority (get-in p [:active :authority])
                      :version (get-in p [:active :manifest :version])
-                     :enabled? (boolean (:enabled? p))}]))
+                     :enabled? (boolean (:enabled? p))
+                     :operator-policy {:granted-capabilities (get-in p [:active :effective-capabilities])
+                                       :bounds (get-in p [:active :effective-bounds])
+                                       :caller-policy (get-in p [:active :effective-caller-policy])}}]))
         plugins))
+
+(defn verify-signed-pointer-for-plugin-install
+  "Verifies a signed artifact pointer for non-local plugin installation (`Axiom M1` / `Lumen M2`).
+   Derives `:actual-authority` strictly from the cryptographically verified `:pointer/authority`
+   (never self-asserted) and checks `(:pointer/target pointer) == expected-manifest-cid`."
+  [pointer expected-manifest-cid]
+  (let [exp-cid (norm-cid64 expected-manifest-cid)
+        vptr (when (map? pointer) (data/verify-pointer pointer))
+        target (norm-cid64 (:pointer/target pointer))
+        actual-auth (norm-pk (:pointer/authority pointer))]
+    (cond
+      (not (and (map? vptr) (true? (:ok? vptr))))
+      (fail-diag :plugin-pointer-signature-invalid {:detail (:error vptr)})
+
+      (or (nil? exp-cid) (not= target exp-cid))
+      (fail-diag :plugin-pointer-target-mismatch {:expected exp-cid :actual target})
+
+      (nil? actual-auth)
+      (fail-diag :plugin-authority-mismatch {:detail "missing-pointer-authority"})
+
+      :else
+      {:ok? true
+       :actual-authority actual-auth
+       :manifest-cid target
+       :seq (:pointer/seq pointer)})))
+
+(defn prune-cancelled-reply-routes
+  "Removes `[sender op req-id]` entries from `reply-routes` for any cancelled invocations
+   emitted by `cancel-pending-for-service` (`Axiom L1` / `Lumen L1`)."
+  [reply-routes effects]
+  (let [drop-keys (into []
+                        (keep (fn [fx]
+                                (when (and (= :send-peer-rpc-res (:effect fx))
+                                           (= :plugin-cancelled-by-lifecycle (get-in fx [:response :error])))
+                                  [(norm-pk (:sender fx)) (:op fx) (:req-id fx)])))
+                        effects)]
+    (if (seq drop-keys)
+      (apply dissoc (or reply-routes {}) drop-keys)
+      (or reply-routes {}))))
 
 (defn- parse-service-from-op
   [op]
@@ -1425,3 +1468,44 @@
               [st' fx])))
 
         (fail :plugin-unknown-event {:event-type (:type event)})))))
+
+(defn reload-durable-pins
+  "Purely reloads persisted `plugins-pins.edn` entries at boot (`Prism L2` / `Lumen M1`).
+   Verifies every manifest & source blob fail-closed via `:install-plugin` (+ `:enable-plugin`
+   when `:enabled? true`). Any missing or tampered blob fails closed with a counted `:diagnose`
+   and is NOT enabled. Returns `{:registry reg' :sources {scid src-str} :diagnostics [...]}`."
+  [init-opts pins blob-lookup-fn now-ms]
+  (let [reg0 (init-plugin-registry init-opts)]
+    (reduce-kv
+     (fn [{:keys [registry sources diagnostics]} svc pin]
+       (let [mcid (norm-cid64 (:manifest-cid pin))
+             scid (norm-cid64 (:source-cid pin))
+             auth (norm-pk (:authority pin))
+             mbytes (when mcid (blob-lookup-fn mcid))
+             sbytes (when scid (blob-lookup-fn scid))
+             [reg1 fx1] (transition-plugin-registry
+                         registry
+                         {:type :install-plugin
+                          :manifest-bytes mbytes
+                          :expected-manifest-cid mcid
+                          :source-bytes sbytes
+                          :expected-authority auth
+                          :actual-authority auth
+                          :operator-policy (or (:operator-policy pin) {})
+                          :now-ms (long (or now-ms 0))})
+             diags1 (filterv #(= :diagnose (:effect %)) fx1)]
+         (if (seq diags1)
+           {:registry reg1
+            :sources sources
+            :diagnostics (into diagnostics diags1)}
+           (let [sstr (try (fressian/bytes->utf8 sbytes) (catch #?(:clj Throwable :cljs :default) _ nil))
+                 [reg2 fx2] (if (true? (:enabled? pin))
+                              (transition-plugin-registry
+                               reg1 {:type :enable-plugin :service-id svc :now-ms (long (or now-ms 0))})
+                              [reg1 []])
+                 diags2 (filterv #(= :diagnose (:effect %)) fx2)]
+             {:registry reg2
+              :sources (if (string? sstr) (assoc sources scid sstr) sources)
+              :diagnostics (into diagnostics diags2)}))))
+     {:registry reg0 :sources {} :diagnostics []}
+     (or pins {}))))
