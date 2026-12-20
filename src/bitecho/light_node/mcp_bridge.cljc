@@ -29,9 +29,11 @@
     "datalog-query" "tracker-live-fold" "bip-status" "petname-list"})
 
 (def forbidden-bridge-cmds
-  "Commands permanently blocked across untrusted app bridges (never expose raw keys/state dumps)."
+  "Commands permanently blocked across untrusted app bridges (never expose raw keys/state dumps
+   or allow sandboxed apps to rewrite peer-RPC grants or forge RPC replies)."
   #{"export-state" "import-state" "backup-put" "backup-restore"
-    "recover-yubikey" "register-yubikey" "save-identity"})
+    "recover-yubikey" "register-yubikey" "save-identity"
+    "rpc-policy" "rpc-respond"})
 
 (def ^:private sensitive-response-keys
   #{"privkey" "privkey_hex" "privkey_bytes" "private_key" "privatekey"
@@ -201,7 +203,8 @@
            has-client-id? (some? (get m "client_id"))
            client-id (when has-client-id? (normalize-bc-client-id (get m "client_id")))
            has-target-id? (some? (get m "target_bridge_id"))
-           target-id (when has-target-id? (normalize-bc-client-id (get m "target_bridge_id")))]
+           target-id (when has-target-id? (normalize-bc-client-id (get m "target_bridge_id")))
+           mount-nonce (when (string? (get m "mount_nonce")) (str/trim (get m "mount_nonce")))]
        (cond
          (some? ch)
          (cond
@@ -219,7 +222,8 @@
            (cond-> {:ok? true :rpc-req (stringify-keys-shallow payload)}
              reply-ch (assoc :reply-channel reply-ch)
              client-id (assoc :client-id client-id)
-             target-id (assoc :target-bridge-id target-id)))
+             target-id (assoc :target-bridge-id target-id)
+             mount-nonce (assoc :mount-nonce mount-nonce)))
 
          (and allow-unwrapped-jsonrpc? (= "2.0" (get m "jsonrpc")) (string? (get m "method")))
          {:ok? true :rpc-req m}
@@ -382,6 +386,100 @@
       :else
       {:ok? true :tokens tokens})))
 
+(def max-hosted-html-bytes
+  "Maximum byte size permitted for a pubkey-hosted `text/html` web app artifact (512 KiB)."
+  524288)
+
+(def hosted-html-allowed-media-types
+  "Allowed media types for pubkey-hosted HTML web apps."
+  #{"text/html" "text/html; charset=utf-8"})
+
+(def hosted-html-strict-csp
+  "Fail-closed Content-Security-Policy injected into sandboxed `srcdoc` HTML artifacts."
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none';")
+
+(defn- utf8-byte-len
+  [s]
+  (if (string? s)
+    #?(:clj (alength (.getBytes ^String s "UTF-8"))
+       :cljs (if (exists? js/TextEncoder)
+               (.-length (.encode (js/TextEncoder.) s))
+               (.-length s)))
+    0))
+
+(defn validate-hosted-html-artifact
+  "Validates a signed pubkey-hosted `text/html` artifact (BIP-054 §4.2, Axiom M2):
+   - Requires verified signature binding authority + path + cid + media-type.
+   - Enforces `text/html` media type, 64-hex CID, safe relative path (no `..`/control chars),
+     and byte size `<= max-hosted-html-bytes` (512 KiB).
+   - Derives canonical `:app-origin` (`bitecho-app://<authority>/<path>`) and CID-pinned
+     `:grant-key` (`[app-origin cid]`) so app updates cannot silently inherit mutating grants."
+  [{:keys [authority path cid media-type signature-verified? html]}]
+  (let [auth (when (string? authority) (str/trim authority))
+        p (when (string? path) (str/trim path))
+        c (when (string? cid) (str/lower-case (str/trim cid)))
+        mt (when (string? media-type)
+             (-> media-type str/trim str/lower-case (str/replace #"\s*;\s*" "; ")))]
+    (cond
+      (not (true? signature-verified?))
+      {:ok? false :error :artifact-signature-unverified}
+
+      (or (nil? auth) (str/blank? auth) (not (re-matches #"^[A-Za-z0-9._:-]{8,160}$" auth)))
+      {:ok? false :error :invalid-hosted-html-authority}
+
+      (or (nil? p) (str/blank? p)
+          (re-find #"[\u0000-\u001f\\]" p)
+          (str/starts-with? p "/")
+          (some #(= ".." %) (str/split p #"/")))
+      {:ok? false :error :invalid-hosted-html-path}
+
+      (or (nil? c) (not (re-matches #"^[a-f0-9]{64}$" c)))
+      {:ok? false :error :invalid-hosted-html-cid}
+
+      (not (contains? hosted-html-allowed-media-types mt))
+      {:ok? false :error :invalid-hosted-html-media-type}
+
+      (or (not (string? html)) (str/blank? html))
+      {:ok? false :error :empty-hosted-html}
+
+      (> (utf8-byte-len html) max-hosted-html-bytes)
+      {:ok? false :error :hosted-html-too-large}
+
+      :else
+      (let [app-origin (str "bitecho-app://" auth "/" p)]
+        {:ok? true
+         :authority auth
+         :path p
+         :cid c
+         :media-type mt
+         :app-origin app-origin
+         :grant-key [app-origin c]}))))
+
+(defn wrap-sandboxed-html-srcdoc
+  "Hardens a hosted HTML document for `<iframe sandbox=\"allow-scripts\" srcdoc=\"...\">`
+   (Nexus #1, Lumen L1):
+   - Strips `<meta http-equiv=\"refresh\" ...>` and `<base ...>` tags.
+   - Injects `hosted-html-strict-csp` `<meta>` before any `<script>` or `<link>` tag
+     (even on malformed HTML lacking `<head>`)."
+  [html]
+  (let [raw (str (or html ""))
+        stripped (-> raw
+                     (str/replace #"(?is)<meta\b[^>]*http-equiv\s*=\s*['\"]?refresh['\"]?[^>]*>" "")
+                     (str/replace #"(?is)<base\b[^>]*>" ""))
+        csp-tag (str "<meta http-equiv=\"Content-Security-Policy\" content=\"" hosted-html-strict-csp "\">")
+        head-match (re-find #"(?is)^(.*?<head\b[^>]*>)(.*)$" stripped)
+        doctype-match (re-find #"(?is)^(\s*<!doctype\b[^>]*>)(.*)$" stripped)]
+    (cond
+      (and head-match
+           (not (re-find #"(?i)<(?:script|link)\b" (nth head-match 1))))
+      (str (nth head-match 1) csp-tag (nth head-match 2))
+
+      doctype-match
+      (str (nth doctype-match 1) "<head>" csp-tag "</head>" (nth doctype-match 2))
+
+      :else
+      (str "<!doctype html><head>" csp-tag "</head>" stripped))))
+
 (defn validate-app-url
   "Rejects dangerous/external app URLs (`javascript:`, `data:`, `file:`, `//host`, `/\\host`, external hosts)
    unless explicitly allowed in `:allowed-origins`."
@@ -527,6 +625,12 @@
       (reject-decision nil :invalid-bridge-envelope -32600
                        "Invalid bitecho-mcp-v1 bridge envelope" :invalid-bridge-envelope)
 
+      (and (= t-mode :post-message)
+           (some? (:mount-nonce pol))
+           (not= (str (:mount-nonce pol)) (str (or (:mount-nonce env-res) ""))))
+      (reject-decision req-id :mcp-bridge-nonce-mismatch -32001
+                       "Hosted app mount_nonce mismatch" :mcp-bridge-nonce-mismatch)
+
       (and (= t-mode :broadcast-channel)
            (:target-bridge-id env-res)
            (:bridge-id pol)
@@ -636,17 +740,53 @@
                     :rpc-req patched-req
                     :diagnostics []})
 
+                 (and (= tool-name "bitecho_ctl")
+                      (contains? #{"rpc" "repl"} (:cmd cls))
+                      (some? (:allowed-peers pol))
+                      (let [nested (stringify-keys-shallow (get raw-args "args"))
+                            peer (or (get nested "peer") (get cmd-map "peer") (get raw-args "peer"))]
+                        (not (contains? (set (map str (:allowed-peers pol))) (str peer)))))
+                 (reject-decision req-id :mcp-bridge-peer-not-permitted -32001
+                                  "Target peer not permitted by app manifest"
+                                  :mcp-bridge-peer-not-permitted)
+
+                 (and (= tool-name "bitecho_ctl")
+                      (contains? #{"rpc" "repl"} (:cmd cls))
+                      (some? (:allowed-ops pol))
+                      (let [nested (stringify-keys-shallow (get raw-args "args"))
+                            op (if (= "repl" (:cmd cls))
+                                 "sci-eval"
+                                 (or (get nested "op") (get cmd-map "op") (get raw-args "op")))]
+                        (not (contains? (set (map str (:allowed-ops pol))) (str op)))))
+                 (reject-decision req-id :mcp-bridge-op-not-permitted -32001
+                                  "RPC operation not permitted by app manifest"
+                                  :mcp-bridge-op-not-permitted)
+
                  (and (= :allow-with-confirm mutation-policy)
                       (or (not= t-mode :broadcast-channel)
                           (boolean (:allow-broadcast-channel-mutations? pol))))
-                 {:ok? true
-                  :action :confirm-and-execute
-                  :safety :mutating
-                  :tool tool-name
-                  :cmd (:cmd cls)
-                  :cmd-map cmd-map
-                  :rpc-req raw-req
-                  :diagnostics []}
+                 (let [is-bridged-rpc? (and (= tool-name "bitecho_ctl")
+                                            (contains? #{"rpc" "repl"} (:cmd cls)))
+                       patched-req (if (and is-bridged-rpc?
+                                            (or (:app-origin pol) (:app-cid pol) (:capability-scope pol)))
+                                     (let [nested (stringify-keys-shallow (get raw-args "args"))
+                                           stamped (cond-> nested
+                                                     (:app-origin pol) (assoc "app_origin" (str (:app-origin pol)))
+                                                     (:app-cid pol) (assoc "app_cid" (str (:app-cid pol)))
+                                                     (:capability-scope pol) (assoc "capability_scope" (str (:capability-scope pol))))]
+                                       (assoc-in raw-req ["params" "arguments" "args"] stamped))
+                                     raw-req)
+                       grant-key (when (and (:app-origin pol) (:app-cid pol))
+                                   [(str (:app-origin pol)) (str (:app-cid pol))])]
+                   (cond-> {:ok? true
+                            :action :confirm-and-execute
+                            :safety :mutating
+                            :tool tool-name
+                            :cmd (:cmd cls)
+                            :cmd-map cmd-map
+                            :rpc-req patched-req
+                            :diagnostics []}
+                     grant-key (assoc :grant-key grant-key)))
 
                  :else
                  (reject-decision req-id :mcp-bridge-mutation-denied -32001

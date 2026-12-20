@@ -1,0 +1,568 @@
+(ns bitecho.transport.mealy-rpc
+  "Pure Sans-IO Dev-Subnet-Gated Mealy Agent RPC Policy & Session Lifecycle
+   State Machine (BIP-054 PR 1, Rules 1-6):
+   - 100% pure `.cljc` portable across JVM and ClojureScript, with ZERO static
+     `sci.core` or `bitecho.economy.puzzle` requires (preserves browser SCI-split).
+   - Default-deny: requires explicit host opt-in (`:enabled? true`, non-empty
+     `:workspace-roots`) AND verified `bitecho.org/dev` subnet membership.
+   - Per-session owner binding: only the launching authenticated sender may
+     `:mealy/chat`, `:mealy/traces`, `:mealy/stop`, or see the session in `:mealy/list`.
+   - Defense-in-depth validation: workspace-root containment + sensitive-path &
+     `.git/hooks` blocklist, model argv-injection guard (forbids leading `-`/`.`),
+     harness allowlist (`#{:agy :gemini :llama :mock}`), unsandboxed opt-in gate
+     for non-mock harnesses, allowlist-only child env scrubbing, CSPRNG session-id
+     validation, single in-flight turn per session, per-owner rate & session quotas,
+     bounded secret-redacted traces, and generation-tagged lifecycle with counted
+     `:diagnose` effects."
+  (:require [bitecho.transport.peer-rpc :as peer-rpc]
+            [clojure.string :as str]
+            [clojure.walk :as walk]))
+
+(def required-dev-subnet
+  "Verified subnet required for all `:mealy/*` RPC operations."
+  "bitecho.org/dev")
+
+(def allowed-mealy-ops
+  "Supported `:mealy/*` RPC operation keywords."
+  #{:mealy/launch :mealy/chat :mealy/traces :mealy/stop :mealy/list})
+
+(def allowed-harnesses
+  "Permitted Mealy agent harnesses (`:agy` runs unmodified `agy` subagent delegation per MEALY-BIP-002)."
+  #{:agy :gemini :llama :mock})
+
+(def default-max-sessions
+  "Default maximum concurrent Mealy sessions across all owners."
+  4)
+(def default-max-sessions-per-owner
+  "Default maximum concurrent Mealy sessions per authenticated owner."
+  2)
+(def default-session-ttl-ms
+  "Default Mealy session TTL in milliseconds (30 minutes)."
+  1800000)
+(def max-session-ttl-ms
+  "Hard upper bound on Mealy session TTL in milliseconds (1 hour)."
+  3600000)
+(def min-session-ttl-ms
+  "Hard lower bound on Mealy session TTL in milliseconds (10 seconds)."
+  10000)
+(def default-max-message-bytes
+  "Default maximum UTF-8 byte length of a single `:mealy/chat` message."
+  16384)
+(def default-turn-timeout-ms
+  "Default timeout for a single Mealy turn in milliseconds."
+  60000)
+(def min-turn-timeout-ms
+  "Minimum allowed Mealy turn timeout in milliseconds."
+  1000)
+(def max-turn-timeout-ms
+  "Maximum allowed Mealy turn timeout in milliseconds."
+  300000)
+(def default-traces-limit
+  "Default maximum traces returned per `:mealy/traces` call."
+  50)
+(def max-traces-limit
+  "Hard upper bound on traces returned per `:mealy/traces` call."
+  100)
+(def default-max-traces-per-session
+  "Default ring-buffer capacity for stored traces per session."
+  200)
+(def default-max-trace-bytes
+  "Default maximum serialized UTF-8 byte size per stored trace entry."
+  16384)
+(def default-rate-window-ms
+  "Default per-owner sliding rate-limit window in milliseconds."
+  60000)
+(def default-max-ops-per-owner-per-window
+  "Default maximum `:mealy/*` requests per owner per rate-limit window."
+  30)
+
+(def allowed-child-env-keys
+  "Strict allowlist of environment variables forwarded to spawned Mealy workers (Axiom M1)."
+  #{"PATH" "HOME" "LANG" "LC_ALL" "TERM" "USER" "TMPDIR"})
+
+(def ^:private sensitive-path-segments
+  #{".ssh" ".bitecho" ".gemini" ".gnupg" ".aws" ".config"})
+
+(def ^:private sensitive-absolute-prefixes
+  ["/etc" "/proc" "/sys" "/dev" "/var" "/root" "/boot"])
+
+(def ^:private safe-model-pattern
+  #"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
+
+(def ^:private csprng-session-id-pattern
+  #"^[A-Fa-f0-9]{16,64}$")
+
+(defn- utf8-byte-len
+  [s]
+  (if (string? s)
+    #?(:clj (alength (.getBytes ^String s "UTF-8"))
+       :cljs (if (exists? js/TextEncoder)
+               (.-length (.encode (js/TextEncoder.) s))
+               (.-length s)))
+    0))
+
+(defn- normalize-path-str
+  "Normalizes POSIX path slashes (strips trailing slashes except root `/`).
+   Returns nil if blank or contains null bytes / control characters / backslashes."
+  [p]
+  (when (and (string? p) (not (str/blank? p)))
+    (let [s (str/trim p)]
+      (when-not (re-find #"[\u0000-\u001f\\]" s)
+        (let [collapsed (str/replace s #"/+" "/")]
+          (if (= "/" collapsed)
+            "/"
+            (str/replace collapsed #"/+$" "")))))))
+
+(defn- path-segments
+  [norm-path]
+  (remove str/blank? (str/split norm-path #"/")))
+
+(defn- path-within-root?
+  [norm-path norm-root]
+  (or (= norm-path norm-root)
+      (and (not= "/" norm-root)
+           (str/starts-with? norm-path (str norm-root "/")))))
+
+(defn- sensitive-path?
+  [norm-path]
+  (let [lc (str/lower-case norm-path)
+        segs (vec (path-segments lc))]
+    (or (boolean (some #(or (= lc %) (str/starts-with? lc (str % "/")))
+                       sensitive-absolute-prefixes))
+        (boolean (some #(contains? sensitive-path-segments %) segs))
+        (str/includes? lc "/.git/hooks")
+        (str/ends-with? lc "/.git/hooks"))))
+
+(defn validate-workspace-dir
+  "Pure workspace-dir validator (Lumen L3 + Axiom M1):
+   - Must be an absolute normalized path with no `..` segments, null bytes, or control chars.
+   - Must not target sensitive directories (`/.ssh`, `/.bitecho`, `/.gemini`, `/.git/hooks`, `/etc`, etc.).
+   - Must be strictly contained within one of `workspace-roots`."
+  [workspace-dir workspace-roots]
+  (let [norm (normalize-path-str workspace-dir)
+        roots (->> (or workspace-roots [])
+                   (keep normalize-path-str)
+                   (filter (fn [r]
+                             (and (str/starts-with? r "/")
+                                  (not= "/" r)
+                                  (not (some #(= ".." %) (path-segments r))))))
+                   vec)]
+    (cond
+      (empty? roots)
+      {:ok? false :error :mealy-no-workspace-roots}
+
+      (or (nil? norm) (not (str/starts-with? norm "/")))
+      {:ok? false :error :mealy-invalid-workspace-dir}
+
+      (some #(= ".." %) (path-segments norm))
+      {:ok? false :error :mealy-workspace-traversal}
+
+      (sensitive-path? norm)
+      {:ok? false :error :mealy-sensitive-workspace-blocked}
+
+      (not (some #(path-within-root? norm %) roots))
+      {:ok? false :error :mealy-workspace-outside-roots}
+
+      :else
+      {:ok? true :workspace-dir norm})))
+
+(defn validate-model
+  "Validates model identifier (Axiom M3: forbids leading `-`/`.`/whitespace/control chars
+   to prevent argv option injection)."
+  [model allowed-models]
+  (cond
+    (or (not (string? model)) (str/blank? model) (not (re-matches safe-model-pattern model)))
+    {:ok? false :error :mealy-invalid-model}
+
+    (and (seq allowed-models) (not (contains? (set (map str allowed-models)) model)))
+    {:ok? false :error :mealy-model-not-allowed}
+
+    :else
+    {:ok? true :model model}))
+
+(defn normalize-harness
+  "Normalizes and validates `:harness` against `allowed-harnesses`."
+  [h]
+  (let [kw (cond
+             (keyword? h) (keyword (str/lower-case (name h)))
+             (string? h) (let [s (str/lower-case (str/trim h))]
+                           (when-not (str/blank? s) (keyword s)))
+             :else nil)]
+    (if (contains? allowed-harnesses kw)
+      {:ok? true :harness kw}
+      {:ok? false :error :mealy-invalid-harness})))
+
+(defn validate-session-id
+  "Validates CSPRNG hex session-id (16..64 hex chars; rejects sequential/short IDs)."
+  [sid]
+  (let [s (when (string? sid) (str/trim sid))]
+    (if (and s (re-matches csprng-session-id-pattern s))
+      {:ok? true :session-id (str/lower-case s)}
+      {:ok? false :error :mealy-invalid-session-id})))
+
+(defn scrub-child-env
+  "Returns a scrubbed environment map containing ONLY `allowed-child-env-keys` (Axiom M1).
+   Strips all inherited secrets (`BITECHO_*`, `GEMINI_API_KEY`, `AWS_*`, etc.)."
+  [env-map]
+  (if (map? env-map)
+    (reduce-kv
+     (fn [acc k v]
+       (let [ks (if (keyword? k) (name k) (str k))]
+         (if (and (contains? allowed-child-env-keys ks) (string? v))
+           (assoc acc ks v)
+           acc)))
+     {}
+     env-map)
+    {}))
+
+(defn build-harness-argv
+  "Pure fixed-binary argv builder (`shell: false`, Axiom M3):
+   validates `:harness` and `:model` (forbidding leading `-`/`.`) and places `--`
+   before positional prompt arguments where supported."
+  [{:keys [harness model prompt workspace-dir]}]
+  (let [h-res (normalize-harness harness)
+        m-res (validate-model model nil)]
+    (cond
+      (not (:ok? h-res)) h-res
+      (not (:ok? m-res)) m-res
+      :else
+      (let [h (:harness h-res)
+            m (:model m-res)
+            p (str (or prompt ""))]
+        (case h
+          :agy
+          {:ok? true :bin "agy" :shell? false
+           :args ["--model" m "--output-format" "json" "--print" "--" p]
+           :cwd workspace-dir}
+
+          :gemini
+          {:ok? true :bin "clojure" :shell? false
+           :args ["-M:run" "--harness" "gemini" "--model" m "--" p]
+           :cwd workspace-dir}
+
+          :llama
+          {:ok? true :bin "clojure" :shell? false
+           :args ["-M:run" "--harness" "llama" "--model" m "--" p]
+           :cwd workspace-dir}
+
+          :mock
+          {:ok? true :bin "mock" :shell? false
+           :args ["--model" m "--" p]
+           :cwd workspace-dir})))))
+
+(defn init-state
+  "Creates initial single-authority pure Mealy RPC state map (default-deny)."
+  [& [opts]]
+  (let [o (or opts {})]
+    {:enabled? (boolean (:enabled? o))
+     :workspace-roots (vec (or (:workspace-roots o) []))
+     :sandbox-mode (or (:sandbox-mode o) :none)
+     :allow-unsandboxed? (boolean (:allow-unsandboxed? o))
+     :allowed-models (when-let [am (:allowed-models o)] (set (map str am)))
+     :max-sessions (long (or (:max-sessions o) default-max-sessions))
+     :max-sessions-per-owner (long (or (:max-sessions-per-owner o) default-max-sessions-per-owner))
+     :max-message-bytes (long (or (:max-message-bytes o) default-max-message-bytes))
+     :max-traces-per-session (long (or (:max-traces-per-session o) default-max-traces-per-session))
+     :max-trace-bytes (long (or (:max-trace-bytes o) default-max-trace-bytes))
+     :rate-window-ms (long (or (:rate-window-ms o) default-rate-window-ms))
+     :max-ops-per-owner-per-window (long (or (:max-ops-per-owner-per-window o) default-max-ops-per-owner-per-window))
+     :generation 1
+     :sessions {}
+     :owner-rate-windows {}
+     :diagnostics {:allowed 0
+                   :denied 0
+                   :subnet-denied 0
+                   :owner-mismatch 0
+                   :rate-limited 0
+                   :ignored-stale 0
+                   :reaped 0
+                   :last-error nil}}))
+
+(defn- reply-effect
+  [req-id op ok? payload-or-error]
+  (if ok?
+    {:effect :mealy-rpc-reply :req-id req-id :op op :ok? true :result payload-or-error}
+    {:effect :mealy-rpc-reply :req-id req-id :op op :ok? false :error payload-or-error}))
+
+(defn- deny
+  [st req-id op reason diag-key & [detail]]
+  (let [st2 (-> st
+                (update-in [:diagnostics :denied] (fnil inc 0))
+                (cond-> diag-key (update-in [:diagnostics diag-key] (fnil inc 0)))
+                (assoc-in [:diagnostics :last-error] reason))]
+    [st2 [(cond-> {:effect :diagnose :type :diagnose :reason reason :req-id req-id :op op}
+            detail (assoc :detail detail))
+          (reply-effect req-id op false reason)]]))
+
+(defn- check-owner-rate-limit
+  [st sender now-ms]
+  (let [win-ms (:rate-window-ms st default-rate-window-ms)
+        max-ops (:max-ops-per-owner-per-window st default-max-ops-per-owner-per-window)
+        cutoff (- now-ms win-ms)
+        recent (vec (filter #(>= (long %) cutoff) (get-in st [:owner-rate-windows sender] [])))]
+    (if (>= (count recent) max-ops)
+      {:ok? false :st (assoc-in st [:owner-rate-windows sender] recent)}
+      {:ok? true :st (assoc-in st [:owner-rate-windows sender] (conj recent now-ms))})))
+
+(defn- sanitize-trace-entry
+  [raw-trace max-bytes]
+  (let [sanitized (peer-rpc/sanitize-repl-snapshot raw-trace)
+        redacted (if (string? sanitized)
+                   (peer-rpc/redact-string-secrets sanitized)
+                   (walk/postwalk
+                    (fn [x] (if (string? x) (peer-rpc/redact-string-secrets x) x))
+                    sanitized))
+        rendered (pr-str redacted)]
+    (if (> (utf8-byte-len rendered) max-bytes)
+      {:truncated? true :preview (subs rendered 0 (min (count rendered) (max 64 (quot max-bytes 2))))}
+      redacted)))
+
+(defn- clamp-long
+  [v lo hi default-val]
+  (if (integer? v)
+    (max (long lo) (min (long hi) (long v)))
+    (long default-val)))
+
+(defn- handle-launch
+  [st {:keys [req-id authenticated-sender now-ms payload]}]
+  (let [p (or payload {})
+        sid-res (validate-session-id (:session-id p))
+        h-res (normalize-harness (or (:harness p) :mock))
+        m-res (validate-model (:model p) (:allowed-models st))
+        ws-res (validate-workspace-dir (:workspace-dir p) (:workspace-roots st))
+        ttl-ms (clamp-long (:ttl-ms p) min-session-ttl-ms max-session-ttl-ms default-session-ttl-ms)
+        owner-count (count (filter #(= authenticated-sender (:owner-pubkey (val %))) (:sessions st)))
+        sandbox-ok? (or (= :mock (:harness h-res))
+                        (contains? #{:bwrap :container} (:sandbox-mode st))
+                        (true? (:allow-unsandboxed? st)))]
+    (cond
+      (not (:ok? sid-res)) (deny st req-id :mealy/launch (:error sid-res) nil)
+      (not (:ok? h-res)) (deny st req-id :mealy/launch (:error h-res) nil)
+      (not (:ok? m-res)) (deny st req-id :mealy/launch (:error m-res) nil)
+      (not (:ok? ws-res)) (deny st req-id :mealy/launch (:error ws-res) nil)
+      (not sandbox-ok?) (deny st req-id :mealy/launch :mealy-unsandboxed-opt-in-required nil)
+      (contains? (:sessions st) (:session-id sid-res)) (deny st req-id :mealy/launch :mealy-session-already-exists nil)
+      (>= (count (:sessions st)) (:max-sessions st)) (deny st req-id :mealy/launch :mealy-session-quota-exceeded nil)
+      (>= owner-count (:max-sessions-per-owner st)) (deny st req-id :mealy/launch :mealy-session-quota-exceeded nil)
+      :else
+      (let [sid (:session-id sid-res)
+            gen (inc (long (:generation st 1)))
+            expires-at (+ now-ms ttl-ms)
+            sess {:session-id sid
+                  :generation gen
+                  :owner-pubkey authenticated-sender
+                  :harness (:harness h-res)
+                  :model (:model m-res)
+                  :workspace-dir (:workspace-dir ws-res)
+                  :phase :ready
+                  :created-at-ms now-ms
+                  :last-active-ms now-ms
+                  :expires-at-ms expires-at
+                  :turn-seq 0
+                  :in-flight-turn-id nil
+                  :in-flight-req-id nil
+                  :traces []
+                  :traces-dropped 0}
+            st2 (-> st
+                    (assoc :generation gen)
+                    (assoc-in [:sessions sid] sess)
+                    (update-in [:diagnostics :allowed] (fnil inc 0)))]
+        [st2 [(reply-effect req-id :mealy/launch true
+                            {:session-id sid
+                             :harness (:harness sess)
+                             :model (:model sess)
+                             :workspace-dir (:workspace-dir sess)
+                             :created-at-ms now-ms
+                             :expires-at-ms expires-at})]]))))
+
+(defn- handle-chat
+  [st {:keys [req-id authenticated-sender now-ms payload]}]
+  (let [p (or payload {})
+        sid (:session-id p)
+        msg (:message p)
+        sess (get-in st [:sessions sid])
+        timeout-ms (clamp-long (:timeout-ms p) min-turn-timeout-ms max-turn-timeout-ms default-turn-timeout-ms)]
+    (cond
+      (nil? sess) (deny st req-id :mealy/chat :mealy-session-not-found nil)
+      (not= authenticated-sender (:owner-pubkey sess)) (deny st req-id :mealy/chat :mealy-session-owner-mismatch :owner-mismatch)
+      (<= (:expires-at-ms sess) now-ms) (deny st req-id :mealy/chat :mealy-session-expired nil)
+      (some? (:in-flight-turn-id sess)) (deny st req-id :mealy/chat :mealy-turn-already-in-flight nil)
+      (or (not (string? msg)) (str/blank? msg)) (deny st req-id :mealy/chat :mealy-empty-message nil)
+      (> (utf8-byte-len msg) (:max-message-bytes st)) (deny st req-id :mealy/chat :mealy-message-too-large nil)
+      :else
+      (let [next-seq (inc (long (:turn-seq sess 0)))
+            turn-id (str sid "-t" next-seq)
+            argv-res (build-harness-argv {:harness (:harness sess)
+                                          :model (:model sess)
+                                          :prompt msg
+                                          :workspace-dir (:workspace-dir sess)})
+            st2 (-> st
+                    (assoc-in [:sessions sid :phase] :running)
+                    (assoc-in [:sessions sid :last-active-ms] now-ms)
+                    (assoc-in [:sessions sid :turn-seq] next-seq)
+                    (assoc-in [:sessions sid :in-flight-turn-id] turn-id)
+                    (assoc-in [:sessions sid :in-flight-req-id] req-id)
+                    (update-in [:diagnostics :allowed] (fnil inc 0)))]
+        [st2 [{:effect :execute-mealy-turn
+               :session-id sid
+               :generation (:generation sess)
+               :turn-id turn-id
+               :turn-seq next-seq
+               :req-id req-id
+               :harness (:harness sess)
+               :model (:model sess)
+               :workspace-dir (:workspace-dir sess)
+               :message msg
+               :timeout-ms timeout-ms
+               :argv argv-res}]]))))
+
+(defn- handle-traces
+  [st {:keys [req-id authenticated-sender now-ms payload]}]
+  (let [p (or payload {})
+        sid (:session-id p)
+        sess (get-in st [:sessions sid])
+        since-seq (long (or (:since-seq p) 0))
+        lim (clamp-long (:limit p) 1 max-traces-limit default-traces-limit)]
+    (cond
+      (nil? sess) (deny st req-id :mealy/traces :mealy-session-not-found nil)
+      (not= authenticated-sender (:owner-pubkey sess)) (deny st req-id :mealy/traces :mealy-session-owner-mismatch :owner-mismatch)
+      :else
+      (let [filtered (->> (:traces sess)
+                          (filter #(> (long (:seq % 0)) since-seq))
+                          (take lim)
+                          vec)
+            st2 (-> st
+                    (assoc-in [:sessions sid :last-active-ms] now-ms)
+                    (update-in [:diagnostics :allowed] (fnil inc 0)))]
+        [st2 [(reply-effect req-id :mealy/traces true
+                            {:session-id sid
+                             :traces filtered
+                             :total-count (count (:traces sess))
+                             :dropped-count (long (:traces-dropped sess 0))})]]))))
+
+(defn- handle-stop
+  [st {:keys [req-id authenticated-sender payload]}]
+  (let [sid (:session-id (or payload {}))
+        sess (get-in st [:sessions sid])]
+    (cond
+      (nil? sess) (deny st req-id :mealy/stop :mealy-session-not-found nil)
+      (not= authenticated-sender (:owner-pubkey sess)) (deny st req-id :mealy/stop :mealy-session-owner-mismatch :owner-mismatch)
+      :else
+      (let [st2 (-> st
+                    (update :sessions dissoc sid)
+                    (update-in [:diagnostics :allowed] (fnil inc 0)))]
+        [st2 [{:effect :kill-mealy-process :session-id sid :generation (:generation sess)}
+              (reply-effect req-id :mealy/stop true {:session-id sid :stopped? true})]]))))
+
+(defn- handle-list
+  [st {:keys [req-id authenticated-sender]}]
+  (let [mine (->> (vals (:sessions st))
+                  (filter #(= authenticated-sender (:owner-pubkey %)))
+                  (mapv (fn [s]
+                          {:session-id (:session-id s)
+                           :harness (:harness s)
+                           :model (:model s)
+                           :workspace-dir (:workspace-dir s)
+                           :phase (:phase s)
+                           :turn-count (:turn-seq s)
+                           :expires-at-ms (:expires-at-ms s)})))
+        st2 (update-in st [:diagnostics :allowed] (fnil inc 0))]
+    [st2 [(reply-effect req-id :mealy/list true {:sessions mine})]]))
+
+(defn- handle-turn-completed
+  [st {:keys [session-id generation turn-id now-ms ok? reply error trace duration-ms]}]
+  (let [sess (get-in st [:sessions session-id])]
+    (if (or (nil? sess)
+            (not= generation (:generation sess))
+            (not= turn-id (:in-flight-turn-id sess)))
+      [(-> st
+           (update-in [:diagnostics :ignored-stale] (fnil inc 0))
+           (assoc-in [:diagnostics :last-error] :mealy-stale-turn-callback))
+       [{:effect :diagnose :type :diagnose :reason :mealy-stale-turn-callback
+         :session-id session-id :generation generation :turn-id turn-id}]]
+      (let [req-id (:in-flight-req-id sess)
+            clean-reply (when (some? reply) (peer-rpc/redact-string-secrets (str reply)))
+            trace-entry {:seq (:turn-seq sess)
+                         :turn-id turn-id
+                         :ts-ms (long (or now-ms 0))
+                         :ok? (boolean ok?)
+                         :data (sanitize-trace-entry trace (:max-trace-bytes st))}
+            max-tr (:max-traces-per-session st default-max-traces-per-session)
+            all-tr (conj (vec (:traces sess)) trace-entry)
+            overflow (max 0 (- (count all-tr) max-tr))
+            kept-tr (if (pos? overflow) (subvec all-tr overflow) all-tr)
+            st2 (-> st
+                    (assoc-in [:sessions session-id :phase] :ready)
+                    (assoc-in [:sessions session-id :in-flight-turn-id] nil)
+                    (assoc-in [:sessions session-id :in-flight-req-id] nil)
+                    (assoc-in [:sessions session-id :last-active-ms] (long (or now-ms (:last-active-ms sess))))
+                    (assoc-in [:sessions session-id :traces] kept-tr)
+                    (update-in [:sessions session-id :traces-dropped] (fnil + 0) overflow))]
+        [st2 [(if ok?
+                (reply-effect req-id :mealy/chat true
+                              {:session-id session-id
+                               :turn-seq (:turn-seq sess)
+                               :reply clean-reply
+                               :trace-id turn-id
+                               :duration-ms (long (or duration-ms 0))})
+                (reply-effect req-id :mealy/chat false (or error :mealy-turn-failed)))]]))))
+
+(defn- handle-reap-expired
+  [st {:keys [now-ms]}]
+  (let [t (long (or now-ms 0))
+        expired (filter (fn [[_ s]] (<= (long (:expires-at-ms s 0)) t)) (:sessions st))]
+    (if (empty? expired)
+      [st []]
+      (let [exp-ids (mapv key expired)
+            st2 (-> st
+                    (update :sessions #(apply dissoc % exp-ids))
+                    (update-in [:diagnostics :reaped] (fnil + 0) (count exp-ids)))
+            fxs (mapv (fn [[sid s]]
+                        {:effect :kill-mealy-process :session-id sid :generation (:generation s) :reason :expired})
+                      expired)]
+        [st2 fxs]))))
+
+(defn transition
+  "Pure single-authority reducer: `(transition state event) -> [new-state effects]`."
+  [state event]
+  (let [st (or state (init-state))
+        etype (:type event)]
+    (case etype
+      :mealy-rpc-request
+      (let [req-id (:req-id event)
+            op (:op event)
+            sender (peer-rpc/normalize-pubkey (:authenticated-sender event))
+            now-ms (long (or (:now-ms event) 0))
+            subnets (set (map str (or (:member-subnets event) [])))
+            ev (assoc event :authenticated-sender sender :now-ms now-ms)]
+        (cond
+          (not (:enabled? st))
+          (deny st req-id op :mealy-rpc-disabled nil)
+
+          (not (contains? allowed-mealy-ops op))
+          (deny st req-id op :mealy-unknown-op nil)
+
+          (nil? sender)
+          (deny st req-id op :mealy-unauthenticated-sender nil)
+
+          (not (contains? subnets required-dev-subnet))
+          (deny st req-id op :mealy-rpc-subnet-denied :subnet-denied {:required required-dev-subnet})
+
+          :else
+          (let [rl (check-owner-rate-limit st sender now-ms)]
+            (if-not (:ok? rl)
+              (deny (:st rl) req-id op :mealy-rpc-rate-limited :rate-limited)
+              (case op
+                :mealy/launch (handle-launch (:st rl) ev)
+                :mealy/chat   (handle-chat (:st rl) ev)
+                :mealy/traces (handle-traces (:st rl) ev)
+                :mealy/stop   (handle-stop (:st rl) ev)
+                :mealy/list   (handle-list (:st rl) ev))))))
+
+      :mealy-turn-completed
+      (handle-turn-completed st event)
+
+      :mealy-reap-expired
+      (handle-reap-expired st event)
+
+      [st [{:effect :diagnose :type :diagnose :reason :unknown-mealy-rpc-event :event-type etype}]])))
