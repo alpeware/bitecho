@@ -18,6 +18,8 @@
             [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             #?(:cljs [bitecho.full-node-main :as full-node-main])
+            [bitecho.light-node.args :as light-args]
+            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.shell.light-node-shared :as ln-shared]
@@ -28,6 +30,7 @@
             #?(:clj [bitecho.shell.light-node :as jvm-ln])
             #?(:clj [bitecho.shell.updater :as jvm-updater])
             #?(:clj [bitecho.state.root-manifest :as root-manifest])
+            #?(:clj [clojure.data.json :as json])
             #?(:clj [clojure.edn :as edn])
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
@@ -36,7 +39,10 @@
             [clojure.test.check.properties :as prop]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]]))
-  #?(:clj (:import [java.nio.file Files]
+  #?(:clj (:import [com.sun.net.httpserver HttpHandler HttpServer]
+                   [java.net InetSocketAddress]
+                   [java.nio.charset StandardCharsets]
+                   [java.nio.file Files]
                    [java.nio.file.attribute PosixFilePermissions])))
 
 (defn- make-kp []
@@ -644,3 +650,271 @@
          (is (= 400 (:status out)))
          (is (false? (get-in out [:rpc-res :ok?])))
          (is (= :invalid-datalog-query (get-in out [:rpc-res :error])))))))
+
+(deftest cli-mode-b-datalog-unwired-e2e-test
+  (testing "CLI parsing & flag validation for query --datalog --sync / --local-only / --relay-url / --spend-dac / --timeout-ms"
+    (let [sync-argv ["query"
+                     "--datalog" "{:subnet-id \"bitecho.org/dev\" :where [{:attr :cap/id :op := :val \"c1\"}]}"
+                     "--sync"
+                     "--subnet-id" "bitecho.org/dev"
+                     "--relay-url" "http://127.0.0.1:18892"
+                     "--relay-only"
+                     "--spend-dac" "dac-dl-1"
+                     "--timeout-ms" "2500"]
+          parsed-sync (cli/parse-cli-command sync-argv)
+          cm-sync (:cmd-map parsed-sync)
+          args-sync (light-args/parse-light-node-args sync-argv {:getenv (constantly nil) :default-state-dir "/tmp/w2b-cli"})
+          local-argv ["query"
+                      "--datalog" "{:where []}"
+                      "--sync"
+                      "--local-only"]
+          parsed-local (cli/parse-cli-command local-argv)
+          cm-local (:cmd-map parsed-local)
+          flag-chk (cli/validate-ctl-flags "query" (rest sync-argv))]
+      (is (true? (:ok? flag-chk)) (pr-str flag-chk))
+      (is (= :one-shot (:mode args-sync)))
+      (is (= "datalog-query" (get-in args-sync [:cmd-map "cmd"])))
+      (is (= "datalog-query" (get cm-sync "cmd")))
+      (is (= "query" (get cm-sync "canonical_cmd")))
+      (is (= "bitecho.org/dev" (get cm-sync "subnet_id")))
+      (is (true? (get cm-sync "sync")))
+      (is (true? (get cm-sync "relay_only")))
+      (is (= "http://127.0.0.1:18892" (get cm-sync "relay_url")))
+      (is (= "dac-dl-1" (get cm-sync "spend_dac_id")))
+      (is (= 2500 (get cm-sync "timeout_ms")))
+      (is (true? (ln-shared/remote-mode-b-datalog-query? "datalog-query" cm-sync)))
+      (is (true? (get cm-local "sync")))
+      (is (true? (get cm-local "local_only")))
+      (is (false? (ln-shared/remote-mode-b-datalog-query? "datalog-query" cm-local)))))
+
+  (testing "Shared execute-hydrated-command-async!, execute-mcp-command-async!, and handle-serve-line! Mode B roundtrip + fail-closed gates"
+    (let [fix (make-mode-b-fixture :num-extra-datoms 0)
+          kp-client (make-kp)
+          id {:pubkey-hex (:pub-hex kp-client)
+              :pubkey (:pub-hex kp-client)
+              :privkey-bytes (:private kp-client)}
+          base-st (assoc (light-core/init-light-state id {:subnet-id "devnet.bitecho.org"})
+                         :mode-b-floors {:release-generation 2 :pointer-floor 0 :known-head-floors {}}
+                         :trusted-root-anchors (:anchors fix)
+                         :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
+                         :chain-state-qc (:qc fix))
+          mode-b-ok {:tuples [{:source-cid (:blob-cid fix) :cap/id "c1" :cap/price 10}]
+                     :basis (:basis fix)
+                     :proofs (:proofs fix)
+                     :chain-state-qc (:qc fix)}
+          q-str "{:where [{:attr :cap/id :op := :val \"c1\"}]}"
+          run-hyd! (fn [st cmd-map opts io]
+                     (let [sa (atom st)
+                           out (atom ::pending)]
+                       (ln-shared/execute-hydrated-command-async!
+                        nil sa nil id nil nil cmd-map (assoc opts :no-poll? true) io #(reset! out %))
+                       {:state @sa :resp @out}))
+          make-wire-io (fn [rpc-res]
+                         {:send-wire-rpc!
+                          (fn [_wire-bytes req cb]
+                            (cb (assoc rpc-res :rpc-res (rpc/make-rpc-res (:req-id req)
+                                                                          (true? (:ok? rpc-res))
+                                                                          (:data rpc-res)
+                                                                          (:error rpc-res)))))})
+          ;; 1. Happy path through execute-hydrated-command-async! (injects --subnet-id into map query)
+          ok-hyd (run-hyd! base-st
+                           {"cmd" "datalog-query" "datalog" q-str "subnet_id" (:subnet-id fix) "sync" true}
+                           {:release-generation 2}
+                           (make-wire-io {:ok? true :data mode-b-ok}))
+          ;; 2. Happy path through execute-mcp-command-async! with canonical "query"
+          mcp-out (let [sa (atom base-st)
+                        out (atom ::pending)]
+                    (ln-shared/execute-mcp-command-async!
+                     nil sa id nil nil
+                     {"cmd" "query" "datalog" (str "{:subnet-id \"" (:subnet-id fix) "\" :where [{:attr :cap/id :op := :val \"c1\"}]}") "sync" true}
+                     {:no-poll? true :release-generation 2}
+                     {:try-delegate-to-daemon! (fn [_ _ _ cb] (cb nil))
+                      :send-wire-rpc! (:send-wire-rpc! (make-wire-io {:ok? true :data mode-b-ok}))}
+                     #(reset! out %))
+                    {:state @sa :resp @out})
+          ;; 3. Happy path through handle-serve-line! (daemon ctl path)
+          serve-out (let [sa (atom base-st)
+                          out (atom ::pending)]
+                      (ln-shared/handle-serve-line!
+                       {"cmd" "datalog-query" "datalog" q-str "subnet_id" (:subnet-id fix) "sync" true}
+                       {:state-atom sa :identity id :conn-opts {:release-generation 2}}
+                       {:emit! (fn [_] nil)
+                        :on-done #(reset! out %)
+                        :resolve-relay-url (fn [_ _] nil)
+                        :enrich-artifact-cmd-map (fn [_ m _] m)
+                        :execute-cache-effects! (fn [_ _ _] nil)
+                        :maybe-write-artifact-out-file! (fn [_ _ _ _] {:applied? false})
+                        :sync-conn-diagnostics! (fn [_ _] nil)
+                        :save-state-async! (fn [_ _] nil)
+                        :connection-live? (fn [_ _] false)
+                        :send-wire-rpc! (:send-wire-rpc! (make-wire-io {:ok? true :data mode-b-ok}))})
+                      {:state @sa :resp @out})
+          ;; 4. Red/M2: Missing validator :chain-state-qc on client must fail closed even when server embeds one
+          no-qc-hyd (run-hyd! (dissoc base-st :chain-state-qc)
+                              {"cmd" "datalog-query" "datalog" q-str "subnet_id" (:subnet-id fix) "sync" true}
+                              {:release-generation 2}
+                              (make-wire-io {:ok? true :data mode-b-ok}))
+          ;; 5. Tampered tuple rejected by verify-mode-b-response
+          tampered-hyd (run-hyd! base-st
+                                 {"cmd" "datalog-query" "datalog" q-str "subnet_id" (:subnet-id fix) "sync" true}
+                                 {:release-generation 2}
+                                 (make-wire-io {:ok? true :data (assoc mode-b-ok :tuples [{:source-cid (:blob-cid fix) :cap/id "c1" :cap/price 999}])}))
+          ;; 6. Missing transport fails closed with counted diagnostic
+          no-tr-hyd (run-hyd! base-st
+                              {"cmd" "datalog-query" "datalog" q-str "subnet_id" (:subnet-id fix) "sync" true}
+                              {}
+                              {})
+          ;; 7. Missing relay URL when HTTP-only fails closed
+          no-relay-hyd (run-hyd! base-st
+                                 {"cmd" "datalog-query" "datalog" q-str "subnet_id" (:subnet-id fix) "sync" true}
+                                 {}
+                                 {:send-http-rpc! (fn [_ _ _ cb] (cb {:ok? false}))})
+          ;; 8. Server 403 :validator-forbidden-capability surfaces cleanly
+          val-403-hyd (run-hyd! base-st
+                                {"cmd" "datalog-query" "datalog" q-str "subnet_id" (:subnet-id fix) "sync" true "relay_url" "https://ns1.example"}
+                                {}
+                                {:send-http-rpc! (fn [_ _ _ cb]
+                                                   (cb {:ok? false
+                                                        :status 403
+                                                        :rpc-error :validator-forbidden-capability
+                                                        :error :validator-forbidden-capability}))})
+          ;; 9. --local-only overrides --sync and executes locally without calling RPC
+          rpc-called? (atom false)
+          local-hyd (run-hyd! base-st
+                              {"cmd" "datalog-query" "datalog" "[:find ?s :where [?e :subnet/id ?s]]" "sync" true "local_only" true}
+                              {}
+                              {:send-http-rpc! (fn [_ _ _ cb]
+                                                 (reset! rpc-called? true)
+                                                 (cb {:ok? false}))})]
+      (is (true? (get-in ok-hyd [:resp "ok"])) (pr-str (:resp ok-hyd)))
+      (is (= "mode-b" (get-in ok-hyd [:resp "mode"])))
+      (is (= "c1" (get-in ok-hyd [:resp "results" 0 "cap/id"])))
+      (is (= 100 (get-in ok-hyd [:state :mode-b-floors :pointer-floor])))
+      (is (true? (get-in mcp-out [:resp "ok"])) (pr-str (:resp mcp-out)))
+      (is (= 100 (get-in mcp-out [:state :mode-b-floors :pointer-floor])))
+      (is (true? (get-in serve-out [:resp "ok"])) (pr-str (:resp serve-out)))
+      (is (= 100 (get-in serve-out [:state :mode-b-floors :pointer-floor])))
+      (is (false? (get-in no-qc-hyd [:resp "ok"])))
+      (is (= "chain-state-quorum-epoch-missing" (get-in no-qc-hyd [:resp "error"])))
+      (is (= 0 (get-in no-qc-hyd [:state :mode-b-floors :pointer-floor])))
+      (is (false? (get-in tampered-hyd [:resp "ok"])))
+      (is (= "mode-b-proof-invalid" (get-in tampered-hyd [:resp "error"])))
+      (is (false? (get-in no-tr-hyd [:resp "ok"])))
+      (is (= "no-transport-available" (get-in no-tr-hyd [:resp "error"])))
+      (is (false? (get-in no-relay-hyd [:resp "ok"])))
+      (is (= "missing-relay-url" (get-in no-relay-hyd [:resp "error"])))
+      (is (false? (get-in val-403-hyd [:resp "ok"])))
+      (is (= 403 (get-in val-403-hyd [:resp "status"])))
+      (is (= "validator-forbidden-capability" (get-in val-403-hyd [:resp "error"])))
+      (is (false? @rpc-called?))
+      (is (true? (get-in local-hyd [:resp "ok"])) (pr-str (:resp local-hyd)))))
+
+  #?(:clj
+     (testing "JVM run-one-shot! HTTP /relay/v1/send Mode B indexer roundtrip, 403 validator refusal, and --local-only"
+       (let [fix (make-mode-b-fixture :num-extra-datoms 0)
+             indexer-hits (atom 0)
+             relay-atom (atom {})
+             indexer-sub (atom {:subnet-id (:subnet-id fix) :epoch 102 :data {:pointers {}}})
+             indexer-ctx (http/build-jvm-rpc-ctx
+                          relay-atom
+                          {:state-atom indexer-sub :role :relay}
+                          {:role :relay
+                           :subnet-id (:subnet-id fix)
+                           :trusted-socket-addr "127.0.0.1"
+                           :mode-b-datoms (:datoms fix)
+                           :mode-b-proofs-by-cid (:proofs fix)
+                           :chain-state-qc (:qc fix)
+                           :mode-b-basis (:basis fix)})
+             val-atom (atom {})
+             val-sub (atom {:subnet-id (:subnet-id fix) :epoch 102 :data {:pointers {}}})
+             val-ctx (http/build-jvm-rpc-ctx
+                      val-atom
+                      {:state-atom val-sub :role :validator}
+                      {:role :validator
+                       :subnet-id (:subnet-id fix)
+                       :trusted-socket-addr "127.0.0.1"})
+             start-rpc-srv!
+             (fn [ctx counter-atom]
+               (let [srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+                     handler (reify HttpHandler
+                               (handle [_ ex]
+                                 (when counter-atom (swap! counter-atom inc))
+                                 (let [raw-bytes (with-open [is (.getRequestBody ex)]
+                                                   (.readAllBytes is))
+                                       env (try (fressian/decode-wire raw-bytes) (catch Exception _ nil))
+                                       res (if (map? env)
+                                             (rpc/try-dispatch-relay-rpc-envelope env ctx {:async? false})
+                                             {:handled? false :status 400})
+                                       rpc-res (:rpc-res res)
+                                       st (int (or (:status res) 400))
+                                       body (if (:handled? res)
+                                              (cond-> {"ok" (boolean (:ok? rpc-res))
+                                                       "req_id" (:req-id rpc-res)
+                                                       "rpc_res_hex" (:rpc-res-hex res)}
+                                                (:error rpc-res) (assoc "error" (name (:error rpc-res))))
+                                              {"ok" false "error" "unhandled"})
+                                       bs (.getBytes (json/write-str body) StandardCharsets/UTF_8)]
+                                   (.set (.getResponseHeaders ex) "Content-Type" "application/json; charset=utf-8")
+                                   (.sendResponseHeaders ex st (alength bs))
+                                   (with-open [os (.getResponseBody ex)]
+                                     (.write os bs)))))]
+                 (.createContext srv "/relay/v1/send" handler)
+                 (.start srv)
+                 {:srv srv
+                  :url (str "http://127.0.0.1:" (.getPort (.getAddress srv)))}))
+             idx-srv (start-rpc-srv! indexer-ctx indexer-hits)
+             val-srv (start-rpc-srv! val-ctx nil)
+             tmp-dir (.toFile (Files/createTempDirectory "bip050-w2b-cli-e2e" (into-array java.nio.file.attribute.FileAttribute [])))
+             sd (.getAbsolutePath tmp-dir)]
+         (try
+           (let [id-auth (jvm-ln/load-or-create-light-identity! sd)
+                 bs-file (io/file tmp-dir "bootstrap.edn")
+                 _ (spit bs-file (pr-str {:network :devnet
+                                          :treasury-pubkey (:pub-hex (make-kp))
+                                          :custody-pubkey (:pub-hex (make-kp))
+                                          :relay-url (:url idx-srv)
+                                          :nodes {:n1 {:ip "127.0.0.1"
+                                                       :port 19999
+                                                       :agent-port 19998
+                                                       :pubkey (:pub-hex (make-kp))
+                                                       :fingerprint (str/join ":" (repeat 32 "aa"))
+                                                       :ice-ufrag "u1"
+                                                       :ice-pwd "pwd12345678901234567890"}}}))
+                 state-file (str (io/file tmp-dir "state.fressian"))
+                 st0 (assoc (light-core/init-light-state id-auth {:subnet-id "devnet.bitecho.org"})
+                            :mode-b-floors {:release-generation 2 :pointer-floor 0 :known-head-floors {}}
+                            :trusted-root-anchors (:anchors fix)
+                            :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
+                            :chain-state-qc (:qc fix))
+                 _ (jvm-ln/save-light-state! state-file st0)
+                 q-str (str "{:subnet-id \"" (:subnet-id fix) "\" :where [{:attr :cap/id :op := :val \"c1\"}]}")
+                 run-cli! (fn [argv extra-opts]
+                            (let [parsed (light-args/parse-light-node-args argv {})]
+                              (jvm-ln/run-one-shot!
+                               (merge parsed
+                                      {:bootstrap (.getAbsolutePath bs-file)
+                                       :state-dir sd
+                                       :trusted-root-anchors (:anchors fix)
+                                       :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
+                                       :release-generation 2}
+                                      extra-opts))))
+                 ok-res (run-cli! ["query" "--state-dir" sd "--datalog" q-str "--sync" "--relay-url" (:url idx-srv)] {})
+                 st-after (jvm-ln/load-light-state! state-file)
+                 val-res (run-cli! ["query" "--state-dir" sd "--datalog" q-str "--sync" "--relay-url" (:url val-srv)] {})
+                 hits-before-local @indexer-hits
+                 loc-res (run-cli! ["query" "--state-dir" sd "--datalog" "[:find ?s :where [?e :subnet/id ?s]]" "--sync" "--local-only" "--relay-url" (:url idx-srv)] {})]
+             (is (true? (get ok-res "ok")) (pr-str ok-res))
+             (is (= "mode-b" (get ok-res "mode")))
+             (is (= "c1" (get-in ok-res ["results" 0 "cap/id"])))
+             (is (= 100 (get-in ok-res ["mode_b_floors" "pointer-floor"])))
+             (is (= 100 (get-in st-after [:mode-b-floors :pointer-floor])))
+             (is (pos? @indexer-hits))
+             (is (false? (get val-res "ok")) (pr-str val-res))
+             (is (= 403 (get val-res "status")))
+             (is (= "validator-forbidden-capability" (get val-res "error")))
+             (is (true? (get loc-res "ok")) (pr-str loc-res))
+             (is (= hits-before-local @indexer-hits)))
+           (finally
+             (.stop (:srv idx-srv) 0)
+             (.stop (:srv val-srv) 0)))))))
+

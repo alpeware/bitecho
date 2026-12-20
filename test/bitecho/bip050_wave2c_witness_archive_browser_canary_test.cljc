@@ -549,6 +549,8 @@
                   "key_epoch" 1
                   "max_snapshots" 10}
           res-ok (light-core/handle-command base-st cmd-ok nil)
+          res-missing-head (light-core/handle-command base-st (dissoc cmd-ok "head_cid") nil)
+          res-bad-head (light-core/handle-command base-st (assoc cmd-ok "head_cid" "not-a-valid-64-hex-cid") nil)
           res-unauth (light-core/handle-command base-st (dissoc cmd-ok "reader_entitlement") nil)
           res-ephem (light-core/handle-command (assoc base-st :ephemeral-node? true :archival-keyboxes {})
                                                cmd-ok nil)
@@ -557,6 +559,12 @@
           parsed-args (light-args/parse-light-node-args cli-argv {:getenv (constantly nil) :default-state-dir "/tmp/w2c-ln"})]
       (is (true? (get-in res-ok [:response "ok"])) (pr-str res-ok))
       (is (= 2 (get-in res-ok [:response "count"])))
+      (is (= false (get-in res-missing-head [:response "ok"])))
+      (is (= "missing-head-cid" (get-in res-missing-head [:response "error"])))
+      (is (= 1 (get-in res-missing-head [:state :diagnostics :missing-head-cid])))
+      (is (= false (get-in res-bad-head [:response "ok"])))
+      (is (= "invalid-head-cid" (get-in res-bad-head [:response "error"])))
+      (is (= 1 (get-in res-bad-head [:state :diagnostics :invalid-head-cid])))
       (is (= false (get-in res-unauth [:response "ok"])))
       (is (= "forbidden-archival-keybox" (get-in res-unauth [:response "error"])))
       (is (= false (get-in res-ephem [:response "ok"])))

@@ -858,6 +858,31 @@
       tms (assoc "timeout_ms" tms)
       ro? (assoc "relay_only" true))))
 
+(defn- build-datalog-query-cmd-map
+  [clean-tokens]
+  (let [q (or (extract-flag-value clean-tokens "--datalog" nil)
+              (extract-flag-value clean-tokens "--query" nil))
+        sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                (extract-flag-value clean-tokens "--subnet" nil))
+        sync-v (explicit-bool-flag clean-tokens "--sync")
+        local-only-v (explicit-bool-flag clean-tokens "--local-only")
+        rurl (extract-flag-value clean-tokens "--relay-url" nil)
+        relay-only-v (explicit-bool-flag clean-tokens "--relay-only")
+        spend-dac (or (extract-flag-value clean-tokens "--spend-dac" nil)
+                      (extract-flag-value clean-tokens "--dac-id" nil))
+        tms (extract-long-flag clean-tokens "--timeout-ms" nil)
+        m {"cmd" "datalog-query"}]
+    (-> (cond-> m
+          q (assoc "query" q "datalog" q)
+          sub (assoc "subnet_id" sub)
+          (some? sync-v) (assoc "sync" sync-v)
+          (some? local-only-v) (assoc "local_only" local-only-v)
+          rurl (assoc "relay_url" rurl)
+          (some? relay-only-v) (assoc "relay_only" relay-only-v)
+          spend-dac (assoc "spend_dac_id" spend-dac)
+          tms (assoc "timeout_ms" tms))
+        (assoc-relay-pool-flags clean-tokens))))
+
 (def ^:private domain-command-specs
   "Spec-driven CLI argument map for domain subverbs not in legacy `supported-cli-verbs`."
   {"telemetry-reconstruct"
@@ -1075,13 +1100,7 @@
           (seq subs) (assoc "subnets" subs)))
 
       "datalog-query"
-      (let [q (or (extract-flag-value clean-tokens "--datalog" nil)
-                  (extract-flag-value clean-tokens "--query" nil))
-            sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))]
-        (cond-> {"cmd" "datalog-query"}
-          q (assoc "query" q "datalog" q)
-          sub (assoc "subnet_id" sub)))
+      (build-datalog-query-cmd-map clean-tokens)
 
       "refund-intent"
       (let [eid (or (extract-flag-value clean-tokens "--intent-id" nil)

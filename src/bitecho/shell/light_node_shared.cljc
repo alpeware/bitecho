@@ -6,6 +6,7 @@
    behind explicit `io` adapter maps and introducing zero new atoms."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cache.core :as cache]
+            [bitecho.cap.datalog :as cap-dl]
             [bitecho.config.flags :as flags]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
@@ -56,6 +57,159 @@
       (map? snap) (assoc :storage-rpc-state-snapshot snap)
       (map? voucher) (assoc :voucher voucher)
       (and (string? dac-id) (not (str/blank? dac-id))) (assoc :spend-dac-id dac-id))))
+
+(declare identity->pqc-cmd-opts storage-rpc-datalog-query!)
+
+(defn remote-mode-b-datalog-query?
+  "Returns true iff the command invokes `datalog-query` (or `query` with `--datalog`/`--query`),
+   explicitly requests remote execution (`--sync`), and is NOT `--local-only`."
+  [eff-domain-verb cmd-map]
+  (let [v (str (or eff-domain-verb ""))
+        m (if (map? cmd-map) cmd-map {})
+        sync? (boolean (or (true? (get m "sync"))
+                           (true? (:sync m))
+                           (true? (:sync? m))))
+        local-only? (boolean (or (true? (get m "local_only"))
+                                 (true? (get m "local-only"))
+                                 (true? (:local-only m))))
+        datalog? (or (= "datalog-query" v)
+                     (and (= "query" v)
+                          (or (some? (get m "datalog"))
+                              (some? (:datalog m))
+                              (some? (get m "query"))
+                              (some? (:query m)))))]
+    (boolean (and datalog? sync? (not local-only?)))))
+
+(defn- execute-remote-mode-b-datalog-query!
+  "Shared cross-platform Mode B remote `:datalog-query` Storage-RPC pre-execution &
+   fail-closed client verification via `apply-mode-b-query-result`."
+  [state-atom cmd-map identity default-relay-url opts io on-done]
+  (let [raw-q (or (get cmd-map "datalog")
+                  (get cmd-map "query")
+                  (:datalog cmd-map)
+                  (:query cmd-map))
+        parsed (cap-dl/parse-datalog-rpc-query raw-q)
+        pqc-opts (identity->pqc-cmd-opts identity)]
+    (if-not (:ok? parsed)
+      (on-done (light-core/handle-command @state-atom cmd-map (:privkey-bytes identity) pqc-opts))
+      (let [parsed-q (:q parsed)
+            sub-raw (or (get cmd-map "subnet_id")
+                        (get cmd-map "subnet-id")
+                        (:subnet-id cmd-map))
+            sub-clean (when (and (string? sub-raw) (not (str/blank? sub-raw)))
+                        (str/trim sub-raw))
+            eff-q (if (and (map? parsed-q) (nil? (:subnet-id parsed-q)) sub-clean)
+                    (assoc parsed-q :subnet-id sub-clean)
+                    parsed-q)
+            req-sub (or sub-clean
+                        (when (map? eff-q) (:subnet-id eff-q))
+                        (:subnet-id @state-atom))
+            explicit-cmd-relay (or (get cmd-map "relay_url")
+                                   (get cmd-map "relay-url")
+                                   (:relay-url cmd-map))
+            pool-relay (first (remove str/blank? (or (get cmd-map "relay_urls")
+                                                     (:relay-urls cmd-map))))
+            raw-relay (or (when (and (string? explicit-cmd-relay) (not (str/blank? explicit-cmd-relay)))
+                            explicit-cmd-relay)
+                          default-relay-url
+                          pool-relay
+                          (first (light-rt/extract-cmd-relay-urls cmd-map default-relay-url)))
+            eff-relay (when (and (string? raw-relay) (not (str/blank? raw-relay)))
+                        (or (relay/normalize-relay-base-url raw-relay)
+                            (str/replace (str/trim raw-relay) #"/+$" "")))
+            explicit-relay? (boolean (and (string? explicit-cmd-relay) (not (str/blank? explicit-cmd-relay))))
+            cmd-relay-only? (boolean (or (get cmd-map "relay_only")
+                                         (get cmd-map "relay-only")
+                                         (:relay-only? cmd-map)
+                                         (:relay-only? opts)))
+            has-wire-rpc? (fn? (:send-wire-rpc! io))
+            has-http-rpc? (fn? (:send-http-rpc! io))
+            wire-avail? (boolean (and has-wire-rpc? (not cmd-relay-only?) (not explicit-relay?)))
+            relay-only? (boolean (or cmd-relay-only? explicit-relay? (not has-wire-rpc?)))]
+        (cond
+          (and (not has-wire-rpc?) (not has-http-rpc?))
+          (let [st' (swap! state-atom update-in [:diagnostics :no-transport-available] (fnil inc 0))]
+            (on-done {:state st'
+                      :response {"ok" false "mode" "mode-b" "error" "no-transport-available"}
+                      :effects [{:effect :diagnose :type :diagnose :reason :no-transport-available}]
+                      :net-envelopes []
+                      :stdout-events []}))
+
+          (and (not wire-avail?) (str/blank? (str (or eff-relay ""))))
+          (let [st' (swap! state-atom update-in [:diagnostics :missing-relay-url] (fnil inc 0))]
+            (on-done {:state st'
+                      :response {"ok" false "mode" "mode-b" "error" "missing-relay-url"}
+                      :effects [{:effect :diagnose :type :diagnose :reason :missing-relay-url}]
+                      :net-envelopes []
+                      :stdout-events []}))
+
+          :else
+          (let [pk-hex (or (:pubkey-hex identity) (:pubkey identity)
+                           (:pubkey-hex @state-atom) (:pubkey @state-atom))
+                sk (or (:privkey-bytes identity) (:privkey-bytes @state-atom))
+                voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+                dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))
+                tms (or (get cmd-map "timeout_ms") (:timeout-ms cmd-map) (:timeout-ms opts))
+                req-map (cond-> {:query eff-q :datalog eff-q}
+                          req-sub (assoc :subnet req-sub)
+                          (map? voucher) (assoc :voucher voucher)
+                          (and (string? dac-id) (not (str/blank? dac-id))) (assoc :spend-dac-id dac-id))
+                rpc-opts (cond-> {:pubkey-hex pk-hex
+                                  :privkey-bytes sk
+                                  :relay-only? relay-only?
+                                  :wire-available? wire-avail?
+                                  :state-snapshot (select-keys @state-atom [:epoch :spend-dacs :faucet-spend-dacs])}
+                           eff-relay (assoc :relay-url eff-relay)
+                           tms (assoc :timeout-ms tms)
+                           (:transport opts) (assoc :transport (:transport opts)))
+                rpc-io (select-keys io [:send-http-rpc! :send-wire-rpc!])]
+            (storage-rpc-datalog-query!
+             state-atom req-map rpc-opts rpc-io
+             (fn [rpc-res]
+               (if-not (:ok? rpc-res)
+                 (let [err-val (or (:rpc-error rpc-res) (:error rpc-res) :datalog-query-failed)
+                       err-str (if (keyword? err-val) (name err-val) (str err-val))
+                       st' (swap! state-atom update-in [:diagnostics :datalog-query-rpc-failed] (fnil inc 0))]
+                   (on-done {:state st'
+                             :response (cond-> {"ok" false
+                                                "mode" "mode-b"
+                                                "error" err-str}
+                                         (:status rpc-res) (assoc "status" (:status rpc-res))
+                                         eff-relay (assoc "relay_url" eff-relay))
+                             :effects [{:effect :diagnose
+                                        :type :diagnose
+                                        :reason :datalog-query-rpc-failed
+                                        :rpc-error err-val}]
+                             :net-envelopes []
+                             :stdout-events []}))
+                 (let [st @state-atom
+                       opt-anchors (:trusted-root-anchors opts)
+                       st-anchors (:trusted-root-anchors st)
+                       eff-anchors (or opt-anchors st-anchors state-root/bundled-trusted-root-manifest)
+                       eff-dig (or (:expected-trust-root-digest opts)
+                                   (:expected-trust-root-digest st)
+                                   (when (and (nil? opt-anchors) (nil? st-anchors))
+                                     state-root/bundled-trusted-root-digest)
+                                   (:manifest/sha256 eff-anchors))
+                       eff-qc (or (:chain-state-qc opts)
+                                  (:chain-state-qc st)
+                                  (:last-verified-chain-state-qc st))
+                       eff-gen (long (or (:release-generation opts)
+                                         (get-in st [:mode-b-floors :release-generation])
+                                         (:release-generation eff-anchors)
+                                         1))
+                       v-opts (cond-> {:local-clock-ms (long (or (:local-clock-ms opts) (now-ms)))
+                                       :release-generation eff-gen}
+                                (map? eff-anchors) (assoc :trusted-root-anchors eff-anchors)
+                                (and (string? eff-dig) (not (str/blank? eff-dig)))
+                                (assoc :expected-trust-root-digest eff-dig)
+                                (map? eff-qc) (assoc :chain-state-qc eff-qc))
+                       mode-b-cmd (assoc cmd-map
+                                         "cmd" "datalog-query"
+                                         "datalog" eff-q
+                                         "mode_b_response" (:data rpc-res)
+                                         "mode_b_verify_opts" v-opts)]
+                   (on-done (light-core/handle-command st mode-b-cmd (:privkey-bytes identity) pqc-opts))))))))))))
 
 (defn identity->pqc-cmd-opts
   "Extracts transient ML-DSA-65 signing credentials from `identity` (including live
@@ -641,6 +795,9 @@
                                     ((:post-artifact! io) art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom effective-map-with-now) finish-art!)
                                     (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
 
+                            (remote-mode-b-datalog-query? eff-domain-verb effective-map-with-now)
+                            (execute-remote-mode-b-datalog-query! state-atom effective-map-with-now identity relay-url conn-opts io after-cmd!)
+
                             :else
                             (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)
                                   art-relay-urls (light-rt/extract-cmd-relay-urls effective-map-with-now relay-url)
@@ -1045,6 +1202,9 @@
                                           (post-fn art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map) finish-art!)
                                           (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
                                   (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+                                (remote-mode-b-datalog-query? eff-domain-verb cmd-map)
+                                (execute-remote-mode-b-datalog-query! state-atom cmd-map identity effective-relay-url opts io done-one!)
 
                                 :else
                                 (let [read-blob-cmd? (contains? #{"storage-get" "artifact-get" "storage-put"} eff-domain-verb)

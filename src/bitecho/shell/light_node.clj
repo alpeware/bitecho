@@ -3965,6 +3965,7 @@
       :resolve-relay-url (fn [bs copts]
                            (light-rt/resolve-effective-relay-url
                             copts bs (infer-bootstrap-relay-url bs copts)))
+      :send-http-rpc! jvm-http-rpc-sender!
       :sync-account! (fn [sa bs pk sk sopts on-done]
                        (on-done (maybe-sync-account-state! sa bs pk sk sopts)))
       :fetch-directory-descriptor! (fn [dom nick copts on-done]
@@ -5101,6 +5102,7 @@
                                    (apply-jvm-startup-diagnostics! st id (if load-diags-atom @load-diags-atom [])))
      :save-state! save-light-state!
      :save-state-async! save-light-state-async!
+     :send-http-rpc! jvm-http-rpc-sender!
      :make-state-atom atom
      :resolve-relay-url (fn [o bs]
                           (light-rt/resolve-effective-relay-url

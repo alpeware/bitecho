@@ -5767,6 +5767,7 @@
       :resolve-relay-url (fn [bs copts]
                            (light-rt/resolve-effective-relay-url copts bs nil))
       :sync-account! maybe-sync-account-state!
+      :send-http-rpc! node-http-rpc-sender!
       :fetch-directory-descriptor! fetch-directory-descriptor!
       :enrich-artifact-cmd-map (fn [verb m _relay-url] (enrich-artifact-cmd-map verb m))
       :handle-stage-c-verb! (fn [v m sa id rurl copts on-done]
@@ -7559,6 +7560,7 @@
                                    (when id (reset! active-id-cell id))
                                    (apply-startup-identity-and-load-diagnostics! st id))
      :save-state! save-light-state!
+     :send-http-rpc! node-http-rpc-sender!
      :save-state-async! save-light-state-async!
      :make-state-atom (fn [s] (cursor (make-runtime-atom {:core s}) [:core]))
      :resolve-relay-url (fn [o bs]

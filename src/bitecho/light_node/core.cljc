@@ -38,6 +38,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.schema :as schema]
             [bitecho.status.core :as status-core]
             [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.edn :as edn]
@@ -12055,14 +12056,24 @@
         mode-b-resp (or (get cmd-map "mode_b_response")
                         (:mode-b-response cmd-map))]
     (if (map? mode-b-resp)
-      (let [q-parsed (if (string? raw-q)
-                       (try (edn/read-string raw-q) (catch #?(:clj Exception :cljs :default) _ nil))
-                       (or raw-q {}))
-            v-opts (or (get cmd-map "mode_b_verify_opts")
-                       (:mode-b-verify-opts cmd-map)
-                       {})
-            r (apply-mode-b-query-result state q-parsed mode-b-resp v-opts)]
-        (dissoc r :ok? :error))
+      (let [parsed-raw (if (string? raw-q)
+                         (cap-dl/parse-datalog-rpc-query raw-q)
+                         {:ok? true :q (or raw-q {})})]
+        (if-not (:ok? parsed-raw)
+          (let [err-k (:error parsed-raw)]
+            {:state (update-in state [:diagnostics err-k] (fnil inc 0))
+             :response {"ok" false
+                        "error" (name err-k)}
+             :effects [{:effect :diagnose
+                        :type :diagnose
+                        :reason err-k}]
+             :net-envelopes []
+             :stdout-events []})
+          (let [v-opts (or (get cmd-map "mode_b_verify_opts")
+                           (:mode-b-verify-opts cmd-map)
+                           {})
+                r (apply-mode-b-query-result state (:q parsed-raw) mode-b-resp v-opts)]
+            (dissoc r :ok? :error))))
 
       (if (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
         {:state (update-in state [:diagnostics :missing-datalog-query] (fnil inc 0))
@@ -12181,8 +12192,11 @@
       (or (<= max-snaps 0) (> max-snaps tarchive/max-range-snapshots))
       (fail-res :telemetry-range-cap-exceeded nil)
 
-      (not (and (string? head-cid) (= 64 (count head-cid))))
-      (fail-res :malformed-encrypted-broadcast :invalid-head-cid)
+      (or (nil? head-cid) (str/blank? (str head-cid)))
+      (fail-res :missing-head-cid :missing-head-cid)
+
+      (not (schema/valid-cid64? head-cid))
+      (fail-res :invalid-head-cid :invalid-head-cid)
 
       (and norm-rpk (map? ent) (not= norm-rpk (some-> (:reader-pubkey ent) str str/trim str/lower-case)))
       (fail-res :forbidden-archival-keybox :reader-pubkey-mismatch)
