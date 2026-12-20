@@ -17,6 +17,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            [bitecho.light-node.runtime :as light-rt]
             [bitecho.transport.mealy-rpc :as mealy-rpc]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [clojure.string :as str]
@@ -272,6 +273,16 @@
       (is (true? (:mealy-allow-unsandboxed? parsed)))
       (is (= ["/home/simonpure/src/alpeware" "/tmp/ws"] (:mealy-workspace-roots parsed)))
       (is (= [alice-pk bob-pk] (:mealy-dev-members parsed)))))
+
+  (testing "init-node-runtime preserves :mealy-rpc state when --enable-mealy-rpc is passed"
+    (let [rt (light-rt/init-node-runtime
+              {:mealy-rpc {:state (mealy-rpc/init-state {:enabled? true
+                                                         :workspace-roots ["/tmp/ws"]
+                                                         :allow-unsandboxed? true})
+                           :procs {}}})]
+      (is (true? (get-in rt [:mealy-rpc :state :enabled?])))
+      (is (= ["/tmp/ws"] (get-in rt [:mealy-rpc :state :workspace-roots])))
+      (is (true? (get-in rt [:mealy-rpc :state :allow-unsandboxed?])))))
 
   (testing "Nexus #2 + Lumen M2/H3: verified-member-subnets-for-peer & seed-mealy-rpc-policy with --mealy-dev-members"
     (let [st0 {:pubkey bob-pk}

@@ -695,6 +695,7 @@
                 (:p2p opts))
     :rpc (merge {:pending {}}
                 (:rpc opts))
+    :mealy-rpc (or (:mealy-rpc opts) {})
     :writer (or (:writer opts) {})
     :telemetry (merge {:ab-baseline nil
                        :post-gc-anchor {:last-post-gc-ab nil :last-post-gc-attr nil :last-gc-ms 0}
