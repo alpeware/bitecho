@@ -12,6 +12,7 @@
             #?(:clj [clojure.string :as str])
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]])
+            [bitecho.cap.witness :as witness]
             [bitecho.core.executor :as executor]
             [bitecho.economy.escrow :as escrow]
             [bitecho.economy.puzzle :as puzzle]
@@ -27,6 +28,8 @@
            (puzzle-ops/standard-htlc-cid)))
     (is (= (puzzle/puzzle-cid puzzle-ops/canonical-bounty-puzzle-source)
            (puzzle-ops/canonical-bounty-cid)))
+    (is (= (puzzle/puzzle-cid witness/witness-slash-puzzle-source)
+           (witness/slash-puzzle-cid)))
     (is (true? (puzzle-ops/sci-loaded?)))))
 
 (deftest prop-command-requires-sci-classification-test
@@ -100,7 +103,9 @@
                      "src/bitecho/economy/escrow.cljc"
                      "src/bitecho/circles/vault.cljc"
                      "src/bitecho/state_machine.cljc"
-                     "src/bitecho/light_node/core.cljc"]]
+                     "src/bitecho/light_node/core.cljc"
+                     "src/bitecho/cap/datalog.cljc"
+                     "src/bitecho/cap/witness.cljc"]]
          (let [src (slurp (io/file path))
                ns-form (subs src 0 (min (count src) 2500))]
            (is (not (str/includes? ns-form "[bitecho.economy.puzzle "))

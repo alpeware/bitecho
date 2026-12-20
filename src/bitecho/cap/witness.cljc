@@ -9,7 +9,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [clojure.string :as str])
@@ -72,13 +71,14 @@
                false))
            false))))")
 
-(def ^:private delayed-slash-puzzle-cid
-  (delay (puzzle/puzzle-cid witness-slash-puzzle-source)))
+(def ^{:doc "Precomputed canonical AST CID of `witness-slash-puzzle-source` (`FEAT-BROWSER-BUNDLE-SCI-SPLIT`)."}
+  witness-slash-puzzle-cid-hex
+  "2782471b2069e60276cc46f50f79eefc58fcfbd3cb1b883ae474c73b41331bc8")
 
 (defn slash-puzzle-cid
   "Returns canonical 64-hex SHA-256 CID of `witness-slash-puzzle-source`."
   []
-  @delayed-slash-puzzle-cid)
+  witness-slash-puzzle-cid-hex)
 
 (def default-witness-election-params
   "Canonical operational parameters for permissionless rotatable witness election (`BIP-050 §2`)."
