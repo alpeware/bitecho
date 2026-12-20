@@ -767,3 +767,69 @@
         {:ok? true
          :cid actual-cid
          :bytes data-bytes}))))
+
+(defn resolve-manifest-media-type
+  "Purely resolves the effective media type for a reassembled BIP-017a chunk manifest
+   from manifest `media_type` / `content_type` / `artifact_name`, falling back cleanly
+   to `fallback-ct` or `\"application/octet-stream\"`."
+  [manifest fallback-ct]
+  (let [m (if (map? manifest) manifest {})
+        raw-mt (some-> (or (get m "media_type")
+                           (:media_type m)
+                           (get m "content_type")
+                           (:content_type m))
+                       str str/trim not-empty)
+        art-name (some-> (or (get m "artifact_name")
+                             (:artifact_name m))
+                         str str/trim not-empty)
+        inferred (when art-name
+                   (light-core/infer-artifact-media-type art-name (or raw-mt fallback-ct)))]
+    (or (when (and raw-mt (not= (str/lower-case raw-mt) "application/octet-stream"))
+          raw-mt)
+        inferred
+        raw-mt
+        (some-> fallback-ct str str/trim not-empty)
+        "application/octet-stream")))
+
+(defn format-reassembled-artifact-result
+  "Purely maps the outcome of `storage-rpc-reassemble-chunk-manifest!` into the canonical
+   browser artifact result map (Rules 2 & 5). Never returns raw manifest bytes on failure."
+  [manifest-val reassembly-res fallback-ct]
+  (let [manifest (or (:manifest manifest-val) (:manifest reassembly-res) {})
+        manifest-cid (or (:manifest-cid reassembly-res) (:manifest-cid manifest-val))]
+    (if (:ok? reassembly-res)
+      (let [total-sha (str/lower-case (str (or (:cid reassembly-res) (get manifest "total_sha256") "")))
+            total-bytes (long (or (:size-bytes reassembly-res) (get manifest "total_bytes") 0))
+            mt (resolve-manifest-media-type manifest fallback-ct)]
+        (cond-> {:ok? true
+                 :cid total-sha
+                 :total-sha256 total-sha
+                 :bytes (:bytes reassembly-res)
+                 :size-bytes total-bytes
+                 :media-type mt
+                 :content-type mt
+                 :chunked? true
+                 :manifest-cid manifest-cid
+                 :error nil}
+          (some? (:transport reassembly-res))
+          (assoc :transport (if (keyword? (:transport reassembly-res))
+                              (name (:transport reassembly-res))
+                              (str (:transport reassembly-res))))))
+      (let [err-kw (or (:error reassembly-res) :chunk-reassembly-failed)
+            err-str (if (keyword? err-kw) (name err-kw) (str err-kw))]
+        {:ok? false
+         :cid nil
+         :expected-cid (some-> (get manifest "total_sha256") str str/lower-case)
+         :bytes nil
+         :size-bytes 0
+         :media-type nil
+         :content-type nil
+         :chunked? true
+         :manifest-cid manifest-cid
+         :error err-str
+         :reason (or (:reason reassembly-res) err-str)
+         :diagnose (or (:diagnose reassembly-res)
+                       {:type :diagnose
+                        :kind :chunk-reassembly-failed
+                        :reason (keyword err-str)
+                        :manifest-cid manifest-cid})}))))

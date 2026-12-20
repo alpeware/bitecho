@@ -5879,13 +5879,159 @@
                               base))))
                  (.catch (fn [_] base))))))))))
 
+(defn- fetch-artifact-raw-blob!
+  "Fetches a single raw artifact blob (without BIP-017a chunk-manifest reassembly)
+   preferring signed `:blob-get-chunk` Storage RPC when unlocked credentials are present,
+   falling back to HTTP `GET` across `(:urls plan)` with fail-closed SHA-256 verification.
+   Invokes `(on-done {:ok? true :cid ... :bytes Uint8Array :content-type ... :base-url ... :transport ...})`
+   or `(on-done {:ok? false :cid ... :expected-cid ... :error ... :reason ...})`."
+  [na opts-clj plan on-done]
+  (let [urls (:urls plan)
+        expected-cid (:cid plan)
+        node-snap (when na @na)
+        id-map (or (:storage-rpc-identity opts-clj)
+                   (:identity node-snap))
+        rpc-pk (or (:pubkey-hex id-map)
+                   (:pubkey id-map)
+                   (get-in node-snap [:light-state :pubkey])
+                   (when-let [pub-bytes (get-in node-snap [:keypair :public-key])]
+                     (try (fressian/bytes->hex pub-bytes) (catch :default _ nil))))
+        rpc-sk (or (:privkey-bytes id-map)
+                   (get-in node-snap [:keypair :private-key]))
+        rpc-base (or (:relay-url opts-clj)
+                     (get opts-clj "relayUrl")
+                     (:base-url opts-clj)
+                     (get opts-clj "baseUrl")
+                     (:relay-url node-snap)
+                     (when-let [u (first urls)]
+                       (second (re-matches #"^(https?://[^/]+).*$" (str u)))))
+        prefer-rpc? (and (not= false (:prefer-storage-rpc? opts-clj))
+                         (not= false (get opts-clj "preferStorageRpc"))
+                         (string? expected-cid) (not (str/blank? expected-cid))
+                         (string? rpc-pk) (not (str/blank? rpc-pk))
+                         (some? rpc-sk)
+                         (string? rpc-base) (not (str/blank? rpc-base)))
+        try-url!
+        (fn try-url! [idx last-err]
+          (if (>= idx (count urls))
+            (do
+              (emit-browser-event! na {:type "diagnose"
+                                       :kind :artifact-fetch-failed
+                                       :reason (or last-err "artifact-fetch-failed")
+                                       :timestamp-ms (.now js/Date)})
+              (on-done {:ok? false
+                        :cid expected-cid
+                        :bytes nil
+                        :content-type nil
+                        :error "artifact-fetch-failed"
+                        :reason (or last-err "artifact-fetch-failed")}))
+            (let [u (nth urls idx)
+                  u-path (or (try (.-pathname (js/URL. u)) (catch :default _ nil))
+                             (str "/artifact/v1/blob/" expected-cid))
+                  u-sub (or (try (.get (.-searchParams (js/URL. u)) "subnet") (catch :default _ nil))
+                            "")
+                  u-base (second (re-matches #"^(https?://[^/]+).*$" (str u)))]
+              (-> (browser-read-auth-fetch-opts-async na "GET" u-path u-sub)
+                  (.then (fn [fetch-opts] (js/fetch u fetch-opts)))
+                  (.then (fn [resp]
+                           (if-not (and resp (.-ok resp))
+                             (try-url! (inc idx) (str "http-" (when resp (.-status resp))))
+                             (let [ct (or (when-let [hdrs (.-headers resp)]
+                                            (.get hdrs "content-type"))
+                                          "application/octet-stream")]
+                               (-> (.arrayBuffer resp)
+                                   (.then (fn [ab]
+                                            (let [u8 (js/Uint8Array. ab)
+                                                  vres (browser-cli/verify-artifact-bytes expected-cid u8)]
+                                              (if (:ok? vres)
+                                                (on-done {:ok? true
+                                                          :cid (:cid vres)
+                                                          :bytes u8
+                                                          :content-type ct
+                                                          :base-url u-base
+                                                          :error nil})
+                                                (do
+                                                  (when (and na @na)
+                                                    (swap! na
+                                                           (fn [curr]
+                                                             (-> curr
+                                                                 (update-in [:conn :diagnostics :cid-mismatch] (fnil inc 0))
+                                                                 (assoc-in [:conn :diagnostics :last-error] (get-in vres [:diagnose :reason]))))))
+                                                  (when-let [diag (:diagnose vres)]
+                                                    (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
+                                                  (on-done {:ok? false
+                                                            :cid (:actual-cid vres)
+                                                            :expected-cid (:expected-cid vres)
+                                                            :bytes nil
+                                                            :content-type ct
+                                                            :error (:error vres)
+                                                            :reason (get-in vres [:diagnose :reason])})))))))))))
+                  (.catch (fn [err]
+                            (try-url! (inc idx) (str (or (when err (.-message err)) err "fetch-error")))))))))]
+    (if prefer-rpc?
+      (let [explicit-v (or (:voucher opts-clj) (get opts-clj "voucher"))
+            explicit-did (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))
+            ls-base (let [ls (or (:light-state node-snap) node-snap)]
+                      (when (map? ls) ls))
+            eff-ep (long (max (long (or (:epoch ls-base) 0))
+                              (long (or (:finalized-epoch ls-base) 0))))
+            prov-res (when (and (nil? explicit-v) (nil? explicit-did))
+                       (transport-rpc/ensure-self-signed-storage-voucher
+                        (or ls-base {})
+                        {:op :blob-get-chunk
+                         :pubkey-hex rpc-pk
+                         :privkey-bytes rpc-sk
+                         :current-epoch eff-ep
+                         :dac-id-prefix "vdac-browser-storage"}))
+            _ (when (and (:provisioned? prov-res) na @na)
+                (let [new-dacs (get-in prov-res [:state :spend-dacs])]
+                  (swap! na assoc-in [:light-state :spend-dacs] new-dacs)
+                  (browser/persist-state! (browser/sanitize-state-for-persistence @na))))
+            _ (when-let [diag (:diagnose prov-res)]
+                (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
+            eff-ls (if (:provisioned? prov-res)
+                     (:state prov-res)
+                     ls-base)
+            state-snap (when (map? eff-ls)
+                         (-> (select-keys eff-ls [:epoch :spend-dacs :faucet-spend-dacs])
+                             (assoc :epoch eff-ep)))]
+        (ln-shared/storage-rpc-get-blob!
+         nil
+         {:cid expected-cid
+          :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
+          :voucher explicit-v
+          :spend-dac-id explicit-did}
+         {:pubkey-hex rpc-pk
+          :privkey-bytes rpc-sk
+          :relay-url rpc-base
+          :relay-only? true
+          :wire-available? false
+          :current-epoch eff-ep
+          :state-snapshot state-snap}
+         {:send-http-rpc! browser-http-rpc-sender!
+          :emit-diagnose! (fn [diag]
+                            (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}
+         (fn [rpc-res]
+           (if (:ok? rpc-res)
+             (on-done {:ok? true
+                       :cid (:cid rpc-res)
+                       :bytes (:bytes rpc-res)
+                       :content-type (or (:media-type rpc-res) "application/octet-stream")
+                       :base-url rpc-base
+                       :transport (name (or (:transport rpc-res) :http))
+                       :error nil})
+             (try-url! 0 (name (or (:error rpc-res) :storage-rpc-failed)))))))
+      (try-url! 0 nil))))
+
 (defn get-artifact-v1
-  "D40.4 v1.0.0 + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Fetches an artifact by `{ cid }`
-   or `{ subnet, path }` (plus optional `{ baseUrl }`), preferring signed `:blob-get-chunk`
-   storage RPC when an unlocked browser identity is available (falling back transparently
-   to public-web `GET /artifact/v1/blob/<cid>`), verifies SHA-256 == `cid` fail-closed
-   with counted `:diagnose` on mismatch, and returns
-   `Promise<{ ok, cid, bytes: Uint8Array, contentType, error }>`."
+  "D40.4 v1.0.0 + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b + FIX-BROWSER-MULTICHUNK-REASSEMBLY:
+   Fetches an artifact by `{ cid }` or `{ subnet, path }` (plus optional `{ baseUrl }`),
+   preferring signed `:blob-get-chunk` storage RPC when an unlocked browser identity is
+   available (falling back transparently to public-web `GET /artifact/v1/blob/<cid>`),
+   verifies SHA-256 == `cid` fail-closed with counted `:diagnose` on mismatch, and when
+   the fetched blob is a canonical BIP-017a v1 chunk manifest transparently reassembles
+   all chunks fail-closed via `ln-shared/storage-rpc-reassemble-chunk-manifest!`.
+   Returns `Promise<{ ok, cid, bytes: Uint8Array, contentType, error, ... }>`."
   [opts]
   (let [opts-clj (js-params->clj-map opts)
         na (or (:node-atom opts-clj) (get opts-clj "nodeAtom") @active-node-atom)
@@ -5917,138 +6063,106 @@
       :else
       (js/Promise.
        (fn [resolve _reject]
-         (let [urls (:urls plan)
-               expected-cid (:cid plan)
-               node-snap (when na @na)
-               id-map (or (:storage-rpc-identity opts-clj)
-                          (:identity node-snap))
-               rpc-pk (or (:pubkey-hex id-map)
-                          (:pubkey id-map)
-                          (get-in node-snap [:light-state :pubkey])
-                          (when-let [pub-bytes (get-in node-snap [:keypair :public-key])]
-                            (try (fressian/bytes->hex pub-bytes) (catch :default _ nil))))
-               rpc-sk (or (:privkey-bytes id-map)
-                          (get-in node-snap [:keypair :private-key]))
-               rpc-base (or (:relay-url opts-clj)
-                            (get opts-clj "relayUrl")
-                            (:base-url opts-clj)
-                            (get opts-clj "baseUrl")
-                            (:relay-url node-snap)
-                            (when-let [u (first urls)]
-                              (second (re-matches #"^(https?://[^/]+).*$" (str u)))))
-               prefer-rpc? (and (not= false (:prefer-storage-rpc? opts-clj))
-                                (not= false (get opts-clj "preferStorageRpc"))
-                                (string? expected-cid) (not (str/blank? expected-cid))
-                                (string? rpc-pk) (not (str/blank? rpc-pk))
-                                (some? rpc-sk)
-                                (string? rpc-base) (not (str/blank? rpc-base)))
-               try-url!
-               (fn try-url! [idx last-err]
-                 (if (>= idx (count urls))
-                   (do
-                     (emit-browser-event! na {:type "diagnose"
-                                              :kind :artifact-fetch-failed
-                                              :reason (or last-err "artifact-fetch-failed")
-                                              :timestamp-ms (.now js/Date)})
-                     (resolve #js {"ok" false
-                                   "cid" expected-cid
-                                   "bytes" nil
-                                   "contentType" nil
-                                   "error" "artifact-fetch-failed"
-                                   "reason" (or last-err "artifact-fetch-failed")}))
-                   (let [u (nth urls idx)
-                         u-path (or (try (.-pathname (js/URL. u)) (catch :default _ nil))
-                                    (str "/artifact/v1/blob/" expected-cid))
-                         u-sub (or (try (.get (.-searchParams (js/URL. u)) "subnet") (catch :default _ nil))
-                                   "")]
-                     (-> (browser-read-auth-fetch-opts-async na "GET" u-path u-sub)
-                         (.then (fn [fetch-opts] (js/fetch u fetch-opts)))
-                         (.then (fn [resp]
-                                  (if-not (and resp (.-ok resp))
-                                    (try-url! (inc idx) (str "http-" (when resp (.-status resp))))
-                                    (let [ct (or (when-let [hdrs (.-headers resp)]
-                                                   (.get hdrs "content-type"))
-                                                 "application/octet-stream")]
-                                      (-> (.arrayBuffer resp)
-                                          (.then (fn [ab]
-                                                   (let [u8 (js/Uint8Array. ab)
-                                                         vres (browser-cli/verify-artifact-bytes expected-cid u8)]
-                                                     (if (:ok? vres)
-                                                       (resolve #js {"ok" true
-                                                                     "cid" (:cid vres)
-                                                                     "bytes" u8
-                                                                     "contentType" ct
-                                                                     "error" nil})
-                                                       (do
-                                                         (when (and na @na)
-                                                           (swap! na
-                                                                  (fn [curr]
-                                                                    (-> curr
-                                                                        (update-in [:conn :diagnostics :cid-mismatch] (fnil inc 0))
-                                                                        (assoc-in [:conn :diagnostics :last-error] (get-in vres [:diagnose :reason]))))))
-                                                         (when-let [diag (:diagnose vres)]
-                                                           (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
-                                                         (resolve #js {"ok" false
-                                                                       "cid" (:actual-cid vres)
-                                                                       "expectedCid" (:expected-cid vres)
-                                                                       "bytes" nil
-                                                                       "contentType" ct
-                                                                       "error" (:error vres)})))))))))))
-                         (.catch (fn [err]
-                                   (try-url! (inc idx) (str (or (when err (.-message err)) err "fetch-error")))))))))]
-           (if prefer-rpc?
-             (let [explicit-v (or (:voucher opts-clj) (get opts-clj "voucher"))
-                   explicit-did (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))
-                   ls-base (let [ls (or (:light-state node-snap) node-snap)]
-                             (when (map? ls) ls))
-                   eff-ep (long (max (long (or (:epoch ls-base) 0))
-                                     (long (or (:finalized-epoch ls-base) 0))))
-                   prov-res (when (and (nil? explicit-v) (nil? explicit-did))
-                              (transport-rpc/ensure-self-signed-storage-voucher
-                               (or ls-base {})
-                               {:op :blob-get-chunk
-                                :pubkey-hex rpc-pk
-                                :privkey-bytes rpc-sk
-                                :current-epoch eff-ep
-                                :dac-id-prefix "vdac-browser-storage"}))
-                   _ (when (and (:provisioned? prov-res) na @na)
-                       (let [new-dacs (get-in prov-res [:state :spend-dacs])]
-                         (swap! na assoc-in [:light-state :spend-dacs] new-dacs)
-                         (browser/persist-state! (browser/sanitize-state-for-persistence @na))))
-                   _ (when-let [diag (:diagnose prov-res)]
-                       (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))
-                   eff-ls (if (:provisioned? prov-res)
-                            (:state prov-res)
-                            ls-base)
-                   state-snap (when (map? eff-ls)
-                                (-> (select-keys eff-ls [:epoch :spend-dacs :faucet-spend-dacs])
-                                    (assoc :epoch eff-ep)))]
-               (ln-shared/storage-rpc-get-blob!
-                nil
-                {:cid expected-cid
-                 :subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
-                 :voucher explicit-v
-                 :spend-dac-id explicit-did}
-                {:pubkey-hex rpc-pk
-                 :privkey-bytes rpc-sk
-                 :relay-url rpc-base
-                 :relay-only? true
-                 :wire-available? false
-                 :current-epoch eff-ep
-                 :state-snapshot state-snap}
-                {:send-http-rpc! browser-http-rpc-sender!
-                 :emit-diagnose! (fn [diag]
-                                   (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date))))}
-                (fn [rpc-res]
-                  (if (:ok? rpc-res)
-                    (resolve #js {"ok" true
-                                  "cid" (:cid rpc-res)
-                                  "bytes" (:bytes rpc-res)
-                                  "contentType" (or (:media-type rpc-res) "application/octet-stream")
-                                  "transport" (name (or (:transport rpc-res) :http))
-                                  "error" nil})
-                    (try-url! 0 (name (or (:error rpc-res) :storage-rpc-failed)))))))
-             (try-url! 0 nil))))))))
+         (fetch-artifact-raw-blob!
+          na opts-clj plan
+          (fn [raw-res]
+            (if-not (:ok? raw-res)
+              (let [out #js {"ok" false
+                             "cid" (:cid raw-res)
+                             "bytes" nil
+                             "contentType" (:content-type raw-res)
+                             "error" (:error raw-res)}]
+                (when-let [ecid (:expected-cid raw-res)]
+                  (gobj/set out "expectedCid" ecid))
+                (when-let [rsn (:reason raw-res)]
+                  (gobj/set out "reason" rsn))
+                (resolve out))
+              (let [raw-bytes (:bytes raw-res)
+                    u8 (when raw-bytes
+                         (try (crypto/compact-u8 raw-bytes) (catch :default _ raw-bytes)))
+                    mval (when u8 (chunk-const/try-parse-chunk-manifest-bytes u8))]
+                (if-not mval
+                  (let [out #js {"ok" true
+                                 "cid" (:cid raw-res)
+                                 "bytes" u8
+                                 "contentType" (:content-type raw-res)
+                                 "error" nil}]
+                    (when-let [tr (:transport raw-res)]
+                      (gobj/set out "transport" tr))
+                    (resolve out))
+                  (let [chunk-base (or (:base-url raw-res)
+                                       (:base-url opts-clj)
+                                       (get opts-clj "baseUrl")
+                                       (:relay-url opts-clj)
+                                       (get opts-clj "relayUrl"))
+                        fetch-chunk!
+                        (fn [ch-cid cb]
+                          (let [ch-opts (cond-> (-> opts-clj
+                                                    (dissoc "cid" "path" :path "baseUrl" "base_url")
+                                                    (assoc :cid ch-cid))
+                                          chunk-base (assoc :base-url chunk-base))
+                                ch-plan (browser-cli/build-artifact-fetch-plan ch-opts)]
+                            (if-not (:ok? ch-plan)
+                              (cb {:ok? false :error (or (:error ch-plan) :invalid-cid)})
+                              (fetch-artifact-raw-blob!
+                               na ch-opts ch-plan
+                               (fn [ch-res]
+                                 (if (:ok? ch-res)
+                                   (cb {:ok? true
+                                        :cid (:cid ch-res)
+                                        :bytes (:bytes ch-res)
+                                        :transport (:transport ch-res)})
+                                   (cb {:ok? false
+                                        :error (keyword (or (:error ch-res) "chunk-fetch-failed"))
+                                        :reason (:reason ch-res)})))))))
+                        emit-reassembly-diag!
+                        (fn [diag]
+                          (let [reason-kw (or (:reason diag) :chunk-reassembly-failed)]
+                            (when (and na @na)
+                              (swap! na
+                                     (fn [curr]
+                                       (-> curr
+                                           (update-in [:conn :diagnostics reason-kw] (fnil inc 0))
+                                           (assoc-in [:conn :diagnostics :last-error]
+                                                     (if (keyword? reason-kw) (name reason-kw) (str reason-kw)))))))
+                            (emit-browser-event! na (assoc diag :type "diagnose" :timestamp-ms (.now js/Date)))))]
+                    (ln-shared/storage-rpc-reassemble-chunk-manifest!
+                     nil
+                     mval
+                     {:subnet (or (:subnet opts-clj) (get opts-clj "subnet"))
+                      :voucher (or (:voucher opts-clj) (get opts-clj "voucher"))
+                      :spend-dac-id (or (:spend-dac-id opts-clj) (get opts-clj "spendDacId") (get opts-clj "spend_dac_id"))}
+                     {:relay-url chunk-base}
+                     {:fetch-chunk! fetch-chunk!
+                      :emit-diagnose! emit-reassembly-diag!}
+                     (fn [rres]
+                       (let [fmt (browser-cli/format-reassembled-artifact-result mval rres (:content-type raw-res))]
+                         (if (:ok? fmt)
+                           (let [out #js {"ok" true
+                                          "cid" (:cid fmt)
+                                          "totalSha256" (:total-sha256 fmt)
+                                          "bytes" (:bytes fmt)
+                                          "sizeBytes" (:size-bytes fmt)
+                                          "contentType" (:content-type fmt)
+                                          "mediaType" (:media-type fmt)
+                                          "chunked" true
+                                          "manifestCid" (:manifest-cid fmt)
+                                          "error" nil}]
+                             (when-let [tr (or (:transport fmt) (:transport raw-res))]
+                               (gobj/set out "transport" tr))
+                             (resolve out))
+                           (let [out #js {"ok" false
+                                          "cid" nil
+                                          "expectedCid" (:expected-cid fmt)
+                                          "bytes" nil
+                                          "sizeBytes" 0
+                                          "contentType" nil
+                                          "mediaType" nil
+                                          "chunked" true
+                                          "manifestCid" (:manifest-cid fmt)
+                                          "error" (:error fmt)
+                                          "reason" (:reason fmt)}]
+                             (resolve out)))))))))))))))))
 
 (def ^:private trusted-artifact-origins
   #{"https://bitecho.org"
@@ -6134,6 +6248,11 @@
                                      (some? b64) (assoc "bytes_base64" b64)
                                      (:pointer/authority ptr-meta) (assoc "authority" (:pointer/authority ptr-meta))
                                      (some? (:pointer/seq ptr-meta)) (assoc "seq" (:pointer/seq ptr-meta))
+                                     (true? (gobj/get bres "chunked")) (assoc "chunked" true)
+                                     (some? (gobj/get bres "manifestCid"))
+                                     (assoc "manifest_cid" (gobj/get bres "manifestCid"))
+                                     (some? (gobj/get bres "totalSha256"))
+                                     (assoc "total_sha256" (gobj/get bres "totalSha256"))
                                      (some? (gobj/get bres "transport"))
                                      (assoc "transport" (gobj/get bres "transport")))]
                            (resolve (clj->js out))))))

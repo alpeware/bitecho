@@ -46,6 +46,7 @@
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
+            [bitecho.browser-multichunk-reassembly-test]
             [bitecho.bug-jvm-ctl-put-relay-send-failed-test]
             [bitecho.bug-offer-consensus-burn-test]
             [bitecho.capability-publish-and-cross-subnet-query-test]
@@ -198,6 +199,7 @@
                'bitecho.bip-unified-storage-rpc-phase2-pr4-test
                'bitecho.storage-pr4-client-voucher-test
                'bitecho.storage-rpc-multichunk-put-test
+               'bitecho.browser-multichunk-reassembly-test
                'bitecho.bip047-phase1b-hybrid-handshake-test
                'bitecho.bip047-phase2a-hybrid-signatures-test
                'bitecho.bip047-phase2b-live-hybrid-wiring-test

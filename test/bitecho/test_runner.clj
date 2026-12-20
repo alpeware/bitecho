@@ -38,6 +38,7 @@
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
+            [bitecho.browser-multichunk-reassembly-test]
             [bitecho.browser-single-transport-test]
             [bitecho.bug-jvm-ctl-put-relay-send-failed-test]
             [bitecho.bug-offer-consensus-burn-test]
