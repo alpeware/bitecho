@@ -6070,13 +6070,29 @@
                          (let [u8 (gobj/get bres "bytes")
                                blen (if u8 (.-length u8) 0)
                                txt (when u8 (try (fressian/bytes->utf8 u8) (catch :default _ nil)))
+                               b64 (when (and u8 (pos? blen) (<= blen 2097152))
+                                     (try
+                                       (let [chunks (js/Array.)]
+                                         (loop [i 0]
+                                           (when (< i blen)
+                                             (.push chunks (.apply js/String.fromCharCode nil (.subarray u8 i (min blen (+ i 8192)))))
+                                             (recur (+ i 8192))))
+                                         (js/btoa (.join chunks "")))
+                                       (catch :default _ nil)))
+                               raw-ct (gobj/get bres "contentType")
+                               mt (or (when (and (string? raw-ct) (not (str/blank? raw-ct))) (str/trim raw-ct))
+                                      (light-core/infer-artifact-media-type resolved-path nil))
+                               sig-verified? (boolean (and (map? ptr-meta) (some? (:pointer/authority ptr-meta))))
                                out (cond-> {"ok" true
                                             "cid" (or (gobj/get bres "cid") target-cid)
                                             "subnet_id" resolved-sub
                                             "bytes_length" blen
+                                            "media_type" mt
+                                            "signature_verified" sig-verified?
                                             "remote" true}
                                      resolved-path (assoc "path" resolved-path)
                                      (some? txt) (assoc "text" txt)
+                                     (some? b64) (assoc "bytes_base64" b64)
                                      (:pointer/authority ptr-meta) (assoc "authority" (:pointer/authority ptr-meta))
                                      (some? (:pointer/seq ptr-meta)) (assoc "seq" (:pointer/seq ptr-meta))
                                      (some? (gobj/get bres "transport"))

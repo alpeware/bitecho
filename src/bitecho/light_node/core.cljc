@@ -9322,7 +9322,10 @@
            :stdout-events []}
           (let [bs (:blob/bytes blob)
                 hex (basalt/bytes->hex bs)
-                text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))]
+                text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
+                ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
+                mt (or (:blob/media-type blob)
+                       (infer-artifact-media-type (when ptr (:pointer/path ptr)) nil))]
             {:state state
              :response {"ok" true
                         "subnet_id" (or (when ptr (:pointer/subnet ptr)) subnet)
@@ -9330,6 +9333,8 @@
                         "cid" explicit-cid
                         "seq" (long (or (when ptr (:pointer/seq ptr)) 1))
                         "authority" (or (when ptr (:pointer/authority ptr)) "")
+                        "signature_verified" ptr-ok?
+                        "media_type" mt
                         "size_bytes" (fressian/count-bytes bs)
                         "hex" hex
                         "data_hex" hex
@@ -9420,7 +9425,10 @@
           :else
           (let [bs (:blob/bytes blob)
                 hex (basalt/bytes->hex bs)
-                text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))]
+                text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
+                ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
+                mt (or (:blob/media-type blob)
+                       (infer-artifact-media-type path nil))]
             {:state state
              :response (cond-> {"ok" true
                                 "subnet_id" (:pointer/subnet ptr subnet)
@@ -9428,6 +9436,8 @@
                                 "cid" cid
                                 "seq" (:pointer/seq ptr)
                                 "authority" (:pointer/authority ptr)
+                                "signature_verified" ptr-ok?
+                                "media_type" mt
                                 "size_bytes" (fressian/count-bytes bs)
                                 "hex" hex
                                 "data_hex" hex
