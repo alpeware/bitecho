@@ -1,0 +1,1263 @@
+(ns bitecho.transport.plugin-rpc
+  "BIP-056 Wave 1: Pure Sans-IO Pluggable Live-Loaded SCI Sandbox RPC Policy,
+   Safe Reader, Static Acyclic AST Validator, Synchronous Pure-Eval Metering
+   Primitives, Dual-Key Capability/DAC Authorization, and Single-Authority
+   Generation-Tagged Plugin Registry Reducer.
+
+   Hard Invariants (Rules 1-6):
+   - Zero top-level atoms, zero I/O, zero wall-clock reads (`now-ms` injected),
+     zero static `sci.core` or `bitecho.economy.puzzle` requires
+     (`FEAT-BROWSER-BUNDLE-SCI-SPLIT` safe).
+   - Operator-only installation; default-deny boot (`0` plugins).
+   - Dual-CID (`manifest` + `:source-cid`) and authority verification fail-closed.
+   - Explicit minimal `clojure.core` allowlist + strictly acyclic top-level `defn`
+     call graph; `mapv`/`filterv`/`reduce` accept ONLY top-level acyclic `defn`
+     or allowlisted pure primitive symbols (zero anonymous `fn` / higher-order values).
+   - Synchronous `step!`, `depth!`, `alloc!`, and `deadline!` metering; strictly
+     realized vectors for `concat`/`keys`/`vals`; literal-substring-only `split`.
+   - Scoped idempotency ring buffer keyed by `[sender service-id op req-id]` with
+     `:payload-sha256` verification (`:plugin-idempotency-payload-mismatch`)."
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.fressian :as fressian]
+            [bitecho.transport.peer-rpc :as peer-rpc]
+            [clojure.set :as set]
+            [clojure.string :as str]
+            [edamame.core :as edamame]))
+
+;; =============================================================================
+;; 1. Canonical Constants, Closed Capability Enum & Hard Caps
+;; =============================================================================
+
+(def plugin-manifest-schema
+  "Canonical schema identifier for BIP-056 plugin manifests."
+  "bitecho.rpc.plugin/v1")
+
+(def supported-capabilities
+  "Closed v1 capability enum (4 safe capabilities; subprocess & devops-admin excluded)."
+  #{:cap/none :cap/snapshot-ro :cap/artifact-ro :cap/kv-scoped})
+
+(def reserved-service-ids
+  "Service IDs reserved by built-in or system namespaces."
+  #{"plugin" "mealy" "devops" "sci" "sci-eval" "statusz" "peer-diag"
+    "system" "admin" "core" "describe"})
+
+(def ^:private service-id-pattern
+  #"^[a-z][a-z0-9-]{1,31}$")
+
+(def ^:private op-name-pattern
+  #"^[a-z][a-z0-9-]{0,31}$")
+
+(def ^:const ^{:doc "Max UTF-8 bytes of plugin source."} max-source-bytes 65536)
+(def ^:const ^{:doc "Max UTF-8 bytes of plugin manifest."} max-manifest-bytes 65536)
+(def ^:const ^{:doc "Max AST node count in plugin source."} max-ast-nodes 2048)
+(def ^:const ^{:doc "Max UTF-8 bytes of an invocation payload."} max-payload-bytes 32768)
+(def ^:const ^{:doc "Hard ceiling on serialized plugin output bytes."} max-output-bytes-cap 65536)
+(def ^:const ^{:doc "Default ceiling on serialized plugin output bytes."} default-output-bytes 65536)
+(def ^:const ^{:doc "Hard ceiling on per-plugin ephemeral KV state bytes."} max-state-bytes-cap 262144)
+(def ^:const ^{:doc "Default ceiling on per-plugin ephemeral KV state bytes."} default-state-bytes 262144)
+(def ^:const ^{:doc "Hard ceiling on cumulative allocation bytes per invocation."} max-alloc-bytes-cap 1048576)
+(def ^:const ^{:doc "Default ceiling on cumulative allocation bytes per invocation."} default-alloc-bytes 524288)
+(def ^:const ^{:doc "Hard ceiling on synchronous plugin call depth."} max-call-depth-cap 32)
+(def ^:const ^{:doc "Default ceiling on synchronous plugin call depth."} default-call-depth 32)
+(def ^:const ^{:doc "Hard ceiling on synchronous evaluation steps per invocation."} max-steps-cap 100000)
+(def ^:const ^{:doc "Default ceiling on synchronous evaluation steps per invocation."} default-steps 20000)
+(def ^:const ^{:doc "Hard ceiling on wall-clock evaluation ms per invocation."} max-eval-ms-cap 5000)
+(def ^:const ^{:doc "Default ceiling on wall-clock evaluation ms per invocation."} default-eval-ms 1500)
+(def ^:const ^{:doc "Max queued pending invocations per plugin service."} max-service-queue 8)
+(def ^:const ^{:doc "Max entries in per-service scoped idempotency ring buffer."} max-applied-req-ids 256)
+(def ^:const ^{:doc "Max bytes for `:cap/artifact-ro` fetch (single-chunk MTU)."} max-artifact-ro-bytes 196608)
+(def ^:const ^{:doc "Max timeout ms for `:cap/artifact-ro` fetch."} max-artifact-ro-timeout-ms 2000)
+
+(def ^:private special-forms
+  #{'defn 'if 'when 'cond 'case 'and 'or 'not 'let 'do})
+
+(def higher-order-collection-ops
+  "Collection ops permitted ONLY with a top-level acyclic `defn` symbol or an
+   allowlisted core primitive symbol in fn-argument position (`Axiom L1`)."
+  #{'mapv 'filterv 'reduce})
+
+(def allowed-core-symbols
+  "Explicit minimal `clojure.core` + `clojure.string` allowlist (never a `:deny` list).
+   Excludes `fn`/`fn*`, `apply`, `comp`, `partial`, `memoize`, `delay`, `bigint`,
+   `bigdec`, `re-*`, `loop`/`recur`/`while`, `eval`, `atom`, `js/*`, `java/*`."
+  (set/union
+   special-forms
+   higher-order-collection-ops
+   #{'+ '- '* '/ 'quot 'rem 'mod 'inc 'dec 'min 'max 'abs
+     '= 'not= '< '<= '> '>=
+     'nil? 'some? 'boolean? 'number? 'string? 'keyword? 'map? 'vector? 'set?
+     'get 'get-in 'assoc 'assoc-in 'dissoc 'update 'merge 'keys 'vals
+     'count 'empty? 'contains? 'conj 'vec 'into 'concat 'subvec
+     'first 'rest 'second 'nth 'str 'subs
+     'lower-case 'upper-case 'trim 'starts-with? 'ends-with? 'includes? 'split
+     'clojure.string/lower-case 'clojure.string/upper-case 'clojure.string/trim
+     'clojure.string/starts-with? 'clojure.string/ends-with?
+     'clojure.string/includes? 'clojure.string/split}))
+
+(def ^:private pii-snapshot-keys
+  #{"ip" "lan-ip" "lan_ip" "host" "hostname" "remote-addr" "remote_addr"
+    "socket-addr" "socket_addr" "endpoint" "endpoints" "candidates"})
+
+;; =============================================================================
+;; 2. Byte / Hash / Bounds Helpers
+;; =============================================================================
+
+(defn- utf8-bytes
+  [s]
+  (fressian/utf8->bytes (str (or s ""))))
+
+(defn- utf8-byte-len
+  [s]
+  (fressian/count-bytes (utf8-bytes s)))
+
+(defn- valid-cid64?
+  [s]
+  (boolean (and (string? s) (re-matches #"^[0-9a-fA-F]{64}$" s))))
+
+(defn- norm-cid64
+  [s]
+  (when (valid-cid64? s)
+    (str/lower-case s)))
+
+(defn- norm-pk
+  [pk]
+  (peer-rpc/normalize-pubkey pk))
+
+(defn- fail-diag
+  [reason detail]
+  (let [diag (merge {:effect :diagnose :type :diagnose :reason reason} detail)]
+    {:ok? false :error reason :detail detail :diagnose diag}))
+
+(defn clamp-plugin-bounds
+  "Clamps plugin execution bounds strictly within BIP-056 hard ceilings."
+  [bounds]
+  (let [b (if (map? bounds) bounds {})]
+    {:max-eval-ms (peer-rpc/clamp-long (:max-eval-ms b) 50 max-eval-ms-cap default-eval-ms)
+     :max-steps (peer-rpc/clamp-long (:max-steps b) 10 max-steps-cap default-steps)
+     :max-call-depth (peer-rpc/clamp-long (:max-call-depth b) 1 max-call-depth-cap default-call-depth)
+     :max-alloc-bytes (peer-rpc/clamp-long (:max-alloc-bytes b) 1024 max-alloc-bytes-cap default-alloc-bytes)
+     :max-output-bytes (peer-rpc/clamp-long (:max-output-bytes b) 256 max-output-bytes-cap default-output-bytes)
+     :max-state-bytes (peer-rpc/clamp-long (:max-state-bytes b) 256 max-state-bytes-cap default-state-bytes)}))
+
+(defn- intersect-bounds
+  [op-bounds author-bounds]
+  (let [ob (clamp-plugin-bounds op-bounds)
+        ab (clamp-plugin-bounds author-bounds)]
+    {:max-eval-ms (min (:max-eval-ms ob) (:max-eval-ms ab))
+     :max-steps (min (:max-steps ob) (:max-steps ab))
+     :max-call-depth (min (:max-call-depth ob) (:max-call-depth ab))
+     :max-alloc-bytes (min (:max-alloc-bytes ob) (:max-alloc-bytes ab))
+     :max-output-bytes (min (:max-output-bytes ob) (:max-output-bytes ab))
+     :max-state-bytes (min (:max-state-bytes ob) (:max-state-bytes ab))}))
+
+;; =============================================================================
+;; 3. Safe Reader (`edamame`) & Static Acyclic AST Validator
+;; =============================================================================
+
+(defn safe-read-forms
+  "Reads EDN/Clojure forms using `edamame` with `#=` read-eval, `\"...\"` regex
+   literals, `#(...)` reader macros, and untrusted tagged literals disabled."
+  ([source-str]
+   (safe-read-forms source-str max-source-bytes))
+  ([source-str max-bytes]
+   (cond
+     (or (not (string? source-str)) (str/blank? source-str))
+     (fail-diag :plugin-empty-source {})
+
+     (> (utf8-byte-len source-str) max-bytes)
+     (fail-diag :plugin-source-too-large {:max-bytes max-bytes})
+
+     :else
+     (try
+       (let [forms (edamame/parse-string-all
+                    source-str
+                    {:read-eval false
+                     :regex false
+                     :fn false
+                     :readers {}
+                     :all false})]
+         {:ok? true :forms (vec forms)})
+       (catch #?(:clj Throwable :cljs :default) e
+         (fail-diag :plugin-reader-rejected
+                    {:message (peer-rpc/sanitize-error-detail
+                               #?(:clj (.getMessage e) :cljs (.-message e)))}))))))
+
+(defn- collect-binding-syms
+  "Extracts local binding symbols from a `defn` param vector or `let` binding target."
+  [pat]
+  (cond
+    (symbol? pat) (if (= '& pat) #{} #{pat})
+    (vector? pat) (reduce into #{} (map collect-binding-syms pat))
+    (map? pat)
+    (reduce-kv
+     (fn [acc k v]
+       (cond
+         (= :keys k) (into acc (filter symbol? v))
+         (= :as k) (if (symbol? v) (conj acc v) acc)
+         (symbol? k) (conj acc k)
+         :else acc))
+     #{}
+     pat)
+    :else #{}))
+
+(defn- validate-ast-form
+  "Walks a form validating AST node budget, explicit symbol allowlist, `Axiom L1`
+   `mapv`/`filterv`/`reduce` fn-arg restriction, and collecting calls to top-level `defn`s."
+  [form locals defn-names node-count]
+  (let [c1 (inc node-count)]
+    (cond
+      (> c1 max-ast-nodes)
+      (fail-diag :plugin-ast-limit {:max-ast-nodes max-ast-nodes})
+
+      (symbol? form)
+      (let [ns-part (namespace form)]
+        (cond
+          (or (and ns-part (str/starts-with? ns-part "js"))
+              (and ns-part (str/starts-with? ns-part "java")))
+          (fail-diag :plugin-forbidden-symbol {:symbol (str form)})
+
+          (or (contains? locals form)
+              (contains? defn-names form)
+              (contains? allowed-core-symbols form))
+          {:ok? true :nodes c1 :calls (if (contains? defn-names form) #{form} #{})}
+
+          :else
+          (fail-diag :plugin-forbidden-symbol {:symbol (str form)})))
+
+      (seq? form)
+      (if (empty? form)
+        {:ok? true :nodes c1 :calls #{}}
+        (let [head (first form)
+              tail (rest form)]
+          (cond
+            (= 'let head)
+            (let [bindings (first tail)
+                  body (rest tail)]
+              (if-not (and (vector? bindings) (even? (count bindings)))
+                (fail-diag :plugin-invalid-ast {:detail "invalid-let-bindings"})
+                (let [b-res
+                      (reduce
+                       (fn [acc [lhs rhs]]
+                         (if-not (:ok? acc)
+                           (reduced acc)
+                           (let [r (validate-ast-form rhs (:locals acc) defn-names (:nodes acc))]
+                             (if-not (:ok? r)
+                               (reduced r)
+                               {:ok? true
+                                :nodes (:nodes r)
+                                :locals (into (:locals acc) (collect-binding-syms lhs))
+                                :calls (into (:calls acc) (:calls r))}))))
+                       {:ok? true :nodes c1 :locals locals :calls #{}}
+                       (partition 2 bindings))]
+                  (if-not (:ok? b-res)
+                    b-res
+                    (reduce
+                     (fn [acc expr]
+                       (if-not (:ok? acc)
+                         (reduced acc)
+                         (let [r (validate-ast-form expr (:locals b-res) defn-names (:nodes acc))]
+                           (if-not (:ok? r)
+                             (reduced r)
+                             {:ok? true
+                              :nodes (:nodes r)
+                              :calls (into (:calls acc) (:calls r))}))))
+                     {:ok? true :nodes (:nodes b-res) :calls (:calls b-res)}
+                     body)))))
+
+            (contains? higher-order-collection-ops head)
+            (let [fn-arg (first tail)
+                  rest-args (rest tail)
+                  valid-ho-fn? (and (symbol? fn-arg)
+                                    (not (contains? locals fn-arg))
+                                    (or (contains? defn-names fn-arg)
+                                        (and (contains? allowed-core-symbols fn-arg)
+                                             (not (contains? special-forms fn-arg))
+                                             (not (contains? higher-order-collection-ops fn-arg)))))]
+              (if-not valid-ho-fn?
+                (fail-diag :plugin-invalid-higher-order-fn
+                           {:op (str head) :fn-arg (pr-str fn-arg)})
+                (let [init-calls (if (contains? defn-names fn-arg) #{fn-arg} #{})]
+                  (reduce
+                   (fn [acc elem]
+                     (if-not (:ok? acc)
+                       (reduced acc)
+                       (let [r (validate-ast-form elem locals defn-names (:nodes acc))]
+                         (if-not (:ok? r)
+                           (reduced r)
+                           {:ok? true
+                            :nodes (:nodes r)
+                            :calls (into (:calls acc) (:calls r))}))))
+                   {:ok? true :nodes (inc c1) :calls init-calls}
+                   rest-args))))
+
+            :else
+            (let [h-res (validate-ast-form head locals defn-names c1)]
+              (if-not (:ok? h-res)
+                h-res
+                (reduce
+                 (fn [acc elem]
+                   (if-not (:ok? acc)
+                     (reduced acc)
+                     (let [r (validate-ast-form elem locals defn-names (:nodes acc))]
+                       (if-not (:ok? r)
+                         (reduced r)
+                         {:ok? true
+                          :nodes (:nodes r)
+                          :calls (into (:calls acc) (:calls r))}))))
+                 h-res
+                 tail))))))
+
+      (map? form)
+      (reduce-kv
+       (fn [acc k v]
+         (if-not (:ok? acc)
+           (reduced acc)
+           (let [rk (validate-ast-form k locals defn-names (:nodes acc))]
+             (if-not (:ok? rk)
+               (reduced rk)
+               (let [rv (validate-ast-form v locals defn-names (:nodes rk))]
+                 (if-not (:ok? rv)
+                   (reduced rv)
+                   {:ok? true
+                    :nodes (:nodes rv)
+                    :calls (into (into (:calls acc) (:calls rk)) (:calls rv))}))))))
+       {:ok? true :nodes c1 :calls #{}}
+       form)
+
+      (coll? form)
+      (reduce
+       (fn [acc elem]
+         (if-not (:ok? acc)
+           (reduced acc)
+           (let [r (validate-ast-form elem locals defn-names (:nodes acc))]
+             (if-not (:ok? r)
+               (reduced r)
+               {:ok? true
+                :nodes (:nodes r)
+                :calls (into (:calls acc) (:calls r))}))))
+       {:ok? true :nodes c1 :calls #{}}
+       form)
+
+      :else
+      {:ok? true :nodes c1 :calls #{}})))
+
+(defn- check-acyclic-call-graph
+  "Verifies that the top-level `defn` call graph is strictly acyclic (DAG).
+   Returns `{:ok? true :topo-order [...]}` or `{:ok? false :error :plugin-recursion-forbidden}`."
+  [call-graph]
+  (let [nodes (vec (keys call-graph))
+        dfs (fn dfs [node visiting visited order]
+              (cond
+                (contains? visiting node)
+                {:ok? false :cycle-node node}
+
+                (contains? visited node)
+                {:ok? true :visited visited :order order}
+
+                :else
+                (let [visiting' (conj visiting node)
+                      res (reduce
+                           (fn [acc dep]
+                             (if-not (:ok? acc)
+                               (reduced acc)
+                               (dfs dep visiting' (:visited acc) (:order acc))))
+                           {:ok? true :visited visited :order order}
+                           (get call-graph node #{}))]
+                  (if-not (:ok? res)
+                    res
+                    {:ok? true
+                     :visited (conj (:visited res) node)
+                     :order (conj (:order res) node)}))))
+        res (reduce
+             (fn [acc n]
+               (if-not (:ok? acc)
+                 (reduced acc)
+                 (dfs n #{} (:visited acc) (:order acc))))
+             {:ok? true :visited #{} :order []}
+             nodes)]
+    (if (:ok? res)
+      {:ok? true :topo-order (:order res)}
+      (fail-diag :plugin-recursion-forbidden {:symbol (str (:cycle-node res))}))))
+
+(defn validate-plugin-source
+  "Validates plugin `.cljc` source fail-closed:
+   - Safe `edamame` parse (no `#=`, no regex literals, no `#(...)`, no tagged literals).
+   - Every top-level form MUST be `(defn <name> [<args>] <body>...)`.
+   - Total AST nodes `<= 2048`, explicit minimal `clojure.core` allowlist.
+   - Strictly acyclic top-level `defn` call graph (zero direct or mutual recursion)."
+  ([source-str]
+   (validate-plugin-source source-str nil))
+  ([source-str handler-symbol]
+   (let [read-res (safe-read-forms source-str max-source-bytes)]
+     (if-not (:ok? read-res)
+       read-res
+       (let [forms (:forms read-res)]
+         (if (empty? forms)
+           (fail-diag :plugin-empty-source {})
+           (let [parsed-defns
+                 (reduce
+                  (fn [acc f]
+                    (if-not (:ok? acc)
+                      (reduced acc)
+                      (if-not (and (seq? f) (= 'defn (first f)) (>= (count f) 4))
+                        (reduced (fail-diag :plugin-invalid-top-level-form
+                                            {:detail "only-top-level-defn-allowed"}))
+                        (let [fn-name (second f)
+                              rest1 (nnext f)
+                              [params body] (if (string? (first rest1))
+                                              [(second rest1) (nnext rest1)]
+                                              [(first rest1) (next rest1)])]
+                          (cond
+                            (not (and (symbol? fn-name) (nil? (namespace fn-name))))
+                            (reduced (fail-diag :plugin-invalid-top-level-form
+                                                {:detail "invalid-defn-name"}))
+
+                            (not (and (vector? params) (seq body)))
+                            (reduced (fail-diag :plugin-invalid-top-level-form
+                                                {:detail "invalid-defn-params-or-body"}))
+
+                            (contains? (:names acc) fn-name)
+                            (reduced (fail-diag :plugin-duplicate-defn {:symbol (str fn-name)}))
+
+                            :else
+                            {:ok? true
+                             :names (conj (:names acc) fn-name)
+                             :defns (conj (:defns acc) {:name fn-name :params params :body body})})))))
+                  {:ok? true :names #{} :defns []}
+                  forms)]
+             (if-not (:ok? parsed-defns)
+               parsed-defns
+               (let [defn-names (:names parsed-defns)
+                     ast-res
+                     (reduce
+                      (fn [acc {:keys [name params body]}]
+                        (if-not (:ok? acc)
+                          (reduced acc)
+                          (let [locals (collect-binding-syms params)
+                                body-res
+                                (reduce
+                                 (fn [bacc expr]
+                                   (if-not (:ok? bacc)
+                                     (reduced bacc)
+                                     (let [r (validate-ast-form expr locals defn-names (:nodes bacc))]
+                                       (if-not (:ok? r)
+                                         (reduced r)
+                                         {:ok? true
+                                          :nodes (:nodes r)
+                                          :calls (into (:calls bacc) (:calls r))}))))
+                                 {:ok? true :nodes (:nodes acc) :calls #{}}
+                                 body)]
+                            (if-not (:ok? body-res)
+                              (reduced body-res)
+                              {:ok? true
+                               :nodes (:nodes body-res)
+                               :graph (assoc (:graph acc) name (:calls body-res))}))))
+                      {:ok? true :nodes 0 :graph {}}
+                      (:defns parsed-defns))]
+                 (if-not (:ok? ast-res)
+                   ast-res
+                   (let [dag-res (check-acyclic-call-graph (:graph ast-res))
+                         req-sym (when (and (string? handler-symbol) (not (str/blank? handler-symbol)))
+                                   (symbol handler-symbol))]
+                     (cond
+                       (not (:ok? dag-res)) dag-res
+
+                       (and req-sym (not (contains? defn-names req-sym)))
+                       (fail-diag :plugin-missing-handler {:handler-symbol handler-symbol})
+
+                       :else
+                       {:ok? true
+                        :defns (mapv :name (:defns parsed-defns))
+                        :ast-nodes (:nodes ast-res)
+                        :topo-order (:topo-order dag-res)}))))))))))))
+
+;; =============================================================================
+;; 4. Synchronous Pure-Eval Metering Primitives (`Axiom M1/L1/L2` + `Lumen H1/L1`)
+;; =============================================================================
+
+(defn make-meter
+  "Creates an invocation-scoped synchronous meter (uses local `volatile!`, zero
+   top-level atoms). Tracks `:steps`, `:depth`, `:alloc-bytes`, and optional `:deadline-ms`."
+  [bounds]
+  (let [b (clamp-plugin-bounds bounds)]
+    {:bounds b
+     :state (volatile! {:steps 0 :depth 0 :alloc-bytes 0})}))
+
+(defn meter-stats
+  "Returns a snapshot map `{:steps :depth :alloc-bytes}` from `meter`."
+  [meter]
+  @(:state meter))
+
+(defn meter-step!
+  "Synchronously increments step count and enforces `:max-steps` (and optional `:now-ms` deadline)."
+  ([meter] (meter-step! meter 1 nil))
+  ([meter n] (meter-step! meter n nil))
+  ([meter n now-ms]
+   (let [st (vswap! (:state meter) update :steps + (long n))
+         max-s (get-in meter [:bounds :max-steps] default-steps)
+         deadline (:deadline-ms meter)]
+     (when (> (:steps st) max-s)
+       (throw (ex-info "Plugin step budget exceeded"
+                       {:error :plugin-step-limit :steps (:steps st) :max-steps max-s})))
+     (when (and deadline now-ms (> (long now-ms) (long deadline)))
+       (throw (ex-info "Plugin wall-clock deadline exceeded"
+                       {:error :plugin-eval-timeout})))
+     st)))
+
+(defn meter-alloc!
+  "Synchronously accounts `delta-bytes` against `:max-alloc-bytes`, aborting on overflow."
+  [meter delta-bytes]
+  (let [d (max 0 (long delta-bytes))
+        st (vswap! (:state meter) update :alloc-bytes + d)
+        max-a (get-in meter [:bounds :max-alloc-bytes] default-alloc-bytes)]
+    (when (> (:alloc-bytes st) max-a)
+      (throw (ex-info "Plugin allocation budget exceeded"
+                      {:error :plugin-alloc-limit :alloc-bytes (:alloc-bytes st) :max-alloc-bytes max-a})))
+    st))
+
+(defn with-metered-call
+  "Wraps a `defn` invocation enforcing `:max-call-depth` and incrementing `:steps`."
+  [meter f]
+  (meter-step! meter 1)
+  (let [st (vswap! (:state meter) update :depth inc)
+        max-d (get-in meter [:bounds :max-call-depth] default-call-depth)]
+    (when (> (:depth st) max-d)
+      (vswap! (:state meter) update :depth dec)
+      (throw (ex-info "Plugin call depth exceeded"
+                      {:error :plugin-call-depth-limit :depth (:depth st) :max-call-depth max-d})))
+    (try
+      (f)
+      (finally
+        (vswap! (:state meter) update :depth dec)))))
+
+(defn metered-str
+  "Synchronous metered `str` accounting output UTF-8 bytes before/on allocation."
+  [meter & xs]
+  (meter-step! meter (max 1 (count xs)))
+  (let [res (apply str xs)]
+    (meter-alloc! meter (max 1 (utf8-byte-len res)))
+    res))
+
+(defn metered-concat
+  "Strictly realized vector `concat` (`Axiom L1`) accounted inside `step!` and `alloc!`."
+  [meter & colls]
+  (meter-step! meter 1)
+  (reduce
+   (fn [acc coll]
+     (reduce
+      (fn [v elem]
+        (meter-step! meter 1)
+        (meter-alloc! meter (max 8 (utf8-byte-len (pr-str elem))))
+        (conj v elem))
+      acc
+      coll))
+   []
+   colls))
+
+(defn metered-keys
+  "Strictly realized vector `keys` (`Axiom L1`) accounted inside `step!` and `alloc!`."
+  [meter m]
+  (meter-step! meter 1)
+  (reduce-kv
+   (fn [acc k _]
+     (meter-step! meter 1)
+     (meter-alloc! meter (max 8 (utf8-byte-len (pr-str k))))
+     (conj acc k))
+   []
+   (or m {})))
+
+(defn metered-vals
+  "Strictly realized vector `vals` (`Axiom L1`) accounted inside `step!` and `alloc!`."
+  [meter m]
+  (meter-step! meter 1)
+  (reduce-kv
+   (fn [acc _ v]
+     (meter-step! meter 1)
+     (meter-alloc! meter (max 8 (utf8-byte-len (pr-str v))))
+     (conj acc v))
+   []
+   (or m {})))
+
+(defn metered-mapv
+  "Synchronous metered `mapv`."
+  [meter f coll]
+  (meter-step! meter 1)
+  (reduce
+   (fn [acc elem]
+     (meter-step! meter 1)
+     (let [v (f elem)]
+       (meter-alloc! meter (max 8 (utf8-byte-len (pr-str v))))
+       (conj acc v)))
+   []
+   coll))
+
+(defn metered-filterv
+  "Synchronous metered `filterv`."
+  [meter pred coll]
+  (meter-step! meter 1)
+  (reduce
+   (fn [acc elem]
+     (meter-step! meter 1)
+     (if (pred elem)
+       (do (meter-alloc! meter (max 8 (utf8-byte-len (pr-str elem))))
+           (conj acc elem))
+       acc))
+   []
+   coll))
+
+(defn metered-reduce
+  "Synchronous metered `reduce`."
+  ([meter f init coll]
+   (meter-step! meter 1)
+   (reduce
+    (fn [acc elem]
+      (meter-step! meter 1)
+      (f acc elem))
+    init
+    coll)))
+
+(defn metered-split
+  "Literal-substring-only metered `split` (`Lumen L1` / `Axiom L2`).
+   Rejects regex `Pattern` or non-string delimiters fail-closed (`:plugin-split-literal-delimiter-required`),
+   never interprets regex metacharacters, and meters `step!` + `alloc!` across parts."
+  [meter s delim]
+  (meter-step! meter 1)
+  (when-not (and (string? s) (string? delim))
+    (throw (ex-info "Plugin split requires literal string delimiter"
+                    {:error :plugin-split-literal-delimiter-required})))
+  (let [dlen (count delim)
+        slen (count s)]
+    (if (zero? dlen)
+      (do
+        (meter-alloc! meter (max 1 (utf8-byte-len s)))
+        [s])
+      (loop [start 0 acc []]
+        (meter-step! meter 1)
+        (let [idx (str/index-of s delim start)]
+          (if (nil? idx)
+            (let [part (subs s start slen)]
+              (meter-alloc! meter (max 4 (utf8-byte-len part)))
+              (conj acc part))
+            (let [part (subs s start idx)]
+              (meter-alloc! meter (max 4 (utf8-byte-len part)))
+              (recur (+ idx dlen) (conj acc part)))))))))
+
+;; =============================================================================
+;; 5. Manifest Validation, Dual-CID Pinning & Operator Policy Intersection
+;; =============================================================================
+
+(defn- valid-plugin-op-entry?
+  [service-id entry]
+  (and (map? entry)
+       (keyword? (:op entry))
+       (boolean? (:readonly? entry))
+       (= (str "plugin." service-id) (namespace (:op entry)))
+       (boolean (re-matches op-name-pattern (name (:op entry))))))
+
+(defn validate-plugin-manifest
+  "Validates a `bitecho.rpc.plugin/v1` manifest + source bundle fail-closed:
+   - Dual-CID verification (`SHA-256(manifest-bytes) == expected-manifest-cid` AND
+     `SHA-256(source-bytes) == (:source-cid manifest)`).
+   - Pinned authority check (`expected-authority == actual-authority`).
+   - Reserved service-id guard, explicit `:plugin/<service-id>/<op>` + `:readonly?` check.
+   - Closed 4-cap enum (rejects `:cap/subprocess-allowlisted`, `:cap/devops-admin`, etc.).
+   - Fail-closed billing guard (`:price-ech > 0` -> `:plugin-billing-not-wired`).
+   - Static safe-reader + acyclic AST validation of `source-bytes`."
+  [manifest-bytes {:keys [expected-manifest-cid source-bytes expected-authority actual-authority]}]
+  (let [exp-mcid (norm-cid64 expected-manifest-cid)
+        exp-auth (norm-pk expected-authority)
+        act-auth (norm-pk actual-authority)]
+    (cond
+      (nil? manifest-bytes)
+      (fail-diag :plugin-manifest-missing {})
+
+      (> (fressian/count-bytes manifest-bytes) max-manifest-bytes)
+      (fail-diag :plugin-manifest-too-large {:max-bytes max-manifest-bytes})
+
+      (or (nil? exp-mcid) (not= exp-mcid (crypto/sha256-hex manifest-bytes)))
+      (fail-diag :plugin-manifest-cid-mismatch {:expected exp-mcid})
+
+      (or (nil? exp-auth) (nil? act-auth) (not= exp-auth act-auth))
+      (fail-diag :plugin-authority-mismatch {:expected exp-auth :actual act-auth})
+
+      (nil? source-bytes)
+      (fail-diag :plugin-source-missing {})
+
+      :else
+      (let [mstr (try (fressian/bytes->utf8 manifest-bytes)
+                      (catch #?(:clj Throwable :cljs :default) _ nil))
+            read-res (safe-read-forms mstr max-manifest-bytes)]
+        (if-not (and (:ok? read-res) (= 1 (count (:forms read-res))) (map? (first (:forms read-res))))
+          (fail-diag :plugin-manifest-invalid {:detail (:error read-res)})
+          (let [m (first (:forms read-res))
+                svc (:service-id m)
+                ver (:version m)
+                ops (:ops m)
+                req-caps (set (or (:requested-capabilities m) #{:cap/none}))
+                unsupported (set/difference req-caps supported-capabilities)
+                price (or (:price-ech m) 0)
+                src-cid (norm-cid64 (:source-cid m))
+                actual-scid (crypto/sha256-hex source-bytes)
+                handler-sym (or (:handler-symbol m) "handle")]
+            (cond
+              (not= plugin-manifest-schema (:schema m))
+              (fail-diag :plugin-invalid-schema {:schema (:schema m)})
+
+              (not (and (string? svc) (re-matches service-id-pattern svc)))
+              (fail-diag :plugin-invalid-service-id {:service-id svc})
+
+              (contains? reserved-service-ids svc)
+              (fail-diag :plugin-reserved-service-id {:service-id svc})
+
+              (not (and (integer? ver) (pos? (long ver))))
+              (fail-diag :plugin-invalid-version {:version ver})
+
+              (not (and (sequential? ops) (seq ops) (every? #(valid-plugin-op-entry? svc %) ops)))
+              (fail-diag :plugin-invalid-op {:service-id svc})
+
+              (seq unsupported)
+              (fail-diag :plugin-capability-unsupported {:unsupported (mapv str unsupported)})
+
+              (not (and (integer? price) (>= (long price) 0)))
+              (fail-diag :plugin-invalid-price {:price-ech price})
+
+              (pos? (long price))
+              (fail-diag :plugin-billing-not-wired {:price-ech price})
+
+              (or (nil? src-cid) (not= src-cid actual-scid))
+              (fail-diag :plugin-source-cid-mismatch {:expected src-cid :actual actual-scid})
+
+              :else
+              (let [src-str (try (fressian/bytes->utf8 source-bytes)
+                                 (catch #?(:clj Throwable :cljs :default) _ nil))
+                    ast-res (validate-plugin-source src-str handler-sym)]
+                (if-not (:ok? ast-res)
+                  ast-res
+                  {:ok? true
+                   :manifest (assoc m
+                                    :version (long ver)
+                                    :price-ech 0
+                                    :requested-capabilities req-caps
+                                    :bounds (clamp-plugin-bounds (:bounds m))
+                                    :source-cid src-cid
+                                    :handler-symbol handler-sym)
+                   :manifest-cid exp-mcid
+                   :source-cid src-cid
+                   :authority exp-auth
+                   :ast ast-res})))))))))
+
+(defn intersect-operator-policy
+  "Computes operator-tightened intersection of capabilities, bounds, and caller policy
+   (`Axiom M3`). Author manifest can NEVER widen callers or raise bounds."
+  [manifest operator-policy]
+  (let [op (if (map? operator-policy) operator-policy {})
+        req-caps (set (or (:requested-capabilities manifest) #{:cap/none}))
+        granted-caps (set/intersection supported-capabilities
+                                       (conj (set (or (:granted-capabilities op) #{})) :cap/none))
+        missing-caps (set/difference req-caps granted-caps)]
+    (if (seq missing-caps)
+      (fail-diag :plugin-capability-denied {:missing (mapv str missing-caps)})
+      (let [eff-bounds (intersect-bounds (:bounds op) (:bounds manifest))
+            op-cp (or (:caller-policy op) {})
+            au-cp (or (:caller-policy manifest) {})
+            op-peers (when (seq (:allowed-peers op-cp))
+                       (set (keep norm-pk (:allowed-peers op-cp))))
+            au-peers (when (seq (:allowed-peers au-cp))
+                       (set (keep norm-pk (:allowed-peers au-cp))))
+            eff-peers (cond
+                        (and op-peers au-peers) (set/intersection op-peers au-peers)
+                        op-peers op-peers
+                        au-peers au-peers
+                        :else nil)
+            eff-subnet (or (:required-subnet op-cp) (:required-subnet au-cp))
+            eff-dac? (and (not (false? (:allow-dac-scope? op-cp)))
+                          (not (false? (:allow-dac-scope? au-cp))))]
+        {:ok? true
+         :effective-capabilities (set/intersection granted-caps req-caps)
+         :effective-bounds eff-bounds
+         :effective-caller-policy (cond-> {:allow-dac-scope? (boolean eff-dac?)}
+                                    eff-subnet (assoc :required-subnet eff-subnet)
+                                    (some? eff-peers) (assoc :allowed-peers eff-peers))}))))
+
+(defn authorize-plugin-caller
+  "Authorizes an authenticated E2EE sender against `effective-caller-policy`
+   (subnet membership, explicit peer allowlist, or verified `BIP-026` DAC `:capability-invoke`)."
+  [effective-caller-policy {:keys [sender member-subnets dac service-id op]}]
+  (let [pk (norm-pk sender)
+        subs (set (or member-subnets #{}))
+        req-sub (:required-subnet effective-caller-policy)
+        allowed-peers (:allowed-peers effective-caller-policy)
+        dac-ok? (boolean
+                 (and (:allow-dac-scope? effective-caller-policy)
+                      (map? dac)
+                      (true? (:verified? dac))
+                      (= pk (norm-pk (:subject dac)))
+                      (contains? (set (:ops dac)) :capability-invoke)
+                      (let [scopes (set (:plugin-scopes dac))]
+                        (or (contains? scopes [:plugin service-id])
+                            (contains? scopes [:plugin service-id op])))))]
+    (cond
+      (nil? pk)
+      (fail-diag :plugin-caller-unauthenticated {})
+
+      (and (some? allowed-peers) (not (contains? allowed-peers pk)))
+      (fail-diag :plugin-caller-not-allowed {:sender pk})
+
+      (and req-sub (not (contains? subs req-sub)) (not dac-ok?))
+      (fail-diag :plugin-caller-subnet-or-dac-required {:sender pk :required-subnet req-sub})
+
+      (and (nil? req-sub) (nil? allowed-peers) (not dac-ok?))
+      (fail-diag :plugin-caller-default-deny {:sender pk})
+
+      :else
+      {:ok? true :sender pk :via (if dac-ok? :dac :policy)})))
+
+(defn scope-artifact-ro-request
+  "Validates a `:cap/artifact-ro` fetch request (`Axiom M3` + `Prism M2`):
+   - Enforces CID XOR path (never both).
+   - Enforces subnet authorized for BOTH operator and caller.
+   - Enforces operator path prefix allowlist when `:path` is used.
+   - Clamps `:max-bytes <= 192 KiB` and `:timeout-ms <= 2,000 ms`."
+  [operator-artifact-policy caller-authorized-subnets {:keys [cid path subnet max-bytes timeout-ms]}]
+  (let [op-subs (set (or (:allowed-subnets operator-artifact-policy) #{}))
+        caller-subs (set (or caller-authorized-subnets #{}))
+        eff-subs (set/intersection op-subs caller-subs)
+        prefixes (vec (or (:allowed-prefixes operator-artifact-policy) []))
+        has-cid? (some? (norm-cid64 cid))
+        has-path? (and (string? path) (not (str/blank? path)))]
+    (cond
+      (or (and has-cid? has-path?) (and (not has-cid?) (not has-path?)))
+      (fail-diag :plugin-artifact-ro-ambiguous-ref {:has-cid? has-cid? :has-path? has-path?})
+
+      (not (contains? eff-subs subnet))
+      (fail-diag :plugin-artifact-ro-subnet-denied {:subnet subnet})
+
+      (and has-path? (seq prefixes) (not (some #(str/starts-with? path %) prefixes)))
+      (fail-diag :plugin-artifact-ro-prefix-denied {:path path})
+
+      :else
+      {:ok? true
+       :subnet subnet
+       :cid (when has-cid? (norm-cid64 cid))
+       :path (when has-path? path)
+       :max-bytes (peer-rpc/clamp-long max-bytes 256 max-artifact-ro-bytes max-artifact-ro-bytes)
+       :timeout-ms (peer-rpc/clamp-long timeout-ms 100 max-artifact-ro-timeout-ms max-artifact-ro-timeout-ms)})))
+
+(defn sanitize-plugin-snapshot
+  "Sanitizes a `:cap/snapshot-ro` snapshot via `peer-rpc/sanitize-repl-snapshot` AND
+   explicitly strips peer IPs/hostnames/endpoints (PII rule, `Axiom M3`)."
+  [snapshot]
+  (letfn [(strip-pii [v depth]
+            (cond
+              (> depth 12) "[TRUNCATED-DEPTH]"
+              (map? v)
+              (reduce-kv
+               (fn [acc k val]
+                 (let [ks (str/lower-case (if (keyword? k) (name k) (str k)))]
+                   (if (contains? pii-snapshot-keys ks)
+                     acc
+                     (assoc acc k (strip-pii val (inc depth))))))
+               {}
+               v)
+              (vector? v) (mapv #(strip-pii % (inc depth)) v)
+              (set? v) (into #{} (map #(strip-pii % (inc depth))) v)
+              (seq? v) (mapv #(strip-pii % (inc depth)) v)
+              :else v))]
+    (strip-pii (peer-rpc/sanitize-repl-snapshot snapshot) 0)))
+
+;; =============================================================================
+;; 6. Single-Authority Generation-Tagged Plugin Registry Reducer (Rule 4 & 5)
+;; =============================================================================
+
+(defn init-plugin-registry
+  "Creates initial single-authority plugin registry state (`0` atoms, Rule 4)."
+  ([] (init-plugin-registry nil))
+  ([opts]
+   {:generation 1
+    :allow-describe? (boolean (:allow-describe? opts))
+    :plugins {}
+    :diagnostics {:last-error nil}}))
+
+(defn- inc-diag
+  [state reason]
+  (-> state
+      (update-in [:diagnostics reason] (fnil inc 0))
+      (assoc-in [:diagnostics :last-error] reason)))
+
+(defn- build-durable-pins
+  "Extracts non-secret durable pin descriptors for `plugins-pins.edn` (`Prism L2`)."
+  [plugins]
+  (into {}
+        (map (fn [[svc p]]
+               [svc {:service-id svc
+                     :manifest-cid (get-in p [:active :manifest-cid])
+                     :source-cid (get-in p [:active :source-cid])
+                     :authority (get-in p [:active :authority])
+                     :version (get-in p [:active :manifest :version])
+                     :enabled? (boolean (:enabled? p))}]))
+        plugins))
+
+(defn- parse-service-from-op
+  [op]
+  (when (keyword? op)
+    (let [ns-str (namespace op)]
+      (when (and ns-str (str/starts-with? ns-str "plugin."))
+        (subs ns-str (count "plugin."))))))
+
+(defn- evict-applied-ring
+  [applied order]
+  (if (<= (count order) max-applied-req-ids)
+    [applied order]
+    (let [drop-n (- (count order) max-applied-req-ids)
+          evict-ks (subvec order 0 drop-n)
+          keep-order (subvec order drop-n)]
+      [(apply dissoc applied evict-ks) keep-order])))
+
+(defn- make-plugin-audit
+  [{:keys [service-id op version generation caller req-id payload-sha256 result-sha256
+           ok? error steps alloc-bytes duration-ms now-ms]}]
+  {:effect :audit
+   :event :plugin-rpc-invocation
+   :service-id service-id
+   :op op
+   :version version
+   :generation generation
+   :caller caller
+   :req-id req-id
+   :payload-sha256 payload-sha256
+   :result-sha256 result-sha256
+   :ok? (boolean ok?)
+   :error error
+   :steps (long (or steps 0))
+   :alloc-bytes (long (or alloc-bytes 0))
+   :duration-ms (long (or duration-ms 0))
+   :ts-ms (long (or now-ms 0))})
+
+(defn transition-plugin-registry
+  "Pure single-authority reducer `(transition-plugin-registry state event) -> [new-state effects]`.
+   Enforces stale-generation rejection, dual-CID/authority pinning, anti-downgrade + `.lkg`
+   rollback, per-service single-flight serialization + bounded queue (`<= 8`), scoped
+   `[sender service-id op req-id]` idempotency with `:payload-sha256` verification (`Axiom M1`),
+   atomic KV state commit, and exact `:diagnose` + redacted audit conservation (Rules 4 & 5)."
+  [state event]
+  (let [st (or state (init-plugin-registry))
+        cur-gen (long (or (:generation st) 1))
+        ev-gen (:generation event)
+        fail (fn [reason detail]
+               (let [diag (merge {:effect :diagnose :type :diagnose :reason reason} detail)]
+                 [(inc-diag st reason) [diag]]))]
+    (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
+      (fail :stale-generation-ignored {:event-gen ev-gen :current-gen cur-gen :event-type (:type event)})
+      (case (:type event)
+        :install-plugin
+        (let [vres (validate-plugin-manifest
+                    (:manifest-bytes event)
+                    (select-keys event [:expected-manifest-cid :source-bytes
+                                        :expected-authority :actual-authority]))]
+          (if-not (:ok? vres)
+            (fail (:error vres) (:detail vres))
+            (let [manifest (:manifest vres)
+                  svc (:service-id manifest)
+                  existing (get-in st [:plugins svc])
+                  op-res (intersect-operator-policy manifest (:operator-policy event))]
+              (cond
+                (not (:ok? op-res))
+                (fail (:error op-res) (:detail op-res))
+
+                (and existing (not= (:authority vres) (get-in existing [:active :authority])))
+                (fail :plugin-service-id-already-installed
+                      {:service-id svc :pinned-authority (get-in existing [:active :authority])})
+
+                (and existing (<= (:version manifest) (get-in existing [:active :manifest :version])))
+                (fail :plugin-version-downgrade-rejected
+                      {:service-id svc
+                       :current-version (get-in existing [:active :manifest :version])
+                       :incoming-version (:version manifest)})
+
+                :else
+                (let [bundle {:manifest manifest
+                              :manifest-cid (:manifest-cid vres)
+                              :source-cid (:source-cid vres)
+                              :authority (:authority vres)
+                              :effective-capabilities (:effective-capabilities op-res)
+                              :effective-bounds (:effective-bounds op-res)
+                              :effective-caller-policy (:effective-caller-policy op-res)}
+                      entry (if existing
+                              (-> existing
+                                  (assoc :lkg (:active existing)
+                                         :active bundle))
+                              {:service-id svc
+                               :enabled? false
+                               :active bundle
+                               :lkg nil
+                               :kv-state nil
+                               :service-seq 0
+                               :in-flight nil
+                               :queue []
+                               :applied-req-ids {}
+                               :applied-order []})
+                      st' (-> st
+                              (assoc-in [:plugins svc] entry)
+                              (update :generation inc))]
+                  [st' [{:effect :persist-plugin-pins
+                         :pins (build-durable-pins (:plugins st'))}]])))))
+
+        :enable-plugin
+        (let [svc (:service-id event)]
+          (if-not (get-in st [:plugins svc])
+            (fail :plugin-not-found {:service-id svc})
+            (let [st' (-> st
+                          (assoc-in [:plugins svc :enabled?] true)
+                          (update :generation inc))]
+              [st' [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]])))
+
+        :disable-plugin
+        (let [svc (:service-id event)]
+          (if-not (get-in st [:plugins svc])
+            (fail :plugin-not-found {:service-id svc})
+            (let [st' (-> st
+                          (assoc-in [:plugins svc :enabled?] false)
+                          (update :generation inc))]
+              [st' [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]])))
+
+        :rollback-plugin
+        (let [svc (:service-id event)
+              p (get-in st [:plugins svc])]
+          (cond
+            (nil? p) (fail :plugin-not-found {:service-id svc})
+            (nil? (:lkg p)) (fail :plugin-no-lkg-available {:service-id svc})
+            :else
+            (let [st' (-> st
+                          (assoc-in [:plugins svc :active] (:lkg p))
+                          (assoc-in [:plugins svc :lkg] nil)
+                          (update :generation inc))]
+              [st' [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]])))
+
+        :remove-plugin
+        (let [svc (:service-id event)]
+          (if-not (get-in st [:plugins svc])
+            (fail :plugin-not-found {:service-id svc})
+            (let [st' (-> st
+                          (update :plugins dissoc svc)
+                          (update :generation inc))]
+              [st' [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]])))
+
+        :describe-plugins
+        (let [pk (norm-pk (:sender event))]
+          (cond
+            (not (true? (:allow-describe? st)))
+            (fail :plugin-describe-disabled {})
+
+            (nil? pk)
+            (fail :plugin-caller-unauthenticated {})
+
+            :else
+            (let [visible
+                  (into []
+                        (keep
+                         (fn [[svc p]]
+                           (when (:enabled? p)
+                             (let [cp (get-in p [:active :effective-caller-policy])
+                                   auth (authorize-plugin-caller
+                                         cp {:sender pk
+                                             :member-subnets (:member-subnets event)
+                                             :dac (:dac event)
+                                             :service-id svc})]
+                               (when (:ok? auth)
+                                 {:service-id svc
+                                  :version (get-in p [:active :manifest :version])
+                                  :ops (get-in p [:active :manifest :ops])})))))
+                        (:plugins st))]
+              [st [{:effect :send-plugin-describe :sender pk :plugins visible}]])))
+
+        :admit-invoke
+        (let [op (:op event)
+              svc (parse-service-from-op op)
+              p (when svc (get-in st [:plugins svc]))
+              pk (norm-pk (:sender event))
+              req-id (:req-id event)
+              payload (or (:payload event) {})
+              payload-str (pr-str payload)
+              payload-bytes (utf8-bytes payload-str)
+              payload-sha (crypto/sha256-hex payload-bytes)]
+          (cond
+            (nil? svc)
+            (fail :plugin-invalid-op {:op op})
+
+            (nil? p)
+            (fail :plugin-not-found {:service-id svc})
+
+            (not (true? (:enabled? p)))
+            (fail :plugin-disabled {:service-id svc})
+
+            (not (some #(= op (:op %)) (get-in p [:active :manifest :ops])))
+            (fail :plugin-op-not-registered {:service-id svc :op op})
+
+            (not (and (string? req-id) (not (str/blank? req-id)) (<= (count req-id) 128)))
+            (fail :plugin-missing-req-id {:service-id svc})
+
+            (> (fressian/count-bytes payload-bytes) max-payload-bytes)
+            (fail :plugin-payload-too-large {:service-id svc :max-bytes max-payload-bytes})
+
+            (pos? (long (or (get-in p [:active :manifest :price-ech]) 0)))
+            (fail :plugin-billing-not-wired {:service-id svc})
+
+            :else
+            (let [auth (authorize-plugin-caller
+                        (get-in p [:active :effective-caller-policy])
+                        {:sender pk
+                         :member-subnets (:member-subnets event)
+                         :dac (:dac event)
+                         :service-id svc
+                         :op op})]
+              (if-not (:ok? auth)
+                (fail (:error auth) (:detail auth))
+                (let [idem-key [pk svc op req-id]
+                      cached (get-in p [:applied-req-ids idem-key])]
+                  (cond
+                    (and cached (= payload-sha (:payload-sha256 cached)))
+                    [st [{:effect :return-cached-plugin-response
+                          :service-id svc
+                          :op op
+                          :sender pk
+                          :req-id req-id
+                          :cached-response (:response cached)}]]
+
+                    cached
+                    (fail :plugin-idempotency-payload-mismatch
+                          {:service-id svc :op op :sender pk :req-id req-id})
+
+                    (nil? (:in-flight p))
+                    (let [next-seq (inc (long (or (:service-seq p) 0)))
+                          req-rec {:req-id req-id
+                                   :sender pk
+                                   :op op
+                                   :payload payload
+                                   :payload-sha256 payload-sha
+                                   :service-seq next-seq
+                                   :now-ms (long (or (:now-ms event) 0))}
+                          st' (-> st
+                                  (assoc-in [:plugins svc :in-flight] req-rec)
+                                  (assoc-in [:plugins svc :service-seq] next-seq))]
+                      [st' [{:effect :execute-plugin-invoke
+                             :service-id svc
+                             :op op
+                             :sender pk
+                             :req-id req-id
+                             :generation cur-gen
+                             :service-seq next-seq
+                             :payload payload
+                             :payload-sha256 payload-sha
+                             :state (when (contains? (get-in p [:active :effective-capabilities]) :cap/kv-scoped)
+                                      (:kv-state p))
+                             :bounds (get-in p [:active :effective-bounds])
+                             :capabilities (get-in p [:active :effective-capabilities])}]])
+
+                    (>= (count (:queue p)) max-service-queue)
+                    (fail :plugin-service-busy {:service-id svc :queue-depth (count (:queue p))})
+
+                    :else
+                    (let [q-rec {:req-id req-id
+                                 :sender pk
+                                 :op op
+                                 :payload payload
+                                 :payload-sha256 payload-sha
+                                 :now-ms (long (or (:now-ms event) 0))}
+                          st' (update-in st [:plugins svc :queue] conj q-rec)]
+                      [st' []])))))))
+
+        :complete-invoke
+        (let [svc (:service-id event)
+              p (get-in st [:plugins svc])
+              inflight (:in-flight p)
+              pk (norm-pk (:sender event))
+              req-id (:req-id event)]
+          (cond
+            (or (nil? p) (nil? inflight) (not= req-id (:req-id inflight)) (not= pk (:sender inflight)))
+            (fail :plugin-unknown-or-stale-completion {:service-id svc :req-id req-id})
+
+            :else
+            (let [op (:op inflight)
+                  kv-granted? (contains? (get-in p [:active :effective-capabilities]) :cap/kv-scoped)
+                  max-st-bytes (get-in p [:active :effective-bounds :max-state-bytes] default-state-bytes)
+                  next-st (:next-state event)
+                  next-st-too-big? (and (true? (:ok? event))
+                                        kv-granted?
+                                        (some? next-st)
+                                        (> (utf8-byte-len (pr-str next-st)) max-st-bytes))
+                  eff-ok? (and (true? (:ok? event)) (not next-st-too-big?))
+                  eff-err (cond
+                            next-st-too-big? :plugin-state-too-large
+                            (not eff-ok?) (or (:error event) :plugin-exec-failed)
+                            :else nil)
+                  redacted-data (when eff-ok?
+                                  (peer-rpc/sanitize-repl-snapshot (or (:data event) {})))
+                  resp (if eff-ok?
+                         {:ok? true :data redacted-data}
+                         {:ok? false :error eff-err})
+                  result-sha (crypto/sha256-hex (utf8-bytes (pr-str resp)))
+                  idem-key [pk svc op req-id]
+                  [applied' order'] (evict-applied-ring
+                                     (assoc (:applied-req-ids p)
+                                            idem-key
+                                            {:payload-sha256 (:payload-sha256 inflight)
+                                             :response resp})
+                                     (conj (:applied-order p) idem-key))
+                  q (:queue p)
+                  [next-inflight rem-q next-seq next-exec-fx]
+                  (if (seq q)
+                    (let [head-q (first q)
+                          nsq (inc (long (or (:service-seq p) 0)))
+                          inf (assoc head-q :service-seq nsq)]
+                      [inf (vec (rest q)) nsq
+                       [{:effect :execute-plugin-invoke
+                         :service-id svc
+                         :op (:op head-q)
+                         :sender (:sender head-q)
+                         :req-id (:req-id head-q)
+                         :generation cur-gen
+                         :service-seq nsq
+                         :payload (:payload head-q)
+                         :payload-sha256 (:payload-sha256 head-q)
+                         :state (when kv-granted? (if (and eff-ok? (contains? event :next-state)) next-st (:kv-state p)))
+                         :bounds (get-in p [:active :effective-bounds])
+                         :capabilities (get-in p [:active :effective-capabilities])}]])
+                    [nil [] (:service-seq p) []])
+                  p' (cond-> (-> p
+                                 (assoc :in-flight next-inflight
+                                        :queue rem-q
+                                        :service-seq next-seq
+                                        :applied-req-ids applied'
+                                        :applied-order order'))
+                       (and eff-ok? kv-granted? (contains? event :next-state))
+                       (assoc :kv-state next-st))
+                  st' (cond-> (assoc-in st [:plugins svc] p')
+                        next-st-too-big? (inc-diag :plugin-state-too-large))
+                  fx (cond-> [{:effect :send-peer-rpc-res
+                               :service-id svc
+                               :op op
+                               :sender pk
+                               :req-id req-id
+                               :response resp}
+                              (make-plugin-audit
+                               {:service-id svc
+                                :op op
+                                :version (get-in p [:active :manifest :version])
+                                :generation cur-gen
+                                :caller pk
+                                :req-id req-id
+                                :payload-sha256 (:payload-sha256 inflight)
+                                :result-sha256 result-sha
+                                :ok? eff-ok?
+                                :error eff-err
+                                :steps (:steps event)
+                                :alloc-bytes (:alloc-bytes event)
+                                :duration-ms (:duration-ms event)
+                                :now-ms (:now-ms event)})]
+                       next-st-too-big?
+                       (conj {:effect :diagnose :type :diagnose :reason :plugin-state-too-large :service-id svc})
+                       (seq next-exec-fx)
+                       (into next-exec-fx))]
+              [st' fx])))
+
+        (fail :plugin-unknown-event {:event-type (:type event)})))))
