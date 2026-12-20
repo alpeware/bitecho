@@ -4018,7 +4018,11 @@
                             :voucher-balance (when paid? (long (or (:balance vchk) 0)))
                             :now-ms now-ms
                             :hmac-salt hmac-salt
-                            :limits (get-in rt [:config :datalog-limits])})]
+                            :limits (get-in rt [:config :datalog-limits])
+                            :ech-cost-opts (or (get-in rt [:config :datalog-ech-cost-opts])
+                                               (:datalog-ech-cost-opts rt))
+                            :require-paid? (boolean (or (get-in rt [:config :datalog-require-paid?])
+                                                        (:datalog-require-paid? rt)))})]
               (reset! dl-atom (:conn-state run-res))
               (swap! def-atom assoc :defense-state (:defense-state run-res))
               (if-not (:ok? run-res)

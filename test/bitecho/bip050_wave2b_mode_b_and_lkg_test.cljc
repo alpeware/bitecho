@@ -262,6 +262,160 @@
       (is (empty? fx-ok))
       (is (= 1 (get-in c4 [:datalog :active-slots]))))))
 
+(deftest mode-b-configurable-100-ech-fee-and-require-paid-test
+  (testing "Generative invariant: datalog-scan-ech-cost flat-fee mode vs default free tier"
+    (let [flat-100 {:free-public-tuples 0 :ech-base-paid 100 :ech-per-tuple 0}
+          res-flat (tc/quick-check
+                    50
+                    (prop/for-all [fuel (gen/choose 0 2000)]
+                                  (= 100 (cap-dl/datalog-scan-ech-cost fuel flat-100))))
+          res-default (tc/quick-check
+                       50
+                       (prop/for-all [fuel (gen/choose 0 2000)]
+                                     (let [c-nil (cap-dl/datalog-scan-ech-cost fuel nil)
+                                           c-empty (cap-dl/datalog-scan-ech-cost fuel {})]
+                                       (and (= c-nil c-empty)
+                                            (if (<= fuel 256)
+                                              (zero? c-nil)
+                                              (= c-nil (+ 1 (- fuel 256))))))))
+          res-zero-free (tc/quick-check
+                         50
+                         (prop/for-all [fuel (gen/choose 0 500)
+                                        base (gen/choose 1 500)
+                                        per (gen/choose 0 10)]
+                                       (= (+ base (* per fuel))
+                                          (cap-dl/datalog-scan-ech-cost
+                                           fuel
+                                           {:free-public-tuples 0
+                                            :ech-base-paid base
+                                            :ech-per-tuple per}))))]
+      (is (true? (:pass? res-flat)) (pr-str res-flat))
+      (is (true? (:pass? res-default)) (pr-str res-default))
+      (is (true? (:pass? res-zero-free)) (pr-str res-zero-free))
+      (is (= 100 (cap-dl/datalog-scan-ech-cost 0 flat-100)))
+      (is (= 100 (cap-dl/datalog-scan-ech-cost 1 flat-100)))
+      (is (= 0 (cap-dl/datalog-scan-ech-cost 0 nil)))
+      (is (= 0 (cap-dl/datalog-scan-ech-cost 256 {})))))
+
+  (testing "run-mode-b-server-query with :require-paid? true and 100 ECH flat fee"
+    (let [fix (make-mode-b-fixture :num-extra-datoms 0)
+          c0 (cap-dl/init-datalog-conn {:generation 1 :now-ms 5000})
+          d0 (defense/init-defense-state)
+          flat-100 {:free-public-tuples 0 :ech-base-paid 100 :ech-per-tuple 0}
+          q {:subnet-id (:subnet-id fix) :where [{:attr :cap/id :op := :val "c1"}]}
+          r-unpaid (cap-dl/run-mode-b-server-query
+                    c0 d0 {:node-role :relay
+                           :verified-sender "pk-user"
+                           :trusted-socket-addr "198.51.100.20"
+                           :paid? false
+                           :require-paid? true
+                           :ech-cost-opts flat-100
+                           :query q
+                           :datoms (:datoms fix)
+                           :proofs-by-cid (:proofs fix)
+                           :basis (:basis fix)
+                           :chain-state-qc (:qc fix)
+                           :now-ms 5000})
+          diag-fx (first (filter #(= :fx/diagnose (:fx/type %)) (:effects r-unpaid)))
+          r-low-bal (cap-dl/run-mode-b-server-query
+                     (:conn-state r-unpaid) (:defense-state r-unpaid)
+                     {:node-role :relay
+                      :verified-sender "pk-user"
+                      :trusted-socket-addr "198.51.100.20"
+                      :paid? true
+                      :voucher-balance 99
+                      :require-paid? true
+                      :ech-cost-opts flat-100
+                      :query q
+                      :datoms (:datoms fix)
+                      :proofs-by-cid (:proofs fix)
+                      :basis (:basis fix)
+                      :chain-state-qc (:qc fix)
+                      :now-ms 5100})
+          r-paid (cap-dl/run-mode-b-server-query
+                  (:conn-state r-low-bal) (:defense-state r-low-bal)
+                  {:node-role :relay
+                   :verified-sender "pk-user"
+                   :trusted-socket-addr "198.51.100.20"
+                   :paid? true
+                   :voucher-balance 100
+                   :require-paid? true
+                   :ech-cost-opts flat-100
+                   :query q
+                   :datoms (:datoms fix)
+                   :proofs-by-cid (:proofs fix)
+                   :basis (:basis fix)
+                   :chain-state-qc (:qc fix)
+                   :now-ms 5200})
+          r-paid-empty (cap-dl/run-mode-b-server-query
+                        (:conn-state r-paid) (:defense-state r-paid)
+                        {:node-role :relay
+                         :verified-sender "pk-user"
+                         :trusted-socket-addr "198.51.100.20"
+                         :paid? true
+                         :voucher-balance 100
+                         :require-paid? true
+                         :ech-cost-opts flat-100
+                         :query q
+                         :datoms []
+                         :proofs-by-cid {}
+                         :basis (:basis fix)
+                         :chain-state-qc (:qc fix)
+                         :now-ms 5300})]
+      (is (false? (:ok? r-unpaid)))
+      (is (= 402 (:status r-unpaid)))
+      (is (= :storage-voucher-insufficient (:error r-unpaid)))
+      (is (= 0 (:charged-ech r-unpaid)))
+      (is (= 0 (get-in r-unpaid [:conn-state :datalog :active-slots])))
+      (is (= 1 (get-in r-unpaid [:conn-state :diagnostics :dropped])))
+      (is (= :storage-voucher-insufficient (:code diag-fx)))
+      (is (= :mode-b-admission (:phase diag-fx)))
+      (is (= 1 (:generation diag-fx)))
+      (is (= :storage-voucher-insufficient (:last-error diag-fx)))
+      (is (= 1 (:dropped diag-fx)))
+
+      (is (false? (:ok? r-low-bal)))
+      (is (= 402 (:status r-low-bal)))
+      (is (= :storage-voucher-insufficient (:error r-low-bal)))
+      (is (= 0 (:charged-ech r-low-bal)))
+      (is (= 0 (get-in r-low-bal [:conn-state :datalog :active-slots])))
+
+      (is (true? (:ok? r-paid)) (pr-str r-paid))
+      (is (= 100 (:charged-ech r-paid)))
+      (is (= 0 (get-in r-paid [:conn-state :datalog :active-slots])))
+
+      (is (true? (:ok? r-paid-empty)) (pr-str r-paid-empty))
+      (is (= 0 (get-in r-paid-empty [:data :fuel-used])))
+      (is (= 100 (:charged-ech r-paid-empty)))))
+
+  #?(:clj
+     (testing "JVM shell/http.clj forwards :datalog-require-paid? and :datalog-ech-cost-opts"
+       (let [fix (make-mode-b-fixture :num-extra-datoms 0)
+             relay-atom (atom {})
+             caller (make-kp)
+             subnet-atom (atom {:subnet-id (:subnet-id fix)
+                                :epoch 102
+                                :data {:pointers {[(:subnet-id fix) (:path fix)] (:ptr fix)}
+                                       :blobs {:entries {(:blob-cid fix) {:blob/cid (:blob-cid fix) :blob/bytes (:blob fix)}}}}})
+             paid-ctx (http/build-jvm-rpc-ctx
+                       relay-atom
+                       {:subnet-atom subnet-atom}
+                       {:trusted-socket-addr "10.1.2.5"
+                        :mode-b-proofs-by-cid (:proofs fix)
+                        :chain-state-qc (:qc fix)
+                        :mode-b-datoms (:datoms fix)
+                        :datalog-require-paid? true
+                        :datalog-ech-cost-opts {:free-public-tuples 0 :ech-base-paid 100 :ech-per-tuple 0}})
+             rpc-req (rpc/make-rpc-req "dl-jvm-paid-1" :datalog-query
+                                       {:query {:subnet-id (:subnet-id fix)
+                                                :where [{:attr :cap/id :op := :val "c1"}]}})
+             raw-env (core-mesh/wrap-agent-event rpc-req (:pub-hex caller) (:private caller))
+             r-unpaid (rpc/try-dispatch-relay-rpc-envelope raw-env paid-ctx)]
+         (is (true? (:handled? r-unpaid)))
+         (is (= 402 (:status r-unpaid)))
+         (is (false? (get-in r-unpaid [:rpc-res :ok?])) (pr-str r-unpaid))
+         (is (= :storage-voucher-insufficient (get-in r-unpaid [:rpc-res :error])))))))
+
 (deftest w2-2-measured-scan-step-abort-at-256-and-server-mode-b-test
   (testing "Unpaid public scan aborts strictly at 256 scanned tuples regardless of sparse match count"
     (let [datoms (into [{:source-cid "c" :cap/id "hit-1"}]

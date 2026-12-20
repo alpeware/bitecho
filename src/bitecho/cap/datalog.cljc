@@ -741,17 +741,26 @@
                     :scanned total}]))))))
 
 (defn datalog-scan-ech-cost
-  "Pure fuel metering calculator (`W2.2`, `Axiom 2678 L1`): scans `<= 256` tuples are free;
-   measured scans exceeding `256` debit deterministic ECH proportional to actual tuples inspected."
+  "Pure fuel metering calculator (`W2.2`, `Axiom 2678 L1`): scans `<= free-public-tuples`
+   are free when `free-public-tuples > 0`; when `free-public-tuples = 0` and `ech-base-paid > 0`,
+   even 0-tuple scans charge `ech-base-paid`; measured scans exceeding `free-public-tuples`
+   debit deterministic ECH proportional to actual tuples inspected."
   ([fuel-used] (datalog-scan-ech-cost fuel-used nil))
   ([fuel-used {:keys [free-public-tuples ech-base-paid ech-per-tuple]
                :or {free-public-tuples 256 ech-base-paid 1 ech-per-tuple 1}}]
    (let [used (max 0 (long (or fuel-used 0)))
-         free (max 0 (long free-public-tuples))]
-     (if (<= used free)
+         free (max 0 (long (if (some? free-public-tuples) free-public-tuples 256)))
+         base (max 0 (long (or ech-base-paid 0)))
+         per (max 0 (long (or ech-per-tuple 0)))]
+     (cond
+       (and (pos? free) (<= used free))
        0
-       (max 1 (long (+ (long ech-base-paid)
-                       (* (long ech-per-tuple) (- used free)))))))))
+
+       (and (zero? free) (zero? used))
+       (if (pos? base) base 0)
+
+       :else
+       (max 1 (long (+ base (* per (- used free)))))))))
 
 (defn derive-principal-key
   "Derives non-PII per-principal admission fairness key (`Axiom 2678 L2`):
@@ -1042,7 +1051,8 @@
    5. Settles slot & evicts ephemeral anon key, packaging `{:tuples :basis :proofs :chain-state-qc :fuel-used :scanned}`."
   [conn-st defense-st {:keys [node-role verified-sender trusted-socket-addr query datoms
                               proofs-by-cid basis chain-state-qc paid? voucher-balance
-                              now-ms hmac-salt limits on-eval-timeout? ech-cost-opts]}]
+                              now-ms hmac-salt limits on-eval-timeout? ech-cost-opts
+                              require-paid?]}]
   (let [eff-conn (if (and (map? conn-st) (map? (:datalog conn-st)) (map? (:limits conn-st)))
                    conn-st
                    (init-datalog-conn {:limits (or limits default-datalog-limits)}))
@@ -1108,6 +1118,19 @@
            :defense-state def1
            :effects def-effs
            :charged-ech 0}
+
+          (and (true? require-paid?) (not paid?))
+          (let [[c-rej fx-rej] (conn-diag eff-conn
+                                          :storage-voucher-insufficient
+                                          {:phase :mode-b-admission
+                                           :generation (long (:generation eff-conn 1))})]
+            {:ok? false
+             :status 402
+             :error :storage-voucher-insufficient
+             :conn-state c-rej
+             :defense-state def1
+             :effects (into (vec def-effs) fx-rej)
+             :charged-ech 0})
 
           :else
           (let [sid (str "dl-" (long (:next-id eff-conn 1)) "-" cur-now)

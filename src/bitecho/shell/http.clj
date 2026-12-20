@@ -1996,7 +1996,11 @@
                                         :voucher-balance (when paid? (long (or (:balance vchk) 0)))
                                         :now-ms now-ms
                                         :hmac-salt hmac-salt
-                                        :limits (:datalog-limits config)})]
+                                        :limits (:datalog-limits config)
+                                        :ech-cost-opts (or (:datalog-ech-cost-opts config)
+                                                           (:datalog-ech-cost-opts subnet-runtime))
+                                        :require-paid? (boolean (or (:datalog-require-paid? config)
+                                                                    (:datalog-require-paid? subnet-runtime)))})]
                               (swap! dl-atom assoc :datalog-conn (:conn-state res))
                               (swap! def-atom assoc :defense-state (:defense-state res))
                               res))]
