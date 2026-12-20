@@ -31,6 +31,9 @@
             #?(:clj [clojure.edn :as edn])
             #?(:clj [clojure.java.io :as io])
             [clojure.string :as str]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
             #?(:clj [clojure.test :refer [deftest is testing]]
                :cljs [cljs.test :refer-macros [deftest is testing]]))
   #?(:clj (:import [java.nio.file Files]
@@ -570,3 +573,74 @@
          (is (not (.exists marker-file)))
          (is (= 4 (get-in reloaded [:mode-b-floors :release-generation])))
          (is (= 112 (get-in reloaded [:mode-b-floors :pointer-floor])))))))
+
+(deftest datalog-rpc-malformed-query-never-crashes-test
+  (testing "BUG-DATALOG-RPC-NON-COLL-QUERY-CRASH: generative malformed/non-coll wire queries fail closed without throwing"
+    (let [bad-gen (gen/elements ["NOT_A_VALID_QUERY("
+                                 "NOT_A_VALID_QUERY"
+                                 "42"
+                                 "true"
+                                 ":keyword-only"
+                                 "[:find ?x] trailing"
+                                 "(+ 1 2)"
+                                 42
+                                 true
+                                 :kw
+                                 'sym
+                                 '(1 2 3)])
+          res (tc/quick-check
+               50
+               (prop/for-all [bad-q bad-gen]
+                             (let [r (cap-dl/parse-datalog-rpc-query bad-q)]
+                               (and (false? (:ok? r))
+                                    (= :invalid-datalog-query (:error r))))))]
+      (is (:pass? res) (pr-str res)))
+    (is (= {:ok? false :error :missing-datalog-query}
+           (cap-dl/parse-datalog-rpc-query nil)))
+    (is (= {:ok? false :error :missing-datalog-query}
+           (cap-dl/parse-datalog-rpc-query "   ")))
+    (is (= {:ok? true :q {:where []}}
+           (cap-dl/parse-datalog-rpc-query "{:where []}")))
+    (is (= {:ok? true :q [:find '?e :where ['?e :a :v]]}
+           (cap-dl/parse-datalog-rpc-query "[:find ?e :where [?e :a :v]] ; comment"))))
+
+  #?(:clj
+     (testing "JVM shell/http.clj :datalog-query rejects \"NOT_A_VALID_QUERY(\" with HTTP 400 :invalid-datalog-query"
+       (let [relay-atom (atom {})
+             subnet-atom (atom {:subnet-id "bitecho.org/dev" :epoch 10 :data {:pointers {}}})
+             rpc-ctx (http/build-jvm-rpc-ctx
+                      relay-atom
+                      {:state-atom subnet-atom :role :relay}
+                      {:role :relay
+                       :subnet-id "bitecho.org/dev"
+                       :trusted-socket-addr "127.0.0.1"})
+             caller (make-kp)
+             bad-req (rpc/make-rpc-req "bad-jvm-1" :datalog-query {:query "NOT_A_VALID_QUERY("})
+             raw-env (core-mesh/wrap-agent-event bad-req (:pub-hex caller) (:private caller))
+             out (rpc/try-dispatch-relay-rpc-envelope raw-env rpc-ctx {:async? false})]
+         (is (true? (:handled? out)))
+         (is (= 400 (:status out)))
+         (is (false? (get-in out [:rpc-res :ok?])))
+         (is (= :invalid-datalog-query (get-in out [:rpc-res :error]))))))
+
+  #?(:cljs
+     (testing "Node full_node_main.cljs :datalog-query rejects \"NOT_A_VALID_QUERY(\" with HTTP 400 :invalid-datalog-query"
+       (let [relay-atom (atom {})
+             subnet-atom (atom {:subnet-id "bitecho.org/dev" :epoch 10 :data {:pointers {}}})
+             dl-atom (atom {})
+             def-atom (atom {})
+             rt {:role :relay
+                 :datalog-conn-atom dl-atom
+                 :defense-atom def-atom
+                 :config {:role :relay
+                          :subnet-id "bitecho.org/dev"
+                          :trusted-socket-addr "127.0.0.1"}}
+             rpc-ctx (full-node-main/build-full-node-rpc-ctx rt relay-atom subnet-atom)
+             caller (make-kp)
+             bad-req (rpc/make-rpc-req "bad-node-1" :datalog-query {:query "NOT_A_VALID_QUERY("})
+             raw-env (core-mesh/wrap-agent-event bad-req (:pub-hex caller) (:private caller))
+             out (rpc/try-dispatch-relay-rpc-envelope raw-env rpc-ctx {:async? false})]
+         (is (true? (:handled? out)))
+         (is (= 400 (:status out)))
+         (is (false? (get-in out [:rpc-res :ok?])))
+         (is (= :invalid-datalog-query (get-in out [:rpc-res :error])))))))

@@ -3949,13 +3949,7 @@
       (fn [p auth-ctx]
         (let [raw-q (or (:datalog p) (:query p) (get p "datalog") (get p "query")
                         (when (or (:where p) (:subnet-id p)) p))
-              parsed (cond
-                       (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
-                       {:ok? false :error :missing-datalog-query}
-                       (string? raw-q)
-                       (try {:ok? true :q (edn/read-string raw-q)}
-                            (catch :default _ {:ok? false :error :invalid-datalog-query}))
-                       :else {:ok? true :q raw-q})
+              parsed (cap-dl/parse-datalog-rpc-query raw-q)
               node-role (if (or (:validator-node rt)
                                 (= :validator (:role rt))
                                 (= :validator (get-in rt [:config :role])))
@@ -4053,7 +4047,13 @@
                                  (contains? d0 :results) (assoc :results capped)
                                  (contains? d0 :tuples) (assoc :tuples capped))]
                         {:ok? true :data d1})
-                      (let [qres (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})]
+                      (let [qres (try
+                                   (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})
+                                   (catch :default e
+                                     (log-diagnostic! {:effect :diagnose
+                                                       :reason :datalog-query-eval-failed
+                                                       :detail (if e (.-message e) "unknown")})
+                                     {:ok? false :error :invalid-datalog-query}))]
                         (if (:ok? qres)
                           (let [all-rows (vec (:results qres))
                                 trunc? (> (count all-rows) max-res)

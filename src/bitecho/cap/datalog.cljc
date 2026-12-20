@@ -13,6 +13,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [bitecho.state.root :as sroot]
+            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (def default-datalog-limits
@@ -1234,3 +1235,32 @@
                 acc))
             base
             trust-keys)))
+
+(defn parse-datalog-rpc-query
+  "Pure Sans-IO Mode B / legacy Datalog RPC query parser & shape validator.
+   Rejects nil/blank strings (`:missing-datalog-query`), malformed EDN, trailing tokens
+   after a single form (e.g. `\"NOT_A_VALID_QUERY(\"`), and any non-map/non-vector value
+   (symbols, numbers, keywords, lists, booleans) with `{:ok? false :error :invalid-datalog-query}`
+   so untrusted wire queries can never crash `dq/q` (`is not ISeqable`)."
+  [raw-q]
+  (cond
+    (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
+    {:ok? false :error :missing-datalog-query}
+
+    (string? raw-q)
+    (try
+      (let [forms (edn/read-string (str "[" raw-q "\n]"))]
+        (if (and (vector? forms) (= 1 (count forms)))
+          (let [q (first forms)]
+            (if (or (map? q) (vector? q))
+              {:ok? true :q q}
+              {:ok? false :error :invalid-datalog-query}))
+          {:ok? false :error :invalid-datalog-query}))
+      (catch #?(:clj Exception :cljs :default) _
+        {:ok? false :error :invalid-datalog-query}))
+
+    (or (map? raw-q) (vector? raw-q))
+    {:ok? true :q raw-q}
+
+    :else
+    {:ok? false :error :invalid-datalog-query}))
