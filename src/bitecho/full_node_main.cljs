@@ -3313,42 +3313,68 @@
                     qparams (core-infra/parse-query-params query-str)
                     pubkey (or (get body-json "pubkey") (get qparams "pubkey") (get-header req "x-bitecho-pubkey"))
                     nonce (or (get body-json "nonce") (get qparams "nonce"))
+                    op (or (get body-json "op") (get qparams "op"))
+                    signer (or (get body-json "signer") (get qparams "signer") (get-header req "x-bitecho-signer"))
+                    sig (or (get body-json "sig") (get body-json "signature") (get qparams "sig") (get-header req "x-bitecho-signature"))
+                    ep-raw (or (get body-json "epoch") (get qparams "epoch"))
+                    ep-num (when (some? ep-raw)
+                             (let [n (js/parseInt (str/trim (str ep-raw)) 10)]
+                               (long (if (js/isNaN n) 0 n))))
                     local-only? (contains? #{"true" "1"}
                                            (str/lower-case (str (or (get body-json "local_only")
                                                                     (get body-json "local-only")
                                                                     (get qparams "local_only")
                                                                     (get qparams "local-only")
                                                                     ""))))
-                    valid-pk? (relay/valid-chain-state-pubkey? pubkey)]
-                (if-not valid-pk?
-                  (send-json! res 400 {:ok false :error "invalid-pubkey"})
-                  (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender rt))
-                        eff-nonce (or nonce (str (.now js/Date)))
-                        burn-fl (long (or (get-in (:config rt) [:burn-floor])
-                                          (get-in (:config rt) [:min-signaling-burn])
-                                          100))
-                        bootstrap-dom (or (:bootstrap (:config rt)) (:domain (:config rt)) "bitecho.org")
-                        vnode (:validator-node rt)]
-                    (if (and vnode effective-pk)
-                      (fetch-validator-chain-state-snapshots!
-                       rt effective-pk eff-nonce {:local-only? local-only?}
-                       (fn [snapshots]
-                         (let [fin-ep (long (or (:last-executed-finalized-epoch @(:state-atom vnode))
-                                                @(:epoch-atom rt)
-                                                1))]
-                           (reset! (:epoch-atom rt) fin-ep)
-                           (send-json! res 200 {:ok true
-                                                :pubkey effective-pk
-                                                :snapshots (vec (or snapshots []))
-                                                :epoch fin-ep
-                                                :min_signaling_burn burn-fl
-                                                :bootstrap bootstrap-dom}))))
-                      (send-json! res 200 {:ok true
-                                           :pubkey effective-pk
-                                           :snapshots []
-                                           :epoch (long (or @(:epoch-atom rt) 1))
-                                           :min_signaling_burn burn-fl
-                                           :bootstrap bootstrap-dom})))))))]
+                    socket-ip (some-> req .-socket .-remoteAddress)
+                    def-atom (or (:defense-atom rt) (get-in rt [:config :defense-atom]) runtime-metrics-atom)
+                    cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
+                    inst (when-let [sa (:subnet-atom rt)] @sa)
+                    auth-ev (relay/evaluate-chain-state-request
+                             {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch ep-num}
+                             cur-def
+                             {:trusted-socket-addr socket-ip
+                              :trusted-cosign-pubkeys (get-in rt [:config :trusted-cosign-pubkeys])
+                              :validator-committee (or (get-in rt [:config :validator-committee])
+                                                       (get-in inst [:streamlet :validators]))
+                              :allowed-peer-pubkeys (get-in rt [:config :allowed-peer-pubkeys])
+                              :require-chain-state-auth? (get-in rt [:config :require-chain-state-auth?])
+                              :now-ms (.now js/Date)})
+                    _ (when-let [ds (:defense-state auth-ev)]
+                        (swap! def-atom assoc :defense-state ds))]
+                (if-not (:ok? auth-ev)
+                  (send-json! res (int (or (:status auth-ev) 403))
+                              {:ok false :error (name (or (:error auth-ev) :unauthorized-chain-state-cosign))})
+                  (let [valid-pk? (relay/valid-chain-state-pubkey? pubkey)]
+                    (if-not valid-pk?
+                      (send-json! res 400 {:ok false :error "invalid-pubkey"})
+                      (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender rt))
+                            eff-nonce (or nonce (str (.now js/Date)))
+                            burn-fl (long (or (get-in (:config rt) [:burn-floor])
+                                              (get-in (:config rt) [:min-signaling-burn])
+                                              100))
+                            bootstrap-dom (or (:bootstrap (:config rt)) (:domain (:config rt)) "bitecho.org")
+                            vnode (:validator-node rt)]
+                        (if (and vnode effective-pk)
+                          (fetch-validator-chain-state-snapshots!
+                           rt effective-pk eff-nonce {:local-only? local-only?}
+                           (fn [snapshots]
+                             (let [fin-ep (long (or (:last-executed-finalized-epoch @(:state-atom vnode))
+                                                    @(:epoch-atom rt)
+                                                    1))]
+                               (reset! (:epoch-atom rt) fin-ep)
+                               (send-json! res 200 {:ok true
+                                                    :pubkey effective-pk
+                                                    :snapshots (vec (or snapshots []))
+                                                    :epoch fin-ep
+                                                    :min_signaling_burn burn-fl
+                                                    :bootstrap bootstrap-dom}))))
+                          (send-json! res 200 {:ok true
+                                               :pubkey effective-pk
+                                               :snapshots []
+                                               :epoch (long (or @(:epoch-atom rt) 1))
+                                               :min_signaling_burn burn-fl
+                                               :bootstrap bootstrap-dom})))))))))]
       (if (= method "POST")
         (read-req-body-bounded! req 65536 process-chain-state!)
         (process-chain-state! nil false)))
@@ -3781,7 +3807,9 @@
                   (if-not (:ok? mres)
                     (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
                       (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                    (let [sub-res (submit-subnet-event! rt {:type :publish-pointer
+                    (let [_ (when (core-infra/pointer-requires-target-blob-hydration? norm-ptr)
+                              (resolve-cid-blob! rt (:pointer/target norm-ptr) now-ms))
+                          sub-res (submit-subnet-event! rt {:type :publish-pointer
                                                             :pointer norm-ptr
                                                             :sender verified-sender
                                                             :now-ms now-ms})]
@@ -3938,17 +3966,29 @@
               now-ms (long (or (:now-ms auth-ctx) (.now js/Date)))
               vchk (check-voucher :datalog-query auth-ctx)
               paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
-              trusted-ip (or (:trusted-socket-addr auth-ctx) (get-in rt [:config :trusted-socket-addr]) "127.0.0.1")]
+              trusted-ip (or (:trusted-socket-addr auth-ctx) (get-in rt [:config :trusted-socket-addr]))
+              hmac-salt (or (get-in rt [:config :hmac-salt])
+                            (:datalog-hmac-salt @def-atom)
+                            (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
+                              (swap! def-atom update :datalog-hmac-salt #(or % fresh))
+                              (:datalog-hmac-salt @def-atom)))]
           (if-not (:ok? parsed)
             {:ok? false :error (:error parsed)}
             (let [q (:q parsed)
                   map-q? (map? q)
-                  ri (when-not map-q? (read-index/ensure-read-index (or inst {})))
-                  datoms (vec (or (get-in rt [:config :mode-b-datoms])
-                                  (:mode-b-datoms inst)
-                                  (get-in inst [:data :mode-b-datoms])
-                                  (when-not map-q? (get-in ri [:db :datoms]))
-                                  []))
+                  ri-src (when-not map-q?
+                           (let [base (or inst {})]
+                             (if (and (empty? (:pointers base))
+                                      (map? (get-in base [:data :pointers])))
+                               (assoc base :pointers (get-in base [:data :pointers]))
+                               base)))
+                  ri (when-not map-q? (read-index/ensure-read-index ri-src))
+                  datoms (if map-q?
+                           (vec (or (get-in rt [:config :mode-b-datoms])
+                                    (:mode-b-datoms inst)
+                                    (get-in inst [:data :mode-b-datoms])
+                                    []))
+                           (read-index/db->mode-b-datoms (:db ri) (when-not paid? 512)))
                   scan-q (if map-q? q {:where []})
                   proofs-by-cid (or (get-in rt [:config :mode-b-proofs-by-cid])
                                     (:mode-b-proofs-by-cid inst)
@@ -3957,10 +3997,11 @@
                   qc (or (get-in rt [:config :chain-state-qc])
                          (:chain-state-qc inst)
                          (get-in inst [:data :chain-state-qc]))
-                  basis (or (get-in rt [:config :mode-b-basis])
-                            (:mode-b-basis inst)
-                            {:subnet-id (or (when map-q? (:subnet-id q)) (:subnet-id p) sid-default)
-                             :epoch cur-ep})
+                  srv-sub (or (get-in rt [:config :subnet-id]) sid-default "global")
+                  basis (assoc (or (get-in rt [:config :mode-b-basis])
+                                   (:mode-b-basis inst)
+                                   {:epoch cur-ep})
+                               :subnet-id srv-sub)
                   cur-conn (let [v @dl-atom]
                              (if (and (map? v) (map? (:datalog v)) (map? (:limits v)))
                                v
@@ -3979,7 +4020,7 @@
                             :paid? paid?
                             :voucher-balance (when paid? (long (or (:balance vchk) 0)))
                             :now-ms now-ms
-                            :hmac-salt (get-in rt [:config :hmac-salt])
+                            :hmac-salt hmac-salt
                             :limits (get-in rt [:config :datalog-limits])})]
               (reset! dl-atom (:conn-state run-res))
               (swap! def-atom assoc :defense-state (:defense-state run-res))
@@ -3998,12 +4039,34 @@
                                :voucher-verified? (:ok? vchk)}
                           cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
                       (commit-voucher-charge! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))
-                  (if map-q?
-                    {:ok? true :data (:data run-res)}
-                    (let [qres (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? true})]
-                      (if (:ok? qres)
-                        {:ok? true :data {:results (vec (:results qres)) :count (count (:results qres)) :basis (:basis qres) :fuel-used (:fuel-used run-res) :scanned (:scanned run-res)}}
-                        {:ok? false :error (or (:error qres) :datalog-query-failed)})))))))))
+                  (let [max-res (long (max 1 (or (get-in rt [:config :max-datalog-results]) (if paid? 4096 256))))]
+                    (if map-q?
+                      (let [d0 (:data run-res)
+                            rows (vec (or (:results d0) (:tuples d0) []))
+                            trunc? (> (count rows) max-res)
+                            capped (if trunc? (subvec rows 0 max-res) rows)
+                            d1 (cond-> (-> d0
+                                           (assoc-in [:basis :subnet-id] srv-sub)
+                                           (assoc :count (count capped)
+                                                  :total-count (count rows)
+                                                  :truncated? trunc?))
+                                 (contains? d0 :results) (assoc :results capped)
+                                 (contains? d0 :tuples) (assoc :tuples capped))]
+                        {:ok? true :data d1})
+                      (let [qres (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})]
+                        (if (:ok? qres)
+                          (let [all-rows (vec (:results qres))
+                                trunc? (> (count all-rows) max-res)
+                                rows (if trunc? (subvec all-rows 0 max-res) all-rows)
+                                out-basis (assoc (or (:basis qres) {}) :subnet-id srv-sub)]
+                            {:ok? true :data {:results rows
+                                              :count (count rows)
+                                              :total-count (count all-rows)
+                                              :truncated? trunc?
+                                              :basis out-basis
+                                              :fuel-used (:fuel-used run-res)
+                                              :scanned (:scanned run-res)}})
+                          {:ok? false :error (or (:error qres) :datalog-query-failed)}))))))))))
 
       :capability-invoke
       (fn [{:keys [capability-id capability_id subnet-id subnet_id]}]

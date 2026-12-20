@@ -5,13 +5,15 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.observability.telemetry-archive :as tarchive]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [datachannel.dtls :as dtls])
   (:import [java.io ByteArrayInputStream File FileOutputStream]
+           [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
-           [java.nio.file Files StandardCopyOption]
+           [java.nio.file Files StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute PosixFilePermission PosixFilePermissions]
            [java.security KeyFactory MessageDigest PrivateKey SecureRandom]
            [java.security.cert CertificateFactory X509Certificate]
@@ -299,27 +301,28 @@
   "Resolves keystore passphrase from `:passphrase`, `:passphrase-file` (`--keystore-passphrase-file`),
    or `BITECHO_KEYSTORE_PASSPHRASE` env var. Never echoes passphrase in logs/diagnostics.
    Returns `{:passphrase <str-or-nil> :diagnostics [...]}`."
-  [{:keys [passphrase passphrase-file]}]
-  (cond
-    (and (string? passphrase) (not (str/blank? passphrase)))
-    {:passphrase passphrase :diagnostics []}
+  [{:keys [passphrase passphrase-file keystore-passphrase-file]}]
+  (let [eff-pw-file (or passphrase-file keystore-passphrase-file)]
+    (cond
+      (and (string? passphrase) (not (str/blank? passphrase)))
+      {:passphrase passphrase :diagnostics []}
 
-    (and (string? passphrase-file) (not (str/blank? passphrase-file)))
-    (let [f (io/file passphrase-file)]
-      (if-not (.exists f)
-        {:passphrase nil
-         :diagnostics [{:effect :diagnose
-                        :reason :keystore-passphrase-file-not-found
-                        :path (.getAbsolutePath f)}]}
-        (let [perm-diag (check-passphrase-file-perms f)
-              pw (str/trim (slurp f))]
-          {:passphrase (when-not (str/blank? pw) pw)
-           :diagnostics (cond-> [] perm-diag (conj perm-diag))})))
+      (and (string? eff-pw-file) (not (str/blank? eff-pw-file)))
+      (let [f (io/file eff-pw-file)]
+        (if-not (.exists f)
+          {:passphrase nil
+           :diagnostics [{:effect :diagnose
+                          :reason :keystore-passphrase-file-not-found
+                          :path (.getAbsolutePath f)}]}
+          (let [perm-diag (check-passphrase-file-perms f)
+                pw (str/trim (slurp f))]
+            {:passphrase (when-not (str/blank? pw) pw)
+             :diagnostics (cond-> [] perm-diag (conj perm-diag))})))
 
-    :else
-    (let [env-pw (System/getenv "BITECHO_KEYSTORE_PASSPHRASE")]
-      {:passphrase (when (and (string? env-pw) (not (str/blank? env-pw))) env-pw)
-       :diagnostics []})))
+      :else
+      (let [env-pw (System/getenv "BITECHO_KEYSTORE_PASSPHRASE")]
+        {:passphrase (when (and (string? env-pw) (not (str/blank? env-pw))) env-pw)
+         :diagnostics []}))))
 
 (defn- write-atomic-0600-edn!
   [^File parent-dir ^File target-file edn-map]
@@ -417,35 +420,39 @@
                                       :detail (:error kem-res)})}
 
                  :else
-                 (cond-> {:ok? true
-                          :node-id node-id
-                          :key-provider provider
-                          :keystore-security-tier :encrypted-keystore-0600
-                          :raw-pubkey-hex (kp/public-key provider)
-                          :pubkey-hex spki-hex
-                          :privkey-hex pkcs8-hex
-                          :keypair kp-map
-                          :fingerprint fp
-                          :ice-creds ice-creds
-                          :cert-data cert-data
-                          :live-mldsa65-atom (atom (when (:present? mldsa-res)
-                                                     {:principal-id (:principal-id mldsa-res)
-                                                      :sig-alg (:sig-alg mldsa-res)
-                                                      :mldsa65-pk-hex (:pk-hex mldsa-res)
-                                                      :mldsa65-privkey-bytes (:private-key mldsa-res)}))
-                          :live-kem-keys-atom (atom (when (:present? kem-res)
-                                                      {:kem-keys (:kem-keys kem-res)
-                                                       :kem-member-keys (:member-keys kem-res)}))
-                          :diagnostics (vec diagnostics)}
-                   (:present? mldsa-res)
-                   (assoc :principal-id (:principal-id mldsa-res)
-                          :sig-alg (:sig-alg mldsa-res)
-                          :mldsa65-pk-hex (:pk-hex mldsa-res)
-                          :mldsa65-privkey-bytes (:private-key mldsa-res))
+                 (let [arch-kboxes (kp/load-archival-keyboxes opened)]
+                   (cond-> {:ok? true
+                            :node-id node-id
+                            :key-provider provider
+                            :keystore-security-tier :encrypted-keystore-0600
+                            :raw-pubkey-hex (kp/public-key provider)
+                            :pubkey-hex spki-hex
+                            :privkey-hex pkcs8-hex
+                            :keypair kp-map
+                            :fingerprint fp
+                            :ice-creds ice-creds
+                            :cert-data cert-data
+                            :live-mldsa65-atom (atom (when (:present? mldsa-res)
+                                                       {:principal-id (:principal-id mldsa-res)
+                                                        :sig-alg (:sig-alg mldsa-res)
+                                                        :mldsa65-pk-hex (:pk-hex mldsa-res)
+                                                        :mldsa65-privkey-bytes (:private-key mldsa-res)}))
+                            :live-kem-keys-atom (atom (when (:present? kem-res)
+                                                        {:kem-keys (:kem-keys kem-res)
+                                                         :kem-member-keys (:member-keys kem-res)}))
+                            :diagnostics (vec diagnostics)}
+                     (:present? mldsa-res)
+                     (assoc :principal-id (:principal-id mldsa-res)
+                            :sig-alg (:sig-alg mldsa-res)
+                            :mldsa65-pk-hex (:pk-hex mldsa-res)
+                            :mldsa65-privkey-bytes (:private-key mldsa-res))
 
-                   (:present? kem-res)
-                   (assoc :kem-keys (:kem-keys kem-res)
-                          :kem-member-keys (:member-keys kem-res))))))))
+                     (:present? kem-res)
+                     (assoc :kem-keys (:kem-keys kem-res)
+                            :kem-member-keys (:member-keys kem-res))
+
+                     (seq arch-kboxes)
+                     (assoc :archival-keyboxes arch-kboxes))))))))
 
        ;; Case 2: Legacy node-identity.edn exists -> migrate if passphrase supplied, else loud advisory
        (.exists legacy-file)
@@ -578,3 +585,58 @@
                                      {:effect :diagnose
                                       :reason :legacy-plaintext-keystore-in-use
                                       :hint "Provide --keystore-passphrase-file or BITECHO_KEYSTORE_PASSPHRASE to use encrypted keystore.enc.edn (0600)."}))))))))
+
+(defn- fsync-dir-best-effort!
+  [^File dir]
+  (when (and dir (.exists dir))
+    (try
+      (with-open [ch (FileChannel/open (.toPath dir)
+                                       (into-array StandardOpenOption [StandardOpenOption/READ]))]
+        (.force ch true))
+      (catch Exception _ nil))))
+
+(defn store-archival-keybox-to-keystore!
+  "BIP-050 Wave 2 (`W2.5`): Stores an authorized archival epoch master key inside
+   `<state-dir>/identity/keystore.enc.edn` (`0600` + `fsync` + parent dir `fsync`) STRICTLY
+   BEFORE invoking `on-receipt-saved!` for `state.fressian` (Keybox-First write invariant)."
+  [state-dir passphrase {:keys [subnet-id key-epoch epoch-master-key bundle-cid settled-epoch
+                                on-keystore-saved! on-receipt-saved! now-ms]}]
+  (let [identity-dir (io/file state-dir "identity")
+        enc-file (io/file identity-dir "keystore.enc.edn")
+        plan (tarchive/plan-keybox-first-write {:subnet-id subnet-id
+                                                :key-epoch key-epoch
+                                                :charges 1})]
+    (cond
+      (not (.exists enc-file))
+      {:ok? false :error :encrypted-keystore-required}
+
+      (str/blank? (str passphrase))
+      {:ok? false :error :keystore-passphrase-required}
+
+      :else
+      (let [cur-ks (edn/read-string (slurp enc-file))
+            store-res (kp/store-archival-keybox
+                       cur-ks passphrase
+                       {:subnet-id subnet-id
+                        :key-epoch key-epoch
+                        :epoch-master-key epoch-master-key
+                        :bundle-cid bundle-cid
+                        :now-ms now-ms})]
+        (if-not (:ok? store-res)
+          store-res
+          (do
+            (write-atomic-0600-edn! identity-dir enc-file (:keystore store-res))
+            (fsync-dir-best-effort! identity-dir)
+            (when (fn? on-keystore-saved!) (on-keystore-saved!))
+            (let [receipt {:bundle-cid (when (string? bundle-cid)
+                                         (str/lower-case (str/trim bundle-cid)))
+                           :settled-epoch (long (or settled-epoch 0))
+                           :key-epoch (:key-epoch store-res)
+                           :subnet-id (:subnet-id store-res)}]
+              (when (fn? on-receipt-saved!) (on-receipt-saved! receipt))
+              {:ok? true
+               :write-order (:write-order plan)
+               :subnet-id (:subnet-id store-res)
+               :key-epoch (:key-epoch store-res)
+               :archival-keyboxes (:archival-keyboxes store-res)
+               :receipt receipt})))))))

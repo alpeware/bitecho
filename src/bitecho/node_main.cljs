@@ -31,6 +31,7 @@
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.shell.node :as node-shell]
             [bitecho.snapshot.core :as snap]
@@ -2973,7 +2974,8 @@
                  kem-res (kp/open-keystore-kem-keys opened)
                  _ (when-not (:ok? kem-res)
                      (throw (ex-info (str "Keystore KEM unlock failed: " (name (or (:error kem-res) :invalid-kem-seeds)))
-                                     {:error :keystore-unlock-failed :detail (:error kem-res)})))]
+                                     {:error :keystore-unlock-failed :detail (:error kem-res)})))
+                 arch-kboxes (kp/load-archival-keyboxes opened)]
              (cond-> {:node-id :light-node
                       :key-provider provider
                       :keystore-security-tier :encrypted-keystore-0600
@@ -3004,7 +3006,10 @@
 
                (:present? kem-res)
                (assoc :kem-keys (:kem-keys kem-res)
-                      :kem-member-keys (:member-keys kem-res))))))
+                      :kem-member-keys (:member-keys kem-res))
+
+               (seq arch-kboxes)
+               (assoc :archival-keyboxes arch-kboxes)))))
 
        ;; Case 2: Legacy node-identity.edn exists -> migrate if passphrase supplied, else loud advisory
        (.existsSync node-fs identity-file)
@@ -6847,6 +6852,57 @@
          :state st'
          :effects (:effects chk)}))))
 
+(defn store-node-archival-keybox!
+  "BIP-050 Wave 2 (`W2.5`): Stores an archival epoch master key into `<state-dir>/identity/keystore.enc.edn`
+   (`0600` + `fsync` + parent dir `fsync`) STRICTLY BEFORE invoking `on-receipt-saved!` for `state.fressian`."
+  [state-dir passphrase {:keys [subnet-id key-epoch epoch-master-key bundle-cid settled-epoch
+                                on-keystore-saved! on-receipt-saved! now-ms]}]
+  (let [identity-dir (.join ^js node-path (str state-dir) "identity")
+        enc-file (.join ^js node-path identity-dir "keystore.enc.edn")
+        plan (tarchive/plan-keybox-first-write {:subnet-id subnet-id :key-epoch key-epoch :charges 1})]
+    (cond
+      (not (.existsSync ^js node-fs enc-file))
+      {:ok? false :error :encrypted-keystore-required}
+
+      (str/blank? (str passphrase))
+      {:ok? false :error :keystore-passphrase-required}
+
+      :else
+      (let [cur-ks (edn/read-string (.readFileSync ^js node-fs enc-file "utf8"))
+            store-res (kp/store-archival-keybox
+                       cur-ks passphrase
+                       {:subnet-id subnet-id
+                        :key-epoch key-epoch
+                        :epoch-master-key epoch-master-key
+                        :bundle-cid bundle-cid
+                        :now-ms now-ms})]
+        (if-not (:ok? store-res)
+          store-res
+          (do
+            (node-shell/atomic-write-file! (str enc-file) (pr-str (:keystore store-res)) 0600)
+            (try
+              (let [dfd (.openSync ^js node-fs identity-dir "r")]
+                (try (.fsyncSync ^js node-fs dfd) (finally (.closeSync ^js node-fs dfd))))
+              (catch :default _ nil))
+            (when (fn? on-keystore-saved!) (on-keystore-saved!))
+            (let [receipt {:bundle-cid (when (string? bundle-cid)
+                                         (str/lower-case (str/trim bundle-cid)))
+                           :settled-epoch (long (or settled-epoch 0))
+                           :key-epoch (:key-epoch store-res)
+                           :subnet-id (:subnet-id store-res)}]
+              (when (fn? on-receipt-saved!) (on-receipt-saved! receipt))
+              {:ok? true
+               :write-order (:write-order plan)
+               :subnet-id (:subnet-id store-res)
+               :key-epoch (:key-epoch store-res)
+               :archival-keyboxes (:archival-keyboxes store-res)
+               :receipt receipt})))))))
+
+(defn reconcile-archival-startup!
+  "BIP-050 Wave 2 (`W2.5`): Non-blocking archival startup recovery for Node.js light node."
+  [state identity opts]
+  (tarchive/reconcile-archival-startup state (:archival-keyboxes identity) (or opts {})))
+
 (defn run-serve!
   "Runs the Node.js light node in continuous JSONL `serve` mode reading STDIN (and optional `--cmd-file`)
    and writing STDOUT (and optional `--events-out`). Enforces OS-atomic `serve.lock` (Row 10),
@@ -6946,8 +7002,11 @@
                                               events-out)
                              (release-serve-lock! state-dir my-lock-pid my-lock-token)
                              (.exit js/process 1)))
-                       initial-state (:state floor-rec)
-                       _ (when (:needs-save? hyd) (try (save-light-state! state-file initial-state) (catch :default _ nil)))
+                       arch-rec (reconcile-archival-startup! (:state floor-rec) identity {})
+                       initial-state (:state arch-rec)
+                       _ (when (or (:needs-save? hyd)
+                                   (not= (:state floor-rec) initial-state))
+                           (try (save-light-state! state-file initial-state) (catch :default _ nil)))
                        mdns-host (mdns/generate-mdns-hostname)
                        lan-ip (detect-lan-ipv4)
                        ingress-port (int (or (:ingress-tcp-port opts) 0))

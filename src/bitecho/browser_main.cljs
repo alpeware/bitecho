@@ -336,7 +336,9 @@
                            same-pub? (= curr-pub saved-pub)
                            explicit-sub (:explicit-subnet-id curr)
                            reset-net? (boolean (:reset-network-state? curr))
-                           base-light (assoc (:light-state clean-loaded) :pubkey saved-pub)
+                           base-light (assoc (:light-state clean-loaded)
+                                             :pubkey saved-pub
+                                             :ephemeral-node? true)
                            rec (light-core/reconcile-startup-subnet-id
                                 base-light explicit-sub nil {:reset-network-state? reset-net?})
                            final-light (:state rec)
@@ -780,6 +782,7 @@
                                                 :app-release-cid (:app-release-cid tr-boot)}
                                  :petnames default-petnames
                                  :petname-meta {}
+                                 :ephemeral-node? true
                                  :max-epoch-skew 15)
                     relay-url (assoc :relay-url relay-url)
                     (coll? trusted-auths) (assoc :trusted-authority-pubkeys (vec trusted-auths)))

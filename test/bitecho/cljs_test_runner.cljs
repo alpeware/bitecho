@@ -28,6 +28,7 @@
             [bitecho.bip050-wave1b-witness-election-test]
             [bitecho.bip050-wave2a-trust-root-and-updater-test]
             [bitecho.bip050-wave2b-mode-b-and-lkg-test]
+            [bitecho.bip050-wave2c-witness-archive-browser-canary-test]
             [bitecho.bip051-wave1-bridge-fx-htlc-test]
             [bitecho.bip051-wave2-kernel-and-swap-test]
             [bitecho.bip052-wave1-vcs-patch-and-gate-test]
@@ -318,6 +319,7 @@
                'bitecho.bip052-wave2-checkout-and-hardening-test
                'bitecho.bip050-wave2a-trust-root-and-updater-test
                'bitecho.bip050-wave2b-mode-b-and-lkg-test
+               'bitecho.bip050-wave2c-witness-archive-browser-canary-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

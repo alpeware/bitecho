@@ -1057,7 +1057,12 @@
     ;; lumen-0173: Browser Storage-RPC Spend-DAC voucher persistence (public signed metadata only)
     "spend-dacs" "faucet-spend-dacs" "vault-spend-dacs"
     "allowed-ops" "expiry-epoch" "cap" "holder" "issuer" "revoked?"
-    "storage-voucher-auto-provision-skipped"})
+    "storage-voucher-auto-provision-skipped"
+    ;; BIP-050 Wave 2 (W2.5/W2.6, Vector 1284 L1): Non-secret Mode B floors, archival receipts & witness buckets
+    "mode-b-floors" "known-head-floors" "pointer-floor" "floor-epoch"
+    "release-generation" "recovered-from-gen"
+    "archival-entitlement-receipts" "pending-archival-keybox-refetches"
+    "bundle-cid" "seen-witness-buckets" "witness-epoch" "merkle-root"})
 
 (def ^:private allowed-persistence-keys-compact
   (into #{} (map #(str/replace % #"[-?]" "") allowed-persistence-keys)))

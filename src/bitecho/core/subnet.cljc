@@ -13,6 +13,7 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
+            [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.core.wave-c :as wave-c]
@@ -931,24 +932,66 @@
                         target-cid (:pointer/target ptr)
                         path (str (:pointer/path ptr))
                         is-anchor-path? (str/starts-with? path "anchor/")
+                        is-witness-path? (str/starts-with? path "witness/")
                         requires-target-blob? (and (some? target-cid)
                                                    (or is-anchor-path?
+                                                       is-witness-path?
                                                        (= :anchor ptype)
                                                        (contains? #{:cert :acme-key-auth :dac} ptype)))
                         pre-blob-read (when requires-target-blob?
                                         (data/get-blob (get-in inst1 [:data :blobs])
                                                        target-cid
-                                                       {:subnet sid :now-ms now-ms}))]
-                    (if (and requires-target-blob? (not (:hit? pre-blob-read)))
-                      (let [diag (if is-anchor-path?
+                                                       {:subnet sid :now-ms now-ms}))
+                        norm-wsub (when is-witness-path?
+                                    (witness/normalize-witness-subnet-id (:pointer/subnet ptr)))
+                        witness-v (when (and is-witness-path? (or (not requires-target-blob?) (:hit? pre-blob-read)))
+                                    (witness/admit-witness-pointer
+                                     ptr
+                                     {:blob (:blob pre-blob-read)
+                                      :prev-desc (get-in inst1 [:witness-state norm-wsub :latest-committee])
+                                      :committee-desc (or (:committee-desc event)
+                                                          (get-in inst1 [:witness-state norm-wsub :latest-committee]))
+                                      :seen-witness-buckets (or (get-in inst1 [:witness-state norm-wsub :seen-buckets]) {})
+                                      :validator-committee (or (:validator-committee inst1)
+                                                               (get-in policy [:subnet/gate :gate/trust-anchors]))
+                                      :governance-signers (:governance-signers inst1)
+                                      :eligible-pool (or (:eligible-pool event)
+                                                         (get-in inst1 [:witness-state norm-wsub :eligible-pool]))
+                                      :final-qc (:final-qc event)
+                                      :genesis-cid (or (:network-genesis-cid inst1) (:subnet/genesis-policy-cid policy))
+                                      :network-uri (or (:network-uri inst1) "devnet.bitecho.org")
+                                      :policy (or (:witness-election-params inst1) (:policy event))
+                                      :require-pqc-identity? (:require-pqc-identity? inst1)}))]
+                    (cond
+                      (and requires-target-blob? (not (:hit? pre-blob-read)))
+                      (let [diag (cond
+                                   is-anchor-path?
                                    {:effect :diagnose :reason :missing-anchor-blob :subnet sid :target target-cid}
+                                   is-witness-path?
+                                   {:effect :diagnose :reason :forbidden-witness-descriptor-publish :subnet sid :target target-cid}
+                                   :else
                                    {:effect :diagnose :reason :missing-target-blob :subnet sid :target target-cid})]
                         {:state (cond-> (assoc-in inst1 [:data :blobs] (:store pre-blob-read))
-                                  is-anchor-path? (update-in [:diagnostics :anchor-rejected] (fnil inc 0)))
+                                  is-anchor-path? (update-in [:diagnostics :anchor-rejected] (fnil inc 0))
+                                  is-witness-path? (update-in [:diagnostics :forbidden-witness-descriptor-publish] (fnil inc 0)))
                          :applied? false
-                         :error :missing-target-blob
+                         :error (if is-witness-path? :forbidden-witness-descriptor-publish :missing-target-blob)
                          :effects (conj (vec (:effects pre-blob-read)) diag)})
-                      (let [ctx (pointer-verify-ctx inst1 admitted-member now-ms event)
+
+                      (and is-witness-path? (not (:ok? witness-v)))
+                      (let [werr (or (:error witness-v) :forbidden-witness-descriptor-publish)]
+                        {:state (update-in inst1 [:diagnostics werr] (fnil inc 0))
+                         :applied? false
+                         :error werr
+                         :effects (vec (:effects witness-v))})
+
+                      :else
+                      (let [ctx0 (pointer-verify-ctx inst1 admitted-member now-ms event)
+                            ctx (if is-witness-path?
+                                  (assoc ctx0 :path-acl [{:pattern path
+                                                          :principal {:type :pubkey
+                                                                      :pubkey (:pointer/authority ptr)}}])
+                                  ctx0)
                             anchor-v (when is-anchor-path?
                                        (let [prev-ptr (get-in inst1 [:data :pointers [sid path]])
                                              prev-target (:pointer/target prev-ptr)
@@ -975,7 +1018,12 @@
                                     is-policy-path? (= "subnet/policy" (:pointer/path valid-ptr))
                                     inst2 (cond-> (assoc inst1 :data (:state res))
                                             (:pointer/target valid-ptr)
-                                            (update :self-owner-blobs dissoc (:pointer/target valid-ptr)))]
+                                            (update :self-owner-blobs dissoc (:pointer/target valid-ptr))
+                                            (and is-witness-path? (= :committee (:kind witness-v)))
+                                            (-> (assoc-in [:witness-state norm-wsub :latest-committee] (:descriptor witness-v))
+                                                (assoc-in [:witness-state norm-wsub :committees (:epoch witness-v)] (:descriptor witness-v)))
+                                            (and is-witness-path? (= :batch (:kind witness-v)))
+                                            (assoc-in [:witness-state norm-wsub :seen-buckets] (:seen-witness-buckets witness-v)))]
                                 (if-not is-policy-path?
                                   (let [ptr-rep (get-in policy [:subnet/replication :replication/pointers])
                                         rep-eff {:effect :replicate-pointer

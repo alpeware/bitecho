@@ -441,7 +441,8 @@
     "--max-config-seq-floor-jump" "--cold-root-recovery-cid"
     "--max-cache-bytes" "--min-free-disk-bytes" "--min-free-disk-pct"
     "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
-    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"})
+    "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
+    "--head-cid" "--reader-pubkey" "--max-snapshots"})
 
 (def cli-verb->schema-op
   "Canonical mapping from CLI verbs to `verb-registry` ops (all values must exist in `verb-registry`)."

@@ -611,6 +611,21 @@
       ri
       (hydrate-read-index state))))
 
+(defn db->mode-b-datoms
+  "Materializes live EAVT datoms from `db` into Mode B scan records `{:source-cid ... a v}`."
+  ([db] (db->mode-b-datoms db nil))
+  ([db max-datoms]
+   (if-not (and (map? db) (some? (:eavt db)))
+     []
+     (let [entries (btree/range-slice (:eavt db)
+                                      [nil nil nil nil]
+                                      [cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                                      idx/compare-eavt)
+           bounded (if (and (integer? max-datoms) (pos? (long max-datoms)))
+                     (take (long max-datoms) entries)
+                     entries)]
+       (mapv (fn [[e a v _]] {:source-cid (str e) a v}) bounded)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Indexed Read Queries
 ;; ---------------------------------------------------------------------------

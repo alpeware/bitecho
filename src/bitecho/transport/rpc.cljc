@@ -1624,8 +1624,11 @@
              status (cond
                       (:ok? rpc-res) 200
                       (contains? #{:voucher-required :storage-voucher-insufficient :datalog-fuel-exceeded} (:error rpc-res)) 402
-                      (contains? #{:rpc-unverified-sender :validator-forbidden-capability :unauthorized-pointer-sender} (:error rpc-res)) 403
-                      (contains? #{:rate-limited :datalog-session-cap-exceeded :datalog-principal-session-limit :datalog-anon-budget-exhausted :datalog-principal-cooldown} (:error rpc-res)) 429
+                      (contains? #{:rpc-unverified-sender :validator-forbidden-capability :unauthorized-pointer-sender
+                                   :forbidden-witness-descriptor-publish :unauthorized-chain-state-cosign} (:error rpc-res)) 403
+                      (contains? #{:rate-limited :datalog-session-cap-exceeded :datalog-principal-session-limit
+                                   :datalog-anon-budget-exhausted :datalog-principal-cooldown
+                                   :witness-cadence-exceeded} (:error rpc-res)) 429
                       (= :not-found (:error rpc-res)) 404
                       :else 400)]
          {:handled? true

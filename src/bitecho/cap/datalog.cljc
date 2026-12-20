@@ -1060,21 +1060,36 @@
             (derive-principal-key {:verified-sender verified-sender
                                    :trusted-socket-addr trusted-socket-addr
                                    :hmac-salt hmac-salt})
+            missing-ip? (and (= :anon principal-kind)
+                             (not (schema/non-blank-string? trusted-socket-addr)))
             [def1 def-dec def-effs]
-            (defense/evaluate-request
-             eff-def
-             {:source-id (if (= :authenticated principal-kind)
-                           verified-sender
-                           (if (schema/non-blank-string? trusted-socket-addr)
-                             (str/trim (str trusted-socket-addr))
-                             "unknown"))
-              :traffic-class (if (= :authenticated principal-kind)
-                               :authenticated-peer
-                               :unauthenticated-ingress)
-              :authenticated? (= :authenticated principal-kind)
-              :route "/rpc/datalog-query"
-              :now-ms cur-now})]
+            (if missing-ip?
+              [(update-in eff-def [:diagnostics :missing-trusted-socket-addr] (fnil inc 0)) nil nil]
+              (defense/evaluate-request
+               eff-def
+               {:source-id (if (= :authenticated principal-kind)
+                             verified-sender
+                             (str/trim (str trusted-socket-addr)))
+                :traffic-class (if (= :authenticated principal-kind)
+                                 :authenticated-peer
+                                 :unauthenticated-ingress)
+                :authenticated? (= :authenticated principal-kind)
+                :route "/rpc/datalog-query"
+                :now-ms cur-now}))]
         (cond
+          missing-ip?
+          {:ok? false
+           :status 400
+           :error :missing-trusted-socket-addr
+           :conn-state eff-conn
+           :defense-state def1
+           :effects [{:fx/type :fx/diagnose
+                      :code :missing-trusted-socket-addr
+                      :phase :mode-b-admission
+                      :generation (long (:generation eff-conn 1))
+                      :last-error :missing-trusted-socket-addr}]
+           :charged-ech 0}
+
           (contains? #{:ban :drop :throttle} (:action def-dec))
           {:ok? false
            :status 429
@@ -1201,3 +1216,21 @@
                          :conn-state c-set
                          :defense-state def1
                          :effects (into def-effs fx-set)}))))))))))))
+
+(defn stamp-shell-trust-context
+  "Pure Axiom 2673 L1 helper: merges `base-ctx` and unconditionally overwrites all
+   security-sensitive trust inputs (`:devnet?`, `:policy`, `:chain-snapshot`, `:archival-keyboxes`,
+   `:subnet-policy`, `:trusted-root-anchors`, `:validator-anchors`, `:max-entitlement-epoch-span`,
+   `:chain-state-qc`) from authoritative `shell-derived` values."
+  [base-ctx shell-derived]
+  (let [trust-keys [:devnet? :policy :chain-snapshot :archival-keyboxes
+                    :subnet-policy :trusted-root-anchors :validator-anchors
+                    :max-entitlement-epoch-span :chain-state-qc]
+        base (if (map? base-ctx) base-ctx {})
+        sh (if (map? shell-derived) shell-derived {})]
+    (reduce (fn [acc k]
+              (if (contains? sh k)
+                (assoc acc k (get sh k))
+                acc))
+            base
+            trust-keys)))

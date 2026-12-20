@@ -1829,7 +1829,8 @@
                     (let [now-ms (System/currentTimeMillis)
                           _ (when (core-infra/pointer-requires-target-blob-hydration? ptr)
                               (infra/resolve-cid-blob! subnet-runtime (:pointer/target ptr) now-ms)
-                              (when (str/starts-with? (str (:pointer/path ptr)) "anchor/")
+                              (when (or (str/starts-with? (str (:pointer/path ptr)) "anchor/")
+                                        (str/starts-with? (str (:pointer/path ptr)) "witness/"))
                                 (let [inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
                                       sid (or (:subnet-id inst) (:pointer/subnet ptr))
                                       prev-ptr (or (get-in inst [:data :pointers [(str sid) (:pointer/path ptr)]])
@@ -1936,17 +1937,29 @@
               now-ms (long (or (:now-ms auth-ctx) (System/currentTimeMillis)))
               vchk (check-voucher :datalog-query auth-ctx)
               paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
-              trusted-ip (or (:trusted-socket-addr auth-ctx) (:trusted-socket-addr config) "127.0.0.1")]
+              trusted-ip (or (:trusted-socket-addr auth-ctx) (:trusted-socket-addr config))
+              hmac-salt (or (:hmac-salt config)
+                            (:datalog-hmac-salt @relay-atom)
+                            (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
+                              (swap! relay-atom update :datalog-hmac-salt #(or % fresh))
+                              (:datalog-hmac-salt @relay-atom)))]
           (if-not (:ok? parsed)
             {:ok? false :error (:error parsed)}
             (let [q (:q parsed)
                   map-q? (map? q)
-                  ri (when-not map-q? (read-index/ensure-read-index (or subnet-st {})))
-                  datoms (vec (or (:mode-b-datoms config)
-                                  (:mode-b-datoms subnet-st)
-                                  (get-in subnet-st [:data :mode-b-datoms])
-                                  (when-not map-q? (get-in ri [:db :datoms]))
-                                  []))
+                  ri-src (when-not map-q?
+                           (let [base (or subnet-st {})]
+                             (if (and (empty? (:pointers base))
+                                      (map? (get-in base [:data :pointers])))
+                               (assoc base :pointers (get-in base [:data :pointers]))
+                               base)))
+                  ri (when-not map-q? (read-index/ensure-read-index ri-src))
+                  datoms (if map-q?
+                           (vec (or (:mode-b-datoms config)
+                                    (:mode-b-datoms subnet-st)
+                                    (get-in subnet-st [:data :mode-b-datoms])
+                                    []))
+                           (read-index/db->mode-b-datoms (:db ri) (when-not paid? 512)))
                   scan-q (if map-q? q {:where []})
                   proofs-by-cid (or (:mode-b-proofs-by-cid config)
                                     (:mode-b-proofs-by-cid subnet-st)
@@ -1955,10 +1968,11 @@
                   qc (or (:chain-state-qc config)
                          (:chain-state-qc subnet-st)
                          (get-in subnet-st [:data :chain-state-qc]))
-                  basis (or (:mode-b-basis config)
-                            (:mode-b-basis subnet-st)
-                            {:subnet-id (or (when map-q? (:subnet-id q)) (:subnet-id p) (:subnet-id subnet-st))
-                             :epoch cur-ep})
+                  srv-sub (or (:subnet-id config) (:subnet-id subnet-st) "global")
+                  basis (assoc (or (:mode-b-basis config)
+                                   (:mode-b-basis subnet-st)
+                                   {:epoch cur-ep})
+                               :subnet-id srv-sub)
                   run-res (locking dl-atom
                             (let [cur-conn (or (:datalog-conn @dl-atom) (cap-dl/init-datalog-conn))
                                   cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
@@ -1975,7 +1989,7 @@
                                         :paid? paid?
                                         :voucher-balance (when paid? (long (or (:balance vchk) 0)))
                                         :now-ms now-ms
-                                        :hmac-salt (:hmac-salt config)
+                                        :hmac-salt hmac-salt
                                         :limits (:datalog-limits config)})]
                               (swap! dl-atom assoc :datalog-conn (:conn-state res))
                               (swap! def-atom assoc :defense-state (:defense-state res))
@@ -1995,16 +2009,34 @@
                                :voucher-verified? (:ok? vchk)}
                           cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
                       (commit-voucher-charge! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))
-                  (if map-q?
-                    {:ok? true :data (:data run-res)}
-                    (let [qres (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? true})]
-                      (if (:ok? qres)
-                        {:ok? true :data {:results (vec (:results qres))
-                                          :count (count (:results qres))
-                                          :basis (:basis qres)
-                                          :fuel-used (:fuel-used run-res)
-                                          :scanned (:scanned run-res)}}
-                        {:ok? false :error (or (:error qres) :datalog-query-failed)})))))))))
+                  (let [max-res (long (max 1 (or (:max-datalog-results config) (if paid? 4096 256))))]
+                    (if map-q?
+                      (let [d0 (:data run-res)
+                            rows (vec (or (:results d0) (:tuples d0) []))
+                            trunc? (> (count rows) max-res)
+                            capped (if trunc? (subvec rows 0 max-res) rows)
+                            d1 (cond-> (-> d0
+                                           (assoc-in [:basis :subnet-id] srv-sub)
+                                           (assoc :count (count capped)
+                                                  :total-count (count rows)
+                                                  :truncated? trunc?))
+                                 (contains? d0 :results) (assoc :results capped)
+                                 (contains? d0 :tuples) (assoc :tuples capped))]
+                        {:ok? true :data d1})
+                      (let [qres (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})]
+                        (if (:ok? qres)
+                          (let [all-rows (vec (:results qres))
+                                trunc? (> (count all-rows) max-res)
+                                rows (if trunc? (subvec all-rows 0 max-res) all-rows)
+                                out-basis (assoc (or (:basis qres) {}) :subnet-id srv-sub)]
+                            {:ok? true :data {:results rows
+                                              :count (count rows)
+                                              :total-count (count all-rows)
+                                              :truncated? trunc?
+                                              :basis out-basis
+                                              :fuel-used (:fuel-used run-res)
+                                              :scanned (:scanned run-res)}})
+                          {:ok? false :error (or (:error qres) :datalog-query-failed)}))))))))))
 
       :capability-invoke
       (fn [_]
@@ -2466,92 +2498,126 @@
                        (first (get (:request/headers req) :header/x-bitecho-pubkey)))
             nonce (or (get body-json "nonce")
                       (get query-params "nonce"))
+            op (or (get body-json "op")
+                   (get query-params "op"))
+            signer (or (get body-json "signer")
+                       (get query-params "signer")
+                       (first (get (:request/headers req) :header/x-bitecho-signer)))
+            sig (or (get body-json "sig")
+                    (get body-json "signature")
+                    (get query-params "sig")
+                    (first (get (:request/headers req) :header/x-bitecho-signature)))
+            ep-raw (or (get body-json "epoch") (get query-params "epoch"))
+            ep-num (when (some? ep-raw)
+                     (try (Long/parseLong (str/trim (str ep-raw))) (catch Exception _ 0)))
             local-only? (contains? #{"true" "1"}
                                    (str/lower-case (str (or (get body-json "local_only")
                                                             (get body-json "local-only")
                                                             (get query-params "local_only")
                                                             (get query-params "local-only")
                                                             ""))))
-            valid-pk? (or (nil? pubkey)
-                          (valid-pubkey-or-principal? pubkey))]
-        (if-not valid-pk?
+            socket-ip (:request/socket-remote-ip req)
+            def-atom (or (:defense-atom config) (:defense-atom subnet-runtime))
+            cur-def (or (when def-atom (:defense-state @def-atom)) (defense/init-defense-state))
+            inst (when (:subnet-atom subnet-runtime) @(:subnet-atom subnet-runtime))
+            auth-ev (relay/evaluate-chain-state-request
+                     {:op op :signer signer :sig sig :pubkey pubkey :nonce nonce :epoch ep-num}
+                     cur-def
+                     {:trusted-socket-addr socket-ip
+                      :trusted-cosign-pubkeys (:trusted-cosign-pubkeys config)
+                      :validator-committee (or (:validator-committee config)
+                                               (get-in inst [:streamlet :validators]))
+                      :allowed-peer-pubkeys (:allowed-peer-pubkeys config)
+                      :require-chain-state-auth? (:require-chain-state-auth? config)
+                      :now-ms (System/currentTimeMillis)})
+            _ (when (and def-atom (:defense-state auth-ev))
+                (swap! def-atom assoc :defense-state (:defense-state auth-ev)))]
+        (if-not (:ok? auth-ev)
           (send-response exchange
-                         {:response/status 400
+                         {:response/status (int (or (:status auth-ev) 403))
                           :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                          :response/body (json/write-str {"ok" false "error" "invalid-pubkey"})})
-          (let [chain-cache (or (:relay-chain-state-cache config)
-                                (when subnet-runtime (:chain-state-cache @(:subnet-atom subnet-runtime))))
-                now-ms (System/currentTimeMillis)
-                cached (when (and chain-cache pubkey)
-                         (get @chain-cache pubkey))
-                snapshots (cond
-                            (and local-only? (:validator-state-fn config))
-                            (try
-                              (let [r ((:validator-state-fn config) pubkey nonce)]
-                                (if (sequential? r) (vec r) (if (map? r) [r] [])))
-                              (catch Exception _ []))
+                          :response/body (json/write-str {"ok" false
+                                                          "error" (name (or (:error auth-ev) :unauthorized-chain-state-cosign))})})
+          (let [valid-pk? (or (nil? pubkey)
+                              (valid-pubkey-or-principal? pubkey))]
+            (if-not valid-pk?
+              (send-response exchange
+                             {:response/status 400
+                              :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                              :response/body (json/write-str {"ok" false "error" "invalid-pubkey"})})
+              (let [chain-cache (or (:relay-chain-state-cache config)
+                                    (when subnet-runtime (:chain-state-cache @(:subnet-atom subnet-runtime))))
+                    now-ms (System/currentTimeMillis)
+                    cached (when (and chain-cache pubkey)
+                             (get @chain-cache pubkey))
+                    snapshots (cond
+                                (and local-only? (:validator-state-fn config))
+                                (try
+                                  (let [r ((:validator-state-fn config) pubkey nonce)]
+                                    (if (sequential? r) (vec r) (if (map? r) [r] [])))
+                                  (catch Exception _ []))
 
-                            (and local-only? subnet-runtime (:validator-node subnet-runtime))
-                            (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                              (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
-                                (infra/fetch-validator-chain-state-snapshots!
-                                 subnet-runtime
-                                 nil
-                                 effective-pk
-                                 (or nonce (str now-ms))
-                                 {:local-only? true})
-                                []))
+                                (and local-only? subnet-runtime (:validator-node subnet-runtime))
+                                (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
+                                  (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
+                                    (infra/fetch-validator-chain-state-snapshots!
+                                     subnet-runtime
+                                     nil
+                                     effective-pk
+                                     (or nonce (str now-ms))
+                                     {:local-only? true})
+                                    []))
 
-                            (:chain-state-fetcher config)
-                            (try ((:chain-state-fetcher config) pubkey nonce) (catch Exception _ []))
+                                (:chain-state-fetcher config)
+                                (try ((:chain-state-fetcher config) pubkey nonce) (catch Exception _ []))
 
-                            (and (nil? nonce) cached (< (- now-ms (long (or (:cached-at-ms cached) 0))) 25000))
-                            (:snapshots cached)
+                                (and (nil? nonce) cached (< (- now-ms (long (or (:cached-at-ms cached) 0))) 25000))
+                                (:snapshots cached)
 
-                            (and subnet-runtime (or (:validator-node subnet-runtime)
-                                                    (:validator-bootstrap config)
-                                                    (:validator-bootstrap subnet-runtime)))
-                            (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
-                              (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
-                                (let [v-snaps (try
-                                                (infra/fetch-validator-chain-state-snapshots!
-                                                 subnet-runtime
-                                                 (or (:validator-bootstrap config) (:validator-bootstrap subnet-runtime))
-                                                 effective-pk
-                                                 (or nonce (str (System/currentTimeMillis))))
-                                                (catch Exception _ []))
-                                      merged-snaps (if (and (< (count v-snaps) 4)
-                                                            cached
-                                                            (< (- now-ms (long (or (:cached-at-ms cached) 0))) 60000))
-                                                     (let [fresh-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) v-snaps))
-                                                           cached-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) (:snapshots cached)))]
-                                                       (vec (vals (merge cached-by-val fresh-by-val))))
-                                                     v-snaps)]
-                                  (when (and chain-cache (seq v-snaps))
-                                    (swap! chain-cache (fn [c]
-                                                         (let [trimmed (if (>= (count c) 1024) (into {} (take-last 512 c)) c)]
-                                                           (assoc trimmed effective-pk {:snapshots merged-snaps :cached-at-ms now-ms})))))
-                                  (or (not-empty merged-snaps) []))
-                                []))
+                                (and subnet-runtime (or (:validator-node subnet-runtime)
+                                                        (:validator-bootstrap config)
+                                                        (:validator-bootstrap subnet-runtime)))
+                                (let [effective-pk (or (relay/normalize-chain-state-pubkey pubkey) (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))]
+                                  (if (and effective-pk (valid-pubkey-or-principal? (str effective-pk)))
+                                    (let [v-snaps (try
+                                                    (infra/fetch-validator-chain-state-snapshots!
+                                                     subnet-runtime
+                                                     (or (:validator-bootstrap config) (:validator-bootstrap subnet-runtime))
+                                                     effective-pk
+                                                     (or nonce (str (System/currentTimeMillis))))
+                                                    (catch Exception _ []))
+                                          merged-snaps (if (and (< (count v-snaps) 4)
+                                                                cached
+                                                                (< (- now-ms (long (or (:cached-at-ms cached) 0))) 60000))
+                                                         (let [fresh-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) v-snaps))
+                                                               cached-by-val (into {} (map (fn [s] [(:validator-pubkey s) s]) (:snapshots cached)))]
+                                                           (vec (vals (merge cached-by-val fresh-by-val))))
+                                                         v-snaps)]
+                                      (when (and chain-cache (seq v-snaps))
+                                        (swap! chain-cache (fn [c]
+                                                             (let [trimmed (if (>= (count c) 1024) (into {} (take-last 512 c)) c)]
+                                                               (assoc trimmed effective-pk {:snapshots merged-snaps :cached-at-ms now-ms})))))
+                                      (or (not-empty merged-snaps) []))
+                                    []))
 
-                            (and subnet-runtime (seq (:chain-state-snapshots @(:subnet-atom subnet-runtime))))
-                            (vec (:chain-state-snapshots @(:subnet-atom subnet-runtime)))
+                                (and subnet-runtime (seq (:chain-state-snapshots @(:subnet-atom subnet-runtime))))
+                                (vec (:chain-state-snapshots @(:subnet-atom subnet-runtime)))
 
-                            :else [])
-                burn-fl (long (or (get-in config [:burn-floor]) (get-in config [:min-signaling-burn]) 100))
-                st (when subnet-runtime (try (infra/runtime-status subnet-runtime) (catch Exception _ nil)))
-                resp (cond-> {"ok" true
-                              "pubkey" (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))
-                              "snapshots" snapshots
-                              "min_signaling_burn" burn-fl
-                              "bootstrap" (or (:bootstrap config) (:domain config) "bitecho.org")}
-                       subnet-runtime (assoc "epoch" (or (infra/current-runtime-epoch subnet-runtime) 1)
-                                             "tip_seq" (or (:last-applied-seq st) 0)
-                                             "root" (or (:state-root st) "")))]
-            (send-response exchange
-                           {:response/status 200
-                            :response/headers {"Content-Type" "application/json; charset=utf-8"}
-                            :response/body (json/write-str resp)})))))))
+                                :else [])
+                    burn-fl (long (or (get-in config [:burn-floor]) (get-in config [:min-signaling-burn]) 100))
+                    st (when subnet-runtime (try (infra/runtime-status subnet-runtime) (catch Exception _ nil)))
+                    resp (cond-> {"ok" true
+                                  "pubkey" (or pubkey (:default-sender subnet-runtime) (get-in subnet-runtime [:peer-identity :pubkey-hex]))
+                                  "snapshots" snapshots
+                                  "min_signaling_burn" burn-fl
+                                  "bootstrap" (or (:bootstrap config) (:domain config) "bitecho.org")}
+                           subnet-runtime (assoc "epoch" (or (infra/current-runtime-epoch subnet-runtime) 1)
+                                                 "tip_seq" (or (:last-applied-seq st) 0)
+                                                 "root" (or (:state-root st) "")))]
+                (send-response exchange
+                               {:response/status 200
+                                :response/headers {"Content-Type" "application/json; charset=utf-8"}
+                                :response/body (json/write-str resp)})))))))))
 
 (defn handle-relay-endpoint
   "Dispatches HTTP /relay/v1/* endpoints:
@@ -2586,7 +2652,11 @@
          (handle-relay-ack exchange req relay-atom config)
 
          (and (or (= method :GET) (= method :POST)) (= clean-path "/relay/v1/chain-state"))
-         (handle-relay-chain-state exchange req config subnet-runtime)
+         (handle-relay-chain-state
+          exchange req
+          (cond-> (or config {})
+            (nil? (:defense-atom config)) (assoc :defense-atom (or (:defense-atom subnet-runtime) relay-atom)))
+          subnet-runtime)
 
          :else
          (send-response exchange

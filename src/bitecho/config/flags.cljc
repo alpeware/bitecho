@@ -201,6 +201,24 @@
     :type :long
     :default 67108864
     :shells #{:node-light :jvm-light}
+    :security-relevant? true}
+   {:flag "--head-cid"
+    :config-key :head-cid
+    :type :string
+    :default nil
+    :shells #{:node-light :jvm-light}
+    :security-relevant? false}
+   {:flag "--reader-pubkey"
+    :config-key :reader-pubkey
+    :type :string
+    :default nil
+    :shells #{:node-light :jvm-light}
+    :security-relevant? true}
+   {:flag "--max-snapshots"
+    :config-key :max-snapshots
+    :type :long
+    :default 256
+    :shells #{:node-light :jvm-light}
     :security-relevant? true}])
 
 (def security-relevant-flags

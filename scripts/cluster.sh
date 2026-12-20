@@ -494,6 +494,99 @@ run_pre_deploy_e2e_gate() {
   echo "Pre-Deploy E2E Transfer Gate PASSED."
 }
 
+verify_canary_slo() {
+  local json_payload="${1:-}"
+  if [[ -z "$json_payload" ]]; then
+    echo "Error: verify_canary_slo requires JSON payload" >&2
+    return 1
+  fi
+  local ok_flag="" save_p95="" lag_p95="" quorum_ok="" edge_ok="" lkg_ok=""
+  local parsed_tsv=""
+  if command -v jq >/dev/null 2>&1; then
+    parsed_tsv="$(printf '%s' "$json_payload" | jq -r '[
+      (if .ok == null then false else .ok end),
+      (if .latency.state_save_latency_ms.p95 != null then .latency.state_save_latency_ms.p95
+       elif .latency.snapshot_encode_ms.p95 != null then .latency.snapshot_encode_ms.p95
+       else 999999 end),
+      (if .latency.event_loop_lag_ms.p95 != null then .latency.event_loop_lag_ms.p95 else 999999 end),
+      (if .quorum_ok != null then .quorum_ok else 0 end),
+      (if .edge_ok != null then .edge_ok else 0 end),
+      (if .lkg_recovery_ok == null then false else .lkg_recovery_ok end)
+    ] | @tsv')" || return 1
+  elif command -v node >/dev/null 2>&1; then
+    parsed_tsv="$(printf '%s' "$json_payload" | node -e '
+      const fs = require("fs");
+      const d = JSON.parse(fs.readFileSync(0, "utf8"));
+      if (!d || typeof d !== "object" || Array.isArray(d)) process.exit(1);
+      const lat = (d.latency && typeof d.latency === "object") ? d.latency : {};
+      const saveP95 = (lat.state_save_latency_ms && lat.state_save_latency_ms.p95 != null)
+        ? lat.state_save_latency_ms.p95
+        : ((lat.snapshot_encode_ms && lat.snapshot_encode_ms.p95 != null) ? lat.snapshot_encode_ms.p95 : 999999);
+      const lagP95 = (lat.event_loop_lag_ms && lat.event_loop_lag_ms.p95 != null) ? lat.event_loop_lag_ms.p95 : 999999;
+      const fields = [
+        d.ok != null ? d.ok : false,
+        saveP95,
+        lagP95,
+        d.quorum_ok != null ? d.quorum_ok : 0,
+        d.edge_ok != null ? d.edge_ok : 0,
+        d.lkg_recovery_ok != null ? d.lkg_recovery_ok : false
+      ];
+      process.stdout.write(fields.join("\t") + "\n");
+    ')" || return 1
+  elif command -v python3 >/dev/null 2>&1; then
+    parsed_tsv="$(printf '%s' "$json_payload" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if not isinstance(d, dict):
+    sys.exit(1)
+lat = d.get("latency") if isinstance(d.get("latency"), dict) else {}
+def g(k):
+    v = lat.get(k)
+    return v.get("p95") if isinstance(v, dict) else None
+save_p95 = g("state_save_latency_ms")
+if save_p95 is None:
+    save_p95 = g("snapshot_encode_ms")
+if save_p95 is None:
+    save_p95 = 999999
+lag_p95 = g("event_loop_lag_ms")
+if lag_p95 is None:
+    lag_p95 = 999999
+ok_val = d.get("ok") if d.get("ok") is not None else False
+q_val = d.get("quorum_ok") if d.get("quorum_ok") is not None else 0
+e_val = d.get("edge_ok") if d.get("edge_ok") is not None else 0
+lkg_val = d.get("lkg_recovery_ok") if d.get("lkg_recovery_ok") is not None else False
+def fmt(x):
+    if isinstance(x, bool):
+        return "true" if x else "false"
+    return str(x)
+print("\t".join(fmt(v) for v in (ok_val, save_p95, lag_p95, q_val, e_val, lkg_val)))
+    ')" || return 1
+  else
+    echo "Error: jq, node, or python3 is required for verify_canary_slo" >&2
+    return 1
+  fi
+  IFS=$'\t' read -r ok_flag save_p95 lag_p95 quorum_ok edge_ok lkg_ok <<<"$parsed_tsv"
+
+  if [[ "$ok_flag" != "true" ]]; then
+    echo "Canary SLO gate FAILED: ok=${ok_flag}" >&2
+    return 1
+  fi
+  if ! awk -v s="$save_p95" -v l="$lag_p95" 'BEGIN { exit !(s <= 25 && l <= 50) }'; then
+    echo "Canary SLO gate FAILED: save_p95=${save_p95}ms (<=25ms), lag_p95=${lag_p95}ms (<=50ms)" >&2
+    return 1
+  fi
+  if ! awk -v q="$quorum_ok" -v e="$edge_ok" 'BEGIN { exit !(q >= 4 && e >= 1) }'; then
+    echo "Canary SLO gate FAILED: quorum_ok=${quorum_ok} (>=4), edge_ok=${edge_ok} (>=1)" >&2
+    return 1
+  fi
+  if [[ "$lkg_ok" != "true" ]]; then
+    echo "Canary --lkg-recovery gate FAILED: lkg_recovery_ok=${lkg_ok}" >&2
+    return 1
+  fi
+  echo "Canary SLO gate PASSED (save_p95=${save_p95}ms, lag_p95=${lag_p95}ms, quorum=${quorum_ok}/6, edge=${edge_ok}/3, lkg_recovery=${lkg_ok})."
+  return 0
+}
+
 cmd_deploy() {
   local reset_state=false
   local skip_e2e_gate=false
@@ -1030,14 +1123,37 @@ TXT_BOOTSTRAP_EOF
     fi
   done
 
-  # 7. Restart bitecho.service and poll healthz (supports --canary / --rolling order: ns3 -> node3 -> E2E gate -> ns2 -> ns1 -> node2 -> node1)
+  # 7. Restart service and poll healthz (W2.6 ordering: single non-validator infra canary ns3 + SLO gate -> ns2 -> ns1 -> node3 -> node2 -> node1)
   echo "--> Step 7/7: Writing bitecho.service, restarting service, and verifying healthz (canary=${canary_mode}, rolling=${rolling_mode})..."
   local deploy_failed=false
   local ordered_nodes=("${NODES[@]}")
   if [[ "$canary_mode" == "true" || "$rolling_mode" == "true" ]]; then
     ordered_nodes=("node3" "node2" "node1")
-    echo "Canary Phase 1: Restarting infra canary ns3 and validator canary node3..."
-    ssh_cmd ns3 "rc-service bitecho-infra restart 2>/dev/null || true" || true
+    echo "Canary Phase 1 (W2.6): Restarting SINGLE non-validator infra canary ns3..."
+    ssh_cmd ns3 "rc-service bitecho-infra restart 2>/dev/null || sudo systemctl restart bitecho-infra.service 2>/dev/null || true" || true
+    local ns3_ok=false
+    local ns3_statusz=""
+    for _ in {1..30}; do
+      local hresp
+      hresp="$(ssh_cmd ns3 curl -fsSL --max-time 2 http://127.0.0.1:8080/healthz 2>/dev/null || true)"
+      if [[ "$hresp" == *"ok"* ]]; then
+        ns3_statusz="$(ssh_cmd ns3 curl -fsSL --max-time 3 http://127.0.0.1:8080/statusz 2>/dev/null || echo '{"ok":false}')"
+        ns3_ok=true
+        break
+      fi
+      sleep 1
+    done
+    if [[ "$ns3_ok" != "true" ]] || ! verify_canary_slo "$ns3_statusz"; then
+      echo "Error: Canary ns3 health/SLO gate FAILED; aborting BEFORE touching ns2, ns1, node3, node2, or node1 (use --lkg-recovery if rolling back)." >&2
+      return 1
+    fi
+    if [[ "$canary_mode" == "true" ]]; then
+      echo "Canary deployment of single infra node ns3 PASSED SLO gate (--canary). Run './scripts/cluster.sh deploy --rolling' to roll out ns2 -> ns1 -> node3 -> node2 -> node1."
+      return 0
+    fi
+    echo "Canary Phase 2: Rolling out to infra nodes ns2 and ns1..."
+    ssh_cmd ns2 "rc-service bitecho-infra restart 2>/dev/null || sudo systemctl restart bitecho-infra.service 2>/dev/null || true" || true
+    ssh_cmd ns1 "rc-service bitecho-infra restart 2>/dev/null || sudo systemctl restart bitecho-infra.service 2>/dev/null || true" || true
   fi
   for node in "${ordered_nodes[@]}"; do
     local ip
@@ -1075,18 +1191,9 @@ SERVICE_UNIT
       deploy_failed=true
     fi
 
-    if [[ "$node" == "node3" && ( "$canary_mode" == "true" || "$rolling_mode" == "true" ) ]]; then
-      if [[ "$deploy_failed" == true ]]; then
-        echo "Error: Canary node3 failed health check; aborting rolling upgrade before touching node2/node1." >&2
-        return 1
-      fi
-      if [[ "$canary_mode" == "true" ]]; then
-        echo "Canary deployment of ns3 + node3 succeeded (--canary). Run './scripts/cluster.sh deploy --rolling' to roll out to ns2, ns1, node2, node1."
-        break
-      fi
-      echo "Canary Phase 2: Rolling out to infra nodes ns2 and ns1..."
-      ssh_cmd ns2 "sudo systemctl restart bitecho-infra.service 2>/dev/null || true" || true
-      ssh_cmd ns1 "sudo systemctl restart bitecho-infra.service 2>/dev/null || true" || true
+    if [[ "$node" == "node3" && "$rolling_mode" == "true" && "$deploy_failed" == true ]]; then
+      echo "Error: Rolling validator node3 failed health check; aborting rolling upgrade before touching node2/node1." >&2
+      return 1
     fi
   done
 
@@ -2312,6 +2419,24 @@ main() {
       ;;
     verify-e2e|verify_e2e)
       run_pre_deploy_e2e_gate "$@"
+      ;;
+    verify-canary-slo|verify_canary_slo)
+      local slo_json=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json)
+            slo_json="$2"
+            shift 2
+            ;;
+          *)
+            if [[ -z "$slo_json" ]]; then
+              slo_json="$1"
+            fi
+            shift
+            ;;
+        esac
+      done
+      verify_canary_slo "$slo_json"
       ;;
     status)
       cmd_status "$@"

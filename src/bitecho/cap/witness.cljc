@@ -1094,3 +1094,156 @@
                   :quorum-threshold q-thresh
                   :signers (:seen res)
                   :effects []})))))))))
+
+(defn normalize-witness-subnet-id
+  "Normalizes `subnet-id` for canonical witness ACL paths (`witness/<norm-subnet-id>/{committee,batch}/<epoch>`).
+   Returns lower-cased segment path or `nil` when invalid."
+  [subnet-id]
+  (when (string? subnet-id)
+    (let [s (-> subnet-id str/trim str/lower-case (str/replace #"/+$" ""))]
+      (when (and (not (str/blank? s))
+                 (not (str/includes? s ".."))
+                 (re-matches #"[a-z0-9._-]+(?:/[a-z0-9._-]+)*" s))
+        s))))
+
+(defn canonical-witness-committee-path
+  "Returns canonical committee pointer path `witness/<norm-subnet-id>/committee/<committee-epoch>`."
+  [subnet-id committee-epoch]
+  (when-let [norm-sub (normalize-witness-subnet-id subnet-id)]
+    (when (and (integer? committee-epoch) (>= (long committee-epoch) 0))
+      (str "witness/" norm-sub "/committee/" (long committee-epoch)))))
+
+(defn canonical-witness-batch-path
+  "Returns canonical witness batch pointer path `witness/<norm-subnet-id>/batch/<witness-epoch>`."
+  [subnet-id witness-epoch]
+  (when-let [norm-sub (normalize-witness-subnet-id subnet-id)]
+    (when (and (integer? witness-epoch) (>= (long witness-epoch) 0))
+      (str "witness/" norm-sub "/batch/" (long witness-epoch)))))
+
+(defn parse-witness-pointer-path
+  "Strictly parses canonical lowercase `witness/<norm-subnet-id>/{committee,batch}/<epoch>` paths.
+   Rejects non-canonical uppercase, traversal segments, and non-numeric epochs with `nil`."
+  [path]
+  (when (string? path)
+    (when-let [[_ sub kind ep-s]
+               (re-matches #"^witness/([a-z0-9._-]+(?:/[a-z0-9._-]+)*)/(committee|batch)/([0-9]+)$"
+                           (str/trim path))]
+      (when-not (str/includes? sub "..")
+        (let [ep (try
+                   #?(:clj (Long/parseLong ep-s)
+                      :cljs (let [n (js/parseInt ep-s 10)]
+                              (when-not (js/isNaN n) n)))
+                   (catch #?(:clj Exception :cljs :default) _ nil))]
+          (when (some? ep)
+            {:kind (keyword kind)
+             :subnet-id sub
+             :epoch (long ep)}))))))
+
+(defn select-witness-coordinator
+  "Deterministically elects the round-robin witness coordinator from `desc :committee`
+   for `epoch`, seeded by `:descriptor-cid` and `:subnet-id`."
+  [desc epoch]
+  (let [members (vec (sort-by #(or (normalize-witness-pubkey (:pubkey %)) "")
+                              (or (:committee desc) [])))
+        n (count members)]
+    (when (and (pos? n) (integer? epoch))
+      (let [seed-hex (crypto/sha256-hex
+                      (fressian/encode-canonical
+                       ["bitecho-witness-coordinator-v1"
+                        (or (normalize-hex (:descriptor-cid desc)) "")
+                        (or (normalize-witness-subnet-id (:subnet-id desc)) "")]))
+            off-prefix (subs seed-hex 0 4)
+            off #?(:clj (Integer/parseInt off-prefix 16)
+                   :cljs (js/parseInt off-prefix 16))
+            idx (mod (+ (long off) (long epoch)) n)]
+        (nth members idx)))))
+
+(defn admit-witness-pointer
+  "Verifies and admits canonical `witness/<norm-subnet-id>/{committee,batch}/<epoch>` pointers (`W2.4`):
+   - Enforces canonical lowercase path syntax & exact subnet match
+   - Verifies content-addressed `:blob` bytes against `:pointer/target`
+   - For `:committee`: requires validator/governance publisher & valid committee descriptor
+   - For `:batch`: requires elected `select-witness-coordinator` authority, 64-epoch cadence guard,
+     and PQC witness quorum (`:forbidden-witness-descriptor-publish` / `:witness-cadence-exceeded`)."
+  [ptr {:keys [blob prev-desc committee-desc seen-witness-buckets validator-committee
+               governance-signers cadence-interval-epochs]
+        :as opts}]
+  (let [parsed (parse-witness-pointer-path (:pointer/path ptr))
+        norm-sub (normalize-witness-subnet-id (:pointer/subnet ptr))
+        target-cid (normalize-hex (:pointer/target ptr))
+        blob-cid (normalize-hex (or (:blob/cid blob) (:cid blob)))
+        blob-bytes (or (:blob/bytes blob) (:bytes blob))
+        blob-hash (when (fressian/bytes? blob-bytes)
+                    (normalize-hex (crypto/sha256-hex blob-bytes)))]
+    (if-not (and (map? ptr)
+                 parsed
+                 norm-sub
+                 (= norm-sub (:subnet-id parsed))
+                 (schema/non-blank-string? target-cid)
+                 (= target-cid blob-cid)
+                 (= target-cid blob-hash))
+      (witness-fail :forbidden-witness-descriptor-publish :pointer-admit
+                    {:path (:pointer/path ptr) :subnet (:pointer/subnet ptr)})
+      (let [decoded (try (fressian/decode-wire blob-bytes)
+                         (catch #?(:clj Exception :cljs :default) _ nil))
+            auth-pk (normalize-witness-pubkey (:pointer/authority ptr))]
+        (if-not (and (map? decoded) auth-pk)
+          (witness-fail :forbidden-witness-descriptor-publish :pointer-admit {:reason :malformed-payload})
+          (case (:kind parsed)
+            :committee
+            (let [allowed-pubs (into (set (keep normalize-witness-pubkey validator-committee))
+                                     (keep normalize-witness-pubkey governance-signers))]
+              (if-not (and (contains? allowed-pubs auth-pk)
+                           (= norm-sub (normalize-witness-subnet-id (:subnet-id decoded)))
+                           (= (:epoch parsed) (long (or (:committee-epoch decoded) -1))))
+                (witness-fail :forbidden-witness-descriptor-publish :committee-acl
+                              {:authority auth-pk :epoch (:epoch parsed)})
+                (let [v-desc (verify-witness-committee-descriptor decoded prev-desc opts)]
+                  (if-not (:ok? v-desc)
+                    (witness-fail :forbidden-witness-descriptor-publish :committee-verify
+                                  {:cause (:error v-desc)})
+                    {:ok? true
+                     :kind :committee
+                     :subnet-id norm-sub
+                     :epoch (:epoch parsed)
+                     :descriptor decoded
+                     :effects []}))))
+
+            :batch
+            (let [coord (select-witness-coordinator committee-desc (:epoch parsed))
+                  coord-pk (normalize-witness-pubkey (:pubkey coord))]
+              (cond
+                (or (nil? coord-pk) (not= auth-pk coord-pk))
+                (witness-fail :forbidden-witness-descriptor-publish :coordinator-acl
+                              {:expected coord-pk :actual auth-pk :epoch (:epoch parsed)})
+
+                (or (not= "bitecho.witness-batch/v1" (:schema decoded))
+                    (not= norm-sub (normalize-witness-subnet-id (:subnet-id decoded)))
+                    (not= (:epoch parsed) (long (or (:witness-epoch decoded) -1)))
+                    (not (schema/non-blank-string? (:merkle-root decoded))))
+                (witness-fail :forbidden-witness-descriptor-publish :batch-malformed
+                              {:epoch (:epoch parsed)})
+
+                :else
+                (let [cad (check-witness-cadence seen-witness-buckets
+                                                 norm-sub
+                                                 (:epoch parsed)
+                                                 (:merkle-root decoded)
+                                                 (long (or cadence-interval-epochs 64)))]
+                  (if-not (:ok? cad)
+                    cad
+                    (let [qv (verify-witness-batch-quorum norm-sub
+                                                          (:epoch parsed)
+                                                          (:merkle-root decoded)
+                                                          (:signatures decoded)
+                                                          committee-desc
+                                                          opts)]
+                      (if-not (:ok? qv)
+                        qv
+                        {:ok? true
+                         :kind :batch
+                         :subnet-id norm-sub
+                         :epoch (:epoch parsed)
+                         :merkle-root (normalize-hex (:merkle-root decoded))
+                         :seen-witness-buckets (:buckets cad)
+                         :effects []}))))))))))))

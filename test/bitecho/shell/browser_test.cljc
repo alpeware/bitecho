@@ -560,7 +560,12 @@
             "allowed-ops" "expiry-epoch" "cap" "holder" "issuer" "revoked?"
             "storage-voucher-auto-provision-skipped"
             ;; BIP-052 Wave 2 (Lumen L1): Stage-2 gate receipt fields persisted unstripped
-            "simulation?" "signers" "signatures" "config-cid" "rollback-target-cid"}
+            "simulation?" "signers" "signatures" "config-cid" "rollback-target-cid"
+            ;; BIP-050 Wave 2 (W2.5/W2.6, Vector 1284 L1): Non-secret Mode B floors, archival receipts & witness buckets
+            "mode-b-floors" "known-head-floors" "pointer-floor" "floor-epoch"
+            "release-generation" "recovered-from-gen"
+            "archival-entitlement-receipts" "pending-archival-keybox-refetches"
+            "bundle-cid" "seen-witness-buckets" "witness-epoch" "merkle-root"}
           test-map (into {}
                          (concat (map (fn [k] [k "SENSITIVE"]) all-forbidden-keys)
                                  (map (fn [k] [k "UNLISTED"]) unlisted-keys)

@@ -524,3 +524,93 @@
      :additional-charges 0
      :blocks-startup? false
      :effects []}))
+
+(defn reconcile-archival-startup
+  "Non-blocking startup reconciler scanning persisted `[:archival-entitlement-receipts]`
+   against unlocked `keystore.enc.edn` `:archival-keyboxes` (`W2.5`, `Prism seq 43 L3`).
+   - Never blocks startup (`:blocks-startup? false`) and incurs `0` additional charges.
+   - Enqueues missing keyboxes into `:pending-archival-keybox-refetches`.
+   - Reconciles missing receipts from `:chain-receipts` or emits counted
+     `:archival-entitlement-receipt-missing` diagnostics."
+  [state archival-keyboxes {:keys [chain-receipts]}]
+  (let [st0 (if (map? state) state {})
+        kboxes (if (map? archival-keyboxes) archival-keyboxes {})
+        rcpts (if (map? (:archival-entitlement-receipts st0))
+                (:archival-entitlement-receipts st0)
+                {})
+        pairs (distinct
+               (concat
+                (for [[sub eps] rcpts
+                      :when (map? eps)
+                      [ep _] eps]
+                  [(sb/normalize-subnet-id sub) (long ep)])
+                (for [[sub eps] kboxes
+                      :when (map? eps)
+                      [ep _] eps]
+                  [(sb/normalize-subnet-id sub) (long ep)])))
+        result (reduce
+                (fn [{:keys [state effects] :as acc} [norm-sub ep]]
+                  (if (or (nil? norm-sub) (not (pos? (long ep))))
+                    acc
+                    (let [has-kb? (map? (or (get-in kboxes [norm-sub ep])
+                                            (some (fn [[s m]]
+                                                    (when (= (sb/normalize-subnet-id s) norm-sub)
+                                                      (get m ep)))
+                                                  kboxes)))
+                          rcpt-entry (or (get-in rcpts [norm-sub ep])
+                                         (some (fn [[s m]]
+                                                 (when (= (sb/normalize-subnet-id s) norm-sub)
+                                                   (get m ep)))
+                                               rcpts))
+                          has-rcpt? (map? rcpt-entry)
+                          chain-r (or (get-in chain-receipts [norm-sub ep])
+                                      (get-in chain-receipts [norm-sub (str ep)])
+                                      (get chain-receipts [norm-sub ep])
+                                      (get chain-receipts [norm-sub (str ep)])
+                                      (some (fn [[k v]]
+                                              (when (and (vector? k)
+                                                         (= 2 (count k))
+                                                         (= (sb/normalize-subnet-id (first k)) norm-sub)
+                                                         (= (long (second k)) ep))
+                                                v))
+                                            chain-receipts))
+                          rec (reconcile-archival-write-crash
+                               {:keystore-has-keybox? has-kb?
+                                :state-has-receipt? has-rcpt?}
+                               {:chain-receipt-exists? (or (true? (:settled? chain-r))
+                                                           (map? chain-r))})
+                          act (:recovery-action rec)
+                          next-effs (into effects (or (:effects rec) []))
+                          next-st (case act
+                                    :refetch-keybox-free
+                                    (let [existing (vec (or (:pending-archival-keybox-refetches state) []))
+                                          dup? (some #(and (= norm-sub (:subnet-id %))
+                                                           (= ep (long (:key-epoch % -1))))
+                                                     existing)]
+                                      (if dup?
+                                        state
+                                        (assoc state :pending-archival-keybox-refetches
+                                               (conj existing (cond-> {:subnet-id norm-sub :key-epoch ep}
+                                                                (:bundle-cid rcpt-entry)
+                                                                (assoc :bundle-cid (:bundle-cid rcpt-entry)))))))
+
+                                    :reconciled-from-chain
+                                    (assoc-in state [:archival-entitlement-receipts norm-sub ep]
+                                              {:bundle-cid (or (:bundle-cid chain-r)
+                                                               (get-in kboxes [norm-sub ep :bundle-cid]))
+                                               :settled-epoch (long (or (:settled-epoch chain-r)
+                                                                        (:epoch state)
+                                                                        0))})
+
+                                    :reconcile-failed
+                                    (update-in state [:diagnostics :archival-entitlement-receipt-missing] (fnil inc 0))
+
+                                    state)]
+                      {:state next-st :effects next-effs})))
+                {:state st0 :effects []}
+                pairs)]
+    {:ok? true
+     :blocks-startup? false
+     :additional-charges 0
+     :state (:state result)
+     :effects (:effects result)}))

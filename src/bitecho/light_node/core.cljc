@@ -36,6 +36,7 @@
             [bitecho.governance.core :as gov]
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.cli :as cli]
+            [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.status.core :as status-core]
             [clojure.edn :as edn]
@@ -12121,6 +12122,113 @@
                    :net-envelopes []
                    :stdout-events []})))))))))
 
+(defn- exec-telemetry-reconstruct
+  "BIP-050 Wave 2 (`W2.5`): Pure Sans-IO bounded archival telemetry reconstruction.
+   Enforces local trust boundaries (`Axiom L1`): `:archival-keyboxes`, `:subnet-policy`,
+   `:witness-chain`, `:chain-state-qc`, `:trusted-root-anchors`, and `:ephemeral-node?`
+   are resolved strictly from trusted `state`, never client-supplied command inputs."
+  [state cmd-map]
+  (let [raw-sub (or (get cmd-map "subnet_id")
+                    (get cmd-map "subnet")
+                    (:subnet-id cmd-map)
+                    (:subnet cmd-map)
+                    (:subnet-id state)
+                    "devnet.bitecho.org")
+        norm-sub (sb/normalize-subnet-id raw-sub)
+        raw-head (or (get cmd-map "head_cid") (:head-cid cmd-map))
+        head-cid (when (string? raw-head) (str/lower-case (str/trim raw-head)))
+        raw-rpk (or (get cmd-map "reader_pubkey") (:reader-pubkey cmd-map))
+        norm-rpk (when (string? raw-rpk) (str/lower-case (str/trim raw-rpk)))
+        reader (or (get cmd-map "reader")
+                   (:reader cmd-map)
+                   (get-in state [:kem-member-keys :reader])
+                   (get state :kem-member-keys))
+        ent (or (get cmd-map "reader_entitlement") (:reader-entitlement cmd-map))
+        proof (or (get cmd-map "archival_proof") (:archival-proof cmd-map))
+        ep-raw (or (get cmd-map "key_epoch")
+                   (:key-epoch cmd-map)
+                   (get-in proof [:epoch-keybox :key-epoch])
+                   1)
+        ep (if (integer? ep-raw) (long ep-raw) 1)
+        max-raw (or (get cmd-map "max_snapshots") (:max-snapshots cmd-map) tarchive/max-range-snapshots)
+        max-snaps (if (integer? max-raw) (long max-raw) tarchive/max-range-snapshots)
+        skip-w? (true? (or (get cmd-map "skip_witness_verify") (:skip-witness-verify cmd-map)))
+        ephemeral? (true? (:ephemeral-node? state))
+        arch-kboxes (when-not ephemeral? (:archival-keyboxes state))
+        sub-pol (or (get-in state [:subnet-policies norm-sub])
+                    (get-in state [:subnet-policies raw-sub])
+                    (:subnet-policy state))
+        w-chain (or (:witness-chain state)
+                    (get-in state [:witness-chains norm-sub]))
+        qc (:chain-state-qc state)
+        anchors (:trusted-root-anchors state)
+        fail-res (fn [err-k detail]
+                   {:state (update-in state [:diagnostics err-k] (fnil inc 0))
+                    :response (cond-> {"ok" false
+                                       "error" (name err-k)}
+                                (some? detail) (assoc "detail" (if (keyword? detail) (name detail) (str detail))))
+                    :effects [(cond-> {:effect :diagnose
+                                       :type :diagnose
+                                       :reason err-k}
+                                (some? detail) (assoc :detail detail))]
+                    :net-envelopes []
+                    :stdout-events []})]
+    (cond
+      (nil? norm-sub)
+      (fail-res :invalid-subnet-id nil)
+
+      (or (<= max-snaps 0) (> max-snaps tarchive/max-range-snapshots))
+      (fail-res :telemetry-range-cap-exceeded nil)
+
+      (not (and (string? head-cid) (= 64 (count head-cid))))
+      (fail-res :malformed-encrypted-broadcast :invalid-head-cid)
+
+      (and norm-rpk (map? ent) (not= norm-rpk (some-> (:reader-pubkey ent) str str/trim str/lower-case)))
+      (fail-res :forbidden-archival-keybox :reader-pubkey-mismatch)
+
+      :else
+      (let [k-res (sb/resolve-decrypt-epoch-key
+                   state norm-sub ep
+                   {:allow-historical-epochs? true
+                    :archival-keyboxes arch-kboxes
+                    :subnet-policy sub-pol
+                    :witness-chain w-chain
+                    :chain-state-qc qc
+                    :trusted-root-anchors anchors
+                    :snapshot-cid head-cid
+                    :reader-entitlement ent
+                    :archival-proof proof
+                    :ephemeral-node? ephemeral?
+                    :max-entitlement-epoch-span sb/max-entitlement-epoch-span})]
+        (if-not (:ok? k-res)
+          (fail-res (or (:error k-res) :forbidden-archival-keybox) (:detail k-res))
+          (let [store (or (:telemetry-snapshot-store state) {})
+                rec (tarchive/reconstruct-range
+                     head-cid store reader
+                     (cond-> {:max-range-snapshots max-snaps
+                              :skip-witness-verify? skip-w?}
+                       (:cached-witness-batch proof) (assoc :cached-witness-batch (:cached-witness-batch proof))))]
+            (if-not (:ok? rec)
+              (fail-res (or (:error rec) :telemetry-chain-broken) (:detail rec))
+              (let [snaps (mapv (fn [s]
+                                  {"snapshot_cid" (:snapshot-cid s)
+                                   "epoch_finalized" (:epoch-finalized s)
+                                   "witness_epoch" (:witness-epoch s)
+                                   "unsealed_bytes" (long (or (:unsealed-bytes s) 0))
+                                   "digest" (datalog-val->json (:digest s))})
+                                (:snapshots rec))]
+                {:state state
+                 :response {"ok" true
+                            "cmd" "telemetry-reconstruct"
+                            "subnet_id" norm-sub
+                            "head_cid" head-cid
+                            "key_epoch" ep
+                            "count" (count snaps)
+                            "total_unsealed_bytes" (long (or (:total-unsealed-bytes rec) 0))
+                            "snapshots" snaps}
+                 :net-envelopes []
+                 :stdout-events []}))))))))
+
 (def ^:private signing-command-verbs
   "Set of protocol command verbs that require signing private key bytes.
    Invoking any of these with `nil` `privkey-bytes` fails closed with `keystore-locked`
@@ -12317,6 +12425,7 @@
                          "bounties" (exec-bounties state effective-map)
                          "status" (exec-status state)
                          "datalog-query" (exec-datalog-query state effective-map)
+                         "telemetry-reconstruct" (exec-telemetry-reconstruct state effective-map)
                          "help" {:state state
                                  :response (cli/public-help-payload)
                                  :net-envelopes []

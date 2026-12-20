@@ -10,10 +10,12 @@
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
+            [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.subnet-broadcast :as sb]
+            [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.sieve.core :as sieve]
             [clojure.string :as str]))
@@ -1807,3 +1809,90 @@
                     :type :diagnose
                     :reason :relay-validator-forward-unconfigured
                     :envelope-id (:envelope-id eff)}}))))
+
+(defn evaluate-chain-state-request
+  "W2.4 pure Sans-IO guard for `/relay/v1/chain-state` reads and privileged handover/co-sign requests:
+   - Enforces `defense/evaluate-request` keyed by verified co-sign identity or trusted socket IP (`429`).
+   - Fails closed `:missing-trusted-socket-addr` (`400`) when unauthenticated caller lacks trusted socket IP.
+   - For privileged handover / witness co-sign requests (or `:require-chain-state-auth? true`),
+     requires signed `[\"bitecho-chain-state-cosign-v1\" target-pk nonce epoch]` from an authorized
+     trusted peer/validator/committee pubkey (`403 :unauthorized-chain-state-cosign`, never an oracle)."
+  [{:keys [op pubkey nonce epoch signer sig]} defense-state
+   {:keys [trusted-socket-addr trusted-cosign-pubkeys validator-committee allowed-peer-pubkeys
+           require-chain-state-auth? now-ms dsa-provider require-pqc-identity?]}]
+  (let [def0 (or defense-state (defense/init-defense-state))
+        eff-now (long (or now-ms 0))
+        norm-op (when (some? op)
+                  (str/lower-case (str/trim (if (keyword? op) (name op) (str op)))))
+        cosign-op? (or (true? require-chain-state-auth?)
+                       (contains? #{"witness_cosign" "witness-cosign"
+                                    "witness_handover" "witness-handover"
+                                    "handover" "handover_cosign" "handover-cosign"}
+                                  norm-op))
+        allowed-signers (into (set (keep witness/normalize-witness-pubkey trusted-cosign-pubkeys))
+                              (concat (keep witness/normalize-witness-pubkey validator-committee)
+                                      (keep witness/normalize-witness-pubkey allowed-peer-pubkeys)))
+        norm-signer (witness/normalize-witness-pubkey signer)
+        norm-target (or (normalize-chain-state-pubkey pubkey) "")
+        eff-epoch (long (or epoch 0))
+        sig-valid? (boolean
+                    (and cosign-op?
+                         norm-signer
+                         (contains? allowed-signers norm-signer)
+                         (some? sig)
+                         (witness/verify-canonical-witness
+                          norm-signer
+                          ["bitecho-chain-state-cosign-v1" norm-target (str (or nonce "")) eff-epoch]
+                          sig
+                          {:dsa-provider dsa-provider
+                           :require-pqc-identity? require-pqc-identity?})))
+        has-socket-ip? (and (string? trusted-socket-addr) (not (str/blank? trusted-socket-addr)))]
+    (cond
+      (and (not sig-valid?) (not has-socket-ip?))
+      {:ok? false
+       :status 400
+       :error :missing-trusted-socket-addr
+       :defense-state (update-in def0 [:diagnostics :missing-trusted-socket-addr] (fnil inc 0))
+       :effects [{:fx/type :fx/diagnose
+                  :code :missing-trusted-socket-addr
+                  :phase :chain-state-http}]}
+
+      :else
+      (let [[def1 dec1 effs1]
+            (defense/evaluate-request
+             def0
+             {:source-id (if sig-valid?
+                           norm-signer
+                           (str/trim (str trusted-socket-addr)))
+              :traffic-class (if sig-valid?
+                               :authenticated-peer
+                               :unauthenticated-ingress)
+              :authenticated? sig-valid?
+              :route "/relay/v1/chain-state"
+              :now-ms eff-now})]
+        (cond
+          (contains? #{:ban :drop :throttle} (:action dec1))
+          {:ok? false
+           :status 429
+           :error :rate-limited
+           :defense-state def1
+           :effects effs1}
+
+          (and cosign-op? (not sig-valid?))
+          {:ok? false
+           :status 403
+           :error :unauthorized-chain-state-cosign
+           :defense-state (update-in def1 [:diagnostics :unauthorized-chain-state-cosign] (fnil inc 0))
+           :effects (conj (vec effs1)
+                          {:fx/type :fx/diagnose
+                           :code :unauthorized-chain-state-cosign
+                           :phase :chain-state-http})}
+
+          :else
+          {:ok? true
+           :status 200
+           :authorized? true
+           :authenticated? sig-valid?
+           :signer (when sig-valid? norm-signer)
+           :defense-state def1
+           :effects effs1})))))

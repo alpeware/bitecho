@@ -245,10 +245,14 @@
   "Wire-first `ctl statusz` diagnostic RPC verb desugaring table."
   {"statusz" {:canonical "get" :domain-cmd "statusz"}})
 
+(def telemetry-archive-verb-desugar-table
+  "BIP-050 Wave 2 archival telemetry reconstruction verb desugaring table."
+  {"telemetry-reconstruct" {:canonical "get" :domain-cmd "telemetry-reconstruct"}})
+
 (def all-recognized-cli-verbs-set
   "Union of all 68 legacy verbs, 12 canonical verbs, shell/runner aliases, BIP-016 Rolodex/Memento verbs,
    BIP-017a chunked-artifact verbs, BIP-017b web-release verbs, BIP-022 Stage C backup/identity verbs,
-   BIP-038 onboarding faucet-claim verbs, and wire-first statusz diagnostic verbs."
+   BIP-038 onboarding faucet-claim verbs, wire-first statusz diagnostic verbs, and BIP-050 archival verbs."
   (-> supported-cli-verbs-set
       (into canonical-cli-verbs-set)
       (into (keys legacy-verb-desugar-table))
@@ -258,7 +262,8 @@
       (into (keys web-release-verb-desugar-table))
       (into (keys backup-identity-verb-desugar-table))
       (into (keys faucet-verb-desugar-table))
-      (into (keys statusz-verb-desugar-table))))
+      (into (keys statusz-verb-desugar-table))
+      (into (keys telemetry-archive-verb-desugar-table))))
 
 (def known-command-flags
   "Inventory of all supported CLI flags across Bitecho shells (Rule 6)."
@@ -282,6 +287,7 @@
    "--deploy-channel" "--deploy-grace-until-epoch" "--max-config-seq-floor-jump"
    "--cold-root-recovery-cid" "--lkg-recovery"
    "--tree-cid" "--out-dir" "--max-checkout-bytes"
+   "--head-cid" "--reader-pubkey" "--max-snapshots"
    "--node-role" "--retention-max-entries" "--retention-max-bytes" "--rotate-every"
    "--grace-epochs" "--lkg-cid" "--walk-depth-cap" "--owner-pubkey" "--cache-incentive"
    "--chunk-size" "--concurrency" "--resume-dir" "--max-bytes"
@@ -824,13 +830,38 @@
               (if (some? raw)
                 (reduce (fn [m k] (assoc m k raw)) (assoc acc key raw) also-keys)
                 acc)))
-          {"cmd" (:cmd spec)}
+          (cond-> {"cmd" (:cmd spec)}
+            (:canonical spec) (assoc "canonical_cmd" (:canonical spec)))
           (:flags spec)))
 
 (defn supported-command-specs
   "Returns the core-declared command-spec map for shell/Hive introspection (`BIP-037`)."
   []
   command-specs)
+
+(defn- build-statusz-cmd-map
+  [clean-tokens]
+  (let [rurl (extract-flag-value clean-tokens "--relay-url" nil)
+        peer (extract-flag-value clean-tokens "--peer" nil)
+        tms (extract-long-flag clean-tokens "--timeout-ms" nil)
+        ro? (boolean (some #{"--relay-only"} clean-tokens))
+        m {"cmd" "statusz"}]
+    (cond-> m
+      rurl (assoc "relay_url" rurl)
+      peer (assoc "peer" peer)
+      tms (assoc "timeout_ms" tms)
+      ro? (assoc "relay_only" true))))
+
+(def ^:private domain-command-specs
+  "Spec-driven CLI argument map for domain subverbs not in legacy `supported-cli-verbs`."
+  {"telemetry-reconstruct"
+   {:cmd "telemetry-reconstruct"
+    :canonical "get"
+    :flags [{:key "subnet_id"     :flags ["--subnet-id" "--subnet"] :type :string}
+            {:key "head_cid"      :flags ["--head-cid"] :type :string}
+            {:key "reader_pubkey" :flags ["--reader-pubkey"] :type :string}
+            {:key "max_snapshots" :flags ["--max-snapshots"] :type :long}
+            {:key "key_epoch"     :flags ["--key-epoch"] :type :long}]}})
 
 (defn- build-cmd-map-inner
   "Internal pure helper constructing a JSON command map from verb and arg tokens.
@@ -1449,16 +1480,7 @@
           sub (assoc "subnet_id" sub)))
 
       "statusz"
-      (let [rurl (extract-flag-value clean-tokens "--relay-url" nil)
-            peer (extract-flag-value clean-tokens "--peer" nil)
-            tms (extract-long-flag clean-tokens "--timeout-ms" nil)
-            ro? (boolean (some #{"--relay-only"} clean-tokens))
-            m {"cmd" "statusz"}]
-        (cond-> m
-          rurl (assoc "relay_url" rurl)
-          peer (assoc "peer" peer)
-          tms (assoc "timeout_ms" tms)
-          ro? (assoc "relay_only" true)))
+      (build-statusz-cmd-map clean-tokens)
 
       "export-reveal"
       (let [oh (extract-flag-value clean-tokens "--offer-hash" nil)
@@ -2404,7 +2426,8 @@
       (-> (build-cmd-map-inner "provision-kem-keys" clean-tokens)
           (assoc "cmd" "rotate-kem-keys" "rotate" true))
 
-      (if-let [spec (get command-specs verb)]
+      (if-let [spec (or (get command-specs verb)
+                        (get domain-command-specs verb))]
         (build-cmd-map-from-spec spec clean-tokens)
         {"cmd" verb}))))
 
@@ -2505,6 +2528,7 @@
                            (and (or (get m "nickname") (get m "name")) (get m "verify")) "directory-verify"
                            (or (get m "nickname") (get m "name")) "directory-lookup"
                            (get m "parent_subnet") "verify-subnet-anchor"
+                           (get m "head_cid") "telemetry-reconstruct"
                            (or (get m "path") (get m "cid")) "artifact-get"
                            (or (get m "sync") (get m "balance")) "account"
                            (get m "identity") "identity"
@@ -2709,7 +2733,13 @@
     "usage" "bitecho-light-node ctl --state-dir <dir> storage-list [--subnet-id <s>]"
     "key_flags" ["--state-dir" "--subnet-id"]
     "canonical_verb" "list"
-    "example" "bitecho-light-node ctl --state-dir /tmp/ln storage-list --subnet-id devnet.bitecho.org"}})
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln storage-list --subnet-id devnet.bitecho.org"}
+   "telemetry-reconstruct"
+   {"summary" "Reconstruct bounded historical archival telemetry snapshots with signed reader entitlement and PQC witness proof."
+    "usage" "bitecho-light-node ctl --state-dir <dir> telemetry-reconstruct --subnet-id <s> --head-cid <cid> [--reader-pubkey <pk>] [--max-snapshots <n>]"
+    "key_flags" ["--state-dir" "--subnet-id" "--head-cid" "--reader-pubkey" "--max-snapshots"]
+    "canonical_verb" "get"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln telemetry-reconstruct --subnet-id bitecho.org/observability --head-cid <cid> --max-snapshots 32"}})
 
 (defn- domain-subverb-entry
   "Looks up non-deprecated domain/Stage-C/runner verb mappings for `help <verb>`."
@@ -2720,7 +2750,8 @@
       (get web-release-verb-desugar-table v)
       (get backup-identity-verb-desugar-table v)
       (get faucet-verb-desugar-table v)
-      (get statusz-verb-desugar-table v)))
+      (get statusz-verb-desugar-table v)
+      (get telemetry-archive-verb-desugar-table v)))
 
 (defn public-help-payload
   "BIP-039 Wave B: Canonical public `--help` payload exposing strictly the 13 canonical

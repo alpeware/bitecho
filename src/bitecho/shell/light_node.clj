@@ -26,6 +26,7 @@
             [bitecho.light-node.core :as light-core]
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
+            [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.shell.discovery :as discovery]
             [bitecho.shell.identity :as identity]
             [bitecho.shell.jvm :as jvm-shell]
@@ -4607,6 +4608,14 @@
          :marker-fsynced? (boolean fsync-ok?)
          :marker-file marker-file}))))
 
+(defn reconcile-archival-startup!
+  "BIP-050 Wave 2 (`W2.5`, `Prism seq 43 L3`): Non-blocking archival startup recovery.
+   Scans `:archival-entitlement-receipts` against unlocked `identity` `:archival-keyboxes`,
+   enqueueing free refetches or reconciling missing receipts without blocking boot or
+   incurring double-charges."
+  [state identity opts]
+  (tarchive/reconcile-archival-startup state (:archival-keyboxes identity) (or opts {})))
+
 (defn reconcile-boot-mode-b-floors!
   "Reconciles durable `:mode-b-floors` at JVM boot (`W2.3`, `Prism seq 51 L1/L2`):
    - Pre-W2 missing floors seed safely without bricking live upgrades.
@@ -4743,8 +4752,11 @@
                                    events-out)
                   (throw (ex-info "Mode B release-generation rollback blocked without --lkg-recovery"
                                   {:error ferr :halt-crash-loop? true}))))
-            initial-state (:state floor-rec)
-            _ (when (:needs-save? hyd) (try (save-light-state! state-file initial-state) (catch Exception _ nil)))
+            arch-rec (reconcile-archival-startup! (:state floor-rec) identity {})
+            initial-state (:state arch-rec)
+            _ (when (or (:needs-save? hyd)
+                        (not= (:state floor-rec) initial-state))
+                (try (save-light-state! state-file initial-state) (catch Exception _ nil)))
             state-atom (atom initial-state)
             _ (when (and (:pending-corrupt-auto-restore? @state-atom) (not= (:connect? opts) false))
                 (maybe-auto-restore-corrupt-state!
