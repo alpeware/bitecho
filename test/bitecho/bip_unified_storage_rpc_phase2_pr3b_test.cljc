@@ -244,7 +244,7 @@
         (shared/storage-rpc-put-artifact!
          state-atom
          {:blob {:blob/cid cid :blob/bytes oversize :blob/media-type "application/octet-stream"}}
-         (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true)
+         (assoc id :relay-url "https://bitecho.org/relay/v1" :wire-available? true :single-chunk-only? true)
          {:send-wire-rpc! (fn [_wb _req cb] (cb {:ok? true}))}
          #(reset! out-box %))
         (is (false? (:ok? @out-box)))

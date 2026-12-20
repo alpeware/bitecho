@@ -13,6 +13,7 @@
   (:require [bitecho.core.infra :as core-infra]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.index.tracker :as tracker]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
@@ -91,6 +92,45 @@
       (http-get-bytes! url-str (build-read-auth-headers read-auth-identity subnet url-str)))
     http-get-bytes!))
 
+(defn fetch-blob-bytes-verified!
+  "Fetches `/artifact/v1/blob/<cid>?subnet=<subnet>` via `get-bytes-fn`, verifies
+   `SHA-256 == cid` fail-closed, and if the blob is a canonical BIP-017a v1 chunk
+   manifest (`chunk-const/try-parse-chunk-manifest-bytes`), transparently fetches
+   and verifies every chunk (`SHA-256 == ch-cid`, `alength == ch-size`) plus
+   assembled `total_bytes` and `total_sha256` fail-closed."
+  [base subnet cid get-bytes-fn label]
+  (let [enc-sub (URLEncoder/encode (str subnet) "UTF-8")
+        fetch-one (fn [target-cid]
+                    (let [^bytes bs (get-bytes-fn (str base "/artifact/v1/blob/" target-cid "?subnet=" enc-sub))
+                          actual (sha256-hex bs)]
+                      (when (not= actual target-cid)
+                        (throw (ex-info (str "SHA-256 mismatch for " label ": expected " target-cid ", got " actual)
+                                        {:label label :expected target-cid :actual actual})))
+                      bs))
+        ^bytes bs (fetch-one cid)]
+    (if-let [mval (chunk-const/try-parse-chunk-manifest-bytes bs)]
+      (let [manifest (:manifest mval)
+            chunks (get manifest "chunks")
+            total-bytes (long (get manifest "total_bytes"))
+            expected-sha (str/lower-case (str (get manifest "total_sha256")))
+            out (byte-array total-bytes)]
+        (loop [rem chunks off 0]
+          (if-let [ch (first rem)]
+            (let [ch-cid (str/lower-case (str (get ch "cid")))
+                  ch-size (long (get ch "size"))
+                  ^bytes ch-bs (fetch-one ch-cid)]
+              (when (not= (alength ch-bs) ch-size)
+                (throw (ex-info (str "Chunk size mismatch for " label " chunk " (get ch "index"))
+                                {:label label :chunk-cid ch-cid :expected ch-size :actual (alength ch-bs)})))
+              (System/arraycopy ch-bs 0 out off ch-size)
+              (recur (rest rem) (+ off ch-size)))
+            (let [actual-total-sha (sha256-hex out)]
+              (when (not= actual-total-sha expected-sha)
+                (throw (ex-info (str "Assembled SHA-256 mismatch for " label ": expected " expected-sha ", got " actual-total-sha)
+                                {:label label :expected expected-sha :actual actual-total-sha})))
+              out))))
+      bs)))
+
 (defn fetch-prior-actor-cids
   "Fetches `:actor-log-cids` from the published canonical snapshot
    (`plans/tracker.edn`). Returns `{}` only when the snapshot pointer returns
@@ -114,12 +154,7 @@
          (when-not (and (string? cid) (= 64 (count cid)))
            (throw (ex-info "Missing or invalid pointer CID for canonical tracker snapshot"
                            {:path tracker/canonical-snapshot-edn-path :pointer-response ptr-edn})))
-         (let [bs (get-bytes-fn (str base "/artifact/v1/blob/" cid
-                                     "?subnet=" (URLEncoder/encode (str subnet) "UTF-8")))
-               actual (sha256-hex bs)]
-           (when (not= actual cid)
-             (throw (ex-info (str "SHA-256 mismatch for canonical tracker snapshot: expected " cid ", got " actual)
-                             {:expected cid :actual actual})))
+         (let [^bytes bs (fetch-blob-bytes-verified! base subnet cid get-bytes-fn "canonical tracker snapshot")]
            (or (:actor-log-cids (edn/read-string (String. ^bytes bs "UTF-8"))) {})))))))
 
 (defn fetch-actor-log!
@@ -161,13 +196,7 @@
          (when-not (and (string? cid) (= 64 (count cid)))
            (throw (ex-info (str "Missing or invalid pointer CID for actor " actor " at " path)
                            {:actor actor :path path :pointer-response ptr-edn})))
-         (let [blob-url (str base "/artifact/v1/blob/" cid
-                             "?subnet=" (URLEncoder/encode (str subnet) "UTF-8"))
-               bs (get-bytes-fn blob-url)
-               actual (sha256-hex bs)]
-           (when (not= actual cid)
-             (throw (ex-info (str "SHA-256 mismatch for actor " actor ": expected " cid ", got " actual)
-                             {:actor actor :expected cid :actual actual})))
+         (let [^bytes bs (fetch-blob-bytes-verified! base subnet cid get-bytes-fn (str "actor " actor))]
            {:actor (keyword actor-str)
             :cid cid
             :seq (or (:seq ptr-edn) (get-in ptr-edn [:pointer :pointer/seq]))

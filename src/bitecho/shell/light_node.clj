@@ -986,20 +986,69 @@
              (vreset! sync-attempted? true)))))
      (let [st @state-atom
            chain-cids (if state-dir (cache/resolve-read-chain-cids st eff-verb cmd-map) [])
+           hydrate-manifest-if-needed
+           (fn [cur-st blob-or-bytes]
+             (let [raw-bs (if (map? blob-or-bytes) (:blob/bytes blob-or-bytes) blob-or-bytes)
+                   mval (when raw-bs (chunk-const/try-parse-chunk-manifest-bytes raw-bs))]
+               (if-not mval
+                 cur-st
+                 (let [total-sha (get-in mval [:manifest "total_sha256"])]
+                   (if (or (get-in cur-st [:artifact-blobs total-sha])
+                           (get-in cur-st [:blobs total-sha]))
+                     cur-st
+                     (let [disk-a (when state-dir (hydrate-cache-blob! state-dir total-sha state-atom))]
+                       (if (:ok? disk-a)
+                         (cache/inject-hydrated-blob cur-st total-sha (:blob disk-a))
+                         (if (and (= eff-verb "artifact-get") (seq urls))
+                           (let [rres (call-sync-cb!
+                                       #(ln-shared/storage-rpc-reassemble-chunk-manifest!
+                                         state-atom
+                                         mval
+                                         {:subnet (:subnet rpc-opts)
+                                          :voucher (:voucher rpc-opts)
+                                          :spend-dac-id (:spend-dac-id rpc-opts)}
+                                         rpc-opts
+                                         {:fetch-chunk!
+                                          (fn [ch-cid cb]
+                                            (let [hit (some (fn [u]
+                                                              (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u ch-cid rpc-opts)]
+                                                                (when (:ok? r) r)))
+                                                            urls)]
+                                              (if (:ok? hit)
+                                                (cb {:ok? true :bytes (:bytes hit) :transport (:transport hit)})
+                                                (cb {:ok? false :error :chunk-fetch-failed}))))}
+                                         %))]
+                             (if (:ok? rres)
+                               (let [^bytes assembled (:bytes rres)
+                                     ablob (data/make-blob assembled)]
+                                 (when state-dir
+                                   (try (write-cache-blob! state-dir total-sha assembled) (catch Exception _ nil)))
+                                 (when state-atom
+                                   (swap! state-atom assoc-in [:artifact-blobs total-sha] ablob))
+                                 (cache/inject-hydrated-blob cur-st total-sha ablob))
+                               cur-st))
+                           cur-st))))))))
            hyd-st (if (seq chain-cids)
                     (reduce (fn [cur-st target-cid]
-                              (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
-                                (if (:ok? hyd)
-                                  (cache/inject-hydrated-blob cur-st target-cid (:blob hyd))
-                                  (if (and (= eff-verb "artifact-get") (seq urls))
-                                    (let [rem (some (fn [u]
-                                                      (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid rpc-opts)]
-                                                        (when (:ok? r) r)))
-                                                    urls)]
-                                      (if (:ok? rem)
-                                        (cache/inject-hydrated-blob cur-st target-cid (:blob rem))
-                                        cur-st))
-                                    cur-st))))
+                              (if-let [hot (or (get-in cur-st [:artifact-blobs target-cid])
+                                               (get-in cur-st [:blobs target-cid]))]
+                                (hydrate-manifest-if-needed cur-st hot)
+                                (let [hyd (hydrate-cache-blob! state-dir target-cid state-atom)]
+                                  (if (:ok? hyd)
+                                    (-> cur-st
+                                        (cache/inject-hydrated-blob target-cid (:blob hyd))
+                                        (hydrate-manifest-if-needed (:blob hyd)))
+                                    (if (and (= eff-verb "artifact-get") (seq urls))
+                                      (let [rem (some (fn [u]
+                                                        (let [r (fetch-and-hydrate-artifact-blob! state-dir state-atom u target-cid rpc-opts)]
+                                                          (when (:ok? r) r)))
+                                                      urls)]
+                                        (if (:ok? rem)
+                                          (-> cur-st
+                                              (cache/inject-hydrated-blob target-cid (:blob rem))
+                                              (hydrate-manifest-if-needed (:blob rem)))
+                                          cur-st))
+                                      cur-st)))))
                             st
                             chain-cids)
                     st)]
@@ -1608,8 +1657,7 @@
                                   (string? own-pk)
                                   (not (str/blank? own-pk))
                                   (bytes? rpc-sk)
-                                  (bytes? raw-bytes)
-                                  (<= (alength ^bytes raw-bytes) chunk-const/max-rpc-storage-chunk-bytes))
+                                  (bytes? raw-bytes))
             rpc-res (cond
                       (fn? storage-rpc-put-fn)
                       (storage-rpc-put-fn {:blob blob
@@ -3650,9 +3698,7 @@
               rpc-try (when (and (string? blob-pk)
                                  (bytes? rpc-sk)
                                  (or (not (and needs-blob? blob))
-                                     (and (bytes? (:blob/bytes blob))
-                                          (<= (alength ^bytes (:blob/bytes blob))
-                                              chunk-const/max-rpc-storage-chunk-bytes))))
+                                     (bytes? (:blob/bytes blob))))
                         (call-sync-cb!
                          #(ln-shared/storage-rpc-put-artifact!
                            nil
@@ -3671,7 +3717,9 @@
                            %)))]
           (cond
             (:ok? rpc-try)
-            {:ok? true :endpoints [base-url] :confirmed-replicas [base-url] :transport (:transport rpc-try)}
+            (merge {:ok? true :endpoints [base-url] :confirmed-replicas [base-url] :transport (:transport rpc-try)}
+                   (when (:chunked? rpc-try)
+                     (select-keys rpc-try [:chunked? :cid :manifest-cid :total-sha256 :chunks-count :pointer :manifest-blob])))
 
             (ln-shared/storage-rpc-payment-or-enforce-error? rpc-try)
             {:ok? false
@@ -3797,7 +3845,10 @@
          :else res)))))
 
 (defn handle-jvm-artifact-put-chunked!
-  "BIP-044 / BIP-017a JVM light-node handler for `artifact-put-chunked`."
+  "BIP-044 / BIP-017a + FIX-STORAGE-RPC-MULTICHUNK-PUT JVM light-node handler for
+   `artifact-put-chunked`. Routes chunk uploads, manifest upload, and pointer publish
+   over signed `:blob-put-chunk` + `:pointer-put` Storage RPC whenever signing credentials
+   are present (clamping chunk size to `<= 192 KiB` via `chunk-const/plan-rpc-chunk-slices`)."
   [cmd-map state-atom identity relay-url]
   (let [file-path (or (get cmd-map "file") (:file cmd-map))
         sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "devnet.bitecho.org"))
@@ -3809,6 +3860,44 @@
         art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
         base-url (when art-relay (str/replace (relay/normalize-relay-base-url art-relay) #"/+$" ""))
         owner-pk (str/lower-case (str (or (get cmd-map "owner_pubkey") (:pubkey-hex identity) "")))
+        rpc-sk (:privkey-bytes identity)
+        can-rpc? (and (string? owner-pk) (not (str/blank? owner-pk)) (bytes? rpc-sk))
+        voucher (or (get cmd-map "voucher") (:voucher cmd-map))
+        spend-dac-id (or (get cmd-map "spend_dac_id") (:spend-dac-id cmd-map))
+        rpc-opts (when can-rpc?
+                   {:pubkey-hex owner-pk
+                    :privkey-bytes rpc-sk
+                    :relay-url base-url
+                    :relay-only? true
+                    :wire-available? false
+                    :state-snapshot (select-keys @state-atom [:epoch :spend-dacs :faucet-spend-dacs])})
+        rpc-io {:send-http-rpc! jvm-http-rpc-sender!}
+        upload-chunk-rpc-with-retry!
+        (fn [^bytes raw-bytes content-type expected-cid max-retries]
+          (loop [n 0]
+            (let [res (call-sync-cb!
+                       #(ln-shared/storage-rpc-put-chunk!
+                         state-atom
+                         {:cid expected-cid
+                          :bytes raw-bytes
+                          :media-type content-type
+                          :subnet sub-str
+                          :voucher voucher
+                          :spend-dac-id spend-dac-id}
+                         rpc-opts
+                         rpc-io
+                         %))]
+              (cond
+                (:ok? res) {:ok? true :cid expected-cid :transport (:transport res)}
+                (ln-shared/storage-rpc-payment-or-enforce-error? res)
+                {:ok? false :status (:status res)
+                 :error (name (or (:rpc-error res) (:error res) :storage-rpc-failed))}
+                (< n max-retries)
+                (do (Thread/sleep (core-infra/compute-retry-after-delay-ms nil n))
+                    (recur (inc n)))
+                :else
+                {:ok? false :status (:status res)
+                 :error (name (or (:rpc-error res) (:error res) :chunk-upload-failed))}))))
         f (when (and (string? file-path) (not (str/blank? file-path))) (io/file file-path))]
     (cond
       (or (nil? f) (not (.exists f)))
@@ -3819,7 +3908,9 @@
 
       :else
       (let [total-bytes (.length f)
-            plan (chunk-const/plan-chunk-slices total-bytes req-chunk)]
+            plan (if can-rpc?
+                   (chunk-const/plan-rpc-chunk-slices total-bytes req-chunk)
+                   (chunk-const/plan-chunk-slices total-bytes req-chunk))]
         (if-not (:ok? plan)
           {:response {"ok" false "error" (name (:error plan)) "detail" (:reason plan)}}
           (let [client (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 15)) (.build))
@@ -3838,13 +3929,17 @@
                             (.readFully raf buf)
                             (.update total-md buf)
                             (let [ch-cid (fressian/bytes->hex (crypto/sha256 buf))
-                                  blob-signer (or (:privkey-bytes identity)
-                                                  (when-let [kprov (:key-provider identity)]
-                                                    #(kp/sign kprov %)))
-                                  ures (jvm-upload-blob-with-retry!
-                                        client base-url buf "application/octet-stream" ch-cid
-                                        chunk-const/default-max-retries-per-chunk
-                                        blob-signer owner-pk)]
+                                  ures (if can-rpc?
+                                         (upload-chunk-rpc-with-retry!
+                                          buf "application/octet-stream" ch-cid
+                                          chunk-const/default-max-retries-per-chunk)
+                                         (let [blob-signer (or (:privkey-bytes identity)
+                                                               (when-let [kprov (:key-provider identity)]
+                                                                 #(kp/sign kprov %)))]
+                                           (jvm-upload-blob-with-retry!
+                                            client base-url buf "application/octet-stream" ch-cid
+                                            chunk-const/default-max-retries-per-chunk
+                                            blob-signer owner-pk)))]
                               (if-not (:ok? ures)
                                 {:ok? false :error "chunk-upload-failed" :detail (:error ures) :chunk-index index :chunk-cid ch-cid}
                                 (recur (rest remaining) (conj acc {"index" index "cid" ch-cid "size" size})))))))
@@ -3872,13 +3967,17 @@
                       (let [jcs-bytes (fressian/utf8->bytes (:jcs-json built))
                             blob-cid (:blob-cid built)
                             mcid (:manifest-cid built)
-                            blob-signer (or (:privkey-bytes identity)
-                                            (when-let [kprov (:key-provider identity)]
-                                              #(kp/sign kprov %)))
-                            mres (jvm-upload-blob-with-retry!
-                                  client base-url jcs-bytes "application/json" blob-cid
-                                  chunk-const/default-max-retries-per-chunk
-                                  blob-signer owner-pk)]
+                            mres (if can-rpc?
+                                   (upload-chunk-rpc-with-retry!
+                                    jcs-bytes "application/json" blob-cid
+                                    chunk-const/default-max-retries-per-chunk)
+                                   (let [blob-signer (or (:privkey-bytes identity)
+                                                         (when-let [kprov (:key-provider identity)]
+                                                           #(kp/sign kprov %)))]
+                                     (jvm-upload-blob-with-retry!
+                                      client base-url jcs-bytes "application/json" blob-cid
+                                      chunk-const/default-max-retries-per-chunk
+                                      blob-signer owner-pk)))]
                         (if-not (:ok? mres)
                           {:response {"ok" false "error" "manifest-blob-upload-failed" "detail" (:error mres)}}
                           (if (or (nil? path-str) (str/blank? (str path-str)))
@@ -3902,26 +4001,48 @@
                                             :pointer/target blob-cid
                                             :pointer/leader-term 1
                                             :pointer/proof {:proof/type :self}})
-                                      preq (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/pointer")))
-                                               (.timeout (Duration/ofSeconds 15))
-                                               (.header "Content-Type" "application/edn")
-                                               (.POST (HttpRequest$BodyPublishers/ofString (pr-str ptr)))
-                                               (.build))
-                                      pres (.send client preq (HttpResponse$BodyHandlers/ofString))]
-                                  (if (= 200 (.statusCode pres))
+                                      ptr-outcome
+                                      (if can-rpc?
+                                        (let [pres (call-sync-cb!
+                                                    #(ln-shared/storage-rpc-pointer-put!
+                                                      state-atom
+                                                      {:pointer ptr
+                                                       :subnet sub-str
+                                                       :path clean-path
+                                                       :voucher voucher
+                                                       :spend-dac-id spend-dac-id}
+                                                      rpc-opts
+                                                      rpc-io
+                                                      %))]
+                                          (if (:ok? pres)
+                                            {:ok? true :transport (:transport pres)}
+                                            {:ok? false
+                                             :status (:status pres)
+                                             :detail (name (or (:rpc-error pres) (:error pres) :pointer-upload-failed))}))
+                                        (let [preq (-> (HttpRequest/newBuilder (URI/create (str base-url "/artifact/v1/pointer")))
+                                                       (.timeout (Duration/ofSeconds 15))
+                                                       (.header "Content-Type" "application/edn")
+                                                       (.POST (HttpRequest$BodyPublishers/ofString (pr-str ptr)))
+                                                       (.build))
+                                              pres (.send client preq (HttpResponse$BodyHandlers/ofString))]
+                                          (if (= 200 (.statusCode pres))
+                                            {:ok? true}
+                                            {:ok? false :status (.statusCode pres) :detail (.body pres)})))]
+                                  (if (:ok? ptr-outcome)
                                     (do
                                       (swap! state-atom
                                              (fn [st]
                                                (-> st
                                                    (assoc-in [:artifact-min-seqs [sub-str clean-path]] seq-num)
                                                    (assoc-in [:artifact-pointers [sub-str clean-path]] ptr))))
-                                      {:response {"ok" true "subnet_id" sub-str "path" clean-path "seq" seq-num
-                                                  "cid" blob-cid "manifest_cid" mcid
-                                                  "total_bytes" total-bytes "total_sha256" total-sha256
-                                                  "chunk_size" eff-cs "chunks_count" (count slices)
-                                                  "confirmed_replicas" [base-url]}})
+                                      {:response (cond-> {"ok" true "subnet_id" sub-str "path" clean-path "seq" seq-num
+                                                          "cid" blob-cid "manifest_cid" mcid
+                                                          "total_bytes" total-bytes "total_sha256" total-sha256
+                                                          "chunk_size" eff-cs "chunks_count" (count slices)
+                                                          "confirmed_replicas" [base-url]}
+                                                   (:transport ptr-outcome) (assoc "transport" (name (:transport ptr-outcome))))})
                                     {:response {"ok" false "error" "artifact-pointer-upload-failed"
-                                                "status" (.statusCode pres) "detail" (.body pres)
+                                                "status" (:status ptr-outcome) "detail" (:detail ptr-outcome)
                                                 "cid" blob-cid "manifest_cid" mcid}}))))))))))))))))))
 
 (defn handle-jvm-artifact-get-chunked!

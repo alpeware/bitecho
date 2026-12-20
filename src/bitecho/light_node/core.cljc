@@ -40,6 +40,7 @@
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
             [bitecho.status.core :as status-core]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.edn :as edn]
@@ -9033,27 +9034,43 @@
                       "diagnose" diag}
            :net-envelopes []
            :stdout-events []}))
-      (let [next-state (cond-> (-> state
+      (let [chunked? (boolean (and (true? (:chunked? net-receipt))
+                                   (map? (:manifest-blob net-receipt))
+                                   (map? (:pointer net-receipt))))
+            eff-pointer (if chunked? (:pointer net-receipt) pointer)
+            manifest-blob (when chunked? (:manifest-blob net-receipt))
+            manifest-blob-cid (when chunked? (or (:cid net-receipt) (:blob/cid manifest-blob)))
+            eff-cid (if chunked? manifest-blob-cid cid)
+            next-state (cond-> (-> state
                                    (assoc-in [:artifact-blobs cid] blob)
-                                   (assoc-in [:artifact-pointers [subnet path]] pointer)
+                                   (assoc-in [:artifact-pointers [subnet path]] eff-pointer)
                                    (assoc-in [:artifact-min-seqs [subnet path]] seq))
+                         (and chunked? manifest-blob-cid manifest-blob)
+                         (assoc-in [:artifact-blobs manifest-blob-cid] manifest-blob)
                          (pos? burn-amt)
                          (update-in [:local-accounting :burned-ech] (fnil + 0) burn-amt)
                          (and (pos? burn-amt) (some? (get-in state [:account :spendable])))
-                         (update-in [:account :spendable] #(max 0 (- (long %) burn-amt))))]
+                         (update-in [:account :spendable] #(max 0 (- (long %) burn-amt))))
+            cache-effs (cond-> [{:effect :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
+                         (and chunked? manifest-blob-cid manifest-blob)
+                         (conj {:effect :put-cache-blob :cid manifest-blob-cid :bytes (:blob/bytes manifest-blob)}))]
         {:ok? true
          :state next-state
-         :response {"ok" true
-                    "subnet_id" subnet
-                    "path" path
-                    "cid" cid
-                    "seq" seq
-                    "size_bytes" (fressian/count-bytes (:blob/bytes blob))
-                    "confirmed_replicas" confirmed
-                    "burn" burn-amt
-                    "blob" blob
-                    "pointer" pointer}
-         :cache-effects [{:effect :put-cache-blob :cid cid :bytes (:blob/bytes blob)}]
+         :response (cond-> {"ok" true
+                            "subnet_id" subnet
+                            "path" path
+                            "cid" eff-cid
+                            "seq" seq
+                            "size_bytes" (fressian/count-bytes (:blob/bytes blob))
+                            "confirmed_replicas" confirmed
+                            "burn" burn-amt
+                            "blob" blob
+                            "pointer" eff-pointer}
+                     chunked? (assoc "chunked" true
+                                     "total_sha256" cid
+                                     "manifest_cid" (:manifest-cid net-receipt)
+                                     "chunks_count" (:chunks-count net-receipt)))
+         :cache-effects cache-effs
          :net-envelopes []
          :stdout-events []}))))
 
@@ -9310,6 +9327,32 @@
                  :net-envelopes (if rep-envelope [rep-envelope] [])
                  :stdout-events []}))))))))
 
+(defn- resolve-artifact-get-blob-payload
+  "If `blob` is a canonical BIP-017a v1 chunk manifest and its verified reassembled payload
+   (`total_sha256`) is present in `state`, transparently returns the reassembled bytes and
+   chunked metadata; otherwise returns `blob` verbatim."
+  [state blob cid path]
+  (let [mval (chunk-const/try-parse-chunk-manifest-bytes (:blob/bytes blob))
+        total-sha (when mval (get-in mval [:manifest "total_sha256"]))
+        assembled-blob (when total-sha
+                         (or (get-in state [:artifact-blobs total-sha])
+                             (get-in state [:blobs total-sha])))]
+    (if (and mval assembled-blob (data/verify-blob assembled-blob))
+      (let [bs (:blob/bytes assembled-blob)
+            mt (or (get-in mval [:manifest "content_type"])
+                   (infer-artifact-media-type path (:blob/media-type assembled-blob)))]
+        {:bs bs
+         :cid total-sha
+         :media-type mt
+         :chunked? true
+         :total-sha256 total-sha
+         :manifest-blob-cid cid
+         :manifest-cid (:manifest-cid mval)})
+      {:bs (:blob/bytes blob)
+       :cid cid
+       :media-type (infer-artifact-media-type path (:blob/media-type blob))
+       :chunked? false})))
+
 (defn- exec-artifact-get
   [state effective-map sub-id]
   (let [subnet (str (or (get effective-map "subnet_id")
@@ -9336,26 +9379,32 @@
                       "cid" explicit-cid}
            :net-envelopes []
            :stdout-events []}
-          (let [bs (:blob/bytes blob)
+          (let [resolved (resolve-artifact-get-blob-payload state blob explicit-cid (when ptr (:pointer/path ptr)))
+                bs (:bs resolved)
                 hex (basalt/bytes->hex bs)
                 text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
                 ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
-                mt (infer-artifact-media-type (when ptr (:pointer/path ptr)) (:blob/media-type blob))]
+                mt (:media-type resolved)]
             {:state state
-             :response {"ok" true
-                        "subnet_id" (or (when ptr (:pointer/subnet ptr)) subnet)
-                        "path" (or (when ptr (:pointer/path ptr)) "")
-                        "cid" explicit-cid
-                        "seq" (long (or (when ptr (:pointer/seq ptr)) 1))
-                        "authority" (or (when ptr (:pointer/authority ptr)) "")
-                        "signature_verified" ptr-ok?
-                        "media_type" mt
-                        "size_bytes" (fressian/count-bytes bs)
-                        "hex" hex
-                        "data_hex" hex
-                        "text" text
-                        "data" text
-                        "pointer" ptr}
+             :response (cond-> {"ok" true
+                                "subnet_id" (or (when ptr (:pointer/subnet ptr)) subnet)
+                                "path" (or (when ptr (:pointer/path ptr)) "")
+                                "cid" (:cid resolved)
+                                "seq" (long (or (when ptr (:pointer/seq ptr)) 1))
+                                "authority" (or (when ptr (:pointer/authority ptr)) "")
+                                "signature_verified" ptr-ok?
+                                "media_type" mt
+                                "size_bytes" (fressian/count-bytes bs)
+                                "hex" hex
+                                "data_hex" hex
+                                "text" text
+                                "data" text
+                                "pointer" ptr}
+                         (:chunked? resolved)
+                         (assoc "chunked" true
+                                "total_sha256" (:total-sha256 resolved)
+                                "manifest_blob_cid" (:manifest-blob-cid resolved)
+                                "manifest_cid" (:manifest-cid resolved)))
              :net-envelopes []
              :stdout-events []})))
       (let [tomb (or (get-in state [:artifact-tombstones [subnet path]])
@@ -9438,16 +9487,17 @@
              :stdout-events []})
 
           :else
-          (let [bs (:blob/bytes blob)
+          (let [resolved (resolve-artifact-get-blob-payload state blob cid path)
+                bs (:bs resolved)
                 hex (basalt/bytes->hex bs)
                 text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
                 ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
-                mt (infer-artifact-media-type path (:blob/media-type blob))]
+                mt (:media-type resolved)]
             {:state state
              :response (cond-> {"ok" true
                                 "subnet_id" (:pointer/subnet ptr subnet)
                                 "path" path
-                                "cid" cid
+                                "cid" (:cid resolved)
                                 "seq" (:pointer/seq ptr)
                                 "authority" (:pointer/authority ptr)
                                 "signature_verified" ptr-ok?
@@ -9458,7 +9508,12 @@
                                 "text" text
                                 "data" text
                                 "pointer" ptr}
-                         served-by (assoc "served_by_replica" served-by))
+                         served-by (assoc "served_by_replica" served-by)
+                         (:chunked? resolved)
+                         (assoc "chunked" true
+                                "total_sha256" (:total-sha256 resolved)
+                                "manifest_blob_cid" (:manifest-blob-cid resolved)
+                                "manifest_cid" (:manifest-cid resolved)))
              :net-envelopes []
              :stdout-events []}))))))
 

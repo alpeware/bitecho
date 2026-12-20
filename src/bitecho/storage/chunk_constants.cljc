@@ -5,6 +5,7 @@
    (Rules 1, 2, 5)."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            #?(:clj [clojure.data.json :as json])
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -566,6 +567,56 @@
             :total-bytes tb
             :slices slices
             :effects (vec effects)}))))))
+
+(defn plan-rpc-chunk-slices
+  "Pure Sans-IO Storage-RPC chunk slice planner (FIX-STORAGE-RPC-MULTICHUNK-PUT):
+   - Defaults `requested-chunk-size` to `max-rpc-storage-chunk-bytes` (192 KiB).
+   - Clamps `requested-chunk-size` to `max-rpc-storage-chunk-bytes` via `clamp-cap`
+     so every slice fits strictly within `:blob-put-chunk` MTU (`<= 196,608 B`),
+     emitting a counted `:cap-ceiling-clamped` `:diagnose` effect when exceeded (Rule 5).
+   - Delegates slice bounds & contiguous range invariants to `plan-chunk-slices`."
+  ([total-bytes] (plan-rpc-chunk-slices total-bytes nil))
+  ([total-bytes requested-chunk-size]
+   (if (and (some? requested-chunk-size)
+            (or (not (integer-number? requested-chunk-size))
+                (< (long requested-chunk-size) min-chunk-bytes)))
+     (plan-chunk-slices total-bytes requested-chunk-size)
+     (let [raw-cs (long (or requested-chunk-size max-rpc-storage-chunk-bytes))
+           {:keys [value effects]} (clamp-cap :rpc-chunk-bytes max-rpc-storage-chunk-bytes raw-cs)
+           plan (plan-chunk-slices total-bytes value)]
+       (if (:ok? plan)
+         (update plan :effects #(into (vec effects) %))
+         (update plan :effects #(into (vec effects) %)))))))
+
+(defn try-parse-chunk-manifest-bytes
+  "Pure Sans-IO detector & fail-closed validator for BIP-017a v1 chunk manifest JSON blobs.
+   Returns `{:ok? true :manifest <norm-m> :manifest-cid <cid> :effects []}` when `raw-bytes`
+   is a canonical BIP-017a chunk manifest; returns `nil` for arbitrary non-manifest blobs
+   (EDN, binary, plain text, or unrelated JSON)."
+  [raw-bytes]
+  (when (some? raw-bytes)
+    (let [n (fressian/count-bytes raw-bytes)]
+      (when (and (pos? n) (<= n max-chunk-bytes))
+        (let [s (try (fressian/bytes->utf8 raw-bytes)
+                     (catch #?(:clj Exception :cljs :default) _ nil))
+              trimmed (when (string? s) (str/trim s))]
+          (when (and (string? trimmed)
+                     (str/starts-with? trimmed "{")
+                     (str/ends-with? trimmed "}")
+                     (str/includes? trimmed "\"chunks\"")
+                     (str/includes? trimmed "\"total_sha256\""))
+            (let [parsed (try
+                           #?(:clj (json/read-str trimmed)
+                              :cljs (js->clj (js/JSON.parse trimmed)))
+                           (catch #?(:clj Exception :cljs :default) _ nil))]
+              (when (and (map? parsed)
+                         (= 1 (get parsed "version"))
+                         (contains? parsed "chunks")
+                         (contains? parsed "total_sha256")
+                         (contains? parsed "chunk_size"))
+                (let [val-res (validate-manifest parsed)]
+                  (when (:ok? val-res)
+                    val-res))))))))))
 
 (defn build-chunk-manifest
   "Pure Sans-IO BIP-017a v1 manifest builder for `artifact-put-chunked`:

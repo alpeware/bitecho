@@ -8,6 +8,7 @@
             [bitecho.cache.core :as cache]
             [bitecho.cap.datalog :as cap-dl]
             [bitecho.config.flags :as flags]
+            [bitecho.core.data :as data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
@@ -20,6 +21,7 @@
             [bitecho.light-node.mcp :as mcp]
             [bitecho.light-node.runtime :as light-rt]
             [bitecho.state.root :as state-root]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as rpc]
             #?(:clj [clojure.edn :as edn]
@@ -2589,48 +2591,71 @@
              (contains? direct-refusal-errors err)
              (contains? storage-semantic-errors rpc-err)))))
 
+(defn- retarget-and-resign-pointer
+  "Re-targets `pointer` to `target-cid` and re-signs via `data/sign-pointer` when `privkey-bytes`
+   is supplied, preserving `:pointer/timestamp` and `:pointer/replicas`."
+  [pointer target-cid privkey-bytes]
+  (let [retargeted (cond-> (assoc pointer :pointer/target target-cid)
+                     (contains? pointer :pointer/cid) (assoc :pointer/cid target-cid)
+                     (nil? (:pointer/proof pointer)) (assoc :pointer/proof {:proof/type :self})
+                     (nil? (:pointer/leader-term pointer)) (assoc :pointer/leader-term 1))]
+    (if privkey-bytes
+      (cond-> (data/sign-pointer privkey-bytes retargeted)
+        (:pointer/timestamp pointer) (assoc :pointer/timestamp (:pointer/timestamp pointer))
+        (seq (:pointer/replicas pointer)) (assoc :pointer/replicas (:pointer/replicas pointer)))
+      retargeted)))
+
 (defn storage-rpc-put-artifact!
-  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Orchestrates signed `:blob-put-chunk` (for
-   blobs `<= 192 KiB`) followed by `:pointer-put` (when `:pointer` is present) over
-   wire-first storage RPC with transparent `/relay/v1/send` fallback.
-   Blobs `> 192 KiB` fail closed with `:chunk-length-exceeds-mtu`, counted diagnostic,
-   and `:fallback-required? true` so callers can chunk or fall back explicitly."
-  [state-atom {:keys [blob pointer subnet voucher spend-dac-id]} opts io on-done]
+  "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b + FIX-STORAGE-RPC-MULTICHUNK-PUT:
+   Orchestrates signed `:blob-put-chunk` + `:pointer-put` over wire-first storage RPC
+   with transparent `/relay/v1/send` fallback.
+   - Blobs `<= 192 KiB` upload as a single `:blob-put-chunk` followed by `:pointer-put`.
+   - Blobs `> 192 KiB` (unless `:single-chunk-only? true` in `opts`) transparently slice
+     into `<= 192 KiB` chunks via `chunk-const/plan-rpc-chunk-slices`, upload each chunk
+     via signed `:blob-put-chunk`, upload the canonical BIP-017a v1 chunk manifest via
+     signed `:blob-put-chunk`, and publish the re-signed pointer targeting the manifest
+     blob CID via signed `:pointer-put`. Partial chunk or manifest failures fail closed
+     with counted `:diagnose` and never publish a dangling pointer (Rule 5)."
+  [state-atom {:keys [blob pointer subnet voucher spend-dac-id chunk-size grace-epochs max-bytes]} opts io on-done]
   (let [emit-diag! (:emit-diagnose! io)
         record-diag! (fn [diag]
                        (when diag
-                         (when (atom-instance? state-atom)
-                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
-                         (when (fn? emit-diag!) (emit-diag! diag))))
+                         (let [reason (or (:reason diag) (:kind diag))]
+                           (when (and reason (atom-instance? state-atom))
+                             (swap! state-atom update-in [:diagnostics reason] (fnil inc 0)))
+                           (when (fn? emit-diag!) (emit-diag! diag)))))
         raw-bytes (when (map? blob) (:blob/bytes blob))
         cid (when (map? blob) (or (:blob/cid blob) (when raw-bytes (crypto/sha256-hex raw-bytes))))
         media-type (when (map? blob) (or (:blob/media-type blob) "application/octet-stream"))
         ptr-subnet (or subnet (:pointer/subnet pointer))
         ptr-path (:pointer/path pointer)
-        put-pointer! (fn [blob-res]
-                       (if pointer
+        put-pointer! (fn [eff-pointer blob-res extra-res]
+                       (if eff-pointer
                          (storage-rpc-pointer-put!
                           state-atom
-                          {:pointer pointer
+                          {:pointer eff-pointer
                            :subnet ptr-subnet
-                           :path ptr-path
+                           :path (or (:pointer/path eff-pointer) ptr-path)
                            :voucher voucher
                            :spend-dac-id spend-dac-id}
                           opts
                           io
                           (fn [ptr-res]
                             (if (:ok? ptr-res)
-                              (on-done {:ok? true
-                                        :storage-rpc? true
-                                        :transport (:transport ptr-res)
-                                        :blob-res blob-res
-                                        :pointer-res ptr-res})
+                              (on-done (merge {:ok? true
+                                               :storage-rpc? true
+                                               :transport (or (:transport ptr-res) (:transport blob-res))
+                                               :blob-res blob-res
+                                               :pointer-res ptr-res}
+                                              extra-res))
                               (on-done (assoc ptr-res :stage :pointer-put)))))
-                         (on-done {:ok? true
-                                   :transport (:transport blob-res)
-                                   :blob-res blob-res})))]
+                         (on-done (merge {:ok? true
+                                          :storage-rpc? true
+                                          :transport (:transport blob-res)
+                                          :blob-res blob-res}
+                                         extra-res))))]
     (cond
-      (and blob raw-bytes (> (byte-len raw-bytes) rpc/max-blob-chunk-bytes))
+      (and blob raw-bytes (> (byte-len raw-bytes) rpc/max-blob-chunk-bytes) (true? (:single-chunk-only? opts)))
       (let [diag {:effect :diagnose
                   :type :diagnose
                   :reason :chunk-length-exceeds-mtu
@@ -2642,6 +2667,144 @@
                   :error :chunk-length-exceeds-mtu
                   :fallback-required? true
                   :diagnose diag}))
+
+      (and blob raw-bytes (> (byte-len raw-bytes) rpc/max-blob-chunk-bytes))
+      (let [total-bytes (byte-len raw-bytes)
+            plan (chunk-const/plan-rpc-chunk-slices total-bytes chunk-size)]
+        (doseq [eff (:effects plan)] (record-diag! eff))
+        (if-not (:ok? plan)
+          (let [diag {:effect :diagnose
+                      :type :diagnose
+                      :reason (or (:error plan) :chunk-plan-failed)
+                      :op :blob-put-chunk
+                      :detail (:reason plan)
+                      :size-bytes total-bytes}]
+            (record-diag! diag)
+            (on-done {:ok? false
+                      :stage :plan-chunks
+                      :error (or (:error plan) :chunk-plan-failed)
+                      :detail (:reason plan)
+                      :diagnose diag}))
+          (let [slices (:slices plan)
+                eff-cs (:chunk-size plan)
+                owner-pk (str/lower-case (str (or (:pubkey-hex opts)
+                                                  (:pubkey opts)
+                                                  (:pointer/authority pointer)
+                                                  "")))
+                art-name (if (and (string? ptr-path) (not (str/blank? ptr-path)))
+                           (last (str/split ptr-path #"/"))
+                           "artifact.bin")]
+            (letfn [(upload-slice! [idx acc last-transport]
+                      (if (>= idx (count slices))
+                        (let [built (chunk-const/build-chunk-manifest
+                                     {:artifact-name art-name
+                                      :content-type media-type
+                                      :chunk-size eff-cs
+                                      :total-bytes total-bytes
+                                      :total-sha256 cid
+                                      :state-owner owner-pk
+                                      :grace-epochs (or grace-epochs chunk-const/min-grace-epochs)
+                                      :max-bytes max-bytes
+                                      :chunks acc})]
+                          (if-not (:ok? built)
+                            (let [diag {:effect :diagnose
+                                        :type :diagnose
+                                        :reason (or (:error built) :invalid-manifest)
+                                        :op :blob-put-chunk
+                                        :detail (:reason built)}]
+                              (record-diag! diag)
+                              (on-done {:ok? false
+                                        :stage :build-manifest
+                                        :error (or (:error built) :invalid-manifest)
+                                        :detail (:reason built)
+                                        :diagnose diag}))
+                            (let [manifest-bytes (fressian/utf8->bytes (:jcs-json built))
+                                  manifest-blob-cid (:blob-cid built)
+                                  manifest-cid (:manifest-cid built)]
+                              (if (> (byte-len manifest-bytes) rpc/max-blob-chunk-bytes)
+                                (let [diag {:effect :diagnose
+                                            :type :diagnose
+                                            :reason :chunk-length-exceeds-mtu
+                                            :op :blob-put-chunk
+                                            :stage :manifest-put
+                                            :size-bytes (byte-len manifest-bytes)
+                                            :max-bytes rpc/max-blob-chunk-bytes}]
+                                  (record-diag! diag)
+                                  (on-done {:ok? false
+                                            :stage :manifest-put
+                                            :error :chunk-length-exceeds-mtu
+                                            :diagnose diag}))
+                                (storage-rpc-put-chunk!
+                                 state-atom
+                                 {:cid manifest-blob-cid
+                                  :bytes manifest-bytes
+                                  :media-type "application/json"
+                                  :subnet ptr-subnet
+                                  :voucher voucher
+                                  :spend-dac-id spend-dac-id}
+                                 opts
+                                 io
+                                 (fn [mres]
+                                   (if-not (:ok? mres)
+                                     (let [diag {:effect :diagnose
+                                                 :type :diagnose
+                                                 :reason :manifest-upload-failed
+                                                 :op :blob-put-chunk
+                                                 :manifest-cid manifest-cid
+                                                 :error (:error mres)}]
+                                       (record-diag! diag)
+                                       (on-done (assoc mres
+                                                       :stage :manifest-put
+                                                       :manifest-cid manifest-cid
+                                                       :diagnose diag)))
+                                     (let [eff-ptr (when pointer
+                                                     (retarget-and-resign-pointer
+                                                      pointer manifest-blob-cid (:privkey-bytes opts)))
+                                           mblob (data/make-blob manifest-bytes "application/json")
+                                           extra (cond-> {:chunked? true
+                                                          :cid manifest-blob-cid
+                                                          :manifest-cid manifest-cid
+                                                          :total-bytes total-bytes
+                                                          :total-sha256 cid
+                                                          :chunk-size eff-cs
+                                                          :chunks-count (count acc)
+                                                          :manifest-blob mblob}
+                                                   eff-ptr (assoc :pointer eff-ptr))]
+                                       (put-pointer! eff-ptr
+                                                     (assoc mres :transport (or (:transport mres) last-transport))
+                                                     extra)))))))))
+                        (let [{:keys [index offset size]} (nth slices idx)
+                              ch-bytes (slice-bytes raw-bytes offset (+ offset size))
+                              ch-cid (crypto/sha256-hex ch-bytes)]
+                          (storage-rpc-put-chunk!
+                           state-atom
+                           {:cid ch-cid
+                            :bytes ch-bytes
+                            :media-type "application/octet-stream"
+                            :subnet ptr-subnet
+                            :voucher voucher
+                            :spend-dac-id spend-dac-id}
+                           opts
+                           io
+                           (fn [cres]
+                             (if-not (:ok? cres)
+                               (let [diag {:effect :diagnose
+                                           :type :diagnose
+                                           :reason :chunk-upload-failed
+                                           :op :blob-put-chunk
+                                           :chunk-index index
+                                           :chunk-cid ch-cid
+                                           :error (:error cres)}]
+                                 (record-diag! diag)
+                                 (on-done (assoc cres
+                                                 :stage :blob-put-chunk
+                                                 :chunk-index index
+                                                 :chunk-cid ch-cid
+                                                 :diagnose diag)))
+                               (upload-slice! (inc idx)
+                                              (conj acc {"index" index "cid" ch-cid "size" size})
+                                              (or (:transport cres) last-transport))))))))]
+              (upload-slice! 0 [] nil)))))
 
       (and blob raw-bytes)
       (storage-rpc-put-chunk!
@@ -2656,11 +2819,11 @@
        io
        (fn [blob-res]
          (if (:ok? blob-res)
-           (put-pointer! blob-res)
+           (put-pointer! pointer blob-res nil)
            (on-done (assoc blob-res :stage :blob-put-chunk)))))
 
       :else
-      (put-pointer! nil))))
+      (put-pointer! pointer nil nil))))
 
 (defn storage-rpc-get-blob!
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 3b: Fetches a content-addressed blob of any size
@@ -2754,6 +2917,136 @@
                                            :actual-cid actual-cid
                                            :diagnose diag})))))))))))]
         (fetch-next! 0 [] 0 nil)))))
+
+(defn storage-rpc-reassemble-chunk-manifest!
+  "FIX-STORAGE-RPC-MULTICHUNK-PUT: Reassembles a validated BIP-017a v1 chunk manifest
+   (`manifest-val` from `chunk-const/try-parse-chunk-manifest-bytes`) by fetching every
+   chunk via `(:fetch-chunk! io)` or `storage-rpc-get-blob!`, verifying per-chunk size
+   and SHA-256, concatenating in index order, and verifying `total_bytes` + `total_sha256`
+   fail-closed with counted `:diagnose` (Rule 5)."
+  [state-atom manifest-val {:keys [subnet voucher spend-dac-id]} opts io on-done]
+  (let [emit-diag! (:emit-diagnose! io)
+        record-diag! (fn [diag]
+                       (when diag
+                         (when (atom-instance? state-atom)
+                           (swap! state-atom update-in [:diagnostics (:reason diag)] (fnil inc 0)))
+                         (when (fn? emit-diag!) (emit-diag! diag))))
+        manifest (or (:manifest manifest-val) manifest-val)
+        chunks (vec (or (get manifest "chunks") []))
+        total-bytes (long (or (get manifest "total_bytes") 0))
+        expected-sha (some-> (get manifest "total_sha256") str str/lower-case str/trim)
+        fetch-chunk! (or (:fetch-chunk! io)
+                         (fn [ch-cid cb]
+                           (storage-rpc-get-blob!
+                            state-atom
+                            {:cid ch-cid
+                             :subnet subnet
+                             :voucher voucher
+                             :spend-dac-id spend-dac-id}
+                            opts
+                            io
+                            cb)))]
+    (if (or (empty? chunks) (not (pos? total-bytes)) (nil? expected-sha))
+      (on-done {:ok? false :error :invalid-manifest})
+      (letfn [(fetch-idx! [idx acc last-transport]
+                (if (>= idx (count chunks))
+                  (let [assembled (concat-byte-chunks acc)
+                        actual-len (byte-len assembled)
+                        actual-sha (crypto/sha256-hex assembled)]
+                    (cond
+                      (not= actual-len total-bytes)
+                      (let [diag {:effect :diagnose
+                                  :type :diagnose
+                                  :reason :manifest-total-bytes-mismatch
+                                  :expected-bytes total-bytes
+                                  :actual-bytes actual-len}]
+                        (record-diag! diag)
+                        (on-done {:ok? false
+                                  :error :manifest-total-bytes-mismatch
+                                  :expected-bytes total-bytes
+                                  :actual-bytes actual-len
+                                  :diagnose diag}))
+
+                      (not= actual-sha expected-sha)
+                      (let [diag {:effect :diagnose
+                                  :type :diagnose
+                                  :reason :manifest-total-sha256-mismatch
+                                  :expected-sha256 expected-sha
+                                  :actual-sha256 actual-sha}]
+                        (record-diag! diag)
+                        (on-done {:ok? false
+                                  :error :manifest-total-sha256-mismatch
+                                  :expected-sha256 expected-sha
+                                  :actual-sha256 actual-sha
+                                  :diagnose diag}))
+
+                      :else
+                      (on-done {:ok? true
+                                :cid expected-sha
+                                :bytes assembled
+                                :size-bytes actual-len
+                                :manifest-cid (:manifest-cid manifest-val)
+                                :manifest manifest
+                                :transport last-transport})))
+                  (let [ch (nth chunks idx)
+                        ch-cid (str/lower-case (str (get ch "cid")))
+                        ch-size (long (get ch "size"))]
+                    (fetch-chunk!
+                     ch-cid
+                     (fn [res]
+                       (if-not (:ok? res)
+                         (let [diag {:effect :diagnose
+                                     :type :diagnose
+                                     :reason :chunk-fetch-failed
+                                     :chunk-index idx
+                                     :chunk-cid ch-cid
+                                     :error (:error res)}]
+                           (record-diag! diag)
+                           (on-done (assoc res
+                                           :ok? false
+                                           :stage :chunk-fetch
+                                           :chunk-index idx
+                                           :chunk-cid ch-cid
+                                           :diagnose diag)))
+                         (let [bs (:bytes res)
+                               got-len (if bs (byte-len bs) 0)
+                               got-sha (when bs (crypto/sha256-hex bs))]
+                           (cond
+                             (not= got-len ch-size)
+                             (let [diag {:effect :diagnose
+                                         :type :diagnose
+                                         :reason :chunk-size-mismatch
+                                         :chunk-index idx
+                                         :chunk-cid ch-cid
+                                         :expected-size ch-size
+                                         :actual-size got-len}]
+                               (record-diag! diag)
+                               (on-done {:ok? false
+                                         :error :chunk-size-mismatch
+                                         :chunk-index idx
+                                         :chunk-cid ch-cid
+                                         :diagnose diag}))
+
+                             (not= got-sha ch-cid)
+                             (let [diag {:effect :diagnose
+                                         :type :diagnose
+                                         :reason :blob-cid-mismatch
+                                         :chunk-index idx
+                                         :expected-cid ch-cid
+                                         :actual-cid got-sha}]
+                               (record-diag! diag)
+                               (on-done {:ok? false
+                                         :error :blob-cid-mismatch
+                                         :chunk-index idx
+                                         :expected-cid ch-cid
+                                         :actual-cid got-sha
+                                         :diagnose diag}))
+
+                             :else
+                             (fetch-idx! (inc idx)
+                                         (conj acc bs)
+                                         (or (:transport res) last-transport))))))))))]
+        (fetch-idx! 0 [] nil)))))
 
 (defn connect-validators!
   "Shared cross-platform CPS-capable validator failover dialer."
@@ -3615,7 +3908,7 @@
       (try
         (let [hex->bytes-fn (or (:hex->bytes io) basalt/hex->bytes)
               raw-bytes (hex->bytes-fn (get resp "hex"))
-              expected-cid (or (get resp "cid") (:cid resp))
+              expected-cid (or (get resp "total_sha256") (get resp "cid") (:cid resp))
               actual-cid (when (and (string? expected-cid) (not (str/blank? expected-cid)))
                            (str/lower-case (or (when-let [sha-fn (:sha256-hex io)]
                                                  (sha-fn raw-bytes))
