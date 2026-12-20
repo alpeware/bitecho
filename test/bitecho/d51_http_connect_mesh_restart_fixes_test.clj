@@ -34,7 +34,7 @@
 (deftest http-get-bytes-connect-keepalive-and-408-ordering-test
   (let [node-src (slurp "src/bitecho/node_main.cljs")
         open-proxy-src (extract-fn-body node-src "(defn- open-https-proxy-tls-socket!" "(defn- http-get-json!")
-        get-bytes-src (extract-fn-body node-src "(defn- http-get-bytes!" "(defn- http-post-json!")]
+        get-bytes-src (extract-fn-body node-src "(defn http-get-bytes!" "(defn- http-post-json!")]
     (is (some? open-proxy-src) "open-https-proxy-tls-socket! must exist")
     (is (some? get-bytes-src) "http-get-bytes! must exist")
 
