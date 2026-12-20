@@ -90,6 +90,34 @@
     (is (= :mutation (ab/classify-app-rpc-scope "tools/call" "bitecho_send" {"text" "hi"})))
     (is (= :forbidden (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "export-keys"})))))
 
+(deftest test-sci-repl-studio-rpc-scope-classification-and-grant-isolation
+  (testing "SCI REPL Studio: sci-eval classifies as :mutation and is never auto-allowed by :sensitive-read grant"
+    (is (= :mutation
+           (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl"
+                                      {"cmd" "rpc" "args" {"peer" "302a300506032b6570032100abcd"
+                                                           "op" "sci-eval"
+                                                           "expr" "(bitecho.repl/status)"}})))
+    (let [origin "bitecho-app://302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62/plans/sci-repl-studio.html"
+          cid    "2677e1ddefb37a781d80e2b30903e4b5db3b4f23b6748ab796b33b05144933c9"
+          st0    (ab/init-app-grant-state {:ttl-ms 60000 :max-grants 8})
+          [st1 _] (ab/transition-app-grants st0 {:type :grant :app-origin origin :cid cid :scope :sensitive-read :now-ms 1000})]
+      (is (true? (:granted? (ab/check-app-grant st1 origin cid :sensitive-read 2000))))
+      (is (false? (:granted? (ab/check-app-grant st1 origin cid :mutation 2000))))))
+
+  (testing "SCI REPL Studio: read-only peer-RPC diagnostic ops classify as :sensitive-read"
+    (doseq [op ["status" "peers" "diagnostics" "epoch" "subnets"]]
+      (is (= :sensitive-read
+             (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl"
+                                        {"cmd" "rpc" "args" {"peer" "302a300506032b6570032100abcd" "op" op}}))
+          (str "Expected :sensitive-read for peer-RPC op " op))))
+
+  (testing "SCI REPL Studio: privileged/unknown peer-RPC ops remain strictly :forbidden"
+    (doseq [op ["devops-admin" "host-metrics" "service-status" "log-tail" "unknown-op" ""]]
+      (is (= :forbidden
+             (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl"
+                                        {"cmd" "rpc" "args" {"peer" "302a300506032b6570032100abcd" "op" op}}))
+          (str "Expected :forbidden for peer-RPC op " op)))))
+
 (deftest test-axiom-m2-independent-key-holder-pointer-verification
   (let [auth "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
         path "plans/mealy-studio.html"
@@ -165,13 +193,22 @@
 
 #?(:clj
    (deftest test-pr3-l1-l2-shell-hardening-invariants
-     (let [js (slurp "web/app/browser/browser.js")
+     (let [html (slurp "web/app/browser/index.html")
+           js (slurp "web/app/browser/browser.js")
+           css (slurp "web/app/browser/browser.css")
            fn-cljs (slurp "src/bitecho/full_node_main.cljs")
-           http-clj (slurp "src/bitecho/shell/http.clj")]
+           http-clj (slurp "src/bitecho/shell/http.clj")
+           asset-res (ab/validate-artifact-browser-assets {:html html :js js :css css})]
        (testing "Axiom L1: /sandbox-frame timeout in browser.js + strict GET/HEAD method check in Node & JVM"
          (is (str/includes? js "SANDBOX_MOUNT_TIMEOUT_MS"))
          (is (str/includes? js "sandbox-frame-timeout"))
          (is (str/includes? fn-cljs "Method Not Allowed"))
          (is (str/includes? http-clj "Method Not Allowed")))
        (testing "Axiom L2: browser.js rejects params nesting depth > 16"
-         (is (str/includes? js "relay-params-depth-exceeded"))))))
+         (is (str/includes? js "relay-params-depth-exceeded")))
+       (testing "SCI REPL Studio relay allowlist and quick-bookmark pass asset validation"
+         (is (true? (:ok? asset-res)) (str "Asset validation errors: " (:errors asset-res)))
+         (is (str/includes? js "ALLOWED_SCI_RPC_OPS"))
+         (is (str/includes? js "\"sci-eval\""))
+         (is (str/includes? html "SCI REPL Studio"))
+         (is (str/includes? html "plans/sci-repl-studio.html"))))))

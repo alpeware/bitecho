@@ -425,6 +425,12 @@
 (def ^:private allowed-mealy-rpc-ops
   #{"mealy/launch" "mealy/chat" "mealy/traces" "mealy/list" "mealy/stop"})
 
+(def ^:private allowed-sci-readonly-rpc-ops
+  #{"status" "peers" "diagnostics" "epoch" "subnets"})
+
+(def ^:private allowed-sci-mutation-rpc-ops
+  #{"sci-eval"})
+
 (defn parse-app-origin
   "Purely parses `bitecho-app://<authority>/<path>` into `{:ok? true :authority ... :path ...}`.
    Rejects non-`bitecho-app://` schemes, empty authority/path, traversal (`..`), and control chars."
@@ -458,8 +464,8 @@
 (defn classify-app-rpc-scope
   "Classifies a bridged artifact-app JSON-RPC request into:
    - `:public-read`    (no user data: `ping`, `tools/list`, `bitecho_node` `status`/`peers`/`subnets`)
-   - `:sensitive-read` (user inbox/chat/artifacts/rpc-responses — requires per-`(app_origin, cid)` confirm, Axiom M1)
-   - `:mutation`       (mutating RPCs incl. `bitecho_ctl` `rpc` `:mealy/*`, `bitecho_send`, `bitecho_connect`)
+   - `:sensitive-read` (user inbox/chat/artifacts/rpc-responses & read-only peer-RPC diagnostics — requires per-`(app_origin, cid)` confirm, Axiom M1)
+   - `:mutation`       (mutating RPCs incl. `bitecho_ctl` `rpc` `:mealy/*` and `sci-eval`, `bitecho_send`, `bitecho_connect`)
    - `:forbidden`      (key/export/passphrase/admin commands — always denied)."
   [method tool-name raw-args]
   (let [m (str (or method ""))
@@ -487,12 +493,16 @@
           (and (= t "bitecho_chat") (contains? #{"list" "history"} op))
           (and (= t "bitecho_storage") (contains? #{"artifact_get" "artifact_list"} op))
           (contains? #{"bitecho_inbox" "bitecho_wait"} t)
-          (and (= t "bitecho_ctl") (contains? #{"inbox" "wait" "wait-event" "rpc-responses"} cmd)))
+          (and (= t "bitecho_ctl") (contains? #{"inbox" "wait" "wait-event" "rpc-responses"} cmd))
+          (and (= t "bitecho_ctl")
+               (= cmd "rpc")
+               (contains? allowed-sci-readonly-rpc-ops nested-op)))
       :sensitive-read
 
       (or (and (= t "bitecho_ctl")
                (= cmd "rpc")
-               (contains? allowed-mealy-rpc-ops nested-op))
+               (or (contains? allowed-mealy-rpc-ops nested-op)
+                   (contains? allowed-sci-mutation-rpc-ops nested-op)))
           (contains? #{"bitecho_send" "bitecho_connect"} t)
           (and (= t "bitecho_storage") (= op "artifact_put")))
       :mutation

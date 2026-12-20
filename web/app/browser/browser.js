@@ -32,6 +32,14 @@
     "mealy/list",
     "mealy/stop"
   ]);
+  const ALLOWED_SCI_RPC_OPS = new Set([
+    "sci-eval",
+    "status",
+    "peers",
+    "diagnostics",
+    "epoch",
+    "subnets"
+  ]);
   const FORBIDDEN_CALLER_KEYS = new Set([
     "app_origin",
     "app_cid",
@@ -428,7 +436,10 @@
       if (toolName === "bitecho_ctl") {
         const cmd = typeof args.cmd === "string" ? args.cmd : "";
         const nestedOp = args.args && typeof args.args.op === "string" ? args.args.op : "";
-        if (cmd === "rpc-responses" || (cmd === "rpc" && ALLOWED_MEALY_RPC_OPS.has(nestedOp))) {
+        if (
+          cmd === "rpc-responses" ||
+          (cmd === "rpc" && (ALLOWED_MEALY_RPC_OPS.has(nestedOp) || ALLOWED_SCI_RPC_OPS.has(nestedOp)))
+        ) {
           relayTimestamps.push(now);
           return { ok: true, params: baseClean };
         }
@@ -767,9 +778,9 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 
-  document.querySelectorAll(".pill-btn[data-target]").forEach((btn) => {
+  document.querySelectorAll(".pill-btn[data-target], .pill-btn[data-bookmark]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      triggerNavigation(btn.getAttribute("data-target"));
+      triggerNavigation(btn.getAttribute("data-target") || btn.getAttribute("data-bookmark"));
     });
   });
 
