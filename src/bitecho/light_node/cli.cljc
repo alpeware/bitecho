@@ -171,7 +171,11 @@
    "rendezvous-accept"    {:canonical "connect"  :domain-cmd "rendezvous-accept"}
    "rendezvous-offer"     {:canonical "connect"  :domain-cmd "rendezvous-offer"}
    "rendezvous-policy"    {:canonical "connect"  :domain-cmd "rendezvous-policy"}
+   "repl"                 {:canonical "send"     :domain-cmd "repl"}
    "retransmit-outbox"    {:canonical "send"     :domain-cmd "retransmit-outbox"}
+   "rpc"                  {:canonical "send"     :domain-cmd "rpc"}
+   "rpc-policy"           {:canonical "ctl"      :domain-cmd "rpc-policy"}
+   "rpc-respond"          {:canonical "send"     :domain-cmd "rpc-respond"}
    "send"                 {:canonical "send"     :domain-cmd "send"}
    "settle-intent"        {:canonical "spend"    :domain-cmd "settle-intent"}
    "spend-dac-issue"      {:canonical "put"      :domain-cmd "spend-dac-issue"}
@@ -1101,6 +1105,61 @@
 
       "datalog-query"
       (build-datalog-query-cmd-map clean-tokens)
+
+      "rpc"
+      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
+                    (extract-flag-value clean-tokens "--session" nil))
+            peer (or (extract-flag-value clean-tokens "--peer" nil)
+                     (extract-flag-value clean-tokens "--to" nil))
+            op (extract-flag-value clean-tokens "--op" nil)
+            expr (extract-flag-value clean-tokens "--expr" nil)
+            payload (extract-flag-value clean-tokens "--payload" nil)
+            req-id (extract-flag-value clean-tokens "--req-id" nil)]
+        (cond-> {"cmd" "rpc"}
+          sid (assoc "session_id" sid)
+          peer (assoc "peer" peer)
+          op (assoc "op" op)
+          expr (assoc "expr" expr)
+          payload (assoc "payload" payload)
+          req-id (assoc "req_id" req-id)))
+
+      "repl"
+      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
+                    (extract-flag-value clean-tokens "--session" nil))
+            peer (or (extract-flag-value clean-tokens "--peer" nil)
+                     (extract-flag-value clean-tokens "--to" nil))
+            expr (extract-flag-value clean-tokens "--expr" nil)
+            req-id (extract-flag-value clean-tokens "--req-id" nil)]
+        (cond-> {"cmd" "repl"}
+          sid (assoc "session_id" sid)
+          peer (assoc "peer" peer)
+          expr (assoc "expr" expr)
+          req-id (assoc "req_id" req-id)))
+
+      "rpc-policy"
+      (let [peer (extract-flag-value clean-tokens "--peer" nil)
+            allow (extract-flag-value clean-tokens "--allow" nil)
+            tier (extract-flag-value clean-tokens "--tier" nil)
+            ttl-ms (extract-flag-value clean-tokens "--ttl-ms" nil)
+            revoke? (some #(= "--revoke" %) clean-tokens)]
+        (cond-> {"cmd" "rpc-policy"}
+          peer (assoc "peer" peer)
+          allow (assoc "allow" allow)
+          tier (assoc "tier" tier)
+          ttl-ms (assoc "ttl_ms" ttl-ms)
+          revoke? (assoc "revoke" true)))
+
+      "rpc-respond"
+      (let [sid (or (extract-flag-value clean-tokens "--session-id" nil)
+                    (extract-flag-value clean-tokens "--session" nil))
+            req-id (extract-flag-value clean-tokens "--req-id" nil)
+            op (extract-flag-value clean-tokens "--op" nil)
+            payload (extract-flag-value clean-tokens "--payload" nil)]
+        (cond-> {"cmd" "rpc-respond" "ok" true}
+          sid (assoc "session_id" sid)
+          req-id (assoc "req_id" req-id)
+          op (assoc "op" op)
+          payload (assoc "result" payload)))
 
       "refund-intent"
       (let [eid (or (extract-flag-value clean-tokens "--intent-id" nil)

@@ -47,7 +47,8 @@
     "--daemon" "--autonomous" "--no-auto-sync" "--auto-sync" "--relay-only" "--sync" "--local-only"
     "--no-connect" "--connect" "--no-auto-register-home-set" "--auto-register-home-set"
     "--auto-update-force-http" "--enforce-deploy-quorum" "--reset-network-state"
-    "--require-pqc-identity" "--require-pqc" "--turn-force-relay"})
+    "--require-pqc-identity" "--require-pqc" "--turn-force-relay"
+    "--revoke" "--enable-peer-devops-admin"})
 
 (defn parse-bool-flag-value
   "Pure strict parser for `--bool-flag=<val>` (`BIP-048` Wave 2 Patch 10 / Axiom+Prism M1).

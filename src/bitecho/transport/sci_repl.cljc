@@ -24,6 +24,8 @@
 (def ^:private forbidden-repl-symbols
   "Symbols rejected statically at AST validation time to prevent unbounded loops/recursion/escape."
   #{'loop 'recur 'while 'iterate 'repeat 'repeatedly 'cycle 'trampoline
+    'range 'dotimes 'doseq 'dorun 'doall 'lazy-seq 'for 'letfn
+    'reductions 'tree-seq 'eduction 'sequence 'realized?
     'eval 'load-string 'load-file 'resolve 'ns-resolve 'intern 'alter-var-root
     'def 'defn 'defn- 'defmacro 'defonce 'fn 'fn* 'set! 'swap! 'reset! 'atom
     'agent 'future 'pmap 'pcalls 'pvalues 'Thread 'System 'Runtime 'ProcessBuilder
@@ -69,6 +71,15 @@
   #?(:clj (alength (.getBytes ^String s "UTF-8"))
      :cljs (.-length (.encode (js/TextEncoder.) s))))
 
+(defn- bound-host-string
+  "Caps raw host-op output string to `max-bytes` BEFORE secret redaction (`Axiom L2`)."
+  [s max-bytes]
+  (let [txt (str (or s ""))
+        cap (long (max 256 (min peer-rpc/max-sci-output-bytes (long (or max-bytes peer-rpc/max-sci-output-bytes)))))]
+    (if (> (count txt) cap)
+      (subs txt 0 cap)
+      txt)))
+
 (defn- make-metered-fn
   [steps-atom max-steps deadline-ms f]
   (fn [& args]
@@ -77,11 +88,14 @@
         (throw (ex-info "SCI REPL step limit exceeded" {:error :sci-eval-step-limit :steps n})))
       (when (> (now-ms) deadline-ms)
         (throw (ex-info "SCI REPL wall-clock timeout" {:error :sci-eval-timeout})))
-      (apply f args))))
+      (let [res (apply f args)]
+        (when (> (now-ms) deadline-ms)
+          (throw (ex-info "SCI REPL wall-clock timeout" {:error :sci-eval-timeout})))
+        res))))
 
 (defn- build-repl-ns
   "Constructs tier-scoped `bitecho.repl` namespace bindings over an immutable sanitized snapshot."
-  [tier snapshot host-ops steps-atom max-steps deadline-ms]
+  [tier snapshot host-ops steps-atom max-steps deadline-ms max-output-bytes]
   (let [rank (get peer-rpc/tier-rank tier 0)
         wrap (fn [f] (make-metered-fn steps-atom max-steps deadline-ms f))
         snap (peer-rpc/sanitize-repl-snapshot snapshot)
@@ -113,11 +127,13 @@
                                                      {:ok? false :error :host-op-not-configured}))))
                          'log-tail (wrap (fn
                                            ([] (if-let [f (:log-tail host-ops)]
-                                                 (peer-rpc/redact-string-secrets (str (f 50)))
+                                                 (peer-rpc/redact-string-secrets
+                                                  (bound-host-string (f 50) max-output-bytes))
                                                  ""))
                                            ([n] (let [lim (peer-rpc/clamp-long n 1 200 50)]
                                                   (if-let [f (:log-tail host-ops)]
-                                                    (peer-rpc/redact-string-secrets (str (f lim)))
+                                                    (peer-rpc/redact-string-secrets
+                                                     (bound-host-string (f lim) max-output-bytes))
                                                     "")))))})
         devops-admin-fns (when (>= rank 4)
                            {'devops-admin (wrap (fn [op-map]
@@ -165,10 +181,12 @@
               ast-chk
               (let [steps-atom (atom 0)
                     deadline-ms (+ t0 max-eval-ms)
-                    repl-ns (build-repl-ns tier snapshot host-ops steps-atom max-steps deadline-ms)
+                    repl-ns (build-repl-ns tier snapshot host-ops steps-atom max-steps deadline-ms max-output-bytes)
                     ctx (sci/init {:namespaces {'bitecho.repl repl-ns
                                                 'repl repl-ns}
                                    :deny '[loop recur while iterate repeat repeatedly cycle trampoline
+                                           range dotimes doseq dorun doall lazy-seq for letfn
+                                           reductions tree-seq eduction sequence realized?
                                            eval load-string resolve ns-resolve intern alter-var-root
                                            def defn defn- defmacro defonce fn set! swap! reset! atom
                                            slurp spit]})]

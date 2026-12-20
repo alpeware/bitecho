@@ -40,6 +40,7 @@
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.schema :as schema]
             [bitecho.status.core :as status-core]
+            [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.edn :as edn]
             [clojure.string :as str]
@@ -12348,12 +12349,427 @@
 
                   (fail! :vcs-unknown-subcommand {:op op}))))))))))
 
+;; =============================================================================
+;; BIP-053 PR 2: Pure Sans-IO E2EE Session Peer-RPC & Sandboxed SCI REPL Wiring
+;; =============================================================================
+
+(defn- parse-peer-rpc-op-keyword
+  [raw-op]
+  (cond
+    (keyword? raw-op) raw-op
+    (and (string? raw-op) (not (str/blank? raw-op)))
+    (let [s (str/trim raw-op)
+          s (if (str/starts-with? s ":") (subs s 1) s)
+          idx (str/index-of s "/")]
+      (if idx
+        (keyword (subs s 0 idx) (subs s (inc idx)))
+        (keyword s)))
+    :else nil))
+
+(defn- parse-peer-rpc-allow-list
+  [raw-allow]
+  (cond
+    (set? raw-allow) (set (keep parse-peer-rpc-op-keyword raw-allow))
+    (sequential? raw-allow) (set (keep parse-peer-rpc-op-keyword raw-allow))
+    (and (string? raw-allow) (not (str/blank? raw-allow)))
+    (set (keep parse-peer-rpc-op-keyword (str/split raw-allow #",")))
+    :else #{}))
+
+(defn- resolve-peer-rpc-session-id
+  [state cmd-map]
+  (let [explicit (or (get cmd-map "session_id") (get cmd-map "session-id")
+                     (:session-id cmd-map) (:session_id cmd-map))]
+    (if (and (string? explicit) (not (str/blank? explicit)))
+      (str/trim explicit)
+      (let [raw-peer (or (get cmd-map "peer") (:peer cmd-map) (get cmd-map "to") (:to cmd-map))
+            resolved-pk (when (and (string? raw-peer) (not (str/blank? raw-peer)))
+                          (normalize-pubkey-hex
+                           (or (get-in state [:petnames (str/lower-case (str/trim raw-peer))])
+                               raw-peer)))]
+        (when resolved-pk
+          (some (fn [[sid sess]]
+                  (when (and (= "open" (:state sess))
+                             (= resolved-pk (normalize-pubkey-hex (:peer sess))))
+                    sid))
+                (:sessions state)))))))
+
+(defn build-peer-rpc-snapshot
+  "Builds an immutable secret-redacted state snapshot for `:status`/`:sci-eval` peer-RPC."
+  [state]
+  (peer-rpc/sanitize-repl-snapshot
+   {:status {:pubkey (:pubkey state)
+             :finalized-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
+             :epoch (long (or (:epoch state) 0))
+             :sessions (count (:sessions state))
+             :subnets (vec (sort (or (:subscribed-subnets state) (keys (:subnets state)) [])))}
+    :peers (into {}
+                 (map (fn [[sid s]]
+                        [sid {:peer (:peer s)
+                              :state (:state s)
+                              :suite (:suite s)
+                              :p2p-connected? (boolean (get-in s [:p2p :connected?]))}]))
+                 (:sessions state))
+    :diagnostics (or (:diagnostics state) {})
+    :epoch (long (or (:finalized-epoch state) (:epoch state) 0))
+    :subnets (vec (sort (or (:subscribed-subnets state) (keys (:subnets state)) [])))
+    :version (str (or (:version state) "bitecho"))
+    :webrtc-stats (or (:webrtc-stats state) {})
+    :transport-state {:phase (:phase state)
+                      :require-pqc? (boolean (:require-pqc? state))}
+    :storage-meta {:blob-count (count (or (:blobs state) {}))}
+    :keybox-meta {:subnets (vec (sort (keys (or (get-in state [:keybox-keyring :subnets]) {}))))}}))
+
+(defn- append-bounded-rpc-map
+  [m k v max-n]
+  (let [m1 (assoc (or m {}) k v)]
+    (if (<= (count m1) max-n)
+      m1
+      (dissoc m1 (first (keys m1))))))
+
+(defn- exec-peer-rpc-send
+  [state cmd-map privkey-bytes]
+  (let [cmd-name (str/lower-case (str (or (get cmd-map "cmd") (:cmd cmd-map) "rpc")))
+        is-repl? (= cmd-name "repl")
+        session-id (resolve-peer-rpc-session-id state cmd-map)
+        session (when session-id (get-in state [:sessions session-id]))
+        op (if is-repl?
+             :sci-eval
+             (parse-peer-rpc-op-keyword (or (get cmd-map "op") (:op cmd-map))))
+        expr (or (get cmd-map "expr") (:expr cmd-map))
+        raw-payload (or (get cmd-map "payload") (:payload cmd-map))
+        payload (cond
+                  (map? raw-payload) raw-payload
+                  (and (string? raw-payload) (not (str/blank? raw-payload)))
+                  (try (edn/read-string {:readers {}} raw-payload)
+                       (catch #?(:clj Exception :cljs :default) _ {:raw raw-payload}))
+                  :else nil)
+        now-ms (long (or (parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) (now-utc-ms)))
+        next-seq (inc (long (or (:peer-rpc-req-seq state) 0)))
+        req-id (or (when-let [r (or (get cmd-map "req_id") (:req-id cmd-map))]
+                     (when (and (string? r) (not (str/blank? r))) (str/trim r)))
+                   (str "rpc-" next-seq "-" now-ms))]
+    (cond
+      (not (and session (= "open" (:state session))))
+      {:state state
+       :response {"ok" false "error" "session-not-open" "session_id" session-id}
+       :net-envelopes []
+       :stdout-events []}
+
+      (nil? op)
+      {:state state
+       :response {"ok" false "error" "missing-rpc-op"}
+       :net-envelopes []
+       :stdout-events []}
+
+      (and (= op :sci-eval) (or (not (string? expr)) (str/blank? expr)))
+      {:state state
+       :response {"ok" false "error" "missing-sci-expr"}
+       :net-envelopes []
+       :stdout-events []}
+
+      :else
+      (let [frame (cond-> {:bitecho/type :peer-rpc-req
+                           :req-id req-id
+                           :op op
+                           :ts-ms now-ms}
+                    (some? expr) (assoc :expr expr)
+                    (some? payload) (assoc :payload payload)
+                    (get cmd-map "app_origin") (assoc :app-origin (get cmd-map "app_origin"))
+                    (get cmd-map "capability_scope") (assoc :capability-scope (get cmd-map "capability_scope")))
+            wire-str (peer-rpc/encode-peer-rpc-frame frame)]
+        (if-not wire-str
+          {:state state
+           :response {"ok" false "error" "peer-rpc-frame-too-large"}
+           :net-envelopes []
+           :stdout-events []}
+          (let [send-res (exec-send state
+                                    (assoc cmd-map
+                                           "cmd" "send"
+                                           "session_id" session-id
+                                           "text" wire-str
+                                           "now_ms" now-ms)
+                                    privkey-bytes)]
+            (if-not (true? (get-in send-res [:response "ok"]))
+              send-res
+              (let [st' (-> (:state send-res)
+                            (assoc :peer-rpc-req-seq next-seq)
+                            (update :peer-rpc-pending append-bounded-rpc-map
+                                    req-id {:session-id session-id
+                                            :peer (:peer session)
+                                            :op op
+                                            :ts-ms now-ms}
+                                    256))]
+                (assoc send-res
+                       :state st'
+                       :response (assoc (:response send-res)
+                                        "req_id" req-id
+                                        "op" (if-let [ns-p (namespace op)]
+                                               (str ns-p "/" (name op))
+                                               (name op))))))))))))
+
+(defn- exec-peer-rpc-respond
+  [state cmd-map privkey-bytes]
+  (let [session-id (resolve-peer-rpc-session-id state cmd-map)
+        req-id (or (get cmd-map "req_id") (:req-id cmd-map))
+        op (parse-peer-rpc-op-keyword (or (get cmd-map "op") (:op cmd-map)))
+        ok? (boolean (if (contains? cmd-map "ok") (get cmd-map "ok") (:ok? cmd-map)))
+        raw-res (if (contains? cmd-map "result") (get cmd-map "result") (:result cmd-map))
+        err-val (or (get cmd-map "error") (:error cmd-map))
+        now-ms (long (or (parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) (now-utc-ms)))]
+    (if-not (and session-id (string? req-id) (not (str/blank? req-id)))
+      {:state state
+       :response {"ok" false "error" "invalid-rpc-respond-args"}
+       :net-envelopes []
+       :stdout-events []}
+      (let [frame (cond-> {:bitecho/type :peer-rpc-res
+                           :req-id req-id
+                           :ok? ok?
+                           :ts-ms now-ms}
+                    op (assoc :op op)
+                    ok? (assoc :result (peer-rpc/sanitize-repl-snapshot raw-res))
+                    (not ok?) (assoc :error (if (keyword? err-val) err-val (keyword (str (or err-val "rpc-error")))))
+                    (some? (or (get cmd-map "truncated") (:truncated? cmd-map)))
+                    (assoc :truncated? (boolean (or (get cmd-map "truncated") (:truncated? cmd-map))))
+                    (integer? (or (get cmd-map "duration_ms") (:duration-ms cmd-map)))
+                    (assoc :duration-ms (long (or (get cmd-map "duration_ms") (:duration-ms cmd-map)))))
+            wire-str (peer-rpc/encode-peer-rpc-frame frame)]
+        (if-not wire-str
+          {:state state
+           :response {"ok" false "error" "peer-rpc-response-too-large"}
+           :net-envelopes []
+           :stdout-events []}
+          (exec-send state
+                     (assoc cmd-map
+                            "cmd" "send"
+                            "session_id" session-id
+                            "text" wire-str
+                            "now_ms" now-ms)
+                     privkey-bytes))))))
+
+(defn- exec-peer-rpc-policy
+  [state cmd-map]
+  (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
+        raw-peer (or (get cmd-map "peer") (:peer cmd-map))
+        resolved-peer (when (and (string? raw-peer) (not (str/blank? raw-peer)))
+                        (or (get-in state [:petnames (str/lower-case (str/trim raw-peer))])
+                            (str/trim raw-peer)))
+        revoke? (boolean (or (get cmd-map "revoke") (:revoke cmd-map)))
+        raw-allow (or (get cmd-map "allow") (:allow cmd-map))
+        raw-tier (or (get cmd-map "tier") (:tier cmd-map) (get cmd-map "sci_tier") (:sci-tier cmd-map))
+        tier (when (and (some? raw-tier) (not (str/blank? (str raw-tier))))
+               (keyword (str/lower-case (str/trim (str raw-tier)))))
+        ttl-ms (parse-long-safe (or (get cmd-map "ttl_ms") (:ttl-ms cmd-map)) nil)
+        now-ms (long (or (parse-long-safe (or (get cmd-map "now_ms") (:now-ms cmd-map)) nil) (now-utc-ms)))]
+    (cond
+      (and resolved-peer revoke?)
+      (let [[new-rpc-st _fx] (peer-rpc/reduce-peer-rpc-server rpc-st {:type :revoke-peer :peer resolved-peer})]
+        {:state (assoc state :peer-rpc-state new-rpc-st)
+         :response {"ok" true
+                    "cmd" "rpc-policy"
+                    "action" "revoked"
+                    "peer" (peer-rpc/normalize-pubkey resolved-peer)
+                    "generation" (:generation new-rpc-st)}
+         :net-envelopes []
+         :stdout-events []})
+
+      (and resolved-peer (some? raw-allow))
+      (let [allow-set (parse-peer-rpc-allow-list raw-allow)
+            ev (cond-> {:type :grant-peer
+                        :peer resolved-peer
+                        :allow allow-set
+                        :now-ms now-ms}
+                 tier (assoc :sci-tier tier)
+                 ttl-ms (assoc :ttl-ms ttl-ms))
+            [new-rpc-st _fx] (peer-rpc/reduce-peer-rpc-server rpc-st ev)]
+        {:state (assoc state :peer-rpc-state new-rpc-st)
+         :response {"ok" true
+                    "cmd" "rpc-policy"
+                    "action" "granted"
+                    "peer" (peer-rpc/normalize-pubkey resolved-peer)
+                    "allow" (mapv #(if-let [ns-p (namespace %)] (str ns-p "/" (name %)) (name %)) (sort allow-set))
+                    "tier" (when tier (name tier))
+                    "generation" (:generation new-rpc-st)}
+         :net-envelopes []
+         :stdout-events []})
+
+      :else
+      {:state state
+       :response {"ok" true
+                  "cmd" "rpc-policy"
+                  "action" "show"
+                  "generation" (:generation rpc-st)
+                  "peers" (into {}
+                                (map (fn [[pk g]]
+                                       [pk {"allow" (mapv #(if-let [ns-p (namespace %)] (str ns-p "/" (name %)) (name %))
+                                                          (sort (or (:allow g) #{})))
+                                            "sci_tier" (when (:sci-tier g) (name (:sci-tier g)))
+                                            "expires_at_ms" (:expires-at-ms g)}]))
+                                (get-in rpc-st [:policy :peers]))
+                  "diagnostics" (:diagnostics rpc-st)}
+       :net-envelopes []
+       :stdout-events []})))
+
+(defn- execute-builtin-peer-rpc
+  [state frame auth-fx]
+  (let [op (:op auth-fx)
+        snap (build-peer-rpc-snapshot state)]
+    (case op
+      :ping {:ok? true :result {:pong true :epoch (:epoch snap) :pubkey (:pubkey state)}}
+      :status {:ok? true :result (:status snap)}
+      :peers {:ok? true :result (:peers snap)}
+      :diagnostics {:ok? true :result (:diagnostics snap)}
+      :subnets {:ok? true :result (:subnets snap)}
+      :epoch {:ok? true :result (:epoch snap)}
+      :sci-eval
+      (let [tier (:sci-tier auth-fx)]
+        (if (and (puzzle/repl-loaded?)
+                 (contains? #{:readonly :browser-diag} tier))
+          (puzzle/eval-repl {:expr (:expr frame)
+                             :tier tier
+                             :snapshot snap
+                             :bounds (:bounds auth-fx)})
+          {:async? true
+           :tier tier
+           :bounds (:bounds auth-fx)
+           :snapshot snap}))
+      {:async? true
+       :tier (:sci-tier auth-fx)
+       :bounds (:bounds auth-fx)})))
+
+(defn- format-peer-rpc-op-str
+  "Safely formats an arbitrary `:op` value for audit/event strings without throwing on malformed input."
+  [op]
+  (cond
+    (keyword? op) (if-let [ns-p (namespace op)] (str ns-p "/" (name op)) (name op))
+    (string? op) op
+    (some? op) (str op)
+    :else nil))
+
+(defn- handle-peer-rpc-frame-in-session
+  [state session-id sender _msg-seq frame ack-env privkey-bytes transport-opts]
+  (let [ftype (:bitecho/type frame)
+        ;; H1: Receiver MUST use its own trusted clock (`transport-opts` -> `state` -> `now-utc-ms`),
+        ;; NEVER the untrusted peer-supplied `(:ts-ms frame)`!
+        now-ms (long (or (parse-long-safe (:now-ms transport-opts) nil)
+                         (parse-long-safe (:now-ms state) nil)
+                         (now-utc-ms)))
+        req-ts-ms (when (integer? (:ts-ms frame)) (long (:ts-ms frame)))]
+    (cond
+      (= ftype :peer-rpc-req)
+      (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))
+            admit-ev {:type :admit-req
+                      :req-id (:req-id frame)
+                      :authenticated-sender sender
+                      :inner-sender (:sender frame)
+                      :op (:op frame)
+                      :expr (:expr frame)
+                      :member-subnets []
+                      :current-epoch (long (or (:finalized-epoch state) (:epoch state) 0))
+                      :now-ms now-ms
+                      :req-ts-ms req-ts-ms
+                      :app-origin (:app-origin frame)
+                      :capability-scope (:capability-scope frame)}
+            [rpc-st' fx] (peer-rpc/reduce-peer-rpc-server rpc-st admit-ev)
+            state1 (assoc state :peer-rpc-state rpc-st')
+            exec-fx (some #(when (= :execute-peer-rpc (:effect %)) %) fx)
+            diag-fx (some #(when (= :diagnose (:effect %)) %) fx)]
+        (if-not exec-fx
+          (let [err-k (or (:reason diag-fx) :peer-rpc-denied)
+                resp (exec-peer-rpc-respond state1
+                                            {"session_id" session-id
+                                             "req_id" (:req-id frame)
+                                             "op" (when (or (keyword? (:op frame)) (string? (:op frame))) (:op frame))
+                                             "ok" false
+                                             "error" err-k
+                                             "now_ms" now-ms}
+                                            privkey-bytes)
+                st-final (update-in (:state resp) [:diagnostics :peer-rpc-denied] (fnil inc 0))
+                denied-evt {"event" "peer-rpc-denied"
+                            "session_id" session-id
+                            "from" sender
+                            "req_id" (:req-id frame)
+                            "op" (format-peer-rpc-op-str (:op frame))
+                            "error" (name err-k)}]
+            {:state st-final
+             :net-envelopes (into (if ack-env [ack-env] []) (:net-envelopes resp))
+             :stdout-events [denied-evt]})
+          (let [exec-res (execute-builtin-peer-rpc state1 frame exec-fx)]
+            (if (:async? exec-res)
+              (let [op-str (format-peer-rpc-op-str (:op exec-fx))
+                    req-evt (cond-> {"event" "peer-rpc-exec-request"
+                                     "session_id" session-id
+                                     "from" sender
+                                     "req_id" (:req-id frame)
+                                     "op" op-str}
+                              (:sci-tier exec-fx) (assoc "tier" (name (:sci-tier exec-fx)))
+                              (:expr frame) (assoc "expr" (:expr frame))
+                              (some? (:payload frame)) (assoc "payload" (:payload frame))
+                              (:bounds exec-fx) (assoc "bounds" (:bounds exec-fx)))]
+                {:state state1
+                 :net-envelopes (if ack-env [ack-env] [])
+                 :stdout-events [req-evt]})
+              (let [resp (exec-peer-rpc-respond state1
+                                                {"session_id" session-id
+                                                 "req_id" (:req-id frame)
+                                                 "op" (:op exec-fx)
+                                                 "ok" (boolean (:ok? exec-res))
+                                                 "result" (:result exec-res)
+                                                 "error" (:error exec-res)
+                                                 "truncated" (:truncated? exec-res)
+                                                 "duration_ms" (:duration-ms exec-res)
+                                                 "now_ms" now-ms}
+                                                privkey-bytes)
+                    handled-evt {"event" "peer-rpc-handled"
+                                 "session_id" session-id
+                                 "from" sender
+                                 "req_id" (:req-id frame)
+                                 "ok" (boolean (:ok? exec-res))}]
+                {:state (:state resp)
+                 :net-envelopes (into (if ack-env [ack-env] []) (:net-envelopes resp))
+                 :stdout-events [handled-evt]})))))
+
+      (= ftype :peer-rpc-res)
+      (let [req-id (:req-id frame)
+            pending (get-in state [:peer-rpc-pending req-id])]
+        (if-not (and pending
+                     (= session-id (:session-id pending))
+                     (= (normalize-pubkey-hex sender) (normalize-pubkey-hex (:peer pending))))
+          {:state (update-in state [:diagnostics :peer-rpc-unsolicited-response] (fnil inc 0))
+           :net-envelopes (if ack-env [ack-env] [])
+           :stdout-events [{"event" "diagnostic"
+                            "reason" "peer-rpc-unsolicited-response"
+                            "session_id" session-id
+                            "req_id" req-id}]}
+          (let [st' (-> state
+                        (update :peer-rpc-pending dissoc req-id)
+                        (update :peer-rpc-responses append-bounded-rpc-map req-id frame 256))
+                res-evt (cond-> {"event" "peer-rpc-response"
+                                 "session_id" session-id
+                                 "from" sender
+                                 "req_id" req-id
+                                 "ok" (boolean (:ok? frame))}
+                          (:op frame) (assoc "op" (format-peer-rpc-op-str (:op frame)))
+                          (:ok? frame) (assoc "result" (:result frame))
+                          (not (:ok? frame)) (assoc "error" (when (:error frame)
+                                                              (if (keyword? (:error frame))
+                                                                (name (:error frame))
+                                                                (str (:error frame)))))
+                          (some? (:truncated? frame)) (assoc "truncated" (boolean (:truncated? frame)))
+                          (integer? (:duration-ms frame)) (assoc "duration_ms" (:duration-ms frame)))]
+            {:state st'
+             :net-envelopes (if ack-env [ack-env] [])
+             :stdout-events [res-evt]})))
+
+      :else
+      {:state state :net-envelopes (if ack-env [ack-env] []) :stdout-events []})))
+
 (def ^:private signing-command-verbs
   "Set of protocol command verbs that require signing private key bytes.
    Invoking any of these with `nil` `privkey-bytes` fails closed with `keystore-locked`
    and a counted `:keystore-locked-write-rejected` `:diagnose` effect (Rule 5)."
   #{"register-home-set" "offer" "accept" "p2p-offer" "p2p-answer"
     "broadcast" "rendezvous-offer" "rendezvous-accept" "send" "close"
+    "rpc" "repl" "rpc-respond"
     "transfer" "settle-intent" "lock-intent" "release-intent" "refund-intent"
     "query-chain-state" "submit-vouchers" "dac-attach" "dac-revoke"
     "vault-create" "spend-dac-issue" "spend-dac-spend" "spend-dac-revoke"
@@ -12475,6 +12891,10 @@
                          "rendezvous-offer" (exec-rendezvous-offer state effective-map privkey-bytes)
                          "rendezvous-accept" (exec-rendezvous-accept state effective-map privkey-bytes)
                          "send" (exec-send state effective-map privkey-bytes)
+                         "rpc" (exec-peer-rpc-send state effective-map privkey-bytes)
+                         "repl" (exec-peer-rpc-send state effective-map privkey-bytes)
+                         "rpc-policy" (exec-peer-rpc-policy state effective-map)
+                         "rpc-respond" (exec-peer-rpc-respond state effective-map privkey-bytes)
                          "inbox" (exec-inbox state effective-map)
                          "close" (exec-close state effective-map privkey-bytes)
                          "transfer" (exec-transfer state effective-map privkey-bytes opts)
@@ -13008,130 +13428,135 @@
                {}
                (or hashes {}))))
 
-(defn- handle-wire-sealed-msg [state msg privkey-bytes]
-  (try
-    (if-not (and (map? msg)
-                 (string? (:recipient msg)) (= (normalize-pubkey-hex (:recipient msg)) (normalize-pubkey-hex (:pubkey state)))
-                 (string? (:session-id msg))
-                 (integer? (:seq msg))
-                 (string? (:nonce msg))
-                 (string? (:ciphertext msg)))
-      {:state state :net-envelopes [] :stdout-events []}
-      (let [session-id (:session-id msg)
-            session (get-in state [:sessions session-id])]
-        (if-not (and session (= "open" (:state session)))
-          (let [early-sessions (get state :early-sealed-messages {})
-                cur-buf (get early-sessions session-id [])
-                max-per-session 8
-                max-sessions 32
-                within-caps? (and (< (count cur-buf) max-per-session)
-                                  (or (contains? early-sessions session-id)
-                                      (< (count early-sessions) max-sessions)))
-                new-state (if within-caps?
-                            (-> state
-                                (assoc-in [:early-sealed-messages session-id] (conj cur-buf msg))
-                                (update-in [:diagnostics :early-sealed-message-buffered] (fnil inc 0)))
-                            (update-in state [:diagnostics :early-sealed-message-dropped] (fnil inc 0)))]
-            {:state new-state :net-envelopes [] :stdout-events []})
-          (let [msg-seq (long (:seq msg))
-                incoming-ct-sha256 (crypto/sha256-hex (:ciphertext msg))
-                prev-rx-high (long (:rx-high-seq session 0))
-                chk (sealed/check-and-advance-replay-window (:replay-window session) msg-seq)]
-            (cond
-              (:accepted? chk)
-              (let [ct (try (basalt/hex->bytes (:ciphertext msg)) (catch #?(:clj Exception :cljs :default) _ nil))
-                    pqc-req? (boolean (:require-pqc? state))
-                    decrypted (when ct (sealed/open-message (:rx-key session) msg-seq ct (fressian/utf8->bytes session-id)
-                                                            (:suite session) (:suite msg) {:require-pqc? pqc-req?}))]
-                (if-not decrypted
-                  {:state (if (and pqc-req?
-                                   (not (sealed/hybrid-suite? (or (:suite msg) (:suite session)))))
-                            (update-in state [:diagnostics :pqc-suite-required-rejected] (fnil inc 0))
-                            state)
-                   :net-envelopes [] :stdout-events []}
-                  (let [rx-gap? (> msg-seq (inc prev-rx-high))
-                        new-rx-high-seq (max prev-rx-high msg-seq)
-                        new-contiguous (advance-contiguous-rx-seq (:contiguous-rx-seq session 0)
-                                                                  (:seen (:window chk))
-                                                                  (:highest-seq (:window chk) 0))
-                        seen-seqs (vec (sort (:seen (:window chk))))
-                        ack-env (build-session-ack-envelope state session-id (:sender msg) new-contiguous msg-seq seen-seqs privkey-bytes)
-                        text (try (fressian/bytes->utf8 decrypted) (catch #?(:clj Exception :cljs :default) _ nil))
-                        sender-pname (pubkey->petname state (:sender msg))
-                        inbox-item {:type :direct
-                                    :session-id session-id
-                                    :session_id session-id
-                                    :from (:sender msg)
-                                    :seq msg-seq
-                                    :text text
-                                    :payload-hex (basalt/bytes->hex decrypted)
-                                    :payload_hex (basalt/bytes->hex decrypted)}
-                        next-hashes (-> (or (:rx-ciphertext-hashes session) {})
-                                        (assoc msg-seq incoming-ct-sha256)
-                                        (prune-rx-ciphertext-hashes new-rx-high-seq))
-                        updated-sess (assoc session
-                                            :replay-window (:window chk)
-                                            :rx-high-seq new-rx-high-seq
-                                            :contiguous-rx-seq new-contiguous
-                                            :rx-ciphertext-hashes next-hashes)
-                        new-state (cond-> (-> state
-                                              (assoc-in [:sessions session-id] updated-sess)
-                                              (update :inbox append-bounded-inbox inbox-item))
-                                    rx-gap? (update-in [:diagnostics :session-rx-gap-detected] (fnil inc 0)))
-                        event (cond-> {"event" "message-received"
-                                       "session_id" session-id
-                                       "from" (:sender msg)
-                                       "seq" msg-seq}
-                                text (assoc "text" text)
-                                sender-pname (assoc "from_petname" sender-pname))]
-                    {:state new-state
-                     :net-envelopes (if ack-env [ack-env] [])
-                     :stdout-events [event]})))
+(defn- handle-wire-sealed-msg
+  ([state msg privkey-bytes]
+   (handle-wire-sealed-msg state msg privkey-bytes nil))
+  ([state msg privkey-bytes transport-opts]
+   (try
+     (if-not (and (map? msg)
+                  (string? (:recipient msg)) (= (normalize-pubkey-hex (:recipient msg)) (normalize-pubkey-hex (:pubkey state)))
+                  (string? (:session-id msg))
+                  (integer? (:seq msg))
+                  (string? (:nonce msg))
+                  (string? (:ciphertext msg)))
+       {:state state :net-envelopes [] :stdout-events []}
+       (let [session-id (:session-id msg)
+             session (get-in state [:sessions session-id])]
+         (if-not (and session (= "open" (:state session)))
+           (let [early-sessions (get state :early-sealed-messages {})
+                 cur-buf (get early-sessions session-id [])
+                 max-per-session 8
+                 max-sessions 32
+                 within-caps? (and (< (count cur-buf) max-per-session)
+                                   (or (contains? early-sessions session-id)
+                                       (< (count early-sessions) max-sessions)))
+                 new-state (if within-caps?
+                             (-> state
+                                 (assoc-in [:early-sealed-messages session-id] (conj cur-buf msg))
+                                 (update-in [:diagnostics :early-sealed-message-buffered] (fnil inc 0)))
+                             (update-in state [:diagnostics :early-sealed-message-dropped] (fnil inc 0)))]
+             {:state new-state :net-envelopes [] :stdout-events []})
+           (let [msg-seq (long (:seq msg))
+                 incoming-ct-sha256 (crypto/sha256-hex (:ciphertext msg))
+                 prev-rx-high (long (:rx-high-seq session 0))
+                 chk (sealed/check-and-advance-replay-window (:replay-window session) msg-seq)]
+             (cond
+               (:accepted? chk)
+               (let [ct (try (basalt/hex->bytes (:ciphertext msg)) (catch #?(:clj Exception :cljs :default) _ nil))
+                     pqc-req? (boolean (:require-pqc? state))
+                     decrypted (when ct (sealed/open-message (:rx-key session) msg-seq ct (fressian/utf8->bytes session-id)
+                                                             (:suite session) (:suite msg) {:require-pqc? pqc-req?}))]
+                 (if-not decrypted
+                   {:state (if (and pqc-req?
+                                    (not (sealed/hybrid-suite? (or (:suite msg) (:suite session)))))
+                             (update-in state [:diagnostics :pqc-suite-required-rejected] (fnil inc 0))
+                             state)
+                    :net-envelopes [] :stdout-events []}
+                   (let [rx-gap? (> msg-seq (inc prev-rx-high))
+                         new-rx-high-seq (max prev-rx-high msg-seq)
+                         new-contiguous (advance-contiguous-rx-seq (:contiguous-rx-seq session 0)
+                                                                   (:seen (:window chk))
+                                                                   (:highest-seq (:window chk) 0))
+                         seen-seqs (vec (sort (:seen (:window chk))))
+                         ack-env (build-session-ack-envelope state session-id (:sender msg) new-contiguous msg-seq seen-seqs privkey-bytes)
+                         text (try (fressian/bytes->utf8 decrypted) (catch #?(:clj Exception :cljs :default) _ nil))
+                         rpc-frame (peer-rpc/decode-peer-rpc-frame text)
+                         sender-pname (pubkey->petname state (:sender msg))
+                         next-hashes (-> (or (:rx-ciphertext-hashes session) {})
+                                         (assoc msg-seq incoming-ct-sha256)
+                                         (prune-rx-ciphertext-hashes new-rx-high-seq))
+                         updated-sess (assoc session
+                                             :replay-window (:window chk)
+                                             :rx-high-seq new-rx-high-seq
+                                             :contiguous-rx-seq new-contiguous
+                                             :rx-ciphertext-hashes next-hashes)
+                         base-state (cond-> (assoc-in state [:sessions session-id] updated-sess)
+                                      rx-gap? (update-in [:diagnostics :session-rx-gap-detected] (fnil inc 0)))]
+                     (if rpc-frame
+                       (handle-peer-rpc-frame-in-session base-state session-id (:sender msg) msg-seq rpc-frame ack-env privkey-bytes transport-opts)
+                       (let [inbox-item {:type :direct
+                                         :session-id session-id
+                                         :session_id session-id
+                                         :from (:sender msg)
+                                         :seq msg-seq
+                                         :text text
+                                         :payload-hex (basalt/bytes->hex decrypted)
+                                         :payload_hex (basalt/bytes->hex decrypted)}
+                             new-state (update base-state :inbox append-bounded-inbox inbox-item)
+                             event (cond-> {"event" "message-received"
+                                            "session_id" session-id
+                                            "from" (:sender msg)
+                                            "seq" msg-seq}
+                                     text (assoc "text" text)
+                                     sender-pname (assoc "from_petname" sender-pname))]
+                         {:state new-state
+                          :net-envelopes (if ack-env [ack-env] [])
+                          :stdout-events [event]})))))
 
-              (contains? #{:replayed-seq :stale-seq} (:error chk))
-              (let [err-kind (:error chk)
-                    stored-digest (get-in session [:rx-ciphertext-hashes msg-seq])
-                    identical-retransmit? (and (= err-kind :replayed-seq)
-                                               (some? stored-digest)
-                                               (= stored-digest incoming-ct-sha256))
-                    contig (:contiguous-rx-seq session 0)
-                    seen-seqs (vec (sort (:seen (:replay-window session))))]
-                (if identical-retransmit?
+               (contains? #{:replayed-seq :stale-seq} (:error chk))
+               (let [err-kind (:error chk)
+                     stored-digest (get-in session [:rx-ciphertext-hashes msg-seq])
+                     identical-retransmit? (and (= err-kind :replayed-seq)
+                                                (some? stored-digest)
+                                                (= stored-digest incoming-ct-sha256))
+                     contig (:contiguous-rx-seq session 0)
+                     seen-seqs (vec (sort (:seen (:replay-window session))))]
+                 (if identical-retransmit?
                   ;; Benign duplicate retransmit of identical ciphertext (lost ACK retry)
-                  (let [ack-env (build-session-ack-envelope state session-id (:sender msg) contig msg-seq seen-seqs privkey-bytes)
-                        new-state (-> state
-                                      (update-in [:sessions session-id :replays-deduped] (fnil inc 0))
-                                      (record-suppression :duplicate-replay))]
-                    {:state new-state
-                     :net-envelopes (if ack-env [ack-env] [])
-                     :stdout-events []})
+                   (let [ack-env (build-session-ack-envelope state session-id (:sender msg) contig msg-seq seen-seqs privkey-bytes)
+                         new-state (-> state
+                                       (update-in [:sessions session-id :replays-deduped] (fnil inc 0))
+                                       (record-suppression :duplicate-replay))]
+                     {:state new-state
+                      :net-envelopes (if ack-env [ack-env] [])
+                      :stdout-events []})
                   ;; BIP-021 §2.4: Rollback / conflicting replay or >= 64 :stale-seq!
                   ;; Never decrement :rx-high-seq or deliver to :inbox; emit signed rollback ACK.
-                  (let [rollback-opts (cond-> {:replay-rejected? true
-                                               :rejected-seq msg-seq
-                                               :peer-high-seq prev-rx-high}
-                                        stored-digest (assoc :accepted-ciphertext-sha256 stored-digest))
-                        ack-env (build-session-ack-envelope state session-id (:sender msg) contig msg-seq seen-seqs privkey-bytes rollback-opts)
-                        replay-evt {"event" "session-replay-detected"
-                                    "session_id" session-id
-                                    "from" (:sender msg)
-                                    "seq" msg-seq
-                                    "rx_high_seq" prev-rx-high
-                                    "reason" (name err-kind)}
-                        new-state (cond-> (-> state
-                                              (update-in [:sessions session-id :replays-deduped] (fnil inc 0))
-                                              (update-in [:diagnostics :session-replay-detected] (fnil inc 0))
-                                              (record-suppression :duplicate-replay))
-                                    (= err-kind :stale-seq)
-                                    (update-in [:diagnostics :session-stale-seq-detected] (fnil inc 0)))]
-                    {:state new-state
-                     :net-envelopes (if ack-env [ack-env] [])
-                     :stdout-events [replay-evt]})))
+                   (let [rollback-opts (cond-> {:replay-rejected? true
+                                                :rejected-seq msg-seq
+                                                :peer-high-seq prev-rx-high}
+                                         stored-digest (assoc :accepted-ciphertext-sha256 stored-digest))
+                         ack-env (build-session-ack-envelope state session-id (:sender msg) contig msg-seq seen-seqs privkey-bytes rollback-opts)
+                         replay-evt {"event" "session-replay-detected"
+                                     "session_id" session-id
+                                     "from" (:sender msg)
+                                     "seq" msg-seq
+                                     "rx_high_seq" prev-rx-high
+                                     "reason" (name err-kind)}
+                         new-state (cond-> (-> state
+                                               (update-in [:sessions session-id :replays-deduped] (fnil inc 0))
+                                               (update-in [:diagnostics :session-replay-detected] (fnil inc 0))
+                                               (record-suppression :duplicate-replay))
+                                     (= err-kind :stale-seq)
+                                     (update-in [:diagnostics :session-stale-seq-detected] (fnil inc 0)))]
+                     {:state new-state
+                      :net-envelopes (if ack-env [ack-env] [])
+                      :stdout-events [replay-evt]})))
 
-              :else
-              {:state state :net-envelopes [] :stdout-events []})))))
-    (catch #?(:clj Exception :cljs :default) _
-      {:state state :net-envelopes [] :stdout-events []})))
+               :else
+               {:state state :net-envelopes [] :stdout-events []})))))
+     (catch #?(:clj Exception :cljs :default) _
+       {:state state :net-envelopes [] :stdout-events []}))))
 
 (defn- handle-wire-session-ack
   ([state msg]
@@ -15647,7 +16072,7 @@
                          (let [res (case msg-type
                                      :channel-offer (handle-wire-offer state msg privkey-bytes)
                                      :channel-accept (handle-wire-accept state msg privkey-bytes)
-                                     :sealed-message (handle-wire-sealed-msg state msg privkey-bytes)
+                                     :sealed-message (handle-wire-sealed-msg state msg privkey-bytes eff-transport-opts)
                                      :session-ack (handle-wire-session-ack state msg privkey-bytes)
                                      :channel-close (handle-wire-close state msg)
                                      :rendezvous-offer-header (handle-wire-rendezvous-header state msg privkey-bytes)

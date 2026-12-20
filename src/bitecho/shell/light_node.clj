@@ -37,6 +37,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
+            [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.data.json :as json]
             [clojure.edn :as edn]

@@ -118,6 +118,7 @@
 (declare execute-browser-wire-keybox-effects!)
 (declare hydrate-browser-live-mldsa65!)
 (declare active-browser-key-provider)
+(declare handle-peer-rpc-sci-request!)
 
 (defn browser-hardware-locked?
   "Returns true iff `node` has no unlocked signing capability according to `kp/security-tier`
@@ -2123,7 +2124,13 @@
                                  (assoc :key-epoch (or (:key-epoch b) (:key_epoch b) (get b "key_epoch") (get b "key-epoch")))
                                  (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))
                                  (assoc :suite-id (or (:suite-id b) (:suite_id b) (get b "suite_id") (get b "suite-id"))))))
-        (browser/persist-state! (browser/sanitize-state-for-persistence @node-atom))
+        (doseq [ev (:stdout-events res)]
+          (when (and (= "peer-rpc-exec-request" (get ev "event"))
+                     (= "sci-eval" (get ev "op")))
+            (handle-peer-rpc-sci-request! ev)))
+        (browser/persist-state!
+         (-> (browser/sanitize-state-for-persistence @node-atom)
+             (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses)))
         (notify-ui-listeners!)))))
 
 (defn- send-chain-state-query!
@@ -3042,7 +3049,8 @@
     (fn [resolve reject]
       (if-not node-atom
         (reject (js/Error. "no-active-node"))
-        (let [clean (browser/sanitize-state-for-persistence @node-atom)]
+        (let [clean (-> (browser/sanitize-state-for-persistence @node-atom)
+                        (dissoc :peer-rpc-state :peer-rpc-pending :peer-rpc-responses))]
           (browser/persist-state!
            clean
            (fn [err res]
@@ -4928,11 +4936,112 @@
           (js/clearInterval iv)))
       (fn [] nil))))
 
+(defn grant-peer-rpc
+  "Grants an ephemeral in-memory BIP-053 peer-RPC policy for `peer` (auto-revoked on reload,
+   TTL clamped to <= 3600000 ms, tier clamped to `readonly` or `browser-diag`)."
+  [opts]
+  (let [m (js->clj opts :keywordize-keys true)
+        raw-tier (str/lower-case (str (or (:tier m) (:sciTier m) "readonly")))
+        safe-tier (if (= raw-tier "browser-diag") "browser-diag" "readonly")
+        raw-ttl (or (:ttlMs m) (:ttl_ms m))
+        parsed-ttl (cond
+                     (number? raw-ttl) (long raw-ttl)
+                     (and (string? raw-ttl) (not (str/blank? raw-ttl)))
+                     (let [n (js/parseInt (str/trim raw-ttl) 10)]
+                       (if (js/isNaN n) 900000 (long n)))
+                     :else 900000)
+        ttl-ms (max 1000 (min 3600000 parsed-ttl))
+        allow (or (:allow m) "status,peers,diagnostics,epoch,subnets,sci-eval")
+        allow-str (if (sequential? allow) (str/join "," (map name allow)) (str allow))]
+    (exec-command #js {"cmd" "rpc-policy"
+                       "peer" (str (or (:peer m) ""))
+                       "allow" allow-str
+                       "tier" safe-tier
+                       "ttl_ms" ttl-ms
+                       "now_ms" (.now js/Date)})))
+
+(defn revoke-peer-rpc
+  "Revokes an ephemeral in-memory BIP-053 peer-RPC grant for `peer`."
+  [peer]
+  (exec-command #js {"cmd" "rpc-policy"
+                     "peer" (str (or peer ""))
+                     "revoke" true}))
+
+(defn list-peer-rpc-grants
+  "Returns the current ephemeral in-memory BIP-053 peer-RPC policy and diagnostics."
+  []
+  (exec-command #js {"cmd" "rpc-policy"}))
+
+(defn send-peer-rpc
+  "Sends an authenticated E2EE BIP-053 `:peer-rpc-req` over an open session."
+  [opts]
+  (let [m (js->clj opts :keywordize-keys true)]
+    (exec-command (clj->js (cond-> {"cmd" "rpc"
+                                    "now_ms" (.now js/Date)}
+                             (or (:sessionId m) (:session_id m)) (assoc "session_id" (or (:sessionId m) (:session_id m)))
+                             (:peer m) (assoc "peer" (:peer m))
+                             (:op m) (assoc "op" (name (:op m)))
+                             (:expr m) (assoc "expr" (:expr m))
+                             (some? (:payload m)) (assoc "payload" (:payload m))
+                             (or (:reqId m) (:req_id m)) (assoc "req_id" (or (:reqId m) (:req_id m))))))))
+
+(defn eval-peer-repl
+  "Sends an authenticated E2EE BIP-053 `:sci-eval` request over an open session."
+  [opts]
+  (let [m (js->clj opts :keywordize-keys true)]
+    (exec-command (clj->js (cond-> {"cmd" "repl"
+                                    "expr" (str (or (:expr m) ""))
+                                    "now_ms" (.now js/Date)}
+                             (or (:sessionId m) (:session_id m)) (assoc "session_id" (or (:sessionId m) (:session_id m)))
+                             (:peer m) (assoc "peer" (:peer m))
+                             (or (:reqId m) (:req_id m)) (assoc "req_id" (or (:reqId m) (:req_id m))))))))
+
+(defn handle-peer-rpc-sci-request!
+  "Lazy-loads `/app/bitecho-sci.js` under CSP+SRI ONLY when an authorized browser `:sci-eval`
+   request arrives, evaluates it against a sanitized snapshot, and sends `:peer-rpc-res`."
+  [req-evt]
+  (let [m (if (map? req-evt) req-evt (js->clj req-evt))
+        sid (get m "session_id")
+        req-id (get m "req_id")
+        expr (get m "expr")
+        tier-str (str/lower-case (str (or (get m "tier") "readonly")))
+        tier (if (= tier-str "browser-diag") :browser-diag :readonly)
+        bounds (get m "bounds")]
+    (-> (ensure-sci-loaded!)
+        (.then (fn [load-res]
+                 (let [loaded? (and load-res (true? (gobj/get load-res "ok")))
+                       na @active-node-atom
+                       node (when na (if (map? na) na @na))
+                       ls (or (:light-state node) node {})
+                       snap (light-core/build-peer-rpc-snapshot ls)
+                       eval-res (if loaded?
+                                  (puzzle-ops/eval-repl {:expr expr
+                                                         :tier tier
+                                                         :snapshot snap
+                                                         :bounds bounds})
+                                  {:ok? false :error :sci-runtime-not-loaded})]
+                   (exec-command (clj->js (cond-> {"cmd" "rpc-respond"
+                                                   "session_id" sid
+                                                   "req_id" req-id
+                                                   "op" "sci-eval"
+                                                   "ok" (boolean (:ok? eval-res))
+                                                   "now_ms" (.now js/Date)}
+                                            (:ok? eval-res) (assoc "result" (:result eval-res))
+                                            (not (:ok? eval-res)) (assoc "error" (when (:error eval-res) (name (:error eval-res))))
+                                            (some? (:truncated? eval-res)) (assoc "truncated" (boolean (:truncated? eval-res)))
+                                            (integer? (:duration-ms eval-res)) (assoc "duration_ms" (:duration-ms eval-res)))))))))))
+
 (def api
   "Global BitechoBrowser API object with Closure :advanced-safe string property exports (Priority 4 & BIP-006 Part 2)."
   #js {"initNode" init-node
        "ctl" ctl
        "execCommand" exec-command
+       "grantPeerRpc" grant-peer-rpc
+       "revokePeerRpc" revoke-peer-rpc
+       "listPeerRpcGrants" list-peer-rpc-grants
+       "sendPeerRpc" send-peer-rpc
+       "evalPeerRepl" eval-peer-repl
+       "handlePeerRpcSciRequest" handle-peer-rpc-sci-request!
        "getSupportedVerbs" get-supported-verbs
        "getState" get-state
        "getStatus" get-status

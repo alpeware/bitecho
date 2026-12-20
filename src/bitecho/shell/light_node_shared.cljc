@@ -470,7 +470,7 @@
                         (let [effective-map ((:enrich-artifact-cmd-map io) verb dir-cmd-map relay-url)
                               prev-state @state-atom
                               eff-domain-verb (light-rt/effective-artifact-domain-verb verb effective-map)
-                              effective-map-with-now (if (and (contains? #{"send" "broadcast"} verb)
+                              effective-map-with-now (if (and (contains? #{"send" "broadcast" "rpc" "repl" "rpc-policy" "rpc-respond"} verb)
                                                               (not (contains? effective-map "now_ms")))
                                                        (assoc effective-map "now_ms" (now-ms))
                                                        effective-map)

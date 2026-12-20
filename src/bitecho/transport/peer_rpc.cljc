@@ -13,6 +13,7 @@
      inner sender, expired grant, or invalid admin op emits a counted `:diagnose`
      and redacted audit record."
   (:require [bitecho.crypto :as crypto]
+            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -165,7 +166,7 @@
 
 (def ^:private sensitive-key-patterns
   "Case-insensitive key substrings that MUST NEVER leak into SCI snapshots, outputs, or audits."
-  ["priv" "secret" "seed" "passphrase" "password" "mnemonic"
+  ["priv" "secret" "seed" "passphrase" "password" "mnemonic" "token"
    "ratchet" "kem-member" "mlkem768-dk" "mldsa65-sk" "x25519-priv"
    "handshake-state" "ephemeral-priv" "offer-nonce" "bearer-token"
    "control-token" "auth-token" "api-key" "keystore" "hmac-salt"
@@ -497,15 +498,42 @@
     :policy (init-peer-rpc-policy (:policy opts))
     :seen-req-ids {}
     :rate-buckets {}
+    :devops-admin-idempotency {}
     :replay-window-ms (clamp-long (:replay-window-ms opts) 1000 3600000 default-replay-window-ms)
     :max-seen-req-ids (clamp-long (:max-seen-req-ids opts) 64 16384 default-max-seen-req-ids)
     :max-rate-peers (clamp-long (:max-rate-peers opts) 16 4096 default-max-rate-peers)
+    :max-devops-idempotency (clamp-long (:max-devops-idempotency opts) 64 8192 4096)
     :diagnostics {:allowed 0
                   :denied 0
                   :replayed 0
                   :rate-limited 0
                   :expired 0
+                  :devops-idempotency-replayed 0
                   :last-error nil}}))
+
+(defn check-and-record-devops-idempotency
+  "Pure durable `:devops-admin` `:idempotency-key` deduplication (`Axiom L1`).
+   Survives `seen-req-ids` eviction at 2048 so admin mutations cannot be replayed.
+   Returns `[new-state {:ok? true}]` or `[state {:ok? false :error :devops-admin-idempotency-replay}]`."
+  [state idempotency-key op now-ms]
+  (let [st (or state (init-peer-rpc-server-state))
+        k (when (and (string? idempotency-key) (not (str/blank? idempotency-key)))
+            (str/trim idempotency-key))]
+    (if (nil? k)
+      [st {:ok? false :error :devops-admin-invalid-idempotency-key}]
+      (let [idem (or (:devops-admin-idempotency st) {})
+            max-cap (long (or (:max-devops-idempotency st) 4096))]
+        (if (contains? idem k)
+          [(-> st
+               (update-in [:diagnostics :devops-idempotency-replayed] (fnil inc 0))
+               (assoc-in [:diagnostics :last-error] :devops-admin-idempotency-replay))
+           {:ok? false :error :devops-admin-idempotency-replay :idempotency-key k}]
+          (let [next-idem (assoc idem k {:ts-ms (long (or now-ms 0)) :op op})
+                bounded (if (<= (count next-idem) max-cap)
+                          next-idem
+                          (into {} (take-last max-cap (sort-by #(:ts-ms (val %)) next-idem))))]
+            [(assoc st :devops-admin-idempotency bounded)
+             {:ok? true :idempotency-key k}]))))))
 
 (defn- prune-seen-req-ids
   [seen now-ms window-ms max-entries]
@@ -583,8 +611,10 @@
             win-ms (:replay-window-ms st default-replay-window-ms)
             seen1 (prune-seen-req-ids (:seen-req-ids st) now-ms win-ms (:max-seen-req-ids st default-max-seen-req-ids))
             req-ts (:req-ts-ms event)
-            stale-ts? (and (integer? req-ts)
-                           (> (Math/abs (- now-ms (long req-ts))) win-ms))
+            delta-ms (when (integer? req-ts)
+                       (#?(:clj Math/abs :cljs js/Math.abs) (- now-ms (long req-ts))))
+            stale-ts? (boolean (when (number? delta-ms)
+                                 (> (long delta-ms) (long win-ms))))
             dedup-key (when (and sender req-id) [sender req-id])
             replayed? (and dedup-key (contains? seen1 dedup-key))
             auth-res (authorize-peer-rpc (:policy st) event)]
@@ -629,7 +659,9 @@
                                          :ok? false
                                          :error :peer-rpc-stale-timestamp
                                          :expr (:expr event)
-                                         :now-ms now-ms})}]]
+                                         :now-ms now-ms
+                                         :app-origin (:app-origin event)
+                                         :capability-scope (:capability-scope event)})}]]
 
           replayed?
           [(-> st
@@ -645,7 +677,9 @@
                                          :ok? false
                                          :error :peer-rpc-replay-detected
                                          :expr (:expr event)
-                                         :now-ms now-ms})}]]
+                                         :now-ms now-ms
+                                         :app-origin (:app-origin event)
+                                         :capability-scope (:capability-scope event)})}]]
 
           :else
           (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
@@ -665,7 +699,9 @@
                                              :ok? false
                                              :error :peer-rpc-rate-limited
                                              :expr (:expr event)
-                                             :now-ms now-ms})}]]
+                                             :now-ms now-ms
+                                             :app-origin (:app-origin event)
+                                             :capability-scope (:capability-scope event)})}]]
               (let [seen2 (assoc seen1 dedup-key now-ms)
                     buckets2 (assoc buckets1 sender (conj peer-ts now-ms))]
                 [(-> st
@@ -680,3 +716,101 @@
                    :grant-source (:grant-source auth-res)}]])))))
 
       [st [{:effect :diagnose :type :diagnose :reason :unknown-peer-rpc-event :event-type etype}]])))
+
+;; =============================================================================
+;; 7. Pure E2EE Session Wire Framing (`BPR1:`)
+;; =============================================================================
+
+(def ^:const ^{:doc "ASCII wire prefix distinguishing E2EE peer-RPC frames from chat text."}
+  peer-rpc-wire-prefix "BPR1:")
+
+(def ^:const ^{:doc "Maximum encoded wire frame length in characters (`64 KiB` + envelope overhead)."}
+  max-peer-rpc-wire-chars 73728)
+
+(defn encode-peer-rpc-frame
+  "Encodes a `:peer-rpc-req` or `:peer-rpc-res` map into a `BPR1:` UTF-8 string
+   for transmission inside an authenticated E2EE `:sealed-message`.
+   Returns `nil` if `msg` is not a valid peer-RPC map or exceeds `max-peer-rpc-wire-chars`."
+  [msg]
+  (when (and (map? msg)
+             (contains? #{:peer-rpc-req :peer-rpc-res} (:bitecho/type msg)))
+    (let [s (str peer-rpc-wire-prefix (pr-str msg))]
+      (when (<= (count s) max-peer-rpc-wire-chars)
+        s))))
+
+(defn decode-peer-rpc-frame
+  "Decodes a `BPR1:` wire string from an unsealed E2EE session payload.
+   Returns the parsed map iff it starts with `BPR1:` and parses safely via
+   `clojure.edn/read-string` (`{:readers {}}`) to a map with `:bitecho/type` in
+   `#{:peer-rpc-req :peer-rpc-res}`, else `nil` (so normal chat messages pass through)."
+  [text]
+  (when (and (string? text)
+             (str/starts-with? text peer-rpc-wire-prefix)
+             (<= (count text) max-peer-rpc-wire-chars))
+    (try
+      (let [parsed (edn/read-string {:readers {}} (subs text (count peer-rpc-wire-prefix)))]
+        (when (and (map? parsed)
+                   (contains? #{:peer-rpc-req :peer-rpc-res} (:bitecho/type parsed)))
+          parsed))
+      (catch #?(:clj Exception :cljs :default) _
+        nil))))
+
+;; =============================================================================
+;; 8. Pure Structured `:devops-admin` Fixed-Binary Argv Builder (Zero `sh -c`)
+;; =============================================================================
+
+(defn build-devops-admin-argv
+  "Purely maps a validated `:devops-admin` op-map into `{:ok? true :bin \"/abs/path\" :argv [...] :timeout-ms ... :max-bytes ...}`
+   with ZERO shell invocation (`sh -c` is impossible) and strictly allowlisted service/atom arguments.
+   Returns fail-closed `{:ok? false :error ...}` on any invalid or disallowed parameter."
+  [op-map]
+  (let [v (validate-devops-admin-op op-map)]
+    (if-not (:ok? v)
+      v
+      (case (:verb v)
+        :service-restart
+        {:ok? true
+         :verb :service-restart
+         :idempotency-key (:idempotency-key v)
+         :bin "/sbin/rc-service"
+         :argv [(:service v) "restart"]
+         :timeout-ms 10000
+         :max-bytes 65536}
+
+        :gentoo-emerge-check
+        {:ok? true
+         :verb :gentoo-emerge-check
+         :idempotency-key (:idempotency-key v)
+         :bin "/usr/bin/emerge"
+         :argv ["--pretend" "--update" "--deep" "--newuse" "@world"]
+         :timeout-ms 15000
+         :max-bytes 65536}
+
+        :gentoo-emerge-sync
+        {:ok? true
+         :verb :gentoo-emerge-sync
+         :idempotency-key (:idempotency-key v)
+         :bin "/usr/bin/emaint"
+         :argv ["sync" "--auto"]
+         :timeout-ms 30000
+         :max-bytes 65536}
+
+        :gentoo-emerge-update
+        {:ok? true
+         :verb :gentoo-emerge-update
+         :idempotency-key (:idempotency-key v)
+         :bin "/usr/bin/emerge"
+         :argv (into ["--update" "--deep" "--newuse"] (:atoms v))
+         :timeout-ms 30000
+         :max-bytes 65536}
+
+        :blob-gc
+        {:ok? true
+         :verb :blob-gc
+         :idempotency-key (:idempotency-key v)
+         :bin :in-process-blob-gc
+         :argv []
+         :timeout-ms 10000
+         :max-bytes 65536}
+
+        {:ok? false :error :devops-admin-verb-not-allowed}))))

@@ -238,4 +238,83 @@
             (is (false? (:ok? r)))
             (is (= :sci-runtime-not-loaded (:error r)))))
         (finally
-          (reset! puzzle-ops/sci-runtime-atom saved))))))
+          (reset! puzzle-ops/sci-runtime-atom saved)))))
+
+  (testing "PR 2 M1 hardening: core loop/range/seq-forcing constructs rejected at AST validation"
+    (doseq [expr ["(dotimes [i 100] i)"
+                  "(doseq [x (range 100)] (+ x 1))"
+                  "(dorun (range 100))"
+                  "(doall (range 100))"
+                  "(lazy-seq (cons 1 nil))"
+                  "(for [x [1 2 3]] (* x x))"
+                  "(letfn [(f [n] (f n))] (f 1))"
+                  "(range 1000000000)"
+                  "(reductions + [1 2 3])"
+                  "(tree-seq coll? seq [[1]])"]]
+      (let [r (sci-repl/eval-repl {:expr expr :tier :readonly :snapshot {:epoch 1}})]
+        (is (false? (:ok? r)) (str "Must reject: " expr))
+        (is (= :sci-eval-forbidden-symbol (:error r)) (str "Expected forbidden-symbol for: " expr)))))
+
+  (testing "PR 2 Lumen L1: bare :token and \"token\" keys stripped from snapshots"
+    (let [clean (peer-rpc/sanitize-repl-snapshot {:token "ctrl-secret-1"
+                                                  "token" "ctrl-secret-2"
+                                                  :control-token "ctrl-secret-3"
+                                                  :status {:ok true :token "nested-secret"}})]
+      (is (not (contains? clean :token)))
+      (is (not (contains? clean "token")))
+      (is (not (contains? clean :control-token)))
+      (is (not (contains? (:status clean) :token)))
+      (is (= {:ok true} (:status clean)))))
+
+  (testing "PR 2 Lumen L2: stale-ts, replayed, and rate-limited audits preserve app-origin & capability-scope"
+    (let [st0 (-> (peer-rpc/init-peer-rpc-server-state {:max-rate-peers 16})
+                  (peer-rpc/reduce-peer-rpc-server {:type :grant-peer
+                                                    :peer "aa11"
+                                                    :allow #{:status}
+                                                    :rate-limit {:max-per-min 1}})
+                  first)
+          base-ev {:type :admit-req
+                   :authenticated-sender "aa11"
+                   :op :status
+                   :now-ms 1000000
+                   :app-origin "https://app.bitecho.org"
+                   :capability-scope "diag:read"}
+          [_ fx-stale] (peer-rpc/reduce-peer-rpc-server st0 (assoc base-ev :req-id "r-stale" :req-ts-ms 1))
+          stale-audit (some #(when (= :audit (:effect %)) (:record %)) fx-stale)
+          [st1 _] (peer-rpc/reduce-peer-rpc-server st0 (assoc base-ev :req-id "r-ok" :req-ts-ms 1000000))
+          [_ fx-rep] (peer-rpc/reduce-peer-rpc-server st1 (assoc base-ev :req-id "r-ok" :req-ts-ms 1000000))
+          rep-audit (some #(when (= :audit (:effect %)) (:record %)) fx-rep)
+          [_ fx-rl] (peer-rpc/reduce-peer-rpc-server st1 (assoc base-ev :req-id "r-rl" :req-ts-ms 1000000))
+          rl-audit (some #(when (= :audit (:effect %)) (:record %)) fx-rl)]
+      (doseq [rec [stale-audit rep-audit rl-audit]]
+        (is (= "https://app.bitecho.org" (:app-origin rec)))
+        (is (= "diag:read" (:capability-scope rec))))))
+
+  (testing "PR 2 Axiom L1: durable devops-admin idempotency-key dedup survives seen-req-ids eviction"
+    (let [st0 (peer-rpc/init-peer-rpc-server-state {:max-seen-req-ids 2 :max-devops-idempotency 64})
+          [st1 r1] (peer-rpc/check-and-record-devops-idempotency st0 "idem-svc-restart-1" :service-restart 1000)
+          [_ r2] (peer-rpc/check-and-record-devops-idempotency st1 "idem-svc-restart-1" :service-restart 2000)]
+      (is (true? (:ok? r1)))
+      (is (false? (:ok? r2)))
+      (is (= :devops-admin-idempotency-replay (:error r2)))))
+
+  (testing "PR 2 Axiom L2: host-op log-tail oversized output is bounded before redaction"
+    (let [big-log (apply str (repeat 2000 "token=SUPERSECRET1234567890 line-of-log-output "))
+          r (sci-repl/eval-repl {:expr "(repl/log-tail 50)"
+                                 :tier :devops-ro
+                                 :snapshot {}
+                                 :bounds {:max-output-bytes 1024}
+                                 :host-ops {:log-tail (fn [_n] big-log)}})]
+      (is (true? (:ok? r)))
+      (is (<= (count (:result-str r)) 1024))
+      (is (not (clojure.string/includes? (:result-str r) "SUPERSECRET1234567890")))))
+
+  (testing "PR 2 wire framing: BPR1 encode/decode round-trips peer-rpc frames and ignores normal chat text"
+    (let [req {:bitecho/type :peer-rpc-req :req-id "req-1" :op :status :ts-ms 12345}
+          wire (peer-rpc/encode-peer-rpc-frame req)
+          decoded (peer-rpc/decode-peer-rpc-frame wire)]
+      (is (string? wire))
+      (is (clojure.string/starts-with? wire "BPR1:"))
+      (is (= req decoded))
+      (is (nil? (peer-rpc/decode-peer-rpc-frame "Hello normal chat message!")))
+      (is (nil? (peer-rpc/decode-peer-rpc-frame "BPR1:{:not-a-valid-type true}"))))))

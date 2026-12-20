@@ -40,6 +40,7 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as transport-rpc]
+            [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
             [cljs.reader :as edn]
             [clojure.string :as str]
