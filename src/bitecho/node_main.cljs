@@ -40,6 +40,7 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as transport-rpc]
+            [bitecho.vcs.checkout :as vcs-checkout]
             [cljs.reader :as edn]
             [clojure.string :as str]
             [datachannel.api :as api]
@@ -5155,7 +5156,37 @@
                     (.update %)
                     (.digest "hex")
                     str/lower-case)
-   :write-bytes-atomic! #(node-shell/atomic-write-file! (str %1) %2 0600)})
+   :write-bytes-atomic! #(node-shell/atomic-write-file! (str %1) %2 0600)
+   :materialize-vcs-checkout!
+   (fn [plan dest-dir]
+     (vcs-checkout/materialize-checkout!
+      plan
+      (str dest-dir)
+      {:mkdir! (fn [d mode]
+                 (try
+                   (.mkdirSync node-fs (str d) #js {:recursive true :mode (if (= mode "0700") 0700 0755)})
+                   {:ok? true}
+                   (catch :default e
+                     {:ok? false :error :vcs-mkdir-failed :detail (.-message e)})))
+       :write-file! (fn [p bs mode]
+                      (try
+                        (node-shell/atomic-write-file! (str p) bs (if (= mode "100755") 0755 0644))
+                        {:ok? true}
+                        (catch :default e
+                          {:ok? false :error :vcs-write-failed :detail (.-message e)})))
+       :check-free-space! (fn [d req-bytes]
+                            (try
+                              (let [probe-dir (if (.existsSync node-fs (str d))
+                                                (str d)
+                                                (or (.dirname ^js node-path (str d)) "."))]
+                                (if (fn? (.-statfsSync node-fs))
+                                  (let [st (.statfsSync node-fs probe-dir)
+                                        avail (* (.-bavail st) (.-bsize st))]
+                                    (if (>= avail req-bytes)
+                                      {:ok? true :free-bytes avail}
+                                      {:ok? false :error :vcs-enospc :free-bytes avail :required-bytes req-bytes}))
+                                  {:ok? true}))
+                              (catch :default _ {:ok? true})))}))})
 
 (defn- enrich-artifact-cmd-map
   [verb cmd-map]

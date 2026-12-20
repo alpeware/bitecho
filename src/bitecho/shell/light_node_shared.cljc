@@ -3395,12 +3395,63 @@
   [verb cmd-map resp state-atom io]
   (let [eff-verb (effective-artifact-domain-verb verb cmd-map)
         out-file (or (get cmd-map "out_file") (get cmd-map "out"))]
-    (if (and (= eff-verb "artifact-get")
-             (map? resp)
-             (true? (or (get resp "ok") (:ok resp)))
-             (string? out-file)
-             (not (str/blank? out-file))
-             (string? (get resp "hex")))
+    (cond
+      (and (= eff-verb "vcs")
+           (map? resp)
+           (true? (or (get resp "ok") (:ok resp)))
+           (= "export-git" (get resp "op"))
+           (string? (get resp "out"))
+           (not (str/blank? (get resp "out")))
+           (string? (get resp "stream")))
+      (let [dest (get resp "out")]
+        (try
+          ((:write-bytes-atomic! io) dest (fressian/utf8->bytes (get resp "stream")))
+          {:applied? true
+           :ok? true
+           :response (-> resp (dissoc "stream") (assoc "written" true))}
+          (catch #?(:clj Throwable :cljs :default) e
+            (let [msg #?(:clj (.getMessage ^Throwable e)
+                         :cljs (or (.-message e) (str e)))
+                  err (errors/canonical-error :artifact-out-write-failed
+                                              {:out-file dest :message msg})]
+              (when state-atom (swap! state-atom errors/record-error-diagnostic err))
+              {:applied? true :ok? false :response (errors/canonical-error->wire err)}))))
+
+      (and (= eff-verb "vcs")
+           (map? resp)
+           (true? (or (get resp "ok") (:ok resp)))
+           (= "checkout" (get resp "op"))
+           (map? (get resp "_vcs_plan"))
+           (string? (get resp "out_dir")))
+      (let [plan (get resp "_vcs_plan")
+            dest (get resp "out_dir")
+            mat-fn (:materialize-vcs-checkout! io)]
+        (if-not (fn? mat-fn)
+          {:applied? false :ok? true :response (dissoc resp "_vcs_plan")}
+          (try
+            (let [mres (mat-fn plan dest)]
+              (if (:ok? mres)
+                {:applied? true
+                 :ok? true
+                 :response (-> resp (dissoc "_vcs_plan") (assoc "materialized" true))}
+                (let [err (errors/canonical-error :artifact-out-write-failed
+                                                  {:out-dir dest :reason (name (or (:error mres) :vcs-checkout-failed))})]
+                  (when state-atom (swap! state-atom errors/record-error-diagnostic err))
+                  {:applied? true :ok? false :response (errors/canonical-error->wire err)})))
+            (catch #?(:clj Throwable :cljs :default) e
+              (let [msg #?(:clj (.getMessage ^Throwable e)
+                           :cljs (or (.-message e) (str e)))
+                    err (errors/canonical-error :artifact-out-write-failed
+                                                {:out-dir dest :message msg})]
+                (when state-atom (swap! state-atom errors/record-error-diagnostic err))
+                {:applied? true :ok? false :response (errors/canonical-error->wire err)})))))
+
+      (and (= eff-verb "artifact-get")
+           (map? resp)
+           (true? (or (get resp "ok") (:ok resp)))
+           (string? out-file)
+           (not (str/blank? out-file))
+           (string? (get resp "hex")))
       (try
         (let [hex->bytes-fn (or (:hex->bytes io) basalt/hex->bytes)
               raw-bytes (hex->bytes-fn (get resp "hex"))
@@ -3427,6 +3478,8 @@
                                             {:out-file out-file :message msg})]
             (when state-atom (swap! state-atom errors/record-error-diagnostic err))
             {:applied? true :ok? false :response (errors/canonical-error->wire err)})))
-      {:applied? false :ok? true :response resp})))
+
+      :else
+      {:applied? false :ok? true :response (if (map? resp) (dissoc resp "_vcs_plan") resp)})))
 
 

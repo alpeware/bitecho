@@ -37,6 +37,7 @@
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
+            [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -3476,7 +3477,37 @@
                           (let [f (io/file out-file)]
                             (when (.isDirectory f)
                               (throw (ex-info "Target --out path is a directory" {:out-file out-file})))
-                            (jvm-shell/write-atomic-fsync! (.getAbsolutePath f) raw-bytes)))})
+                            (jvm-shell/write-atomic-fsync! (.getAbsolutePath f) raw-bytes)))
+   :materialize-vcs-checkout!
+   (fn [plan dest-dir]
+     (vcs-checkout/materialize-checkout!
+      plan
+      (str dest-dir)
+      {:mkdir! (fn [d _mode]
+                 (try
+                   (let [f (io/file (str d))]
+                     (.mkdirs f)
+                     {:ok? true})
+                   (catch Exception e
+                     {:ok? false :error :vcs-mkdir-failed :detail (.getMessage e)})))
+       :write-file! (fn [p ^bytes bs mode]
+                      (try
+                        (let [f (io/file (str p))]
+                          (jvm-shell/write-atomic-fsync! (.getAbsolutePath f) bs)
+                          (when (= mode "100755")
+                            (.setExecutable f true false))
+                          {:ok? true})
+                        (catch Exception e
+                          {:ok? false :error :vcs-write-failed :detail (.getMessage e)})))
+       :check-free-space! (fn [d req-bytes]
+                            (try
+                              (let [f (io/file (str d))
+                                    probe (if (.exists f) f (or (.getParentFile f) (io/file ".")))
+                                    avail (.getUsableSpace probe)]
+                                (if (or (zero? avail) (>= avail (long req-bytes)))
+                                  {:ok? true :free-bytes avail}
+                                  {:ok? false :error :vcs-enospc :free-bytes avail :required-bytes req-bytes}))
+                              (catch Exception _ {:ok? true})))}))})
 
 (defn- enrich-artifact-cmd-map
   ([verb cmd-map]

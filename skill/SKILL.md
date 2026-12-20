@@ -129,6 +129,7 @@ Every flag in `bitecho.light-node.cli/known-command-flags` is automatically veri
 | **BIP-017a Chunked Large-Artifact Storage (`artifact-put-chunked`, `artifact-get-chunked`, `artifact-manifest-verify`)** | `--chunk-size`, `--concurrency`, `--resume-dir`, `--grace-epochs`, `--max-bytes`, `--seq` |
 | **BIP-017b Atomic `web/app/release` Resolver (`web-release-publish`, `web-release-rollback`, `web-release-verify`)** | `--release-cid`, `--genesis-anchor-cid`, `--lkg-release-cid`, `--headers-config-cid` |
 | **BIP-050 Wave 2 Archival Telemetry (`telemetry-reconstruct`)** | `--subnet-id`, `--head-cid`, `--reader-pubkey`, `--max-snapshots` |
+| **BIP-052 VCS Checkout & Git Export (`vcs checkout`, `vcs export-git`)** | `--tree-cid`, `--out-dir`, `--out`, `--max-checkout-bytes` |
 
 ---
 

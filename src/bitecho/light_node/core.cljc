@@ -39,6 +39,7 @@
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rendezvous.core :as rendezvous]
             [bitecho.status.core :as status-core]
+            [bitecho.vcs.checkout :as vcs-checkout]
             [clojure.edn :as edn]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]
@@ -12229,6 +12230,110 @@
                  :net-envelopes []
                  :stdout-events []}))))))))
 
+(defn- vcs-blob-bytes
+  [state cid]
+  (let [raw (or (get-in state [:artifact-blobs cid])
+                (get-in state [:blobs cid])
+                (get-in state [:storage-blobs cid]))]
+    (cond
+      (nil? raw) nil
+      (map? raw) (or (:blob/bytes raw) (:bytes raw))
+      :else raw)))
+
+(defn- decode-vcs-tree-blob
+  [raw-bytes]
+  (when raw-bytes
+    (or (try
+          (let [m (edn/read-string (fressian/bytes->utf8 raw-bytes))]
+            (when (map? m) m))
+          (catch #?(:clj Exception :cljs :default) _ nil))
+        (try
+          (let [m (fressian/decode-wire raw-bytes)]
+            (when (map? m) m))
+          (catch #?(:clj Exception :cljs :default) _ nil)))))
+
+(defn- exec-vcs
+  "BIP-052 Wave 2/Step 2: Pure Sans-IO `vcs checkout` and `vcs export-git` command handler.
+   Validates arguments via `vcs-checkout/parse-vcs-ctl-command`, resolves verified local blobs,
+   plans checkout / Git fast-import stream, and emits explicit shell effects (`:vcs-materialize-checkout`
+   or `:vcs-export-git`), failing closed with counted `:diagnose` effects (Rule 5)."
+  [state cmd-map]
+  (let [tokens (or (when-let [t (or (get cmd-map "tokens") (:tokens cmd-map))]
+                     (when (sequential? t) (vec (map str t))))
+                   (let [sub (or (get cmd-map "subcommand") (:subcommand cmd-map))
+                         tcid (or (get cmd-map "tree_cid") (:tree-cid cmd-map))
+                         odir (or (get cmd-map "out_dir") (:out-dir cmd-map))
+                         ofile (or (get cmd-map "out") (:out cmd-map))
+                         mcap (or (get cmd-map "max_checkout_bytes") (:max-checkout-bytes cmd-map))]
+                     (cond-> ["vcs"]
+                       sub (conj (str sub))
+                       tcid (into ["--tree-cid" (str tcid)])
+                       odir (into ["--out-dir" (str odir)])
+                       ofile (into ["--out" (str ofile)])
+                       mcap (into ["--max-checkout-bytes" (str mcap)]))))
+        fail! (fn [err-k detail]
+                {:state (update-in state [:diagnostics err-k] (fnil inc 0))
+                 :response (cond-> {"ok" false
+                                    "cmd" "vcs"
+                                    "error" (name err-k)}
+                             detail (assoc "detail" (datalog-val->json detail)))
+                 :effects [{:effect :diagnose
+                            :type :diagnose
+                            :reason err-k
+                            :detail detail}]
+                 :net-envelopes []
+                 :stdout-events []})
+        parsed (vcs-checkout/parse-vcs-ctl-command tokens)]
+    (if-not (:ok? parsed)
+      (fail! (or (:error parsed) :vcs-invalid-ctl-command) (:detail parsed))
+      (let [{:keys [op tree-cid out-dir out max-checkout-bytes]} parsed
+            tree-bytes (vcs-blob-bytes state tree-cid)]
+        (if-not tree-bytes
+          (fail! :vcs-missing-tree-blob {:tree-cid tree-cid})
+          (let [tree (decode-vcs-tree-blob tree-bytes)]
+            (if-not (map? tree)
+              (fail! :vcs-invalid-tree-blob {:tree-cid tree-cid})
+              (let [blob-lookup (fn [cid] (vcs-blob-bytes state cid))]
+                (case op
+                  :vcs/checkout
+                  (let [plan (vcs-checkout/plan-checkout tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
+                    (if-not (:ok? plan)
+                      (fail! (or (:error plan) :vcs-checkout-failed) (:detail plan))
+                      {:state state
+                       :response {"ok" true
+                                  "cmd" "vcs"
+                                  "op" "checkout"
+                                  "tree_cid" (:tree-cid plan)
+                                  "out_dir" out-dir
+                                  "files_count" (count (:files plan))
+                                  "total_bytes" (:total-bytes plan)
+                                  "_vcs_plan" plan}
+                       :effects [{:effect :vcs-materialize-checkout
+                                  :plan plan
+                                  :dest-dir out-dir}]
+                       :net-envelopes []
+                       :stdout-events []}))
+
+                  :vcs/export-git
+                  (let [exp (vcs-checkout/plan-export-git tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
+                    (if-not (:ok? exp)
+                      (fail! (or (:error exp) :vcs-export-git-failed) (:detail exp))
+                      {:state state
+                       :response {"ok" true
+                                  "cmd" "vcs"
+                                  "op" "export-git"
+                                  "tree_cid" (:tree-cid exp)
+                                  "out" out
+                                  "total_bytes" (:total-bytes exp)
+                                  "stream" (:stream exp)}
+                       :effects [{:effect :vcs-export-git
+                                  :out out
+                                  :stream (:stream exp)}]
+                       :net-envelopes []
+                       :stdout-events []}))
+
+                  (fail! :vcs-unknown-subcommand {:op op}))))))))))
+
 (def ^:private signing-command-verbs
   "Set of protocol command verbs that require signing private key bytes.
    Invoking any of these with `nil` `privkey-bytes` fails closed with `keystore-locked`
@@ -12426,6 +12531,7 @@
                          "status" (exec-status state)
                          "datalog-query" (exec-datalog-query state effective-map)
                          "telemetry-reconstruct" (exec-telemetry-reconstruct state effective-map)
+                         "vcs" (exec-vcs state effective-map)
                          "help" {:state state
                                  :response (cli/public-help-payload)
                                  :net-envelopes []

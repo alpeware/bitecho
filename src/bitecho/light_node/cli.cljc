@@ -249,10 +249,15 @@
   "BIP-050 Wave 2 archival telemetry reconstruction verb desugaring table."
   {"telemetry-reconstruct" {:canonical "get" :domain-cmd "telemetry-reconstruct"}})
 
+(def vcs-verb-desugar-table
+  "BIP-052 VCS (`vcs checkout`, `vcs export-git`) verb desugaring table."
+  {"vcs" {:canonical "get" :domain-cmd "vcs"}})
+
 (def all-recognized-cli-verbs-set
   "Union of all 68 legacy verbs, 12 canonical verbs, shell/runner aliases, BIP-016 Rolodex/Memento verbs,
    BIP-017a chunked-artifact verbs, BIP-017b web-release verbs, BIP-022 Stage C backup/identity verbs,
-   BIP-038 onboarding faucet-claim verbs, wire-first statusz diagnostic verbs, and BIP-050 archival verbs."
+   BIP-038 onboarding faucet-claim verbs, wire-first statusz diagnostic verbs, BIP-050 archival verbs,
+   and BIP-052 VCS verbs."
   (-> supported-cli-verbs-set
       (into canonical-cli-verbs-set)
       (into (keys legacy-verb-desugar-table))
@@ -263,7 +268,8 @@
       (into (keys backup-identity-verb-desugar-table))
       (into (keys faucet-verb-desugar-table))
       (into (keys statusz-verb-desugar-table))
-      (into (keys telemetry-archive-verb-desugar-table))))
+      (into (keys telemetry-archive-verb-desugar-table))
+      (into (keys vcs-verb-desugar-table))))
 
 (def known-command-flags
   "Inventory of all supported CLI flags across Bitecho shells (Rule 6)."
@@ -2426,6 +2432,26 @@
       (-> (build-cmd-map-inner "provision-kem-keys" clean-tokens)
           (assoc "cmd" "rotate-kem-keys" "rotate" true))
 
+      "vcs"
+      (let [sub (when (and (seq clean-tokens)
+                           (not (str/starts-with? (str (first clean-tokens)) "--")))
+                  (str (first clean-tokens)))
+            tcid (extract-flag-value clean-tokens "--tree-cid" nil)
+            odir (extract-flag-value clean-tokens "--out-dir" nil)
+            ofile (extract-flag-value clean-tokens "--out" nil)
+            mcap (extract-flag-value clean-tokens "--max-checkout-bytes" nil)
+            sub-id (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                       (extract-flag-value clean-tokens "--subnet" nil))]
+        (cond-> {"cmd" "vcs"
+                 "canonical_cmd" "get"
+                 "tokens" (into ["vcs"] (map str clean-tokens))}
+          sub (assoc "subcommand" sub)
+          tcid (assoc "tree_cid" tcid)
+          odir (assoc "out_dir" odir)
+          ofile (assoc "out" ofile)
+          mcap (assoc "max_checkout_bytes" mcap)
+          sub-id (assoc "subnet_id" sub-id)))
+
       (if-let [spec (or (get command-specs verb)
                         (get domain-command-specs verb))]
         (build-cmd-map-from-spec spec clean-tokens)
@@ -2739,7 +2765,13 @@
     "usage" "bitecho-light-node ctl --state-dir <dir> telemetry-reconstruct --subnet-id <s> --head-cid <cid> [--reader-pubkey <pk>] [--max-snapshots <n>]"
     "key_flags" ["--state-dir" "--subnet-id" "--head-cid" "--reader-pubkey" "--max-snapshots"]
     "canonical_verb" "get"
-    "example" "bitecho-light-node ctl --state-dir /tmp/ln telemetry-reconstruct --subnet-id bitecho.org/observability --head-cid <cid> --max-snapshots 32"}})
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln telemetry-reconstruct --subnet-id bitecho.org/observability --head-cid <cid> --max-snapshots 32"}
+   "vcs"
+   {"summary" "Materialize a verified BIP-052 `:edn-tree-v1` checkout or export a deterministic Git fast-import stream (`checkout`, `export-git`)."
+    "usage" "bitecho-light-node ctl --state-dir <dir> vcs <checkout|export-git> --tree-cid <cid> (--out-dir <dir> | --out <file>) [--max-checkout-bytes <n>]"
+    "key_flags" ["--state-dir" "--tree-cid" "--out-dir" "--out" "--max-checkout-bytes"]
+    "canonical_verb" "get"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln vcs checkout --tree-cid <cid> --out-dir /tmp/repo"}})
 
 (defn- domain-subverb-entry
   "Looks up non-deprecated domain/Stage-C/runner verb mappings for `help <verb>`."
@@ -2751,7 +2783,8 @@
       (get backup-identity-verb-desugar-table v)
       (get faucet-verb-desugar-table v)
       (get statusz-verb-desugar-table v)
-      (get telemetry-archive-verb-desugar-table v)))
+      (get telemetry-archive-verb-desugar-table v)
+      (get vcs-verb-desugar-table v)))
 
 (defn public-help-payload
   "BIP-039 Wave B: Canonical public `--help` payload exposing strictly the 13 canonical

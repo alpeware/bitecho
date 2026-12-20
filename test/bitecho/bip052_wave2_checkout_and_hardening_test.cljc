@@ -9,8 +9,10 @@
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.light-node.cli :as cli]
+            [bitecho.light-node.core :as light-core]
             [bitecho.schema :as schema]
             [bitecho.shell.browser :as browser-shell]
+            [bitecho.shell.light-node-shared :as ln-shared]
             [bitecho.vcs.checkout :as vcs-checkout]
             [bitecho.vcs.patch :as vcs-patch]
             [clojure.string :as str]
@@ -266,3 +268,82 @@
         (is (some #(= ["commit-1" :vcs/tree-cid tcid 100] %) (:datoms d-commit)))
         (is (some #(= ["commit-1" :entity/type :entity/commit 100] %) (:datoms d-commit)))
         (is (= :vcs-invalid-lifecycle-entity (:error d-bad)))))))
+
+(deftest test-bip052-cli-vcs-wiring-end-to-end
+  (let [kp (crypto/generate-keypair)
+        pub-hex (fressian/bytes->hex (or (:public-key kp) (:public kp)))
+        priv-bytes (or (:private-key kp) (:private kp))
+        blob-bytes (fressian/utf8->bytes "hello\nbip052\n")
+        blob-cid (vcs-patch/blob-cid blob-bytes)
+        tree {:schema vcs-patch/tree-schema
+              :entries {"README.md" {:cid blob-cid
+                                     :mode "100644"}}}
+        tree-bytes (fressian/utf8->bytes (pr-str tree))
+        tree-cid (vcs-patch/blob-cid tree-bytes)
+        st0 (-> (light-core/init-light-state {:pubkey-hex pub-hex} {:subnet-id "bitecho.org/dev"})
+                (assoc-in [:artifact-blobs tree-cid] {:blob/cid tree-cid :blob/bytes tree-bytes})
+                (assoc-in [:artifact-blobs blob-cid] {:blob/cid blob-cid :blob/bytes blob-bytes}))]
+
+    (testing "CLI verb registration, help catalog, and build-cmd-map for `vcs`"
+      (is (contains? cli/all-recognized-cli-verbs-set "vcs"))
+      (let [hp (cli/public-help-payload "vcs")]
+        (is (true? (get hp "ok")))
+        (is (= "vcs" (get hp "verb"))))
+      (let [cm (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid "--out-dir" "/tmp/vcs-out" "--max-checkout-bytes" "4096"])]
+        (is (= "vcs" (get cm "cmd")))
+        (is (= "checkout" (get cm "subcommand")))
+        (is (= tree-cid (get cm "tree_cid")))
+        (is (= "/tmp/vcs-out" (get cm "out_dir")))
+        (is (= "4096" (str (get cm "max_checkout_bytes"))))))
+
+    (testing "light-core/handle-command dispatches `vcs checkout` and `vcs export-git` cleanly"
+      (let [cm-chk (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid "--out-dir" "/tmp/vcs-out"])
+            r-chk (light-core/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
+            cm-git (cli/build-cmd-map "vcs" ["vcs" "export-git" "--tree-cid" tree-cid "--out" "/tmp/vcs.fi"])
+            r-git (light-core/handle-command st0 cm-git priv-bytes "bitecho.org/dev")]
+        (is (true? (get-in r-chk [:response "ok"])) (pr-str (:response r-chk)))
+        (is (= "checkout" (get-in r-chk [:response "op"])))
+        (is (= 1 (get-in r-chk [:response "files_count"])))
+        (is (some #(= :vcs-materialize-checkout (:effect %)) (:effects r-chk)))
+        (is (true? (get-in r-git [:response "ok"])) (pr-str (:response r-git)))
+        (is (= "export-git" (get-in r-git [:response "op"])))
+        (is (string? (get-in r-git [:response "stream"])))
+        (is (str/includes? (get-in r-git [:response "stream"]) "README.md"))
+        (is (some #(= :vcs-export-git (:effect %)) (:effects r-git)))))
+
+    (testing "Fail-closed error paths emit counted diagnostics (Rule 5)"
+      (let [r-bad-sub (light-core/handle-command
+                       st0 (cli/build-cmd-map "vcs" ["vcs" "bogus" "--tree-cid" tree-cid]) priv-bytes "bitecho.org/dev")
+            r-missing (light-core/handle-command
+                       (update st0 :artifact-blobs dissoc tree-cid)
+                       (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid "--out-dir" "/tmp/vcs-out"])
+                       priv-bytes "bitecho.org/dev")]
+        (is (false? (get-in r-bad-sub [:response "ok"])))
+        (is (= "vcs-unknown-subcommand" (get-in r-bad-sub [:response "error"])))
+        (is (some #(= :diagnose (:effect %)) (:effects r-bad-sub)))
+        (is (false? (get-in r-missing [:response "ok"])))
+        (is (= "vcs-missing-tree-blob" (get-in r-missing [:response "error"])))
+        (is (some #(= :diagnose (:effect %)) (:effects r-missing)))))
+
+    (testing "Shared shell bridge writes export-git stream and materializes checkout via injected IO"
+      (let [written (atom {})
+            sa (atom st0)
+            cm-git (cli/build-cmd-map "vcs" ["vcs" "export-git" "--tree-cid" tree-cid "--out" "/tmp/vcs.fi"])
+            r-git (light-core/handle-command st0 cm-git priv-bytes "bitecho.org/dev")
+            out-git (ln-shared/maybe-write-artifact-out-file!
+                     "vcs" cm-git (:response r-git) sa
+                     {:write-bytes-atomic! (fn [p bs] (swap! written assoc p bs))})
+            cm-chk (cli/build-cmd-map "vcs" ["vcs" "checkout" "--tree-cid" tree-cid "--out-dir" "/tmp/vcs-out"])
+            r-chk (light-core/handle-command st0 cm-chk priv-bytes "bitecho.org/dev")
+            out-chk (ln-shared/maybe-write-artifact-out-file!
+                     "vcs" cm-chk (:response r-chk) sa
+                     {:materialize-vcs-checkout! (fn [plan dest]
+                                                   (swap! written assoc dest (count (:files plan)))
+                                                   {:ok? true :files-written (count (:files plan))})})]
+        (is (true? (:applied? out-git)))
+        (is (true? (:ok? out-git)))
+        (is (nil? (get (:response out-git) "stream")))
+        (is (contains? @written "/tmp/vcs.fi"))
+        (is (true? (:applied? out-chk)))
+        (is (true? (:ok? out-chk)))
+        (is (= 1 (get @written "/tmp/vcs-out")))))))
