@@ -77,8 +77,11 @@
   30)
 
 (def allowed-child-env-keys
-  "Strict allowlist of environment variables forwarded to spawned Mealy workers (Axiom M1)."
-  #{"PATH" "HOME" "LANG" "LC_ALL" "TERM" "USER" "TMPDIR"})
+  "Strict allowlist of non-secret environment variables forwarded to spawned Mealy workers (Axiom M1).
+   Includes XDG/DBUS session paths so `agy` can read its OS keyring/OAuth session on Linux."
+  #{"PATH" "HOME" "LANG" "LC_ALL" "TERM" "USER" "TMPDIR"
+    "XDG_RUNTIME_DIR" "XDG_CONFIG_HOME" "XDG_DATA_HOME" "XDG_CACHE_HOME"
+    "DBUS_SESSION_BUS_ADDRESS"})
 
 (def ^:private sensitive-path-segments
   #{".ssh" ".bitecho" ".gemini" ".gnupg" ".aws" ".config"})
@@ -217,8 +220,8 @@
 
 (defn build-harness-argv
   "Pure fixed-binary argv builder (`shell: false`, Axiom M3):
-   validates `:harness` and `:model` (forbidding leading `-`/`.`) and places `--`
-   before positional prompt arguments where supported."
+   validates `:harness` and `:model` (forbidding leading `-`/`.`) and binds prompts
+   safely (`--print=<prompt>` for `:agy`, `--` separator for other harnesses)."
   [{:keys [harness model prompt workspace-dir]}]
   (let [h-res (normalize-harness harness)
         m-res (validate-model model nil)]

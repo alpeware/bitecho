@@ -279,15 +279,26 @@
       (is (nil? (get clean "GEMINI_API_KEY")))
       (is (nil? (get clean "AWS_SECRET_ACCESS_KEY")))))
 
-  (testing "Axiom M3: build-harness-argv rejects option injection in model"
+  (testing "Axiom M3: build-harness-argv rejects option injection in model and safely binds leading-dash prompts"
     (let [bad (mealy-rpc/build-harness-argv {:harness :agy :model "--malicious" :prompt "hi"})
-          ok  (mealy-rpc/build-harness-argv {:harness :agy :model "gemini-2.5-pro" :prompt "hi"})]
+          ok  (mealy-rpc/build-harness-argv {:harness :agy :model "gemini-2.5-pro" :prompt "hi"})
+          dash (mealy-rpc/build-harness-argv {:harness :agy :model "gemini-2.5-pro" :prompt "--version -rf"})]
       (is (false? (:ok? bad)))
       (is (= :mealy-invalid-model (:error bad)))
       (is (true? (:ok? ok)))
       (is (= "agy" (:bin ok)))
       (is (false? (:shell? ok)))
-      (is (= ["--model" "gemini-2.5-pro" "--output-format" "json" "--print=hi"] (:args ok))))))
+      (is (= ["--model" "gemini-2.5-pro" "--output-format" "json" "--print=hi"] (:args ok)))
+      (is (= ["--model" "gemini-2.5-pro" "--output-format" "json" "--print=--version -rf"] (:args dash)))
+      (let [env (mealy-rpc/scrub-child-env {"PATH" "/usr/bin"
+                                            "XDG_RUNTIME_DIR" "/run/user/1000"
+                                            "DBUS_SESSION_BUS_ADDRESS" "unix:path=/run/user/1000/bus"
+                                            "BITECHO_KEYSTORE_PASSPHRASE" "secret"
+                                            "GEMINI_API_KEY" "AIza-secret"})]
+        (is (= "/run/user/1000" (get env "XDG_RUNTIME_DIR")))
+        (is (= "unix:path=/run/user/1000/bus" (get env "DBUS_SESSION_BUS_ADDRESS")))
+        (is (nil? (get env "BITECHO_KEYSTORE_PASSPHRASE")))
+        (is (nil? (get env "GEMINI_API_KEY")))))))
 
 (deftest test-mealy-rpc-owner-isolation-in-flight-turn-and-secret-redaction
   (let [[st1 fxs1] (mealy-rpc/transition
