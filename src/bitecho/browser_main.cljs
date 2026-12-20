@@ -9,6 +9,7 @@
             [bitecho.cache.core :as cache]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
+            [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.transport-disco :as disco]
@@ -6080,9 +6081,10 @@
                                          (js/btoa (.join chunks "")))
                                        (catch :default _ nil)))
                                raw-ct (gobj/get bres "contentType")
-                               mt (or (when (and (string? raw-ct) (not (str/blank? raw-ct))) (str/trim raw-ct))
-                                      (light-core/infer-artifact-media-type resolved-path nil))
-                               sig-verified? (boolean (and (map? ptr-meta) (some? (:pointer/authority ptr-meta))))
+                               mt (light-core/infer-artifact-media-type resolved-path raw-ct)
+                               ;; Axiom/Prism M1: derive signature_verified strictly from cryptographic data/verify-pointer
+                               sig-verified? (boolean (and (map? ptr-meta)
+                                                           (true? (:ok? (data/verify-pointer ptr-meta)))))
                                out (cond-> {"ok" true
                                             "cid" (or (gobj/get bres "cid") target-cid)
                                             "subnet_id" resolved-sub

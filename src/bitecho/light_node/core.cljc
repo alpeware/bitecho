@@ -8808,16 +8808,32 @@
       anchor-dac (assoc :dac anchor-dac))))
 
 (defn infer-artifact-media-type
-  "Resolves artifact media type from explicit `explicit-mt` or file path extension (Lumen M1)."
+  "Resolves artifact media type from signed `path` extension or `explicit-mt` (Lumen M1/seq 277, Axiom H1).
+   When `path` has a known extension, the signed path's base MIME type always takes precedence
+   over unsigned blob `explicit-mt` (preventing `.md` -> `text/html` escalation)."
   [path explicit-mt]
   (let [mt (when (and (string? explicit-mt) (not (str/blank? explicit-mt)))
              (str/trim explicit-mt))
-        lc-path (str/lower-case (str (or path "")))]
+        lc-mt (when mt (str/lower-case (first (str/split mt #";"))))
+        lc-path (str/lower-case (str (or path "")))
+        inferred (cond
+                   (or (str/ends-with? lc-path ".html") (str/ends-with? lc-path ".htm")) "text/html; charset=utf-8"
+                   (str/ends-with? lc-path ".md") "text/markdown"
+                   (str/ends-with? lc-path ".json") "application/json"
+                   (str/ends-with? lc-path ".edn") "application/edn"
+                   (or (str/ends-with? lc-path ".txt")
+                       (str/ends-with? lc-path ".diff")
+                       (str/ends-with? lc-path ".patch")) "text/plain"
+                   (str/ends-with? lc-path ".png") "image/png"
+                   (or (str/ends-with? lc-path ".jpg") (str/ends-with? lc-path ".jpeg")) "image/jpeg"
+                   (str/ends-with? lc-path ".webp") "image/webp"
+                   (str/ends-with? lc-path ".gif") "image/gif"
+                   :else nil)
+        inferred-base (when inferred (str/lower-case (first (str/split inferred #";"))))]
     (cond
+      (and inferred mt (= inferred-base lc-mt)) mt
+      inferred inferred
       mt mt
-      (or (str/ends-with? lc-path ".html") (str/ends-with? lc-path ".htm")) "text/html; charset=utf-8"
-      (str/ends-with? lc-path ".md") "text/markdown"
-      (str/ends-with? lc-path ".json") "application/json"
       :else "application/octet-stream")))
 
 (defn prepare-artifact-put
@@ -9324,8 +9340,7 @@
                 hex (basalt/bytes->hex bs)
                 text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
                 ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
-                mt (or (:blob/media-type blob)
-                       (infer-artifact-media-type (when ptr (:pointer/path ptr)) nil))]
+                mt (infer-artifact-media-type (when ptr (:pointer/path ptr)) (:blob/media-type blob))]
             {:state state
              :response {"ok" true
                         "subnet_id" (or (when ptr (:pointer/subnet ptr)) subnet)
@@ -9427,8 +9442,7 @@
                 hex (basalt/bytes->hex bs)
                 text (try (fressian/bytes->utf8 bs) (catch #?(:clj Exception :cljs :default) _ nil))
                 ptr-ok? (boolean (and ptr (:ok? (data/verify-pointer ptr))))
-                mt (or (:blob/media-type blob)
-                       (infer-artifact-media-type path nil))]
+                mt (infer-artifact-media-type path (:blob/media-type blob))]
             {:state state
              :response (cond-> {"ok" true
                                 "subnet_id" (:pointer/subnet ptr subnet)

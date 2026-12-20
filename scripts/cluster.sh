@@ -2293,6 +2293,10 @@ cmd_bump_pointers() {
     "web/app/statusz/index.html:${ROOT_DIR}/web/app/statusz/index.html"
     "web/app/statusz/statusz.js:${ROOT_DIR}/web/app/statusz/statusz.js"
     "web/app/statusz/statusz.css:${ROOT_DIR}/web/app/statusz/statusz.css"
+    "web/app/browser:${ROOT_DIR}/web/app/browser/index.html"
+    "web/app/browser/index.html:${ROOT_DIR}/web/app/browser/index.html"
+    "web/app/browser/browser.js:${ROOT_DIR}/web/app/browser/browser.js"
+    "web/app/browser/browser.css:${ROOT_DIR}/web/app/browser/browser.css"
   )
 
   echo "==> [S-D41-5] Release Pointer-Bump Gate for ${version} (subnet=${subnet_id})"

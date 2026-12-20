@@ -129,37 +129,53 @@
 
       {:renderer :binary-download :sandbox "" :allow-rpc-eligible? false :max-bytes max-binary-render-bytes})))
 
-(defn- signed-html-path?
+(defn- infer-signed-path-media-type
+  "Infers media type from the signed pointer's `:path` extension so unsigned `display-media-type`
+   hints can never escalate a `.md`/`.json`/`.png` pointer into `:html-sandbox` (Lumen seq 277 #2)."
   [path]
   (when (string? path)
     (let [lc (str/lower-case (str/trim path))]
-      (or (str/ends-with? lc ".html") (str/ends-with? lc ".htm")))))
+      (cond
+        (or (str/ends-with? lc ".html") (str/ends-with? lc ".htm")) "text/html"
+        (str/ends-with? lc ".md") "text/markdown"
+        (str/ends-with? lc ".json") "application/json"
+        (str/ends-with? lc ".edn") "application/edn"
+        (or (str/ends-with? lc ".txt") (str/ends-with? lc ".diff") (str/ends-with? lc ".patch")) "text/plain"
+        (str/ends-with? lc ".png") "image/png"
+        (or (str/ends-with? lc ".jpg") (str/ends-with? lc ".jpeg")) "image/jpeg"
+        (str/ends-with? lc ".webp") "image/webp"
+        (str/ends-with? lc ".gif") "image/gif"
+        :else nil))))
 
 (defn evaluate-artifact-render-policy
-  "Pure provenance & privilege policy reducer for `/app/browser/` (Axiom M1/M3, Lumen seq 275 #2):
+  "Pure provenance & privilege policy reducer for `/app/browser/` (Axiom M1/M3, Lumen seq 275/277):
    - Verifies `computed-cid == cid` and enforces per-renderer byte caps.
    - Bare `:cid` targets are ALWAYS `:read-only` (`:badge :unpointed-cid-readonly`, `:rpc-grant-eligible? false`).
-   - Pointed `:pointer` targets derive effective media-type from `:signed-media-type` first
-     (never letting an unsigned `:display-media-type` hint escalate a `.md`/non-HTML pointer
-     into `:html-sandbox` or RPC eligibility!)."
+   - Pointed `:pointer` targets derive effective media-type from `:signed-media-type` or the
+     signed pointer's `:path` extension BEFORE falling back to unsigned `:display-media-type`
+     (never letting an unsigned `text/html` hint escalate a `.md` pointer into `:html-sandbox`!)."
   [{:keys [kind cid computed-cid authority path signature-verified?
            signed-media-type display-media-type size-bytes]}]
   (let [c1 (when (string? cid) (str/lower-case (str/trim cid)))
         c2 (when (string? computed-cid) (str/lower-case (str/trim computed-cid)))
-        ;; Axiom M1: for pointed artifacts, signed-media-type takes strict precedence over unsigned hint
+        signed-path-mt (infer-signed-path-media-type path)
         eff-mt (if (= kind :pointer)
                  (or (normalize-media-type signed-media-type)
-                     (when (signed-html-path? path) "text/html")
+                     signed-path-mt
                      (normalize-media-type display-media-type)
                      "application/octet-stream")
                  (or (normalize-media-type display-media-type) "application/octet-stream"))
         rend (resolve-media-renderer eff-mt)
-        sz (long (or size-bytes 0))]
+        size-valid? (integer? size-bytes)
+        sz (when size-valid? (long size-bytes))]
     (cond
       (or (nil? c1) (not (re-matches cid64-pattern c1)) (not= c1 c2))
       {:ok? false :error :artifact-cid-mismatch :diagnostics [{:effect :diagnose :reason :artifact-cid-mismatch}]}
 
-      (or (neg? sz) (> sz (:max-bytes rend)))
+      (or (not size-valid?) (neg? sz))
+      {:ok? false :error :invalid-artifact-size :diagnostics [{:effect :diagnose :reason :invalid-artifact-size}]}
+
+      (> sz (:max-bytes rend))
       {:ok? false :error :artifact-too-large :max-bytes (:max-bytes rend)
        :diagnostics [{:effect :diagnose :reason :artifact-too-large :size-bytes sz}]}
 
@@ -179,7 +195,7 @@
                                   (string? authority) (not (str/blank? authority))
                                   (valid-relative-path? path)))
             signed-html? (or (= "text/html" (normalize-media-type signed-media-type))
-                             (and (nil? signed-media-type) (signed-html-path? path)))
+                             (and (nil? signed-media-type) (= "text/html" signed-path-mt)))
             rpc-ok? (boolean (and sig-ok? signed-html? (= :html-sandbox (:renderer rend))))
             app-origin (when sig-ok? (str "bitecho-app://" (str/trim authority) "/" path))]
         (cond-> {:ok? true
@@ -207,14 +223,28 @@
       (str/replace "'" "&#39;")))
 
 (defn- format-inline-md
-  "Applies inline Markdown formatting AFTER `escape-html` (neutralizes external/javascript links, Axiom L1)."
+  "Applies inline Markdown formatting AFTER `escape-html` (neutralizes external/javascript links, Axiom L1).
+   Extracts `[label](url)` into placeholders before `*`/`**`/`` ` `` so `*` inside URLs never injects `<em>` into `title`."
   [escaped-line]
-  (-> escaped-line
-      ;; Neutralize [label](url) links so zero-script iframe cannot navigate externally (Axiom L1)
-      (str/replace #"\[([^\]]+)\]\(([^)]+)\)" "<span class=\"ext-link\" title=\"$2\">$1</span>")
-      (str/replace #"`([^`]+)`" "<code>$1</code>")
-      (str/replace #"\*\*([^*]+)\*\*" "<strong>$1</strong>")
-      (str/replace #"\*([^*]+)\*" "<em>$1</em>")))
+  (let [link-re #"\[([^\]]+)\]\(([^)]+)\)"
+        matches (vec (re-seq link-re escaped-line))
+        with-placeholders
+        (reduce-kv (fn [acc idx [full _ _]]
+                     (str/replace-first acc full (str "\u0000LINK" idx "\u0000")))
+                   escaped-line
+                   matches)
+        fmt-inline (fn [s]
+                     (-> s
+                         (str/replace #"`([^`]+)`" "<code>$1</code>")
+                         (str/replace #"\*\*([^*]+)\*\*" "<strong>$1</strong>")
+                         (str/replace #"\*([^*]+)\*" "<em>$1</em>")))
+        formatted (fmt-inline with-placeholders)]
+    (reduce-kv (fn [acc idx [_ label url]]
+                 (str/replace acc
+                              (str "\u0000LINK" idx "\u0000")
+                              (str "<span class=\"ext-link\" title=\"" url "\">" (fmt-inline label) "</span>")))
+               formatted
+               matches)))
 
 (defn render-markdown-safe-html
   "Pure XSS-safe Markdown-to-HTML renderer for zero-script `<iframe sandbox=\"\" srcdoc=\"...\">`:
@@ -288,32 +318,89 @@
       clean
       (str "artifact-" cid8 ".bin"))))
 
+(def sandbox-frame-csp
+  "Strict CSP for the static `/sandbox-frame` HTML artifact host outside `/app/*`:
+   decouples HTML artifact execution from `/app/*`'s `script-src 'self'` while enforcing
+   an opaque `null` origin (`sandbox allow-scripts`), `connect-src 'none'`, and `frame-ancestors 'self'`."
+  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'")
+
+(def sandbox-frame-headers
+  "Canonical HTTP response headers for `GET /sandbox-frame` (Node `full_node_main.cljs` & JVM `shell/http.clj`)."
+  {"Content-Type" "text/html; charset=utf-8"
+   "Cache-Control" "no-store"
+   "Content-Security-Policy" sandbox-frame-csp
+   "Cross-Origin-Embedder-Policy" "credentialless"
+   "Referrer-Policy" "no-referrer"
+   "X-Content-Type-Options" "nosniff"})
+
+(def sandbox-frame-html
+  "Minimal one-shot HTML host shell served at `GET /sandbox-frame`.
+   Posts `bitecho-sandbox-ready` to `window.parent`, accepts a single `bitecho-sandbox-mount`
+   from `window.parent` (non-null origin), writes the wrapped HTML, and posts `bitecho-sandbox-mounted`."
+  (str "<!doctype html><html><head><meta charset=\"utf-8\"><script>"
+       "(function(){"
+       "var mounted=false;"
+       "function onMsg(ev){"
+       "if(mounted||ev.source!==window.parent||ev.origin===\"null\")return;"
+       "var d=ev.data;"
+       "if(!d||d.type!==\"bitecho-sandbox-mount\"||typeof d.html!==\"string\")return;"
+       "mounted=true;"
+       "window.removeEventListener(\"message\",onMsg);"
+       "document.open();"
+       "document.write(d.html);"
+       "document.close();"
+       "window.parent.postMessage({type:\"bitecho-sandbox-mounted\"},\"*\");"
+       "}"
+       "window.addEventListener(\"message\",onMsg);"
+       "window.parent.postMessage({type:\"bitecho-sandbox-ready\"},\"*\");"
+       "})();"
+       "</script></head><body></body></html>"))
+
+(defn- strip-html-comments
+  [s]
+  (str/replace (str (or s "")) #"(?s)<!--.*?-->" ""))
+
+(defn- strip-js-comments
+  [s]
+  (-> (str (or s ""))
+      (str/replace #"(?s)/\*.*?\*/" "")
+      (str/replace #"(?m)^\s*//.*$" "")))
+
 (defn validate-artifact-browser-assets
   "Pure Rule 6 security validator for `web/app/browser/{index.html,browser.js,browser.css}`:
+   - Strips HTML/JS comments before checking guards so commented-out guards cannot pass (Axiom L2).
    - Zero inline `<script>` tags in `index.html`.
    - External `/app/browser/browser.js` and `/app/browser/browser.css` references.
    - Verifies `bitecho-mcp-v1`, `BroadcastChannel`, `getRandomValues`, `mount_nonce`,
-     `ev.source !== window.parent`, and absence of `allow-same-origin`."
+     `ev.origin`, `ev.source`, `referrerpolicy`, `/sandbox-frame`, and absence of
+     `allow-same-origin` / `allow-top-navigation` / `allow-popups` / `allow-forms`."
   [{:keys [html js css]}]
-  (let [h (str (or html ""))
-        j (str (or js ""))
+  (let [h (strip-html-comments html)
+        j (strip-js-comments js)
         c (str (or css ""))
+        unsafe-sandbox-tokens ["allow-same-origin" "allow-top-navigation" "allow-popups" "allow-forms"]
         errors (cond-> []
                  (str/blank? h) (conj :missing-html)
                  (str/blank? j) (conj :missing-js)
                  (str/blank? c) (conj :missing-css)
                  (boolean (re-find #"(?is)<script(?![^>]*\bsrc=)[^>]*>" h))
                  (conj :inline-script-forbidden)
-                 (not (str/includes? h "/app/browser/browser.js"))
+                 (not (boolean (re-find #"(?is)<script\b[^>]*\bsrc\s*=\s*['\"]/app/browser/browser\.js['\"]" h)))
                  (conj :missing-external-browser-js)
-                 (not (str/includes? h "/app/browser/browser.css"))
+                 (not (boolean (re-find #"(?is)<link\b[^>]*\bhref\s*=\s*['\"]/app/browser/browser\.css['\"]" h)))
                  (conj :missing-external-browser-css)
                  (not (and (str/includes? j "bitecho-mcp-v1")
                            (str/includes? j "BroadcastChannel")
                            (str/includes? j "getRandomValues")
-                           (str/includes? j "mount_nonce")))
+                           (str/includes? j "mount_nonce")
+                           (str/includes? j "ev.origin")
+                           (str/includes? j "ev.source")
+                           (str/includes? j "referrerpolicy")
+                           (str/includes? j "/sandbox-frame")))
                  (conj :missing-mcp-bridge-security-guards)
-                 (some #(str/includes? j %) ["allow-same-origin" "allow-top-navigation" "allow-popups" "allow-forms"])
+                 (some #(or (str/includes? j %)
+                            (str/includes? h %))
+                       unsafe-sandbox-tokens)
                  (conj :unsafe-sandbox-flag-forbidden))]
     {:ok? (empty? errors)
      :app "web/app/browser"

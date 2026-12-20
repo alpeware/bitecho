@@ -24,6 +24,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
+            [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.core :as light-core]
             [bitecho.shell.infra :as infra]
@@ -1106,6 +1107,12 @@
                       {:response/status 404
                        :response/headers {"Content-Type" "text/plain; charset=utf-8"}
                        :response/body "Not Found\n"})))
+
+                ;; BIP-055 PR 2: Static opaque-origin HTML artifact host outside /app/* CSP boundary
+                (= raw-path "/sandbox-frame")
+                {:response/status 200
+                 :response/headers artifact-browser/sandbox-frame-headers
+                 :response/body (when (not= method :HEAD) artifact-browser/sandbox-frame-html)}
 
                 ;; BIP-026 S6.4: Permanent HTTP 301 redirect GET /app -> /app/ (preserving ?query)
                 (= raw-path "/app")

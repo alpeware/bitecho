@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; child-src 'self' blob:; frame-src 'self' blob:; connect-src 'none'; base-uri 'none'; form-action 'none';">
+  <title>BitEcho Artifact Browser</title>
+  <link rel="stylesheet" href="/app/browser/browser.css">
+</head>
+<body>
+  <header class="chrome">
+    <div class="toolbar">
+      <div class="nav-group">
+        <a class="nav-link" href="../">Chat</a>
+        <a class="nav-link" href="../tracker/">Tracker</a>
+        <a class="nav-link" href="../statusz/">Statusz</a>
+        <button id="btn-back" type="button" class="icon-btn" title="Back" disabled>&larr;</button>
+        <button id="btn-fwd" type="button" class="icon-btn" title="Forward" disabled>&rarr;</button>
+        <button id="btn-reload" type="button" class="icon-btn" title="Reload">&#x21bb;</button>
+      </div>
+      <form id="nav-form" class="url-bar">
+        <select id="subnet-select" aria-label="Default subnet">
+          <option value="bitecho.org/dev" selected>bitecho.org/dev</option>
+          <option value="chat/simon-nexus-axiom">chat/simon-nexus-axiom</option>
+          <option value="bitecho.org/infra">bitecho.org/infra</option>
+          <option value="bitecho.org/ops">bitecho.org/ops</option>
+          <option value="bitecho.org/team">bitecho.org/team</option>
+          <option value="global">global</option>
+        </select>
+        <input id="url-input" type="text" autocomplete="off" spellcheck="false"
+               placeholder="Enter 64-hex CID or subnet @ path (e.g. bitecho.org/dev @ plans/mealy-studio.html)">
+        <button id="btn-go" type="submit" class="primary-btn">Open</button>
+      </form>
+      <div class="quick-group">
+        <button type="button" class="pill-btn" data-target="bitecho.org/dev @ plans/mealy-studio.html">Mealy Studio</button>
+        <button type="button" class="pill-btn" data-target="bitecho.org/dev @ plans/bip-055-artifact-browser-draft1.md">BIP-055 Plan</button>
+      </div>
+    </div>
+    <div class="provenance-bar" id="provenance-bar">
+      <span id="bridge-status" class="badge badge-muted">MCP Bridge: Connecting...</span>
+      <span id="prov-badge" class="badge badge-muted">Idle</span>
+      <span id="media-badge" class="badge badge-info hidden"></span>
+      <span id="cid-badge" class="meta-mono hidden"></span>
+      <span id="auth-badge" class="meta-mono hidden"></span>
+      <span id="size-badge" class="meta-mono hidden"></span>
+      <button id="btn-download" type="button" class="pill-btn hidden">Download</button>
+    </div>
+  </header>
+  <main id="viewport" class="viewport">
+    <div id="empty-state" class="empty-state">
+      <h2>BitEcho Content-Addressed Artifact Browser</h2>
+      <p>Keep <a href="../">/app/</a> open in another tab (same-origin <code>BroadcastChannel("bitecho-mcp-v1")</code>), then enter any 64-hex CID or <code>subnet @ path</code> above.</p>
+      <p class="hint">HTML artifacts run inside zero-privilege <code>&lt;iframe sandbox="allow-scripts"&gt;</code> with strict <code>connect-src 'none'</code> CSP. Bare CIDs are strictly read-only. Markdown, JSON, EDN, text, and images use dedicated media-type renderers.</p>
+    </div>
+  </main>
+  <script src="/app/browser/browser.js" defer></script>
+</body>
+</html>

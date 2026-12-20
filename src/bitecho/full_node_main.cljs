@@ -45,6 +45,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.governance.core :as gov]
             [bitecho.host.core :as host]
+            [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.index.datalog :as read-index]
             [bitecho.lifecycle.lock-core :as lock-core]
             [bitecho.light-node.core :as light-core]
@@ -4621,6 +4622,16 @@
           (cond
             (str/starts-with? subpath "dist/")
             (handle-dist-request! req res config rt raw-path query-str method extra-hdrs limiter-atom)
+
+            ;; BIP-055 PR 2: Static opaque-origin HTML artifact host outside /app/* CSP boundary
+            (= raw-path "/sandbox-frame")
+            (let [body artifact-browser/sandbox-frame-html
+                  buf (.from js/Buffer body "utf8")
+                  hdrs (merge extra-hdrs
+                              artifact-browser/sandbox-frame-headers
+                              {"Content-Length" (.-length buf)})]
+              (.writeHead res 200 (clj->js hdrs))
+              (if (= method "HEAD") (.end res) (.end res buf)))
 
             ;; BIP-026 S6.4: Permanent HTTP 301 redirect GET /app -> /app/ (preserving ?query)
             (= raw-path "/app")
