@@ -123,7 +123,14 @@
              (ifn? (:canonicalize-puzzle-ast ops))
              (ifn? (:puzzle-cid ops))
              (ifn? (:eval-puzzle ops)))
-    (reset! sci-runtime-atom ops)
+    (swap! sci-runtime-atom #(merge (or % {}) ops))
+    true))
+
+(defn register-repl-runtime!
+  "Registers the BIP-053 tiered SCI REPL evaluator into the existing `sci-runtime-atom` (0 new atoms)."
+  [eval-repl-fn]
+  (when (ifn? eval-repl-fn)
+    (swap! sci-runtime-atom assoc :eval-repl eval-repl-fn)
     true))
 
 (def ^:dynamic *disable-auto-clj-sci*
@@ -133,11 +140,36 @@
 (defn- ensure-clj-sci!
   []
   #?(:clj
-     (when (and (not *disable-auto-clj-sci*) (nil? @sci-runtime-atom))
+     (when (and (not *disable-auto-clj-sci*) (nil? (:eval-puzzle @sci-runtime-atom)))
        (try
          (requiring-resolve 'bitecho.economy.puzzle/eval-puzzle)
          (catch Throwable _ nil)))
      :cljs nil))
+
+(defn- ensure-clj-repl!
+  []
+  #?(:clj
+     (when (and (not *disable-auto-clj-sci*) (nil? (:eval-repl @sci-runtime-atom)))
+       (try
+         (requiring-resolve 'bitecho.transport.sci-repl/eval-repl)
+         (catch Throwable _ nil)))
+     :cljs nil))
+
+(defn repl-loaded?
+  "Returns true iff the BIP-053 SCI REPL runtime is loaded and registered."
+  []
+  (ensure-clj-repl!)
+  (ifn? (:eval-repl @sci-runtime-atom)))
+
+(defn eval-repl
+  "Delegates BIP-053 tiered SCI REPL evaluation to the registered lazy SCI REPL runtime,
+   failing closed with `{:ok? false :error :sci-runtime-not-loaded}` when unloaded."
+  [req]
+  (ensure-clj-repl!)
+  (if-let [f (:eval-repl @sci-runtime-atom)]
+    (f req)
+    {:ok? false
+     :error :sci-runtime-not-loaded}))
 
 (defn sci-loaded?
   "Returns true iff the SCI + Edamame runtime is loaded and registered."

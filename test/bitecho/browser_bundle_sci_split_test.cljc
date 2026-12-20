@@ -105,7 +105,8 @@
                      "src/bitecho/state_machine.cljc"
                      "src/bitecho/light_node/core.cljc"
                      "src/bitecho/cap/datalog.cljc"
-                     "src/bitecho/cap/witness.cljc"]]
+                     "src/bitecho/cap/witness.cljc"
+                     "src/bitecho/transport/peer_rpc.cljc"]]
          (let [src (slurp (io/file path))
                ns-form (subs src 0 (min (count src) 2500))]
            (is (not (str/includes? ns-form "[bitecho.economy.puzzle "))

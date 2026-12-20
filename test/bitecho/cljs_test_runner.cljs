@@ -33,6 +33,7 @@
             [bitecho.bip051-wave2-kernel-and-swap-test]
             [bitecho.bip052-wave1-vcs-patch-and-gate-test]
             [bitecho.bip052-wave2-checkout-and-hardening-test]
+            [bitecho.bip053-pr1-peer-rpc-policy-and-sci-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
@@ -320,6 +321,7 @@
                'bitecho.bip050-wave2a-trust-root-and-updater-test
                'bitecho.bip050-wave2b-mode-b-and-lkg-test
                'bitecho.bip050-wave2c-witness-archive-browser-canary-test
+               'bitecho.bip053-pr1-peer-rpc-policy-and-sci-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)
