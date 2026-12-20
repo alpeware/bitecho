@@ -3112,33 +3112,64 @@
               (let [lkg-ver (:lkg-version state)
                     lkg-cid (:lkg-cid state)
                     failed-cid (or (:verified-cid pending) (:target-cid pending))
-                    diag {:effect :diagnose
-                          :type :diagnose
-                          :reason :light-update-health-check-failed-rollback
-                          :lkg-version lkg-ver
-                          :lkg-cid lkg-cid
-                          :quarantined-cid failed-cid}
-                    st1 (-> state
-                            (assoc :phase :watching
-                                   :current-version lkg-ver
-                                   :current-cid lkg-cid
-                                   :last-rollback-cid failed-cid
-                                   :pending-update nil
-                                   :http-fallback (reset-http-fallback state [])
-                                   :last-error :light-update-health-check-failed-rollback)
-                            (update :rollback-count (fnil inc 0))
-                            (cond-> failed-cid (update :quarantined-cids (fnil conj #{}) failed-cid))
-                            (update :generation inc)
-                            (record-light-diag :light-update-health-check-failed-rollback))
-                    [st2 obs-eff] (light-update-obs-record st1 ep :rolled-back {:lkg-version lkg-ver
-                                                                                :lkg-cid lkg-cid
-                                                                                :quarantined-cid failed-cid})]
-                [st2 [{:effect :restore-lkg-light-bundle
-                       :lkg-version lkg-ver
-                       :lkg-cid lkg-cid
-                       :quarantined-cid failed-cid}
-                      diag
-                      obs-eff]]))))
+                    p-floor-gen (:persisted-floor-generation state)
+                    lkg-rel-gen (:lkg-release-generation state)
+                    lkg-rec? (true? (:lkg-recovery? event))
+                    rollback-floor-blocked? (and (integer? p-floor-gen)
+                                                 (integer? lkg-rel-gen)
+                                                 (> (long p-floor-gen) (long lkg-rel-gen))
+                                                 (not lkg-rec?))]
+                (if rollback-floor-blocked?
+                  (let [diag {:effect :diagnose
+                              :type :diagnose
+                              :reason :mode-b-lkg-rollback-blocked
+                              :code :mode-b-lkg-rollback-blocked
+                              :lkg-version lkg-ver
+                              :lkg-cid lkg-cid
+                              :persisted-generation (long p-floor-gen)
+                              :lkg-generation (long lkg-rel-gen)
+                              :quarantined-cid failed-cid}
+                        st1 (-> state
+                                (assoc :phase :halted
+                                       :last-rollback-cid failed-cid
+                                       :pending-update nil
+                                       :http-fallback (reset-http-fallback state [])
+                                       :last-error :mode-b-floor-release-generation-mismatch)
+                                (cond-> failed-cid (update :quarantined-cids (fnil conj #{}) failed-cid))
+                                (update :generation inc)
+                                (record-light-diag :mode-b-lkg-rollback-blocked))
+                        [st2 obs-eff] (light-update-obs-record st1 ep :rollback-blocked
+                                                               {:persisted-generation (long p-floor-gen)
+                                                                :lkg-generation (long lkg-rel-gen)
+                                                                :quarantined-cid failed-cid})]
+                    [st2 [diag obs-eff]])
+                  (let [diag {:effect :diagnose
+                              :type :diagnose
+                              :reason :light-update-health-check-failed-rollback
+                              :lkg-version lkg-ver
+                              :lkg-cid lkg-cid
+                              :quarantined-cid failed-cid}
+                        st1 (-> state
+                                (assoc :phase :watching
+                                       :current-version lkg-ver
+                                       :current-cid lkg-cid
+                                       :last-rollback-cid failed-cid
+                                       :pending-update nil
+                                       :http-fallback (reset-http-fallback state [])
+                                       :last-error :light-update-health-check-failed-rollback)
+                                (update :rollback-count (fnil inc 0))
+                                (cond-> failed-cid (update :quarantined-cids (fnil conj #{}) failed-cid))
+                                (update :generation inc)
+                                (record-light-diag :light-update-health-check-failed-rollback))
+                        [st2 obs-eff] (light-update-obs-record st1 ep :rolled-back {:lkg-version lkg-ver
+                                                                                    :lkg-cid lkg-cid
+                                                                                    :quarantined-cid failed-cid})]
+                    [st2 [{:effect :restore-lkg-light-bundle
+                           :lkg-version lkg-ver
+                           :lkg-cid lkg-cid
+                           :quarantined-cid failed-cid}
+                          diag
+                          obs-eff]]))))))
 
         [state []]))))
 

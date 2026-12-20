@@ -1052,40 +1052,70 @@
   (:manifest/sha256 bundled-trusted-root-manifest))
 
 (defn verify-boot-trusted-root
-  "W2.1 boot verifier for `:trusted-root-anchors` (`BIP-050 §2.3`).
+  "W2.1 boot verifier for `:trusted-root-anchors` (`BIP-050 §2.3`, `Axiom seq 2681 M1`).
    Verifies `manifest` (or the decoded `bundled-trusted-root-wire` carrier when omitted)
    against `verify-trusted-root-manifest`, failing closed with counted `:trusted-root-manifest-unavailable`
-   or `:untrusted-witness-committee` and safe `.lkg` retention metadata."
+   or `:untrusted-witness-committee` and safe `.lkg` retention metadata.
+   `:config` and `:override` sources MUST supply an explicit `:expected-digest` or explicit
+   `:allow-unpinned-override? true` (never silent in prod; emits counted warning diagnostic)."
   ([opts]
    (let [m (if (contains? opts :manifest)
              (:manifest opts)
              (:manifest (extract-bundle-trusted-root-manifest bundled-trusted-root-wire)))]
      (verify-boot-trusted-root m opts)))
   ([manifest {:keys [expected-digest active-generation commercial-operators
-                     source has-lkg?]
-              :or {source :bundled}}]
-   (let [exp (or expected-digest
-                 (when (contains? #{:bundled :disk :classpath} source)
-                   bundled-trusted-root-digest))
-         res (verify-trusted-root-manifest
-              manifest
-              (cond-> {}
-                exp (assoc :expected-digest exp)
-                active-generation (assoc :active-generation active-generation)
-                commercial-operators (assoc :commercial-operators commercial-operators)))
-         lkg? (boolean has-lkg?)]
-     (if (:ok? res)
-       (assoc res :source source :lkg-available? lkg?)
-       (let [lkg-act (if lkg? :retain-lkg :fail-closed)]
-         (-> res
-             (assoc :source source
-                    :lkg-available? lkg?
-                    :lkg-recovery-action lkg-act)
-             (update-in [:effects 0] merge
-                        {:phase :boot
-                         :source source
-                         :lkg-available? lkg?
-                         :lkg-recovery-action lkg-act})))))))
+                     source has-lkg? allow-unpinned-override?]
+              :or {source :bundled
+                   allow-unpinned-override? false}}]
+   (let [override-source? (contains? #{:config :override} source)
+         explicit-exp (when (and (string? expected-digest) (not (str/blank? expected-digest)))
+                        (str/lower-case (str/trim expected-digest)))
+         lkg? (boolean has-lkg?)
+         lkg-act (if lkg? :retain-lkg :fail-closed)]
+     (if (and override-source?
+              (nil? explicit-exp)
+              (not (true? allow-unpinned-override?)))
+       (-> (diagnose-fail :trusted-root-manifest-unavailable
+                          {:phase :boot
+                           :source source
+                           :cause :unpinned-trusted-root-override-rejected
+                           :lkg-available? lkg?
+                           :lkg-recovery-action lkg-act})
+           (assoc :source source
+                  :lkg-available? lkg?
+                  :lkg-recovery-action lkg-act))
+       (let [exp (or explicit-exp
+                     (when (contains? #{:bundled :disk :classpath} source)
+                       bundled-trusted-root-digest))
+             unpinned-ovr? (boolean (and override-source? (nil? explicit-exp) (true? allow-unpinned-override?)))
+             res (verify-trusted-root-manifest
+                  manifest
+                  (cond-> {}
+                    exp (assoc :expected-digest exp)
+                    active-generation (assoc :active-generation active-generation)
+                    commercial-operators (assoc :commercial-operators commercial-operators)))]
+         (if (:ok? res)
+           (cond-> (assoc res
+                          :source source
+                          :lkg-available? lkg?
+                          :unpinned-override? unpinned-ovr?)
+             unpinned-ovr?
+             (update :effects (fnil conj [])
+                     {:effect :fx/diagnose
+                      :code :trusted-root-unpinned-override-active
+                      :severity :warn
+                      :phase :boot
+                      :source source
+                      :digest (:digest res)}))
+           (-> res
+               (assoc :source source
+                      :lkg-available? lkg?
+                      :lkg-recovery-action lkg-act)
+               (update-in [:effects 0] merge
+                          {:phase :boot
+                           :source source
+                           :lkg-available? lkg?
+                           :lkg-recovery-action lkg-act}))))))))
 
 (defn plan-pupd1-pre-swap-trust-root-check
   "Pre-swap P-UPD-1 verifier run inside the live process BEFORE replacing active binary/bundle/JAR on disk
@@ -1202,3 +1232,31 @@
           (assoc base-res
                  :app-release-cid eff-rel-cid
                  :trusted-root-digest (:digest base-res)))))))
+
+(defn plan-non-crash-loop-lkg-fallback
+  "Non-crash-loop guard for automatic `.lkg` fallback (`Prism seq 51 L2`, `W2.3`).
+   When an upgrade increased persisted `:mode-b-floors :release-generation` above `.lkg`
+   `lkg-generation`, automatic `.lkg` fallback without validated `--lkg-recovery`
+   MUST NOT loop restarting `.lkg` (which would hit `:mode-b-floor-release-generation-mismatch`
+   forever). Returns `{:ok? false :halt-crash-loop? true :quarantine-lkg? true :recovery-required? true}`."
+  [persisted-floors lkg-generation opts]
+  (let [lkg-gen (long (or lkg-generation 0))
+        res (check-floor-release-generation persisted-floors lkg-gen opts)]
+    (if (:ok? res)
+      res
+      (let [p-gen (when (map? persisted-floors) (:release-generation persisted-floors))]
+        (if (= :mode-b-floor-release-generation-mismatch (:error res))
+          {:ok? false
+           :error :mode-b-floor-release-generation-mismatch
+           :halt-crash-loop? true
+           :quarantine-lkg? true
+           :recovery-required? true
+           :persisted-generation p-gen
+           :lkg-generation lkg-gen
+           :effects [{:effect :fx/diagnose
+                      :code :mode-b-lkg-rollback-blocked
+                      :phase :pupd1
+                      :generation lkg-gen
+                      :persisted-generation p-gen
+                      :last-error :mode-b-floor-release-generation-mismatch}]}
+          (assoc res :halt-crash-loop? true :recovery-required? true))))))

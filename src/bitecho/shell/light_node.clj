@@ -51,8 +51,8 @@
            [java.nio ByteBuffer]
            [java.nio.channels DatagramChannel FileChannel]
            [java.nio.charset StandardCharsets]
-           [java.nio.file FileAlreadyExistsException Files StandardCopyOption StandardOpenOption]
-           [java.nio.file.attribute PosixFilePermissions]
+           [java.nio.file FileAlreadyExistsException Files LinkOption StandardCopyOption StandardOpenOption]
+           [java.nio.file.attribute PosixFilePermission PosixFilePermissions]
            [java.time Duration]
            [java.util.concurrent Executors LinkedBlockingQueue ThreadFactory TimeUnit]))
 
@@ -4578,6 +4578,88 @@
             (assoc :expected-authority-pubkey (set tdp)))]
     (when (seq m) m)))
 
+(defn inspect-lkg-recovery-marker-jvm
+  "Verifies `<state-dir>/lkg-recovery.marker` hygiene (`Prism seq 51 L2`): non-symlink regular file,
+   strict POSIX `0600` (`rw-------`), and syncable file descriptor + parent directory."
+  [state-dir]
+  (let [marker-file (io/file state-dir (:marker-filename state-root/lkg-recovery-marker-spec))
+        marker-path (.toPath marker-file)
+        nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+    (if-not (Files/exists marker-path nofollow)
+      {:present? false :marker-mode nil :marker-fsynced? false :marker-file marker-file}
+      (let [regular? (Files/isRegularFile marker-path nofollow)
+            symlink? (Files/isSymbolicLink marker-path)
+            perms (try (Files/getPosixFilePermissions marker-path nofollow)
+                       (catch Exception _ nil))
+            mode-ok? (and regular?
+                          (not symlink?)
+                          (= perms #{PosixFilePermission/OWNER_READ PosixFilePermission/OWNER_WRITE}))
+            fsync-ok? (try
+                        (when mode-ok?
+                          (with-open [ch (FileChannel/open marker-path
+                                                           (into-array StandardOpenOption
+                                                                       [StandardOpenOption/READ StandardOpenOption/WRITE]))]
+                            (.force ch true))
+                          true)
+                        (catch Exception _ false))]
+        {:present? true
+         :marker-mode (if mode-ok? "0600" (if perms (PosixFilePermissions/toString perms) "non-regular"))
+         :marker-fsynced? (boolean fsync-ok?)
+         :marker-file marker-file}))))
+
+(defn reconcile-boot-mode-b-floors!
+  "Reconciles durable `:mode-b-floors` at JVM boot (`W2.3`, `Prism seq 51 L1/L2`):
+   - Pre-W2 missing floors seed safely without bricking live upgrades.
+   - Flagged rollback writes updated `state.fressian` via `write-atomic-fsync!` STRICTLY BEFORE
+     unlinking `lkg-recovery.marker` + parent-dir fsync.
+   - Unflagged rollback (`persisted-gen > active-gen`) fails closed loudly without crash-looping."
+  [state-file state-dir initial-state active-generation opts]
+  (let [lkg-flag? (boolean (:lkg-recovery? opts))
+        marker-info (when (and state-dir lkg-flag?) (inspect-lkg-recovery-marker-jvm state-dir))
+        persisted-floors (:mode-b-floors initial-state)
+        eff-qc (or (:chain-state-qc opts)
+                   (:lkg-recovery-qc opts)
+                   (:last-verified-chain-state-qc initial-state))
+        chk (state-root/check-floor-release-generation
+             persisted-floors
+             active-generation
+             (cond-> {:lkg-recovery? lkg-flag?
+                      :chain-state-qc eff-qc}
+               marker-info (assoc :marker-mode (:marker-mode marker-info)
+                                  :marker-fsynced? (:marker-fsynced? marker-info))))]
+    (if-not (:ok? chk)
+      {:ok? false
+       :error (:error chk)
+       :state initial-state
+       :effects (:effects chk)}
+      (let [next-floors (:floors chk)
+            st' (if (some? next-floors)
+                  (assoc initial-state :mode-b-floors next-floors)
+                  initial-state)
+            must-save? (boolean (and state-file
+                                     (or (= :lkg-reset (:action chk))
+                                         (and (= :missing-floors (:action chk))
+                                              (.exists (io/file (str state-file))))
+                                         (not= persisted-floors next-floors))))]
+        (when must-save?
+          (when-let [f (:on-save-state! opts)] (f state-file))
+          (save-light-state! state-file st'))
+        (when (and (:consume-marker? chk)
+                   marker-info
+                   (:present? marker-info))
+          (let [^java.io.File mf (:marker-file marker-info)]
+            (when-let [f (:on-unlink-marker! opts)] (f mf))
+            (Files/deleteIfExists (.toPath mf))
+            (when-let [p (.getParent (.toPath mf))]
+              (try
+                (with-open [dch (FileChannel/open p (into-array StandardOpenOption [StandardOpenOption/READ]))]
+                  (.force dch true))
+                (catch Exception _ nil)))))
+        {:ok? true
+         :action (:action chk)
+         :state st'
+         :effects (:effects chk)}))))
+
 (defn run-serve!
   "Runs the light node in continuous JSONL serve mode reading STDIN (and optional --cmd-file) and writing STDOUT (and optional --events-out).
    Enforces the atomic single-instance serve lock (`BIP-010` / `P-OPS-3`, Rule 5),
@@ -4643,8 +4725,25 @@
                 (throw (ex-info "Cross-network subnet switch blocked (pass --reset-network-state to override)"
                                 {:error :cross-network-subnet-switch-blocked})))
             _ (doseq [ev (:stdout-events hyd)] (emit-json-line! out-writer ev events-out))
-            initial-state (apply-jvm-startup-diagnostics! (:state hyd) identity @load-diags-atom)
+            initial-state0 (apply-jvm-startup-diagnostics! (:state hyd) identity @load-diags-atom)
             _ (binding [*out* *err*] (println (json/write-str (:security-flags-event hyd))))
+            active-gen (long (or (:release-generation tr-boot)
+                                 (:release-generation state-root/bundled-trusted-root-manifest)
+                                 1))
+            floor-rec (reconcile-boot-mode-b-floors! state-file state-dir initial-state0 active-gen opts)
+            _ (when-not (:ok? floor-rec)
+                (let [ferr (or (:error floor-rec) :mode-b-floor-release-generation-mismatch)]
+                  (swap! jvm-light-runtime-atom update-in [:state-load-diagnostics ferr] (fnil inc 0))
+                  (emit-json-line! out-writer
+                                   {"ok" false
+                                    "event" "diagnose"
+                                    "reason" (name ferr)
+                                    "halt_crash_loop" true
+                                    "recovery_required" true}
+                                   events-out)
+                  (throw (ex-info "Mode B release-generation rollback blocked without --lkg-recovery"
+                                  {:error ferr :halt-crash-loop? true}))))
+            initial-state (:state floor-rec)
             _ (when (:needs-save? hyd) (try (save-light-state! state-file initial-state) (catch Exception _ nil)))
             state-atom (atom initial-state)
             _ (when (and (:pending-corrupt-auto-restore? @state-atom) (not= (:connect? opts) false))

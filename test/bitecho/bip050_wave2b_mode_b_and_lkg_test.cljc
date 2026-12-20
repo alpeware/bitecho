@@ -1,0 +1,572 @@
+(ns bitecho.bip050-wave2b-mode-b-and-lkg-test
+  "BIP-050 Wave 2 PR 2b (`W2.2` + `W2.3` + `Axiom seq 2681 M1/L1/L2` + `Vector seq 1289 L1`
+   + `Axiom seq 2676 M1` + `Axiom seq 2678 L1/L2` + `Prism seq 51 L1/L2`):
+   Strict TDD suite covering:
+   - Override digest pinning & loud diagnostics (`Axiom seq 2681 M1`)
+   - App-release sunset policy & canonical root-manifest loading (`Axiom seq 2681 L1/L2`, `Vector L1`)
+   - Per-principal fairness (2 auth / 1 anon hashed socket addr, 12/16 reserved auth slots, 4 anon sub-budget)
+   - Measured `abort-at-256` `scan-step` accounting + paid fuel/timeout cooldown (`Axiom seq 2678 L1/L2`)
+   - Live Mode B server admission (`shell/http.clj` & shared executor, `:validator-forbidden-capability`)
+   - Client Mode B verification, pre-W2 `state.fressian` safe seed, crash-safe `write-atomic-fsync!`
+     before `lkg-recovery.marker` unlink, & non-crash-loop `.lkg` fallback (`Prism seq 51 L1/L2`)."
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as cap-dl]
+            [bitecho.core.data :as data]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.crypto :as crypto]
+            [bitecho.defense.core :as defense]
+            [bitecho.deploy.core :as deploy]
+            [bitecho.fressian :as fressian]
+            #?(:cljs [bitecho.full-node-main :as full-node-main])
+            [bitecho.light-node.core :as light-core]
+            [bitecho.light-node.runtime :as light-rt]
+            [bitecho.shell.light-node-shared :as ln-shared]
+            [bitecho.state.root :as sroot]
+            [bitecho.storage.app-release :as app-rel]
+            [bitecho.transport.rpc :as rpc]
+            #?(:clj [bitecho.shell.http :as http])
+            #?(:clj [bitecho.shell.light-node :as jvm-ln])
+            #?(:clj [bitecho.shell.updater :as jvm-updater])
+            #?(:clj [bitecho.state.root-manifest :as root-manifest])
+            #?(:clj [clojure.edn :as edn])
+            #?(:clj [clojure.java.io :as io])
+            [clojure.string :as str]
+            #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer-macros [deftest is testing]]))
+  #?(:clj (:import [java.nio.file Files]
+                   [java.nio.file.attribute PosixFilePermissions])))
+
+(defn- make-kp []
+  (let [kp (crypto/generate-keypair)]
+    {:public (:public kp)
+     :private (:private kp)
+     :pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))}))
+
+(defn- make-sample-anchors
+  [w1 w2 w3 v1 v2 v3 rel-gen]
+  (let [m {:schema-version "bitecho.trusted-root-anchors/v1"
+           :release-generation rel-gen
+           :network-uri "devnet.bitecho.org"
+           :genesis-validator-committee
+           {:committee-id "C_0-devnet"
+            :threshold 2
+            :members [(:pub-hex v1) (:pub-hex v2) (:pub-hex v3)]}
+           :trusted-witness-committee
+           {:threshold 2
+            :operator-independence-certified? true
+            :commercial-operators-excluded #{:indexer :relay :carrier}
+            :members [{:witness/operator-id "op-a"
+                       :operator-kind :non-commercial-independent
+                       :disjoint-from-commercial-operators #{:indexer :relay :carrier}
+                       :commercial-affiliation :none
+                       :pubkey (:pub-hex w1)}
+                      {:witness/operator-id "op-b"
+                       :operator-kind :non-commercial-independent
+                       :disjoint-from-commercial-operators #{:indexer :relay :carrier}
+                       :commercial-affiliation :none
+                       :pubkey (:pub-hex w2)}
+                      {:witness/operator-id "op-c"
+                       :operator-kind :non-commercial-independent
+                       :disjoint-from-commercial-operators #{:indexer :relay :carrier}
+                       :commercial-affiliation :none
+                       :pubkey (:pub-hex w3)}]}
+           :witness-sunset {:policy :whichever-first :max-days 90 :max-epochs 100000}
+           :trusted-dac-anchors []}
+        dig (sroot/trusted-root-manifest-digest m)]
+    (assoc m :manifest/sha256 dig)))
+
+(defn- make-mode-b-fixture
+  [& {:keys [num-extra-datoms] :or {num-extra-datoms 0}}]
+  (let [w1 (make-kp) w2 (make-kp) w3 (make-kp)
+        v1 (make-kp) v2 (make-kp) v3 (make-kp)
+        author (make-kp)
+        subnet-id "bitecho.org/dev"
+        path "entities/cap/1"
+        blob-bytes (fressian/encode-canonical {:entity/type :entity/capability :cap/id "c1" :cap/price 10})
+        blob-cid (str/lower-case (crypto/sha256-hex blob-bytes))
+        ptr0 {:pointer/subnet subnet-id
+              :pointer/path path
+              :pointer/target blob-cid
+              :pointer/authority (:pub-hex author)
+              :pointer/leader-term 1
+              :pointer/seq 5
+              :pointer/timestamp 1797700000000
+              :pointer/proof {:proof/type :self}}
+        sig (basalt/bytes->hex (crypto/sign-canonical (:private author)
+                                                      (data/canonical-pointer-signing-payload
+                                                       (data/canonical-pointer-map ptr0))))
+        ptr (assoc ptr0 :pointer/sig sig)
+        st0 (data/init-data-state)
+        st1 (assoc-in st0 [:pointers [subnet-id path]] ptr)
+        mp (data/generate-merkle-proof st1 subnet-id path)
+        mroot (:root mp)
+        w-ep 100
+        qc-ep 102
+        anchors (make-sample-anchors w1 w2 w3 v1 v2 v3 2)
+        w-sigs [{:pubkey (:pub-hex w1)
+                 :sig (crypto/sign-canonical (:private w1) (cap-dl/witness-signing-tuple subnet-id w-ep mroot))}
+                {:pubkey (:pub-hex w2)
+                 :sig (crypto/sign-canonical (:private w2) (cap-dl/witness-signing-tuple subnet-id w-ep mroot))}]
+        qc {:source :validator
+            :epoch qc-ep
+            :signatures [{:pubkey (:pub-hex v1)
+                          :sig (crypto/sign-canonical (:private v1) (cap-dl/chain-state-qc-signing-tuple qc-ep))}
+                         {:pubkey (:pub-hex v2)
+                          :sig (crypto/sign-canonical (:private v2) (cap-dl/chain-state-qc-signing-tuple qc-ep))}]}
+        base-datom {:source-cid blob-cid :cap/id "c1" :cap/price 10}
+        extra-datoms (mapv (fn [i] {:source-cid blob-cid :cap/id (str "noise-" i) :cap/price (+ 100 i)})
+                           (range num-extra-datoms))
+        datoms (into [base-datom] extra-datoms)
+        proofs {blob-cid {:pointer ptr
+                          :blob blob-bytes
+                          :merkle-proof mp
+                          :witness-batch {:subnet-id subnet-id :witness-epoch w-ep :merkle-root mroot}
+                          :quorum-proof {:signatures w-sigs}}}]
+    {:w1 w1 :w2 w2 :w3 w3 :v1 v1 :v2 v2 :v3 v3 :author author
+     :subnet-id subnet-id :path path :blob-cid blob-cid :ptr ptr :blob blob-bytes
+     :merkle-proof mp :merkle-root mroot :anchors anchors :qc qc
+     :datoms datoms :proofs proofs :witness-epoch w-ep
+     :basis {:subnet-id subnet-id :epoch w-ep :merkle-root mroot}}))
+
+(deftest axiom-2681-m1-l1-l2-and-vector-l1-followups-test
+  (testing "Axiom M1 RED: self-consistent substitute on :config/:override fails closed without explicit pin or allow flag"
+    (let [w1 (make-kp) w2 (make-kp) w3 (make-kp)
+          v1 (make-kp) v2 (make-kp) v3 (make-kp)
+          sub (make-sample-anchors w1 w2 w3 v1 v2 v3 9)
+          r-cfg-unpinned (sroot/verify-boot-trusted-root sub {:source :config :has-lkg? true})
+          r-ovr-unpinned (sroot/verify-boot-trusted-root sub {:source :override :has-lkg? false})
+          r-cfg-pinned (sroot/verify-boot-trusted-root sub {:source :config
+                                                            :expected-digest (:manifest/sha256 sub)})
+          r-cfg-dev-flag (sroot/verify-boot-trusted-root sub {:source :config
+                                                              :allow-unpinned-override? true})]
+      (is (false? (:ok? r-cfg-unpinned)))
+      (is (= :trusted-root-manifest-unavailable (:error r-cfg-unpinned)))
+      (is (= :retain-lkg (:lkg-recovery-action r-cfg-unpinned)))
+      (is (= :unpinned-trusted-root-override-rejected (get-in r-cfg-unpinned [:effects 0 :cause])))
+      (is (false? (:ok? r-ovr-unpinned)))
+      (is (= :fail-closed (:lkg-recovery-action r-ovr-unpinned)))
+      (is (true? (:ok? r-cfg-pinned)))
+      (is (true? (:ok? r-cfg-dev-flag)))
+      (is (true? (:unpinned-override? r-cfg-dev-flag)))
+      (is (some #(= :trusted-root-unpinned-override-active (:code %)) (:effects r-cfg-dev-flag)))))
+
+  (testing "Axiom L1: app_release exposes sunset policy & counts legacy unbound toleration unless required"
+    (is (string? (:sunset-condition app-rel/app-release-trust-binding-sunset-policy)))
+    (let [s1 (make-kp) s2 (make-kp)
+          gen-cid (apply str (repeat 64 "a"))
+          hdr-bs (app-rel/canonical-release-bytes (app-rel/default-app-headers-config))
+          hdr-cid (str/lower-case (crypto/sha256-hex hdr-bs))
+          js-str "console.log('app');"
+          js-bs (fressian/utf8->bytes js-str)
+          js-sz (fressian/count-bytes js-bs)
+          js-cid (str/lower-case (crypto/sha256-hex js-bs))
+          js-sri (app-rel/compute-sri-sha384 js-str)
+          html-str (str "<!DOCTYPE html><html><head></head><body><script src=\"/app/bitecho-browser.js\" integrity=\"" js-sri "\"></script></body></html>")
+          html-bs (fressian/utf8->bytes html-str)
+          html-sz (fressian/count-bytes html-bs)
+          html-cid (str/lower-case (crypto/sha256-hex html-bs))
+          assets {"bitecho-browser.js" {"cid" js-cid "size" js-sz "sri" js-sri "content_type" "application/javascript; charset=utf-8"}
+                  "index.html" {"cid" html-cid "size" html-sz "content_type" "text/html; charset=utf-8"}}
+          rel {"version" 1
+               "seq" 80
+               "genesis_anchor_cid" gen-cid
+               "headers_config_cid" hdr-cid
+               "bytes_at_rest" (+ js-sz html-sz)
+               "assets" assets}
+          rcid (app-rel/release-cid rel)
+          env (app-rel/sign-release-envelope rcid [{:owner-pubkey (:pub-hex s1) :privkey (:private s1)}
+                                                   {:owner-pubkey (:pub-hex s2) :privkey (:private s2)}])
+          blobs {hdr-cid hdr-bs js-cid js-bs html-cid html-bs}
+          v-opts {:trusted-signers [(:pub-hex s1) (:pub-hex s2)]
+                  :threshold 2
+                  :genesis-anchor-cid gen-cid}
+          tolerated (app-rel/validate-release-bundle rel env blobs v-opts)
+          enforced (app-rel/validate-release-bundle rel env blobs (assoc v-opts :require-trusted-root-binding? true))]
+      (is (true? (:ok? tolerated)) (pr-str tolerated))
+      (is (some #(= :app-release-legacy-unbound-tolerated (:code %)) (:effects tolerated)))
+      (is (false? (:ok? enforced)))
+      (is (= :pupd1-trust-root-mismatch (:error enforced)))))
+
+  #?(:clj
+     (testing "Axiom L2 + M1 JVM: canonical-edn-pr-str map/set determinism & updater rejects unpinned substitute"
+       (let [m1 {:b 2 :a {:z 1 :y #{:x :a}} :c 3}
+             m2 (assoc {} :c 3 :a (array-map :y (hash-set :a :x) :z 1) :b 2)
+             w1 (make-kp) w2 (make-kp) w3 (make-kp)
+             v1 (make-kp) v2 (make-kp) v3 (make-kp)
+             sub (make-sample-anchors w1 w2 w3 v1 v2 v3 4)
+             r-jvm-unpinned (jvm-updater/verify-boot-trusted-root! {:trusted-root-manifest sub})]
+         (is (= (root-manifest/canonical-edn-pr-str m1)
+                (root-manifest/canonical-edn-pr-str m2)))
+         (is (= (edn/read-string (slurp "resources/trusted-root-anchors.edn"))
+                (root-manifest/read-trusted-root-anchors-edn)))
+         (is (false? (:ok? r-jvm-unpinned)))
+         (is (= :trusted-root-manifest-unavailable (:error r-jvm-unpinned)))))))
+
+(deftest w2-2-per-principal-fairness-anon-budget-and-cooldown-test
+  (testing "Non-PII principal keying & forwarded header immunity (Axiom 2678 L2)"
+    (let [ip "203.0.113.77"
+          anon1 (cap-dl/derive-principal-key {:trusted-socket-addr ip
+                                              :forwarded-for "198.51.100.1"})
+          anon2 (cap-dl/derive-principal-key {:trusted-socket-addr ip
+                                              :forwarded-for "192.0.2.99"})
+          auth (cap-dl/derive-principal-key {:verified-sender "ABcdEF01"
+                                             :trusted-socket-addr ip})]
+      (is (= :anon (:principal-kind anon1)))
+      (is (= (:principal-key anon1) (:principal-key anon2)))
+      (is (not (str/includes? (:principal-key anon1) ip)))
+      (is (= :authenticated (:principal-kind auth)))
+      (is (= "auth:abcdef01" (:principal-key auth)))))
+
+  (testing "2-per-auth / 1-per-anon / >=12 reserved auth slots (<=4 anon budget) & anon key eviction"
+    (let [c0 (cap-dl/init-datalog-conn {:generation 1 :now-ms 1000})
+          [c1 _] (cap-dl/transition c0 {:type :start-session :session-id "a1-1" :trusted-socket-addr "10.0.0.1" :now-ms 1000})
+          [c-dup-a1 fx-dup] (cap-dl/transition c1 {:type :start-session :session-id "a1-2" :trusted-socket-addr "10.0.0.1" :now-ms 1000})
+          [c2 _] (cap-dl/transition c-dup-a1 {:type :start-session :session-id "a2" :trusted-socket-addr "10.0.0.2" :now-ms 1000})
+          [c3 _] (cap-dl/transition c2 {:type :start-session :session-id "a3" :trusted-socket-addr "10.0.0.3" :now-ms 1000})
+          [c4 _] (cap-dl/transition c3 {:type :start-session :session-id "a4" :trusted-socket-addr "10.0.0.4" :now-ms 1000})
+          [c-anon5 fx-anon5] (cap-dl/transition c4 {:type :start-session :session-id "a5" :trusted-socket-addr "10.0.0.5" :now-ms 1000})
+          ;; Authenticated principal p1 succeeds even with anon sub-budget saturated (<= 4), capped at 2
+          [c5 _] (cap-dl/transition c-anon5 {:type :start-session :session-id "p1-1" :verified-sender "pk-1" :now-ms 1000})
+          [c6 _] (cap-dl/transition c5 {:type :start-session :session-id "p1-2" :verified-sender "pk-1" :now-ms 1000})
+          [c-p1-3 fx-p1-3] (cap-dl/transition c6 {:type :start-session :session-id "p1-3" :verified-sender "pk-1" :now-ms 1000})
+          ;; Settle a1 and verify anon key completely evicted from state
+          a1-key (get-in c1 [:datalog :in-flight "a1-1" :principal-key])
+          [c-after-settle _] (cap-dl/transition c-p1-3 {:type :datalog-settle :session-id "a1-1" :generation 1})]
+      (is (= :datalog-principal-session-limit (:code (first fx-dup))))
+      (is (= :datalog-anon-budget-exhausted (:code (first fx-anon5))))
+      (is (= 4 (get-in c-anon5 [:datalog :anon-active-slots])))
+      (is (= 6 (get-in c6 [:datalog :active-slots])))
+      (is (= :datalog-principal-session-limit (:code (first fx-p1-3))))
+      (is (= 3 (get-in c-after-settle [:datalog :anon-active-slots])))
+      (is (nil? (get-in c-after-settle [:datalog :principal-counts a1-key])))))
+
+  (testing "Axiom 2678 L1: :eval-timeout enforces cooldown & debits actual fuel"
+    (let [c0 (cap-dl/init-datalog-conn {:generation 1 :now-ms 1000})
+          [c1 _] (cap-dl/transition c0 {:type :start-session :session-id "s-to" :verified-sender "pk-heavy" :now-ms 1000})
+          [c2 fx-to] (cap-dl/transition c1 {:type :eval-timeout :session-id "s-to" :generation 1 :now-ms 2000 :actual-fuel-used 400 :charged-ech 144})
+          [c3 fx-cool] (cap-dl/transition c2 {:type :start-session :session-id "s-retry" :verified-sender "pk-heavy" :now-ms 3000})
+          [c4 fx-ok] (cap-dl/transition c3 {:type :start-session :session-id "s-retry-ok" :verified-sender "pk-heavy" :now-ms 25000})]
+      (is (= 144 (:charged-ech (first fx-to))))
+      (is (= 400 (:actual-fuel-used (first fx-to))))
+      (is (= :datalog-principal-cooldown (:code (first fx-cool))))
+      (is (= 0 (get-in c3 [:datalog :active-slots])))
+      (is (empty? fx-ok))
+      (is (= 1 (get-in c4 [:datalog :active-slots]))))))
+
+(deftest w2-2-measured-scan-step-abort-at-256-and-server-mode-b-test
+  (testing "Unpaid public scan aborts strictly at 256 scanned tuples regardless of sparse match count"
+    (let [datoms (into [{:source-cid "c" :cap/id "hit-1"}]
+                       (map (fn [i] {:source-cid "c" :cap/id (str "miss-" i)}) (range 600)))
+          ;; Even if malicious client supplies :fuel-budget 50000, :paid? false MUST clamp to 256
+          cur0 (cap-dl/init-scan-cursor datoms
+                                        {:where [{:attr :cap/id :op := :val "hit-1"}] :fuel-budget 50000}
+                                        {:scan-chunk-tuples 64}
+                                        {:paid? false})
+          res (loop [c cur0]
+                (let [[t out] (cap-dl/scan-step c)]
+                  (if (= :more t) (recur out) out)))]
+      (is (false? (:ok? res)))
+      (is (= :datalog-fuel-exceeded (:error res)))
+      (is (= 256 (:fuel-used res)))
+      (is (= 256 (:scanned res)))
+      (is (= 0 (cap-dl/datalog-scan-ech-cost 256 {})))
+      (is (pos? (cap-dl/datalog-scan-ech-cost 257 {})))))
+
+  (testing "Pure shared Mode B server executor: validator block, defense, fairness, unpaid vs paid & verified bundle"
+    (let [fix (make-mode-b-fixture :num-extra-datoms 350)
+          c0 (cap-dl/init-datalog-conn {:generation 1 :now-ms 5000})
+          d0 (defense/init-defense-state)
+          q {:subnet-id (:subnet-id fix) :where [{:attr :cap/id :op := :val "c1"}]}
+          ;; Validator role MUST fail closed 403 :validator-forbidden-capability
+          r-val (cap-dl/run-mode-b-server-query
+                 c0 d0 {:node-role :validator :trusted-socket-addr "198.51.100.10"
+                        :query q :datoms (:datoms fix) :proofs-by-cid (:proofs fix)
+                        :basis (:basis fix) :chain-state-qc (:qc fix) :now-ms 5000})
+          ;; Unpaid query >256 datoms fails closed 402/fuel-exceeded cleanly without pinning slot
+          r-unpaid (cap-dl/run-mode-b-server-query
+                    c0 d0 {:node-role :relay :verified-sender "pk-user" :trusted-socket-addr "198.51.100.11"
+                           :paid? false :query q :datoms (:datoms fix) :proofs-by-cid (:proofs fix)
+                           :basis (:basis fix) :chain-state-qc (:qc fix) :now-ms 5000})
+          ;; Paid query succeeds and returns Mode B proof bundle verified by client
+          r-paid (cap-dl/run-mode-b-server-query
+                  (:conn-state r-unpaid) (:defense-state r-unpaid)
+                  {:node-role :relay :verified-sender "pk-user" :trusted-socket-addr "198.51.100.11"
+                   :paid? true :voucher-balance 1000 :query q :datoms (:datoms fix)
+                   :proofs-by-cid (:proofs fix) :basis (:basis fix) :chain-state-qc (:qc fix) :now-ms 5100})
+          ver (cap-dl/verify-mode-b-response
+               q (:data r-paid)
+               {:trusted-root-anchors (:anchors fix)
+                :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
+                :chain-state-qc (get-in r-paid [:data :chain-state-qc])
+                :generation 1
+                :local-clock-ms 1797700001000})]
+      (is (false? (:ok? r-val)))
+      (is (= 403 (:status r-val)))
+      (is (= :validator-forbidden-capability (:error r-val)))
+      (is (false? (:ok? r-unpaid)))
+      (is (= 0 (get-in r-unpaid [:conn-state :datalog :active-slots])))
+      (is (true? (:ok? r-paid)) (pr-str r-paid))
+      (is (pos? (:charged-ech r-paid)))
+      (is (= 0 (get-in r-paid [:conn-state :datalog :active-slots])))
+      (is (true? (:ok? ver)) (pr-str ver))
+      (is (= "c1" (get-in ver [:tuples 0 :cap/id])))))
+
+  #?(:clj
+     (testing "JVM shell/http.clj live :datalog-query Mode B RPC dispatch + validator guard"
+       (let [fix (make-mode-b-fixture :num-extra-datoms 0)
+             relay-atom (atom {})
+             caller (make-kp)
+             subnet-atom (atom {:subnet-id (:subnet-id fix)
+                                :epoch 102
+                                :data {:pointers {[(:subnet-id fix) (:path fix)] (:ptr fix)}
+                                       :blobs {:entries {(:blob-cid fix) {:blob/cid (:blob-cid fix) :blob/bytes (:blob fix)}}}}})
+             val-ctx (http/build-jvm-rpc-ctx
+                      relay-atom
+                      {:subnet-atom subnet-atom :validator-node {:role :validator}}
+                      {:trusted-socket-addr "10.1.2.3"})
+             rel-ctx (http/build-jvm-rpc-ctx
+                      relay-atom
+                      {:subnet-atom subnet-atom}
+                      {:trusted-socket-addr "10.1.2.4"
+                       :mode-b-proofs-by-cid (:proofs fix)
+                       :chain-state-qc (:qc fix)
+                       :mode-b-datoms (:datoms fix)})
+             rpc-req (rpc/make-rpc-req "dl-jvm-1" :datalog-query
+                                       {:query {:subnet-id (:subnet-id fix)
+                                                :where [{:attr :cap/id :op := :val "c1"}]}})
+             raw-env (core-mesh/wrap-agent-event rpc-req (:pub-hex caller) (:private caller))
+             r-val (rpc/try-dispatch-relay-rpc-envelope raw-env val-ctx)
+             r-ok (rpc/try-dispatch-relay-rpc-envelope raw-env rel-ctx)
+             ver (cap-dl/verify-mode-b-response
+                  {:subnet-id (:subnet-id fix) :where [{:attr :cap/id :op := :val "c1"}]}
+                  (get-in r-ok [:rpc-res :data])
+                  {:trusted-root-anchors (:anchors fix)
+                   :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
+                   :chain-state-qc (:qc fix)
+                   :generation 1
+                   :local-clock-ms 1797700001000})]
+         (is (true? (:handled? r-val)))
+         (is (= 403 (:status r-val)))
+         (is (= :validator-forbidden-capability (get-in r-val [:rpc-res :error])))
+         (is (true? (:handled? r-ok)))
+         (is (= 200 (:status r-ok)))
+         (is (true? (get-in r-ok [:rpc-res :ok?])))
+         (is (true? (:ok? ver)) (pr-str ver)))))
+
+  #?(:clj
+     (testing "Vector M1: JVM shell/http.clj ignores caller-supplied :datoms, :proofs-by-cid, and :chain-state-qc"
+       (let [fix (make-mode-b-fixture :num-extra-datoms 0)
+             relay-atom (atom {})
+             caller (make-kp)
+             subnet-atom (atom {:subnet-id (:subnet-id fix) :epoch 102})
+             empty-rel-ctx (http/build-jvm-rpc-ctx
+                            relay-atom
+                            {:subnet-atom subnet-atom}
+                            {:trusted-socket-addr "10.1.2.5"})
+             populated-rel-ctx (http/build-jvm-rpc-ctx
+                                relay-atom
+                                {:subnet-atom subnet-atom}
+                                {:trusted-socket-addr "10.1.2.6"
+                                 :mode-b-proofs-by-cid (:proofs fix)
+                                 :chain-state-qc (:qc fix)
+                                 :mode-b-datoms (:datoms fix)})
+             forged-datoms (vec (for [i (range 40)]
+                                  {:source-cid "forged-cid" :cap/id "c1" :cap/price (+ 9000 i)}))
+             forged-qc {:source :validator :epoch 9999 :verified? true :signatures []}
+             evil-req (rpc/make-rpc-req "dl-jvm-evil" :datalog-query
+                                        {:query {:subnet-id (:subnet-id fix)
+                                                 :where [{:attr :cap/id :op := :val "c1"}]}
+                                         :datoms forged-datoms
+                                         :proofs-by-cid {"forged-cid" {:forged true}}
+                                         :chain-state-qc forged-qc})
+             evil-env (core-mesh/wrap-agent-event evil-req (:pub-hex caller) (:private caller))
+             r-empty (rpc/try-dispatch-relay-rpc-envelope evil-env empty-rel-ctx)
+             r-pop (rpc/try-dispatch-relay-rpc-envelope evil-env populated-rel-ctx)]
+         (is (true? (:handled? r-empty)))
+         (is (= 200 (:status r-empty)))
+         (is (= [] (get-in r-empty [:rpc-res :data :tuples])))
+         (is (= 0 (get-in r-empty [:rpc-res :data :scanned])))
+         (is (nil? (get-in r-empty [:rpc-res :data :proofs])))
+         (is (nil? (get-in r-empty [:rpc-res :data :chain-state-qc])))
+         (is (true? (:handled? r-pop)))
+         (is (= 200 (:status r-pop)))
+         (is (= 1 (count (get-in r-pop [:rpc-res :data :tuples]))))
+         (is (= (:blob-cid fix) (get-in r-pop [:rpc-res :data :tuples 0 :source-cid])))
+         (is (= (:epoch (:qc fix)) (get-in r-pop [:rpc-res :data :chain-state-qc :epoch]))))))
+
+  #?(:cljs
+     (testing "Vector M1: Node full_node_main.cljs ignores caller-supplied :datoms, :proofs-by-cid, and :chain-state-qc"
+       (let [fix (make-mode-b-fixture :num-extra-datoms 0)
+             caller (make-kp)
+             state-atom (atom {:epoch 102 :policy {:subnet/id (:subnet-id fix)}})
+             empty-ctx (assoc (full-node-main/build-full-node-rpc-ctx
+                               {:datalog-conn-atom (atom {})
+                                :defense-atom (atom {})
+                                :config {:trusted-socket-addr "10.1.2.7"}}
+                               (atom {})
+                               state-atom)
+                              :trusted-socket-addr "10.1.2.7")
+             pop-ctx (assoc (full-node-main/build-full-node-rpc-ctx
+                             {:datalog-conn-atom (atom {})
+                              :defense-atom (atom {})
+                              :config {:trusted-socket-addr "10.1.2.8"
+                                       :mode-b-proofs-by-cid (:proofs fix)
+                                       :chain-state-qc (:qc fix)
+                                       :mode-b-datoms (:datoms fix)}}
+                             (atom {})
+                             state-atom)
+                            :trusted-socket-addr "10.1.2.8")
+             forged-datoms (vec (for [i (range 40)]
+                                  {:source-cid "forged-cid" :cap/id "c1" :cap/price (+ 9000 i)}))
+             forged-qc {:source :validator :epoch 9999 :verified? true :signatures []}
+             evil-req (rpc/make-rpc-req "dl-node-evil" :datalog-query
+                                        {:query {:subnet-id (:subnet-id fix)
+                                                 :where [{:attr :cap/id :op := :val "c1"}]}
+                                         :datoms forged-datoms
+                                         :proofs-by-cid {"forged-cid" {:forged true}}
+                                         :chain-state-qc forged-qc})
+             evil-env (core-mesh/wrap-agent-event evil-req (:pub-hex caller) (:private caller))
+             r-empty (rpc/try-dispatch-relay-rpc-envelope evil-env empty-ctx)
+             r-pop (rpc/try-dispatch-relay-rpc-envelope evil-env pop-ctx)]
+         (is (true? (:handled? r-empty)))
+         (is (= 200 (:status r-empty)))
+         (is (= [] (get-in r-empty [:rpc-res :data :tuples])))
+         (is (= 0 (get-in r-empty [:rpc-res :data :scanned])))
+         (is (nil? (get-in r-empty [:rpc-res :data :proofs])))
+         (is (nil? (get-in r-empty [:rpc-res :data :chain-state-qc])))
+         (is (true? (:handled? r-pop)))
+         (is (= 200 (:status r-pop)))
+         (is (= 1 (count (get-in r-pop [:rpc-res :data :tuples]))))
+         (is (= (:blob-cid fix) (get-in r-pop [:rpc-res :data :tuples 0 :source-cid])))
+         (is (= (:epoch (:qc fix)) (get-in r-pop [:rpc-res :data :chain-state-qc :epoch])))))))
+
+(deftest w2-3-client-mode-b-lkg-crash-safe-ordering-and-compat-test
+  (testing "Client apply-mode-b-query-result rejects indexer-embedded QC (M2) & advances durable :mode-b-floors only with validator QC"
+    (let [fix (make-mode-b-fixture :num-extra-datoms 0)
+          q {:subnet-id (:subnet-id fix) :where [{:attr :cap/id :op := :val "c1"}]}
+          st0 {:diagnostics {} :mode-b-floors {:release-generation 2 :pointer-floor 0 :known-head-floors {}}}
+          mode-b-resp {:tuples [{:source-cid (:blob-cid fix) :cap/id "c1" :cap/price 10}]
+                       :basis (:basis fix)
+                       :proofs (:proofs fix)
+                       :chain-state-qc (:qc fix)}
+          vopts-no-qc {:trusted-root-anchors (:anchors fix)
+                       :expected-trust-root-digest (:manifest/sha256 (:anchors fix))
+                       :release-generation 2
+                       :local-clock-ms 1797700001000}
+          vopts (assoc vopts-no-qc :chain-state-qc (:qc fix))
+          ;; RED/M2: Indexer-embedded :chain-state-qc MUST NOT satisfy verification when absent from verify-opts & state
+          no-local-qc-res (light-core/apply-mode-b-query-result st0 q mode-b-resp vopts-no-qc)
+          ;; Local validator-sourced :chain-state-qc stored in client state succeeds even when omitted from response
+          state-qc-res (light-core/apply-mode-b-query-result
+                        (assoc st0 :chain-state-qc (:qc fix))
+                        q
+                        (dissoc mode-b-resp :chain-state-qc)
+                        vopts-no-qc)
+          ok-res (light-core/apply-mode-b-query-result st0 q mode-b-resp vopts)
+          bad-resp (assoc mode-b-resp :tuples [{:source-cid (:blob-cid fix) :cap/id "c1" :cap/price 9999}])
+          bad-res (light-core/apply-mode-b-query-result (:state ok-res) q bad-resp vopts)]
+      (is (false? (:ok? no-local-qc-res)))
+      (is (= :chain-state-quorum-epoch-missing (:error no-local-qc-res)))
+      (is (= 1 (get-in no-local-qc-res [:state :diagnostics :chain-state-quorum-epoch-missing])))
+      (is (= 0 (get-in no-local-qc-res [:state :mode-b-floors :pointer-floor])))
+      (is (true? (:ok? state-qc-res)) (pr-str state-qc-res))
+      (is (= 100 (get-in state-qc-res [:state :mode-b-floors :pointer-floor])))
+      (is (true? (:ok? ok-res)) (pr-str ok-res))
+      (is (= 100 (get-in ok-res [:state :mode-b-floors :pointer-floor])))
+      (is (false? (:ok? bad-res)))
+      (is (= :mode-b-proof-invalid (:error bad-res)))
+      (is (= 100 (get-in bad-res [:state :mode-b-floors :pointer-floor])))))
+
+  (testing "Pre-W2 missing :mode-b-floors safe seed & non-crash-loop .lkg guard (Prism 51 L1/L2)"
+    (let [pre-w2-st {:epoch 10 :diagnostics {}}
+          seeded (sroot/check-floor-release-generation (:mode-b-floors pre-w2-st) 5 {:lkg-recovery? false})
+          rollback-blocked (sroot/plan-non-crash-loop-lkg-fallback
+                            {:release-generation 5 :pointer-floor 200 :known-head-floors {}}
+                            3
+                            {:lkg-recovery? false})
+          [_ deploy-fx] (deploy/reduce-light-update-tick
+                         (-> (deploy/init-light-updater-state {:node-id "n1" :current-version "0.23.16"})
+                             (assoc :phase :health-checking
+                                    :generation 1
+                                    :persisted-floor-generation 5
+                                    :lkg-release-generation 3
+                                    :pending-update {:cid (apply str (repeat 64 "c")) :version "0.23.17"}))
+                         {:type :health-check-result :healthy? false :generation 1})]
+      (is (true? (:ok? seeded)))
+      (is (= :missing-floors (:action seeded)))
+      (is (= 5 (get-in seeded [:floors :release-generation])))
+      (is (false? (:ok? rollback-blocked)))
+      (is (true? (:halt-crash-loop? rollback-blocked)))
+      (is (= :mode-b-lkg-rollback-blocked (get-in rollback-blocked [:effects 0 :code])))
+      (is (not (some #(= :restore-lkg-light-bundle (:effect %)) deploy-fx)))))
+
+  (testing "Cross-runtime pre-W2 hydrate-startup-state compatibility and storage-rpc-datalog-query! envelope roundtrip"
+    (let [kp-client (make-kp)
+          id {:pubkey-hex (:pub-hex kp-client) :privkey-bytes (:private kp-client)}
+          pre-w2-loaded {:pubkey (:pub-hex kp-client) :epoch 55 :diagnostics {}}
+          hyd (light-rt/hydrate-startup-state pre-w2-loaded id {:subnet-id "devnet.bitecho.org"} {:subnet-id "devnet.bitecho.org"})
+          fix (make-mode-b-fixture :num-extra-datoms 0)
+          rpc-out (atom nil)
+          st-atom (atom (assoc (:state hyd) :pubkey-hex (:pub-hex kp-client) :privkey-bytes (:private kp-client)))]
+      (is (true? (:ok? hyd)))
+      (is (nil? (get-in hyd [:state :mode-b-floors])))
+      (ln-shared/storage-rpc-datalog-query!
+       st-atom
+       {:datalog {:subnet-id (:subnet-id fix) :where [{:attr :cap/id :op := :val "c1"}]}}
+       (merge id {:transport :wire})
+       {:send-wire-rpc! (fn [wire-bytes _req cb]
+                          (let [env (fressian/decode-wire wire-bytes)
+                                unwrapped (core-mesh/unwrap-authenticated-agent-event env)]
+                            (cb {:ok? true
+                                 :rpc-res (rpc/make-rpc-res (:req-id unwrapped)
+                                                            true
+                                                            {:tuples [{:source-cid (:blob-cid fix) :cap/id "c1" :cap/price 10}]
+                                                             :basis (:basis fix)
+                                                             :proofs (:proofs fix)
+                                                             :chain-state-qc (:qc fix)})})))}
+       #(reset! rpc-out %))
+      (is (true? (:ok? @rpc-out)))
+      (is (= "c1" (get-in @rpc-out [:data :tuples 0 :cap/id])))))
+
+  #?(:clj
+     (testing "JVM crash-safe --lkg-recovery: persists reset floors via write-atomic-fsync! STRICTLY BEFORE marker unlink"
+       (let [tmp-dir (.toFile (Files/createTempDirectory "bip050-w2b-lkg" (into-array java.nio.file.attribute.FileAttribute [])))
+             state-file (str (io/file tmp-dir "state.fressian"))
+             marker-file (io/file tmp-dir "lkg-recovery.marker")
+             op-log (atom [])
+             kp-auth (make-kp)
+             id {:pubkey-hex (:pub-hex kp-auth) :privkey-bytes (:private kp-auth)}
+             high-gen-state (light-core/init-light-state id {:epoch 200})
+             high-gen-state (assoc high-gen-state :mode-b-floors {:release-generation 7
+                                                                  :floor-epoch 180
+                                                                  :pointer-floor 180
+                                                                  :known-head-floors {}})
+             _ (jvm-ln/save-light-state! state-file high-gen-state)
+             _ (spit marker-file "lkg-recovery\n")
+             ;; 0644 unhygienic marker must fail closed and leave both state and marker intact
+             _ (Files/setPosixFilePermissions (.toPath marker-file)
+                                              (PosixFilePermissions/fromString "rw-r--r--"))
+             r-bad-perm (jvm-ln/reconcile-boot-mode-b-floors!
+                         state-file (.getAbsolutePath tmp-dir)
+                         high-gen-state 4
+                         {:lkg-recovery? true
+                          :chain-state-qc {:verified? true :finalized-epoch 120}})
+             exists-after-bad-perm? (.exists marker-file)
+             _ (Files/setPosixFilePermissions (.toPath marker-file)
+                                              (PosixFilePermissions/fromString "rw-------"))
+             r-ok (jvm-ln/reconcile-boot-mode-b-floors!
+                   state-file (.getAbsolutePath tmp-dir)
+                   high-gen-state 4
+                   {:lkg-recovery? true
+                    :chain-state-qc {:verified? true :finalized-epoch 120}
+                    :on-save-state! (fn [_] (swap! op-log conj :write-state-fsync))
+                    :on-unlink-marker! (fn [_] (swap! op-log conj :unlink-marker))})
+             reloaded (jvm-ln/load-light-state! state-file {})]
+         (is (false? (:ok? r-bad-perm)))
+         (is (= :lkg-recovery-marker-unhygienic (:error r-bad-perm)))
+         (is (true? exists-after-bad-perm?))
+         (is (true? (:ok? r-ok)) (pr-str r-ok))
+         (is (= [:write-state-fsync :unlink-marker] @op-log))
+         (is (not (.exists marker-file)))
+         (is (= 4 (get-in reloaded [:mode-b-floors :release-generation])))
+         (is (= 112 (get-in reloaded [:mode-b-floors :pointer-floor])))))))

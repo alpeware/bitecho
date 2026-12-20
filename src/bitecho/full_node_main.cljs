@@ -18,6 +18,7 @@
    - MAY NOT: originate consensus/economic/ACL state transitions, duplicate protocol/URL/CLI parsing logic
      that belongs in shared `.cljc`, or silently swallow non-2xx / verification failures (Rule 5)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as cap-dl]
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.bip041 :as bip041]
@@ -3076,7 +3077,8 @@
                          (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
                          (buf->u8 body-buf))
                    async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
-                   rpc-ctx (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt))
+                   rpc-ctx (assoc (build-full-node-rpc-ctx rt relay-atom (:subnet-atom rt))
+                                  :trusted-socket-addr remote-ip)
                    rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx {:async? async-rpc?})]
                (if (:handled? rpc-out)
                  ;; BIP-039 Wave E: strict inline XOR async /poll; NEVER replicate-relay-to-peers!
@@ -3916,21 +3918,92 @@
             {:ok? (boolean (:ok? r true)) :data {:acked_seq (long (or up-to-seq up_to_seq 0))}})))
 
       :datalog-query
-      (fn [{:keys [datalog query]}]
-        (let [raw-q (or datalog query)]
-          (if (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
-            {:ok? false :error :missing-datalog-query}
-            (let [parsed (if (string? raw-q)
-                           (try {:ok? true :q (edn/read-string raw-q)}
-                                (catch :default _ {:ok? false}))
-                           {:ok? true :q raw-q})]
-              (if-not (:ok? parsed)
-                {:ok? false :error :invalid-datalog-query}
-                (let [ri (read-index/ensure-read-index (or inst {}))
-                      qres (dq/q (:db ri) (:q parsed) {:allow-partial? true :allow-full-scan? true})]
-                  (if (:ok? qres)
-                    {:ok? true :data {:results (vec (:results qres)) :count (count (:results qres)) :basis (:basis qres)}}
-                    {:ok? false :error (or (:error qres) :datalog-query-failed)})))))))
+      (fn [p auth-ctx]
+        (let [raw-q (or (:datalog p) (:query p) (get p "datalog") (get p "query")
+                        (when (or (:where p) (:subnet-id p)) p))
+              parsed (cond
+                       (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
+                       {:ok? false :error :missing-datalog-query}
+                       (string? raw-q)
+                       (try {:ok? true :q (edn/read-string raw-q)}
+                            (catch :default _ {:ok? false :error :invalid-datalog-query}))
+                       :else {:ok? true :q raw-q})
+              node-role (if (or (:validator-node rt)
+                                (= :validator (:role rt))
+                                (= :validator (get-in rt [:config :role])))
+                          :validator
+                          :relay)
+              def-atom (or (:defense-atom rt) (get-in rt [:config :defense-atom]) runtime-metrics-atom)
+              dl-atom (or (:datalog-conn-atom rt) (root-key-cursor :datalog-conn))
+              now-ms (long (or (:now-ms auth-ctx) (.now js/Date)))
+              vchk (check-voucher :datalog-query auth-ctx)
+              paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
+              trusted-ip (or (:trusted-socket-addr auth-ctx) (get-in rt [:config :trusted-socket-addr]) "127.0.0.1")]
+          (if-not (:ok? parsed)
+            {:ok? false :error (:error parsed)}
+            (let [q (:q parsed)
+                  map-q? (map? q)
+                  ri (when-not map-q? (read-index/ensure-read-index (or inst {})))
+                  datoms (vec (or (get-in rt [:config :mode-b-datoms])
+                                  (:mode-b-datoms inst)
+                                  (get-in inst [:data :mode-b-datoms])
+                                  (when-not map-q? (get-in ri [:db :datoms]))
+                                  []))
+                  scan-q (if map-q? q {:where []})
+                  proofs-by-cid (or (get-in rt [:config :mode-b-proofs-by-cid])
+                                    (:mode-b-proofs-by-cid inst)
+                                    (get-in inst [:data :mode-b-proofs-by-cid])
+                                    {})
+                  qc (or (get-in rt [:config :chain-state-qc])
+                         (:chain-state-qc inst)
+                         (get-in inst [:data :chain-state-qc]))
+                  basis (or (get-in rt [:config :mode-b-basis])
+                            (:mode-b-basis inst)
+                            {:subnet-id (or (when map-q? (:subnet-id q)) (:subnet-id p) sid-default)
+                             :epoch cur-ep})
+                  cur-conn (let [v @dl-atom]
+                             (if (and (map? v) (map? (:datalog v)) (map? (:limits v)))
+                               v
+                               (cap-dl/init-datalog-conn {:limits (get-in rt [:config :datalog-limits])})))
+                  cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
+                  run-res (cap-dl/run-mode-b-server-query
+                           cur-conn cur-def
+                           {:node-role node-role
+                            :verified-sender (:sender auth-ctx)
+                            :trusted-socket-addr trusted-ip
+                            :query scan-q
+                            :datoms datoms
+                            :proofs-by-cid proofs-by-cid
+                            :basis basis
+                            :chain-state-qc qc
+                            :paid? paid?
+                            :voucher-balance (when paid? (long (or (:balance vchk) 0)))
+                            :now-ms now-ms
+                            :hmac-salt (get-in rt [:config :hmac-salt])
+                            :limits (get-in rt [:config :datalog-limits])})]
+              (reset! dl-atom (:conn-state run-res))
+              (swap! def-atom assoc :defense-state (:defense-state run-res))
+              (if-not (:ok? run-res)
+                {:ok? false :error (or (:error run-res) :datalog-query-failed) :data (select-keys run-res [:fuel-used :scanned])}
+                (do
+                  (when (and paid? (pos? (long (or (:charged-ech run-res) 0))))
+                    (let [mev {:op :datalog-query
+                               :sender (or (:sender auth-ctx) "anon")
+                               :cid (str "datalog:" (or (:req-id auth-ctx) now-ms))
+                               :bytes-count (long (or (:fuel-used run-res) 0))
+                               :charge-ech (:charged-ech run-res)
+                               :subnet (:subnet-id basis)
+                               :voucher-balance (:balance vchk)
+                               :voucher-present? (:present? vchk)
+                               :voucher-verified? (:ok? vchk)}
+                          cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
+                      (commit-voucher-charge! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))
+                  (if map-q?
+                    {:ok? true :data (:data run-res)}
+                    (let [qres (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? true})]
+                      (if (:ok? qres)
+                        {:ok? true :data {:results (vec (:results qres)) :count (count (:results qres)) :basis (:basis qres) :fuel-used (:fuel-used run-res) :scanned (:scanned run-res)}}
+                        {:ok? false :error (or (:error qres) :datalog-query-failed)})))))))))
 
       :capability-invoke
       (fn [{:keys [capability-id capability_id subnet-id subnet_id]}]
@@ -6566,6 +6639,8 @@
         (reset! overall-timer (js/setTimeout #(finish! {:ok? false :reason :mesh-total-timeout}) total-ms))
         (try-peer! 0 nil)))))
 
+(declare verify-full-node-boot-trusted-root!)
+
 (defn- start-full-node-auto-updater!
   "P-UPD-1 / D40.1 / BIP-022 Stage D.1: Generation-tagged `deploy/reduce-light-update-tick`
    self-update loop for Node.js full & infra nodes (`:artifact-role :full-node`).
@@ -6814,7 +6889,7 @@
                                (when (and bundle-path tmp-p)
                                  (-> write-p
                                      (.then (fn [_]
-                                              (let [active-tr (or (:manifest (state-root/verify-boot-trusted-root {:source :bundled}))
+                                              (let [active-tr (or (:manifest (verify-full-node-boot-trusted-root! config))
                                                                   state-root/bundled-trusted-root-manifest)
                                                     staged-str (try (.readFileSync node-fs tmp-p "utf8") (catch :default _ nil))
                                                     pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
@@ -7616,12 +7691,25 @@
    counted `:trusted-root-manifest-unavailable` / `:untrusted-witness-committee` and `.lkg` retention."
   ([] (verify-full-node-boot-trusted-root! {}))
   ([cfg]
-   (let [{:keys [source manifest has-lkg?]} (resolve-full-node-boot-trusted-root cfg)]
-     (state-root/verify-boot-trusted-root
-      manifest
-      (cond-> {:source source :has-lkg? has-lkg?}
-        (:expected-trust-root-digest cfg) (assoc :expected-digest (:expected-trust-root-digest cfg))
-        (:commercial-operators cfg) (assoc :commercial-operators (:commercial-operators cfg)))))))
+   (let [{:keys [source manifest has-lkg?]} (resolve-full-node-boot-trusted-root cfg)
+         exp-dig (or (:expected-trust-root-digest cfg)
+                     (:expected-digest cfg)
+                     (let [ev (aget (.-env js/process) "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")]
+                       (when (and (string? ev) (not (str/blank? ev))) ev)))
+         allow-ovr? (boolean (or (:allow-unpinned-override? cfg)
+                                 (= "1" (aget (.-env js/process) "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
+         res (state-root/verify-boot-trusted-root
+              manifest
+              (cond-> {:source source
+                       :has-lkg? has-lkg?
+                       :allow-unpinned-override? allow-ovr?}
+                exp-dig (assoc :expected-digest exp-dig)
+                (:commercial-operators cfg) (assoc :commercial-operators (:commercial-operators cfg))))]
+     (when (:unpinned-override? res)
+       (.write (.-stderr js/process)
+               (str "{\"event\":\"boot-diagnose\",\"reason\":\"trusted-root-unpinned-override-active\",\"source\":\""
+                    (name source) "\",\"digest\":\"" (:digest res) "\"}\n")))
+     res)))
 
 (defn start-infra-node!
   "Starts the complete Node.js infra-node stack (`runtime`, `dns`, `http`, `https`+`CONNECT`, `smtp`, `diag`, `heartbeat`).

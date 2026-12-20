@@ -2361,6 +2361,21 @@
                               eff-voucher)]
     (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
 
+(defn storage-rpc-datalog-query!
+  "Executes a Mode B or indexed `:datalog-query` RPC request over wire/HTTP with optional Spend-DAC voucher (`W2.3`)."
+  [state-atom {:keys [req-id datalog query subnet voucher spend-dac-id]} opts io on-done]
+  (let [eff-req-id (or req-id (next-storage-rpc-req-id "dl-q"))
+        eff-voucher (resolve-storage-rpc-voucher state-atom :datalog-query eff-req-id voucher spend-dac-id opts io)
+        q-payload (or query datalog)
+        req (rpc/make-rpc-req eff-req-id
+                              :datalog-query
+                              (cond-> {}
+                                (some? datalog) (assoc :datalog datalog)
+                                (some? q-payload) (assoc :query q-payload)
+                                subnet (assoc :subnet-id subnet))
+                              eff-voucher)]
+    (execute-storage-rpc-wire-first! state-atom req opts io on-done)))
+
 (defn emit-legacy-artifact-rep-envelopes?
   "Pure helper (L2 Storage-RPC parity): returns true only when an artifact/storage put
    succeeded via the legacy HTTP upload path and still needs trailing gossip replication

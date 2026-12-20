@@ -12,6 +12,7 @@
      `206 Partial Content`, gzip compression, and zero-heap `FileChannel` streaming via `bitecho.shell.blob-fs` (Gap G6).
    - Hot-reloadable X.509 TLS manager integrated with `\"tls/current-cert\"` follower replication."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as cap-dl]
             [bitecho.core.bip041 :as bip041]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as core-infra]
@@ -21,7 +22,9 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
+            [bitecho.index.datalog :as read-index]
             [bitecho.light-node.core :as light-core]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-node]
@@ -35,7 +38,8 @@
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [datachannel.api :as api])
+            [datachannel.api :as api]
+            [datalog.query :as dq])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer HttpsConfigurator HttpsExchange HttpsParameters HttpsServer]
            [java.io ByteArrayInputStream ByteArrayOutputStream File InputStream OutputStream RandomAccessFile]
            [java.lang.management BufferPoolMXBean ManagementFactory]
@@ -356,12 +360,12 @@
          scheme (if (instance? HttpsExchange exchange) "https" "http")
          method (keyword (str/upper-case (.getRequestMethod exchange)))
          remote-addr (.getRemoteAddress exchange)
+         socket-ip (if remote-addr
+                     (.getHostAddress (.getAddress remote-addr))
+                     "127.0.0.1")
          forwarded-ip (when (and remote-addr forwarded-ips-atom)
                         (get @forwarded-ips-atom (.getPort remote-addr)))
-         remote-ip (or forwarded-ip
-                       (if remote-addr
-                         (.getHostAddress (.getAddress remote-addr))
-                         "127.0.0.1"))
+         remote-ip (or forwarded-ip socket-ip)
          headers (into {}
                        (map (fn [[k v]]
                               [(keyword "header" (str/lower-case k)) (vec v)]))
@@ -378,6 +382,7 @@
       :request/uri {:scheme scheme :host host :path path :query query}
       :request/headers headers
       :request/remote-ip remote-ip
+      :request/socket-remote-ip socket-ip
       :request/mtls-pubkey (extract-mtls-client-pubkey exchange)
       :request/dac parsed-dac
       :request/exchange exchange})))
@@ -1911,8 +1916,95 @@
         {:ok? false :error :directory-register-not-configured})
 
       :datalog-query
-      (fn [_]
-        {:ok? false :error :datalog-query-not-configured})
+      (fn [p auth-ctx]
+        (let [raw-q (or (:datalog p) (:query p) (get p "datalog") (get p "query")
+                        (when (or (:where p) (:subnet-id p)) p))
+              parsed (cond
+                       (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
+                       {:ok? false :error :missing-datalog-query}
+                       (string? raw-q)
+                       (try {:ok? true :q (edn/read-string raw-q)}
+                            (catch Exception _ {:ok? false :error :invalid-datalog-query}))
+                       :else {:ok? true :q raw-q})
+              node-role (if (or (:validator-node subnet-runtime)
+                                (= :validator (:role subnet-runtime))
+                                (= :validator (:role config)))
+                          :validator
+                          :relay)
+              def-atom (or (:defense-atom config) (:defense-atom subnet-runtime) relay-atom)
+              dl-atom (or (:datalog-conn-atom config) relay-atom)
+              now-ms (long (or (:now-ms auth-ctx) (System/currentTimeMillis)))
+              vchk (check-voucher :datalog-query auth-ctx)
+              paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
+              trusted-ip (or (:trusted-socket-addr auth-ctx) (:trusted-socket-addr config) "127.0.0.1")]
+          (if-not (:ok? parsed)
+            {:ok? false :error (:error parsed)}
+            (let [q (:q parsed)
+                  map-q? (map? q)
+                  ri (when-not map-q? (read-index/ensure-read-index (or subnet-st {})))
+                  datoms (vec (or (:mode-b-datoms config)
+                                  (:mode-b-datoms subnet-st)
+                                  (get-in subnet-st [:data :mode-b-datoms])
+                                  (when-not map-q? (get-in ri [:db :datoms]))
+                                  []))
+                  scan-q (if map-q? q {:where []})
+                  proofs-by-cid (or (:mode-b-proofs-by-cid config)
+                                    (:mode-b-proofs-by-cid subnet-st)
+                                    (get-in subnet-st [:data :mode-b-proofs-by-cid])
+                                    {})
+                  qc (or (:chain-state-qc config)
+                         (:chain-state-qc subnet-st)
+                         (get-in subnet-st [:data :chain-state-qc]))
+                  basis (or (:mode-b-basis config)
+                            (:mode-b-basis subnet-st)
+                            {:subnet-id (or (when map-q? (:subnet-id q)) (:subnet-id p) (:subnet-id subnet-st))
+                             :epoch cur-ep})
+                  run-res (locking dl-atom
+                            (let [cur-conn (or (:datalog-conn @dl-atom) (cap-dl/init-datalog-conn))
+                                  cur-def (or (:defense-state @def-atom) (defense/init-defense-state))
+                                  res (cap-dl/run-mode-b-server-query
+                                       cur-conn cur-def
+                                       {:node-role node-role
+                                        :verified-sender (:sender auth-ctx)
+                                        :trusted-socket-addr trusted-ip
+                                        :query scan-q
+                                        :datoms datoms
+                                        :proofs-by-cid proofs-by-cid
+                                        :basis basis
+                                        :chain-state-qc qc
+                                        :paid? paid?
+                                        :voucher-balance (when paid? (long (or (:balance vchk) 0)))
+                                        :now-ms now-ms
+                                        :hmac-salt (:hmac-salt config)
+                                        :limits (:datalog-limits config)})]
+                              (swap! dl-atom assoc :datalog-conn (:conn-state res))
+                              (swap! def-atom assoc :defense-state (:defense-state res))
+                              res))]
+              (if-not (:ok? run-res)
+                {:ok? false :error (or (:error run-res) :datalog-query-failed) :data (select-keys run-res [:fuel-used :scanned])}
+                (do
+                  (when (and paid? (pos? (long (or (:charged-ech run-res) 0))))
+                    (let [mev {:op :datalog-query
+                               :sender (or (:sender auth-ctx) "anon")
+                               :cid (str "datalog:" (or (:req-id auth-ctx) now-ms))
+                               :bytes-count (long (or (:fuel-used run-res) 0))
+                               :charge-ech (:charged-ech run-res)
+                               :subnet (:subnet-id basis)
+                               :voucher-balance (:balance vchk)
+                               :voucher-present? (:present? vchk)
+                               :voucher-verified? (:ok? vchk)}
+                          cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
+                      (commit-voucher-charge! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))
+                  (if map-q?
+                    {:ok? true :data (:data run-res)}
+                    (let [qres (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? true})]
+                      (if (:ok? qres)
+                        {:ok? true :data {:results (vec (:results qres))
+                                          :count (count (:results qres))
+                                          :basis (:basis qres)
+                                          :fuel-used (:fuel-used run-res)
+                                          :scanned (:scanned run-res)}}
+                        {:ok? false :error (or (:error qres) :datalog-query-failed)})))))))))
 
       :capability-invoke
       (fn [_]
@@ -1977,7 +2069,10 @@
                        (or (get parsed-json "envelope_hex") (get parsed-json "envelope") parsed-json)
                        body-bytes)
                  async-rpc? (boolean (and (map? parsed-json) (get parsed-json "async")))
-                 rpc-ctx (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
+                 rpc-ctx (-> (or (:rpc-ctx config) (build-jvm-rpc-ctx relay-atom subnet-runtime config))
+                             (assoc :trusted-socket-addr (or (:request/socket-remote-ip req)
+                                                             (:request/remote-ip req)
+                                                             "127.0.0.1")))
                  rpc-out (transport-rpc/try-dispatch-relay-rpc-envelope env rpc-ctx {:async? async-rpc?})]
              (if (:handled? rpc-out)
                (let [rpc-res (:rpc-res rpc-out)

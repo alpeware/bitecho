@@ -6109,6 +6109,8 @@
     (catch :default _
       "127.0.0.1")))
 
+(declare verify-node-boot-trusted-root!)
+
 (defn- start-light-node-auto-updater!
   "P-UPD-1 / D40.1: Runs the generation-tagged `deploy/reduce-light-update-tick` polling loop
    for Node.js light nodes (`serve` mode). Verifies pointer signature + monotonic version +
@@ -6463,7 +6465,7 @@
                                (when (and bundle-path tmp-p)
                                  (-> write-p
                                      (.then (fn [_]
-                                              (let [active-tr (or (:manifest (state-root/verify-boot-trusted-root {:source :bundled}))
+                                              (let [active-tr (or (:manifest (verify-node-boot-trusted-root! opts))
                                                                   state-root/bundled-trusted-root-manifest)
                                                     staged-str (try (.readFileSync node-fs tmp-p "utf8") (catch :default _ nil))
                                                     pupd-res (state-root/plan-pupd1-pre-swap-trust-root-check active-tr staged-str {})]
@@ -6750,12 +6752,100 @@
    counted `:trusted-root-manifest-unavailable` / `:untrusted-witness-committee` and `.lkg` retention."
   ([] (verify-node-boot-trusted-root! {}))
   ([opts]
-   (let [{:keys [source manifest has-lkg?]} (resolve-node-boot-trusted-root opts)]
-     (state-root/verify-boot-trusted-root
-      manifest
-      (cond-> {:source source :has-lkg? has-lkg?}
-        (:expected-trust-root-digest opts) (assoc :expected-digest (:expected-trust-root-digest opts))
-        (:commercial-operators opts) (assoc :commercial-operators (:commercial-operators opts)))))))
+   (let [{:keys [source manifest has-lkg?]} (resolve-node-boot-trusted-root opts)
+         exp-dig (or (:expected-trust-root-digest opts)
+                     (:expected-digest opts)
+                     (let [ev (aget (.-env js/process) "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")]
+                       (when (and (string? ev) (not (str/blank? ev))) ev)))
+         allow-ovr? (boolean (or (:allow-unpinned-override? opts)
+                                 (= "1" (aget (.-env js/process) "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
+         res (state-root/verify-boot-trusted-root
+              manifest
+              (cond-> {:source source
+                       :has-lkg? has-lkg?
+                       :allow-unpinned-override? allow-ovr?}
+                exp-dig (assoc :expected-digest exp-dig)
+                (:commercial-operators opts) (assoc :commercial-operators (:commercial-operators opts))))]
+     (when (:unpinned-override? res)
+       (.write (.-stderr js/process)
+               (str "{\"event\":\"boot-diagnose\",\"reason\":\"trusted-root-unpinned-override-active\",\"source\":\""
+                    (name source) "\",\"digest\":\"" (:digest res) "\"}\n")))
+     res)))
+
+(defn inspect-lkg-recovery-marker-node
+  "Verifies `<state-dir>/lkg-recovery.marker` hygiene (`Prism seq 51 L2`): non-symlink regular file,
+   strict POSIX `0600` (`rw-------`), and `fsyncSync` before floor reset."
+  [state-dir]
+  (let [marker-path (.join ^js node-path state-dir (:marker-filename state-root/lkg-recovery-marker-spec))]
+    (if-not (.existsSync ^js node-fs marker-path)
+      {:present? false :marker-mode nil :marker-fsynced? false :marker-path marker-path}
+      (let [st (try (.lstatSync ^js node-fs marker-path) (catch :default _ nil))
+            regular? (boolean (and st (.isFile st) (not (.isSymbolicLink st))))
+            mode-bits (when st (bit-and (.-mode st) 0777))
+            mode-ok? (and regular? (= mode-bits 0600))
+            fsync-ok? (if-not mode-ok?
+                        false
+                        (try
+                          (let [fd (.openSync ^js node-fs marker-path "r+")]
+                            (try
+                              (.fsyncSync ^js node-fs fd)
+                              true
+                              (finally (.closeSync ^js node-fs fd))))
+                          (catch :default _ false)))]
+        {:present? true
+         :marker-mode (if mode-ok? "0600" (str (or mode-bits "non-regular")))
+         :marker-fsynced? (boolean fsync-ok?)
+         :marker-path marker-path}))))
+
+(defn reconcile-boot-mode-b-floors!
+  "Reconciles durable `:mode-b-floors` at Node.js boot (`W2.3`, `Prism seq 51 L1/L2`).
+   Persists reset floors via `save-light-state!` (`write-atomic-fsync!`) STRICTLY BEFORE
+   unlinking `lkg-recovery.marker` and syncing parent directory."
+  [state-file state-dir initial-state active-generation opts]
+  (let [lkg-flag? (boolean (:lkg-recovery? opts))
+        marker-info (when (and state-dir lkg-flag?) (inspect-lkg-recovery-marker-node state-dir))
+        persisted-floors (:mode-b-floors initial-state)
+        eff-qc (or (:chain-state-qc opts)
+                   (:lkg-recovery-qc opts)
+                   (:last-verified-chain-state-qc initial-state))
+        chk (state-root/check-floor-release-generation
+             persisted-floors
+             active-generation
+             (cond-> {:lkg-recovery? lkg-flag?
+                      :chain-state-qc eff-qc}
+               marker-info (assoc :marker-mode (:marker-mode marker-info)
+                                  :marker-fsynced? (:marker-fsynced? marker-info))))]
+    (if-not (:ok? chk)
+      {:ok? false
+       :error (:error chk)
+       :state initial-state
+       :effects (:effects chk)}
+      (let [next-floors (:floors chk)
+            st' (if (some? next-floors)
+                  (assoc initial-state :mode-b-floors next-floors)
+                  initial-state)
+            must-save? (boolean (and state-file
+                                     (or (= :lkg-reset (:action chk))
+                                         (and (= :missing-floors (:action chk))
+                                              (.existsSync ^js node-fs (str state-file)))
+                                         (not= persisted-floors next-floors))))]
+        (when must-save?
+          (when-let [f (:on-save-state! opts)] (f state-file))
+          (save-light-state! state-file st'))
+        (when (and (:consume-marker? chk)
+                   marker-info
+                   (:present? marker-info))
+          (let [mp (:marker-path marker-info)]
+            (when-let [f (:on-unlink-marker! opts)] (f mp))
+            (.unlinkSync ^js node-fs mp)
+            (try
+              (let [dfd (.openSync ^js node-fs (.dirname ^js node-path mp) "r")]
+                (try (.fsyncSync ^js node-fs dfd) (finally (.closeSync ^js node-fs dfd))))
+              (catch :default _ nil))))
+        {:ok? true
+         :action (:action chk)
+         :state st'
+         :effects (:effects chk)}))))
 
 (defn run-serve!
   "Runs the Node.js light node in continuous JSONL `serve` mode reading STDIN (and optional `--cmd-file`)
@@ -6839,8 +6929,24 @@
                (if-not (:ok? hyd)
                  (do (emit-json-line! (:blocked-event hyd) events-out) (.exit js/process 1))
                  (let [_ (doseq [ev (:stdout-events hyd)] (emit-json-line! ev events-out))
-                       initial-state (apply-startup-identity-and-load-diagnostics! (:state hyd) identity)
+                       initial-state0 (apply-startup-identity-and-load-diagnostics! (:state hyd) identity)
                        _ (.write (.-stderr js/process) (str (write-json-str (:security-flags-event hyd)) "\n"))
+                       active-gen (long (or (:release-generation tr-boot)
+                                            (:release-generation state-root/bundled-trusted-root-manifest)
+                                            1))
+                       floor-rec (reconcile-boot-mode-b-floors! state-file state-dir initial-state0 active-gen opts)
+                       _ (when-not (:ok? floor-rec)
+                           (let [ferr (or (:error floor-rec) :mode-b-floor-release-generation-mismatch)]
+                             (swap! light-runtime-telemetry-atom update-in [:diagnostics ferr] (fnil inc 0))
+                             (emit-json-line! {"ok" false
+                                               "event" "diagnose"
+                                               "reason" (name ferr)
+                                               "halt_crash_loop" true
+                                               "recovery_required" true}
+                                              events-out)
+                             (release-serve-lock! state-dir my-lock-pid my-lock-token)
+                             (.exit js/process 1)))
+                       initial-state (:state floor-rec)
                        _ (when (:needs-save? hyd) (try (save-light-state! state-file initial-state) (catch :default _ nil)))
                        mdns-host (mdns/generate-mdns-hostname)
                        lan-ip (detect-lan-ipv4)

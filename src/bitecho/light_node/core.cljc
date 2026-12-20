@@ -7,6 +7,7 @@
   (:require [bitecho.backup.core :as backup]
             [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
+            [bitecho.cap.datalog :as cap-dl]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
@@ -11996,73 +11997,129 @@
     (sequential? v) (mapv datalog-val->json v)
     :else v))
 
+(defn apply-mode-b-query-result
+  "Pure W2.3 Mode B client verifier & monotonic floor advancer (`BIP-050 §3.1.2`):
+   Verifies a remote `mode-b-response` against durable `[:mode-b-floors]` and
+   validator-sourced `:chain-state-qc` from `verify-opts` or local `state` ONLY
+   (never falling back to untrusted `(:chain-state-qc mode-b-response)`).
+   Fails closed with counted diagnostics without advancing floors on error."
+  [state query mode-b-response verify-opts]
+  (let [base-opts (cond-> {:mode-b-floors (:mode-b-floors state)
+                           :seen-witness-buckets (:seen-witness-buckets state)
+                           :local-clock-ms (or (:now-ms state) 0)}
+                    (map? (:chain-state-qc state))
+                    (assoc :chain-state-qc (:chain-state-qc state)))
+        eff-opts (merge base-opts
+                        (into {} (filter (comp some? val)) (or verify-opts {})))
+        res (cap-dl/verify-mode-b-response query mode-b-response eff-opts)]
+    (if (:ok? res)
+      (let [next-st (-> state
+                        (assoc :mode-b-floors (:mode-b-floors res))
+                        (cond-> (:seen-witness-buckets res)
+                          (assoc :seen-witness-buckets (:seen-witness-buckets res)))
+                        (update-in [:diagnostics :mode-b-queries-verified] (fnil inc 0)))
+            rows (datalog-val->json (:tuples res))]
+        {:ok? true
+         :state next-st
+         :response (cond-> {"ok" true
+                            "mode" "mode-b"
+                            "results" rows
+                            "count" (count rows)
+                            "mode_b_floors" (datalog-val->json (:mode-b-floors res))}
+                     (:basis mode-b-response) (assoc "basis" (datalog-val->json (:basis mode-b-response))))
+         :effects (or (:effects res) [])
+         :net-envelopes []
+         :stdout-events []})
+      (let [err-k (or (:error res) :mode-b-proof-invalid)]
+        {:ok? false
+         :error err-k
+         :state (update-in state [:diagnostics err-k] (fnil inc 0))
+         :response {"ok" false
+                    "mode" "mode-b"
+                    "error" (name err-k)}
+         :effects (or (:effects res) [])
+         :net-envelopes []
+         :stdout-events []}))))
+
 (defn- exec-datalog-query
-  "BIP-039 Wave B (`query --datalog`): Pure Sans-IO Datalog query execution against the
-   derived `clj-datalog` `:read-index` (`bitecho.index.datalog`). Fails closed on missing
-   or malformed EDN queries with counted `:diagnose` effects (Rule 5)."
+  "BIP-039 Wave B (`query --datalog`) + BIP-050 Wave 2 (`W2.3`): Pure Sans-IO Datalog query execution.
+   Verifies remote Mode B responses via `apply-mode-b-query-result` when `mode_b_response` is present,
+   or queries local `clj-datalog` `:read-index` (`bitecho.index.datalog`). Fails closed with counted `:diagnose`."
   [state cmd-map]
   (let [raw-q (or (get cmd-map "datalog")
                   (get cmd-map "query")
                   (:datalog cmd-map)
-                  (:query cmd-map))]
-    (if (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
-      {:state (update-in state [:diagnostics :missing-datalog-query] (fnil inc 0))
-       :response {"ok" false
-                  "error" "missing-datalog-query"}
-       :effects [{:effect :diagnose
-                  :type :diagnose
-                  :reason :missing-datalog-query}]
-       :net-envelopes []
-       :stdout-events []}
-      (let [parsed (if (string? raw-q)
-                     (try
-                       {:ok? true :q (edn/read-string raw-q)}
-                       (catch #?(:clj Exception :cljs :default) e
-                         {:ok? false :detail #?(:clj (.getMessage e) :cljs (.-message e))}))
-                     {:ok? true :q raw-q})]
-        (if-not (:ok? parsed)
-          {:state (update-in state [:diagnostics :invalid-datalog-query] (fnil inc 0))
-           :response {"ok" false
-                      "error" "invalid-datalog-query"
-                      "detail" (or (:detail parsed) "edn-parse-failed")}
-           :effects [{:effect :diagnose
-                      :type :diagnose
-                      :reason :invalid-datalog-query
-                      :detail (or (:detail parsed) "edn-parse-failed")}]
-           :net-envelopes []
-           :stdout-events []}
-          (let [ri (read-index/ensure-read-index state)
-                st-with-ri (assoc state :read-index ri)
-                qres (try
-                       (dq/q (:db ri) (:q parsed) {:allow-partial? true
-                                                   :allow-full-scan? true})
-                       (catch #?(:clj Exception :cljs :default) e
-                         {:ok? false
-                          :error :datalog-query-failed
-                          :detail #?(:clj (.getMessage e) :cljs (.-message e))}))]
-            (if (:ok? qres)
-              (let [rows (datalog-val->json (:results qres))]
-                {:state st-with-ri
-                 :response {"ok" true
-                            "results" rows
-                            "count" (count rows)
-                            "basis" (datalog-val->json (:basis qres))}
-                 :net-envelopes []
-                 :stdout-events []})
-              (let [err-str (if (keyword? (:error qres))
-                              (name (:error qres))
-                              (str (or (:error qres) "datalog-query-failed")))]
-                {:state (update-in st-with-ri [:diagnostics :datalog-query-failed] (fnil inc 0))
-                 :response (cond-> {"ok" false
-                                    "error" err-str}
-                             (:detail qres) (assoc "detail" (:detail qres))
-                             (:basis qres) (assoc "basis" (datalog-val->json (:basis qres))))
-                 :effects [{:effect :diagnose
-                            :type :diagnose
-                            :reason :datalog-query-failed
-                            :error err-str}]
-                 :net-envelopes []
-                 :stdout-events []}))))))))
+                  (:query cmd-map))
+        mode-b-resp (or (get cmd-map "mode_b_response")
+                        (:mode-b-response cmd-map))]
+    (if (map? mode-b-resp)
+      (let [q-parsed (if (string? raw-q)
+                       (try (edn/read-string raw-q) (catch #?(:clj Exception :cljs :default) _ nil))
+                       (or raw-q {}))
+            v-opts (or (get cmd-map "mode_b_verify_opts")
+                       (:mode-b-verify-opts cmd-map)
+                       {})
+            r (apply-mode-b-query-result state q-parsed mode-b-resp v-opts)]
+        (dissoc r :ok? :error))
+
+      (if (or (nil? raw-q) (and (string? raw-q) (str/blank? raw-q)))
+        {:state (update-in state [:diagnostics :missing-datalog-query] (fnil inc 0))
+         :response {"ok" false
+                    "error" "missing-datalog-query"}
+         :effects [{:effect :diagnose
+                    :type :diagnose
+                    :reason :missing-datalog-query}]
+         :net-envelopes []
+         :stdout-events []}
+        (let [parsed (if (string? raw-q)
+                       (try
+                         {:ok? true :q (edn/read-string raw-q)}
+                         (catch #?(:clj Exception :cljs :default) e
+                           {:ok? false :detail #?(:clj (.getMessage e) :cljs (.-message e))}))
+                       {:ok? true :q raw-q})]
+          (if-not (:ok? parsed)
+            {:state (update-in state [:diagnostics :invalid-datalog-query] (fnil inc 0))
+             :response {"ok" false
+                        "error" "invalid-datalog-query"
+                        "detail" (or (:detail parsed) "edn-parse-failed")}
+             :effects [{:effect :diagnose
+                        :type :diagnose
+                        :reason :invalid-datalog-query
+                        :detail (or (:detail parsed) "edn-parse-failed")}]
+             :net-envelopes []
+             :stdout-events []}
+            (let [ri (read-index/ensure-read-index state)
+                  st-with-ri (assoc state :read-index ri)
+                  qres (try
+                         (dq/q (:db ri) (:q parsed) {:allow-partial? true
+                                                     :allow-full-scan? true})
+                         (catch #?(:clj Exception :cljs :default) e
+                           {:ok? false
+                            :error :datalog-query-failed
+                            :detail #?(:clj (.getMessage e) :cljs (.-message e))}))]
+              (if (:ok? qres)
+                (let [rows (datalog-val->json (:results qres))]
+                  {:state st-with-ri
+                   :response {"ok" true
+                              "results" rows
+                              "count" (count rows)
+                              "basis" (datalog-val->json (:basis qres))}
+                   :net-envelopes []
+                   :stdout-events []})
+                (let [err-str (if (keyword? (:error qres))
+                                (name (:error qres))
+                                (str (or (:error qres) "datalog-query-failed")))]
+                  {:state (update-in st-with-ri [:diagnostics :datalog-query-failed] (fnil inc 0))
+                   :response (cond-> {"ok" false
+                                      "error" err-str}
+                               (:detail qres) (assoc "detail" (:detail qres))
+                               (:basis qres) (assoc "basis" (datalog-val->json (:basis qres))))
+                   :effects [{:effect :diagnose
+                              :type :diagnose
+                              :reason :datalog-query-failed
+                              :error err-str}]
+                   :net-envelopes []
+                   :stdout-events []})))))))))
 
 (def ^:private signing-command-verbs
   "Set of protocol command verbs that require signing private key bytes.

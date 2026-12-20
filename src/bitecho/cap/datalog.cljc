@@ -9,13 +9,14 @@
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [bitecho.state.root :as sroot]
             [clojure.string :as str]))
 
 (def default-datalog-limits
-  "Canonical resource & anti-DoS bounds (`BIP-050 §3.1`).
+  "Canonical resource & anti-DoS bounds (`BIP-050 §3.1`, `W2.2`).
    NOTE (`Prism L3`): `:witness-max-verify-us` and `:witness-anchor-interval-epochs`
    are reserved Wave 1b witness-cadence bounds intentionally unused in Wave 1a."
   {:max-public-scan-tuples 256
@@ -31,6 +32,11 @@
    :max-eval-ms 5000
    :max-reap-ms 5000
    :max-concurrent-sessions 16
+   :reserved-authenticated-sessions 12
+   :max-sessions-per-principal 2
+   :max-sessions-per-anon 1
+   :eval-timeout-cooldown-ms 15000
+   :max-tracked-cooldowns 1024
    :max-rebootstrap-per-peer-window 4
    :rebootstrap-window-ms 60000
    :max-advisory-clock-skew-ms 600000
@@ -85,7 +91,8 @@
                           violated
                           [:scan-chunk-tuples :max-eval-ms :max-reap-ms
                            :max-rebootstrap-per-peer-window :rebootstrap-window-ms
-                           :max-advisory-clock-skew-ms])]
+                           :max-advisory-clock-skew-ms
+                           :max-sessions-per-principal :max-sessions-per-anon])]
       (cond
         (seq other-violated)
         {:ok? false :error :datalog-limit-ceiling-exceeded :violations other-violated}
@@ -96,6 +103,22 @@
          :violations [{:key :max-rebootstrap-per-peer-window
                        :value (:max-rebootstrap-per-peer-window eff)
                        :ceiling 4
+                       :reason :exceeds-ceiling}]}
+
+        (> (long (:max-sessions-per-principal eff)) 2)
+        {:ok? false
+         :error :datalog-limit-ceiling-exceeded
+         :violations [{:key :max-sessions-per-principal
+                       :value (:max-sessions-per-principal eff)
+                       :ceiling 2
+                       :reason :exceeds-ceiling}]}
+
+        (> (long (:max-sessions-per-anon eff)) 1)
+        {:ok? false
+         :error :datalog-limit-ceiling-exceeded
+         :violations [{:key :max-sessions-per-anon
+                       :value (:max-sessions-per-anon eff)
+                       :ceiling 1
                        :reason :exceeds-ceiling}]}
 
         :else
@@ -631,41 +654,49 @@
 ;; =============================================================================
 
 (defn init-scan-cursor
-  "Pins an immutable snapshot of `datoms` at step `0` (`BIP-050 §3.1.3`).
+  "Pins an immutable snapshot of `datoms` at step `0` (`BIP-050 §3.1.3`, `Axiom 2678 L1`).
    Enforces `validate-datalog-limits` internally (`Axiom L1`) and rejects snapshots
-   exceeding `:max-datoms` fail-closed with `:datalog-index-cap-exceeded`."
-  [datoms query limits]
-  (let [lim-check (validate-datalog-limits (or limits {}))]
-    (if-not (:ok? lim-check)
-      {:ok? false
-       :error (or (:error lim-check) :datalog-limit-ceiling-exceeded)
-       :violations (:violations lim-check)}
-      (let [eff-limits (:limits lim-check)
-            snap (vec datoms)
-            n (count snap)
-            max-d (long (:max-datoms eff-limits))]
-        (if (> n max-d)
-          {:ok? false
-           :error :datalog-index-cap-exceeded
-           :datom-count n
-           :max-datoms max-d}
-          (let [budget (if (integer? (:fuel-budget query))
-                         (max 0 (long (:fuel-budget query)))
-                         (long (:max-public-scan-tuples eff-limits)))]
-            {:ok? true
-             :snapshot snap
-             :offset 0
-             :total n
-             :chunk-size (max 1 (long (:scan-chunk-tuples eff-limits)))
-             :query (or query {})
-             :fuel-budget budget
-             :fuel-used 0
-             :matched []}))))))
+   exceeding `:max-datoms` fail-closed with `:datalog-index-cap-exceeded`.
+   4-arity enforces public `<= :max-public-scan-tuples` (`256`) ceiling whenever `:paid?` is false."
+  ([datoms query limits]
+   (init-scan-cursor datoms query limits nil))
+  ([datoms query limits opts]
+   (let [lim-check (validate-datalog-limits (or limits {}))]
+     (if-not (:ok? lim-check)
+       {:ok? false
+        :error (or (:error lim-check) :datalog-limit-ceiling-exceeded)
+        :violations (:violations lim-check)}
+       (let [eff-limits (:limits lim-check)
+             snap (vec datoms)
+             n (count snap)
+             max-d (long (:max-datoms eff-limits))]
+         (if (> n max-d)
+           {:ok? false
+            :error :datalog-index-cap-exceeded
+            :datom-count n
+            :max-datoms max-d}
+           (let [pub-cap (long (:max-public-scan-tuples eff-limits))
+                 raw-req (when (integer? (:fuel-budget query)) (max 0 (long (:fuel-budget query))))
+                 paid-opt? (when (map? opts) (:paid? opts))
+                 paid-max (long (or (when (map? opts) (:max-paid-fuel-budget opts)) max-d))
+                 budget (cond
+                          (true? paid-opt?) (min paid-max (long (or raw-req paid-max)))
+                          (and (map? opts) (false? paid-opt?)) (min pub-cap (long (or raw-req pub-cap)))
+                          :else (long (or raw-req pub-cap)))]
+             {:ok? true
+              :snapshot snap
+              :offset 0
+              :total n
+              :chunk-size (max 1 (long (:scan-chunk-tuples eff-limits)))
+              :query (or query {})
+              :fuel-budget budget
+              :fuel-used 0
+              :matched []})))))))
 
 (defn scan-step
   "Pure cooperative scan stepper: evaluates up to `:chunk-size` tuples from the
    immutable `:snapshot`, returning `[:more next-cursor]` or `[:done result]`.
-   Preserves partial-chunk matches up to remaining budget before emitting `:datalog-fuel-exceeded` (`Axiom L3`)."
+   Preserves partial-chunk matches up to remaining budget before emitting `:datalog-fuel-exceeded` (`Axiom L3`, `W2.2`)."
   [cursor]
   (if-not (:ok? cursor)
     [:done cursor]
@@ -683,11 +714,13 @@
                                     (if (every? #(match-predicate? d %) preds)
                                       (recur (inc i) (conj! acc d))
                                       (recur (inc i) acc)))
-                                  (persistent! acc)))]
+                                  (persistent! acc)))
+              inspected (+ offset (- partial-end offset))]
           [:done {:ok? false
                   :error :datalog-fuel-exceeded
                   :fuel-used (+ fuel-used (- partial-end offset))
                   :fuel-budget fuel-budget
+                  :scanned inspected
                   :partial-tuples partial-matches}])
         (let [new-matches (loop [i offset acc (transient matched)]
                             (if (< i end)
@@ -705,6 +738,39 @@
                     :tuples new-matches
                     :fuel-used next-fuel
                     :scanned total}]))))))
+
+(defn datalog-scan-ech-cost
+  "Pure fuel metering calculator (`W2.2`, `Axiom 2678 L1`): scans `<= 256` tuples are free;
+   measured scans exceeding `256` debit deterministic ECH proportional to actual tuples inspected."
+  ([fuel-used] (datalog-scan-ech-cost fuel-used nil))
+  ([fuel-used {:keys [free-public-tuples ech-base-paid ech-per-tuple]
+               :or {free-public-tuples 256 ech-base-paid 1 ech-per-tuple 1}}]
+   (let [used (max 0 (long (or fuel-used 0)))
+         free (max 0 (long free-public-tuples))]
+     (if (<= used free)
+       0
+       (max 1 (long (+ (long ech-base-paid)
+                       (* (long ech-per-tuple) (- used free)))))))))
+
+(defn derive-principal-key
+  "Derives non-PII per-principal admission fairness key (`Axiom 2678 L2`):
+   - Authenticated requests with verified sender key strictly by `\"auth:<norm-pubkey>\"`.
+   - Unauthenticated callers key strictly by HMAC/SHA-256 truncated hash `\"anon:<16-hex>\"`
+     of trusted OS socket address ONLY — never HTTP forwarded headers (`X-Forwarded-For` ignored)."
+  [{:keys [verified-sender trusted-socket-addr hmac-salt]}]
+  (let [norm-auth (when (schema/non-blank-string? verified-sender)
+                    (norm-pubkey verified-sender))]
+    (if (schema/non-blank-string? norm-auth)
+      {:principal-kind :authenticated
+       :principal-key (str "auth:" norm-auth)}
+      (let [raw-addr (if (schema/non-blank-string? trusted-socket-addr)
+                       (str/trim (str trusted-socket-addr))
+                       "unknown")
+            hx (str/lower-case
+                (crypto/sha256-hex
+                 (fressian/encode-canonical [(or hmac-salt "bitecho-datalog-v1") raw-addr])))]
+        {:principal-kind :anon
+         :principal-key (str "anon:" (subs hx 0 (min 16 (count hx))))}))))
 
 ;; =============================================================================
 ;; 4. Single-Reducer Ephemeral Session Lifecycle (`(transition conn event)`)
@@ -727,6 +793,9 @@
       :limits (:limits lim-check)
       :datalog {:in-flight {}
                 :active-slots 0
+                :anon-active-slots 0
+                :principal-counts {}
+                :cooldowns {}
                 :used-proof-bytes 0
                 :used-unsealed-bytes 0}
       :diagnostics {:dropped 0
@@ -748,26 +817,46 @@
                     :dropped dropped'}
                    detail)]]))
 
+(defn- prune-cooldowns
+  [cooldowns now-ms max-entries]
+  (let [active (into {} (filter (fn [[_ until-ms]] (> (long until-ms) (long now-ms)))) (or cooldowns {}))
+        cap (max 1 (long (or max-entries 1024)))]
+    (if (<= (count active) cap)
+      active
+      (into {} (take cap (reverse (sort-by val active)))))))
+
 (defn- release-session
   [conn sid]
   (if-let [s (get-in conn [:datalog :in-flight sid])]
-    (-> conn
-        (update-in [:datalog :in-flight] dissoc sid)
-        (update-in [:datalog :active-slots] #(max 0 (dec (long %))))
-        (update-in [:datalog :used-proof-bytes] #(max 0 (- (long %) (long (:proof-bytes s 0)))))
-        (update-in [:datalog :used-unsealed-bytes] #(max 0 (- (long %) (long (:unsealed-bytes s 0))))))
+    (let [pkey (:principal-key s)
+          pkind (:principal-kind s)
+          prev-cnt (when pkey (long (get-in conn [:datalog :principal-counts pkey] 0)))
+          conn1 (-> conn
+                    (update-in [:datalog :in-flight] dissoc sid)
+                    (update-in [:datalog :active-slots] #(max 0 (dec (long %))))
+                    (update-in [:datalog :used-proof-bytes] #(max 0 (- (long %) (long (:proof-bytes s 0)))))
+                    (update-in [:datalog :used-unsealed-bytes] #(max 0 (- (long %) (long (:unsealed-bytes s 0)))))
+                    (cond-> (= :anon pkind)
+                      (update-in [:datalog :anon-active-slots] #(max 0 (dec (long (or % 0)))))))]
+      (if pkey
+        (if (<= (long prev-cnt) 1)
+          (update-in conn1 [:datalog :principal-counts] dissoc pkey)
+          (assoc-in conn1 [:datalog :principal-counts pkey] (dec prev-cnt)))
+        conn1))
     conn))
 
 (defn transition
   "Pure single-authority generation-tagged lifecycle reducer (`(transition conn event) -> [conn' effects]`).
-   - `:start-session`: enforces `:max-concurrent-sessions`, `:global-max-proof-bytes`, `:global-max-unsealed-bytes`.
+   - `:start-session`: enforces `:max-concurrent-sessions`, `:reserved-authenticated-sessions`,
+     `:max-sessions-per-principal` (`2` auth / `1` anon), cooldowns, and byte limits (`W2.2`).
    - `:bump-generation`: increments `:generation`, transitions all `:running` sessions to `:reaping`,
      emits `:fx/cancel-datalog-session`, and keeps RAM/slot reservations pinned until `:datalog-worker-halted`.
-   - `:logical-tick`: rejects mismatched `:generation != cur-gen` (both past & future, `Axiom L3`) via
+   - `:logical-tick`: rejects mismatched `:generation != cur-gen` (`Axiom L3`) via
      `:stale-logical-tick-ignored`, and emits `:datalog-reaper-wedged` once per wedged session while keeping reservations pinned.
-   - `:datalog-worker-halted`: releases RAM & slot reservations for `sid`.
-   - `:datalog-worker-callback` / `:datalog-settle` / `:eval-timeout`: enforces exact session generation check."
-  [conn {:keys [type session-id generation proof-bytes unsealed-bytes now-ms] :as event}]
+   - `:datalog-worker-halted` / `:datalog-settle` / `:eval-timeout`: releases slot & evicts ephemeral anon key."
+  [conn {:keys [type session-id generation proof-bytes unsealed-bytes now-ms
+                principal-key principal-kind verified-sender trusted-socket-addr hmac-salt]
+         :as event}]
   (let [cur-gen (long (:generation conn))
         limits (:limits conn)
         eff-now (long (or now-ms (:now-ms conn) 0))]
@@ -776,14 +865,50 @@
       (let [p-bytes (max 0 (long (or proof-bytes 0)))
             u-bytes (max 0 (long (or unsealed-bytes 0)))
             slots (long (get-in conn [:datalog :active-slots] 0))
+            anon-slots (long (get-in conn [:datalog :anon-active-slots] 0))
             used-p (long (get-in conn [:datalog :used-proof-bytes] 0))
-            used-u (long (get-in conn [:datalog :used-unsealed-bytes] 0))]
+            used-u (long (get-in conn [:datalog :used-unsealed-bytes] 0))
+            has-fairness? (or (some? principal-key)
+                              (some? principal-kind)
+                              (some? verified-sender)
+                              (some? trusted-socket-addr))
+            derived (when has-fairness?
+                      (if (and principal-key principal-kind)
+                        {:principal-key (str principal-key) :principal-kind principal-kind}
+                        (derive-principal-key {:verified-sender verified-sender
+                                               :trusted-socket-addr trusted-socket-addr
+                                               :hmac-salt hmac-salt})))
+            pkey (:principal-key derived)
+            pkind (:principal-kind derived)
+            pruned-cds (prune-cooldowns (get-in conn [:datalog :cooldowns]) eff-now (:max-tracked-cooldowns limits))
+            cd-until (when pkey (get pruned-cds pkey))
+            cooldown-active? (and (some? cd-until) (< eff-now (long cd-until)))
+            max-conc (long (:max-concurrent-sessions limits))
+            reserved-auth (long (min max-conc (long (or (:reserved-authenticated-sessions limits) 12))))
+            anon-budget (max 0 (- max-conc reserved-auth))
+            p-cnt (if pkey (long (get-in conn [:datalog :principal-counts pkey] 0)) 0)
+            p-limit (if (= :anon pkind)
+                      (long (or (:max-sessions-per-anon limits) 1))
+                      (long (or (:max-sessions-per-principal limits) 2)))]
         (cond
           (or (not (schema/non-blank-string? session-id))
               (contains? (get-in conn [:datalog :in-flight]) session-id))
           (conn-diag conn :invalid-datalog-session-id {:session-id session-id})
 
-          (or (>= slots (long (:max-concurrent-sessions limits)))
+          cooldown-active?
+          (conn-diag (assoc-in conn [:datalog :cooldowns] pruned-cds)
+                     :datalog-principal-cooldown
+                     {:session-id session-id :principal-key pkey :cooldown-until-ms cd-until})
+
+          (and (= :anon pkind) (>= anon-slots anon-budget))
+          (conn-diag conn :datalog-anon-budget-exhausted
+                     {:session-id session-id :anon-active-slots anon-slots :anon-budget anon-budget})
+
+          (and has-fairness? (>= p-cnt p-limit))
+          (conn-diag conn :datalog-principal-session-limit
+                     {:session-id session-id :principal-key pkey :principal-kind pkind :principal-active p-cnt :limit p-limit})
+
+          (or (>= slots max-conc)
               (> p-bytes (long (:max-proof-bytes limits)))
               (> (+ used-p p-bytes) (long (:global-max-proof-bytes limits)))
               (> u-bytes (long (:max-unsealed-bytes limits)))
@@ -794,18 +919,25 @@
           :else
           [(-> conn
                (assoc :now-ms eff-now)
+               (assoc-in [:datalog :cooldowns] pruned-cds)
                (update :next-id (fnil inc 1))
                (assoc-in [:datalog :in-flight session-id]
-                         {:session-id session-id
-                          :status :running
-                          :generation cur-gen
-                          :cancelled? false
-                          :started-ms eff-now
-                          :proof-bytes p-bytes
-                          :unsealed-bytes u-bytes})
+                         (cond-> {:session-id session-id
+                                  :status :running
+                                  :generation cur-gen
+                                  :cancelled? false
+                                  :started-ms eff-now
+                                  :proof-bytes p-bytes
+                                  :unsealed-bytes u-bytes}
+                           pkey (assoc :principal-key pkey)
+                           pkind (assoc :principal-kind pkind)))
                (update-in [:datalog :active-slots] (fnil inc 0))
                (update-in [:datalog :used-proof-bytes] (fnil + 0) p-bytes)
-               (update-in [:datalog :used-unsealed-bytes] (fnil + 0) u-bytes))
+               (update-in [:datalog :used-unsealed-bytes] (fnil + 0) u-bytes)
+               (cond-> (= :anon pkind)
+                 (update-in [:datalog :anon-active-slots] (fnil inc 0)))
+               (cond-> pkey
+                 (update-in [:datalog :principal-counts pkey] (fnil inc 0))))
            []]))
 
       :bump-generation
@@ -880,8 +1012,192 @@
                 (not (integer? generation))
                 (not= (long generation) (:generation s)))
           (conn-diag conn :stale-datalog-worker-callback-ignored {:session-id session-id :event-generation generation})
-          (conn-diag (release-session conn session-id)
-                     :rpc-eval-timeout
-                     {:session-id session-id :charged-ech 0})))
+          (let [pkey (:principal-key s)
+                cd-ms (long (or (:eval-timeout-cooldown-ms event) (:eval-timeout-cooldown-ms limits 15000)))
+                charged (long (or (:charged-ech event) 0))
+                actual-fuel (:actual-fuel-used event)
+                c-rel (release-session conn session-id)
+                c-cd (if (and pkey (pos? cd-ms))
+                       (let [pruned (prune-cooldowns (get-in c-rel [:datalog :cooldowns]) eff-now (:max-tracked-cooldowns limits))]
+                         (assoc-in c-rel [:datalog :cooldowns] (assoc pruned pkey (+ eff-now cd-ms))))
+                       c-rel)]
+            (conn-diag c-cd
+                       :rpc-eval-timeout
+                       (cond-> {:session-id session-id :charged-ech charged}
+                         (some? actual-fuel) (assoc :actual-fuel-used (long actual-fuel)))))))
 
       (conn-diag conn :unknown-datalog-event {:event-type type}))))
+
+;; =============================================================================
+;; 5. Shared Pure Mode B Server Admission, Scan, Metering, & Proof Bundler (`W2.2`)
+;; =============================================================================
+
+(defn run-mode-b-server-query
+  "Pure shared server executor for live `:datalog-query` RPC endpoints (`W2.2`, `BIP-050`):
+   1. Blocks validators cleanly (`:validator-forbidden-capability`, status `403`).
+   2. Enforces `defense/evaluate-request` on verified pubkey or trusted socket addr (ignoring forwarded headers).
+   3. Admits bounded session via `(transition conn :start-session)` (`2` auth / `1` anon hashed key, `>= 12/16` auth slots).
+   4. Executes measured `init-scan-cursor` + `scan-step` (`abort-at-256` unpaid, metered fuel on paid `> 256`).
+   5. Settles slot & evicts ephemeral anon key, packaging `{:tuples :basis :proofs :chain-state-qc :fuel-used :scanned}`."
+  [conn-st defense-st {:keys [node-role verified-sender trusted-socket-addr query datoms
+                              proofs-by-cid basis chain-state-qc paid? voucher-balance
+                              now-ms hmac-salt limits on-eval-timeout? ech-cost-opts]}]
+  (let [eff-conn (if (and (map? conn-st) (map? (:datalog conn-st)) (map? (:limits conn-st)))
+                   conn-st
+                   (init-datalog-conn {:limits (or limits default-datalog-limits)}))
+        eff-def (if (map? defense-st) defense-st (defense/init-defense-state))
+        cur-now (long (or now-ms (:now-ms eff-conn) 0))
+        role-chk (validate-capability-mount (or node-role :relay) :protocol/datalog)]
+    (if-not (:ok? role-chk)
+      {:ok? false
+       :status 403
+       :error :validator-forbidden-capability
+       :conn-state eff-conn
+       :defense-state eff-def
+       :effects (:effects role-chk)
+       :charged-ech 0}
+      (let [{:keys [principal-kind principal-key]}
+            (derive-principal-key {:verified-sender verified-sender
+                                   :trusted-socket-addr trusted-socket-addr
+                                   :hmac-salt hmac-salt})
+            [def1 def-dec def-effs]
+            (defense/evaluate-request
+             eff-def
+             {:source-id (if (= :authenticated principal-kind)
+                           verified-sender
+                           (if (schema/non-blank-string? trusted-socket-addr)
+                             (str/trim (str trusted-socket-addr))
+                             "unknown"))
+              :traffic-class (if (= :authenticated principal-kind)
+                               :authenticated-peer
+                               :unauthenticated-ingress)
+              :authenticated? (= :authenticated principal-kind)
+              :route "/rpc/datalog-query"
+              :now-ms cur-now})]
+        (cond
+          (contains? #{:ban :drop :throttle} (:action def-dec))
+          {:ok? false
+           :status 429
+           :error :rate-limited
+           :conn-state eff-conn
+           :defense-state def1
+           :effects def-effs
+           :charged-ech 0}
+
+          (nil? query)
+          {:ok? false
+           :status 400
+           :error :missing-datalog-query
+           :conn-state eff-conn
+           :defense-state def1
+           :effects def-effs
+           :charged-ech 0}
+
+          :else
+          (let [sid (str "dl-" (long (:next-id eff-conn 1)) "-" cur-now)
+                eff-gen (long (:generation eff-conn 1))
+                [c-start fx-start] (transition eff-conn
+                                               {:type :start-session
+                                                :session-id sid
+                                                :principal-key principal-key
+                                                :principal-kind principal-kind
+                                                :proof-bytes 0
+                                                :unsealed-bytes 0
+                                                :now-ms cur-now})]
+            (if-let [rej (first (filter #(= :fx/diagnose (:fx/type %)) fx-start))]
+              {:ok? false
+               :status 429
+               :error (:code rej)
+               :conn-state c-start
+               :defense-state def1
+               :effects (into def-effs fx-start)
+               :charged-ech 0}
+              (let [cur0 (init-scan-cursor (or datoms [])
+                                           (if (map? query) query {})
+                                           (:limits c-start)
+                                           {:paid? (boolean paid?)})]
+                (if-not (:ok? cur0)
+                  (let [[c-set fx-set] (transition c-start {:type :datalog-settle :session-id sid :generation eff-gen :now-ms cur-now})]
+                    {:ok? false
+                     :status 400
+                     :error (:error cur0)
+                     :conn-state c-set
+                     :defense-state def1
+                     :effects (into def-effs fx-set)
+                     :charged-ech 0})
+                  (let [scan-out (loop [c cur0]
+                                   (let [[tag payload] (scan-step c)]
+                                     (if (= :more tag) (recur payload) payload)))
+                        fuel-used (long (or (:fuel-used scan-out) 0))
+                        scanned (long (or (:scanned scan-out) fuel-used))
+                        cost (if (true? paid?)
+                               (datalog-scan-ech-cost fuel-used ech-cost-opts)
+                               0)]
+                    (cond
+                      (true? on-eval-timeout?)
+                      (let [[c-to fx-to] (transition c-start {:type :eval-timeout
+                                                              :session-id sid
+                                                              :generation eff-gen
+                                                              :now-ms cur-now
+                                                              :actual-fuel-used fuel-used
+                                                              :charged-ech cost})]
+                        {:ok? false
+                         :status 504
+                         :error :rpc-eval-timeout
+                         :fuel-used fuel-used
+                         :scanned scanned
+                         :charged-ech cost
+                         :conn-state c-to
+                         :defense-state def1
+                         :effects (into def-effs fx-to)})
+
+                      (not (:ok? scan-out))
+                      (let [[c-set fx-set] (transition c-start {:type :datalog-settle :session-id sid :generation eff-gen :now-ms cur-now})]
+                        {:ok? false
+                         :status 402
+                         :error (or (:error scan-out) :datalog-fuel-exceeded)
+                         :fuel-used fuel-used
+                         :scanned scanned
+                         :charged-ech 0
+                         :conn-state c-set
+                         :defense-state def1
+                         :effects (into def-effs fx-set)})
+
+                      (and (true? paid?)
+                           (pos? cost)
+                           (some? voucher-balance)
+                           (< (long voucher-balance) cost))
+                      (let [[c-set fx-set] (transition c-start {:type :datalog-settle :session-id sid :generation eff-gen :now-ms cur-now})]
+                        {:ok? false
+                         :status 402
+                         :error :storage-voucher-insufficient
+                         :fuel-used fuel-used
+                         :scanned scanned
+                         :charged-ech 0
+                         :conn-state c-set
+                         :defense-state def1
+                         :effects (into def-effs fx-set)})
+
+                      :else
+                      (let [[c-set fx-set] (transition c-start {:type :datalog-settle :session-id sid :generation eff-gen :now-ms cur-now})
+                            matched (vec (or (:tuples scan-out) []))
+                            used-cids (set (keep :source-cid matched))
+                            sel-proofs (reduce-kv
+                                        (fn [acc cid p]
+                                          (if (contains? used-cids cid) (assoc acc cid p) acc))
+                                        {}
+                                        (or proofs-by-cid {}))]
+                        {:ok? true
+                         :status 200
+                         :fuel-used fuel-used
+                         :scanned scanned
+                         :charged-ech cost
+                         :data (cond-> {:tuples matched
+                                        :fuel-used fuel-used
+                                        :scanned scanned}
+                                 basis (assoc :basis basis)
+                                 (seq sel-proofs) (assoc :proofs sel-proofs)
+                                 (map? chain-state-qc) (assoc :chain-state-qc chain-state-qc))
+                         :conn-state c-set
+                         :defense-state def1
+                         :effects (into def-effs fx-set)}))))))))))))

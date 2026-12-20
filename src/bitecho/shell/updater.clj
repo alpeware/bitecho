@@ -145,12 +145,25 @@
    `:trusted-root-manifest-unavailable` / `:untrusted-witness-committee` and safe `.lkg` retention."
   ([] (verify-boot-trusted-root! {}))
   ([opts]
-   (let [{:keys [source manifest has-lkg?]} (resolve-boot-trusted-root-manifest opts)]
-     (state-root/verify-boot-trusted-root
-      manifest
-      (cond-> {:source source :has-lkg? has-lkg?}
-        (:expected-trust-root-digest opts) (assoc :expected-digest (:expected-trust-root-digest opts))
-        (:commercial-operators opts) (assoc :commercial-operators (:commercial-operators opts)))))))
+   (let [{:keys [source manifest has-lkg?]} (resolve-boot-trusted-root-manifest opts)
+         exp-dig (or (:expected-trust-root-digest opts)
+                     (:expected-digest opts)
+                     (let [ev (System/getenv "BITECHO_TRUSTED_ROOT_EXPECTED_DIGEST")]
+                       (when (and (string? ev) (not (str/blank? ev))) ev)))
+         allow-ovr? (boolean (or (:allow-unpinned-override? opts)
+                                 (= "1" (System/getenv "BITECHO_ALLOW_UNPINNED_TRUSTED_ROOT_OVERRIDE"))))
+         res (state-root/verify-boot-trusted-root
+              manifest
+              (cond-> {:source source
+                       :has-lkg? has-lkg?
+                       :allow-unpinned-override? allow-ovr?}
+                exp-dig (assoc :expected-digest exp-dig)
+                (:commercial-operators opts) (assoc :commercial-operators (:commercial-operators opts))))]
+     (when (:unpinned-override? res)
+       (binding [*out* *err*]
+         (println (str "{\"event\":\"boot-diagnose\",\"reason\":\"trusted-root-unpinned-override-active\",\"source\":\""
+                       (name source) "\",\"digest\":\"" (:digest res) "\"}"))))
+     res)))
 
 (defn read-jar-trusted-root-manifest
   "Reads `trusted-root-anchors.edn` from a staged JVM uberjar BEFORE swapping active JAR on disk."

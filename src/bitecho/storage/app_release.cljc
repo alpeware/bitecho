@@ -440,6 +440,14 @@
                    :sri-by-key sri-by-key
                    :effects []})))))))))
 
+(def app-release-trust-binding-sunset-policy
+  "Documented sunset policy for legacy unbound `web/app/release` descriptors (`Axiom seq 2681 L1`).
+   Default toleration allows pre-metadata `app_release` pointers unless `:require-trusted-root-binding?`
+   is set; flips to required once `web/app/release` ships with `trusted_root_digest` and `release_generation`."
+  {:default-require-bound? false
+   :sunset-condition "Flip :require-trusted-root-binding? default to true once web/app/release carries trusted_root_digest and release_generation."
+   :diagnostic-when-tolerated :app-release-legacy-unbound-tolerated})
+
 (defn validate-release-bundle
   "Purely validates a complete BIP-017b release descriptor, detached 2-of-3 quorum
    signature envelope, headers-config blob, asset blobs, SHA-384 SRIs, storage
@@ -518,6 +526,8 @@
                                                          :trusted-root-manifest "trusted_root_manifest" "trusted-root-manifest"
                                                          :trusted-root-anchors "trusted_root_anchors" "trusted-root-anchors")
                                 exp-rel-cid (:expected-release-cid opts)
+                                require-bound? (boolean (or (:require-trusted-root-binding? opts)
+                                                            (:require-bound? opts)))
                                 trust-bound? (or (some? decl-digest)
                                                  (some? decl-gen)
                                                  (some? decl-manifest)
@@ -527,7 +537,7 @@
                                 browser-js-bytes (some-> (get norm-assets "bitecho-browser.js")
                                                          :cid
                                                          blobs-by-cid)
-                                tr-res (when trust-bound?
+                                tr-res (when (or trust-bound? require-bound?)
                                          (state-root/verify-app-release-bound-trust-root
                                           (:active-trust-root-manifest opts)
                                           release
@@ -536,31 +546,39 @@
                                               browser-js-bytes)
                                           (cond-> {:mode :pupd1
                                                    :computed-release-cid (:release-cid sig-res)
+                                                   :require-bound? require-bound?
                                                    :commercial-operators (:commercial-operators opts)
                                                    :elapsed-days-since-pin (:elapsed-days-since-pin opts)
                                                    :elapsed-epochs-since-pin (:elapsed-epochs-since-pin opts)}
                                             exp-rel-cid (assoc :expected-release-cid exp-rel-cid))))]
-                            (if (and trust-bound? (not (:ok? tr-res)))
+                            (if (and (or trust-bound? require-bound?) (not (:ok? tr-res)))
                               {:ok? false
                                :error (:error tr-res)
                                :reason (name (or (get-in tr-res [:effects 0 :cause]) (:error tr-res)))
                                :effects (:effects tr-res)}
-                              (cond-> {:ok? true
-                                       :release-cid (:release-cid sig-res)
-                                       :seq (long rel-seq)
-                                       :genesis-anchor-cid rel-genesis
-                                       :headers-config-cid hdr-cid
-                                       :headers (:headers hdr-res)
-                                       :assets (:assets asset-res)
-                                       :bytes-at-rest active-bytes
-                                       :signers (:signers sig-res)
-                                       :lkg-release-cid lkg-cid
-                                       :release release
-                                       :effects []}
-                                (:trusted-root-digest tr-res)
-                                (assoc :trusted-root-digest (:trusted-root-digest tr-res))
-                                (:release-generation tr-res)
-                                (assoc :release-generation (:release-generation tr-res))))))))))))))))))
+                              (let [legacy-fx (when-not trust-bound?
+                                                [{:effect :fx/diagnose
+                                                  :code :app-release-legacy-unbound-tolerated
+                                                  :severity :info
+                                                  :release-cid (:release-cid sig-res)
+                                                  :sunset-policy app-release-trust-binding-sunset-policy}])]
+                                (cond-> {:ok? true
+                                         :release-cid (:release-cid sig-res)
+                                         :seq (long rel-seq)
+                                         :genesis-anchor-cid rel-genesis
+                                         :headers-config-cid hdr-cid
+                                         :headers (:headers hdr-res)
+                                         :assets (:assets asset-res)
+                                         :bytes-at-rest active-bytes
+                                         :signers (:signers sig-res)
+                                         :lkg-release-cid lkg-cid
+                                         :trust-bound? (boolean trust-bound?)
+                                         :release release
+                                         :effects (or legacy-fx [])}
+                                  (:trusted-root-digest tr-res)
+                                  (assoc :trusted-root-digest (:trusted-root-digest tr-res))
+                                  (:release-generation tr-res)
+                                  (assoc :release-generation (:release-generation tr-res)))))))))))))))))))
 
 ;; =============================================================================
 ;; 6. Single-Authority Generation-Tagged Release Reducer (Rules 4 & 5)

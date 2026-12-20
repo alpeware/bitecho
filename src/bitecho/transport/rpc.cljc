@@ -1543,6 +1543,8 @@
             auth-ctx {:sender verified-sender
                       :principal-id (or (get-in ctx [:auth-ctx :principal-id])
                                         (:verified-principal-id ctx))
+                      :trusted-socket-addr (or (get-in ctx [:auth-ctx :trusted-socket-addr])
+                                               (:trusted-socket-addr ctx))
                       :transport transport
                       :req-id (:req-id req)
                       :voucher (:voucher req)
@@ -1621,8 +1623,9 @@
              async-mode? (boolean (or async? (:async? inner)))
              status (cond
                       (:ok? rpc-res) 200
-                      (contains? #{:voucher-required :storage-voucher-insufficient} (:error rpc-res)) 402
-                      (= :rpc-unverified-sender (:error rpc-res)) 403
+                      (contains? #{:voucher-required :storage-voucher-insufficient :datalog-fuel-exceeded} (:error rpc-res)) 402
+                      (contains? #{:rpc-unverified-sender :validator-forbidden-capability :unauthorized-pointer-sender} (:error rpc-res)) 403
+                      (contains? #{:rate-limited :datalog-session-cap-exceeded :datalog-principal-session-limit :datalog-anon-budget-exhausted :datalog-principal-cooldown} (:error rpc-res)) 429
                       (= :not-found (:error rpc-res)) 404
                       :else 400)]
          {:handled? true

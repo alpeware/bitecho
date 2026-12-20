@@ -753,13 +753,17 @@
          subnet-id (:subnet-id init-light)
          tr-boot (let [app-rel (or (:appRelease opts-map) (:app-release opts-map))
                        tr-m (or (:trustedRootManifest opts-map) (:trusted-root-manifest opts-map))
+                       tr-dig (or (:trustedRootDigest opts-map) (:trusted-root-digest opts-map) (:expected-trust-root-digest opts-map))
+                       allow-ovr? (boolean (or (:allowUnpinnedTrustedRootOverride opts-map) (:allow-unpinned-override? opts-map)))
                        ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
                    (if app-rel
                      (state-root/verify-app-release-bound-trust-root
                       nil app-rel (or tr-m (:manifest ext)) {:mode :boot :require-bound? true})
                      (state-root/verify-boot-trusted-root
                       (or tr-m (:manifest ext))
-                      {:source (if tr-m :config :bundled)})))
+                      (cond-> {:source (if tr-m :config :bundled)
+                               :allow-unpinned-override? allow-ovr?}
+                        tr-dig (assoc :expected-digest tr-dig)))))
          _ (when-not (:ok? tr-boot)
              (let [err-k (or (:error tr-boot) :trusted-root-manifest-unavailable)]
                (swap! browser-runtime-atom
@@ -2241,13 +2245,17 @@
                              0))
          tr-boot (let [app-rel (or (:appRelease opts-map) (:app-release opts-map))
                        tr-m (or (:trustedRootManifest opts-map) (:trusted-root-manifest opts-map))
+                       tr-dig (or (:trustedRootDigest opts-map) (:trusted-root-digest opts-map) (:expected-trust-root-digest opts-map))
+                       allow-ovr? (boolean (or (:allowUnpinnedTrustedRootOverride opts-map) (:allow-unpinned-override? opts-map)))
                        ext (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)]
                    (if app-rel
                      (state-root/verify-app-release-bound-trust-root
                       nil app-rel (or tr-m (:manifest ext)) {:mode :boot :require-bound? true})
                      (state-root/verify-boot-trusted-root
                       (or tr-m (:manifest ext))
-                      {:source (if tr-m :config :bundled)})))
+                      (cond-> {:source (if tr-m :config :bundled)
+                               :allow-unpinned-override? allow-ovr?}
+                        tr-dig (assoc :expected-digest tr-dig)))))
          v-res (light-core/verify-bootstrap-descriptor
                 (:authority v-opts)
                 target-desc
@@ -4702,6 +4710,7 @@
         tr-rel-cid (or (:appReleaseCid opts) (:app-release-cid opts))
         tr-comm-ops (or (:commercialOperators opts) (:commercial-operators opts))
         tr-lkg-cid (or (:lkgReleaseCid opts) (:lkg-release-cid opts))
+        tr-allow-ovr? (boolean (or (:allowUnpinnedTrustedRootOverride opts) (:allow-unpinned-override? opts)))
         tr-bound? (or tr-app-rel tr-digest-opt tr-gen-opt tr-rel-cid)
         boot-tr (if tr-bound?
                   (state-root/verify-app-release-bound-trust-root
@@ -4721,7 +4730,8 @@
                    (or tr-manifest-opt
                        (:manifest (state-root/extract-bundle-trusted-root-manifest state-root/bundled-trusted-root-wire)))
                    (cond-> {:source (if tr-manifest-opt :config :bundled)
-                            :has-lkg? (boolean (or tr-lkg-cid (:currentCid opts)))}
+                            :has-lkg? (boolean (or tr-lkg-cid (:currentCid opts)))
+                            :allow-unpinned-override? tr-allow-ovr?}
                      tr-comm-ops (assoc :commercial-operators tr-comm-ops))))
         st0 (cond-> (deploy/init-light-updater-state
                      (cond-> {:node-id "browser"
