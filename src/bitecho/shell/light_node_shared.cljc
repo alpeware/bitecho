@@ -2011,6 +2011,51 @@
     (when-let [base (relay/normalize-relay-base-url http-url)]
       (str base "/relay/v1/send"))))
 
+(defn- sanitize-http-rpc-error
+  "Pure helper normalizing an untrusted HTTP/RPC error token to a bounded lowercase
+   keyword (`<= 64` chars, `[a-z0-9_/-]`, stripping any leading `:`). Returns `nil`
+   for oversized, malformed, or non-nameable values to prevent unbounded keyword
+   interning and downstream `(name ...)` throws (Axiom/Lumen/Prism L1/L2)."
+  [raw-err]
+  (cond
+    (keyword? raw-err)
+    (let [s (str/lower-case (name raw-err))]
+      (when (and (<= 1 (count s) 64)
+                 (re-matches #"^[a-z0-9][a-z0-9_/-]{0,63}$" s))
+        raw-err))
+
+    (string? raw-err)
+    (let [trimmed (str/trim raw-err)
+          stripped (if (str/starts-with? trimmed ":")
+                     (subs trimmed 1)
+                     trimmed)
+          s (str/lower-case stripped)]
+      (when (and (<= 1 (count s) 64)
+                 (re-matches #"^[a-z0-9][a-z0-9_/-]{0,63}$" s))
+        (keyword s)))
+
+    :else nil))
+
+(defn- sanitize-http-rpc-detail
+  "Pure helper bounding untrusted HTTP/RPC `:detail` payloads to scalar strings
+   `<= 256` chars (Axiom/Lumen L2)."
+  [detail]
+  (cond
+    (string? detail)
+    (let [s (str/trim detail)]
+      (when (pos? (count s))
+        (if (> (count s) 256)
+          (subs s 0 256)
+          s)))
+
+    (keyword? detail)
+    (sanitize-http-rpc-detail (name detail))
+
+    (number? detail)
+    (str detail)
+
+    :else nil))
+
 (defn- extract-http-rpc-error
   "Pure helper extracting structured `:rpc-error`, `:rpc-res`, and `:detail` from a
    non-2xx `/relay/v1/send` response `body-map` so callers surface semantic refusals
@@ -2031,11 +2076,8 @@
                       (:error body-map)
                       (get body-map "rpc_error")
                       (:rpc_error body-map))
-          norm-err (cond
-                     (keyword? raw-err) raw-err
-                     (and (string? raw-err) (not (str/blank? raw-err))) (keyword (str/trim raw-err))
-                     :else nil)
-          detail (or (get body-map "detail") (:detail body-map))]
+          norm-err (sanitize-http-rpc-error raw-err)
+          detail (sanitize-http-rpc-detail (or (get body-map "detail") (:detail body-map)))]
       (cond-> {}
         (some? norm-err) (assoc :rpc-error norm-err)
         (some? detail) (assoc :detail detail)
@@ -2167,14 +2209,16 @@
                          (let [rpc-res (:rpc-res raw-out)]
                            (cond
                              (not (:ok? raw-out))
-                             (cond-> {:ok? false
-                                      :transport transport
-                                      :fallback? (boolean fallback?)
-                                      :error (or (:error raw-out) :rpc-transport-failed)}
-                               (number? (:status raw-out)) (assoc :status (:status raw-out))
-                               (some? (:rpc-error raw-out)) (assoc :rpc-error (:rpc-error raw-out))
-                               (some? (:rpc-res raw-out)) (assoc :rpc-res (:rpc-res raw-out))
-                               (some? (:detail raw-out)) (assoc :detail (:detail raw-out)))
+                             (let [safe-rpc-err (sanitize-http-rpc-error (:rpc-error raw-out))
+                                   safe-detail (sanitize-http-rpc-detail (:detail raw-out))]
+                               (cond-> {:ok? false
+                                        :transport transport
+                                        :fallback? (boolean fallback?)
+                                        :error (or (sanitize-http-rpc-error (:error raw-out)) :rpc-transport-failed)}
+                                 (number? (:status raw-out)) (assoc :status (:status raw-out))
+                                 (some? safe-rpc-err) (assoc :rpc-error safe-rpc-err)
+                                 (some? (:rpc-res raw-out)) (assoc :rpc-res (:rpc-res raw-out))
+                                 (some? safe-detail) (assoc :detail safe-detail)))
 
                              (not (:ok? (rpc/validate-rpc-res rpc-res)))
                              {:ok? false

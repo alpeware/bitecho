@@ -66,6 +66,50 @@
                                       (= "refused" (:detail decoded)))))))]
       (is (true? (:pass? res)) (pr-str res)))))
 
+(deftest storage-rpc-l1-l2-error-and-detail-bounds-test
+  (testing "L1: strips leading colon, rejects oversized/invalid untrusted JSON error strings without interning"
+    (let [colon-res (ln-shared/decode-http-rpc-response
+                     {:status 400 :body-map {"error" ":unauthorized-pointer-path"}})
+          oversized-res (ln-shared/decode-http-rpc-response
+                         {:status 400 :body-map {"error" (apply str (repeat 80 "a"))}})
+          badchars-res (ln-shared/decode-http-rpc-response
+                        {:status 400 :body-map {"error" "bad error! with spaces"}})]
+      (is (= :unauthorized-pointer-path (:rpc-error colon-res)))
+      (is (nil? (:rpc-error oversized-res)))
+      (is (nil? (:rpc-error badchars-res)))))
+  (testing "L2: bounds :detail length to <= 256 chars and drops non-scalar :detail / non-nameable :rpc-error"
+    (let [long-detail (apply str (repeat 400 "x"))
+          d1 (ln-shared/decode-http-rpc-response
+              {:status 400 :body-map {"error" "unauthorized-pointer-path" "detail" long-detail}})
+          d2 (ln-shared/decode-http-rpc-response
+              {:status 400 :body-map {"error" 12345 "detail" {:nested "map"}}})]
+      (is (string? (:detail d1)))
+      (is (<= (count (:detail d1)) 256))
+      (is (nil? (:rpc-error d2)))
+      (is (nil? (:detail d2))))
+    (let [seed #?(:clj (byte-array (map unchecked-byte (range 32)))
+                  :cljs (js/Uint8Array. (clj->js (vec (range 32)))))
+          pair (kp/make-memory-key-provider seed :encrypted-keystore-0600)
+          pk (kp/public-key pair)
+          captured (atom nil)]
+      (ln-shared/storage-rpc-pointer-put!
+       nil
+       {:pointer {:pointer/subnet "bitecho.org/dev"
+                  :pointer/path "plans/test.md"
+                  :pointer/authority pk
+                  :pointer/seq 1
+                  :pointer/target "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+        :subnet "bitecho.org/dev"}
+       {:pubkey-hex pk :privkey-bytes seed :relay-url "https://ns1.bitecho.org"
+        :relay-only? true :wire-available? false}
+       {:send-http-rpc! (fn [_url _wire _req on-done]
+                          (on-done {:ok? false :status 400 :error :http-rpc-non-2xx
+                                    :rpc-error {:non-nameable true}
+                                    :detail (apply str (repeat 400 "z"))}))}
+       #(reset! captured %))
+      (is (nil? (:rpc-error @captured)))
+      (is (<= (count (:detail @captured)) 256)))))
+
 (deftest execute-storage-rpc-wire-first-preserves-http-status-test
   (testing "HTTP 402 status from decode-http-rpc-response survives unwrap-res"
     (let [seed #?(:clj (byte-array (map unchecked-byte (range 32)))
