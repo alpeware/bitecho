@@ -258,8 +258,9 @@
   {"vcs" {:canonical "get" :domain-cmd "vcs"}})
 
 (def peer-rpc-verb-desugar-table
-  "BIP-054 async peer-RPC response polling (`rpc-responses`) verb desugaring table."
-  {"rpc-responses" {:canonical "get" :domain-cmd "rpc-responses"}})
+  "BIP-054 async peer-RPC response polling (`rpc-responses`) & BIP-056 (`plugin`) verb desugaring table."
+  {"rpc-responses" {:canonical "get" :domain-cmd "rpc-responses"}
+   "plugin" {:canonical "ctl" :domain-cmd "plugin"}})
 
 (def all-recognized-cli-verbs-set
   "Union of all 68 legacy verbs, 12 canonical verbs, shell/runner aliases, BIP-016 Rolodex/Memento verbs,
@@ -296,7 +297,7 @@
    "--wait-open-ms" "--block" "--until-event" "--help" "--mcp" "--mcp-port" "--mcp-host"
    "--invariant-diff-edn" "--jurisdiction-map" "--human-anchor-sunset" "--bip-cid"
    "--path" "--cid" "--file" "--out" "--local-only" "--hex" "--seq" "--authority" "--prefix" "--endpoint" "--candidates"
-   "--media-type" "--enable-peer-devops-admin" "--enable-mealy-rpc" "--mealy-workspace-roots" "--mealy-allow-unsandboxed" "--mealy-dev-members" "--req-id"
+   "--media-type" "--enable-peer-devops-admin" "--enable-plugin-rpc" "--enable-mealy-rpc" "--mealy-workspace-roots" "--mealy-allow-unsandboxed" "--mealy-dev-members" "--req-id"
    "--nickname" "--name" "--domain"
    "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms" "--auto-update-force-http" "--trusted-deploy-authorities"
    "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"
@@ -2544,6 +2545,30 @@
           mcap (assoc "max_checkout_bytes" mcap)
           sub-id (assoc "subnet_id" sub-id)))
 
+      "plugin"
+      (let [sub (when (and (seq clean-tokens)
+                           (not (str/starts-with? (str (first clean-tokens)) "--")))
+                  (str (first clean-tokens)))
+            svc (extract-flag-value clean-tokens "--name" nil)
+            mfile (extract-flag-value clean-tokens "--file" nil)
+            sfile (extract-flag-value clean-tokens "--in" nil)
+            mcid (extract-flag-value clean-tokens "--cid" nil)
+            auth (extract-flag-value clean-tokens "--authority" nil)
+            sub-id (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                       (extract-flag-value clean-tokens "--subnet" nil))
+            caps (extract-flag-value clean-tokens "--mode" nil)]
+        (cond-> {"cmd" "plugin"
+                 "canonical_cmd" "ctl"
+                 "tokens" (into ["plugin"] (map str clean-tokens))}
+          sub (assoc "subcommand" sub)
+          svc (assoc "service_id" svc)
+          mfile (assoc "manifest_file" mfile)
+          sfile (assoc "source_file" sfile)
+          mcid (assoc "manifest_cid" mcid)
+          auth (assoc "authority" auth)
+          sub-id (assoc "subnet_id" sub-id)
+          caps (assoc "grant_caps" caps)))
+
       (if-let [spec (or (get command-specs verb)
                         (get domain-command-specs verb))]
         (build-cmd-map-from-spec spec clean-tokens)
@@ -2869,7 +2894,13 @@
     "usage" "bitecho-light-node ctl --state-dir <dir> vcs <checkout|export-git> --tree-cid <cid> (--out-dir <dir> | --out <file>) [--max-checkout-bytes <n>]"
     "key_flags" ["--state-dir" "--tree-cid" "--out-dir" "--out" "--max-checkout-bytes"]
     "canonical_verb" "get"
-    "example" "bitecho-light-node ctl --state-dir /tmp/ln vcs checkout --tree-cid <cid> --out-dir /tmp/repo"}})
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln vcs checkout --tree-cid <cid> --out-dir /tmp/repo"}
+   "plugin"
+   {"summary" "Manage operator-pinned BIP-056 live-loaded SCI RPC plugins (`install`, `enable`, `disable`, `rollback`, `remove`, `list`, `status`)."
+    "usage" "bitecho-light-node ctl --state-dir <dir> plugin <install|enable|disable|rollback|remove|list|status> [--name <service-id>] [--file <manifest>] [--in <source>] [--cid <cid>] [--authority <pk>] [--subnet-id <subnet>] [--mode <caps-csv>]"
+    "key_flags" ["--state-dir" "--name" "--file" "--in" "--cid" "--authority" "--subnet-id" "--mode"]
+    "canonical_verb" "ctl"
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln plugin list"}})
 
 (defn- domain-subverb-entry
   "Looks up non-deprecated domain/Stage-C/runner verb mappings for `help <verb>`."

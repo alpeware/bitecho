@@ -41,7 +41,9 @@
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.mealy-rpc :as mealy-rpc]
             [bitecho.transport.peer-rpc :as peer-rpc]
+            [bitecho.transport.plugin-rpc :as plugin-rpc]
             [bitecho.transport.rpc :as transport-rpc]
+            [bitecho.transport.sci-plugin :as sci-plugin]
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
             [cljs.reader :as edn]
@@ -308,7 +310,7 @@
   "Pinned Directory Authority public key for bitecho.org devnet."
   "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
 
-(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4 fetch-keybox-bundle-node!)
+(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4 fetch-keybox-bundle-node! handle-ctl-plugin-node!)
 
 (defn normalize-fingerprint
   "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
@@ -6145,8 +6147,14 @@
                                                      (when-not (status-core/ctl-latency-excluded-cmd? cmd-name)
                                                        (record-ctl-latency! (monotonic-elapsed-ms ctl-t0-ns) (:state-atom ctx)))
                                                      (safe-send-json! res 200 (or result {"ok" true})))]
-                                       (if (contains? #{"wait" "wait-event"} cmd-name)
+                                       (cond
+                                         (contains? #{"wait" "wait-event"} cmd-name)
                                          (handle-ctl-wait! cmd-map ctx done-fn)
+
+                                         (= "plugin" cmd-name)
+                                         (handle-ctl-plugin-node! cmd-map ctx done-fn)
+
+                                         :else
                                          (handle-serve-line! cmd-map ctx done-fn))))))))
 
                         :else
@@ -7161,6 +7169,288 @@
                                            (name (:error res))
                                            (str (or (:error res) "devops-admin-exec-failed")))))))))
 
+(defn- persist-plugin-pins-node!
+  "Atomically persists non-secret durable plugin pins (`plugins-pins.edn`, `0600`) in `state-dir` (`Prism L2`)."
+  [state-dir pins]
+  (when (and (string? state-dir) (not (str/blank? state-dir)))
+    (try
+      (let [pfile (.join ^js node-path state-dir "plugins-pins.edn")]
+        (node-shell/atomic-write-file! pfile (pr-str (or pins {})) 0600))
+      (catch :default _ nil))))
+
+(defn- parse-caps-csv
+  [raw]
+  (if (and (string? raw) (not (str/blank? raw)))
+    (into #{}
+          (keep (fn [tok]
+                  (let [t (str/trim tok)
+                        t (if (str/starts-with? t ":") (subs t 1) t)]
+                    (when-not (str/blank? t)
+                      (if (str/includes? t "/")
+                        (let [i (str/index-of t "/")]
+                          (keyword (subs t 0 i) (subs t (inc i))))
+                        (keyword "cap" t))))))
+          (str/split raw #","))
+    #{:cap/none}))
+
+(defn- prune-unreferenced-plugin-sources
+  "Drops source strings in `sources` whose CID is no longer referenced by any active or `.lkg` plugin (`Lumen L3`)."
+  [registry sources]
+  (let [live-cids (into #{}
+                        (mapcat (fn [[_ p]]
+                                  (keep identity [(get-in p [:active :source-cid])
+                                                  (get-in p [:lkg :source-cid])])))
+                        (or (:plugins registry) {}))]
+    (select-keys (or sources {}) live-cids)))
+
+(defn- handle-ctl-plugin-node!
+  "Local operator-only `ctl plugin <install|enable|disable|rollback|remove|list|status>` handler
+   for BIP-056 Wave 2. Uses single-authority `runtime-atom` (`[:plugin-rpc]`, 0 new top-level atoms)."
+  [cmd-map ctx done-fn]
+  (let [rt-atom (or (:runtime-atom ctx) (get-in ctx [:opts :runtime-atom]))
+        state-dir (or (:state-dir ctx) (get-in ctx [:opts :state-dir]))
+        sub (str/lower-case (str (or (get cmd-map "subcommand") "list")))
+        svc (get cmd-map "service_id")
+        now-ms (.now js/Date)]
+    (if-not rt-atom
+      (done-fn {"ok" false "error" "plugin-runtime-unavailable"})
+      (let [apply-ev! (fn [ev extra-src]
+                        (let [fx-cell (make-io-cell [])
+                              reg' (swap! rt-atom
+                                          (fn [rt]
+                                            (let [cur (or (get-in rt [:plugin-rpc :registry])
+                                                          (plugin-rpc/init-plugin-registry))
+                                                  [nxt fx] (plugin-rpc/transition-plugin-registry cur ev)
+                                                  ok-ev? (not (some #(= :diagnose (:effect %)) fx))
+                                                  srcs0 (or (get-in rt [:plugin-rpc :sources]) {})
+                                                  srcs1 (if (and extra-src ok-ev?)
+                                                          (assoc srcs0 (:source-cid extra-src) (:source-str extra-src))
+                                                          srcs0)
+                                                  srcs2 (prune-unreferenced-plugin-sources nxt srcs1)]
+                                              (reset! fx-cell fx)
+                                              (-> rt
+                                                  (assoc-in [:plugin-rpc :registry] nxt)
+                                                  (assoc-in [:plugin-rpc :sources] srcs2)))))
+                              fx @fx-cell
+                              diag (first (filter #(= :diagnose (:effect %)) fx))]
+                          (doseq [f fx]
+                            (when (= :persist-plugin-pins (:effect f))
+                              (persist-plugin-pins-node! state-dir (:pins f))))
+                          (if diag
+                            (done-fn {"ok" false "error" (name (:reason diag)) "detail" (:detail diag)})
+                            (done-fn {"ok" true
+                                      "subcommand" sub
+                                      "service_id" svc
+                                      "generation" (get-in reg' [:plugin-rpc :registry :generation])}))))]
+        (case sub
+          "list"
+          (let [plugins (get-in @rt-atom [:plugin-rpc :registry :plugins] {})]
+            (done-fn {"ok" true
+                      "plugins" (mapv (fn [[k p]]
+                                        {"service_id" k
+                                         "enabled" (boolean (:enabled? p))
+                                         "version" (get-in p [:active :manifest :version])
+                                         "manifest_cid" (get-in p [:active :manifest-cid])
+                                         "source_cid" (get-in p [:active :source-cid])
+                                         "lkg_version" (get-in p [:lkg :manifest :version])})
+                                      plugins)}))
+
+          "status"
+          (let [reg (get-in @rt-atom [:plugin-rpc :registry] (plugin-rpc/init-plugin-registry))]
+            (done-fn {"ok" true
+                      "generation" (:generation reg)
+                      "plugins_count" (count (:plugins reg))
+                      "diagnostics" (:diagnostics reg)}))
+
+          "install"
+          (let [mfile (get cmd-map "manifest_file")
+                sfile (get cmd-map "source_file")
+                mcid (get cmd-map "manifest_cid")
+                auth (get cmd-map "authority")
+                req-sub (get cmd-map "subnet_id")
+                caps (parse-caps-csv (get cmd-map "grant_caps"))]
+            (if-not (and (string? mfile) (string? sfile) (string? mcid) (string? auth))
+              (done-fn {"ok" false "error" "missing-install-args"
+                        "required" ["--file" "--in" "--cid" "--authority"]})
+              (try
+                (let [mbytes (js/Uint8Array. (.readFileSync ^js node-fs mfile))
+                      sbytes (js/Uint8Array. (.readFileSync ^js node-fs sfile))
+                      sstr (fressian/bytes->utf8 sbytes)
+                      scid (crypto/sha256-hex sbytes)
+                      op-pol (cond-> {:granted-capabilities caps}
+                               req-sub (assoc :caller-policy {:required-subnet req-sub
+                                                              :allow-dac-scope? true}))]
+                  (apply-ev! {:type :install-plugin
+                              :manifest-bytes mbytes
+                              :expected-manifest-cid mcid
+                              :source-bytes sbytes
+                              :expected-authority auth
+                              :actual-authority auth
+                              :operator-policy op-pol
+                              :now-ms now-ms}
+                             {:source-cid scid :source-str sstr}))
+                (catch :default e
+                  (done-fn {"ok" false "error" "plugin-file-read-failed"
+                            "detail" (peer-rpc/sanitize-error-detail (or (.-message e) (str e)))})))))
+
+          "enable" (apply-ev! {:type :enable-plugin :service-id svc :now-ms now-ms} nil)
+          "disable" (apply-ev! {:type :disable-plugin :service-id svc :now-ms now-ms} nil)
+          "rollback" (apply-ev! {:type :rollback-plugin :service-id svc :now-ms now-ms} nil)
+          "remove" (apply-ev! {:type :remove-plugin :service-id svc :now-ms now-ms} nil)
+          (done-fn {"ok" false "error" "unknown-plugin-subcommand" "subcommand" sub}))))))
+
+(defn- handle-plugin-rpc-exec-request!
+  "Opt-in Node shell executor for `:plugin.<service-id>/<op>` & `:plugin/describe`
+   `peer-rpc-exec-request` events (`BIP-056` Wave 2). Strictly gated behind
+   `(:enable-plugin-rpc? opts)` (default OFF) and single-authority `runtime-atom` (`[:plugin-rpc]`)."
+  [runtime-atom opts send-reply-fn! req-evt]
+  (when (true? (:enable-plugin-rpc? opts))
+    (let [op-str (str (or (get req-evt "op") ""))
+          op-kw (peer-rpc/normalize-op op-str)
+          sid-wire (get req-evt "session_id")
+          sender (get req-evt "from")
+          req-id (get req-evt "req_id")
+          raw-payload (let [p (get req-evt "payload")] (if (map? p) p {}))
+          now-ms (.now js/Date)
+          core-st (:core @runtime-atom)
+          member-subs (set (light-core/verified-member-subnets-for-peer core-st sender))
+          reply! (fn [ok? data err-kw]
+                   (send-reply-fn!
+                    (cond-> {"cmd" "rpc-respond"
+                             "session_id" sid-wire
+                             "req_id" req-id
+                             "op" op-str
+                             "ok" (boolean ok?)
+                             "now_ms" (.now js/Date)}
+                      ok? (assoc "result" (or data {}))
+                      (not ok?) (assoc "error" (if (keyword? err-kw) (name err-kw) (str (or err-kw "plugin-rpc-error")))))))]
+      (if (= op-kw :plugin/describe)
+        (let [fx-cell (make-io-cell [])]
+          (swap! runtime-atom
+                 (fn [rt]
+                   (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry))
+                         [reg' fx] (plugin-rpc/transition-plugin-registry
+                                    reg {:type :describe-plugins
+                                         :sender sender
+                                         :member-subnets member-subs
+                                         :now-ms now-ms})]
+                     (reset! fx-cell fx)
+                     (assoc-in rt [:plugin-rpc :registry] reg'))))
+          (let [fx @fx-cell
+                desc-fx (first (filter #(= :send-plugin-describe (:effect %)) fx))
+                diag-fx (first (filter #(= :diagnose (:effect %)) fx))]
+            (if desc-fx
+              (reply! true {:plugins (:plugins desc-fx)} nil)
+              (reply! false nil (or (:reason diag-fx) :plugin-describe-disabled)))))
+        (let [fx-cell (make-io-cell [])
+              route-key [(peer-rpc/normalize-pubkey sender) op-kw req-id]]
+          (swap! runtime-atom
+                 (fn [rt]
+                   (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry))
+                         [reg' fx] (plugin-rpc/transition-plugin-registry
+                                    reg {:type :admit-invoke
+                                         :sender sender
+                                         :member-subnets member-subs
+                                         :op op-kw
+                                         :req-id req-id
+                                         :payload raw-payload
+                                         :now-ms now-ms})
+                         queued-or-exec? (and (not (some #(= :diagnose (:effect %)) fx))
+                                              (not (some #(= :return-cached-plugin-response (:effect %)) fx)))]
+                     (reset! fx-cell fx)
+                     (cond-> (assoc-in rt [:plugin-rpc :registry] reg')
+                       queued-or-exec?
+                       (assoc-in [:plugin-rpc :reply-routes route-key]
+                                 {:session-id sid-wire :op-str op-str})))))
+          (let [fx @fx-cell
+                cached-fx (first (filter #(= :return-cached-plugin-response (:effect %)) fx))
+                exec-fx (first (filter #(= :execute-plugin-invoke (:effect %)) fx))
+                diag-fx (first (filter #(= :diagnose (:effect %)) fx))
+                reply-for! (fn [target-sid target-req-id target-op-str ok? data err-kw]
+                             (send-reply-fn!
+                              (cond-> {"cmd" "rpc-respond"
+                                       "session_id" target-sid
+                                       "req_id" target-req-id
+                                       "op" target-op-str
+                                       "ok" (boolean ok?)
+                                       "now_ms" (.now js/Date)}
+                                ok? (assoc "result" (or data {}))
+                                (not ok?) (assoc "error" (if (keyword? err-kw)
+                                                           (name err-kw)
+                                                           (str (or err-kw "plugin-rpc-error")))))))]
+            (cond
+              cached-fx
+              (let [cr (:cached-response cached-fx)]
+                (reply! (boolean (:ok? cr)) (:data cr) (:error cr)))
+
+              exec-fx
+              ;; Drain initial + any promoted queued `:execute-plugin-invoke` effects (`Lumen H1`)
+              (loop [cur-exec exec-fx]
+                (when cur-exec
+                  (let [svc (:service-id cur-exec)
+                        rt-snap @runtime-atom
+                        cur-core (:core rt-snap)
+                        src-cid (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :source-cid])
+                        src-str (get-in rt-snap [:plugin-rpc :sources src-cid])
+                        hsym (get-in rt-snap [:plugin-rpc :registry :plugins svc :active :manifest :handler-symbol])
+                        eval-res (if-not (string? src-str)
+                                   {:ok? false :error :plugin-source-not-loaded :steps 0 :alloc-bytes 0 :duration-ms 0}
+                                   (sci-plugin/eval-plugin-invocation
+                                    {:source src-str
+                                     :handler-symbol hsym
+                                     :ctx {:sender (:sender cur-exec)
+                                           :service-id svc
+                                           :op (:op cur-exec)
+                                           :req-id (:req-id cur-exec)
+                                           :service-seq (:service-seq cur-exec)
+                                           :ts-ms (.now js/Date)
+                                           :state (:state cur-exec)}
+                                     :payload (:payload cur-exec)
+                                     :capabilities (:capabilities cur-exec)
+                                     :bounds (:bounds cur-exec)
+                                     :snapshot (when (contains? (:capabilities cur-exec) :cap/snapshot-ro)
+                                                 {:status {:finalized-epoch (:finalized-epoch cur-core)
+                                                           :version (or (:version cur-core) "unknown")}
+                                                  :peers (:sessions cur-core)})}))
+                        cfx-cell (make-io-cell [])
+                        rkey [(:sender cur-exec) (:op cur-exec) (:req-id cur-exec)]
+                        route-cell (make-io-cell nil)]
+                    (swap! runtime-atom
+                           (fn [rt]
+                             (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry))
+                                   [reg' cfx] (plugin-rpc/transition-plugin-registry
+                                               reg (merge {:type :complete-invoke
+                                                           :service-id svc
+                                                           :sender (:sender cur-exec)
+                                                           :req-id (:req-id cur-exec)
+                                                           :generation (:generation cur-exec)
+                                                           :now-ms (.now js/Date)}
+                                                          eval-res))]
+                               (reset! cfx-cell cfx)
+                               (reset! route-cell (get-in rt [:plugin-rpc :reply-routes rkey]))
+                               (-> rt
+                                   (assoc-in [:plugin-rpc :registry] reg')
+                                   (update-in [:plugin-rpc :reply-routes] dissoc rkey)))))
+                    (let [cfx @cfx-cell
+                          res-fx (first (filter #(= :send-peer-rpc-res (:effect %)) cfx))
+                          next-exec (first (filter #(= :execute-plugin-invoke (:effect %)) cfx))
+                          rt-info @route-cell
+                          resp (:response res-fx)]
+                      (when resp
+                        (reply-for! (or (:session-id rt-info) sid-wire)
+                                    (:req-id cur-exec)
+                                    (or (:op-str rt-info) op-str)
+                                    (boolean (:ok? resp))
+                                    (:data resp)
+                                    (:error resp)))
+                      (recur next-exec)))))
+
+              diag-fx
+              (reply! false nil (:reason diag-fx))
+
+              :else
+              nil)))))))
+
 (defn- handle-mealy-rpc-exec-request!
   "Opt-in Node shell executor for `:mealy/*` `peer-rpc-exec-request` events (BIP-054 PR 2).
    Uses single-authority `runtime-atom` (`[:mealy-rpc]`), shell-minted CSPRNG session IDs,
@@ -7467,6 +7757,8 @@
                                                            :sandbox-mode :none
                                                            :allow-unsandboxed? (boolean (:mealy-allow-unsandboxed? opts))})
                                                   :procs {}}
+                                      :plugin-rpc {:registry (plugin-rpc/init-plugin-registry)
+                                                   :sources {}}
                                       :p2p {:peers {} :ingress {} :mdns (mdns/init-mdns-table)}
                                       :control {:queue [] :processing? false :shutting-down? false
                                                 :maint-timer nil :stop-updater nil :conn-opts nil
@@ -7479,6 +7771,7 @@
                            (swap! state-atom light-core/seed-mealy-rpc-policy (:mealy-dev-members opts)))
                        _ (when (true? (:enable-peer-devops-admin? opts))
                            (swap! state-atom light-core/enable-peer-devops-admin-policy))
+                       _ (swap! state-atom light-core/enable-plugin-rpc-policy (true? (:enable-plugin-rpc? opts)))
                        _ (load-transport-floor! (cursor runtime-atom [:conn]) state-dir nil)
                        _ (ln-shared/maybe-auto-restore-corrupt-state!
                           state-atom bootstrap opts
@@ -7523,7 +7816,14 @@
                                               (map? ev)
                                               (= "peer-rpc-exec-request" (get ev "event"))
                                               (str/starts-with? (str (get ev "op")) "devops/"))
-                                     (handle-devops-rpc-exec-request! opts mealy-reply-fn! ev)))
+                                     (handle-devops-rpc-exec-request! opts mealy-reply-fn! ev))
+                                   (when (and (true? (:enable-plugin-rpc? opts))
+                                              (map? ev)
+                                              (= "peer-rpc-exec-request" (get ev "event"))
+                                              (let [op-s (str (get ev "op"))]
+                                                (or (= op-s "plugin/describe")
+                                                    (str/starts-with? op-s "plugin."))))
+                                     (handle-plugin-rpc-exec-request! runtime-atom opts mealy-reply-fn! ev)))
                        conn-opts-atom (cursor runtime-atom [:control :conn-opts])
                        reconnect-fn (fn [cb]
                                       (ln-shared/run-serve-reconnect!
@@ -7594,7 +7894,7 @@
                                                                   {:mdns-host mdns-host :lan-ip lan-ip :udp-port p2p-udp-port
                                                                    :srflx-ip srflx-ip :srflx-port srflx-port :tcp-port ingress-port})))))))
                        ctx {:runtime-atom runtime-atom :state-atom state-atom :state-root-atom state-root-atom :conn-atom conn-atom
-                            :events-out events-out :state-file state-file :identity identity :bootstrap bootstrap
+                            :events-out events-out :state-dir state-dir :state-file state-file :identity identity :bootstrap bootstrap
                             :ingress-peers-atom ingress-peers-atom :p2p-peers-atom p2p-peers-atom
                             :mdns-atom mdns-atom :conn-opts conn-opts}
                        ctrl-svc (try (start-control-server! state-dir ctx opts) (catch :default _ nil))

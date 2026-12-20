@@ -12836,6 +12836,14 @@
                (assoc-in [:policy :enable-peer-devops-admin?] true)
                (assoc-in [:policy :enable-devops-admin?] true)))))
 
+(defn enable-plugin-rpc-policy
+  "Syncs `:enable-plugin-rpc?` on `:peer-rpc-state` from boot flag `--enable-plugin-rpc`
+   (default OFF, fail-closed; synced explicitly on every boot so persisted state cannot stick)."
+  [state enabled?]
+  (let [rpc-st (or (:peer-rpc-state state) (peer-rpc/init-peer-rpc-server-state))]
+    (assoc state :peer-rpc-state
+           (assoc-in rpc-st [:policy :enable-plugin-rpc?] (boolean enabled?)))))
+
 (defn- handle-peer-rpc-frame-in-session
   [state session-id sender _msg-seq frame ack-env privkey-bytes transport-opts]
   (let [ftype (:bitecho/type frame)

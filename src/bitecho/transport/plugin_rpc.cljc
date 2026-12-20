@@ -182,14 +182,24 @@
                     {:message (peer-rpc/sanitize-error-detail
                                #?(:clj (.getMessage e) :cljs (.-message e)))}))))))
 
+(def ^:private reserved-binding-symbols
+  "Symbols that MUST NOT be shadowed by `defn` names or local `defn`/`let` bindings (`Lumen L1` / `Axiom L1`)."
+  (set/union special-forms higher-order-collection-ops allowed-core-symbols #{'& '__enter__ '__exit__}))
+
+(defn- valid-binding-sym?
+  [s]
+  (and (symbol? s)
+       (nil? (namespace s))
+       (not (contains? reserved-binding-symbols s))))
+
 (defn- validate-binding-pattern
-  "Validates a `defn` parameter or `let` LHS destructuring pattern (`Lumen M1`).
-   Permits plain symbols, vectors of valid patterns, or maps containing ONLY
-   `:keys` (vector of plain symbols) and optional `:as` (plain symbol).
-   Explicitly forbids `:or` default expressions and arbitrary map keys."
+  "Validates a `defn` parameter or `let` LHS destructuring pattern (`Lumen M1`, `L1`).
+   Permits plain non-reserved symbols, vectors of valid patterns, or maps containing ONLY
+   `:keys` (vector of plain non-reserved symbols) and optional `:as` (plain non-reserved symbol).
+   Explicitly forbids `:or` default expressions and shadowing `special-forms`/`higher-order-collection-ops`."
   [pat]
   (cond
-    (and (symbol? pat) (nil? (namespace pat)) (not= '& pat))
+    (valid-binding-sym? pat)
     {:ok? true :syms #{pat}}
 
     (vector? pat)
@@ -210,10 +220,10 @@
        (if-not (:ok? acc)
          (reduced acc)
          (cond
-           (and (= :keys k) (vector? v) (every? #(and (symbol? %) (nil? (namespace %))) v))
+           (and (= :keys k) (vector? v) (every? valid-binding-sym? v))
            {:ok? true :syms (into (:syms acc) v)}
 
-           (and (= :as k) (symbol? v) (nil? (namespace v)))
+           (and (= :as k) (valid-binding-sym? v))
            {:ok? true :syms (conj (:syms acc) v)}
 
            :else
@@ -294,7 +304,8 @@
                      {:ok? true :nodes (:nodes b-res) :calls (:calls b-res)}
                      body)))))
 
-            (contains? higher-order-collection-ops head)
+            (and (contains? higher-order-collection-ops head)
+                 (not (contains? locals head)))
             (let [fn-arg (first tail)
                   rest-args (rest tail)
                   valid-ho-fn? (and (symbol? fn-arg)
@@ -457,9 +468,9 @@
                                               [(second rest1) (nnext rest1)]
                                               [(first rest1) (next rest1)])]
                           (cond
-                            (not (and (symbol? fn-name) (nil? (namespace fn-name))))
+                            (not (valid-binding-sym? fn-name))
                             (reduced (fail-diag :plugin-invalid-top-level-form
-                                                {:detail "invalid-defn-name"}))
+                                                {:detail "invalid-defn-name" :symbol (str fn-name)}))
 
                             (not (and (vector? params) (seq body)))
                             (reduced (fail-diag :plugin-invalid-top-level-form
@@ -873,12 +884,22 @@
        (nil? (re-find #"[\u0000-\u001f\\]" p))
        (not-any? #(= ".." %) (str/split p #"/"))))
 
+(defn- path-matches-prefix?
+  "Segment-boundary prefix match (`Axiom L2`): prefix `\"plans\"` matches `\"plans\"` or
+   `\"plans/x.edn\"`, NEVER `\"plans-evil/x.edn\"`; `\"plans/\"` matches `\"plans/x.edn\"`."
+  [path prefix]
+  (when (and (string? path) (string? prefix) (not (str/blank? prefix)))
+    (if (str/ends-with? prefix "/")
+      (str/starts-with? path prefix)
+      (or (= path prefix)
+          (str/starts-with? path (str prefix "/"))))))
+
 (defn scope-artifact-ro-request
-  "Validates a `:cap/artifact-ro` fetch request (`Axiom M3`, `Prism M2`, `Lumen L2`):
+  "Validates a `:cap/artifact-ro` fetch request (`Axiom M3/L2`, `Prism M2`, `Lumen L2`):
    - Enforces CID XOR path (never both).
    - Enforces subnet authorized for BOTH operator and caller.
    - Rejects `..` traversal / leading `/` / control chars and requires non-empty
-     operator `:allowed-prefixes` when `:path` is used (fail-closed).
+     operator `:allowed-prefixes` with segment-boundary match when `:path` is used (fail-closed).
    - Clamps `:max-bytes <= 192 KiB` and `:timeout-ms <= 2,000 ms`."
   [operator-artifact-policy caller-authorized-subnets {:keys [cid path subnet max-bytes timeout-ms]}]
   (let [op-subs (set (or (:allowed-subnets operator-artifact-policy) #{}))
@@ -897,7 +918,7 @@
       (and has-path? (not (safe-artifact-ro-path? path)))
       (fail-diag :plugin-artifact-ro-invalid-path {:path path})
 
-      (and has-path? (or (empty? prefixes) (not (some #(str/starts-with? path %) prefixes))))
+      (and has-path? (or (empty? prefixes) (not (some #(path-matches-prefix? path %) prefixes))))
       (fail-diag :plugin-artifact-ro-prefix-denied {:path path})
 
       :else

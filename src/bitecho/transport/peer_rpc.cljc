@@ -170,6 +170,14 @@
   (let [n (normalize-op op)]
     (and (keyword? n) (= "devops" (namespace n)))))
 
+(defn plugin-op?
+  "Returns true iff `op` normalizes to `:plugin/describe` or a `:plugin.<service-id>/<op>` keyword."
+  [op]
+  (let [n (normalize-op op)
+        ns-p (when (keyword? n) (namespace n))]
+    (boolean (or (= n :plugin/describe)
+                 (and ns-p (str/starts-with? ns-p "plugin."))))))
+
 (def allowed-devops-admin-verbs
   "Closed allowlist of structured host-maintenance verbs for `:devops-admin`."
   #{:service-restart
@@ -584,6 +592,7 @@
      {:default-allow #{}
       :enable-devops-admin? enable-admin?
       :enable-peer-devops-admin? enable-admin?
+      :enable-plugin-rpc? (boolean (:enable-plugin-rpc? opts))
       :peers (into {}
                    (keep (fn [[k v]]
                            (when-let [nk (normalize-pubkey k)]
@@ -642,6 +651,20 @@
            (not (true? (or (:enable-peer-devops-admin? pol)
                            (:enable-devops-admin? pol)))))
       (fail :devops-admin-disabled {})
+
+      (and (plugin-op? norm-op)
+           (not (true? (:enable-plugin-rpc? pol))))
+      (fail :plugin-rpc-disabled {})
+
+      (and (plugin-op? norm-op)
+           (true? (:enable-plugin-rpc? pol)))
+      {:ok? true
+       :grant-source :plugin-rpc
+       :sender auth-pk
+       :op norm-op
+       :sci-tier nil
+       :bounds (clamp-eval-bounds nil)
+       :rate-limit {:max-per-min default-rate-limit-per-min}}
 
       :else
       (let [peer-grant (get-in pol [:peers auth-pk])
@@ -1107,7 +1130,7 @@
                            :idempotency-key (:idempotency-key idem-res)
                            :cache-key (:cache-key idem-res)}]])))))))
 
-          replayed?
+          (and replayed? (not (plugin-op? norm-op)))
           [(-> st
                (assoc :seen-req-ids seen1)
                (update-in [:diagnostics :replayed] (fnil inc 0))
@@ -1146,7 +1169,7 @@
                                              :now-ms now-ms
                                              :app-origin (:app-origin event)
                                              :capability-scope (:capability-scope event)})}]]
-              (let [seen2 (assoc seen1 dedup-key now-ms)
+              (let [seen2 (if (plugin-op? norm-op) seen1 (assoc seen1 dedup-key now-ms))
                     buckets2 (assoc buckets1 sender (conj peer-ts now-ms))]
                 [(-> st
                      (assoc :seen-req-ids seen2 :rate-buckets buckets2)
