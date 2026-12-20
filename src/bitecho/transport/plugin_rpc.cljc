@@ -988,29 +988,78 @@
         plugins))
 
 (defn verify-signed-pointer-for-plugin-install
-  "Verifies a signed artifact pointer for non-local plugin installation (`Axiom M1` / `Lumen M2`).
+  "Verifies a signed artifact pointer for non-local plugin installation (`Axiom M1` / `Lumen M2` / `BIP-057 Pre-Gate`).
    Derives `:actual-authority` strictly from the cryptographically verified `:pointer/authority`
-   (never self-asserted) and checks `(:pointer/target pointer) == expected-manifest-cid`."
-  [pointer expected-manifest-cid]
-  (let [exp-cid (norm-cid64 expected-manifest-cid)
-        vptr (when (map? pointer) (data/verify-pointer pointer))
-        target (norm-cid64 (:pointer/target pointer))
-        actual-auth (norm-pk (:pointer/authority pointer))]
-    (cond
-      (not (and (map? vptr) (true? (:ok? vptr))))
-      (fail-diag :plugin-pointer-signature-invalid {:detail (:error vptr)})
+   (never self-asserted), checks `(:pointer/target pointer) == expected-manifest-cid`, and when
+   `expected-subnet` / `expected-path` are supplied, asserts exact `:pointer/subnet` and `:pointer/path` match."
+  ([pointer expected-manifest-cid]
+   (verify-signed-pointer-for-plugin-install pointer expected-manifest-cid nil nil))
+  ([pointer expected-manifest-cid expected-subnet expected-path]
+   (let [exp-cid (norm-cid64 expected-manifest-cid)
+         vptr (when (map? pointer) (data/verify-pointer pointer))
+         target (norm-cid64 (:pointer/target pointer))
+         actual-auth (norm-pk (:pointer/authority pointer))
+         ptr-sub (some-> (:pointer/subnet pointer) str str/trim not-empty)
+         ptr-path (some-> (:pointer/path pointer) str str/trim not-empty)
+         exp-sub (some-> expected-subnet str str/trim not-empty)
+         exp-path (some-> expected-path str str/trim not-empty)]
+     (cond
+       (not (and (map? vptr) (true? (:ok? vptr))))
+       (fail-diag :plugin-pointer-signature-invalid {:detail (:error vptr)})
 
-      (or (nil? exp-cid) (not= target exp-cid))
-      (fail-diag :plugin-pointer-target-mismatch {:expected exp-cid :actual target})
+       (or (nil? exp-cid) (not= target exp-cid))
+       (fail-diag :plugin-pointer-target-mismatch {:expected exp-cid :actual target})
 
-      (nil? actual-auth)
-      (fail-diag :plugin-authority-mismatch {:detail "missing-pointer-authority"})
+       (or (and exp-sub (not= ptr-sub exp-sub))
+           (and exp-path (not= ptr-path exp-path)))
+       (fail-diag :plugin-pointer-scope-mismatch
+                  {:expected-subnet exp-sub :actual-subnet ptr-sub
+                   :expected-path exp-path :actual-path ptr-path})
 
-      :else
-      {:ok? true
-       :actual-authority actual-auth
-       :manifest-cid target
-       :seq (:pointer/seq pointer)})))
+       (nil? actual-auth)
+       (fail-diag :plugin-authority-mismatch {:detail "missing-pointer-authority"})
+
+       :else
+       {:ok? true
+        :actual-authority actual-auth
+        :manifest-cid target
+        :seq (:pointer/seq pointer)}))))
+
+(defn verify-wire-dac-for-plugin-invoke
+  "BIP-057 Pre-Gate (`Lumen H2`): Cryptographically verifies an untrusted wire `:dac`
+   against `data/verify-dac` before passing it into `:admit-invoke`.
+   - NEVER trusts caller-supplied `:verified?`, `:subject`, `:ops`, or `:plugin-scopes`.
+   - Strips `:verified?` on ingress and verifies Ed25519 signature, `expected-agent-pubkey == sender`,
+     `trust-anchors`, `current-epoch`, `revoked-dac-ids`, and `required-scope \"capability-invoke\"`.
+   - Returns a server-constructed `{:verified? true :subject ... :ops #{:capability-invoke} :plugin-scopes ...}`
+     map ONLY when cryptographic verification succeeds; otherwise returns `nil` (fail-closed)."
+  [raw-dac {:keys [sender trust-anchors current-epoch revoked-dac-ids]}]
+  (let [pk (norm-pk sender)]
+    (when (and (map? raw-dac) pk)
+      (let [sanitized (dissoc raw-dac :verified? "verified?" :subject "subject" :plugin-scopes "plugin-scopes")
+            vres (data/verify-dac sanitized
+                                  {:expected-agent-pubkey pk
+                                   :trust-anchors trust-anchors
+                                   :current-epoch (long (or current-epoch 0))
+                                   :revoked-dac-ids (or revoked-dac-ids #{})
+                                   :required-scope "capability-invoke"})]
+        (when (true? (:ok? vres))
+          (let [raw-scopes (or (:scopes vres) (:scopes sanitized) (get sanitized "scopes") [])
+                plugin-scopes (into #{}
+                                    (keep (fn [sc]
+                                            (cond
+                                              (and (vector? sc) (= :plugin (first sc)) (string? (second sc)))
+                                              sc
+
+                                              (and (string? sc) (str/starts-with? sc "plugin:"))
+                                              [:plugin (subs sc 7)]
+
+                                              :else nil)))
+                                    raw-scopes)]
+            {:verified? true
+             :subject pk
+             :ops #{:capability-invoke}
+             :plugin-scopes plugin-scopes}))))))
 
 (defn prune-cancelled-reply-routes
   "Removes `[sender op req-id]` entries from `reply-routes` for any cancelled invocations

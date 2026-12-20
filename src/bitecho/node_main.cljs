@@ -7200,7 +7200,7 @@
     (if-not (and pfile (.existsSync ^js node-fs pfile))
       {:registry (plugin-rpc/init-plugin-registry init-opts) :sources {} :reply-routes {}}
       (try
-        (let [pins (edn/read-string (.readFileSync ^js node-fs pfile "utf8"))
+        (let [pins (edn/read-string {:readers {}} (.readFileSync ^js node-fs pfile "utf8"))
               pdir (.join ^js node-path state-dir "plugins")
               lookup (fn [cid]
                        (let [bf (.join ^js node-path pdir (str cid ".blob"))]
@@ -7316,13 +7316,13 @@
             (cond
               (and (string? ptr-path) (string? mcid) (string? auth) (string? req-sub))
               (let [ptr (get-in core-st [:artifact-pointers [req-sub ptr-path]])
-                    vptr (plugin-rpc/verify-signed-pointer-for-plugin-install ptr mcid)]
+                    vptr (plugin-rpc/verify-signed-pointer-for-plugin-install ptr mcid req-sub ptr-path)]
                 (if-not (:ok? vptr)
                   (done-fn {"ok" false "error" (name (:error vptr)) "detail" (:detail vptr)})
                   (let [mblob (or (get-in core-st [:artifact-blobs mcid]) (get-in core-st [:blobs mcid]))
                         mbytes (:blob/bytes mblob)
                         m-parsed (when mbytes
-                                   (try (edn/read-string (fressian/bytes->utf8 mbytes)) (catch :default _ nil)))
+                                   (try (edn/read-string {:readers {}} (fressian/bytes->utf8 mbytes)) (catch :default _ nil)))
                         scid (:source-cid m-parsed)
                         sblob (when scid (or (get-in core-st [:artifact-blobs scid]) (get-in core-st [:blobs scid])))
                         sbytes (:blob/bytes sblob)
@@ -7424,10 +7424,17 @@
           (swap! runtime-atom
                  (fn [rt]
                    (let [reg (or (get-in rt [:plugin-rpc :registry]) (plugin-rpc/init-plugin-registry))
+                         verified-dac (plugin-rpc/verify-wire-dac-for-plugin-invoke
+                                       (or (get req-evt "dac") (:dac req-evt))
+                                       {:sender sender
+                                        :trust-anchors (or (:trusted-dac-anchors core-st) #{})
+                                        :current-epoch (long (or (:finalized-epoch core-st) (:epoch core-st) 0))
+                                        :revoked-dac-ids (or (:revoked-dacs core-st) #{})})
                          [reg' fx] (plugin-rpc/transition-plugin-registry
                                     reg {:type :admit-invoke
                                          :sender sender
                                          :member-subnets member-subs
+                                         :dac verified-dac
                                          :op op-kw
                                          :req-id req-id
                                          :payload raw-payload

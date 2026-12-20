@@ -3578,23 +3578,38 @@
                           :trusted-dac-anchors anchors
                           :revoked-dacs revoked
                           :op op
+                          :req-id (:req-id auth-ctx)
                           :verified-sender (:sender auth-ctx)
+                          :require-verified-sender? (boolean (:paid-reads-enabled? rt))
                           :voucher-ledger-state @voucher-atom}))
         commit-voucher-charge! (fn [op auth-ctx mres]
                                  (when (and (= :enforce (:metering-mode meter-policy))
                                             (:voucher-verified? mres)
                                             (pos? (long (or (:charged-ech mres) 0)))
                                             (map? (:voucher auth-ctx)))
-                                   (swap! voucher-atom
-                                          (fn [st]
-                                            (first (transport-rpc/reduce-rpc-voucher-charge
-                                                    st
-                                                    {:op op :voucher (:voucher auth-ctx) :req-id (:req-id auth-ctx)}
-                                                    {:current-epoch cur-ep
-                                                     :trusted-dac-anchors anchors
-                                                     :revoked-dacs revoked
-                                                     :charge-amount (:charged-ech mres)}))))))]
+                                   (let [res-box (volatile! nil)]
+                                     (swap! voucher-atom
+                                            (fn [st]
+                                              (let [[st' r] (transport-rpc/reduce-rpc-voucher-charge
+                                                             st
+                                                             {:op op :voucher (:voucher auth-ctx) :req-id (:req-id auth-ctx)}
+                                                             {:current-epoch cur-ep
+                                                              :trusted-dac-anchors anchors
+                                                              :revoked-dacs revoked
+                                                              :charge-amount (:charged-ech mres)})]
+                                                (vreset! res-box r)
+                                                st')))
+                                     (let [r @res-box]
+                                       (when (and (map? r) (not (:ok? r)))
+                                         (log-diagnostic! {:effect :diagnose
+                                                           :type :diagnose
+                                                           :reason :voucher-commit-failed
+                                                           :op op
+                                                           :error (:error r)}))
+                                       r))))]
     {:paid-reads-enabled? (boolean (:paid-reads-enabled? rt))
+     :require-verified-sender? (boolean (:paid-reads-enabled? rt))
+     :defer-voucher-commit-ops #{:datalog-query :blob-get-chunk}
      :current-epoch cur-ep
      :trusted-dac-anchors anchors
      :revoked-dacs revoked
@@ -3672,18 +3687,20 @@
               (if-not (:ok? mres)
                 (cond-> {:ok? false :error (or (:error mres) :storage-voucher-insufficient)}
                   (:diagnose mres) (assoc :diagnose (:diagnose mres)))
-                (do
-                  (commit-voucher-charge! :blob-get-chunk auth-ctx mres)
-                  {:ok? true
-                   :data {:cid req-cid
-                          :offset off
-                          :length (alength slice)
-                          :total_bytes total
-                          :media_type media-type
-                          :media-type media-type
-                          :eof (>= end total)
-                          :bytes slice
-                          :bytes_hex (fressian/bytes->hex slice)}}))))))
+                (let [cres (commit-voucher-charge! :blob-get-chunk auth-ctx mres)]
+                  (if (and (map? cres) (false? (:ok? cres)))
+                    (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
+                      (:diagnose cres) (assoc :diagnose (:diagnose cres)))
+                    {:ok? true
+                     :data {:cid req-cid
+                            :offset off
+                            :length (alength slice)
+                            :total_bytes total
+                            :media_type media-type
+                            :media-type media-type
+                            :eof (>= end total)
+                            :bytes slice
+                            :bytes_hex (fressian/bytes->hex slice)}})))))))
 
       :blob-put
       (fn [{:keys [bytes bytes-hex bytes_hex text media-type media_type subnet]} auth-ctx]
@@ -3720,13 +3737,15 @@
                                                         :sender verified-sender
                                                         :now-ms now-ms})]
                   (if (:applied? sub-res)
-                    (do
-                      (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
-                        (commit-voucher-charge! :blob-put auth-ctx cm))
-                      {:ok? true
-                       :data {:cid (:blob/cid blob)
-                              :size_bytes (alength raw-bytes)
-                              :persisted true}})
+                    (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
+                          cres (commit-voucher-charge! :blob-put auth-ctx cm)]
+                      (if (and (map? cres) (false? (:ok? cres)))
+                        (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
+                          (:diagnose cres) (assoc :diagnose (:diagnose cres)))
+                        {:ok? true
+                         :data {:cid (:blob/cid blob)
+                                :size_bytes (alength raw-bytes)
+                                :persisted true}}))
                     {:ok? false
                      :error (or (:error sub-res) :blob-put-rejected)})))))))
 
@@ -3762,13 +3781,15 @@
                                                         :sender verified-sender
                                                         :now-ms now-ms})]
                   (if (:applied? sub-res)
-                    (do
-                      (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
-                        (commit-voucher-charge! :blob-put-chunk auth-ctx cm))
-                      {:ok? true
-                       :data {:cid norm-cid
-                              :stored? true
-                              :bytes_received sz}})
+                    (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
+                          cres (commit-voucher-charge! :blob-put-chunk auth-ctx cm)]
+                      (if (and (map? cres) (false? (:ok? cres)))
+                        (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
+                          (:diagnose cres) (assoc :diagnose (:diagnose cres)))
+                        {:ok? true
+                         :data {:cid norm-cid
+                                :stored? true
+                                :bytes_received sz}}))
                     {:ok? false
                      :error (or (:error sub-res) :blob-put-rejected)})))))))
 
@@ -3832,10 +3853,12 @@
                                                             :sender verified-sender
                                                             :now-ms now-ms})]
                       (if (:applied? sub-res)
-                        (do
-                          (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
-                            (commit-voucher-charge! :pointer-put auth-ctx cm))
-                          {:ok? true :data {:subnet_id sid :path (or path (:pointer/path norm-ptr)) :persisted true}})
+                        (let [cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))
+                              cres (commit-voucher-charge! :pointer-put auth-ctx cm)]
+                          (if (and (map? cres) (false? (:ok? cres)))
+                            (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
+                              (:diagnose cres) (assoc :diagnose (:diagnose cres)))
+                            {:ok? true :data {:subnet_id sid :path (or path (:pointer/path norm-ptr)) :persisted true}}))
                         {:ok? false :error (or (:error sub-res) :pointer-put-rejected)})))))))))
 
       :directory-lookup
@@ -4042,53 +4065,55 @@
               (swap! def-atom assoc :defense-state (:defense-state run-res))
               (if-not (:ok? run-res)
                 {:ok? false :error (or (:error run-res) :datalog-query-failed) :data (select-keys run-res [:fuel-used :scanned])}
-                (do
-                  (when (and paid? (pos? (long (or (:charged-ech run-res) 0))))
-                    (let [mev {:op :datalog-query
-                               :sender (or (:sender auth-ctx) "anon")
-                               :cid (str "datalog:" (or (:req-id auth-ctx) now-ms))
-                               :bytes-count (long (or (:fuel-used run-res) 0))
-                               :charge-ech (:charged-ech run-res)
-                               :subnet (:subnet-id basis)
-                               :voucher-balance (:balance vchk)
-                               :voucher-present? (:present? vchk)
-                               :voucher-verified? (:ok? vchk)}
-                          cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
-                      (commit-voucher-charge! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))
-                  (let [max-res (long (max 1 (or (get-in rt [:config :max-datalog-results]) (if paid? 4096 256))))]
-                    (if map-q?
-                      (let [d0 (:data run-res)
-                            rows (vec (or (:results d0) (:tuples d0) []))
-                            trunc? (> (count rows) max-res)
-                            capped (if trunc? (subvec rows 0 max-res) rows)
-                            d1 (cond-> (-> d0
-                                           (assoc-in [:basis :subnet-id] srv-sub)
-                                           (assoc :count (count capped)
-                                                  :total-count (count rows)
-                                                  :truncated? trunc?))
-                                 (contains? d0 :results) (assoc :results capped)
-                                 (contains? d0 :tuples) (assoc :tuples capped))]
-                        {:ok? true :data d1})
-                      (let [qres (try
-                                   (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})
-                                   (catch :default e
-                                     (log-diagnostic! {:effect :diagnose
-                                                       :reason :datalog-query-eval-failed
-                                                       :detail (if e (.-message e) "unknown")})
-                                     {:ok? false :error :invalid-datalog-query}))]
-                        (if (:ok? qres)
-                          (let [all-rows (vec (:results qres))
-                                trunc? (> (count all-rows) max-res)
-                                rows (if trunc? (subvec all-rows 0 max-res) all-rows)
-                                out-basis (assoc (or (:basis qres) {}) :subnet-id srv-sub)]
-                            {:ok? true :data {:results rows
-                                              :count (count rows)
-                                              :total-count (count all-rows)
-                                              :truncated? trunc?
-                                              :basis out-basis
-                                              :fuel-used (:fuel-used run-res)
-                                              :scanned (:scanned run-res)}})
-                          {:ok? false :error (or (:error qres) :datalog-query-failed)}))))))))))
+                (let [cres (when (and paid? (pos? (long (or (:charged-ech run-res) 0))))
+                             (let [mev {:op :datalog-query
+                                        :sender (or (:sender auth-ctx) "anon")
+                                        :cid (str "datalog:" (or (:req-id auth-ctx) now-ms))
+                                        :bytes-count (long (or (:fuel-used run-res) 0))
+                                        :charge-ech (:charged-ech run-res)
+                                        :subnet (:subnet-id basis)
+                                        :voucher-balance (:balance vchk)
+                                        :voucher-present? (:present? vchk)
+                                        :voucher-verified? (:ok? vchk)}
+                                   cm (apply-storage-rpc-metering! meter-atom mev (assoc meter-policy :commit? true))]
+                               (commit-voucher-charge! :datalog-query auth-ctx (assoc cm :charged-ech (:charged-ech run-res)))))]
+                  (if (and (map? cres) (false? (:ok? cres)))
+                    (cond-> {:ok? false :error (or (:error cres) :voucher-commit-failed)}
+                      (:diagnose cres) (assoc :diagnose (:diagnose cres)))
+                    (let [max-res (long (max 1 (or (get-in rt [:config :max-datalog-results]) (if paid? 4096 256))))]
+                      (if map-q?
+                        (let [d0 (:data run-res)
+                              rows (vec (or (:results d0) (:tuples d0) []))
+                              trunc? (> (count rows) max-res)
+                              capped (if trunc? (subvec rows 0 max-res) rows)
+                              d1 (cond-> (-> d0
+                                             (assoc-in [:basis :subnet-id] srv-sub)
+                                             (assoc :count (count capped)
+                                                    :total-count (count rows)
+                                                    :truncated? trunc?))
+                                   (contains? d0 :results) (assoc :results capped)
+                                   (contains? d0 :tuples) (assoc :tuples capped))]
+                          {:ok? true :data d1})
+                        (let [qres (try
+                                     (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})
+                                     (catch :default e
+                                       (log-diagnostic! {:effect :diagnose
+                                                         :reason :datalog-query-eval-failed
+                                                         :detail (if e (.-message e) "unknown")})
+                                       {:ok? false :error :invalid-datalog-query}))]
+                          (if (:ok? qres)
+                            (let [all-rows (vec (:results qres))
+                                  trunc? (> (count all-rows) max-res)
+                                  rows (if trunc? (subvec all-rows 0 max-res) all-rows)
+                                  out-basis (assoc (or (:basis qres) {}) :subnet-id srv-sub)]
+                              {:ok? true :data {:results rows
+                                                :count (count rows)
+                                                :total-count (count all-rows)
+                                                :truncated? trunc?
+                                                :basis out-basis
+                                                :fuel-used (:fuel-used run-res)
+                                                :scanned (:scanned run-res)}})
+                            {:ok? false :error (or (:error qres) :datalog-query-failed)})))))))))))
 
       :capability-invoke
       (fn [{:keys [capability-id capability_id subnet-id subnet_id]}]
