@@ -405,3 +405,307 @@
     {:ok? (empty? errors)
      :app "web/app/browser"
      :errors errors}))
+
+;; =============================================================================
+;; BIP-055 PR 3: Pure Per-(app_origin, cid, scope) Session Grant Policy & Reducer
+;; =============================================================================
+
+(def default-app-grant-ttl-ms
+  "Default session TTL (30 minutes) for a user-approved artifact-app capability grant."
+  (* 30 60 1000))
+
+(def default-max-app-grants
+  "Maximum bounded concurrent session grants retained before FIFO eviction."
+  32)
+
+(def ^:private forbidden-app-cmds
+  #{"export" "export-keys" "export-state" "import-state" "keystore" "passphrase"
+    "rotate-keys" "shutdown" "stop" "delete-state" "reset-network-state"})
+
+(def ^:private allowed-mealy-rpc-ops
+  #{"mealy/launch" "mealy/chat" "mealy/traces" "mealy/list" "mealy/stop"})
+
+(defn parse-app-origin
+  "Purely parses `bitecho-app://<authority>/<path>` into `{:ok? true :authority ... :path ...}`.
+   Rejects non-`bitecho-app://` schemes, empty authority/path, traversal (`..`), and control chars."
+  [raw-origin]
+  (let [s (str/trim (str (or raw-origin "")))]
+    (cond
+      (not (str/starts-with? s "bitecho-app://"))
+      {:ok? false :error :invalid-app-origin-scheme}
+
+      (re-find #"[\u0000-\u001f\\]" s)
+      {:ok? false :error :invalid-app-origin-chars}
+
+      :else
+      (let [rest-str (subs s (count "bitecho-app://"))
+            slash-idx (str/index-of rest-str "/")]
+        (if (or (nil? slash-idx) (zero? slash-idx) (>= (inc slash-idx) (count rest-str)))
+          {:ok? false :error :invalid-app-origin-format}
+          (let [auth (subs rest-str 0 slash-idx)
+                path (subs rest-str (inc slash-idx))
+                segs (str/split path #"/")]
+            (cond
+              (not (re-matches #"[a-zA-Z0-9._-]+" auth))
+              {:ok? false :error :invalid-app-origin-authority}
+
+              (or (str/blank? path) (some #(= ".." %) segs))
+              {:ok? false :error :invalid-app-origin-path}
+
+              :else
+              {:ok? true :authority auth :path path})))))))
+
+(defn classify-app-rpc-scope
+  "Classifies a bridged artifact-app JSON-RPC request into:
+   - `:public-read`    (no user data: `ping`, `tools/list`, `bitecho_node` `status`/`peers`/`subnets`)
+   - `:sensitive-read` (user inbox/chat/artifacts/rpc-responses — requires per-`(app_origin, cid)` confirm, Axiom M1)
+   - `:mutation`       (mutating RPCs incl. `bitecho_ctl` `rpc` `:mealy/*`, `bitecho_send`, `bitecho_connect`)
+   - `:forbidden`      (key/export/passphrase/admin commands — always denied)."
+  [method tool-name raw-args]
+  (let [m (str (or method ""))
+        t (str (or tool-name ""))
+        args (if (map? raw-args) raw-args {})
+        op (str (or (get args "op") (get args :op) ""))
+        cmd (str (or (get args "cmd") (get args :cmd) ""))
+        nested-args (or (get args "args") (get args :args))
+        nested-op (when (map? nested-args)
+                    (str (or (get nested-args "op") (get nested-args :op) "")))]
+    (cond
+      (contains? #{"ping" "tools/list"} m)
+      :public-read
+
+      (not= "tools/call" m)
+      :forbidden
+
+      (and (= t "bitecho_ctl") (contains? forbidden-app-cmds (str/lower-case cmd)))
+      :forbidden
+
+      (and (= t "bitecho_node") (contains? #{"status" "peers" "subnets"} op))
+      :public-read
+
+      (or (and (= t "bitecho_node") (= op "inbox_list"))
+          (and (= t "bitecho_chat") (contains? #{"list" "history"} op))
+          (and (= t "bitecho_storage") (contains? #{"artifact_get" "artifact_list"} op))
+          (contains? #{"bitecho_inbox" "bitecho_wait"} t)
+          (and (= t "bitecho_ctl") (contains? #{"inbox" "wait" "wait-event" "rpc-responses"} cmd)))
+      :sensitive-read
+
+      (or (and (= t "bitecho_ctl")
+               (= cmd "rpc")
+               (contains? allowed-mealy-rpc-ops nested-op))
+          (contains? #{"bitecho_send" "bitecho_connect"} t)
+          (and (= t "bitecho_storage") (= op "artifact_put")))
+      :mutation
+
+      :else
+      :forbidden)))
+
+(defn verify-app-grant-identity
+  "Pure Axiom M2 check: verifies that an attributed artifact app's `(app-origin, app-cid)`
+   matches an independently cryptographically verified pointer (`pointer-sig-ok? true`,
+   matching authority, path, and target CID). Fails closed on any mismatch."
+  [{:keys [app-origin app-cid pointer-authority pointer-path pointer-target-cid pointer-sig-ok?]}]
+  (let [parsed (parse-app-origin app-origin)
+        norm-cid (when (string? app-cid) (str/lower-case (str/trim app-cid)))
+        norm-target (when (string? pointer-target-cid) (str/lower-case (str/trim pointer-target-cid)))
+        norm-auth (when (string? pointer-authority) (str/lower-case (str/trim pointer-authority)))]
+    (cond
+      (not (:ok? parsed))
+      {:ok? false :error (:error parsed)}
+
+      (not (and norm-cid (re-matches #"[a-f0-9]{64}" norm-cid)))
+      {:ok? false :error :invalid-app-cid}
+
+      (not (true? pointer-sig-ok?))
+      {:ok? false :error :app-origin-pointer-unverified}
+
+      (not= (str/lower-case (:authority parsed)) norm-auth)
+      {:ok? false :error :app-origin-authority-mismatch}
+
+      (not= (:path parsed) (str (or pointer-path "")))
+      {:ok? false :error :app-origin-path-mismatch}
+
+      (not= norm-cid norm-target)
+      {:ok? false :error :app-origin-cid-mismatch}
+
+      :else
+      {:ok? true
+       :app-origin app-origin
+       :cid norm-cid
+       :authority (:authority parsed)
+       :path (:path parsed)
+       :grant-key [app-origin norm-cid]})))
+
+(def ^:private forbidden-caller-app-keys
+  #{"apporigin" "appcid" "capabilityscope" "hostapporigin" "hostappcid"})
+
+(def ^:private smuggled-session-keys
+  #{"sessionid" "to"})
+
+(defn- normalize-key-canon
+  [k]
+  (let [s (cond (keyword? k) (name k) (string? k) k :else (str k))]
+    (-> s str/lower-case (str/replace #"[-_]" ""))))
+
+(defn contains-smuggled-session-key?
+  "Returns true if `arguments` or nested `args` contains any canonicalized `session_id`/`sessionId`/`to` key (Lumen H2)."
+  [raw-args]
+  (let [args (if (map? raw-args) raw-args {})
+        nested (let [a (or (get args "args") (get args :args))]
+                 (if (map? a) a {}))]
+    (boolean
+     (some (fn [m]
+             (some (fn [[k v]]
+                     (and (contains? smuggled-session-keys (normalize-key-canon k))
+                          (some? v)
+                          (not (str/blank? (str v)))))
+                   m))
+           [args nested]))))
+
+(defn strip-caller-app-fields
+  "Recursively strips caller-supplied `app_origin`/`app_cid`/`capability_scope`/`_host_*` keys
+   from `val`, failing closed with `{:ok? false :error :relay-params-depth-exceeded}` if nesting
+   depth exceeds 16 (Lumen H2 / Axiom L2)."
+  ([val] (strip-caller-app-fields val 0))
+  ([val depth]
+   (cond
+     (> depth 16)
+     {:ok? false :error :relay-params-depth-exceeded}
+
+     (map? val)
+     (reduce-kv
+      (fn [acc k v]
+        (if (contains? forbidden-caller-app-keys (normalize-key-canon k))
+          acc
+          (let [res (strip-caller-app-fields v (inc depth))]
+            (if-not (:ok? res)
+              (reduced res)
+              (assoc-in acc [:value k] (:value res))))))
+      {:ok? true :value {}}
+      val)
+
+     (vector? val)
+     (reduce
+      (fn [acc item]
+        (let [res (strip-caller-app-fields item (inc depth))]
+          (if-not (:ok? res)
+            (reduced res)
+            (update acc :value conj (:value res)))))
+      {:ok? true :value []}
+      val)
+
+     :else
+     {:ok? true :value val})))
+
+(defn validate-attributed-bc-request
+  "Purely validates an attributed `BroadcastChannel` JSON-RPC 2.0 request before grant handling (Lumen H3):
+   - Ignores JSON-RPC responses (no `method`) and `notifications/*` (`{:action :ignore}`).
+   - Validates `jsonrpc == \"2.0\"`, `id` present, `params` nil-or-map, `arguments` nil-or-map,
+     and for `bitecho_ctl`, `args` nil-or-map (returning `{:action :reject :code -32602 ...}` otherwise)."
+  [raw-req]
+  (cond
+    (not (map? raw-req))
+    {:action :ignore}
+
+    (or (nil? (get raw-req "method"))
+        (str/starts-with? (str (get raw-req "method")) "notifications/"))
+    {:action :ignore}
+
+    (or (not= "2.0" (get raw-req "jsonrpc"))
+        (nil? (get raw-req "id")))
+    {:action :reject :code -32600 :message "Invalid JSON-RPC 2.0 request"}
+
+    (let [p (get raw-req "params")]
+      (and (some? p) (not (map? p))))
+    {:action :reject :code -32602 :message "Invalid params: expected object"}
+
+    :else
+    (let [params (or (get raw-req "params") {})
+          tool-name (str (or (get params "name") ""))
+          raw-args (get params "arguments")]
+      (cond
+        (and (some? raw-args) (not (map? raw-args)))
+        {:action :reject :code -32602 :message "Invalid tool arguments: expected object"}
+
+        (and (= tool-name "bitecho_ctl")
+             (let [sub (when (map? raw-args) (get raw-args "args"))]
+               (and (some? sub) (not (map? sub)))))
+        {:action :reject :code -32602 :message "Invalid bitecho_ctl args: expected object"}
+
+        :else
+        {:action :ok :req raw-req}))))
+
+(defn init-app-grant-state
+  "Initializes pure session-scoped artifact-app grant state (stored inside `browser-runtime-atom`)."
+  ([] (init-app-grant-state nil))
+  ([opts]
+   {:grants {}
+    :order []
+    :ttl-ms (or (:ttl-ms opts) default-app-grant-ttl-ms)
+    :max-grants (or (:max-grants opts) default-max-app-grants)
+    :counters {:approved 0 :denied 0 :revoked 0}}))
+
+(defn check-app-grant
+  "Purely checks whether `[app-origin cid scope]` has an unexpired grant at `now-ms`."
+  [state app-origin cid scope now-ms]
+  (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))
+        k [app-origin norm-cid scope]
+        entry (get-in state [:grants k])]
+    (cond
+      (nil? entry)
+      {:granted? false :reason :no-grant}
+
+      (and (integer? now-ms) (> now-ms (:expires-at-ms entry)))
+      {:granted? false :reason :grant-expired}
+
+      :else
+      {:granted? true :expires-at-ms (:expires-at-ms entry)})))
+
+(defn transition-app-grants
+  "Pure `(transition-app-grants state event) -> [new-state effects]` reducer for artifact-app grants (Rules 2, 4, 5)."
+  [state {:keys [type app-origin cid scope now-ms] :as _event}]
+  (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))]
+    (case type
+      :grant
+      (let [k [app-origin norm-cid scope]
+            ttl (:ttl-ms state default-app-grant-ttl-ms)
+            max-g (:max-grants state default-max-app-grants)
+            ts (if (integer? now-ms) now-ms 0)
+            entry {:app-origin app-origin
+                   :cid norm-cid
+                   :scope scope
+                   :granted-at-ms ts
+                   :expires-at-ms (+ ts ttl)}
+            order0 (vec (remove #(= % k) (:order state [])))
+            order1 (conj order0 k)
+            evict-k (when (> (count order1) max-g) (first order1))
+            order2 (if evict-k (subvec order1 1) order1)
+            grants' (cond-> (assoc (:grants state {}) k entry)
+                      evict-k (dissoc evict-k))]
+        [(-> state
+             (assoc :grants grants' :order order2)
+             (update-in [:counters :approved] (fnil inc 0)))
+         [{:effect :diagnose :reason :app-grant-approved :app-origin app-origin :cid norm-cid :scope scope}]])
+
+      :deny
+      [(update-in state [:counters :denied] (fnil inc 0))
+       [{:effect :diagnose :reason :app-grant-denied :app-origin app-origin :cid norm-cid :scope scope}]]
+
+      :revoke
+      (let [matching (set (filter (fn [[o c _]] (and (= o app-origin) (or (nil? norm-cid) (= c norm-cid))))
+                                  (keys (:grants state {}))))
+            grants' (apply dissoc (:grants state {}) matching)
+            order' (vec (remove matching (:order state [])))]
+        [(-> state
+             (assoc :grants grants' :order order')
+             (update-in [:counters :revoked] (fnil + 0) (count matching)))
+         [{:effect :diagnose :reason :app-grant-revoked :app-origin app-origin :cid norm-cid :count (count matching)}]])
+
+      :revoke-all
+      (let [cnt (count (:grants state {}))]
+        [(-> state
+             (assoc :grants {} :order [])
+             (update-in [:counters :revoked] (fnil + 0) cnt))
+         [{:effect :diagnose :reason :app-grant-revoked-all :count cnt}]])
+
+      [state [{:effect :diagnose :reason :unknown-app-grant-event :type type}]])))

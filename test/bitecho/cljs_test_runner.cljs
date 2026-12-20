@@ -39,6 +39,7 @@
             [bitecho.bip054-pr2-shells-and-studio-app-test]
             [bitecho.bip055-pr1-artifact-browser-core-test]
             [bitecho.bip055-pr2-artifact-browser-assets-test]
+            [bitecho.bip055-pr3-app-grants-and-hardening-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
             [bitecho.browser-keystore-locked-and-cli-hygiene-test]
@@ -332,6 +333,7 @@
                'bitecho.bip054-pr2-shells-and-studio-app-test
                'bitecho.bip055-pr1-artifact-browser-core-test
                'bitecho.bip055-pr2-artifact-browser-assets-test
+               'bitecho.bip055-pr3-app-grants-and-hardening-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

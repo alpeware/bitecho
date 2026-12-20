@@ -1,0 +1,177 @@
+(ns bitecho.bip055-pr3-app-grants-and-hardening-test
+  "Strict TDD & Generative Property Tests for BIP-055 PR 3 (Rules 1-6):
+   - Pure per-`(app_origin, cid, scope)` session grant state machine (`artifact_browser.cljc`).
+   - Axiom M1: sensitive reads (`inbox_list`, `bitecho_chat` `list`/`history`, `artifact_get`,
+     `rpc-responses`) require explicit `:sensitive-read` grant (never ambient `:public-read`).
+   - Axiom M2: independent key-holder pointer verification (`verify-app-grant-identity`)
+     fails closed on forged `app_origin`, CID mismatch, or unverified pointer signature.
+   - Axiom L1: `/sandbox-frame` restricts to `GET`/`HEAD` (`405` otherwise) + `browser.js`
+     has a bounded `/sandbox-frame` ready/mounted timeout.
+   - Axiom L2: `browser.js` `stripCallerAppFields` rejects nesting depth > 16."
+  (:require [bitecho.index.artifact-browser :as ab]
+            [bitecho.light-node.mcp-bridge :as mcp-bridge]
+            #?(:clj [clojure.string :as str])
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(def ^:private gen-hex-64
+  (gen/fmap #(apply str %) (gen/vector (gen/elements (seq "0123456789abcdef")) 64)))
+
+(def ^:private gen-authority
+  (gen/fmap #(str "302a300506032b6570032100" %) gen-hex-64))
+
+(def ^:private gen-safe-path
+  (gen/fmap (fn [[dir file ext]] (str dir "/" file ext))
+            (gen/tuple (gen/elements ["plans" "apps" "docs" "web"])
+                       (gen/elements ["mealy-studio" "notes" "index" "report"])
+                       (gen/elements [".html" ".md" ".json"]))))
+
+(deftest prop-app-origin-roundtrip-and-malformed-rejection
+  (testing "Generative: parse-app-origin roundtrips valid bitecho-app:// origins and rejects traversal/external schemes"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [auth gen-authority
+                              path gen-safe-path]
+                             (let [origin (str "bitecho-app://" auth "/" path)
+                                   parsed (ab/parse-app-origin origin)]
+                               (and (true? (:ok? parsed))
+                                    (= auth (:authority parsed))
+                                    (= path (:path parsed))))))]
+      (is (true? (:result res)) (pr-str res)))
+    (is (false? (:ok? (ab/parse-app-origin "https://evil.example/app.html"))))
+    (is (false? (:ok? (ab/parse-app-origin "bitecho-app://bad..auth/../secret.html"))))
+    (is (false? (:ok? (ab/parse-app-origin "bitecho-app://onlyauth"))))))
+
+(deftest prop-app-grant-lifecycle-cid-rotation-scope-isolation-and-ttl
+  (testing "Generative: grant is pinned to [app-origin cid scope], expires at TTL, and never escalates across scopes or CIDs"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [auth gen-authority
+                              path gen-safe-path
+                              cid1 gen-hex-64
+                              cid2 gen-hex-64
+                              t0 (gen/choose 1000000 9000000)]
+                             (let [origin (str "bitecho-app://" auth "/" path)
+                                   st0 (ab/init-app-grant-state {:ttl-ms 60000 :max-grants 8})
+                                   [st1 eff1] (ab/transition-app-grants
+                                               st0
+                                               {:type :grant :app-origin origin :cid cid1 :scope :sensitive-read :now-ms t0})
+                                   chk-same (ab/check-app-grant st1 origin cid1 :sensitive-read (+ t0 1000))
+                                   chk-mut (ab/check-app-grant st1 origin cid1 :mutation (+ t0 1000))
+                                   chk-expired (ab/check-app-grant st1 origin cid1 :sensitive-read (+ t0 60001))
+                                   chk-rot (if (= cid1 cid2)
+                                             {:granted? false}
+                                             (ab/check-app-grant st1 origin cid2 :sensitive-read (+ t0 1000)))
+                                   [st2 eff2] (ab/transition-app-grants st1 {:type :revoke :app-origin origin :cid cid1})
+                                   chk-revoked (ab/check-app-grant st2 origin cid1 :sensitive-read (+ t0 1000))]
+                               (and (true? (:granted? chk-same))
+                                    (false? (:granted? chk-mut))
+                                    (false? (:granted? chk-expired))
+                                    (false? (:granted? chk-rot))
+                                    (false? (:granted? chk-revoked))
+                                    (= :diagnose (:effect (first eff1)))
+                                    (= :app-grant-approved (:reason (first eff1)))
+                                    (= :diagnose (:effect (first eff2)))
+                                    (= :app-grant-revoked (:reason (first eff2)))))))]
+      (is (true? (:result res)) (pr-str res)))))
+
+(deftest test-axiom-m1-sensitive-reads-require-grant-and-never-ambient
+  (testing "Axiom M1: stranger-signed pointer app calling inbox_list / chat history / artifact_get / rpc-responses requires :sensitive-read"
+    (is (= :public-read (ab/classify-app-rpc-scope "ping" nil nil)))
+    (is (= :public-read (ab/classify-app-rpc-scope "tools/list" nil nil)))
+    (is (= :public-read (ab/classify-app-rpc-scope "tools/call" "bitecho_node" {"op" "status"})))
+    (is (= :sensitive-read (ab/classify-app-rpc-scope "tools/call" "bitecho_node" {"op" "inbox_list"})))
+    (is (= :sensitive-read (ab/classify-app-rpc-scope "tools/call" "bitecho_chat" {"op" "history"})))
+    (is (= :sensitive-read (ab/classify-app-rpc-scope "tools/call" "bitecho_storage" {"op" "artifact_get"})))
+    (is (= :sensitive-read (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "rpc-responses"})))
+    (is (= :mutation (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "rpc" "args" {"op" "mealy/launch"}})))
+    (is (= :mutation (ab/classify-app-rpc-scope "tools/call" "bitecho_send" {"text" "hi"})))
+    (is (= :forbidden (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" {"cmd" "export-keys"})))))
+
+(deftest test-axiom-m2-independent-key-holder-pointer-verification
+  (let [auth "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
+        path "plans/mealy-studio.html"
+        cid  "2677e1ddefb37a781d80e2b30903e4b5db3b4f23b6748ab796b33b05144933c9"
+        origin (str "bitecho-app://" auth "/" path)]
+    (testing "Valid independently verified pointer passes"
+      (let [res (ab/verify-app-grant-identity
+                 {:app-origin origin
+                  :app-cid cid
+                  :pointer-authority auth
+                  :pointer-path path
+                  :pointer-target-cid cid
+                  :pointer-sig-ok? true})]
+        (is (true? (:ok? res)))
+        (is (= [origin cid] (:grant-key res)))))
+
+    (testing "Forged app_origin, CID mismatch, or unverified pointer fails closed"
+      (is (= :app-origin-pointer-unverified
+             (:error (ab/verify-app-grant-identity
+                      {:app-origin origin
+                       :app-cid cid
+                       :pointer-authority auth
+                       :pointer-path path
+                       :pointer-target-cid cid
+                       :pointer-sig-ok? false}))))
+      (is (= :app-origin-authority-mismatch
+             (:error (ab/verify-app-grant-identity
+                      {:app-origin origin
+                       :app-cid cid
+                       :pointer-authority "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                       :pointer-path path
+                       :pointer-target-cid cid
+                       :pointer-sig-ok? true}))))
+      (is (= :app-origin-cid-mismatch
+             (:error (ab/verify-app-grant-identity
+                      {:app-origin origin
+                       :app-cid cid
+                       :pointer-authority auth
+                       :pointer-path path
+                       :pointer-target-cid "0000000000000000000000000000000000000000000000000000000000000000"
+                       :pointer-sig-ok? true})))))))
+
+(deftest test-lumen-h2-h3-smuggle-stripping-and-bc-shape-validation
+  (testing "Lumen H2: canonical sessionId/session_id/to smuggling detection & deep caller-field stripping"
+    (is (true? (ab/contains-smuggled-session-key? {"cmd" "rpc" "sessionId" "victim-session-123"})))
+    (is (true? (ab/contains-smuggled-session-key? {"cmd" "rpc" "args" {"session_id" "victim-1"}})))
+    (is (true? (ab/contains-smuggled-session-key? {"cmd" "rpc" "args" {"to" "victim-peer"}})))
+    (is (false? (ab/contains-smuggled-session-key? {"cmd" "rpc" "args" {"peer" "pk" "op" "mealy/list"}})))
+    (let [stripped (ab/strip-caller-app-fields
+                    {"name" "bitecho_ctl"
+                     "arguments" {"cmd" "rpc"
+                                  "capability_scope" "elevated"
+                                  "app_origin" "bitecho-app://evil/x.html"
+                                  "args" {"peer" "pk" "op" "mealy/launch" "appCid" "deadbeef"}}})]
+      (is (true? (:ok? stripped)))
+      (is (nil? (get-in stripped [:value "arguments" "capability_scope"])))
+      (is (nil? (get-in stripped [:value "arguments" "app_origin"])))
+      (is (nil? (get-in stripped [:value "arguments" "args" "appCid"])))
+      (is (= "mealy/launch" (get-in stripped [:value "arguments" "args" "op"]))))
+    (let [deep-obj (reduce (fn [acc _] {"a" acc}) {"app_origin" "evil"} (range 18))]
+      (is (= {:ok? false :error :relay-params-depth-exceeded}
+             (ab/strip-caller-app-fields deep-obj)))))
+
+  (testing "Lumen H3: reply_channel reflection rejected, responses ignored, non-map args -> -32602"
+    (is (false? (mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1")))
+    (is (true? (mcp-bridge/valid-bc-reply-channel? "bitecho-mcp-v1/reply/0123456789abcdef01234567")))
+    (is (= :ignore (:action (ab/validate-attributed-bc-request {"jsonrpc" "2.0" "id" 302 "result" {"ok" true}}))))
+    (let [bad (ab/validate-attributed-bc-request
+               {"jsonrpc" "2.0" "id" 303 "method" "tools/call"
+                "params" {"name" "bitecho_ctl" "arguments" {"cmd" "rpc" "args" "not-a-map"}}})]
+      (is (= :reject (:action bad)))
+      (is (= -32602 (:code bad))))))
+
+#?(:clj
+   (deftest test-pr3-l1-l2-shell-hardening-invariants
+     (let [js (slurp "web/app/browser/browser.js")
+           fn-cljs (slurp "src/bitecho/full_node_main.cljs")
+           http-clj (slurp "src/bitecho/shell/http.clj")]
+       (testing "Axiom L1: /sandbox-frame timeout in browser.js + strict GET/HEAD method check in Node & JVM"
+         (is (str/includes? js "SANDBOX_MOUNT_TIMEOUT_MS"))
+         (is (str/includes? js "sandbox-frame-timeout"))
+         (is (str/includes? fn-cljs "Method Not Allowed"))
+         (is (str/includes? http-clj "Method Not Allowed")))
+       (testing "Axiom L2: browser.js rejects params nesting depth > 16"
+         (is (str/includes? js "relay-params-depth-exceeded"))))))

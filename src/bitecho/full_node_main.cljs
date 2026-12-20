@@ -4623,15 +4623,21 @@
             (str/starts-with? subpath "dist/")
             (handle-dist-request! req res config rt raw-path query-str method extra-hdrs limiter-atom)
 
-            ;; BIP-055 PR 2: Static opaque-origin HTML artifact host outside /app/* CSP boundary
+            ;; BIP-055 PR 2/PR 3: Static opaque-origin HTML artifact host outside /app/* CSP boundary (strict GET/HEAD)
             (= raw-path "/sandbox-frame")
-            (let [body artifact-browser/sandbox-frame-html
-                  buf (.from js/Buffer body "utf8")
-                  hdrs (merge extra-hdrs
-                              artifact-browser/sandbox-frame-headers
-                              {"Content-Length" (.-length buf)})]
-              (.writeHead res 200 (clj->js hdrs))
-              (if (= method "HEAD") (.end res) (.end res buf)))
+            (if-not (or (= method "GET") (= method "HEAD"))
+              (do
+                (.writeHead res 405 (clj->js (merge extra-hdrs
+                                                    {"Allow" "GET, HEAD"
+                                                     "Content-Type" "text/plain; charset=utf-8"})))
+                (.end res "Method Not Allowed\n"))
+              (let [body artifact-browser/sandbox-frame-html
+                    buf (.from js/Buffer body "utf8")
+                    hdrs (merge extra-hdrs
+                                artifact-browser/sandbox-frame-headers
+                                {"Content-Length" (.-length buf)})]
+                (.writeHead res 200 (clj->js hdrs))
+                (if (= method "HEAD") (.end res) (.end res buf))))
 
             ;; BIP-026 S6.4: Permanent HTTP 301 redirect GET /app -> /app/ (preserving ?query)
             (= raw-path "/app")

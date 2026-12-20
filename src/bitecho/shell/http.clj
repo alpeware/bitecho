@@ -1108,11 +1108,16 @@
                        :response/headers {"Content-Type" "text/plain; charset=utf-8"}
                        :response/body "Not Found\n"})))
 
-                ;; BIP-055 PR 2: Static opaque-origin HTML artifact host outside /app/* CSP boundary
+                ;; BIP-055 PR 2/PR 3: Static opaque-origin HTML artifact host outside /app/* CSP boundary (strict GET/HEAD)
                 (= raw-path "/sandbox-frame")
-                {:response/status 200
-                 :response/headers artifact-browser/sandbox-frame-headers
-                 :response/body (when (not= method :HEAD) artifact-browser/sandbox-frame-html)}
+                (if-not (or (= method :GET) (= method :HEAD))
+                  {:response/status 405
+                   :response/headers {"Allow" "GET, HEAD"
+                                      "Content-Type" "text/plain; charset=utf-8"}
+                   :response/body "Method Not Allowed\n"}
+                  {:response/status 200
+                   :response/headers artifact-browser/sandbox-frame-headers
+                   :response/body (when (not= method :HEAD) artifact-browser/sandbox-frame-html)})
 
                 ;; BIP-026 S6.4: Permanent HTTP 301 redirect GET /app -> /app/ (preserving ?query)
                 (= raw-path "/app")

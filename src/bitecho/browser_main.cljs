@@ -24,6 +24,7 @@
             [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.errors.core :as errors]
             [bitecho.fressian :as fressian]
+            [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.index.statusz-dashboard :as statusz-dashboard]
             [bitecho.index.tracker :as tracker]
             [bitecho.index.tracker-dashboard :as tracker-dashboard]
@@ -4242,6 +4243,32 @@
       (notify-ui-listeners!)
       #js {:ok true :stopped true})))
 
+(defn- record-verified-app-pointer!
+  "Records a cryptographically verified pointer (`data/verify-pointer :ok? true`) in
+   `browser-runtime-atom` `:verified-app-pointers` (bounded FIFO max 64 entries, Axiom M2 / L1)."
+  [authority path cid]
+  (let [eff-cid (when (string? cid) (str/lower-case (str/trim cid)))]
+    (when (and (string? authority) (not (str/blank? authority))
+               (string? path) (not (str/blank? path))
+               (string? eff-cid) (re-matches #"[a-f0-9]{64}" eff-cid))
+      (let [app-origin (str "bitecho-app://" authority "/" path)
+            k [app-origin eff-cid]]
+        (swap! browser-runtime-atom
+               (fn [rt]
+                 (let [order0 (vec (remove #(= % k) (:verified-app-pointers-order rt [])))
+                       order1 (conj order0 k)
+                       evict-k (when (> (count order1) 64) (first order1))
+                       order2 (if evict-k (subvec order1 1) order1)
+                       m0 (:verified-app-pointers rt {})
+                       m1 (cond-> (assoc m0 k {:authority authority
+                                               :path path
+                                               :target-cid eff-cid
+                                               :sig-ok? true})
+                            evict-k (dissoc evict-k))]
+                   (assoc rt
+                          :verified-app-pointers m1
+                          :verified-app-pointers-order order2))))))))
+
 (declare fetch-remote-artifact-fallback!)
 (declare execute-http-post-directory!)
 (declare fetch-remote-directory-fallback!)
@@ -4480,7 +4507,14 @@
                            (fetch-remote-artifact-fallback! node-atom cmd-map resp resolve)
 
                            :else
-                           (resolve (clj->js resp))))))
+                           (do
+                             (when (and (= "artifact-get" eff-verb)
+                                        (true? (get resp "ok"))
+                                        (true? (get resp "signature_verified")))
+                               (record-verified-app-pointer! (get resp "authority")
+                                                             (get resp "path")
+                                                             (get resp "cid")))
+                             (resolve (clj->js resp)))))))
                    dispatch-after-sci!
                    (fn []
                      ;; BIP-025 F7: Read-through hydration from IDB "bitecho-blob-cache" on storage-get / artifact-get hot miss.
@@ -6085,6 +6119,9 @@
                                ;; Axiom/Prism M1: derive signature_verified strictly from cryptographic data/verify-pointer
                                sig-verified? (boolean (and (map? ptr-meta)
                                                            (true? (:ok? (data/verify-pointer ptr-meta)))))
+                               eff-cid (str/lower-case (str (or (gobj/get bres "cid") target-cid "")))
+                               _ (when sig-verified?
+                                   (record-verified-app-pointer! (:pointer/authority ptr-meta) resolved-path eff-cid))
                                out (cond-> {"ok" true
                                             "cid" (or (gobj/get bres "cid") target-cid)
                                             "subnet_id" resolved-sub
@@ -7608,6 +7645,226 @@
                            "unmount" (fn [] (.removeEventListener win-target "message" on-msg))
                            "stats" (fn [] (clj->js @stats-atom))
                            "diagnostics" (fn [] (clj->js (:diagnostics @stats-atom)))})))))
+         verify-attributed-app-in-host!
+         (fn [app-origin app-cid]
+           (let [norm-cid (when (string? app-cid) (str/lower-case (str/trim app-cid)))
+                 cached (get-in @browser-runtime-atom [:verified-app-pointers [app-origin norm-cid]])
+                 parsed (artifact-browser/parse-app-origin app-origin)
+                 ;; Lumen H1 + L1: check live local pointers under [:light-state :artifact-pointers] & [:light-state :pointers]
+                 live-matches
+                 (when (and (:ok? parsed) @active-node-atom)
+                   (let [ls (:light-state @@active-node-atom)
+                         all-ptrs (concat (vals (:artifact-pointers ls))
+                                          (vals (:pointers ls)))]
+                     (keep (fn [p]
+                             (when (and (map? p)
+                                        (= (:path parsed) (:pointer/path p))
+                                        (= (str/lower-case (:authority parsed))
+                                           (str/lower-case (str (or (:pointer/authority p) ""))))
+                                        (true? (:ok? (data/verify-pointer p))))
+                               {:authority (:pointer/authority p)
+                                :path (:pointer/path p)
+                                :target-cid (str/lower-case (str (or (:pointer/target p) "")))
+                                :sig-ok? true}))
+                           all-ptrs)))
+                 live-exact (some #(when (= norm-cid (:target-cid %)) %) live-matches)
+                 live-rotated? (and (nil? live-exact) (boolean (seq live-matches)))
+                 eff (cond
+                       live-exact live-exact
+                       live-rotated? nil
+                       :else cached)]
+             (artifact-browser/verify-app-grant-identity
+              {:app-origin app-origin
+               :app-cid norm-cid
+               :pointer-authority (:authority eff)
+               :pointer-path (:path eff)
+               :pointer-target-cid (:target-cid eff)
+               :pointer-sig-ok? (true? (:sig-ok? eff))})))
+         prompt-app-grant-modal!
+         (fn [{:keys [app-origin cid authority scope tool cmd op peer]}]
+           (if-not (and (exists? js/document) (.-body js/document))
+             (js/Promise.resolve false)
+             (js/Promise.
+              (fn [resolve _]
+                (let [overlay (.createElement js/document "div")
+                      card (.createElement js/document "div")
+                      title (.createElement js/document "h3")
+                      body (.createElement js/document "div")
+                      btn-row (.createElement js/document "div")
+                      allow-btn (.createElement js/document "button")
+                      deny-btn (.createElement js/document "button")
+                      finish! (fn [ok?]
+                                (when (.-parentNode overlay)
+                                  (.removeChild (.-parentNode overlay) overlay))
+                                (resolve (boolean ok?)))]
+                  (set! (.-cssText (.-style overlay))
+                        "position:fixed;inset:0;z-index:999999;background:rgba(2,6,23,0.78);display:flex;align-items:center;justify-content:center;font-family:ui-sans-serif,system-ui,sans-serif;")
+                  (set! (.-cssText (.-style card))
+                        "background:#0f172a;color:#e2e8f0;border:1px solid #38bdf8;border-radius:10px;padding:18px;max-width:520px;width:92%;box-shadow:0 16px 40px rgba(0,0,0,0.6);")
+                  (set! (.-cssText (.-style title)) "margin:0 0 10px;font-size:15px;color:#38bdf8;")
+                  (set! (.-textContent title)
+                        (str "BitEcho Artifact App Permission Request (" (str/upper-case (name scope)) ")"))
+                  (set! (.-cssText (.-style body))
+                        "font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all;background:#0b1220;padding:10px;border-radius:6px;border:1px solid #334155;margin-bottom:14px;")
+                  (set! (.-textContent body)
+                        (str "App Origin: " app-origin "\n"
+                             "Author: " authority "\n"
+                             "Verified CID: " cid "\n"
+                             "Scope: " (name scope) "\n"
+                             "Tool: " tool (when (not (str/blank? (str cmd))) (str " / " cmd))
+                             (when (not (str/blank? (str op))) (str " (" op ")"))
+                             (when (not (str/blank? (str peer))) (str "\nTarget Peer: " peer))))
+                  (set! (.-cssText (.-style btn-row)) "display:flex;gap:10px;justify-content:flex-end;")
+                  (set! (.-textContent deny-btn) "Deny")
+                  (set! (.-cssText (.-style deny-btn))
+                        "padding:8px 14px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font-weight:600;")
+                  (set! (.-textContent allow-btn) "Allow for Session (30m)")
+                  (set! (.-cssText (.-style allow-btn))
+                        "padding:8px 14px;border-radius:6px;border:1px solid #0284c7;background:#0284c7;color:#fff;cursor:pointer;font-weight:600;")
+                  (.addEventListener deny-btn "click" (fn [_] (finish! false)))
+                  (.addEventListener allow-btn "click" (fn [_] (finish! true)))
+                  (.appendChild btn-row deny-btn)
+                  (.appendChild btn-row allow-btn)
+                  (.appendChild card title)
+                  (.appendChild card body)
+                  (.appendChild card btn-row)
+                  (.appendChild overlay card)
+                  (.appendChild (.-body js/document) overlay))))))
+         enqueue-app-grant-check!
+         (fn [{:keys [app-origin cid scope] :as modal-opts}]
+           (let [prev (or (:grant-modal-tail @browser-runtime-atom) (js/Promise.resolve nil))
+                 next-p (.then prev
+                               (fn [_]
+                                 (let [grant-st (or (:app-grants @browser-runtime-atom)
+                                                    (artifact-browser/init-app-grant-state))
+                                       chk (artifact-browser/check-app-grant grant-st app-origin cid scope (.now js/Date))]
+                                   (if (:granted? chk)
+                                     true
+                                     (-> (prompt-app-grant-modal! modal-opts)
+                                         (.then (fn [approved?]
+                                                  (let [ev-type (if approved? :grant :deny)
+                                                        cur-st (or (:app-grants @browser-runtime-atom)
+                                                                   (artifact-browser/init-app-grant-state))
+                                                        [st' _effs] (artifact-browser/transition-app-grants
+                                                                     cur-st
+                                                                     {:type ev-type
+                                                                      :app-origin app-origin
+                                                                      :cid cid
+                                                                      :scope scope
+                                                                      :now-ms (.now js/Date)})]
+                                                    (swap! browser-runtime-atom assoc :app-grants st')
+                                                    (boolean approved?)))))))))]
+             (swap! browser-runtime-atom assoc :grant-modal-tail (.catch next-p (fn [_] nil)))
+             next-p))
+         handle-attributed-app-bc!
+         (fn [stats-atom env-clj reply!]
+           (let [raw-req (get env-clj "payload")
+                 shape (artifact-browser/validate-attributed-bc-request raw-req)]
+             (case (:action shape)
+               :ignore
+               nil
+
+               :reject
+               (let [req-id (when (map? raw-req) (get raw-req "id"))]
+                 (swap! stats-atom update :denied (fnil inc 0))
+                 (reply! (mcp-bridge/wrap-bridge-envelope
+                          (mcp-bridge/jsonrpc-error-response
+                           req-id (:code shape) (:message shape)))))
+
+               :ok
+               (let [req-id (get raw-req "id")
+                     app-origin (str (or (get env-clj "app_origin") ""))
+                     app-cid (str (or (get env-clj "app_cid") ""))
+                     id-chk (verify-attributed-app-in-host! app-origin app-cid)]
+                 (if-not (:ok? id-chk)
+                   (do
+                     (swap! stats-atom update :denied (fnil inc 0))
+                     (reply! (mcp-bridge/wrap-bridge-envelope
+                              (mcp-bridge/jsonrpc-error-response
+                               req-id -32003 (str "App origin verification failed: " (name (:error id-chk)))))))
+                   (let [method (str (or (get raw-req "method") ""))
+                         raw-params (or (get raw-req "params") {})
+                         stripped-res (artifact-browser/strip-caller-app-fields raw-params)]
+                     (if-not (:ok? stripped-res)
+                       (do
+                         (swap! stats-atom update :denied (fnil inc 0))
+                         (reply! (mcp-bridge/wrap-bridge-envelope
+                                  (mcp-bridge/jsonrpc-error-response
+                                   req-id -32003 (name (:error stripped-res))))))
+                       (let [params (:value stripped-res)
+                             tool-name (str (or (get params "name") ""))
+                             raw-args (or (get params "arguments") {})
+                             scope (artifact-browser/classify-app-rpc-scope method tool-name raw-args)
+                             cmd (str (or (get raw-args "cmd") ""))
+                             nested-args (or (get raw-args "args") {})
+                             op (str (or (get raw-args "op") (get nested-args "op") ""))
+                             peer (str (or (get nested-args "peer") (get raw-args "peer") ""))
+                             sid-smuggle? (and (= tool-name "bitecho_ctl")
+                                               (= cmd "rpc")
+                                               (artifact-browser/contains-smuggled-session-key? raw-args))
+                             force-peek? (or (contains? #{"bitecho_inbox" "bitecho_wait"} tool-name)
+                                             (and (= tool-name "bitecho_ctl")
+                                                  (contains? #{"inbox" "wait" "wait-event"} cmd)))
+                             base-req (if (some? (get raw-req "params"))
+                                        (assoc raw-req "params" params)
+                                        raw-req)
+                             eff-req (cond-> base-req
+                                       force-peek?
+                                       (assoc-in ["params" "arguments" "peek"] true)
+                                       (and force-peek? (= tool-name "bitecho_ctl"))
+                                       (assoc-in ["params" "arguments" "args" "peek"] true)
+                                       (and (= tool-name "bitecho_ctl") (= cmd "rpc"))
+                                       (-> (assoc-in ["params" "arguments" "args" "app_origin"] (:app-origin id-chk))
+                                           (assoc-in ["params" "arguments" "args" "app_cid"] (:cid id-chk))))
+                             run-rpc! (fn []
+                                        (-> (.request mcp-adapter (clj->js eff-req))
+                                            (.then (fn [resp-js]
+                                                     (let [resp-clj (js->clj resp-js :keywordize-keys false)
+                                                           sanitized (sanitize-mcp-bridge-payload resp-clj)]
+                                                       (swap! stats-atom update :allowed (fnil inc 0))
+                                                       (reply! (mcp-bridge/wrap-bridge-envelope sanitized)))))
+                                            (.catch (fn [err]
+                                                      (reply! (mcp-bridge/wrap-bridge-envelope
+                                                               (mcp-bridge/jsonrpc-error-response
+                                                                req-id -32603
+                                                                (str (or (when err (.-message err)) err "bridge-exec-failed")))))))))]
+                         (cond
+                           sid-smuggle?
+                           (do
+                             (swap! stats-atom update :denied (fnil inc 0))
+                             (reply! (mcp-bridge/wrap-bridge-envelope
+                                      (mcp-bridge/jsonrpc-error-response
+                                       req-id -32001 "Explicit session_id/to not permitted on bridged artifact RPC"))))
+
+                           :else
+                           (case scope
+                             :forbidden
+                             (do
+                               (swap! stats-atom update :denied (fnil inc 0))
+                               (reply! (mcp-bridge/wrap-bridge-envelope
+                                        (mcp-bridge/jsonrpc-error-response
+                                         req-id -32003 "Operation forbidden for artifact app"))))
+
+                             :public-read
+                             (run-rpc!)
+
+                             (:sensitive-read :mutation)
+                             (-> (enqueue-app-grant-check! {:app-origin (:app-origin id-chk)
+                                                            :cid (:cid id-chk)
+                                                            :authority (:authority id-chk)
+                                                            :scope scope
+                                                            :tool tool-name
+                                                            :cmd cmd
+                                                            :op op
+                                                            :peer peer})
+                                 (.then (fn [approved?]
+                                          (if approved?
+                                            (run-rpc!)
+                                            (do
+                                              (swap! stats-atom update :denied (fnil inc 0))
+                                              (reply! (mcp-bridge/wrap-bridge-envelope
+                                                       (mcp-bridge/jsonrpc-error-response
+                                                        req-id -32002 (str "User denied artifact app " (name scope) " grant")))))))))))))))))))
          start-bc!
          (fn [& [opts]]
            (let [pol (parse-policy opts)
@@ -7626,30 +7883,51 @@
                                    (let [raw-data (gobj/get ev "data")
                                          src-origin (or (gobj/get ev "origin") self-origin)
                                          env-clj (when raw-data (js->clj raw-data :keywordize-keys false))
-                                         decision (mcp-bridge/evaluate-bridge-request
-                                                   {:transport :broadcast-channel
-                                                    :source-origin src-origin
-                                                    :self-origin self-origin
-                                                    :source-matched? true
-                                                    :envelope env-clj
-                                                    :policy pol})
-                                         reply-ch (:reply-channel decision)
-                                         client-id (:client-id decision)
-                                         reply! (fn [msg-map]
-                                                  (let [scoped-msg (cond-> msg-map
-                                                                     reply-ch (assoc "reply_channel" reply-ch)
-                                                                     client-id (assoc "client_id" client-id))]
-                                                    (if reply-ch
-                                                      (let [rbc (bc-factory reply-ch)]
+                                         reply-ch (when (map? env-clj) (get env-clj "reply_channel"))
+                                         client-id (when (map? env-clj) (get env-clj "client_id"))
+                                         attributed? (and (map? env-clj)
+                                                          (= mcp-bridge/mcp-bridge-channel (get env-clj "channel"))
+                                                          (or (some? (get env-clj "app_origin"))
+                                                              (some? (get env-clj "app_cid"))))]
+                                     (if (and attributed?
+                                              (= src-origin self-origin)
+                                              (mcp-bridge/valid-bc-reply-channel? reply-ch))
+                                       (let [reply! (fn [msg-map]
+                                                      (let [scoped-msg (cond-> msg-map
+                                                                         reply-ch (assoc "reply_channel" reply-ch)
+                                                                         client-id (assoc "client_id" client-id))
+                                                            rbc (bc-factory reply-ch)]
                                                         (try
                                                           (.postMessage rbc (clj->js scoped-msg))
                                                           (finally
                                                             (when-let [close-fn (gobj/get rbc "close")]
-                                                              (.call close-fn rbc)))))
-                                                      (.postMessage bc (clj->js scoped-msg)))))]
-                                     (when-not (contains? #{:ignore-notification :ignore-response} (:action decision))
-                                       (record-diags! stats-atom decision))
-                                     (execute-decision! stats-atom decision confirm-fn reply!))))]
+                                                              (.call close-fn rbc))))))]
+                                         (swap! stats-atom update :requests (fnil inc 0))
+                                         (handle-attributed-app-bc! stats-atom env-clj reply!))
+                                       (let [decision (mcp-bridge/evaluate-bridge-request
+                                                       {:transport :broadcast-channel
+                                                        :source-origin src-origin
+                                                        :self-origin self-origin
+                                                        :source-matched? true
+                                                        :envelope env-clj
+                                                        :policy pol})
+                                             d-reply-ch (:reply-channel decision)
+                                             d-client-id (:client-id decision)
+                                             reply! (fn [msg-map]
+                                                      (let [scoped-msg (cond-> msg-map
+                                                                         d-reply-ch (assoc "reply_channel" d-reply-ch)
+                                                                         d-client-id (assoc "client_id" d-client-id))]
+                                                        (if d-reply-ch
+                                                          (let [rbc (bc-factory d-reply-ch)]
+                                                            (try
+                                                              (.postMessage rbc (clj->js scoped-msg))
+                                                              (finally
+                                                                (when-let [close-fn (gobj/get rbc "close")]
+                                                                  (.call close-fn rbc)))))
+                                                          (.postMessage bc (clj->js scoped-msg)))))]
+                                         (when-not (contains? #{:ignore-notification :ignore-response} (:action decision))
+                                           (record-diags! stats-atom decision))
+                                         (execute-decision! stats-atom decision confirm-fn reply!))))))]
                  (gobj/set bc "onmessage" on-bc-msg)
                  (clj->js {"ok" true
                            "channel" mcp-bridge/mcp-bridge-channel
@@ -7817,6 +8095,20 @@
 (gobj/set api "verbs" (fn [] (js/Promise.resolve (clj->js browser-cli/browser-cli-verb-inventory))))
 (gobj/set api "peers" (fn [] (get-peers-status @active-node-atom)))
 (gobj/set api "reconnect" (fn [& [opts]] (reconnect-browser-node! opts)))
+(gobj/set api "appGrants"
+          (fn []
+            (let [st (or (:app-grants @browser-runtime-atom) (artifact-browser/init-app-grant-state))]
+              (clj->js {"grants" (vec (vals (:grants st)))
+                        "counters" (:counters st)}))))
+(gobj/set api "revokeAppGrants"
+          (fn [& [app-origin cid]]
+            (let [cur-st (or (:app-grants @browser-runtime-atom) (artifact-browser/init-app-grant-state))
+                  ev (if (and (string? app-origin) (not (str/blank? app-origin)))
+                       {:type :revoke :app-origin app-origin :cid cid}
+                       {:type :revoke-all})
+                  [st' effs] (artifact-browser/transition-app-grants cur-st ev)]
+              (swap! browser-runtime-atom assoc :app-grants st')
+              (clj->js {"ok" true "effects" effs "remaining" (count (:grants st'))}))))
 (gobj/set api "backupPut" browser-backup-put-v1)
 (gobj/set api "backupRestore" browser-backup-restore-v1)
 (gobj/set api "backupStatus" browser-backup-status-v1)

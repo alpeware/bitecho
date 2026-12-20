@@ -3,25 +3,35 @@
 
   const CHANNEL = "bitecho-mcp-v1";
   const SANDBOX_FRAME_URL = "/sandbox-frame";
+  const SANDBOX_MOUNT_TIMEOUT_MS = 5000;
   const MAX_TEXT_BYTES = 524288;
   const MAX_BINARY_BYTES = 2097152;
   const MAX_BASE64_CHARS = Math.ceil((MAX_BINARY_BYTES * 4) / 3) + 16;
   const MAX_RPC_PARAMS_BYTES = 16384;
-  const RELAY_RATE_LIMIT_MAX = 30;
+  const RELAY_RATE_LIMIT_MAX = 120;
   const RELAY_RATE_WINDOW_MS = 10000;
   const FETCH_TIMEOUT_MS = 15000;
+  const RELAY_FETCH_TIMEOUT_MS = 60000;
   // Note: frame-ancestors is enforced via /sandbox-frame HTTP header (ignored in <meta> CSP).
   const STRICT_HTML_CSP =
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';";
   const READONLY_CSP =
     "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none';";
 
-  // PR 2 read-only relay allowlist (mutations require PR 3 /app/ confirm-UI + key-holder grant).
+  // PR 3: Verified pointers may forward read-only ops and allowlisted Mealy/Peer-RPC ops;
+  // /app/ (the key-holder) independently verifies (app_origin, cid) and gates BOTH sensitive reads & mutations.
   const ALLOWED_READONLY_TOOL_OPS = Object.freeze({
     bitecho_node: new Set(["status", "peers", "subnets", "inbox_list"]),
     bitecho_storage: new Set(["artifact_get", "artifact_list"]),
     bitecho_chat: new Set(["list", "history"])
   });
+  const ALLOWED_MEALY_RPC_OPS = new Set([
+    "mealy/launch",
+    "mealy/chat",
+    "mealy/traces",
+    "mealy/list",
+    "mealy/stop"
+  ]);
   const FORBIDDEN_CALLER_KEYS = new Set([
     "app_origin",
     "app_cid",
@@ -43,6 +53,7 @@
   let activeArtifactMeta = null;
   let pendingSandboxMount = null;
   let pendingSandboxInit = null;
+  let sandboxMountTimer = null;
   let nextRpcId = 1;
   let relayTimestamps = [];
 
@@ -246,7 +257,7 @@
     return { ok: true, kind: "pointer", subnet: defSub, path: clean };
   }
 
-  function callMcpBridge(method, params) {
+  function callMcpBridge(method, params, appEnvelope) {
     return new Promise((resolve, reject) => {
       if (typeof BroadcastChannel === "undefined") {
         return reject(new Error("BroadcastChannel unavailable"));
@@ -256,13 +267,14 @@
       const rbc = new BroadcastChannel(replyChannel);
       const bc = new BroadcastChannel(CHANNEL);
       let settled = false;
+      const timeoutMs = appEnvelope ? RELAY_FETCH_TIMEOUT_MS : FETCH_TIMEOUT_MS;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         rbc.close();
         bc.close();
         reject(new Error("MCP bridge timeout — ensure /app/ is open in another tab"));
-      }, FETCH_TIMEOUT_MS);
+      }, timeoutMs);
 
       rbc.onmessage = (ev) => {
         const msg = ev.data;
@@ -279,11 +291,17 @@
         }
       };
 
-      bc.postMessage({
+      const env = {
         channel: CHANNEL,
         reply_channel: replyChannel,
         payload: { jsonrpc: "2.0", id, method, params }
-      });
+      };
+      if (appEnvelope && appEnvelope.appOrigin && appEnvelope.cid) {
+        env.app_origin = appEnvelope.appOrigin;
+        env.app_cid = appEnvelope.cid;
+        if (appEnvelope.subnet) env.app_subnet = appEnvelope.subnet;
+      }
+      bc.postMessage(env);
     });
   }
 
@@ -327,6 +345,10 @@
   }
 
   function clearViewport() {
+    if (sandboxMountTimer) {
+      clearTimeout(sandboxMountTimer);
+      sandboxMountTimer = null;
+    }
     if (activeBlobUrl) {
       URL.revokeObjectURL(activeBlobUrl);
       activeBlobUrl = null;
@@ -348,10 +370,12 @@
     el.className = "badge " + (cls || "badge-muted");
   }
 
-  // Deep recursive stripping of caller-supplied app_origin/app_cid/_host_* keys (Axiom/Prism L2).
+  // Deep recursive stripping of caller-supplied app_origin/app_cid/_host_* keys;
+  // rejects nesting depth > 16 (Axiom/Prism L2).
   function stripCallerAppFields(val, depth) {
     const d = depth || 0;
-    if (d > 16 || val === null || val === undefined || typeof val !== "object") return val;
+    if (d > 16) throw new Error("relay-params-depth-exceeded");
+    if (val === null || val === undefined || typeof val !== "object") return val;
     if (Array.isArray(val)) return val.map((item) => stripCallerAppFields(item, d + 1));
     const out = {};
     for (const [k, v] of Object.entries(val)) {
@@ -379,27 +403,37 @@
     if (serializedLen > MAX_RPC_PARAMS_BYTES) {
       return { ok: false, error: "relay-params-too-large" };
     }
-    const baseClean =
-      p.params && typeof p.params === "object" && !Array.isArray(p.params)
-        ? stripCallerAppFields(p.params, 0)
-        : {};
+    let baseClean = {};
+    try {
+      baseClean =
+        p.params && typeof p.params === "object" && !Array.isArray(p.params)
+          ? stripCallerAppFields(p.params, 0)
+          : {};
+    } catch (err) {
+      return { ok: false, error: err.message || "relay-params-depth-exceeded" };
+    }
     if (p.method === "ping" || p.method === "tools/list") {
       relayTimestamps.push(now);
-      baseClean._host_app_origin = meta.appOrigin;
-      baseClean._host_app_cid = meta.cid;
       return { ok: true, params: baseClean };
     }
     if (p.method === "tools/call") {
       const toolName = typeof baseClean.name === "string" ? baseClean.name : "";
+      const args = baseClean.arguments && typeof baseClean.arguments === "object" ? baseClean.arguments : {};
       const allowedOps = ALLOWED_READONLY_TOOL_OPS[toolName];
-      const op = baseClean.arguments && typeof baseClean.arguments.op === "string" ? baseClean.arguments.op : "";
-      if (!allowedOps || !allowedOps.has(op)) {
-        return { ok: false, error: "relay-mutation-requires-pr3-grant" };
+      const op = typeof args.op === "string" ? args.op : "";
+      if (allowedOps && allowedOps.has(op)) {
+        relayTimestamps.push(now);
+        return { ok: true, params: baseClean };
       }
-      relayTimestamps.push(now);
-      baseClean._host_app_origin = meta.appOrigin;
-      baseClean._host_app_cid = meta.cid;
-      return { ok: true, params: baseClean };
+      if (toolName === "bitecho_ctl") {
+        const cmd = typeof args.cmd === "string" ? args.cmd : "";
+        const nestedOp = args.args && typeof args.args.op === "string" ? args.args.op : "";
+        if (cmd === "rpc-responses" || (cmd === "rpc" && ALLOWED_MEALY_RPC_OPS.has(nestedOp))) {
+          relayTimestamps.push(now);
+          return { ok: true, params: baseClean };
+        }
+      }
+      return { ok: false, error: "relay-tool-not-allowed" };
     }
     return { ok: false, error: "relay-method-not-allowed" };
   }
@@ -433,6 +467,12 @@
         meta
       };
       $("viewport").appendChild(iframe);
+      sandboxMountTimer = setTimeout(() => {
+        if (myGen === navGen && pendingSandboxMount && pendingSandboxMount.iframe === iframe) {
+          clearViewport();
+          setStatus("Error: sandbox-frame-timeout", "badge-err");
+        }
+      }, SANDBOX_MOUNT_TIMEOUT_MS);
       iframe.setAttribute("src", SANDBOX_FRAME_URL);
     },
     "text/markdown": async (u8, _meta, myGen) => {
@@ -564,7 +604,7 @@
       $("size-badge").textContent = u8.length + " B";
       $("size-badge").classList.remove("hidden");
       if (sigVerified) {
-        setStatus("Verified Pointer (Read-Only Relay)", "badge-ok");
+        setStatus("Verified Pointer (Confirm-Gated Relay)", "badge-ok");
         $("auth-badge").textContent = "Author: " + meta.authority.slice(0, 18) + "...";
         $("auth-badge").classList.remove("hidden");
       } else {
@@ -609,6 +649,10 @@
     // Step 1: /sandbox-frame signals ready -> send one-shot HTML mount payload.
     if (msg.type === "bitecho-sandbox-ready") {
       if (pendingSandboxMount && pendingSandboxMount.gen === navGen && pendingSandboxMount.iframe === activeIframe) {
+        if (sandboxMountTimer) {
+          clearTimeout(sandboxMountTimer);
+          sandboxMountTimer = null;
+        }
         const m = pendingSandboxMount;
         pendingSandboxMount = null;
         pendingSandboxInit = m.allowRelay
@@ -634,7 +678,7 @@
               mount_nonce: init.mountNonce,
               app_origin: init.meta.appOrigin,
               app_cid: init.meta.cid,
-              relay_mode: "read-only"
+              relay_mode: "confirm-gated"
             },
             "*"
           );
@@ -643,7 +687,7 @@
       return;
     }
 
-    // Step 3: Verified read-only JSON-RPC relay.
+    // Step 3: Verified confirm-gated JSON-RPC relay (host /app/ verifies pointer & gates sensitive reads + mutations).
     if (!activeArtifactMeta || activeArtifactMeta.signatureVerified !== true || !activeMountNonce) return;
     if (msg.channel !== CHANNEL || msg.mount_nonce !== activeMountNonce) return;
     const p = msg.payload;
@@ -652,7 +696,8 @@
     const reqGen = navGen;
     const reqIframe = activeIframe;
     const reqNonce = activeMountNonce;
-    const policy = checkRelayPolicy(p, activeArtifactMeta);
+    const reqMeta = activeArtifactMeta;
+    const policy = checkRelayPolicy(p, reqMeta);
     if (!policy.ok) {
       if (reqGen === navGen && reqIframe === activeIframe && reqNonce === activeMountNonce && reqIframe.contentWindow) {
         reqIframe.contentWindow.postMessage(
@@ -667,7 +712,7 @@
     }
 
     try {
-      const result = await callMcpBridge(p.method, policy.params);
+      const result = await callMcpBridge(p.method, policy.params, reqMeta);
       if (reqGen === navGen && reqIframe === activeIframe && reqNonce === activeMountNonce && reqIframe.contentWindow) {
         reqIframe.contentWindow.postMessage(
           { channel: CHANNEL, payload: { jsonrpc: "2.0", id: p.id, result } },
