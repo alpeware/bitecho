@@ -1075,3 +1075,103 @@
                    :rotated? (boolean (and rot? (some? cur-seq)))
                    :kem-keys (:kem-keys fresh)
                    :member-keys mkeys})))))))))
+
+;; =============================================================================
+;; BIP-050 Wave 1b: Isolated [:archival-keyboxes] in Encrypted keystore.enc.edn
+;; =============================================================================
+
+(defn- normalize-archival-subnet-id [s]
+  (when (and (string? s) (not (str/blank? s)))
+    (str/lower-case (str/trim s))))
+
+(defn load-archival-keyboxes
+  "Extracts verified archival epoch master keys from an already-opened `keystore.enc.edn` map.
+   Returns `{norm-subnet {epoch-long {:epoch-master-key <32B> :bundle-cid <cid-or-nil>}}}`."
+  [opened-ks]
+  (let [raw (get-in opened-ks [:metadata :archival-keyboxes])]
+    (if-not (map? raw)
+      {}
+      (reduce-kv
+       (fn [acc sub ep-map]
+         (let [norm-sub (normalize-archival-subnet-id sub)]
+           (if-not (and norm-sub (map? ep-map))
+             acc
+             (let [entries (reduce-kv
+                            (fn [m ep v]
+                              (let [ep-n (when (integer? ep) (long ep))
+                                    hex-k (cond
+                                            (string? v) v
+                                            (map? v) (:epoch-master-key-hex v)
+                                            :else nil)
+                                    raw-bytes (cond
+                                                (and (map? v) (fressian/bytes? (:epoch-master-key v)))
+                                                (:epoch-master-key v)
+
+                                                (and (string? hex-k) (= 64 (count (str/trim hex-k)))
+                                                     (re-matches #"[0-9a-fA-F]{64}" (str/trim hex-k)))
+                                                (fressian/hex->bytes (str/lower-case (str/trim hex-k)))
+
+                                                :else nil)]
+                                (if (and ep-n (pos? ep-n) (fressian/bytes? raw-bytes) (= 32 (fressian/count-bytes raw-bytes)))
+                                  (assoc m ep-n (cond-> {:epoch-master-key raw-bytes}
+                                                  (string? (:bundle-cid v)) (assoc :bundle-cid (:bundle-cid v))))
+                                  m)))
+                            {}
+                            ep-map)]
+               (if (seq entries)
+                 (assoc acc norm-sub entries)
+                 acc)))))
+       {}
+       raw))))
+
+(defn store-archival-keybox
+  "Pure Sans-IO helper persisting an authorized archival epoch keybox into encrypted
+   `keystore.enc.edn` (`[:metadata :archival-keyboxes norm-sub ep-k]`), preserving all
+   identity/ML-DSA-65/KEM keys inside the keystore and verifying round-trip decryption.
+   NEVER writes archival keys into `state.fressian` or IndexedDB."
+  [keystore-map passphrase {:keys [subnet-id key-epoch epoch-master-key bundle-cid now-ms iterations]}]
+  (let [norm-sub (normalize-archival-subnet-id subnet-id)
+        ep-n (when (integer? key-epoch) (long key-epoch))]
+    (cond
+      (or (nil? norm-sub) (nil? ep-n) (not (pos? ep-n))
+          (not (fressian/bytes? epoch-master-key))
+          (not= 32 (fressian/count-bytes epoch-master-key)))
+      {:ok? false
+       :error :invalid-archival-keybox
+       :diagnose {:effect :diagnose :reason :invalid-archival-keybox}}
+
+      :else
+      (let [opened (open-keystore-edn keystore-map passphrase)]
+        (if-not (:ok? opened)
+          {:ok? false
+           :error (or (:error opened) :invalid-passphrase-or-corrupt)
+           :diagnose {:effect :diagnose :reason :keystore-unlock-failed}}
+          (let [prev-meta (or (:metadata opened) {})
+                mk-hex (str/lower-case (fressian/bytes->hex epoch-master-key))
+                entry (cond-> {:epoch-master-key-hex mk-hex}
+                        (string? bundle-cid) (assoc :bundle-cid (str/lower-case (str/trim bundle-cid))))
+                next-meta (assoc-in prev-meta [:archival-keyboxes norm-sub ep-n] entry)
+                iters (long (or iterations
+                                (get-in keystore-map [:kdf :iterations])
+                                min-kdf-iterations))
+                new-ks (seal-keystore-edn
+                        {:pubkey (:pubkey opened)
+                         :seed-bytes (:seed-bytes opened)
+                         :passphrase passphrase
+                         :iterations iters
+                         :created-ms (or (:created-ms opened) now-ms 0)
+                         :metadata next-meta})
+                verify-open (open-keystore-edn new-ks passphrase)
+                loaded (when (:ok? verify-open) (load-archival-keyboxes verify-open))]
+            (if-not (and (:ok? verify-open)
+                         (= mk-hex (some-> (get-in loaded [norm-sub ep-n :epoch-master-key])
+                                           fressian/bytes->hex
+                                           str/lower-case)))
+              {:ok? false
+               :error :keystore-archival-verify-failed
+               :diagnose {:effect :diagnose :reason :keystore-archival-verify-failed}}
+              {:ok? true
+               :subnet-id norm-sub
+               :key-epoch ep-n
+               :keystore new-ks
+               :archival-keyboxes loaded})))))))

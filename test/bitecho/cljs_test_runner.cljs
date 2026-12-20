@@ -24,6 +24,8 @@
             [bitecho.bip049-wave2b-kernel-rpc-cutover-test]
             [bitecho.bip050-wave1a-datalog-mode-b-test]
             [bitecho.bip050-wave1a-trust-root-and-lkg-test]
+            [bitecho.bip050-wave1b-archival-telemetry-test]
+            [bitecho.bip050-wave1b-witness-election-test]
             [bitecho.bip051-wave1-bridge-fx-htlc-test]
             [bitecho.bip051-wave2-kernel-and-swap-test]
             [bitecho.bip052-wave1-vcs-patch-and-gate-test]
@@ -196,6 +198,8 @@
                'bitecho.bip049-wave2b-kernel-rpc-cutover-test
                'bitecho.bip050-wave1a-datalog-mode-b-test
                'bitecho.bip050-wave1a-trust-root-and-lkg-test
+               'bitecho.bip050-wave1b-archival-telemetry-test
+               'bitecho.bip050-wave1b-witness-election-test
                'bitecho.bip051-wave1-bridge-fx-htlc-test
                'bitecho.bip051-wave2-kernel-and-swap-test
                'bitecho.bug-jvm-ctl-put-relay-send-failed-test

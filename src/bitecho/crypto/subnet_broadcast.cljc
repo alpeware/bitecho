@@ -100,7 +100,9 @@
     (symbol? x) (keyword (name x))
     :else nil))
 
-(defn- normalize-subnet-id [s]
+(defn normalize-subnet-id
+  "Normalizes a subnet ID string by trimming and lowercasing."
+  [s]
   (when (and (string? s) (not (str/blank? s)))
     (str/lower-case (str/trim s))))
 
@@ -1687,34 +1689,355 @@
     (catch #?(:clj Exception :cljs :default) _
       (assoc (fail-diag :keybox-unauthenticated {:detail :apply-exception}) :state keyring))))
 
+(defn- norm-archival-pubkey
+  [pk]
+  (when-let [s (normalize-hex-id pk)]
+    (cond
+      (= 88 (count s)) (when (and (str/starts-with? s ed25519-spki-prefix-hex)
+                                  (re-matches #"[0-9a-f]{88}" s))
+                         s)
+      (= 64 (count s)) (when (re-matches #"[0-9a-f]{64}" s)
+                         (str ed25519-spki-prefix-hex s))
+      (= (* 2 pqc/mldsa65-spki-pk-bytes) (count s))
+      (when (and (str/starts-with? s principal/mldsa65-spki-prefix-hex)
+                 (re-matches #"[0-9a-f]+" s))
+        s)
+      (= (* 2 pqc/mldsa65-pk-bytes) (count s))
+      (when (re-matches #"[0-9a-f]+" s)
+        (str principal/mldsa65-spki-prefix-hex s))
+      :else nil)))
+
+(defn- pqc-archival-pubkey?
+  [pk]
+  (boolean (when-let [n (norm-archival-pubkey pk)]
+             (= (* 2 pqc/mldsa65-spki-pk-bytes) (count n)))))
+
+(defn- verify-archival-tuple-sig
+  [pk tuple sig require-pqc? dsa-provider]
+  (let [norm-pk (norm-archival-pubkey pk)
+        sig-b (principal/coerce-sig-bytes sig)]
+    (cond
+      (or (nil? norm-pk) (nil? sig-b)) false
+      (pqc-archival-pubkey? norm-pk)
+      (let [stripped (principal/strip-mldsa65-spki norm-pk)]
+        (boolean
+         (and (:ok? stripped)
+              (= pqc/mldsa65-sig-bytes (fressian/count-bytes sig-b))
+              (:ok? (pqc/mldsa65-verify (or dsa-provider (pqc/default-mldsa65-provider))
+                                        (:bytes stripped)
+                                        (crypto/canonical-signing-bytes tuple)
+                                        sig-b)))))
+      (true? require-pqc?) false
+      :else (try (crypto/verify-canonical norm-pk tuple sig-b)
+                 (catch #?(:clj Exception :cljs :default) _ false)))))
+
+(defn- reader-authorized-by-subnet-policy?
+  [subnet-policy norm-reader]
+  (when (and (map? subnet-policy) norm-reader)
+    (let [gate (safe-get subnet-policy :subnet/gate)
+          path-acl (safe-get subnet-policy :subnet/path-acl)
+          direct-set (concat (safe-get gate :gate/trust-anchors)
+                             (safe-get gate :allowlist)
+                             (safe-get subnet-policy :archival/readers))
+          acl-signers (mapcat (fn [rule]
+                                (let [p (safe-get rule :principal)]
+                                  (concat (safe-get p :signers)
+                                          (when-let [pk (safe-get p :pubkey)] [pk]))))
+                              (or path-acl []))
+          authorized (set (keep norm-archival-pubkey (concat direct-set acl-signers)))]
+      (contains? authorized norm-reader))))
+
+(defn- canonical-ptr-map-archival
+  [pointer]
+  (let [auth (normalize-hex-id (safe-get pointer :pointer/authority))
+        sub (str (safe-get pointer :pointer/subnet))
+        path (str (safe-get pointer :pointer/path))
+        seq-num (safe-long (safe-get pointer :pointer/seq) 0)
+        target (when-let [t (safe-get pointer :pointer/target)] (normalize-hex-id t))
+        proof (or (safe-get pointer :pointer/proof) {:proof/type :self})
+        raw-mode (safe-get pointer :pointer/mode)
+        delta? (or (= raw-mode :delta) (= (str raw-mode) "delta"))]
+    (cond-> {:pointer/authority auth
+             :pointer/subnet sub
+             :pointer/path path
+             :pointer/seq seq-num
+             :pointer/target target
+             :pointer/proof proof}
+      delta? (assoc :pointer/mode :delta
+                    :pointer/prev-cid (normalize-hex-id (safe-get pointer :pointer/prev-cid))
+                    :pointer/anchor-cid (normalize-hex-id (safe-get pointer :pointer/anchor-cid))
+                    :pointer/chain-depth (safe-long (safe-get pointer :pointer/chain-depth) 0))
+      (some? (safe-get pointer :pointer/leader-term))
+      (assoc :pointer/leader-term (long (safe-get pointer :pointer/leader-term)))
+      (some? (safe-get pointer :pointer/expires))
+      (assoc :pointer/expires (long (safe-get pointer :pointer/expires)))
+      (some? (safe-get pointer :pointer/issued-epoch))
+      (assoc :pointer/issued-epoch (long (safe-get pointer :pointer/issued-epoch)))
+      (some? (safe-get pointer :pointer/expires-epoch))
+      (assoc :pointer/expires-epoch (long (safe-get pointer :pointer/expires-epoch))))))
+
+(defn- sha256-prefixed-cid
+  [prefix-byte payload-bytes]
+  (let [pref #?(:clj (byte-array [prefix-byte])
+                :cljs (js/Uint8Array. #js [prefix-byte]))
+        combined (fressian/concat-bytes pref payload-bytes)]
+    (str/lower-case (basalt/bytes->hex (crypto/sha256 combined)))))
+
+(defn- verify-archival-merkle-inclusion
+  [mp expected-root expected-subnet expected-snap-cid]
+  (let [ptr (safe-get mp :pointer)]
+    (if-not (and (map? mp)
+                 (= "bitecho-merkle-proof-v1" (safe-get mp :proof/version))
+                 (map? ptr)
+                 (= (normalize-subnet-id (safe-get mp :subnet-id)) expected-subnet)
+                 (= (normalize-subnet-id (safe-get ptr :pointer/subnet)) expected-subnet)
+                 (= (normalize-hex-id (safe-get ptr :pointer/target)) expected-snap-cid)
+                 (string? (safe-get mp :root))
+                 (= (normalize-hex-id (safe-get mp :root)) (normalize-hex-id expected-root))
+                 (sequential? (safe-get mp :steps)))
+      false
+      (let [canon (canonical-ptr-map-archival ptr)
+            psig (normalize-hex-id (safe-get ptr :pointer/sig))
+            ptag (if (= :delta (:pointer/mode canon)) "bitecho-pointer-v2" "bitecho-pointer-v1")
+            auth (norm-archival-pubkey (safe-get ptr :pointer/authority))
+            sig-ok? (and auth psig (verify-archival-tuple-sig auth [ptag canon] psig false nil))
+            leaf-hash (when sig-ok?
+                        (sha256-prefixed-cid 0 (fressian/encode-canonical ["bitecho-merkle-leaf-v1" canon psig])))]
+        (when (and sig-ok? (= leaf-hash (normalize-hex-id (safe-get mp :leaf-hash))))
+          (let [fold (reduce (fn [cur step]
+                               (if-not cur
+                                 nil
+                                 (let [h (normalize-hex-id (safe-get step :hash))
+                                       pos (safe-get step :position)]
+                                   (when (and h (contains? #{:left :right} pos))
+                                     (let [[l r] (if (= pos :left) [h cur] [cur h])]
+                                       (sha256-prefixed-cid 1 (fressian/encode-canonical ["bitecho-merkle-branch-v1" l r])))))))
+                             leaf-hash
+                             (safe-get mp :steps))]
+            (= fold (normalize-hex-id expected-root))))))))
+
+(defn- count-valid-archival-sigs
+  [sigs allowed-pks tuple require-pqc? dsa-provider]
+  (let [allowed (set (keep norm-archival-pubkey allowed-pks))]
+    (count
+     (reduce
+      (fn [seen entry]
+        (let [pk (norm-archival-pubkey (or (safe-get entry :pubkey) (when (vector? entry) (first entry))))
+              sig (or (safe-get entry :sig) (when (vector? entry) (second entry)))]
+          (if (and pk (contains? allowed pk) (not (contains? seen pk))
+                   (verify-archival-tuple-sig pk tuple sig require-pqc? dsa-provider))
+            (conj seen pk)
+            seen)))
+      #{}
+      (cond
+        (map? sigs) (mapv (fn [[k v]] {:pubkey k :sig v}) sigs)
+        (sequential? sigs) sigs
+        :else [])))))
+
+(defn- archival-desc-core
+  [desc]
+  (dissoc desc
+          :network-uri :network-genesis-cid :subnet-id
+          :rotation-kind :committee-epoch :prev-descriptor-cid :candidate-pool-cid
+          :signatures :descriptor-cid))
+
+(defn- archival-desc-tuple
+  [desc]
+  ["bitecho-witness-committee-v1"
+   (str (:network-uri desc))
+   (normalize-hex-id (:network-genesis-cid desc))
+   (str (:subnet-id desc))
+   (:rotation-kind desc)
+   (long (or (:committee-epoch desc) 0))
+   (when-let [p (:prev-descriptor-cid desc)] (normalize-hex-id p))
+   (normalize-hex-id (:candidate-pool-cid desc))
+   (archival-desc-core desc)])
+
+(defn- verify-archival-witness-chain-proof
+  [norm-sub ep-k opts]
+  (let [proof (safe-get opts :archival-proof)
+        snap-cid (normalize-hex-id (safe-get opts :snapshot-cid))
+        w-chain (safe-get opts :witness-chain)
+        qc (safe-get opts :chain-state-qc)
+        anchors (safe-get opts :trusted-root-anchors)
+        rot (or (safe-get opts :rotation-anchor) (safe-get proof :rotation-anchor))
+        wb (safe-get proof :witness-batch)
+        qp (safe-get proof :quorum-proof)
+        mp (safe-get proof :merkle-proof)
+        req-pqc? (boolean (safe-get opts :require-pqc-identity?))
+        dsa-prov (safe-get opts :dsa-provider)
+        net-uri (str (or (safe-get anchors :network-uri) "devnet.bitecho.org"))
+        raw-val (safe-get anchors :genesis-validator-committee)
+        val-pks (vec (keep norm-archival-pubkey (if (map? raw-val) (safe-get raw-val :members) raw-val)))
+        qc-ep (when (and (map? qc) (= :validator (safe-get qc :source)) (integer? (safe-get qc :epoch)))
+                (long (safe-get qc :epoch)))
+        req-qc (when (seq val-pks) (max 1 (long (Math/ceil (/ (* 2.0 (count val-pks)) 3.0)))))
+        qc-valid? (and qc-ep (seq val-pks)
+                       (>= (count-valid-archival-sigs
+                            (safe-get qc :signatures) val-pks
+                            ["bitecho-chain-state-qc-v1" net-uri qc-ep]
+                            req-pqc? dsa-prov)
+                           req-qc))]
+    (if-not (and (map? proof) (string? snap-cid) (= 64 (count snap-cid))
+                 (sequential? w-chain) (seq w-chain)
+                 qc-valid?
+                 (map? rot) (map? wb) (map? qp) (map? mp))
+      false
+      ;; Verify unbroken descriptor chain + locate matching historical committee C_hist
+      (let [chain-ok
+            (loop [rem (vec w-chain)
+                   prev nil
+                   verified []]
+              (if (empty? rem)
+                verified
+                (let [d (first rem)
+                      prev-cid (when prev (normalize-hex-id (safe-get prev :descriptor-cid)))
+                      c-cid (str/lower-case (basalt/bytes->hex (crypto/sha256 (fressian/encode-canonical (dissoc d :descriptor-cid)))))
+                      d-min (long (or (safe-get d :min-key-epoch) 0))
+                      prev-min (if prev (long (or (safe-get prev :min-key-epoch) 0)) 1)
+                      v-from (long (or (safe-get d :valid-from-epoch) -1))
+                      v-until (long (or (safe-get d :valid-until-epoch) -1))
+                      d-ep (long (or (safe-get d :committee-epoch) -1))
+                      q-th (long (or (safe-get d :quorum-threshold) 0))
+                      dtuple (archival-desc-tuple d)
+                      out-ok? (when prev
+                                (>= (count-valid-archival-sigs
+                                     (safe-get d :signatures) (map :pubkey (safe-get prev :committee))
+                                     dtuple req-pqc? dsa-prov)
+                                    (long (safe-get prev :quorum-threshold))))
+                      val-ok? (>= (count-valid-archival-sigs
+                                   (safe-get d :signatures) val-pks
+                                   dtuple req-pqc? dsa-prov)
+                                  req-qc)]
+                  (when (and (map? d)
+                             (= "bitecho.witness-committee-descriptor/v1" (safe-get d :schema))
+                             (= (normalize-subnet-id (safe-get d :subnet-id)) norm-sub)
+                             (>= d-ep 1)
+                             (<= 0 v-from v-until)
+                             (<= (- v-until v-from) 128)
+                             (>= d-min prev-min)
+                             (pos? q-th)
+                             (= c-cid (normalize-hex-id (safe-get d :descriptor-cid)))
+                             (or (nil? prev)
+                                 (and (> d-ep (long (safe-get prev :committee-epoch)))
+                                      (= (normalize-hex-id (safe-get d :prev-descriptor-cid)) prev-cid)))
+                             (or out-ok? val-ok?))
+                    (recur (rest rem) d (conj verified d))))))
+            w-ep (when (integer? (safe-get wb :witness-epoch)) (long (safe-get wb :witness-epoch)))
+            m-root (normalize-hex-id (safe-get wb :merkle-root))
+            rot-dcid (normalize-hex-id (safe-get rot :descriptor-cid))
+            c-hist (when (and chain-ok w-ep m-root rot-dcid)
+                     (first (filter (fn [d]
+                                      (and (= rot-dcid (normalize-hex-id (safe-get d :descriptor-cid)))
+                                           (<= (long (safe-get d :valid-from-epoch)) w-ep (long (safe-get d :valid-until-epoch)))))
+                                    chain-ok)))]
+        (when (and c-hist
+                   (<= w-ep (+ qc-ep 2))
+                   (= (safe-get rot :min-key-epoch) (safe-get c-hist :min-key-epoch))
+                   (= (safe-get rot :valid-from-epoch) (safe-get c-hist :valid-from-epoch))
+                   (= (safe-get rot :valid-until-epoch) (safe-get c-hist :valid-until-epoch))
+                   (>= ep-k (long (safe-get c-hist :min-key-epoch)))
+                   (<= (count (or (safe-get qp :signatures) [])) (+ (long (safe-get c-hist :quorum-threshold)) 2))
+                   (>= (count-valid-archival-sigs
+                        (safe-get qp :signatures)
+                        (map :pubkey (safe-get c-hist :committee))
+                        ["bitecho-subnet-merkle-witness-v1" norm-sub w-ep m-root]
+                        req-pqc? dsa-prov)
+                       (long (safe-get c-hist :quorum-threshold)))
+                   (verify-archival-merkle-inclusion mp m-root norm-sub snap-cid))
+          true)))))
+
 (defn resolve-decrypt-epoch-key
   "Resolves the 32-byte `epoch-master-key` for `(subnet-id, key-epoch)` from `keyring`.
-   Rejects malformed inputs and revoked epochs `< min-key-epoch` fail-closed without throwing."
-  [keyring subnet-id key-epoch]
-  (try
-    (let [norm-sub (normalize-subnet-id subnet-id)]
-      (cond
-        (nil? norm-sub) (fail-diag :invalid-subnet-id)
-        (not (and (safe-int64? key-epoch) (pos? (long key-epoch))))
-        (fail-diag :malformed-encrypted-broadcast)
+   - 3-arity (`:allow-historical-epochs? false` default): strict live lookup in `[:subnets norm-sub :keys]`;
+     rejects malformed inputs and revoked epochs `< min-key-epoch` (`:encrypted-broadcast-epoch-revoked`).
+   - 4-arity (opt-in `BIP-050 Wave 1b`): when `:allow-historical-epochs? true`, verifies signed
+     `:reader-entitlement` + `:subnet-policy` ACL (`:forbidden-archival-keybox` if unauthorized; paid
+     `vault-spend-dac` alone is never sufficient), verifies non-backdating historical witness proofs
+     (`:unwitnessed-historical-snapshot`), and reads strictly from isolated `[:archival-keyboxes norm-sub ep-k]`."
+  ([keyring subnet-id key-epoch]
+   (try
+     (let [norm-sub (normalize-subnet-id subnet-id)]
+       (cond
+         (nil? norm-sub) (fail-diag :invalid-subnet-id)
+         (not (and (safe-int64? key-epoch) (pos? (long key-epoch))))
+         (fail-diag :malformed-encrypted-broadcast)
 
-        :else
-        (let [ep-k (long key-epoch)
-              sub-st (when (map? keyring) (safe-get (safe-get keyring :subnets) norm-sub))
-              min-ep (max 1 (safe-long (safe-get sub-st :min-key-epoch) 1))
-              keys-map (safe-get sub-st :keys)
-              entry (when (map? keys-map) (safe-get keys-map ep-k))]
-          (cond
-            (< ep-k min-ep)
-            (fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch min-ep})
+         :else
+         (let [ep-k (long key-epoch)
+               sub-st (when (map? keyring) (safe-get (safe-get keyring :subnets) norm-sub))
+               min-ep (max 1 (safe-long (safe-get sub-st :min-key-epoch) 1))
+               keys-map (safe-get sub-st :keys)
+               entry (when (map? keys-map) (safe-get keys-map ep-k))]
+           (cond
+             (< ep-k min-ep)
+             (fail-diag :encrypted-broadcast-epoch-revoked {:subnet-id norm-sub :key-epoch ep-k :min-key-epoch min-ep})
 
-            (not (and (map? entry) (bytes? (safe-get entry :epoch-master-key))))
-            (fail-diag :encrypted-broadcast-decrypt-failed {:detail :missing-epoch-key :subnet-id norm-sub :key-epoch ep-k})
+             (not (and (map? entry) (bytes? (safe-get entry :epoch-master-key))))
+             (fail-diag :encrypted-broadcast-decrypt-failed {:detail :missing-epoch-key :subnet-id norm-sub :key-epoch ep-k})
 
-            :else
-            {:ok? true :epoch-master-key (safe-get entry :epoch-master-key) :min-key-epoch min-ep}))))
-    (catch #?(:clj Exception :cljs :default) _
-      (fail-diag :malformed-encrypted-broadcast))))
+             :else
+             {:ok? true :epoch-master-key (safe-get entry :epoch-master-key) :min-key-epoch min-ep}))))
+     (catch #?(:clj Exception :cljs :default) _
+       (fail-diag :malformed-encrypted-broadcast))))
+  ([keyring subnet-id key-epoch opts]
+   (if-not (true? (safe-get opts :allow-historical-epochs?))
+     (resolve-decrypt-epoch-key keyring subnet-id key-epoch)
+     (try
+       (let [norm-sub (normalize-subnet-id subnet-id)]
+         (cond
+           (nil? norm-sub) (fail-diag :invalid-subnet-id)
+           (not (and (safe-int64? key-epoch) (pos? (long key-epoch))))
+           (fail-diag :malformed-encrypted-broadcast)
+
+           :else
+           (let [ep-k (long key-epoch)
+                 ent (safe-get opts :reader-entitlement)
+                 sub-pol (safe-get opts :subnet-policy)
+                 req-pqc? (boolean (safe-get opts :require-pqc-identity?))
+                 dsa-prov (safe-get opts :dsa-provider)
+                 ent-sub (normalize-subnet-id (safe-get ent :subnet-id))
+                 reader-pk (norm-archival-pubkey (safe-get ent :reader-pubkey))
+                 ep-range (safe-get ent :epoch-range)
+                 from-ep (when (and (vector? ep-range) (= 2 (count ep-range)) (safe-int64? (first ep-range)))
+                           (long (first ep-range)))
+                 to-ep (when (and (vector? ep-range) (= 2 (count ep-range)) (safe-int64? (second ep-range)))
+                         (long (second ep-range)))
+                 nonce (safe-get ent :nonce)
+                 ent-sig (safe-get ent :sig)
+                 ent-tuple (when (and ent-sub reader-pk from-ep to-ep (string? nonce) (not (str/blank? nonce)))
+                             ["bitecho-archival-decrypt-v1" ent-sub reader-pk from-ep to-ep nonce])
+                 ent-ok? (and ent-tuple
+                              (= ent-sub norm-sub)
+                              (<= from-ep ep-k to-ep)
+                              (verify-archival-tuple-sig reader-pk ent-tuple ent-sig req-pqc? dsa-prov)
+                              (reader-authorized-by-subnet-policy? sub-pol reader-pk))]
+             (if-not ent-ok?
+               (fail-diag :forbidden-archival-keybox {:subnet-id norm-sub :key-epoch ep-k})
+               (let [verifier-fn (safe-get opts :archival-verifier-fn)
+                     witness-ok? (if (fn? verifier-fn)
+                                   (true? (:ok? (verifier-fn norm-sub ep-k opts)))
+                                   (true? (verify-archival-witness-chain-proof norm-sub ep-k opts)))]
+                 (if-not witness-ok?
+                   (fail-diag :unwitnessed-historical-snapshot {:subnet-id norm-sub :key-epoch ep-k})
+                   (let [arch-map (or (safe-get opts :archival-keyboxes)
+                                      (safe-get keyring :archival-keyboxes))
+                         arch-sub (when (map? arch-map) (safe-get arch-map norm-sub))
+                         entry (when (map? arch-sub) (safe-get arch-sub ep-k))
+                         mk (when (map? entry) (safe-get entry :epoch-master-key))]
+                     (if (and (bytes? mk) (= 32 (fressian/count-bytes mk)))
+                       {:ok? true
+                        :epoch-master-key mk
+                        :archival? true
+                        :key-epoch ep-k}
+                       (fail-diag :encrypted-broadcast-decrypt-failed
+                                  {:detail (if (true? (safe-get opts :ephemeral-node?))
+                                             :ephemeral-archival-disabled
+                                             :missing-archival-epoch-key)
+                                   :subnet-id norm-sub
+                                   :key-epoch ep-k})))))))))
+       (catch #?(:clj Exception :cljs :default) _
+         (fail-diag :malformed-encrypted-broadcast))))))
 
 (defn admit-keybox-fetch
   "Bounded future-key-epoch `bundle.edn` fetch gate (`Lumen seq 859` #2, `T-ENC-2`).

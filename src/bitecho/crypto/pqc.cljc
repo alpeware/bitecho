@@ -1216,25 +1216,34 @@
           :error :pqc-provider-unavailable
           :diagnose {:effect :diagnose :reason :pqc-provider-unavailable}}))))
 
+#?(:clj
+   (def ^:private delayed-jdk-mldsa65-available?
+     (delay (jdk-mldsa65-available?))))
+
+#?(:clj
+   (def ^:private delayed-default-mldsa65-provider
+     (delay
+       (let [bc (make-bc-mldsa65-provider)]
+         (if @delayed-jdk-mldsa65-available?
+           (let [jdk (make-jdk-mldsa65-provider)]
+             (reify IPqcDsa
+               (mldsa65-keygen [_] (mldsa65-keygen jdk))
+               (mldsa65-sign [_ sk-key msg-bytes]
+                 (if (and (fressian/bytes? sk-key)
+                          (= mldsa65-sk-bytes (fressian/count-bytes sk-key)))
+                   (mldsa65-sign bc sk-key msg-bytes)
+                   (mldsa65-sign jdk sk-key msg-bytes)))
+               (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes]
+                 ;; Use BC raw parameter verify directly (avoids per-call KeyFactory ASN.1 wrapping on JDK 25)
+                 (mldsa65-verify bc pk-bytes msg-bytes sig-bytes))))
+           bc)))))
+
 (defn default-mldsa65-provider
   "Returns the active runtime's default `IPqcDsa` provider:
-   - JVM (`:clj`): native JDK 25+ JCA when available (with automatic BouncyCastle dispatch
-     for raw 4,032-byte secret keys), else BouncyCastle JDK 21 fallback.
+   - JVM (`:clj`): native JDK 25+ JCA keygen + raw BouncyCastle verify/sign fallback (0 per-call JCA KeyFactory overhead).
    - CLJS (`:cljs`): vendored `@noble/post-quantum` ML-DSA-65."
   []
-  #?(:clj (if (jdk-mldsa65-available?)
-            (let [jdk (make-jdk-mldsa65-provider)
-                  bc (make-bc-mldsa65-provider)]
-              (reify IPqcDsa
-                (mldsa65-keygen [_] (mldsa65-keygen jdk))
-                (mldsa65-sign [_ sk-key msg-bytes]
-                  (if (and (fressian/bytes? sk-key)
-                           (= mldsa65-sk-bytes (fressian/count-bytes sk-key)))
-                    (mldsa65-sign bc sk-key msg-bytes)
-                    (mldsa65-sign jdk sk-key msg-bytes)))
-                (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes]
-                  (mldsa65-verify jdk pk-bytes msg-bytes sig-bytes))))
-            (make-bc-mldsa65-provider))
+  #?(:clj @delayed-default-mldsa65-provider
      :cljs (make-noble-mldsa65-provider)))
 
 (defn mldsa65-keygen-deterministic

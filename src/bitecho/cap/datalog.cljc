@@ -5,7 +5,8 @@
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded randomness.
    - Zero edits to `state_machine.cljc` or `streamlet/core.cljc` (`100% KEEP-NATIVE`).
    - All `:fx/diagnose` rejections carry `:phase`, `:generation`, `:last-error`, `:dropped`."
-  (:require [bitecho.core.circle :as circle]
+  (:require [bitecho.cap.witness :as witness]
+            [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
@@ -285,15 +286,16 @@
 
 (defn- verify-mode-b-trust-anchors
   [anchors {:keys [expected-trust-root-digest release-generation commercial-operators
-                   elapsed-days-since-pin elapsed-epochs-since-pin]}]
+                   elapsed-days-since-pin elapsed-epochs-since-pin wave1b-descriptor-active?]}]
   (if-not (map? anchors)
     {:ok? false :error :trusted-root-manifest-unavailable}
     (let [sunset (or (:witness-sunset anchors) {:max-days 90 :max-epochs 100000})
           max-days (long (or (:max-days sunset) 90))
           max-epochs (long (or (:max-epochs sunset) 100000))]
       (cond
-        (or (and (integer? elapsed-days-since-pin) (>= (long elapsed-days-since-pin) max-days))
-            (and (integer? elapsed-epochs-since-pin) (>= (long elapsed-epochs-since-pin) max-epochs)))
+        (and (not (true? wave1b-descriptor-active?))
+             (or (and (integer? elapsed-days-since-pin) (>= (long elapsed-days-since-pin) max-days))
+                 (and (integer? elapsed-epochs-since-pin) (>= (long elapsed-epochs-since-pin) max-epochs))))
         {:ok? false :error :mode-b-witness-pin-sunset-expired}
 
         (canonical-anchors? anchors)
@@ -378,7 +380,9 @@
                           committee-chain root-ctx mode-b-floors release-generation
                           generation local-clock-ms limits active-sessions used-proof-bytes
                           pointer-verify-fn commercial-operators
-                          elapsed-days-since-pin elapsed-epochs-since-pin]
+                          elapsed-days-since-pin elapsed-epochs-since-pin
+                          witness-election-params witness-descriptor-chain archival?
+                          seen-witness-buckets require-pqc-identity? dsa-provider]
                    :or {generation 1 limits default-datalog-limits active-sessions 0 used-proof-bytes 0}}]
   (let [lim-check (validate-datalog-limits (or limits {}))]
     (if-not (:ok? lim-check)
@@ -393,14 +397,19 @@
             proof-bytes (estimate-proofs-bytes proofs)
             active-gen (long (or release-generation (:release-generation trusted-root-anchors) 1))
             floors (or mode-b-floors {:known-head-floors {} :pointer-floor 0 :release-generation active-gen})
+            has-w1b-chain? (boolean (seq witness-descriptor-chain))
             anchors-res (verify-mode-b-trust-anchors
                          trusted-root-anchors
                          {:expected-trust-root-digest expected-trust-root-digest
                           :release-generation active-gen
                           :commercial-operators commercial-operators
                           :elapsed-days-since-pin elapsed-days-since-pin
-                          :elapsed-epochs-since-pin elapsed-epochs-since-pin})
-            floor-res (sroot/check-floor-release-generation floors active-gen {:lkg-recovery? false})]
+                          :elapsed-epochs-since-pin elapsed-epochs-since-pin
+                          :wave1b-descriptor-active? has-w1b-chain?})
+            floor-res (sroot/check-floor-release-generation floors active-gen {:lkg-recovery? false})
+            act-epoch (when (and (map? witness-election-params)
+                                 (integer? (:wave1b-election-activation-epoch witness-election-params)))
+                        (long (:wave1b-election-activation-epoch witness-election-params)))]
         (cond
           ;; Pre-parse DoS / session / proof-byte bounds
           (or (> proof-bytes (:max-proof-bytes eff-limits))
@@ -442,139 +451,180 @@
                 (if (< valid-qc req-qc)
                   (mode-b-fail :chain-state-quorum-epoch-missing :mode-b-verify generation
                                {:valid-qc valid-qc :required-qc req-qc :network-uri net-uri})
-                  ;; Verify every proof entry in :proofs
-                  (let [pinned-witnesses (:pinned-witnesses anchors-res)
-                        max-stale (long (:max-checkpoint-staleness-epochs eff-limits))
-                        max-future (long (:max-future-drift-epochs eff-limits))
-                        floor-ep (long (or (:pointer-floor floors) 0))
-                        max-skew (long (:max-advisory-clock-skew-ms eff-limits))
-                        proof-check
-                        (reduce-kv
-                         (fn [acc source-cid p]
-                           (if-not (:ok? acc)
-                             (reduced acc)
-                             (let [ptr (:pointer p)
-                                   blob (:blob p)
-                                   mp (:merkle-proof p)
-                                   wb (:witness-batch p)
-                                   qp (:quorum-proof p)
-                                   w-ep (:witness-epoch wb)
-                                   w-root (normalize-hex (:merkle-root wb))
-                                   w-sigs (:signatures qp)
-                                   valid-w-sigs (when (and (integer? w-ep) (string? w-root))
-                                                  (count-valid-sigs w-sigs pinned-witnesses
-                                                                    (witness-signing-tuple subnet-id w-ep w-root)))
-                                   blob-sha (when (schema/byte-buffer-like? blob)
-                                              (str/lower-case (crypto/sha256-hex blob)))
-                                   blob-decoded (when (schema/byte-buffer-like? blob)
-                                                  (try
-                                                    (fressian/decode-canonical blob)
-                                                    (catch #?(:clj Throwable :cljs :default) _ ::decode-failed)))
-                                   ptr-target (normalize-hex (:pointer/target ptr))
-                                   ptr-path (str (:pointer/path ptr))
-                                   ptr-key [subnet-id ptr-path]
-                                   prev-head (get-in acc [:floors :known-head-floors ptr-key])
-                                   cur-term (long (or (:pointer/leader-term ptr) 0))
-                                   cur-seq (long (or (:pointer/seq ptr) 0))
-                                   prev-term (long (or (:leader-term prev-head) 0))
-                                   prev-seq (long (or (:seq prev-head) 0))
-                                   prev-cid (normalize-hex (:pointer-cid prev-head))
-                                   in-cid (normalize-hex (or (:pointer/cid ptr) ptr-target (str source-cid)))
-                                   src-key (normalize-hex (str source-cid))
-                                   mp-res (when (and (map? mp) (string? w-root))
-                                            (data/verify-merkle-proof mp w-root))
-                                   mp-ptr-match? (and (:ok? mp-res)
-                                                      (map? ptr)
-                                                      (= (data/canonical-pointer-map ptr)
-                                                         (data/canonical-pointer-map (:pointer mp))))
-                                   ptr-proof (:pointer/proof ptr)
-                                   ptr-proof-ok? (and (map? ptr-proof)
-                                                      (some? (or (:proof/type ptr-proof) (:type ptr-proof))))
-                                   skew-ms (when (and (integer? local-clock-ms) (integer? (:pointer/timestamp ptr)))
-                                             (abs (- (long local-clock-ms) (long (:pointer/timestamp ptr)))))]
-                               (cond
-                                 ;; Invariant 2 & 3: Pinned witness committee >= 2-of-3 over rolling-upgrade-safe tuple
-                                 (or (not (integer? w-ep)) (not (string? w-root)) (< (long (or valid-w-sigs 0)) 2))
-                                 (mode-b-fail :untrusted-witness-committee :mode-b-verify generation
-                                              {:valid-witness-sigs valid-w-sigs})
+                  (let [wchain-res (when has-w1b-chain?
+                                     (witness/verify-committee-descriptor-chain
+                                      witness-descriptor-chain
+                                      {:validator-committee val-comm
+                                       :final-qc chain-state-qc
+                                       :genesis-cid (or (:genesis-cid root-ctx)
+                                                        (:network-genesis-cid trusted-root-anchors)
+                                                        (:network-genesis-cid (first witness-descriptor-chain)))
+                                       :network-uri net-uri
+                                       :require-pqc-identity? require-pqc-identity?
+                                       :dsa-provider dsa-provider}))]
+                    (if (and has-w1b-chain? (not (:ok? wchain-res)))
+                      (mode-b-fail (or (:error wchain-res) :untrusted-witness-committee)
+                                   :mode-b-verify generation
+                                   (select-keys wchain-res [:effects]))
+                      ;; Verify every proof entry in :proofs
+                      (let [pinned-witnesses (:pinned-witnesses anchors-res)
+                            verified-wchain (when has-w1b-chain? (:chain wchain-res))
+                            interval-epochs (long (or (:witness-anchor-interval-epochs eff-limits) 64))
+                            max-stale (long (:max-checkpoint-staleness-epochs eff-limits))
+                            max-future (long (:max-future-drift-epochs eff-limits))
+                            floor-ep (long (or (:pointer-floor floors) 0))
+                            max-skew (long (:max-advisory-clock-skew-ms eff-limits))
+                            proof-check
+                            (reduce-kv
+                             (fn [acc source-cid p]
+                               (if-not (:ok? acc)
+                                 (reduced acc)
+                                 (let [ptr (:pointer p)
+                                       blob (:blob p)
+                                       mp (:merkle-proof p)
+                                       wb (:witness-batch p)
+                                       qp (:quorum-proof p)
+                                       w-ep (:witness-epoch wb)
+                                       w-root (normalize-hex (:merkle-root wb))
+                                       w-sigs (:signatures qp)
+                                       need-w1b? (or (true? archival?)
+                                                     has-w1b-chain?
+                                                     (and (integer? w-ep) (integer? act-epoch) (>= (long w-ep) act-epoch)))
+                                       active-desc (when (and need-w1b? (integer? w-ep) (seq verified-wchain))
+                                                     (first (filter #(and (= (str (:subnet-id %)) subnet-id)
+                                                                          (<= (long (:valid-from-epoch %)) (long w-ep) (long (:valid-until-epoch %))))
+                                                                    verified-wchain)))
+                                       w-batch-res (when (and (integer? w-ep) (string? w-root))
+                                                     (if need-w1b?
+                                                       (let [cad (witness/check-witness-cadence (:buckets acc) subnet-id w-ep w-root interval-epochs)]
+                                                         (if-not (:ok? cad)
+                                                           cad
+                                                           (let [vres (witness/verify-witness-batch-quorum
+                                                                       subnet-id w-ep w-root w-sigs active-desc
+                                                                       {:require-pqc-identity? require-pqc-identity?
+                                                                        :dsa-provider dsa-provider})]
+                                                             (if (:ok? vres)
+                                                               (assoc vres :buckets (:buckets cad))
+                                                               vres))))
+                                                       (let [cnt (count-valid-sigs w-sigs pinned-witnesses
+                                                                                   (witness-signing-tuple subnet-id w-ep w-root))]
+                                                         (if (>= cnt 2)
+                                                           {:ok? true :buckets (:buckets acc)}
+                                                           {:ok? false :error :untrusted-witness-committee :valid-witness-sigs cnt}))))
+                                       blob-sha (when (schema/byte-buffer-like? blob)
+                                                  (str/lower-case (crypto/sha256-hex blob)))
+                                       blob-decoded (when (schema/byte-buffer-like? blob)
+                                                      (try
+                                                        (fressian/decode-canonical blob)
+                                                        (catch #?(:clj Throwable :cljs :default) _ ::decode-failed)))
+                                       ptr-target (normalize-hex (:pointer/target ptr))
+                                       ptr-path (str (:pointer/path ptr))
+                                       ptr-key [subnet-id ptr-path]
+                                       prev-head (get-in acc [:floors :known-head-floors ptr-key])
+                                       cur-term (long (or (:pointer/leader-term ptr) 0))
+                                       cur-seq (long (or (:pointer/seq ptr) 0))
+                                       prev-term (long (or (:leader-term prev-head) 0))
+                                       prev-seq (long (or (:seq prev-head) 0))
+                                       prev-cid (normalize-hex (:pointer-cid prev-head))
+                                       in-cid (normalize-hex (or (:pointer/cid ptr) ptr-target (str source-cid)))
+                                       src-key (normalize-hex (str source-cid))
+                                       mp-res (when (and (map? mp) (string? w-root))
+                                                (data/verify-merkle-proof mp w-root))
+                                       mp-ptr-match? (and (:ok? mp-res)
+                                                          (map? ptr)
+                                                          (= (data/canonical-pointer-map ptr)
+                                                             (data/canonical-pointer-map (:pointer mp))))
+                                       ptr-proof (:pointer/proof ptr)
+                                       ptr-proof-ok? (and (map? ptr-proof)
+                                                          (some? (or (:proof/type ptr-proof) (:type ptr-proof))))
+                                       skew-ms (when (and (integer? local-clock-ms) (integer? (:pointer/timestamp ptr)))
+                                                 (abs (- (long local-clock-ms) (long (:pointer/timestamp ptr)))))]
+                                   (cond
+                                     ;; Invariant 2 & 3: Witness batch quorum / Wave 1b descriptor & cadence enforcement
+                                     (or (not (integer? w-ep)) (not (string? w-root)) (not (:ok? w-batch-res)))
+                                     (mode-b-fail (or (:error w-batch-res) :untrusted-witness-committee)
+                                                  :mode-b-verify generation
+                                                  (select-keys w-batch-res [:valid-witness-sigs]))
 
-                                 ;; Invariant 6: Two-sided witness epoch window
-                                 (> w-ep (+ qc-epoch max-future))
-                                 (mode-b-fail :mode-b-future-witness-epoch-rejected :mode-b-verify generation
-                                              {:witness-epoch w-ep :qc-epoch qc-epoch :max-future-drift max-future})
+                                     ;; Invariant 6: Two-sided witness epoch window
+                                     (> w-ep (+ qc-epoch max-future))
+                                     (mode-b-fail :mode-b-future-witness-epoch-rejected :mode-b-verify generation
+                                                  {:witness-epoch w-ep :qc-epoch qc-epoch :max-future-drift max-future})
 
-                                 (or (< w-ep (- qc-epoch max-stale))
-                                     (< w-ep floor-ep))
-                                 (mode-b-fail :mode-b-stale-checkpoint :mode-b-verify generation
-                                              {:witness-epoch w-ep :qc-epoch qc-epoch :floor-epoch floor-ep})
+                                     (or (< w-ep (- qc-epoch max-stale))
+                                         (< w-ep floor-ep))
+                                     (mode-b-fail :mode-b-stale-checkpoint :mode-b-verify generation
+                                                  {:witness-epoch w-ep :qc-epoch qc-epoch :floor-epoch floor-ep})
 
-                                 ;; Invariant 4: Pointer subnet, proof map, exact Merkle pointer match, blob hash, Fressian decode, & Merkle inclusion
-                                 (or (not (map? ptr))
-                                     (not= (str (:pointer/subnet ptr)) subnet-id)
-                                     (not= blob-sha ptr-target)
-                                     (not mp-ptr-match?)
-                                     (not ptr-proof-ok?)
-                                     (nil? blob-decoded)
-                                     (identical? ::decode-failed blob-decoded)
-                                     (and (fn? pointer-verify-fn) (not (:ok? (pointer-verify-fn ptr)))))
-                                 (mode-b-fail :mode-b-proof-invalid :mode-b-verify generation
-                                              {:source-cid source-cid :merkle-error (:error mp-res)})
+                                     ;; Invariant 4: Pointer subnet, proof map, exact Merkle pointer match, blob hash, Fressian decode, & Merkle inclusion
+                                     (or (not (map? ptr))
+                                         (not= (str (:pointer/subnet ptr)) subnet-id)
+                                         (not= blob-sha ptr-target)
+                                         (not mp-ptr-match?)
+                                         (not ptr-proof-ok?)
+                                         (nil? blob-decoded)
+                                         (identical? ::decode-failed blob-decoded)
+                                         (and (fn? pointer-verify-fn) (not (:ok? (pointer-verify-fn ptr)))))
+                                     (mode-b-fail :mode-b-proof-invalid :mode-b-verify generation
+                                                  {:source-cid source-cid :merkle-error (:error mp-res)})
 
-                                 ;; Invariant 7b: Tombstone or regression
-                                 (or (true? (:pointer/tombstoned? ptr))
+                                     ;; Invariant 7b: Tombstone or regression
+                                     (or (true? (:pointer/tombstoned? ptr))
+                                         (and prev-head
+                                              (or (< cur-term prev-term)
+                                                  (and (= cur-term prev-term) (< cur-seq prev-seq)))))
+                                     (mode-b-fail :mode-b-stale-or-superseded :mode-b-verify generation
+                                                  {:subnet subnet-id :path ptr-path :seq cur-seq :prev-seq prev-seq})
+
+                                     ;; Invariant 7c: Equal-head differing CID -> :remote-pointer-equivocation
                                      (and prev-head
-                                          (or (< cur-term prev-term)
-                                              (and (= cur-term prev-term) (< cur-seq prev-seq)))))
-                                 (mode-b-fail :mode-b-stale-or-superseded :mode-b-verify generation
-                                              {:subnet subnet-id :path ptr-path :seq cur-seq :prev-seq prev-seq})
+                                          (= cur-term prev-term)
+                                          (= cur-seq prev-seq)
+                                          (not= in-cid prev-cid))
+                                     (mode-b-fail :remote-pointer-equivocation :mode-b-verify generation
+                                                  {:subnet subnet-id :path ptr-path :existing-cid prev-cid :incoming-cid in-cid})
 
-                                 ;; Invariant 7c: Equal-head differing CID -> :remote-pointer-equivocation
-                                 (and prev-head
-                                      (= cur-term prev-term)
-                                      (= cur-seq prev-seq)
-                                      (not= in-cid prev-cid))
-                                 (mode-b-fail :remote-pointer-equivocation :mode-b-verify generation
-                                              {:subnet subnet-id :path ptr-path :existing-cid prev-cid :incoming-cid in-cid})
+                                     :else
+                                     (let [next-floors (-> (:floors acc)
+                                                           (update :pointer-floor max w-ep)
+                                                           (assoc :release-generation active-gen)
+                                                           (assoc-in [:known-head-floors ptr-key]
+                                                                     {:leader-term cur-term
+                                                                      :seq cur-seq
+                                                                      :floor-epoch w-ep
+                                                                      :pointer-cid in-cid}))
+                                           next-decoded (cond-> (:decoded-blobs acc)
+                                                          src-key (assoc src-key blob-decoded)
+                                                          blob-sha (assoc blob-sha blob-decoded)
+                                                          in-cid (assoc in-cid blob-decoded))
+                                           info-fx (if (and skew-ms (> skew-ms max-skew))
+                                                     (conj (:info-fx acc)
+                                                           {:fx/type :fx/diagnose
+                                                            :severity :info
+                                                            :code :local-clock-skew-detected
+                                                            :skew-ms skew-ms})
+                                                     (:info-fx acc))]
+                                       {:ok? true
+                                        :floors next-floors
+                                        :buckets (or (:buckets w-batch-res) (:buckets acc))
+                                        :decoded-blobs next-decoded
+                                        :info-fx info-fx})))))
+                             {:ok? true :floors floors :buckets (or seen-witness-buckets {}) :decoded-blobs {} :info-fx []}
+                             proofs)]
+                        (cond
+                          (not (:ok? proof-check))
+                          proof-check
 
-                                 :else
-                                 (let [next-floors (-> (:floors acc)
-                                                       (update :pointer-floor max w-ep)
-                                                       (assoc :release-generation active-gen)
-                                                       (assoc-in [:known-head-floors ptr-key]
-                                                                 {:leader-term cur-term
-                                                                  :seq cur-seq
-                                                                  :floor-epoch w-ep
-                                                                  :pointer-cid in-cid}))
-                                       next-decoded (cond-> (:decoded-blobs acc)
-                                                      src-key (assoc src-key blob-decoded)
-                                                      blob-sha (assoc blob-sha blob-decoded)
-                                                      in-cid (assoc in-cid blob-decoded))
-                                       info-fx (if (and skew-ms (> skew-ms max-skew))
-                                                 (conj (:info-fx acc)
-                                                       {:fx/type :fx/diagnose
-                                                        :severity :info
-                                                        :code :local-clock-skew-detected
-                                                        :skew-ms skew-ms})
-                                                 (:info-fx acc))]
-                                   {:ok? true
-                                    :floors next-floors
-                                    :decoded-blobs next-decoded
-                                    :info-fx info-fx})))))
-                         {:ok? true :floors floors :decoded-blobs {} :info-fx []}
-                         proofs)]
-                    (cond
-                      (not (:ok? proof-check))
-                      proof-check
+                          (or (empty? proofs)
+                              (not (tuples-match-query? tuples query (:decoded-blobs proof-check))))
+                          (mode-b-fail :mode-b-proof-invalid :mode-b-verify generation {:reason :tuple-or-predicate-mismatch})
 
-                      (or (empty? proofs)
-                          (not (tuples-match-query? tuples query (:decoded-blobs proof-check))))
-                      (mode-b-fail :mode-b-proof-invalid :mode-b-verify generation {:reason :tuple-or-predicate-mismatch})
-
-                      :else
-                      {:ok? true
-                       :tuples (vec tuples)
-                       :mode-b-floors (:floors proof-check)
-                       :effects (:info-fx proof-check)})))))))))))
+                          :else
+                          {:ok? true
+                           :tuples (vec tuples)
+                           :mode-b-floors (:floors proof-check)
+                           :seen-witness-buckets (:buckets proof-check)
+                           :effects (:info-fx proof-check)})))))))))))))
 
 ;; =============================================================================
 ;; 3. Snapshot-Pinned Cooperative Stepper & Deterministic Fuel Metering
