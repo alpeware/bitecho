@@ -439,6 +439,64 @@
 ;; 3. Shared Serve-Line Command & Delivery Orchestrator (`handle-serve-line!`)
 ;; =============================================================================
 
+(defn- execute-artifact-put-net!
+  "FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1: Executes the network `artifact-put`
+   lifecycle with optional asynchronous pre-flight remote pointer seq lookup via
+   `(:fetch-remote-pointer-seq! io)` + pure `light-core/merge-artifact-put-remote-seq`
+   before `prepare-artifact-put` and `:post-artifact!`."
+  [state-atom cmd-map identity art-relay io on-done]
+  (let [sub-str (str (or (get cmd-map "subnet_id")
+                         (get cmd-map "subnet-id")
+                         (:subnet-id cmd-map)
+                         (:subnet-id @state-atom)
+                         "global"))
+        raw-path (or (get cmd-map "path") (:path cmd-map))
+        norm-path (when (and (some? raw-path) (not (str/blank? (str raw-path))))
+                    (let [p (str/replace (str/trim (str raw-path)) #"^/+" "")]
+                      (when-not (str/blank? p) p)))
+        explicit-seq (or (get cmd-map "seq") (:seq cmd-map))
+        local-only? (boolean (or (true? (get cmd-map "local_only"))
+                                 (true? (get cmd-map "local-only"))
+                                 (true? (:local-only cmd-map))
+                                 (true? (:local-only? cmd-map))))
+        fetch-seq-fn (:fetch-remote-pointer-seq! io)
+        run-prep-and-post!
+        (fn [eff-cmd]
+          (let [prep (light-core/prepare-artifact-put @state-atom eff-cmd (:privkey-bytes identity) sub-str)]
+            (if-not (:ok? prep)
+              (on-done (dissoc prep :ok?))
+              (let [finish-art! (fn [net-receipt]
+                                  (let [committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
+                                    (on-done (assoc (dissoc committed :ok?)
+                                                    :net-envelopes (if (and (:ok? committed)
+                                                                            (emit-legacy-artifact-rep-envelopes? net-receipt))
+                                                                     (:net-envelopes prep)
+                                                                     [])))))]
+                (if art-relay
+                  ((:post-artifact! io) art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom eff-cmd) finish-art!)
+                  (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []}))))))]
+    (if (and (nil? explicit-seq)
+             (not local-only?)
+             (string? art-relay)
+             (not (str/blank? art-relay))
+             (string? norm-path)
+             (fn? fetch-seq-fn))
+      (fetch-seq-fn
+       art-relay sub-str norm-path
+       (fn [lookup-res]
+         (let [merged-box (volatile! nil)]
+           (swap! state-atom
+                  (fn [st]
+                    (let [m (light-core/merge-artifact-put-remote-seq st sub-str norm-path cmd-map lookup-res)]
+                      (vreset! merged-box m)
+                      (:state m))))
+           (let [merged @merged-box]
+             (when-let [d (:diagnose merged)]
+               (when (fn? (:on-diagnose! io))
+                 ((:on-diagnose! io) d)))
+             (run-prep-and-post! (:cmd-map merged))))))
+      (run-prep-and-post! cmd-map))))
+
 (defn handle-serve-line!
   "Shared cross-platform CPS-capable command processor for `serve` mode (STDIN,
    `--cmd-file`, and control-socket). Eliminates ~350-450L of duplicated logic
@@ -787,21 +845,13 @@
                                 (run-prep! st0)))
 
                             (:artifact-put-net? cls2)
-                            (let [sub-str (str (or (get effective-map-with-now "subnet_id") (:subnet-id @state-atom) "global"))
-                                  prep (light-core/prepare-artifact-put @state-atom effective-map-with-now (:privkey-bytes identity) sub-str)]
-                              (if-not (:ok? prep)
-                                (after-cmd! (dissoc prep :ok?))
-                                (let [art-relay (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
-                                      finish-art! (fn [net-receipt]
-                                                    (let [committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
-                                                      (after-cmd! (assoc (dissoc committed :ok?)
-                                                                         :net-envelopes (if (and (:ok? committed)
-                                                                                                 (emit-legacy-artifact-rep-envelopes? net-receipt))
-                                                                                          (:net-envelopes prep)
-                                                                                          [])))))]
-                                  (if art-relay
-                                    ((:post-artifact! io) art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom effective-map-with-now) finish-art!)
-                                    (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
+                            (execute-artifact-put-net!
+                             state-atom
+                             effective-map-with-now
+                             identity
+                             (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
+                             io
+                             after-cmd!)
 
                             (remote-mode-b-datalog-query? eff-domain-verb effective-map-with-now)
                             (execute-remote-mode-b-datalog-query! state-atom effective-map-with-now identity relay-url conn-opts io after-cmd!)
@@ -1201,21 +1251,8 @@
                                   (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
 
                                 (:artifact-put-net? cls)
-                                (if-let [post-fn (:post-artifact! io)]
-                                  (let [sub-str (str (or (get cmd-map "subnet_id") (:subnet-id @state-atom) "global"))
-                                        prep (light-core/prepare-artifact-put @state-atom cmd-map (:privkey-bytes identity) sub-str)]
-                                    (if-not (:ok? prep)
-                                      (done-one! (dissoc prep :ok?))
-                                      (let [finish-art! (fn [net-receipt]
-                                                          (let [committed (light-core/commit-artifact-put-outcome @state-atom (:publish-intent prep) net-receipt)]
-                                                            (done-one! (assoc (dissoc committed :ok?)
-                                                                              :net-envelopes (if (and (:ok? committed)
-                                                                                                      (emit-legacy-artifact-rep-envelopes? net-receipt))
-                                                                                               (:net-envelopes prep)
-                                                                                               [])))))]
-                                        (if art-relay
-                                          (post-fn art-relay "artifact-put" (attach-publish-rpc-context (:publish-intent prep) identity state-atom cmd-map) finish-art!)
-                                          (finish-art! {:ok? false :error "no-relay-configured" :confirmed-replicas []})))))
+                                (if (:post-artifact! io)
+                                  (execute-artifact-put-net! state-atom cmd-map identity art-relay io done-one!)
                                   (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
 
                                 (remote-mode-b-datalog-query? eff-domain-verb cmd-map)
@@ -3883,16 +3920,35 @@
                   (assoc m2 "revocation" (read-utf8! f))
                   (assoc m2 "revocation" "")))
               m2)
-         art-relay (or (get m3 "relay_url") (get m3 "relay-url") (:relay-url m3) default-relay-url)]
+         art-relay (or (get m3 "relay_url") (get m3 "relay-url") (:relay-url m3) default-relay-url)
+         sub-id (or (get m3 "subnet_id") (get m3 "subnet-id") (:subnet-id m3))
+         local-only? (boolean (or (true? (get m3 "local_only"))
+                                  (true? (get m3 "local-only"))
+                                  (true? (:local-only m3))
+                                  (true? (:local-only? m3))))]
      (if (and fetch-relay-pointer-seq
+              (not local-only?)
               (contains? #{"artifact-put" "artifact-revoke"} eff-verb)
               (nil? (get m3 "seq"))
               (nil? (:seq m3))
               (string? art-relay)
               (not (str/blank? art-relay)))
-       (if-let [r-seq (fetch-relay-pointer-seq art-relay (or (get m3 "path") (:path m3)))]
-         (assoc m3 "min_remote_seq" r-seq)
-         m3)
+       (let [ptr-path (or (get m3 "path") (:path m3))
+             r-seq (if (and (string? sub-id) (not (str/blank? sub-id)))
+                     #?(:clj (try
+                               (fetch-relay-pointer-seq art-relay ptr-path sub-id)
+                               (catch clojure.lang.ArityException _
+                                 (fetch-relay-pointer-seq art-relay ptr-path)))
+                        :cljs (try
+                                (fetch-relay-pointer-seq art-relay ptr-path sub-id)
+                                (catch :default _
+                                  (fetch-relay-pointer-seq art-relay ptr-path))))
+                     (fetch-relay-pointer-seq art-relay ptr-path))]
+         (if (and (integer? r-seq) (>= (long r-seq) 0))
+           (let [prev-rem (let [v (or (get m3 "min_remote_seq") (:min-remote-seq m3))]
+                            (if (integer? v) (long v) 0))]
+             (assoc m3 "min_remote_seq" (max prev-rem (long r-seq))))
+           m3))
        m3))))
 
 (defn execute-vcs-async!

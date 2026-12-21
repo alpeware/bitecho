@@ -292,7 +292,7 @@
    "--turn-server" "--turn-username"
    "--turn-password" "--turn-realm" "--turn-force-relay" "--sync-interval-ms" "--price"
    "--price-max" "--burn" "--to" "--from" "--callee" "--peer" "--receiver" "--recipient"
-   "--amount" "--text" "--message" "--payload-hex" "--peek" "--poll" "--sync" "--no-poll"
+   "--amount" "--text" "--message" "--payload-hex" "--peek" "--poll" "--sync" "--no-sync" "--no-poll"
    "--autonomous" "--auto-sync" "--auto-register-home-set" "--no-auto-register-home-set" "--relay-only"
    "--wait-open-ms" "--block" "--until-event" "--help" "--mcp" "--mcp-port" "--mcp-host"
    "--invariant-diff-edn" "--jurisdiction-map" "--human-anchor-sunset" "--bip-cid"
@@ -2140,6 +2140,8 @@
                          (extract-flag-value clean-tokens "--file" nil))
             relay-url (extract-flag-value clean-tokens "--relay-url" nil)
             sync-v (explicit-bool-flag clean-tokens "--sync")
+            local-only-v (explicit-bool-flag clean-tokens "--local-only")
+            no-sync-v (explicit-bool-flag clean-tokens "--no-sync")
             m {"cmd" "artifact-get" "subnet_id" sub}]
         (-> (cond-> m
               path (assoc "path" path)
@@ -2147,7 +2149,9 @@
               auth (assoc "authority" auth)
               out-file (assoc "out_file" out-file)
               relay-url (assoc "relay_url" relay-url)
-              (some? sync-v) (assoc "sync" sync-v))
+              (some? sync-v) (assoc "sync" sync-v)
+              (some? local-only-v) (assoc "local_only" local-only-v)
+              (some? no-sync-v) (assoc "no_sync" no-sync-v))
             (assoc-relay-pool-flags clean-tokens)))
 
       "artifact-list"
@@ -2837,8 +2841,8 @@
     "example" "bitecho-light-node ctl --state-dir /tmp/ln get"}
    "get"
    {"summary" "Read local node status, identity, account balance, directory entries (--name), or artifacts (pass --path OR --cid, never both)."
-    "usage" "bitecho-light-node get [--state-dir <dir>] [--path <p> | --cid <c> | --name <domain/nick> | --sync]"
-    "key_flags" ["--state-dir" "--subnet-id" "--path" "--cid" "--name" "--nickname" "--sync" "--relay-url"]
+    "usage" "bitecho-light-node get [--state-dir <dir>] [--path <p> | --cid <c> | --name <domain/nick> | --sync | --no-sync | --local-only]"
+    "key_flags" ["--state-dir" "--subnet-id" "--path" "--cid" "--name" "--nickname" "--sync" "--no-sync" "--local-only" "--relay-url"]
     "example" "bitecho-light-node get --state-dir /tmp/ln --sync"}
    "inbox"
    {"summary" "Inspect received direct messages and session inbox entries."

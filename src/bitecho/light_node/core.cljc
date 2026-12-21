@@ -9160,12 +9160,10 @@
                 media-type (infer-artifact-media-type path explicit-mt)
                 blob (data/make-blob bs media-type)
                 cid (:blob/cid blob)
-                local-prev-seq (long (or (get-in state [:artifact-min-seqs [subnet path]])
-                                         (when-let [p (get-in state [:artifact-pointers [subnet path]])]
-                                           (:pointer/seq p))
-                                         (when-let [t (get-in state [:artifact-tombstones [subnet path]])]
-                                           (:pointer/seq t))
-                                         0))
+                local-prev-seq (max 0
+                                    (long (or (parse-long-safe (get-in state [:artifact-min-seqs [subnet path]]) 0) 0))
+                                    (long (or (parse-long-safe (get-in state [:artifact-pointers [subnet path] :pointer/seq]) 0) 0))
+                                    (long (or (parse-long-safe (get-in state [:artifact-tombstones [subnet path] :pointer/seq]) 0) 0)))
                 remote-seq (long (or (parse-long-safe (or (get effective-map "min_remote_seq") (:min-remote-seq effective-map)) 0) 0))
                 prev-seq (max local-prev-seq remote-seq)
                 explicit-seq (parse-long-safe (or (get effective-map "seq") (:seq effective-map)) nil)
@@ -10243,6 +10241,185 @@
                (true? (get m "local-only"))
                (true? (:local-only m))
                (true? (:local-only? m)))))
+
+(defn- no-sync-requested?
+  [m]
+  (boolean (or (true? (get m "no_sync"))
+               (true? (get m "no-sync"))
+               (true? (:no-sync m))
+               (true? (:no-sync? m))
+               (true? (:no_sync m))
+               (false? (get m "sync"))
+               (false? (:sync m))
+               (false? (:sync? m)))))
+
+(defn plan-artifact-get-pointer-sync
+  "Pure Sans-IO (FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1): Plans whether `artifact-get`
+   should sync the remote pointer before serving a mutable `--path` lookup.
+   - Immutable `--cid` lookups or conflicting `--cid`+`--path` (or missing `--path`):
+     `{:sync-pointer? false :fail-closed? false :mode :cid-or-invalid}`
+   - Mutable `--path` when `has-relay?` is false:
+     `{:sync-pointer? false :fail-closed? false :mode :no-relay}`
+   - Mutable `--path` with `--local-only`, `--no-sync`, or explicit `sync` === `false`:
+     `{:sync-pointer? false :fail-closed? false :mode :local-only}`
+   - Mutable `--path` with explicit `--sync`:
+     `{:sync-pointer? true :fail-closed? true :mode :explicit-sync}`
+   - Mutable `--path` default when relay is configured:
+     `{:sync-pointer? true :fail-closed? false :mode :default-sync}`."
+  [_state cmd-map has-relay?]
+  (let [m (or cmd-map {})
+        raw-cid (or (get m "cid") (:cid m))
+        explicit-cid (when (and (some? raw-cid) (not (str/blank? (str raw-cid))))
+                       (str/lower-case (str/trim (str raw-cid))))
+        raw-path (or (get m "path") (:path m))
+        norm-path (when (and (some? raw-path) (not (str/blank? (str raw-path))))
+                    (let [p (str/replace (str/trim (str raw-path)) #"^/+" "")]
+                      (when-not (str/blank? p) p)))]
+    (cond
+      (or (some? explicit-cid) (nil? norm-path))
+      {:sync-pointer? false :fail-closed? false :mode :cid-or-invalid}
+
+      (not (boolean has-relay?))
+      {:sync-pointer? false :fail-closed? false :mode :no-relay}
+
+      (or (local-only-requested? m) (no-sync-requested? m))
+      {:sync-pointer? false :fail-closed? false :mode :local-only}
+
+      (sync-requested? m)
+      {:sync-pointer? true :fail-closed? true :mode :explicit-sync}
+
+      :else
+      {:sync-pointer? true :fail-closed? false :mode :default-sync})))
+
+(defn extract-verified-remote-pointer-seq
+  "Pure Sans-IO (FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1): Fail-closed extraction of
+   verified remote `:pointer/seq`. Delegates Ed25519 signature, subnet, and path checks
+   to `core-infra/verify-fetched-artifact-pointer` and requires a non-negative integer seq.
+   Never trusts unsigned `seq` fields."
+  [raw-ptr subnet path]
+  (let [norm-sub (when (and (string? subnet) (not (str/blank? subnet)))
+                   (str/trim subnet))
+        norm-path (when (and (string? path) (not (str/blank? path)))
+                    (let [p (str/replace (str/trim path) #"^/+" "")]
+                      (when-not (str/blank? p) p)))]
+    (cond
+      (nil? norm-sub)
+      {:ok? false :error :invalid-pointer-subnet}
+
+      (nil? norm-path)
+      {:ok? false :error :invalid-pointer-path}
+
+      :else
+      (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr norm-sub norm-path)]
+        (if-not (:ok? v)
+          {:ok? false :error (or (:error v) :invalid-pointer)}
+          (let [ptr (:pointer v)
+                s (:pointer/seq ptr)]
+            (if (and (integer? s) (>= (long s) 0))
+              {:ok? true :found? true :seq (long s) :pointer ptr}
+              {:ok? false :error :invalid-pointer-seq})))))))
+
+(defn merge-artifact-put-remote-seq
+  "Pure Sans-IO (FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1): Combines local monotonic floor
+   (`max` of `:artifact-min-seqs`, `:artifact-pointers`, `:artifact-tombstones`, and any
+   existing `min_remote_seq`) with `lookup-res`:
+   - `{:ok? true :found? true :seq r-seq}`: raises `min_remote_seq` to `(max existing r-seq)`.
+     When `r-seq > local-prev-seq`, increments `[:diagnostics :artifact-put-remote-seq-synced]`
+     and emits counted `:diagnose`.
+   - `{:ok? true :found? false :seq 0}` (clean 404 fresh path): preserves local floor &
+     existing `min_remote_seq` without failure diagnostics.
+   - `{:ok? false ...}` (timeout, transport, 401/403, invalid sig): preserves local floor &
+     existing `min_remote_seq`, increments `[:diagnostics :artifact-put-remote-seq-lookup-failed]`,
+     and emits counted `:diagnose` (Rule 5)."
+  [state subnet path cmd-map lookup-res]
+  (let [m (or cmd-map {})
+        eff-sub (str (or (when (and (string? subnet) (not (str/blank? subnet)))
+                           (str/trim subnet))
+                         (:subnet-id state)
+                         "global"))
+        norm-path (str/replace (str/trim (str (or path (get m "path") (:path m) ""))) #"^/+" "")
+        min-seq-v (long (or (parse-long-safe (get-in state [:artifact-min-seqs [eff-sub norm-path]]) 0) 0))
+        ptr-seq-v (long (or (parse-long-safe (get-in state [:artifact-pointers [eff-sub norm-path] :pointer/seq]) 0) 0))
+        tomb-seq-v (long (or (parse-long-safe (get-in state [:artifact-tombstones [eff-sub norm-path] :pointer/seq]) 0) 0))
+        local-prev-seq (max 0 min-seq-v ptr-seq-v tomb-seq-v)
+        existing-remote (long (max 0 (long (or (parse-long-safe (or (get m "min_remote_seq")
+                                                                    (:min-remote-seq m)) 0) 0))))
+        local-floor (max local-prev-seq existing-remote)]
+    (cond
+      (and (map? lookup-res)
+           (true? (:ok? lookup-res))
+           (true? (:found? lookup-res))
+           (integer? (:seq lookup-res))
+           (>= (long (:seq lookup-res)) 0))
+      (let [r-seq (long (:seq lookup-res))
+            merged-remote (max existing-remote r-seq)
+            eff-floor (max local-floor r-seq)
+            next-cmd (assoc m "min_remote_seq" merged-remote)]
+        (if (> r-seq local-prev-seq)
+          (let [diag {:effect :diagnose
+                      :reason :artifact-put-remote-seq-synced
+                      :subnet eff-sub
+                      :path norm-path
+                      :local-seq local-prev-seq
+                      :remote-seq r-seq
+                      :effective-floor eff-floor}]
+            {:ok? true
+             :found? true
+             :synced? true
+             :state (update-in state [:diagnostics :artifact-put-remote-seq-synced] (fnil inc 0))
+             :cmd-map next-cmd
+             :local-seq local-prev-seq
+             :remote-seq r-seq
+             :effective-floor eff-floor
+             :diagnose diag
+             :effects [diag]})
+          {:ok? true
+           :found? true
+           :synced? false
+           :state state
+           :cmd-map next-cmd
+           :local-seq local-prev-seq
+           :remote-seq r-seq
+           :effective-floor eff-floor
+           :diagnose nil
+           :effects []}))
+
+      (and (map? lookup-res)
+           (true? (:ok? lookup-res))
+           (false? (:found? lookup-res)))
+      {:ok? true
+       :found? false
+       :synced? false
+       :state state
+       :cmd-map m
+       :local-seq local-prev-seq
+       :remote-seq 0
+       :effective-floor local-floor
+       :diagnose nil
+       :effects []}
+
+      :else
+      (let [err-k (or (when (map? lookup-res) (or (:error lookup-res) (:error-kw lookup-res)))
+                      :remote-pointer-seq-lookup-failed)
+            diag (cond-> {:effect :diagnose
+                          :reason :artifact-put-remote-seq-lookup-failed
+                          :subnet eff-sub
+                          :path norm-path
+                          :error err-k
+                          :local-seq local-prev-seq
+                          :effective-floor local-floor}
+                   (and (map? lookup-res) (some? (:status lookup-res)))
+                   (assoc :status (:status lookup-res)))]
+        {:ok? false
+         :found? false
+         :synced? false
+         :state (update-in state [:diagnostics :artifact-put-remote-seq-lookup-failed] (fnil inc 0))
+         :cmd-map m
+         :local-seq local-prev-seq
+         :effective-floor local-floor
+         :error err-k
+         :diagnose diag
+         :effects [diag]}))))
 
 (defn- stale-remote-pointer?
   "Returns true iff verified `incoming-ptr` is strictly older than `existing-ptr`

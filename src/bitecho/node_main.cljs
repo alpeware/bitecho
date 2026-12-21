@@ -701,7 +701,7 @@
            :dropped (count diags)
            :descriptor desc)))
 
-(defn- http-get-string!
+(defn http-get-string!
   "Fetches `url-str` over HTTP/HTTPS with a timeout and optional headers map, invoking `(cb body-or-nil)`."
   ([url-str timeout-ms cb]
    (http-get-string! url-str timeout-ms nil cb))
@@ -2347,9 +2347,11 @@
         rpc-pk (or (:pubkey-hex opts) (:pubkey opts))
         rpc-sk (:privkey-bytes opts)
         has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))
-        sync? (boolean (or (true? (get cmd-map "sync"))
-                           (true? (:sync cmd-map))
-                           (true? (:sync? cmd-map))))
+        sync-plan (light-core/plan-artifact-get-pointer-sync @state-atom cmd-map (boolean base))
+        local-only? (boolean (or (true? (get cmd-map "local_only"))
+                                 (true? (get cmd-map "local-only"))
+                                 (true? (:local-only cmd-map))
+                                 (true? (:local-only? cmd-map))))
         raw-cid (or (get cmd-map "cid") (:cid cmd-map))
         explicit-cid (when (and (string? raw-cid) (not (str/blank? raw-cid)))
                        (str/lower-case (str/trim raw-cid)))
@@ -2478,7 +2480,7 @@
                     (maybe-hydrate-manifest!
                      (cache/inject-hydrated-blob (:state hyd) target-cid (:bytes hyd))
                      (:bytes hyd))
-                    (if-not base
+                    (if (or (not base) local-only?)
                       (cb (:state hyd))
                       (fetch-remote-bytes!
                        target-cid
@@ -2496,18 +2498,22 @@
         (cb (cache/inject-hydrated-blob @state-atom explicit-cid hot))
         (fetch-blob! explicit-cid false))
 
-      (and (not sync?) fallback-cid)
-      (if hot-blob?
-        (cb @state-atom)
-        (fetch-blob! fallback-cid false))
-
-      (not (and base norm-path))
+      (not (:sync-pointer? sync-plan))
       (if fallback-cid
         (if hot-blob? (cb @state-atom) (fetch-blob! fallback-cid false))
         (cb @state-atom))
 
       :else
-      (let [apply-remote-pointer!
+      (let [on-sync-failed!
+            (fn []
+              (if (and (not (:fail-closed? sync-plan)) fallback-cid)
+                (do
+                  (swap! state-atom update-in [:diagnostics :artifact-get-pointer-sync-fallback] (fnil inc 0))
+                  (fetch-blob! fallback-cid true))
+                (if fallback-cid
+                  (if hot-blob? (cb @state-atom) (fetch-blob! fallback-cid false))
+                  (cb @state-atom))))
+            apply-remote-pointer!
             (fn [raw-ptr on-invalid]
               (let [hb (volatile! nil)
                     _ (swap! state-atom
@@ -2535,11 +2541,11 @@
                  url 10000 hdrs
                  (fn [body]
                    (if-not (and (string? body) (not (str/blank? body)))
-                     (fetch-blob! fallback-cid true)
+                     (on-sync-failed!)
                      (let [parsed (or (try (edn/read-string body) (catch :default _ nil))
                                       (try (js->clj (js/JSON.parse body)) (catch :default _ nil)))
                            raw-ptr (when (map? parsed) (or (:pointer parsed) (get parsed "pointer") parsed))]
-                       (apply-remote-pointer! raw-ptr #(fetch-blob! fallback-cid true))))))))]
+                       (apply-remote-pointer! raw-ptr on-sync-failed!)))))))]
         (if has-rpc-creds?
           (ln-shared/storage-rpc-pointer-get!
            state-atom
@@ -6080,6 +6086,122 @@
            (finally
              (try (.closeSync ^js node-fs fd) (catch :default _ nil)))))))))
 
+(defn- pointer-not-found-rpc-res?
+  [rpc-res]
+  (let [e (:error rpc-res)
+        re (:rpc-error rpc-res)]
+    (or (contains? #{:not-found :pointer-not-found "not-found" "pointer-not-found"} e)
+        (contains? #{:not-found :pointer-not-found "not-found" "pointer-not-found"} re))))
+
+(defn- pointer-seq-rpc-semantic-rejection?
+  [rpc-res]
+  (let [e (:error rpc-res)
+        re (:rpc-error rpc-res)
+        st (:status rpc-res)]
+    (or (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+        (contains? #{401 402 403} st)
+        (contains? #{:unauthorized :forbidden :read-denied :unauthorized-read :payment-required} e)
+        (contains? #{:unauthorized :forbidden :read-denied :unauthorized-read :payment-required} re))))
+
+(defn fetch-remote-pointer-seq-async!
+  "FOLLOWUP-ARTIFACT-PUT-STALE-SEQ-SYNC r1 (Node.js): Fetches and cryptographically
+   verifies the remote pointer seq for `(sub-id, ptr-path)`.
+   1. Prefers authenticated Storage RPC `:pointer-get` when identity creds are available,
+      verifying signature + subnet + path fail-closed via `light-core/extract-verified-remote-pointer-seq`.
+   2. Distinguishes clean 404 / `:not-found` / `:pointer-not-found` (`{:ok? true :seq 0 :found? false}`)
+      from auth/payment/signature/transport errors (`{:ok? false :error-kw ...}`).
+   3. Falls back to authenticated `GET /artifact/v1/pointer?subnet=...&path=...` (with
+      `X-Bitecho-Read-Sig` headers) when Storage RPC is unavailable."
+  [state-atom identity rurl sub-id ptr-path cb]
+  (let [base (ln-shared/artifact-endpoint-base-url rurl)
+        clean-path (when (string? ptr-path)
+                     (str/replace (str/trim ptr-path) #"^/+" ""))
+        eff-sub (or (when (and (string? sub-id) (not (str/blank? sub-id)))
+                      (str/trim sub-id))
+                    config/default-network-uri)
+        rpc-pk (or (:pubkey-hex identity) (:pubkey identity))
+        rpc-sk (:privkey-bytes identity)
+        has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))]
+    (if-not (and base (string? clean-path) (not (str/blank? clean-path)))
+      (cb {:ok? false
+           :error-kw :vcs-pointer-seq-lookup-failed
+           :detail {:reason "invalid-endpoint-or-path" :path ptr-path}})
+      (let [legacy-http-get!
+            (fn []
+              (let [url (str base "/artifact/v1/pointer?subnet=" (js/encodeURIComponent eff-sub)
+                             "&path=" (js/encodeURIComponent clean-path))
+                    hdrs (when has-rpc-creds?
+                           (node-read-auth-headers rpc-pk rpc-sk "GET" "/artifact/v1/pointer" eff-sub))]
+                (http-get-bytes!
+                 url nil 5000 (when hdrs {:headers hdrs})
+                 (fn [res]
+                   (cond
+                     (= 404 (:status res))
+                     (cb {:ok? true :seq 0 :found? false})
+
+                     (not (and (:ok? res) (:bytes res)))
+                     (cb {:ok? false
+                          :error-kw :vcs-pointer-seq-lookup-failed
+                          :status (:status res)
+                          :detail {:reason "http-error" :error (or (:error res) "http-get-failed") :path clean-path}})
+
+                     :else
+                     (let [body (.toString (.from (.-Buffer js/globalThis) (:bytes res)) "utf8")
+                           parsed (or (try (edn/read-string body) (catch :default _ nil))
+                                      (parse-json-safe body))
+                           raw-ptr (when (map? parsed)
+                                     (or (:pointer parsed) (get parsed "pointer") parsed))
+                           v (light-core/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
+                       (if (:ok? v)
+                         (cb v)
+                         (cb {:ok? false
+                              :error-kw :vcs-pointer-seq-lookup-failed
+                              :error (:error v)
+                              :status (:status res)
+                              :detail {:reason "invalid-pointer-signature"
+                                       :verify-error (:error v)
+                                       :path clean-path}}))))))))]
+        (if has-rpc-creds?
+          (ln-shared/storage-rpc-pointer-get!
+           state-atom
+           {:subnet eff-sub
+            :path clean-path}
+           {:pubkey-hex rpc-pk
+            :privkey-bytes rpc-sk
+            :relay-url base
+            :relay-only? true
+            :wire-available? false}
+           {:send-http-rpc! node-http-rpc-sender!}
+           (fn [rpc-res]
+             (cond
+               (:ok? rpc-res)
+               (let [raw-ptr (or (get-in rpc-res [:data :pointer]) (:data rpc-res))
+                     v (light-core/extract-verified-remote-pointer-seq raw-ptr eff-sub clean-path)]
+                 (if (:ok? v)
+                   (cb (assoc v :transport (:transport rpc-res)))
+                   (cb {:ok? false
+                        :error-kw :vcs-pointer-seq-lookup-failed
+                        :error (:error v)
+                        :detail {:reason "invalid-pointer-signature"
+                                 :verify-error (:error v)
+                                 :path clean-path}})))
+
+               (pointer-not-found-rpc-res? rpc-res)
+               (cb {:ok? true :seq 0 :found? false :transport (:transport rpc-res)})
+
+               (pointer-seq-rpc-semantic-rejection? rpc-res)
+               (cb (cond-> {:ok? false
+                            :error-kw :vcs-pointer-seq-lookup-failed
+                            :error (or (:rpc-error rpc-res) (:error rpc-res) :rpc-rejected)
+                            :detail {:reason "rpc-rejected"
+                                     :error (or (:rpc-error rpc-res) (:error rpc-res))
+                                     :path clean-path}}
+                     (some? (:status rpc-res)) (assoc :status (:status rpc-res))))
+
+               :else
+               (legacy-http-get!))))
+          (legacy-http-get!))))))
+
 (defn- make-node-vcs-io
   [state-file state-atom identity]
   (let [state-dir (when (and state-file (not (str/blank? (str state-file))))
@@ -6199,44 +6321,7 @@
         cb))
      :fetch-remote-pointer-seq!
      (fn [rurl sub-id ptr-path cb]
-       (let [base (ln-shared/artifact-endpoint-base-url rurl)
-             clean-path (str/replace (str/trim (str ptr-path)) #"^/+" "")]
-         (if-not (and base (not (str/blank? clean-path)))
-           (cb {:ok? false
-                :error-kw :vcs-pointer-seq-lookup-failed
-                :detail {:reason "invalid-endpoint-or-path" :path ptr-path}})
-           (let [url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str (or sub-id config/default-network-uri)))
-                          "&prefix=" (js/encodeURIComponent clean-path))]
-             (http-get-bytes!
-              url nil 5000 nil
-              (fn [res]
-                (if-not (and (:ok? res) (:bytes res))
-                  (cb {:ok? false
-                       :error-kw :vcs-pointer-seq-lookup-failed
-                       :status (:status res)
-                       :detail {:reason "http-error" :error (or (:error res) "http-get-failed") :path clean-path}})
-                  (let [parsed (parse-json-safe (.toString (.from (.-Buffer js/globalThis) (:bytes res)) "utf8"))
-                        ptrs (when (map? parsed) (or (get parsed "pointers") (:pointers parsed)))]
-                    (if-not (sequential? ptrs)
-                      (cb {:ok? false
-                           :error-kw :vcs-pointer-seq-lookup-failed
-                           :detail {:reason "invalid-pointer-list" :path clean-path}})
-                      (let [matched (some (fn [p]
-                                            (when (= clean-path (or (get p "path") (:path p)))
-                                              (or (get p "seq") (:seq p))))
-                                          ptrs)]
-                        (if (nil? matched)
-                          (cb {:ok? true :seq 0 :found? false})
-                          (let [raw-s (str/trim (str matched))]
-                            (if-let [n (when (re-matches #"[0-9]{1,16}" raw-s) (js/parseInt raw-s 10))]
-                              (if (and (js/Number.isSafeInteger n) (>= (long n) 0))
-                                (cb {:ok? true :seq n :found? true})
-                                (cb {:ok? false
-                                     :error-kw :vcs-pointer-seq-lookup-failed
-                                     :detail {:reason "invalid-pointer-seq" :raw raw-s :path clean-path}}))
-                              (cb {:ok? false
-                                   :error-kw :vcs-pointer-seq-lookup-failed
-                                   :detail {:reason "invalid-pointer-seq" :raw raw-s :path clean-path}}))))))))))))))
+       (fetch-remote-pointer-seq-async! state-atom identity rurl sub-id ptr-path cb))
      :walk-import-dir!
      (fn [in-dir {:keys [max-checkout-bytes max-file-bytes max-tree-entries]}]
        (try
@@ -6367,6 +6452,8 @@
       :send-http-rpc! node-http-rpc-sender!
       :fetch-directory-descriptor! fetch-directory-descriptor!
       :enrich-artifact-cmd-map (fn [verb m _relay-url] (enrich-artifact-cmd-map verb m))
+      :fetch-remote-pointer-seq! (fn [rurl sub-id ptr-path cb]
+                                   (fetch-remote-pointer-seq-async! (:state-atom ctx) (:identity ctx) rurl sub-id ptr-path cb))
       :handle-stage-c-verb! (fn [v m sa id rurl copts on-done]
                               (handle-node-stage-c-verb!
                                (str v) m sa id
@@ -9315,7 +9402,8 @@
                                                :error (or (when (map? res) (or (:error res) (get res "error")))
                                                           "relay-send-failed")})))))))]
                          (step (vec envs))))
-        active-id-cell (make-io-cell nil)]
+        active-id-cell (make-io-cell nil)
+        active-state-cell (make-io-cell nil)]
     {:emit! (fn [p] (emit-json-line! p))
      :emit-stderr! (fn [p] (.write (.-stderr js/process) (str (write-json-str p) "\n")))
      :on-diagnose! (fn [d] (.write (.-stderr js/process) (str (write-json-str d) "\n")))
@@ -9342,12 +9430,17 @@
      :save-state! save-light-state!
      :send-http-rpc! node-http-rpc-sender!
      :save-state-async! save-light-state-async!
-     :make-state-atom (fn [s] (cursor (make-runtime-atom {:core s}) [:core]))
+     :make-state-atom (fn [s]
+                        (let [a (cursor (make-runtime-atom {:core s}) [:core])]
+                          (reset! active-state-cell a)
+                          a))
      :resolve-relay-url (fn [o bs]
                           (light-rt/resolve-effective-relay-url o bs (resolve-relay-url nil)))
      :enrich-artifact-cmd-map (fn
                                 ([verb m] (enrich-artifact-cmd-map verb m))
                                 ([verb m _rurl] (enrich-artifact-cmd-map verb m)))
+     :fetch-remote-pointer-seq! (fn [rurl sub-id ptr-path cb]
+                                  (fetch-remote-pointer-seq-async! @active-state-cell @active-id-cell rurl sub-id ptr-path cb))
      :fetch-directory-descriptor! fetch-directory-descriptor!
      :sync-account! maybe-sync-account-state!
      :poll-relay-once! poll-and-ingest-relay-once!

@@ -525,12 +525,16 @@
         (is (= 0 (get ap1 "burn")))
         (is (= "https://bitecho.org" (get ap1 "relay_url")))
         (is (= ap1 ap2)))
-      (let [ag1 (shell/build-one-shot-cmd-map "artifact-get" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--authority" "pk1"])
-            ag2 (cli/build-cmd-map "artifact-get" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--authority" "pk1"])]
+      (let [ag1 (shell/build-one-shot-cmd-map "artifact-get" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--authority" "pk1" "--no-sync" "--local-only"])
+            ag2 (cli/build-cmd-map "artifact-get" ["--subnet-id" "bitecho.org/infra" "--path" "web/SKILL.md" "--authority" "pk1" "--no-sync" "--local-only"])]
+        (is (contains? (set cli/known-command-flags) "--no-sync"))
+        (is (contains? (set cli/known-command-flags) "--local-only"))
         (is (= "artifact-get" (get ag1 "cmd")))
         (is (= "bitecho.org/infra" (get ag1 "subnet_id")))
         (is (= "web/SKILL.md" (get ag1 "path")))
         (is (= "pk1" (get ag1 "authority")))
+        (is (true? (get ag1 "no_sync")))
+        (is (true? (get ag1 "local_only")))
         (is (= ag1 ag2)))
       (let [al1 (shell/build-one-shot-cmd-map "artifact-list" ["--subnet-id" "bitecho.org/infra" "--authority" "pk1"])
             al2 (cli/build-cmd-map "artifact-list" ["--subnet-id" "bitecho.org/infra" "--authority" "pk1"])]
