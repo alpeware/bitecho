@@ -1,0 +1,555 @@
+(ns bitecho.core.record
+  "BIP-059 Phase A Wave S3-internal (`P5 Record`): Unified Leaf Pure Sans-IO Record Table,
+   Ordering/Equivocation Fence, BIP-035 Delta Chain, Chain-Atomic Archival Retention & Pin Closure.
+   - 0 atoms, 0 crypto, 0 I/O, 0 wall-clock, 0 SCI/Edamame, 0 direct `:diagnostics` updates.
+   - Canonicalizes omitted `:leader-term` to `0` everywhere (`S3-D1`).
+   - Derives `:principal-type` strictly from verified caller `opts` — never from incoming record
+     payloads (`Axiom M1`).
+   - Enforces `[term seq]` precedence strictly for `:leader` ACL (or equal term); non-`:leader`
+     paths enforce strict monotonic `new-seq > cur-seq` (`S3-D1`).
+   - Rejects equal `(term, seq)` (or equal `seq` on non-`:leader`) with divergent `:target`
+     (including `nil` tombstone vs live CID) fail-closed as `:remote-pointer-equivocation`.
+   - Emits strictly canonical `bitecho.fx` (`:fx/type :fx/diagnose`) effects."
+  (:require [bitecho.schema :as schema]
+            [clojure.string :as str]))
+
+(def max-delta-depth
+  "Maximum BIP-035 `:delta` chain depth before a `:full` anchor rewrite is required."
+  16)
+
+(def valid-storage-modes
+  "Permitted record write modes."
+  #{:full :delta :chunk-manifest})
+
+(def valid-retention-policies
+  "Permitted record retention policies."
+  #{:retention/latest :retention/archive})
+
+(def default-max-archive-entries
+  "Default maximum atomic archive chain units retained per `[subnet path]` under `:retention/archive`."
+  64)
+
+(def default-max-archive-bytes
+  "Default maximum archive byte ceiling retained per `[subnet path]` (`16 MiB`)."
+  (* 16 1024 1024))
+
+(def default-min-grace-epochs
+  "Default BIP-017a minimum grace epochs before unreferenced CIDs are eligible for GC."
+  4)
+
+(defn- normalize-cid64
+  [x]
+  (when (and (string? x) (not (str/blank? x)))
+    (let [s (str/lower-case (str/trim x))]
+      (when (schema/valid-cid64? s) s))))
+
+(defn canonical-record-path
+  "Validates that `path` is already in canonical relative form (non-blank string, no leading/trailing
+   whitespace, no leading `/`, no `.` or `..` traversal segment, no `//`, no `\\`, no ASCII control
+   characters). Returns `path` if valid, or `nil` fail-closed (`:invalid-pointer-path`)."
+  [path]
+  (when (and (string? path)
+             (not (str/blank? path))
+             (= path (str/trim path))
+             (not (str/starts-with? path "/"))
+             (not (str/includes? path "//"))
+             (not (str/includes? path "\\"))
+             (not (re-find #"[\x00-\x1f\x7f]" path))
+             (not (some #{"." ".."} (str/split path #"/"))))
+    path))
+
+(defn init-record-table
+  "Initializes a pure unified Record table with explicit retention policy, quota, and grace settings."
+  ([] (init-record-table {}))
+  ([{:keys [retention-policy max-archive-entries max-archive-bytes min-grace-epochs]
+     :or {retention-policy :retention/latest
+          max-archive-entries default-max-archive-entries
+          max-archive-bytes default-max-archive-bytes
+          min-grace-epochs default-min-grace-epochs}}]
+   {:retention-policy retention-policy
+    :max-archive-entries (max 1 (long max-archive-entries))
+    :max-archive-bytes (max 1 (long max-archive-bytes))
+    :min-grace-epochs (max 0 (long min-grace-epochs))
+    :records {}
+    :chains {}
+    :archives {}
+    :pinned-checkpoints #{}
+    :grace-queue {}}))
+
+(defn normalize-record
+  "Purely validates and normalizes an incoming record or `:pointer/*` map.
+   - Strips/ignores any untrusted `:principal-type` on incoming data (`Axiom M1`).
+   - Canonicalizes omitted `:leader-term` / `:pointer/leader-term` to `0` (`S3-D1`).
+   - Validates integer fields with `schema/safe-long-int?` (0 casts on non-numeric values).
+   Returns `{:ok? true :record norm-rec}` or `{:ok? false :error kw}`."
+  [rec]
+  (if-not (map? rec)
+    {:ok? false :error :malformed-pointer}
+    (let [subnet (or (:subnet rec) (:pointer/subnet rec))
+          raw-path (or (:path rec) (:pointer/path rec))
+          path (canonical-record-path raw-path)
+          raw-seq (if (contains? rec :seq) (:seq rec) (:pointer/seq rec))
+          raw-term (cond
+                     (contains? rec :leader-term) (:leader-term rec)
+                     (contains? rec :pointer/leader-term) (:pointer/leader-term rec)
+                     :else nil)
+          has-target? (or (contains? rec :target) (contains? rec :pointer/target) (contains? rec :cid))
+          raw-target (cond
+                       (contains? rec :target) (:target rec)
+                       (contains? rec :pointer/target) (:pointer/target rec)
+                       (contains? rec :cid) (:cid rec)
+                       :else nil)
+          target (when (some? raw-target) (normalize-cid64 raw-target))
+          raw-mode (or (:mode rec) (:pointer/mode rec) :full)
+          mode (cond
+                 (keyword? raw-mode) raw-mode
+                 (= "delta" (str raw-mode)) :delta
+                 (= "chunk-manifest" (str raw-mode)) :chunk-manifest
+                 (= "full" (str raw-mode)) :full
+                 :else raw-mode)
+          raw-depth (if (contains? rec :chain-depth) (:chain-depth rec) (:pointer/chain-depth rec))
+          raw-zone (if (contains? rec :zone-serial)
+                     (:zone-serial rec)
+                     (when (= :zone (get-in rec [:pointer/proof :proof/type]))
+                       (get-in rec [:pointer/proof :serial])))
+          raw-size (or (:size-bytes rec) 0)]
+      (cond
+        (not (schema/non-blank-string? subnet))
+        {:ok? false :error :invalid-pointer-key}
+
+        (nil? path)
+        {:ok? false :error :invalid-pointer-path}
+
+        (not (contains? valid-storage-modes mode))
+        {:ok? false :error :invalid-storage-mode}
+
+        (not (and (schema/safe-long-int? raw-seq) (not (neg? (long raw-seq)))))
+        {:ok? false :error :malformed-pointer}
+
+        (and (some? raw-term) (not (and (schema/safe-long-int? raw-term) (not (neg? (long raw-term))))))
+        {:ok? false :error :malformed-pointer}
+
+        (and (some? raw-depth) (not (and (schema/safe-long-int? raw-depth) (not (neg? (long raw-depth))))))
+        {:ok? false :error :malformed-pointer}
+
+        (and (some? raw-zone) (not (schema/safe-long-int? raw-zone)))
+        {:ok? false :error :malformed-pointer}
+
+        (and (some? raw-target) (nil? target))
+        {:ok? false :error :invalid-cid}
+
+        (not has-target?)
+        {:ok? false :error :malformed-pointer}
+
+        :else
+        {:ok? true
+         :record
+         (cond-> {:subnet (str subnet)
+                  :path path
+                  :target target
+                  :cid target
+                  :seq (long raw-seq)
+                  :leader-term (if (some? raw-term) (long raw-term) 0)
+                  :mode mode
+                  :size-bytes (if (schema/safe-long-int? raw-size) (max 0 (long raw-size)) 0)
+                  :authority (or (:authority rec) (:pointer/authority rec))
+                  :prev-cid (normalize-cid64 (or (:prev-cid rec) (:pointer/prev-cid rec)))
+                  :anchor-cid (normalize-cid64 (or (:anchor-cid rec) (:pointer/anchor-cid rec)))
+                  :chain-depth (when (some? raw-depth) (long raw-depth))
+                  :zone-serial (when (some? raw-zone) (long raw-zone))}
+           (:raw-pointer rec) (assoc :raw-pointer (:raw-pointer rec)))}))))
+
+(defn- extract-term-seq-target
+  [m]
+  (when (map? m)
+    (let [t (cond
+              (contains? m :leader-term) (:leader-term m)
+              (contains? m :pointer/leader-term) (:pointer/leader-term m)
+              :else 0)
+          s (if (contains? m :seq) (:seq m) (:pointer/seq m))
+          tgt (cond
+                (contains? m :target) (:target m)
+                (contains? m :pointer/target) (:pointer/target m)
+                (contains? m :cid) (:cid m)
+                :else nil)
+          z (if (contains? m :zone-serial)
+              (:zone-serial m)
+              (when (= :zone (get-in m [:pointer/proof :proof/type]))
+                (get-in m [:pointer/proof :serial])))]
+      {:term (if (schema/safe-long-int? t) (long t) 0)
+       :seq (if (schema/safe-long-int? s) (long s) 0)
+       :target (when (some? tgt) (str/lower-case (str/trim (str tgt))))
+       :zone-serial (when (schema/safe-long-int? z) (long z))})))
+
+(defn compare-record-order
+  "Pure ordering & equivocation classifier (`S3-D1`, `Axiom M1`, `lumen-0196`):
+   - Returns `:advance`, `:idempotent`, `:stale`, or `:equivocation`.
+   - Reads `:principal-type` strictly from verified caller `opts` (NEVER from incoming record).
+   - Enforces `[term seq]` precedence ONLY when `(= :leader (:principal-type opts))` or equal term;
+     for non-`:leader` paths, enforces strict `inc-seq > cur-seq` regardless of term bump.
+   - Compares `(= cur-target inc-target)` directly (catching `nil` tombstone vs live CID divergence!).
+   - Enforces `:min-floor` (integer seq or `[floor-term floor-seq]`) even when `existing` is `nil`."
+  ([existing incoming]
+   (compare-record-order existing incoming {}))
+  ([existing incoming opts]
+   (let [leader? (= :leader (:principal-type opts))
+         inc-info (extract-term-seq-target incoming)
+         cur-info (extract-term-seq-target existing)
+         inc-term (:term inc-info)
+         inc-seq (:seq inc-info)
+         inc-target (:target inc-info)
+         min-floor (:min-floor opts)
+         floor-term (if (vector? min-floor) (long (or (first min-floor) 0)) 0)
+         floor-seq (if (vector? min-floor)
+                     (long (or (second min-floor) 0))
+                     (if (schema/safe-long-int? min-floor) (long min-floor) 0))
+         below-floor? (and (pos? floor-seq)
+                           (if leader?
+                             (or (< inc-term floor-term)
+                                 (and (= inc-term floor-term) (< inc-seq floor-seq)))
+                             (< inc-seq floor-seq)))
+         zone-stale? (and cur-info
+                          (some? (:zone-serial cur-info))
+                          (some? (:zone-serial inc-info))
+                          (<= (long (:zone-serial inc-info)) (long (:zone-serial cur-info))))]
+     (cond
+       below-floor? :stale
+       (nil? cur-info) :advance
+       :else
+       (let [cur-term (:term cur-info)
+             cur-seq (:seq cur-info)
+             cur-target (:target cur-info)
+             base-ord (if (or leader? (= inc-term cur-term))
+                        (cond
+                          (or (< inc-term cur-term)
+                              (and (= inc-term cur-term) (< inc-seq cur-seq)))
+                          :stale
+
+                          (and (= inc-term cur-term) (= inc-seq cur-seq))
+                          (if (= cur-target inc-target) :idempotent :equivocation)
+
+                          :else
+                          :advance)
+                        (cond
+                          (< inc-seq cur-seq) :stale
+                          (= inc-seq cur-seq) (if (= cur-target inc-target) :idempotent :equivocation)
+                          :else :advance))]
+         ;; Lumen S3 seam note #2: equal-(term, seq) divergent-target equivocation MUST win
+         ;; before zone-serial staleness!
+         (if (and (= :advance base-ord) zone-stale?)
+           :stale
+           base-ord))))))
+
+(defn- enforce-archive-unit-bounds
+  "Evicts oldest **atomic chain units** (never splitting anchor `B_0` from deltas `D_1..D_k`)
+   until both unit count & total archived entries `<= max-entries` and `total-bytes <= max-bytes`
+   (retaining at least 1 unit for byte ceiling when count == 1)."
+  [units max-entries max-bytes]
+  (loop [rem-units (vec units)
+         evicted []]
+    (let [total-entries (reduce + 0 (map #(count (:entries %)) rem-units))
+          total-bytes (reduce + 0 (map #(long (or (:total-bytes %) 0)) rem-units))
+          over-count? (or (> (count rem-units) max-entries)
+                          (> total-entries max-entries))
+          over-bytes? (and (> (count rem-units) 1) (> total-bytes max-bytes))]
+      (if (and (seq rem-units) (or over-count? over-bytes?))
+        (recur (subvec rem-units 1) (conj evicted (first rem-units)))
+        {:units rem-units :evicted evicted}))))
+
+(defn- unit-cids
+  [unit]
+  (keep :target (:entries unit)))
+
+(defn- direct-table-cids
+  [table]
+  (let [head-cids (keep :target (vals (:records table)))
+        chain-cids (mapcat #(keep :target %) (vals (:chains table)))
+        arch-cids (mapcat #(mapcat unit-cids %) (vals (:archives table)))
+        ckpt-cids (or (:pinned-checkpoints table) #{})]
+    (into #{} (concat head-cids chain-cids arch-cids ckpt-cids))))
+
+(defn- prune-grace-queue
+  [grace-queue active-cids current-epoch min-grace-epochs]
+  (let [base (apply dissoc (or grace-queue {}) active-cids)]
+    (if (and (schema/safe-long-int? current-epoch) (pos? (long min-grace-epochs)))
+      (let [cur-ep (long current-epoch)
+            grace (long min-grace-epochs)]
+        (into {}
+              (filter (fn [[_cid unpinned-ep]]
+                        (< (- cur-ep (long unpinned-ep)) grace)))
+              base))
+      base)))
+
+(defn- validate-strict-delta
+  [existing prev-chain rec]
+  (let [depth (long (or (:chain-depth rec) 0))
+        prev-cid (:prev-cid rec)
+        anchor-cid (:anchor-cid rec)
+        old-target (:target existing)
+        new-target (:target rec)
+        prev-mode (when existing (if (= :delta (:mode existing)) :delta :full))
+        prev-cids (into #{} (keep :target) prev-chain)]
+    (cond
+      (or (nil? existing) (nil? old-target))
+      :delta-prev-mismatch
+
+      (and (some? (:authority existing))
+           (not= (:authority rec) (:authority existing)))
+      :delta-authority-mismatch
+
+      (not= prev-cid old-target)
+      :delta-prev-mismatch
+
+      (and new-target (contains? prev-cids new-target))
+      :delta-cycle-detected
+
+      (> depth (long max-delta-depth))
+      :delta-depth-exceeded
+
+      (== depth 1)
+      (cond
+        (= :delta prev-mode) :delta-anchor-not-full
+        (not= prev-cid anchor-cid) :delta-anchor-mismatch
+        :else nil)
+
+      :else
+      (cond
+        (not= :delta prev-mode) :delta-depth-mismatch
+        (not= depth (inc (long (or (:chain-depth existing) 0)))) :delta-depth-mismatch
+        (not= anchor-cid (:anchor-cid existing)) :delta-anchor-mismatch
+        :else nil))))
+
+(defn apply-record
+  "Single-authority pure Sans-IO reducer for `P5 Record`.
+   `opts` (trusted caller context):
+   - `:principal-type` — verified ACL principal type (`:leader`, `:self-path-owner`, `:pubkey`, `:quorum`, etc.)
+   - `:retention-policy` — durable policy (`:retention/latest` or `:retention/archive`)
+   - `:strict-delta?` — default `true`; enforces full BIP-035 delta chain invariants
+   - `:min-floor` — optional monotonic floor (seq or `[term seq]`)
+   - `:current-epoch` — optional consensus epoch for BIP-017a `min-grace-epochs` deferral
+   Returns `{:ok? bool :applied? bool :idempotent? bool :stale? bool :equivocation? bool
+             :error kw :table table' :record rec :unpinned-cids #{...} :effects [canonical-fx...]}`."
+  ([table incoming]
+   (apply-record table incoming {}))
+  ([table incoming opts]
+   (let [eff-policy (or (:retention-policy opts) (:retention-policy table) :retention/latest)
+         strict-delta? (if (contains? opts :strict-delta?) (boolean (:strict-delta? opts)) true)]
+     (if-not (contains? valid-retention-policies eff-policy)
+       {:ok? false :applied? false :error :invalid-retention-policy :table table :unpinned-cids #{}
+        :effects [{:fx/type :fx/diagnose :code :invalid-retention-policy :retention-policy eff-policy}]}
+       (let [norm-res (normalize-record incoming)]
+         (if-not (:ok? norm-res)
+           (let [err (:error norm-res)]
+             {:ok? false :applied? false :error err :table table :unpinned-cids #{}
+              :effects [{:fx/type :fx/diagnose :code err}]})
+           (let [rec (:record norm-res)
+                 k [(:subnet rec) (:path rec)]
+                 existing (get-in table [:records k])
+                 ord (compare-record-order existing rec opts)]
+             (case ord
+               :equivocation
+               {:ok? false
+                :applied? false
+                :equivocation? true
+                :error :remote-pointer-equivocation
+                :table table
+                :unpinned-cids #{}
+                :effects [{:fx/type :fx/diagnose
+                           :code :remote-pointer-equivocation
+                           :subnet (:subnet rec)
+                           :path (:path rec)
+                           :leader-term (:leader-term rec)
+                           :seq (:seq rec)
+                           :existing-cid (:target existing)
+                           :incoming-cid (:target rec)}]}
+
+               :stale
+               {:ok? false
+                :applied? false
+                :stale? true
+                :error :stale-pointer-seq
+                :table table
+                :unpinned-cids #{}
+                :effects [{:fx/type :fx/diagnose
+                           :code :stale-pointer-seq
+                           :subnet (:subnet rec)
+                           :path (:path rec)
+                           :leader-term (:leader-term rec)
+                           :seq (:seq rec)}]}
+
+               :idempotent
+               {:ok? true
+                :applied? false
+                :idempotent? true
+                :table table
+                :record existing
+                :unpinned-cids #{}
+                :effects []}
+
+               :advance
+               (let [prev-chain (vec (or (get-in table [:chains k])
+                                         (when existing [existing])
+                                         []))
+                     delta-err (when (and (= :delta (:mode rec)) strict-delta?)
+                                 (validate-strict-delta existing prev-chain rec))]
+                 (if delta-err
+                   {:ok? false
+                    :applied? false
+                    :error delta-err
+                    :table table
+                    :unpinned-cids #{}
+                    :effects [{:fx/type :fx/diagnose
+                               :code delta-err
+                               :subnet (:subnet rec)
+                               :path (:path rec)}]}
+                   (let [prev-units (vec (get-in table [:archives k] []))
+                         ;; :full AND :chunk-manifest reset active chain; :delta appends
+                         reset-chain? (not= :delta (:mode rec))
+                         new-chain (if reset-chain?
+                                     (if (some? (:target rec)) [rec] [])
+                                     (conj prev-chain rec))
+                         {:keys [units evicted]}
+                         (cond
+                           (and reset-chain? (= :retention/archive eff-policy) (seq prev-chain))
+                           (let [new-unit {:anchor-cid (:target (first prev-chain))
+                                           :entries prev-chain
+                                           :total-bytes (reduce + 0 (map #(long (or (:size-bytes %) 0)) prev-chain))}]
+                             (enforce-archive-unit-bounds (conj prev-units new-unit)
+                                                          (:max-archive-entries table)
+                                                          (:max-archive-bytes table)))
+
+                           (= :retention/archive eff-policy)
+                           {:units prev-units :evicted []}
+
+                           ;; Downgrading :retention/archive -> :retention/latest MUST emit counted eviction diagnostics!
+                           :else
+                           {:units [] :evicted prev-units})
+                         old-direct (direct-table-cids table)
+                         t1 (-> table
+                                (assoc-in [:records k] rec)
+                                (assoc-in [:chains k] new-chain)
+                                (assoc-in [:archives k] units))
+                         new-direct (direct-table-cids t1)
+                         newly-unpinned (into #{} (remove new-direct) old-direct)
+                         cur-ep (:current-epoch opts)
+                         min-grace (long (or (:min-grace-epochs table) default-min-grace-epochs))
+                         gq0 (prune-grace-queue (:grace-queue table) new-direct cur-ep min-grace)
+                         gq1 (if (and (schema/safe-long-int? cur-ep) (pos? min-grace) (seq newly-unpinned))
+                               (reduce (fn [q c] (assoc q c (long cur-ep))) gq0 newly-unpinned)
+                               gq0)
+                         t2 (assoc t1 :grace-queue gq1)
+                         evict-fx (mapv (fn [u]
+                                          {:fx/type :fx/diagnose
+                                           :code :archive-entry-evicted
+                                           :subnet (:subnet rec)
+                                           :path (:path rec)
+                                           :evicted-cid (:anchor-cid u)
+                                           :evicted-cids (vec (unit-cids u))})
+                                        evicted)]
+                     {:ok? true
+                      :applied? true
+                      :table t2
+                      :record rec
+                      :unpinned-cids newly-unpinned
+                      :effects evict-fx})))))))))))
+
+(defn fold-records
+  "Deterministic pure left-fold of `records` over `apply-record`.
+   Returns `{:table table' :applied-count n :effects [...]}`."
+  ([table records]
+   (fold-records table records {}))
+  ([table records opts]
+   (reduce
+    (fn [{:keys [table applied-count effects]} rec]
+      (let [res (apply-record table rec opts)]
+        {:table (:table res)
+         :applied-count (if (:applied? res) (inc applied-count) applied-count)
+         :effects (into effects (:effects res))}))
+    {:table table :applied-count 0 :effects []}
+    (or records []))))
+
+(defn resolve-record
+  "Returns the active non-tombstoned record at `[subnet path]`, or `nil` if absent/tombstoned."
+  [table subnet path]
+  (let [rec (get-in table [:records [(str subnet) (str path)]])]
+    (when (and rec (some? (:target rec)))
+      rec)))
+
+(defn list-records
+  "Returns deterministically sorted records matching optional `:subnet` and `:prefix`."
+  ([table] (list-records table {}))
+  ([table {:keys [subnet prefix include-tombstones?]}]
+   (->> (:records table)
+        (filter (fn [[[s p] rec]]
+                  (and (or (nil? subnet) (= (str subnet) s))
+                       (or (nil? prefix) (str/blank? (str prefix)) (str/starts-with? (str p) (str prefix)))
+                       (or include-tombstones? (some? (:target rec))))))
+        (sort-by first)
+        (mapv second))))
+
+(defn pin-checkpoints
+  "Adds normalized 64-hex genesis/checkpoint descriptor CIDs exempt from GC."
+  [table cids]
+  (reduce (fn [t cid]
+            (if-let [ncid (normalize-cid64 cid)]
+              (update t :pinned-checkpoints (fnil conj #{}) ncid)
+              t))
+          table
+          (or cids [])))
+
+(defn pinned-cids
+  "Returns the complete set of protected CIDs in `table`: direct heads + active delta chains +
+   archived chain units + `:pinned-checkpoints` + `:grace-queue` entries within `min-grace-epochs`
+   of `:current-epoch` + `:external-pinned-cids`."
+  ([table] (pinned-cids table {}))
+  ([table {:keys [external-pinned-cids current-epoch]}]
+   (let [direct (direct-table-cids table)
+         min-grace (long (or (:min-grace-epochs table) default-min-grace-epochs))
+         grace-active (keys (prune-grace-queue (:grace-queue table) direct current-epoch min-grace))
+         ext (keep normalize-cid64 (or external-pinned-cids []))]
+     (into direct (concat grace-active ext)))))
+
+(defn- extract-release-asset-cids
+  [rel]
+  (when (map? rel)
+    (let [assets (vals (or (:assets rel) {}))
+          top-cids (keep normalize-cid64 [(:release-cid rel) (:headers-config-cid rel)])
+          asset-cids (keep #(normalize-cid64 (or (:cid %) (get % "cid"))) assets)]
+      (concat top-cids asset-cids))))
+
+(defn collect-state-pinned-cids
+  "Shared pure pin-closure collector (`Axiom L2`) for production GC & cache eviction shells
+   (`node_main.cljs`, `shell/light_node.clj`, `shell/browser.cljc`, `shell/light_node_shared.cljc`).
+   Collects all active protected CIDs across `:pinned-cids`, `:pinned-checkpoint-cids`, `:pointers`,
+   `:artifact-pointers`, `:storage-pointers`, `:capabilities`, `:pointer-chains`, `:pointer-archives`,
+   `:active-release`/`:lkg-release` assets, and caller-supplied `external-cids` (BIP-017a chunk
+   children + `config/*` deploy assets)."
+  ([state] (collect-state-pinned-cids state nil))
+  ([state external-cids]
+   (let [ptr-target (fn [v]
+                      (let [p (if (and (map? v) (:pointer v)) (:pointer v) v)]
+                        (normalize-cid64 (or (:pointer/target p) (:target p) (:cid p)))))
+         ptr-maps [(:pointers state)
+                   (get-in state [:data :pointers])
+                   (:artifact-pointers state)
+                   (:storage-pointers state)
+                   (:capabilities state)
+                   (get-in state [:governance :pointers])]
+         chain-entries (mapcat (fn [c] (if (sequential? c) c []))
+                               (concat (vals (or (:pointer-chains state) {}))
+                                       (vals (or (get-in state [:data :pointer-chains]) {}))))
+         arch-entries (mapcat (fn [a]
+                                (if (sequential? a)
+                                  (mapcat #(if (:entries %) (:entries %) [%]) a)
+                                  []))
+                              (vals (or (:pointer-archives state) {})))]
+     (into #{}
+           (concat (keep normalize-cid64 (or (:pinned-cids state) []))
+                   (keep normalize-cid64 (or (:pinned-checkpoint-cids state) []))
+                   (keep normalize-cid64 (or (get-in state [:data :pinned-checkpoint-cids]) []))
+                   (mapcat #(keep ptr-target (vals (or % {}))) ptr-maps)
+                   (keep (fn [e] (normalize-cid64 (if (string? e) e (or (:target e) (:cid e))))) chain-entries)
+                   (keep (fn [e] (normalize-cid64 (if (string? e) e (or (:target e) (:cid e))))) arch-entries)
+                   (extract-release-asset-cids (:active-release state))
+                   (extract-release-asset-cids (:lkg-release state))
+                   (keep normalize-cid64 (or external-cids [])))))))

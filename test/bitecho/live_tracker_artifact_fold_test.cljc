@@ -71,7 +71,7 @@
                                     (= direct-open-ids queried-ids)
                                     (= 4 (count (:actor-freshness live)))
                                     (every? :verified? (vals (:actor-freshness live)))
-                                    (empty? (:diagnostics live))))))]
+                                    (empty? (remove #(= :warning (:severity %)) (:diagnostics live)))))))]
       (is (:pass? res) (pr-str res)))))
 
 (deftest pinned-live-fold-fail-closed-security-test

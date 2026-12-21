@@ -196,11 +196,8 @@
     [st' shell-fx]))
 
 (defn- safe-long-int?
-  "Returns true iff `x` is an integer within signed 64-bit `long` range (guards against BigInt overflow)."
   [x]
-  (boolean (and (integer? x)
-                (>= x -9223372036854775808)
-                (<= x 9223372036854775807))))
+  (schema/safe-long-int? x))
 
 (defn request-durable-vote
   "SC-4 Persist-Before-Vote Durable Barrier:

@@ -26,15 +26,23 @@
   [x]
   (boolean (and (string? x) (not (str/blank? x)))))
 
+(defn safe-long-int?
+  "Returns true iff `x` is an integer within signed 64-bit `long` range (guards against BigInt overflow
+   and non-numeric casts across JVM and CLJS)."
+  [x]
+  (boolean (and (integer? x)
+                (>= x -9223372036854775808)
+                (<= x 9223372036854775807))))
+
 (defn nat-int-val?
   "Returns true iff `x` is a non-negative integer."
   [x]
-  (boolean (and (integer? x) (not (neg? (long x))))))
+  (boolean (and (safe-long-int? x) (not (neg? (long x))))))
 
 (defn pos-int-val?
   "Returns true iff `x` is a positive integer."
   [x]
-  (boolean (and (integer? x) (pos? (long x)))))
+  (boolean (and (safe-long-int? x) (pos? (long x)))))
 
 (defn byte-buffer-like?
   "Returns true iff `x` is a byte array (JVM) or Uint8Array (CLJS)."

@@ -94,6 +94,23 @@
                :subnet-uri sub
                :path path}]])))
 
+(defn seed-subnet-policies
+  "Pure helper (`BIP-059 S3-D4`) seeding verified durable subnet policies into `[:durable :subnet-policies]`."
+  [state policies-map]
+  (if (map? policies-map)
+    (update-in state [:durable :subnet-policies] (fnil merge {}) policies-map)
+    state))
+
+(defn- privileged-system-path?
+  [path]
+  (let [p (str path)]
+    (boolean
+     (or (= p "subnet/policy")
+         (= p "web/app/release")
+         (str/starts-with? p "dir/")
+         (str/starts-with? p "config/")
+         (str/starts-with? p "root/")))))
+
 (defmethod apply-verb :storage/put
   [state event]
   (if (and (:subnet-uri event) (:path event) (:bytes event))
@@ -102,17 +119,13 @@
           bs (:bytes event)
           ptr (:pointer event)
           actual-cid (crypto/sha256-hex bs)
-          ;; BIP-059 S0 (Axiom M1): policy, epoch, and PQC enforcement MUST come strictly from
-          ;; durable kernel state, NEVER from the untrusted event map.
+          ;; BIP-059 S0 (Axiom M1) + S3-D4: policy, retention, epoch, and PQC enforcement MUST come
+          ;; strictly from durable kernel state, NEVER from the untrusted event map.
           policy (get-in state [:durable :subnet-policies sub])
+          allow-pin-only? (true? (get-in state [:durable :allow-replication-pin-only?]))
           cur-ep (or (get-in state [:durable :current-epoch])
                      (get-in state [:durable :consensus :finalized-epoch]))
           req-pqc? (get-in state [:durable :require-pqc-identity?])
-          v-ctx (cond-> (if (map? policy)
-                          (assoc policy :subnet sub)
-                          {:subnet sub :replication-pin-only? true})
-                  (some? cur-ep) (assoc :current-epoch cur-ep)
-                  (some? req-pqc?) (assoc :require-pqc-identity? req-pqc?))
           fail-put (fn [code extra]
                      [state [(merge {:fx/type :fx/diagnose
                                      :code code
@@ -124,42 +137,88 @@
         (not (map? ptr))
         (fail-put :storage-put-unsigned {})
 
+        (and (not (map? policy))
+             (or (not allow-pin-only?)
+                 (privileged-system-path? path)))
+        (fail-put :missing-subnet-policy {})
+
+        (or (and (some? (:seq event)) (not (schema/safe-long-int? (:seq event))))
+            (and (some? (:leader-term event)) (not (schema/safe-long-int? (:leader-term event))))
+            (not (schema/safe-long-int? (:pointer/seq ptr)))
+            (and (some? (:pointer/leader-term ptr))
+                 (not (schema/safe-long-int? (:pointer/leader-term ptr)))))
+        (fail-put :malformed-pointer {})
+
         (or (not= (:pointer/subnet ptr) sub)
             (not= (:pointer/path ptr) path)
             (not= (:pointer/target ptr) actual-cid)
             (and (some? (:cid event)) (not= (:cid event) actual-cid))
-            (and (some? (:seq event)) (not= (long (:seq event)) (long (or (:pointer/seq ptr) -1))))
+            (and (some? (:seq event)) (not= (long (:seq event)) (long (:pointer/seq ptr))))
             (and (some? (:leader-term event))
-                 (not= (long (:leader-term event)) (long (or (:pointer/leader-term ptr) 1)))))
+                 (not= (long (:leader-term event)) (long (or (:pointer/leader-term ptr) 0))))
+            ;; Vector S3 M1: outer event :mode / :prev-cid MUST NOT disagree with signed pointer
+            (let [ptr-mode (or (:pointer/mode ptr) :full)
+                  ev-mode (:mode event)]
+              (or (and (= :delta ptr-mode) (some? ev-mode) (not= :delta ev-mode))
+                  (and (not= :delta ptr-mode) (= :delta ev-mode))
+                  (and (= :delta ptr-mode) (some? (:prev-cid event))
+                       (not= (:prev-cid event) (:pointer/prev-cid ptr))))))
         (fail-put :storage-put-pointer-mismatch {:expected-cid actual-cid
                                                  :pointer-target (:pointer/target ptr)})
 
         :else
-        (let [vres (data/verify-pointer ptr v-ctx)]
+        (let [v-ctx (cond-> (if (map? policy)
+                              (assoc policy :subnet sub)
+                              {:subnet sub :replication-pin-only? true})
+                      (some? cur-ep) (assoc :current-epoch cur-ep)
+                      (some? req-pqc?) (assoc :require-pqc-identity? req-pqc?))
+              vres (data/verify-pointer ptr v-ctx)]
           (if-not (:ok? vres)
             (fail-put (or (:error vres) :storage-put-invalid-signature)
                       {:verify-error (:error vres)})
-            (let [ps (or (get-in state [:durable :physics/storage])
-                         (phys-storage/init-storage-state
-                          (cond-> {}
-                            (:retention-policy event) (assoc :retention-policy (:retention-policy event)))))
+            (let [durable-ret (or (:retention-policy policy)
+                                  (get-in state [:durable :physics/storage :retention-policy])
+                                  :retention/latest)
+                  ps (or (get-in state [:durable :physics/storage])
+                         (phys-storage/init-storage-state {:retention-policy durable-ret}))
+                  ext-pins (get-in state [:durable :external-pinned-cids])
+                  signed-ptr (:pointer vres)
+                  eff-mode (if (= :delta (:pointer/mode signed-ptr))
+                             :delta
+                             (or (:mode event) :full))
+                  eff-prev-cid (if (= :delta eff-mode)
+                                 (:pointer/prev-cid signed-ptr)
+                                 (:prev-cid event))
                   res (phys-storage/apply-put
                        ps
                        (cond-> {:subnet sub
                                 :path path
                                 :cid actual-cid
                                 :bytes bs
-                                :seq (:pointer/seq ptr)
-                                :leader-term (long (or (:pointer/leader-term ptr) 1))}
-                         (:mode event) (assoc :mode (:mode event))
-                         (:prev-cid event) (assoc :prev-cid (:prev-cid event))
-                         (:retention-policy event) (assoc :retention-policy (:retention-policy event))))]
+                                :seq (:pointer/seq signed-ptr)
+                                :leader-term (long (or (:pointer/leader-term signed-ptr) 0))
+                                :authority (:pointer/authority signed-ptr)
+                                :principal-type (:principal-type vres)
+                                :mode eff-mode
+                                :retention-policy durable-ret}
+                         (some? eff-prev-cid) (assoc :prev-cid eff-prev-cid)
+                         (:pointer/anchor-cid signed-ptr) (assoc :anchor-cid (:pointer/anchor-cid signed-ptr))
+                         (:pointer/chain-depth signed-ptr) (assoc :chain-depth (:pointer/chain-depth signed-ptr))
+                         (some? cur-ep) (assoc :current-epoch cur-ep)
+                         (seq ext-pins) (assoc :external-pinned-cids ext-pins)))]
               [(assoc-in state [:durable :physics/storage] (:state res))
                (normalize-physics-effects (:effects res))])))))
-    [state [{:fx/type :fx/cas
-             :op :put-chunk
-             :cid (:cid event)
-             :bytes (:bytes event)}]]))
+    ;; Chunk-only fallback validates bounds & SHA-256 == :cid fail-closed (`S3-D4`)
+    (let [chk (phys-storage/validate-chunk (:cid event) (:bytes event))]
+      (if (:ok? chk)
+        [state [{:fx/type :fx/cas
+                 :op :put-chunk
+                 :cid (:cid chk)
+                 :bytes (:bytes event)}]]
+        [state [{:fx/type :fx/diagnose
+                 :code (:error chk)
+                 :op :storage/put
+                 :cid (:cid event)}]]))))
 
 (defmethod apply-verb :storage/list
   [state event]

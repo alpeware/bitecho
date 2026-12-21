@@ -2,7 +2,8 @@
   "BIP-040 Wave C — Pure Sans-IO Policy-as-Pointer, Operational Params, and Root Multisig Cutover.
    Strictly adheres to AGENTS.md Rules 2, 4, and 5 (Pure Sans-IO `.cljc`, single generation-tagged
    state, zero silent failures with counted `:diagnose` effects)."
-  (:require [bitecho.fressian :as fressian]
+  (:require [bitecho.core.record :as record]
+            [bitecho.fressian :as fressian]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -33,14 +34,21 @@
 
 (defn apply-policy-update
   "Pure Sans-IO monotonic `:pointer/seq` anti-rollback & equivocation guard for `subnet/policy`.
-   Returns `[new-floor-state effects]`."
+   Delegates ordering & equivocation classification (including `nil` vs live divergence) to
+   `bitecho.core.record/compare-record-order`. Returns `[new-floor-state effects]`."
   [floor-state incoming-ptr]
   (let [cur-seq (long (or (:policy-seq-floor floor-state) 0))
         cur-cid (norm-hex (:policy-cid floor-state))
         inc-seq (long (or (:pointer/seq incoming-ptr) -1))
-        inc-cid (norm-hex (:pointer/target incoming-ptr))]
-    (cond
-      (< inc-seq cur-seq)
+        inc-cid (norm-hex (:pointer/target incoming-ptr))
+        existing (when (pos? cur-seq)
+                   {:seq cur-seq :leader-term 0 :target cur-cid})
+        incoming {:seq inc-seq :leader-term 0 :target inc-cid}
+        ord (if (< inc-seq cur-seq)
+              :stale
+              (record/compare-record-order existing incoming {:principal-type :quorum}))]
+    (case ord
+      :stale
       [(-> floor-state
            (update :dropped (fnil inc 0))
            (assoc :last-error :policy-seq-rollback-rejected))
@@ -50,7 +58,7 @@
          :floor-seq cur-seq
          :incoming-seq inc-seq}]]
 
-      (and (= inc-seq cur-seq) (some? cur-cid) (some? inc-cid) (not= inc-cid cur-cid))
+      :equivocation
       [(-> floor-state
            (update :dropped (fnil inc 0))
            (assoc :last-error :policy-equivocation))
@@ -61,13 +69,12 @@
          :expected-cid cur-cid
          :incoming-cid inc-cid}]]
 
-      (> inc-seq cur-seq)
+      :advance
       [(assoc floor-state
               :policy-seq-floor inc-seq
               :policy-cid inc-cid)
        []]
 
-      :else
       [floor-state []])))
 
 (defn evaluate-policy-boot

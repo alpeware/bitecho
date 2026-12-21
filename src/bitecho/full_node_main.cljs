@@ -2776,7 +2776,7 @@
               (if-not (:admitted? read-acl)
                 (send-json! res 403 {:ok false :error "subnet-read-denied"})
                 (let [st @(:subnet-atom rt)
-                      raw-ptrs (merge (get-in st [:data :pointers] {}) (:pointers st {}))
+                      raw-ptrs (core-infra/authoritative-hosted-pointers st)
                       ptrs (->> raw-ptrs
                                 (keep (fn [[k ptr]]
                                         (let [psub (when (vector? k) (str (first k)))

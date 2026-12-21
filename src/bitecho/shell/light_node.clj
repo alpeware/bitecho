@@ -11,6 +11,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record :as core-record]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -925,7 +926,7 @@
            max-hot (long (or (:max-hot-blobs opts) 0))
            st-snap (when state-atom @state-atom)
            pinned (set (or (:pinned-cids opts) (:pinned-cids st-snap) #{}))
-           active (into #{} (keep :pointer/target) (vals (or (:pointers st-snap) {})))]
+           active (core-record/collect-state-pinned-cids st-snap (:external-pinned-cids opts))]
        (doseq [eff cache-effects]
          (when (= :cache-put (:effect eff))
            (let [cid (cache/normalize-cid (:cid eff))
@@ -1551,7 +1552,7 @@
   ([state-dir core-state _opts]
    (let [idx-f (cache-index-file state-dir)
          pinned (set (or (:pinned-cids core-state) #{}))
-         active (into #{} (keep :pointer/target) (vals (or (:pointers core-state) {})))
+         active (core-record/collect-state-pinned-cids core-state)
          loaded (when (.exists idx-f)
                   (try
                     (let [raw (Files/readAllBytes (.toPath idx-f))

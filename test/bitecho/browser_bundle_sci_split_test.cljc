@@ -106,6 +106,7 @@
                      "src/bitecho/light_node/core.cljc"
                      "src/bitecho/cap/datalog.cljc"
                      "src/bitecho/cap/witness.cljc"
+                     "src/bitecho/core/record.cljc"
                      "src/bitecho/transport/peer_rpc.cljc"
                      "src/bitecho/rpc/service_gateway.cljc"]]
          (let [src (slurp (io/file path))

@@ -488,3 +488,29 @@
    :entity/refs []
    :entity/updated-at-ms (long (or (:updated-at-ms cap) 0))
    :entity/payload (select-keys cap [:capability-type :price-echo :burn-floor])})
+
+(defn record->entity-envelope
+  "BIP-059 §2 P5 / S3-internal: Pure read-only projection of a unified `bitecho.core.record`
+   (or `:pointer/*` map) into a `bitecho/entity-envelope-v1` view. Never stored on wire or disk."
+  ([rec] (record->entity-envelope rec {}))
+  ([rec {:keys [entity-type tags refs updated-at-ms payload]}]
+   (let [sub (or (:subnet rec) (:pointer/subnet rec) "bitecho.org/dev")
+         path (or (:path rec) (:pointer/path rec) "")
+         target (if (contains? rec :target) (:target rec) (:pointer/target rec))
+         auth (or (:authority rec) (:pointer/authority rec))
+         seq-n (long (or (:seq rec) (:pointer/seq rec) 0))
+         term (long (or (:leader-term rec) (:pointer/leader-term rec) 0))
+         mode (or (:mode rec) (:pointer/mode rec) :full)]
+     {:schema envelope-schema
+      :entity/id (str path)
+      :entity/type (or entity-type :artifact)
+      :entity/subnet (str sub)
+      :entity/authority auth
+      :entity/seq seq-n
+      :entity/cid target
+      :entity/status (if (some? target) :active :tombstoned)
+      :entity/tags (into #{} (remove nil?) (or tags [mode]))
+      :entity/refs (vec (or refs []))
+      :entity/updated-at-ms (long (or updated-at-ms 0))
+      :entity/payload (merge {:leader-term term :mode mode}
+                             (when (map? payload) payload))})))

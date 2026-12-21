@@ -1975,12 +1975,21 @@
             (or (contains? public-web-artifact-exact-paths clean)
                 (boolean (some #(str/starts-with? clean %) public-web-artifact-prefixes))))))))
 
+(defn authoritative-hosted-pointers
+  "Pure helper (`BIP-059 S3-internal`) returning the single authoritative hosted pointer map
+   (`[:data :pointers]` when present, falling back to legacy `:pointers` only when `[:data :pointers]`
+   is absent) so stale legacy `:pointers` can never resurrect tombstoned/revoked manifests."
+  [inst]
+  (if (contains? (:data inst) :pointers)
+    (get-in inst [:data :pointers] {})
+    (:pointers inst {})))
+
 (defn matching-hosted-pointers-for-cid
   "Pure helper extracting all hosted pointers `[{:subnet s :path p} ...]` in `inst`
    whose normalized `:pointer/target` equals normalized `cid`."
   [inst cid]
   (when-let [ncid (normalize-cid cid)]
-    (let [raw-ptrs (merge (get-in inst [:data :pointers] {}) (:pointers inst {}))]
+    (let [raw-ptrs (authoritative-hosted-pointers inst)]
       (into []
             (keep (fn [[k ptr]]
                     (when (= (normalize-cid (:pointer/target ptr)) ncid)
@@ -2043,12 +2052,6 @@
         #{})
       (catch #?(:clj Exception :cljs :default) _
         #{}))))
-
-(defn- authoritative-hosted-pointers
-  [inst]
-  (if (contains? (:data inst) :pointers)
-    (get-in inst [:data :pointers] {})
-    (:pointers inst {})))
 
 (defn public-config-pointer-targets
   "Pure helper (`lumen-0198`) returning the set of normalized manifest CIDs targeted by

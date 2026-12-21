@@ -14,6 +14,7 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
+            [bitecho.core.record :as core-record]
             [bitecho.core.storage :as core-storage]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
@@ -2115,7 +2116,7 @@
   [state-file state cache-effects opts {:keys [put-blob! delete-blob! save-index! collect-promise!]}]
   (let [state-dir (.dirname node-path (str state-file))
         pinned (set (or (:pinned-cids state) #{}))
-        active (into #{} (keep :pointer/target) (vals (or (:pointers state) {})))
+        active (core-record/collect-state-pinned-cids state (:external-pinned-cids opts))
         max-bytes (long (or (:max-cache-bytes opts)
                             (:cache-budget-bytes @light-runtime-telemetry-atom)
                             cache/default-max-cache-bytes))

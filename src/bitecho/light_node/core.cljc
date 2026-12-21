@@ -15,6 +15,7 @@
             [bitecho.core.executor :as executor]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.faucet :as faucet]
+            [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as core-subnet]
             [bitecho.crypto :as crypto]
@@ -414,11 +415,31 @@
                     (seq (:capabilities state))
                     (seq (get-in state [:governance :pointers]))))))
 
+(defn- merge-monotonic-pointer-maps
+  "Merges pointer maps strictly by monotonic `(leader-term, seq)` order so stale legacy
+   entries can never resurrect a higher-seq tombstone during `migrate-light-state`."
+  [maps]
+  (reduce
+   (fn [acc m]
+     (reduce-kv
+      (fn [a k ptr]
+        (if-not (map? ptr)
+          a
+          (let [existing (get a k)]
+            (if (or (nil? existing)
+                    (= :advance (record/compare-record-order existing ptr {})))
+              (assoc a k ptr)
+              a))))
+      acc
+      (or m {})))
+   {}
+   maps))
+
 (defn migrate-light-state
   "Idempotently migrates a light-node state map so that all legacy domain pointer/blob maps
    (`:artifact-pointers`, `:storage-pointers`, `:capabilities`, `[:governance :pointers]`,
     `:artifact-blobs`, `:storage-blobs`, `:capability-blobs`, `[:governance :blobs]`)
-   are projected into the unified `:pointers` and `:blobs` maps (`BIP-005` / `F-U4`, `F-U5`)."
+   are projected monotonically into the unified `:pointers` and `:blobs` maps (`BIP-005` / `S3-internal`)."
   [state]
   (if-not (map? state)
     state
@@ -428,12 +449,13 @@
                                    (when (and (map? ptr) (:pointer/path ptr))
                                      [k ptr]))))
                          (:capabilities state))
-          merged-ptrs (merge (or (get-in state [:governance :pointers]) {})
-                             cap-ptrs
-                             (or (:storage-pointers state) {})
-                             (or (:artifact-tombstones state) {})
-                             (or (:artifact-pointers state) {})
-                             (or (:pointers state) {}))
+          merged-ptrs (merge-monotonic-pointer-maps
+                       [(get-in state [:governance :pointers])
+                        cap-ptrs
+                        (:storage-pointers state)
+                        (:artifact-tombstones state)
+                        (:artifact-pointers state)
+                        (:pointers state)])
           merged-blobs (merge (or (get-in state [:governance :blobs]) {})
                               (or (:capability-blobs state) {})
                               (or (:storage-blobs state) {})
@@ -10531,53 +10553,20 @@
          :diagnose diag
          :effects [diag]}))))
 
-(defn- stale-remote-pointer?
-  "Returns true iff verified `incoming-ptr` is strictly older than `existing-ptr`
-   or `min-floor` by monotonic `(leader-term, seq)` order."
-  ([existing-ptr incoming-ptr]
-   (stale-remote-pointer? existing-ptr incoming-ptr 0))
-  ([existing-ptr incoming-ptr min-floor]
-   (let [floor-seq (long (or min-floor 0))]
-     (if (and (nil? existing-ptr) (<= floor-seq 0))
-       false
-       (let [inc-term (long (or (:pointer/leader-term incoming-ptr) 0))
-             cur-term (long (or (when existing-ptr (:pointer/leader-term existing-ptr)) 0))
-             inc-seq (long (or (:pointer/seq incoming-ptr) 0))
-             cur-seq (max floor-seq (long (or (when existing-ptr (:pointer/seq existing-ptr)) 0)))]
-         (boolean
-          (or (< inc-term cur-term)
-              (and (= inc-term cur-term)
-                   (< inc-seq cur-seq)))))))))
-
-(defn- pointer-cid-divergent?
-  "Returns true iff verified `incoming-ptr` advertises the exact same `(leader-term, seq)`
-   as `existing-ptr` while pointing at a different `:pointer/target` CID
-   (same-seq pointer replacement / equivocation; `lumen-0196` Axiom L1)."
-  [existing-ptr incoming-ptr]
-  (when (and (map? existing-ptr) (map? incoming-ptr))
-    (let [inc-term (long (or (:pointer/leader-term incoming-ptr) 0))
-          cur-term (long (or (:pointer/leader-term existing-ptr) 0))
-          inc-seq (long (or (:pointer/seq incoming-ptr) 0))
-          cur-seq (long (or (:pointer/seq existing-ptr) 0))
-          inc-cid (:pointer/target incoming-ptr)
-          cur-cid (:pointer/target existing-ptr)]
-      (boolean
-       (and (= inc-term cur-term)
-            (= inc-seq cur-seq)
-            (some? cur-cid)
-            (some? inc-cid)
-            (not= cur-cid inc-cid))))))
+(defn- bump-light-diag
+  [state k]
+  (assoc state :diagnostics (update (or (:diagnostics state) {}) k (fnil inc 0))))
 
 (defn- check-remote-pointer-monotonicity
-  "Validates incoming verified `ptr` against `existing-ptr` and `min-floor`.
-   Returns `nil` when acceptable, or a fail-closed map `{:ok? false ...}` when
-   stale or equivocating at equal `(leader-term, seq)` with a divergent CID."
+  "Validates incoming verified `ptr` against `existing-ptr` and `min-floor` via
+   `bitecho.core.record/compare-record-order`. Returns `nil` when acceptable, or a
+   fail-closed map `{:ok? false ...}` when stale or equivocating."
   [state diag-kind p-sub p-path existing-ptr ptr min-floor]
-  (cond
-    (stale-remote-pointer? existing-ptr ptr min-floor)
+  (case (record/compare-record-order existing-ptr ptr {:min-floor min-floor})
+    :stale
     {:ok? false
      :stale? true
-     :state (update-in state [:diagnostics :stale-remote-pointer-ignored] (fnil inc 0))
+     :state (bump-light-diag state :stale-remote-pointer-ignored)
      :error :stale-remote-pointer
      :pointer existing-ptr
      :diagnose {:effect :diagnose
@@ -10588,10 +10577,10 @@
                 :local-seq (long (or (when existing-ptr (:pointer/seq existing-ptr)) min-floor 0))
                 :remote-seq (long (or (:pointer/seq ptr) 0))}}
 
-    (pointer-cid-divergent? existing-ptr ptr)
+    :equivocation
     {:ok? false
      :equivocation? true
-     :state (update-in state [:diagnostics :remote-pointer-equivocation] (fnil inc 0))
+     :state (bump-light-diag state :remote-pointer-equivocation)
      :error :remote-pointer-equivocation
      :pointer existing-ptr
      :diagnose {:effect :diagnose
@@ -10604,7 +10593,7 @@
                 :existing-cid (:pointer/target existing-ptr)
                 :incoming-cid (:pointer/target ptr)}}
 
-    :else nil))
+    nil))
 
 (defn plan-pointer-readthrough
   "D2 / lumen-0196 (Pure Sans-IO): Plans HTTP pointer-layer read-through on local cache miss
@@ -10969,7 +10958,9 @@
                                       :blob/media-type "application/x-bitecho-capability"}]
                         (-> state
                             (assoc-in [:capabilities [p-sub p-path]] ptr)
+                            (assoc-in [:pointers [p-sub p-path]] ptr)
                             (assoc-in [:capability-blobs cid] blob-map)
+                            (assoc-in [:blobs cid] blob-map)
                             (sync-read-index-capability state p-sub p-path ptr blob-map)))
 
                       :bip
@@ -11025,7 +11016,7 @@
   (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path)]
     (if-not (:ok? v)
       {:ok? false
-       :state (update-in state [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+       :state (bump-light-diag state :remote-pointer-verify-failed)
        :error (or (:error v) :remote-pointer-verify-failed)
        :diagnose {:effect :diagnose
                   :reason (or (:error v) :remote-pointer-verify-failed)
@@ -11061,7 +11052,7 @@
   (let [v (core-infra/verify-fetched-artifact-pointer raw-ptr subnet path)]
     (if-not (:ok? v)
       {:ok? false
-       :state (update-in state [:diagnostics :remote-pointer-verify-failed] (fnil inc 0))
+       :state (bump-light-diag state :remote-pointer-verify-failed)
        :error (or (:error v) :remote-pointer-verify-failed)
        :diagnose {:effect :diagnose
                   :reason (or (:error v) :remote-pointer-verify-failed)

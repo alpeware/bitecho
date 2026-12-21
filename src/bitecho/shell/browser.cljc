@@ -13,6 +13,7 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.cache.core :as cache]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record :as core-record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.principal :as principal]
@@ -1429,7 +1430,7 @@
                      (let [v @node-atom]
                        (or (:light-state v) v)))
            pinned (set (or (:pinned-cids opts) (:pinned-cids st-snap) #{}))
-           active (into #{} (keep :pointer/target) (vals (or (:pointers st-snap) {})))]
+           active (core-record/collect-state-pinned-cids st-snap (:external-pinned-cids opts))]
        (doseq [eff cache-effects]
          (when (= :cache-put (:effect eff))
            (let [cid (cache/normalize-cid (:cid eff))

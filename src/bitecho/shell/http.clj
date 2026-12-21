@@ -1580,6 +1580,33 @@
                st')))
     @res-box))
 
+(defn- read-local-config-blob-utf8
+  "Reads an immutable local blob by CID as UTF-8 string for `resolve-public-config-asset-cids-cached`."
+  [rt cid]
+  (when-let [res (when rt (infra/resolve-cid-blob! rt cid))]
+    (when-let [bs (:bytes res)]
+      (String. ^bytes bs "UTF-8"))))
+
+(defn- effective-public-blob-cids
+  "Unions configured `:public-blob-cids` with deploy asset and BIP-017a chunk-manifest CIDs
+   referenced by public `config/*` and `bitecho.org/infra` pointers (JVM parity with
+   `full_node_main.cljs` `6b83c0f`). Caches immutable manifest CIDs inside `(:subnet-atom rt)`
+   (0 extra atoms)."
+  [rt inst config meter-policy]
+  (let [base (or (:public-blob-cids config)
+                 (:public-blob-cids meter-policy))
+        sub-atom (:subnet-atom rt)
+        prev-cache (when sub-atom (:config-manifest-cids-cache @sub-atom))
+        {:keys [cids cache]} (core-infra/resolve-public-config-asset-cids-cached
+                              inst
+                              prev-cache
+                              #(read-local-config-blob-utf8 rt %))]
+    (when (and sub-atom (not= cache prev-cache))
+      (swap! sub-atom assoc :config-manifest-cids-cache cache))
+    (if (seq cids)
+      (into (set (or base #{})) cids)
+      base)))
+
 (defn build-jvm-rpc-ctx
   "BIP-039 Wave E (Axiom H1) + BIP-038 Gate 4 (Axiom H1) + BIP-UNIFIED-STORAGE-RPC-PHASE2 PR 2:
    Production JVM RPC context builder invoked by `handle-relay-send` (`POST /relay/v1/send`)
@@ -1838,7 +1865,7 @@
                          :cid cid
                          :bytes-count (alength slice)
                          :subnet (or (:subnet p) (:subnet-id subnet-st))
-                         :public-web-allowlisted? (contains? (or (:public-blob-cids config) #{})
+                         :public-web-allowlisted? (contains? (or (effective-public-blob-cids subnet-runtime subnet-st config meter-policy) #{})
                                                              (str/lower-case (str cid)))
                          :voucher-balance (:balance vchk)
                          :voucher-present? (:present? vchk)
@@ -3418,8 +3445,7 @@
                              :metering-mode (:metering-mode meter-policy)
                              :replicated? false
                              :peer-auth-verified? false
-                             :public-blob-cids (or (:public-blob-cids config)
-                                                   (:public-blob-cids meter-policy))
+                             :public-blob-cids (effective-public-blob-cids target-rt inst config meter-policy)
                              :public-web-pointer-target? (core-infra/public-web-pointer-target-cid? inst req-cid)
                              :authenticated-keybox-target? (core-infra/authenticated-keybox-pointer-target?
                                                             matching-ptrs
@@ -3637,7 +3663,7 @@
             (let [query-params (parse-query-params (get-in req [:request/uri :query]))
                   prefix (or (get query-params "prefix") (get query-params "path_prefix") "")
                   st @(:subnet-atom target-rt)
-                  raw-ptrs (merge (get-in st [:data :pointers] {}) (:pointers st {}))
+                  raw-ptrs (core-infra/authoritative-hosted-pointers st)
                   ptrs (->> raw-ptrs
                             (keep (fn [[k ptr]]
                                     (let [psub (when (vector? k) (str (first k)))

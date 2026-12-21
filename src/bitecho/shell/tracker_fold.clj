@@ -440,9 +440,13 @@
         actor-cids (into (sorted-map) (map (juxt :actor :cid)) present)
         built (tracker/build-steward-snapshot actor-logs
                                               actor-cids
-                                              {:steward (:steward opts)
-                                               :now-ms now-ms
-                                               :optional-absent-actors absent-actors})
+                                              (cond-> {:steward (:steward opts)
+                                                       :now-ms now-ms
+                                                       :pinned-pubkeys tracker/canonical-actor-pubkeys
+                                                       :optional-absent-actors absent-actors}
+                                                (some? (:finalized-epoch opts)) (assoc :finalized-epoch (:finalized-epoch opts))
+                                                (some? (:max-chain-epoch opts)) (assoc :max-chain-epoch (:max-chain-epoch opts))
+                                                (some? (:prev-marker-epochs opts)) (assoc :prev-marker-epochs (:prev-marker-epochs opts))))
         snap (:snapshot built)
         md (:markdown built)
         edn-str (with-out-str (pprint/pprint snap))

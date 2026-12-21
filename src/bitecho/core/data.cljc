@@ -13,11 +13,13 @@
             [bitecho.bech32m :as bech32m]
             [bitecho.core.delta :as delta]
             [bitecho.core.protocol.acme :as acme]
+            [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
@@ -1417,16 +1419,27 @@
                  (not (str/blank? (:pointer/subnet pointer)))
                  (string? (:pointer/path pointer))
                  (not (str/blank? (:pointer/path pointer)))
-                 (integer? (:pointer/seq pointer))
+                 (schema/safe-long-int? (:pointer/seq pointer))
                  (pos? (long (:pointer/seq pointer)))
+                 (or (nil? (:pointer/leader-term pointer))
+                     (schema/safe-long-int? (:pointer/leader-term pointer)))
+                 (or (nil? (:pointer/expires pointer))
+                     (schema/safe-long-int? (:pointer/expires pointer)))
+                 (or (nil? (:pointer/issued-epoch pointer))
+                     (schema/safe-long-int? (:pointer/issued-epoch pointer)))
+                 (or (nil? (:pointer/expires-epoch pointer))
+                     (schema/safe-long-int? (:pointer/expires-epoch pointer)))
                  (or (and (string? (:pointer/sig pointer))
                           (not (str/blank? (:pointer/sig pointer))))
                      (map? (:pointer/principal-proof pointer))
                      (map? (:principal-proof pointer)))))
        {:ok? false :error :malformed-pointer}
 
+       (nil? (record/canonical-record-path (:pointer/path pointer)))
+       {:ok? false :error :invalid-pointer-path}
+
        (and delta?
-            (integer? depth)
+            (schema/safe-long-int? depth)
             (> (long depth) (long delta/max-delta-depth)))
        {:ok? false :error :delta-depth-exceeded}
 
@@ -1434,7 +1447,7 @@
             (not (and (cid64-hex? (:pointer/target pointer))
                       (cid64-hex? (:pointer/prev-cid pointer))
                       (cid64-hex? (:pointer/anchor-cid pointer))
-                      (integer? depth)
+                      (schema/safe-long-int? depth)
                       (<= 1 (long depth) (long delta/max-delta-depth)))))
        {:ok? false :error :malformed-pointer}
 
@@ -1537,6 +1550,7 @@
                              (if-not (:ok? proof-res)
                                proof-res
                                {:ok? true
+                                :principal-type (:principal-type acl-res)
                                 :pointer (assoc canon
                                                 :pointer/sig-alg sig-alg
                                                 :pointer/principal-proof principal-proof)}))))
@@ -1601,6 +1615,7 @@
                                  (if-not (:ok? proof-res)
                                    proof-res
                                    {:ok? true
+                                    :principal-type (:principal-type acl-res)
                                     :pointer (cond-> (assoc canon :pointer/sig (normalize-hex sig))
                                                (= :hybrid-ed25519-mldsa65 sig-alg)
                                                (assoc :pointer/sig-alg :hybrid-ed25519-mldsa65
@@ -1653,21 +1668,27 @@
    (let [res (put-blob (:blobs state) blob now-ms)]
      (assoc res :state (assoc state :blobs (:store res))))))
 
+(defn- bump-data-diag
+  [state k]
+  (assoc state :diagnostics (update (or (:diagnostics state) {}) k (fnil inc 0))))
+
 (defn pointer-order-tuple
-  "Returns `[leader-term seq target sig]` for deterministic supersession comparison."
+  "Returns `[leader-term seq]` for deterministic supersession comparison (never includes `:target`
+   or `:sig` so equal-`(leader-term, seq)` equivocation can never silently overwrite the head)."
   [pointer]
   [(long (or (:pointer/leader-term pointer) 0))
-   (long (or (:pointer/seq pointer) 0))
-   (str (or (:pointer/target pointer) ""))
-   (str (or (:pointer/sig pointer) ""))])
+   (long (or (:pointer/seq pointer) 0))])
 
 (defn apply-pointer
-  "Verifies and applies a Pointer to `state` keyed by `[subnet path]`:
-   - Invalid/unauthorized/expired -> fails closed with counted `:diagnose` effect (Rule 5).
-   - Lower or equal `(leader-term, seq)` (or lower zone `:serial` on `:zone` proofs) -> idempotent stale no-op.
+  "Verifies and applies a Pointer to `state` keyed by `[subnet path]`, delegating ordering,
+   equal-`(leader-term, seq)` equivocation rejection, and BIP-035 `:delta` invariants to
+   `bitecho.core.record/apply-record` (`BIP-059 S3-internal`):
+   - Invalid/unauthorized/expired/equivocating -> fails closed with counted `:diagnose` effect (Rule 5).
+   - Lower `(leader-term, seq)` (or lower zone `:serial` on `:zone` proofs) or idempotent replay
+     -> stale/idempotent no-op without mutating head.
    - BIP-035 `:delta` (`swap!`): verifies optimistic CAS `:pointer/prev-cid == (:pointer/target existing)`,
-     authority match, `:full` anchor continuity (`depth 1`) / uniform `:anchor-cid` & monotonic depth (`depth > 1`),
-     and keeps `[:pointer-chains [subnet path]]` pinned (`B_0, D_1..D_k`).
+     authority match, `:full` anchor continuity (`depth 1`) / uniform `:anchor-cid` & monotonic depth
+     (`depth > 1`), and keeps `[:pointer-chains [subnet path]]` pinned (`B_0, D_1..D_k`).
    - `:full` (`reset!`) / tombstone: unpins all obsolete CIDs in `[:pointer-chains [subnet path]]`
      (or `old-target`) and pins new target CID."
   [state pointer ctx]
@@ -1681,92 +1702,71 @@
                   :reason err
                   :subnet (:pointer/subnet pointer)
                   :path (:pointer/path pointer)}
-            st' (update-in state [:diagnostics :rejected-pointers] (fnil inc 0))]
+            st' (bump-data-diag state :rejected-pointers)]
         {:ok? false :applied? false :error err :state st' :effects [diag]})
       (let [valid-ptr (:pointer v-res)
             k [(:pointer/subnet valid-ptr) (:pointer/path valid-ptr)]
             existing (get-in state [:pointers k])
-            new-ord (pointer-order-tuple valid-ptr)
-            old-ord (when existing (pointer-order-tuple existing))
-            zone-serial-stale? (and existing
-                                    (= :zone (get-in valid-ptr [:pointer/proof :proof/type]))
-                                    (= :zone (get-in existing [:pointer/proof :proof/type]))
-                                    (<= (long (get-in valid-ptr [:pointer/proof :serial] 0))
-                                        (long (get-in existing [:pointer/proof :serial] 0))))]
-        (if (or (and old-ord (<= (compare new-ord old-ord) 0))
-                zone-serial-stale?)
+            old-target (:pointer/target existing)
+            prev-chain-cids (vec (or (get-in state [:pointer-chains k])
+                                     (when old-target [old-target])
+                                     []))
+            ;; Build minimal single-key record table view so core/record/apply-record is single authority
+            existing-norm (when existing (:record (record/normalize-record existing)))
+            chain-entries (mapv (fn [c] {:target c :cid c}) prev-chain-cids)
+            t0 (cond-> (record/init-record-table {:retention-policy :retention/latest})
+                 existing-norm (assoc-in [:records k] existing-norm)
+                 (seq chain-entries) (assoc-in [:chains k] chain-entries))
+            rec-res (record/apply-record t0 valid-ptr {:principal-type (:principal-type v-res)
+                                                       :strict-delta? true})]
+        (cond
+          (:equivocation? rec-res)
+          (let [diag {:effect :diagnose
+                      :reason :remote-pointer-equivocation
+                      :subnet (:pointer/subnet valid-ptr)
+                      :path (:pointer/path valid-ptr)
+                      :existing-cid old-target
+                      :incoming-cid (:pointer/target valid-ptr)}
+                st' (bump-data-diag state :rejected-pointers)]
+            {:ok? false :applied? false :error :remote-pointer-equivocation :state st' :effects [diag]})
+
+          (or (:stale? rec-res) (:idempotent? rec-res))
           {:ok? true
            :applied? false
            :stale? true
-           :state (update-in state [:diagnostics :stale-pointers] (fnil inc 0))
+           :state (bump-data-diag state :stale-pointers)
            :effects []}
-          (let [old-target (:pointer/target existing)
-                new-target (:pointer/target valid-ptr)
+
+          (not (:ok? rec-res))
+          (let [err (:error rec-res)
+                diag {:effect :diagnose
+                      :reason err
+                      :subnet (:pointer/subnet valid-ptr)
+                      :path (:pointer/path valid-ptr)}
+                st' (bump-data-diag state :rejected-pointers)]
+            {:ok? false :applied? false :error err :state st' :effects [diag]})
+
+          :else
+          (let [new-target (:pointer/target valid-ptr)
                 delta? (= :delta (:pointer/mode valid-ptr))]
             (if delta?
-              (let [depth (long (or (:pointer/chain-depth valid-ptr) 0))
-                    prev-cid (:pointer/prev-cid valid-ptr)
-                    anchor-cid (:pointer/anchor-cid valid-ptr)
-                    prev-mode (when existing (if (= :delta (:pointer/mode existing)) :delta :full))
-                    prev-chain (vec (or (get-in state [:pointer-chains k])
-                                        (when old-target [old-target])
-                                        []))
-                    delta-err
-                    (cond
-                      (or (nil? existing) (nil? old-target))
-                      :delta-prev-mismatch
-
-                      (not= (:pointer/authority valid-ptr) (:pointer/authority existing))
-                      :delta-authority-mismatch
-
-                      (not= prev-cid old-target)
-                      :delta-prev-mismatch
-
-                      (and new-target (some #{new-target} prev-chain))
-                      :delta-cycle-detected
-
-                      (> depth (long delta/max-delta-depth))
-                      :delta-depth-exceeded
-
-                      (== depth 1)
-                      (cond
-                        (= :delta prev-mode) :delta-anchor-not-full
-                        (not= prev-cid anchor-cid) :delta-anchor-mismatch
-                        :else nil)
-
-                      :else
-                      (cond
-                        (not= :delta prev-mode) :delta-depth-mismatch
-                        (not= depth (inc (long (or (:pointer/chain-depth existing) 0)))) :delta-depth-mismatch
-                        (not= anchor-cid (:pointer/anchor-cid existing)) :delta-anchor-mismatch
-                        :else nil))]
-                (if delta-err
-                  (let [diag {:effect :diagnose
-                              :reason delta-err
-                              :subnet (:pointer/subnet valid-ptr)
-                              :path (:pointer/path valid-ptr)}
-                        st' (update-in state [:diagnostics :rejected-pointers] (fnil inc 0))]
-                    {:ok? false :applied? false :error delta-err :state st' :effects [diag]})
-                  (let [blobs' (if new-target
-                                 (pin-blob (:blobs state) new-target)
-                                 (:blobs state))
-                        next-chain (if new-target
-                                     (conj prev-chain new-target)
-                                     prev-chain)
-                        st' (-> state
-                                (assoc :blobs blobs')
-                                (assoc-in [:pointers k] valid-ptr)
-                                (assoc-in [:pointer-chains k] next-chain))]
-                    {:ok? true :applied? true :pointer valid-ptr :state st' :effects []})))
-              (let [prev-cids (vec (or (get-in state [:pointer-chains k])
-                                       (when old-target [old-target])
-                                       []))
-                    blobs1 (if new-target
+              (let [blobs' (if new-target
+                             (pin-blob (:blobs state) new-target)
+                             (:blobs state))
+                    next-chain (if new-target
+                                 (conj prev-chain-cids new-target)
+                                 prev-chain-cids)
+                    st' (-> state
+                            (assoc :blobs blobs')
+                            (assoc-in [:pointers k] valid-ptr)
+                            (assoc-in [:pointer-chains k] next-chain))]
+                {:ok? true :applied? true :pointer valid-ptr :state st' :effects []})
+              (let [blobs1 (if new-target
                              (pin-blob (:blobs state) new-target)
                              (:blobs state))
                     blobs2 (reduce (fn [bs cid] (unpin-blob bs cid))
                                    blobs1
-                                   prev-cids)
+                                   prev-chain-cids)
                     st' (-> state
                             (assoc :blobs blobs2)
                             (assoc-in [:pointers k] valid-ptr)

@@ -6,12 +6,9 @@
             [clojure.string :as str]))
 
 (def canonical-actor-pubkeys
-  "Pinned Ed25519 SPKI authority pubkeys for the canonical tracker actor logs on `bitecho.org/dev`."
-  {:axiom  "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8"
-   :lumen  "302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de"
-   :nexus  "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
-   :prism  "302a300506032b657003210046542c4361ab45bf8b688bf2945c68da77df65cb484c37df5c4dcf5feb219352"
-   :vector "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"})
+  "Pinned Ed25519 SPKI authority pubkeys for the canonical tracker actor logs on `bitecho.org/dev`
+   (re-exported from single authority `bitecho.index.tracker/canonical-actor-pubkeys`)."
+  tracker/canonical-actor-pubkeys)
 
 (def dashboard-stats-schema
   "Canonical schema identifier for computed tracker dashboard analytics."
@@ -325,7 +322,8 @@
      `clj-datalog` `:query` via `bitecho.index.tracker/query-tracker`."
   ([fetched-entries]
    (live-fold-pinned-actor-logs fetched-entries {}))
-  ([fetched-entries {:keys [pinned-pubkeys prev-seqs query now-ms]}]
+  ([fetched-entries {:keys [pinned-pubkeys prev-seqs query now-ms
+                            finalized-epoch max-chain-epoch prev-marker-epochs]}]
    (let [pins (or pinned-pubkeys canonical-actor-pubkeys)
          prev-map (or prev-seqs {})
          {:keys [valid-logs freshness diags]}
@@ -455,7 +453,12 @@
         :actor-freshness freshness
         :diagnostics (conj diags {:effect :diagnose
                                   :reason :no-verified-actor-logs})}
-       (let [folded-res (tracker/fold-actor-logs valid-logs)
+       (let [folded-res (tracker/fold-actor-logs
+                         valid-logs
+                         (cond-> {:pinned-pubkeys pins}
+                           (some? finalized-epoch) (assoc :finalized-epoch finalized-epoch)
+                           (some? max-chain-epoch) (assoc :max-chain-epoch max-chain-epoch)
+                           (some? prev-marker-epochs) (assoc :prev-marker-epochs prev-marker-epochs)))
              folded (or (:snapshot folded-res) {})
              eff-now (long (or now-ms (:updated-at-ms folded) 0))
              snapshot (assoc folded
@@ -473,7 +476,7 @@
              q-err? (and (map? q-res) (false? (:ok? q-res)))
              q-rows (when (and (some? query) (not q-err?))
                       (vec (or (:results q-res) q-res)))
-             all-diags (cond-> diags
+             all-diags (cond-> (into (vec diags) (or (:diagnostics folded-res) []))
                          (and q-err? (:diagnose q-res)) (conj (:diagnose q-res)))]
          (cond-> {:ok? (not q-err?)
                   :snapshot snapshot

@@ -48,7 +48,10 @@
                                    path (str "patches/" seg)
                                    bs (fressian/utf8->bytes body-str)
                                    cid (crypto/sha256-hex bs)
-                                   s0 (kernel/init-kernel-state)
+                                   s0 (kernel/seed-subnet-policies
+                                       (kernel/init-kernel-state)
+                                       {sub {:path-acl [{:pattern "patches/*"
+                                                         :principal {:type :pubkey :pubkey pk-auth}}]}})
                                    ;; 1. Unsigned put -> fail closed, zero storage mutation
                                    [s-unsig fx-unsig]
                                    (kernel/step-one s0 {:op :storage/put

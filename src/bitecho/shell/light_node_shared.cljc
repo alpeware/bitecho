@@ -12,6 +12,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
+            [bitecho.core.record :as core-record]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.deploy.core :as deploy]
@@ -3603,7 +3604,7 @@
             compacted (:compacted-state ex)
             compacted-bytes (light-core/encode-light-state compacted)
             pinned (set (or (:pinned-cids compacted) #{}))
-            active (into #{} (keep :pointer/target) (vals (or (:pointers compacted) {})))
+            active (core-record/collect-state-pinned-cids compacted (:external-pinned-cids opts))
             host-free (if (contains? opts :host-free-bytes)
                         (:host-free-bytes opts)
                         ((:host-free-bytes io) state-dir))

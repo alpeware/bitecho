@@ -16,7 +16,13 @@
    - `render-markdown` renders deterministic human-readable `plans/tracker.md`.
    - `evaluate-telemetry-alerts` evaluates `/statusz` / `ctl status` telemetry into
      deduplicated `AUTO-<SIGNAL>-<NODE>` actor-log events."
-  (:require [clojure.string :as str]
+  (:require [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
+            [clojure.string :as str]
             [datalog.index :as idx]
             [datalog.query :as dq]))
 
@@ -62,6 +68,23 @@
    "nexus" "plans/tracker/actors/nexus.edn"
    "prism" "plans/tracker/actors/prism.edn"
    "vector" "plans/tracker/actors/vector.edn"})
+
+(def canonical-actor-pubkeys
+  "Single-authority pinned Ed25519 SPKI authority pubkeys for the canonical tracker actor logs
+   on `bitecho.org/dev` (`BIP-059 S3-internal` / `Axiom L1`)."
+  {:axiom  "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8"
+   :lumen  "302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de"
+   :nexus  "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"
+   :prism  "302a300506032b657003210046542c4361ab45bf8b688bf2945c68da77df65cb484c37df5c4dcf5feb219352"
+   :vector "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"})
+
+(def epoch-marker-schema
+  "Canonical schema identifier for signed per-actor tracker cutover markers (`BIP-059 S3-D2`)."
+  "bitecho/tracker-epoch-marker-v1")
+
+(def default-max-chain-epoch-skew
+  "Default upper-bound tolerance above `:finalized-epoch` for Era-1 `:chain-epoch` (`Axiom M2`)."
+  64)
 
 (def optional-actor-paths
   "Actor IDs in `canonical-actor-paths` tolerated as unpublished/404 prior to
@@ -315,168 +338,437 @@
                   (recur (subvec roots 1) vis' sc' ds'))))))]
     (vec (concat dangling-blocked dangling-milestone cycle-diags))))
 
+(defn- strip-internal-event-keys
+  [ev]
+  (if (map? ev)
+    (dissoc ev :_actor :_era :_marker-epoch)
+    ev))
+
+(defn compute-grandfathered-digest
+  "Computes permutation-invariant SHA-256 over `actor`'s Era-0 (pre-marker) events sorted by
+   `[(long :ts-ms) (str :event-id)]` (`BIP-059 S3-D2`)."
+  [actor pre-events]
+  (let [norm-actor (name (normalize-owner actor))
+        sorted-pre (->> (or pre-events [])
+                        (map strip-internal-event-keys)
+                        (sort-by (fn [ev]
+                                   [(long (if (schema/safe-long-int? (:ts-ms ev)) (:ts-ms ev) 0))
+                                    (str (:event-id ev))]))
+                        vec)]
+    (crypto/sha256-hex
+     (fressian/encode-canonical ["bitecho-tracker-grandfathered-v1" norm-actor sorted-pre]))))
+
+(defn canonical-epoch-marker-signing-payload
+  "Returns domain-separated canonical Fressian signing tuple for `bitecho/tracker-epoch-marker-v1`."
+  [marker]
+  ["bitecho-tracker-epoch-marker-v1"
+   (name (normalize-owner (:actor marker)))
+   (str/lower-case (str/trim (str (:authority marker))))
+   (long (:marker-epoch marker))
+   (long (:cutover-ts-ms marker))
+   (long (:cutover-chain-epoch marker))
+   (long (:grandfathered-count marker))
+   (str/lower-case (str/trim (str (:grandfathered-digest marker))))
+   (long (:seq-start marker))])
+
+(defn sign-epoch-marker
+  "Pure helper (for Phase B `S5b` and tests; Phase A writers do NOT emit markers yet) that
+   constructs and Ed25519-signs a `bitecho/tracker-epoch-marker-v1` freezing `pre-events`."
+  [privkey {:keys [actor authority marker-epoch cutover-ts-ms cutover-chain-epoch seq-start]
+            :or {marker-epoch 1 seq-start 1}} pre-events]
+  (let [norm-actor (normalize-owner actor)
+        norm-auth (str/lower-case (str/trim (str authority)))
+        pre-vec (vec (or pre-events []))
+        digest (compute-grandfathered-digest norm-actor pre-vec)
+        base {:schema epoch-marker-schema
+              :actor norm-actor
+              :authority norm-auth
+              :marker-epoch (long marker-epoch)
+              :cutover-ts-ms (long cutover-ts-ms)
+              :cutover-chain-epoch (long cutover-chain-epoch)
+              :grandfathered-count (count pre-vec)
+              :grandfathered-digest digest
+              :seq-start (long seq-start)
+              :sig-alg :ed25519}
+        sig-bytes (crypto/sign-canonical privkey (canonical-epoch-marker-signing-payload base))
+        sig-hex (str/lower-case (if (string? sig-bytes) sig-bytes (fressian/bytes->hex sig-bytes)))]
+    (assoc base :sig sig-hex)))
+
+(defn- normalize-authority-str
+  [s]
+  (when (and (string? s) (not (str/blank? s)))
+    (str/lower-case (str/trim s))))
+
+(defn- lookup-pinned-authority
+  [pins actor]
+  (when (map? pins)
+    (let [a-kw (normalize-owner actor)
+          a-str (name a-kw)]
+      (normalize-authority-str (or (get pins a-kw) (get pins a-str))))))
+
+(defn- verify-epoch-marker-signature
+  [marker opts]
+  (let [sig-alg (or (:sig-alg marker) :ed25519)
+        auth (normalize-authority-str (:authority marker))
+        payload (canonical-epoch-marker-signing-payload marker)
+        pproof (:principal-proof marker)]
+    (cond
+      (or (= :mldsa65 sig-alg) (= :multisig-mldsa65 sig-alg))
+      (boolean
+       (and (map? pproof)
+            (:ok? (principal/verify-principal-proof
+                   auth
+                   (crypto/canonical-signing-bytes payload)
+                   pproof
+                   (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+                   {:context :pointer :allow-v0? false}))))
+
+      (= :hybrid-ed25519-mldsa65 sig-alg)
+      (let [sig (:sig marker)
+            norm-auth64 (kp/normalize-pubkey-hex auth)
+            dsa-pk-hex (normalize-authority-str (:mldsa65-pk marker))
+            dsa-sig-hex (normalize-authority-str (:mldsa65-sig marker))
+            pk-sig-hex (normalize-authority-str (:mldsa65-pk-sig marker))]
+        (boolean
+         (and (string? sig) (not (str/blank? sig))
+              (crypto/verify-canonical auth payload sig)
+              (string? norm-auth64)
+              (string? dsa-pk-hex) (string? dsa-sig-hex) (string? pk-sig-hex)
+              (= 128 (count pk-sig-hex))
+              (crypto/verify auth (pqc/mldsa65-pk-binding-bytes norm-auth64 dsa-pk-hex) pk-sig-hex)
+              (try
+                (:ok? (pqc/mldsa65-verify (or (:dsa-provider opts) (pqc/default-mldsa65-provider))
+                                          (fressian/hex->bytes dsa-pk-hex)
+                                          (crypto/canonical-signing-bytes payload)
+                                          (fressian/hex->bytes dsa-sig-hex)))
+                (catch #?(:clj Throwable :cljs :default) _ false)))))
+
+      (= :ed25519 sig-alg)
+      (let [sig (:sig marker)]
+        (boolean
+         (and (string? sig) (not (str/blank? sig))
+              (crypto/verify-canonical auth payload sig))))
+
+      :else false)))
+
+(defn- effective-max-chain-epoch
+  [opts]
+  (cond
+    (schema/safe-long-int? (:max-chain-epoch opts))
+    (long (:max-chain-epoch opts))
+
+    (schema/safe-long-int? (:finalized-epoch opts))
+    (+ (long (:finalized-epoch opts))
+       (long (if (schema/safe-long-int? (:max-chain-epoch-skew opts))
+               (:max-chain-epoch-skew opts)
+               default-max-chain-epoch-skew)))
+
+    :else nil))
+
+(defn- validate-and-partition-actor-log
+  "Fail-closed validation of a single actor log against `bitecho/tracker-epoch-marker-v1`
+   (`S3-D2`, `Axiom M2`, `Axiom L1`). Returns `{:ok? bool :actor a :has-marker? bool
+   :has-era1? bool :events [...] :diagnostics [...]}`."
+  [log opts]
+  (let [actor (normalize-owner (:actor log))
+        raw-events (vec (or (:events log) []))
+        pre-events (filterv #(not (contains? % :event-seq)) raw-events)
+        post-events (filterv #(contains? % :event-seq) raw-events)
+        marker (:epoch-marker log)
+        fail-log (fn [reason extra]
+                   {:ok? false
+                    :actor actor
+                    :has-marker? (some? marker)
+                    :has-era1? false
+                    :events []
+                    :diagnostics [(merge {:effect :diagnose
+                                          :type :diagnose
+                                          :reason reason
+                                          :actor actor}
+                                         extra)]})]
+    (if (nil? marker)
+      (if (seq post-events)
+        (fail-log :tracker-seq-without-epoch-marker {:post-count (count post-events)})
+        {:ok? true
+         :actor actor
+         :has-marker? false
+         :has-era1? false
+         :events (mapv #(assoc % :_actor actor :_era 0) pre-events)
+         :diagnostics []})
+      (let [max-ep (effective-max-chain-epoch opts)
+            require-pins? (not (true? (:allow-unpinned-test-markers? opts)))
+            pins (or (:pinned-pubkeys opts) canonical-actor-pubkeys)
+            expected-auth (when require-pins? (lookup-pinned-authority pins actor))
+            marker-auth (when (map? marker) (normalize-authority-str (:authority marker)))
+            prev-me (when (map? (:prev-marker-epochs opts))
+                      (or (get-in opts [:prev-marker-epochs actor])
+                          (get-in opts [:prev-marker-epochs (name actor)])))]
+        (cond
+          (not (and (map? marker)
+                    (= epoch-marker-schema (:schema marker))
+                    (= actor (normalize-owner (:actor marker)))
+                    (some? marker-auth)
+                    (schema/pos-int-val? (:marker-epoch marker))
+                    (schema/nat-int-val? (:cutover-ts-ms marker))
+                    (schema/nat-int-val? (:cutover-chain-epoch marker))
+                    (schema/nat-int-val? (:grandfathered-count marker))
+                    (schema/valid-cid64? (:grandfathered-digest marker))
+                    (schema/pos-int-val? (:seq-start marker))))
+          (fail-log :tracker-epoch-marker-invalid {})
+
+          (and require-pins? (or (nil? expected-auth) (not= expected-auth marker-auth)))
+          (fail-log :tracker-epoch-marker-authority-mismatch
+                    {:expected-authority expected-auth :actual-authority marker-auth})
+
+          (and (schema/safe-long-int? prev-me)
+               (< (long (:marker-epoch marker)) (long prev-me)))
+          (fail-log :tracker-epoch-marker-rollback
+                    {:prev-marker-epoch (long prev-me) :marker-epoch (long (:marker-epoch marker))})
+
+          (not (verify-epoch-marker-signature marker opts))
+          (fail-log :tracker-epoch-marker-sig-invalid {})
+
+          (and (some? max-ep) (> (long (:cutover-chain-epoch marker)) (long max-ep)))
+          (fail-log :tracker-future-chain-epoch
+                    {:cutover-chain-epoch (long (:cutover-chain-epoch marker)) :max-chain-epoch (long max-ep)})
+
+          (not= (count pre-events) (long (:grandfathered-count marker)))
+          (fail-log :tracker-grandfathered-count-mismatch
+                    {:expected (long (:grandfathered-count marker)) :actual (count pre-events)})
+
+          (some #(not (schema/safe-long-int? (:ts-ms %))) pre-events)
+          (fail-log :tracker-epoch-marker-invalid {:detail :non-integer-pre-ts-ms})
+
+          (some #(> (long (:ts-ms %)) (long (:cutover-ts-ms marker))) pre-events)
+          (fail-log :tracker-pre-marker-ts-exceeds-cutover {:cutover-ts-ms (long (:cutover-ts-ms marker))})
+
+          (not= (str/lower-case (str/trim (:grandfathered-digest marker)))
+                (compute-grandfathered-digest actor pre-events))
+          (fail-log :tracker-grandfathered-digest-mismatch {})
+
+          (some #(or (not (schema/pos-int-val? (:event-seq %)))
+                     (< (long (:event-seq %)) (long (:seq-start marker)))
+                     (not (schema/nat-int-val? (:chain-epoch %))))
+                post-events)
+          (fail-log :tracker-epoch-marker-invalid {:detail :invalid-post-event-seq-or-epoch})
+
+          (some #(< (long (:chain-epoch %)) (long (:cutover-chain-epoch marker))) post-events)
+          (fail-log :tracker-post-marker-epoch-before-cutover {:cutover-chain-epoch (long (:cutover-chain-epoch marker))})
+
+          (and (some? max-ep) (some #(> (long (:chain-epoch %)) (long max-ep)) post-events))
+          (fail-log :tracker-future-chain-epoch {:max-chain-epoch (long max-ep)})
+
+          (not= (count post-events) (count (distinct (map #(long (:event-seq %)) post-events))))
+          (fail-log :tracker-duplicate-event-seq {})
+
+          :else
+          (let [sorted-post (vec (sort-by #(long (:event-seq %)) post-events))
+                regressed? (some (fn [[a b]]
+                                   (> (long (:chain-epoch a)) (long (:chain-epoch b))))
+                                 (partition 2 1 sorted-post))]
+            (if regressed?
+              (fail-log :tracker-post-marker-epoch-regression {})
+              {:ok? true
+               :actor actor
+               :has-marker? true
+               :has-era1? (boolean (seq sorted-post))
+               :events (into (mapv #(assoc % :_actor actor :_era 0) pre-events)
+                             (mapv #(assoc % :_actor actor :_era 1) sorted-post))
+               :diagnostics []})))))))
+
+(defn- event-fold-sort-key
+  "Permutation-confluent 5-tuple total-order fold key (`S3-D2`, `Axiom M2`, `Vector S3 L2`):
+   - Era 0 (grandfathered): `[0 ts-ms 0 actor event-id]`
+   - Era 1 (post-marker):   `[1 chain-epoch event-seq actor event-id]`
+     (Uniform 5-tuple so Era-0 < Era-1 is explicit by element 0, not vector length;
+      NO `:marker-epoch` in cross-actor key so a single actor re-cutting never jumps
+      ahead of peers' causal `:chain-epoch`!)"
+  [ev]
+  (if (= 1 (:_era ev))
+    [1
+     (long (:chain-epoch ev))
+     (long (:event-seq ev))
+     (actor-str (:_actor ev))
+     (str (:event-id ev))]
+    [0
+     (long (if (schema/safe-long-int? (:ts-ms ev)) (:ts-ms ev) 0))
+     0
+     (actor-str (:_actor ev))
+     (str (:event-id ev))]))
+
 (defn fold-actor-logs
   "Deterministically folds a collection of `bitecho/tracker-actor-log-v1` maps.
-   - Events across all actors are sorted strictly by `[:ts-ms :actor :event-id]`.
+   - Widened Phase A reader (`BIP-059 S3-D2`, `Axiom M2`, `Axiom L1`): validates optional
+     signed `bitecho/tracker-epoch-marker-v1` fail-closed and sorts Era-0 strictly before
+     `:chain-epoch`-anchored Era-1 events (`event-fold-sort-key`).
    - Enforces valid states and the strict `:closed` invariant (non-empty `:evidence`
      and empty `:blocking-gates`). Violations do not mutate item state and emit
      counted `:diagnose` maps (Rule 5).
    Returns `{:snapshot <folded-snapshot> :diagnostics [...]}`."
-  [actor-logs]
-  (let [tagged-events
-        (->> (or actor-logs [])
-             (mapcat (fn [log]
-                       (let [a (normalize-owner (:actor log))]
-                         (map (fn [ev] (assoc ev :_actor a))
-                              (or (:events log) [])))))
-             (sort-by (fn [ev]
-                        [(long (or (:ts-ms ev) 0))
-                         (actor-str (:_actor ev))
-                         (str (:event-id ev))])))
-        {:keys [items diagnostics]}
-        (reduce
-         (fn [{:keys [items] :as acc} ev]
-           (let [item-id (some-> (:item-id ev) str str/trim)
-                 op (or (kw-or-nil (:op ev)) :upsert)
-                 actor (:_actor ev)
-                 fields (or (:fields ev) {})]
-             (cond
-               (or (nil? item-id) (str/blank? item-id))
-               (update acc :diagnostics conj
-                       {:effect :diagnose
-                        :type :diagnose
-                        :reason :invalid-tracker-item-id
-                        :event-id (:event-id ev)
-                        :actor actor})
+  ([actor-logs] (fold-actor-logs actor-logs {}))
+  ([actor-logs opts]
+   (let [validated (mapv #(validate-and-partition-actor-log % opts) (or actor-logs []))
+         marker-diags (vec (mapcat :diagnostics validated))
+         ok-logs (filterv :ok? validated)
+         any-era1? (boolean (some :has-era1? ok-logs))
+         unmigrated (vec (sort (keep #(when (not (:has-marker? %)) (:actor %)) ok-logs)))
+         mixed-era-diags (if (and any-era1? (seq unmigrated))
+                           [{:effect :diagnose
+                             :type :diagnose
+                             :severity :warning
+                             :reason :tracker-mixed-era-fold
+                             :unmigrated-actors unmigrated}]
+                           [])
+         tagged-events (->> ok-logs
+                            (mapcat :events)
+                            (sort-by event-fold-sort-key))
+         {:keys [items diagnostics]}
+         (reduce
+          (fn [{:keys [items] :as acc} ev]
+            (let [item-id (some-> (:item-id ev) str str/trim)
+                  op (or (kw-or-nil (:op ev)) :upsert)
+                  actor (:_actor ev)
+                  fields (or (:fields ev) {})]
+              (cond
+                (or (nil? item-id) (str/blank? item-id))
+                (update acc :diagnostics conj
+                        {:effect :diagnose
+                         :type :diagnose
+                         :reason :invalid-tracker-item-id
+                         :event-id (:event-id ev)
+                         :actor actor})
 
-               (not= :upsert op)
-               (update acc :diagnostics conj
-                       {:effect :diagnose
-                        :type :diagnose
-                        :reason :unsupported-tracker-op
-                        :op op
-                        :item-id item-id
-                        :event-id (:event-id ev)
-                        :actor actor})
+                (not= :upsert op)
+                (update acc :diagnostics conj
+                        {:effect :diagnose
+                         :type :diagnose
+                         :reason :unsupported-tracker-op
+                         :op op
+                         :item-id item-id
+                         :event-id (:event-id ev)
+                         :actor actor})
 
-               :else
-               (let [prev (get items item-id)
-                     raw-st (if (contains? fields :state) (:state fields) (or (:state prev) :open))
-                     norm-st (normalize-state raw-st)]
-                 (if (nil? norm-st)
-                   (update acc :diagnostics conj
-                           {:effect :diagnose
-                            :type :diagnose
-                            :reason :invalid-tracker-state
-                            :state raw-st
-                            :item-id item-id
-                            :event-id (:event-id ev)
-                            :actor actor})
-                   (let [merged-gates (if (contains? fields :blocking-gates)
-                                        (normalize-gates (:blocking-gates fields))
-                                        (or (:blocking-gates prev) []))
-                         merged-ev (if (contains? fields :evidence)
-                                     (:evidence fields)
-                                     (or (:evidence prev) {}))]
-                     (if (and (= :closed norm-st)
-                              (not (closed-valid? merged-ev merged-gates)))
-                       (update acc :diagnostics conj
-                               {:effect :diagnose
-                                :type :diagnose
-                                :reason :invalid-closed-transition
-                                :item-id item-id
-                                :event-id (:event-id ev)
-                                :actor actor
-                                :evidence-count (evidence-count merged-ev)
-                                :blocking-gates merged-gates})
-                       (let [merged-item
-                             (merge (or prev {})
-                                    ;; Open maps: unknown/future fields in
-                                    ;; :fields are preserved, never silently
-                                    ;; dropped by a field whitelist.
-                                    fields
-                                    {:item-id item-id
-                                     :kind (if (contains? fields :kind)
-                                             (normalize-kind (:kind fields))
-                                             (or (:kind prev) :gap))
-                                     :title (str (if (contains? fields :title)
-                                                   (:title fields)
-                                                   (or (:title prev) item-id)))
+                :else
+                (let [prev (get items item-id)
+                      raw-st (if (contains? fields :state) (:state fields) (or (:state prev) :open))
+                      norm-st (normalize-state raw-st)]
+                  (if (nil? norm-st)
+                    (update acc :diagnostics conj
+                            {:effect :diagnose
+                             :type :diagnose
+                             :reason :invalid-tracker-state
+                             :state raw-st
+                             :item-id item-id
+                             :event-id (:event-id ev)
+                             :actor actor})
+                    (let [merged-gates (if (contains? fields :blocking-gates)
+                                         (normalize-gates (:blocking-gates fields))
+                                         (or (:blocking-gates prev) []))
+                          merged-ev (if (contains? fields :evidence)
+                                      (:evidence fields)
+                                      (or (:evidence prev) {}))]
+                      (if (and (= :closed norm-st)
+                               (not (closed-valid? merged-ev merged-gates)))
+                        (update acc :diagnostics conj
+                                {:effect :diagnose
+                                 :type :diagnose
+                                 :reason :invalid-closed-transition
+                                 :item-id item-id
+                                 :event-id (:event-id ev)
+                                 :actor actor
+                                 :evidence-count (evidence-count merged-ev)
+                                 :blocking-gates merged-gates})
+                        (let [merged-item
+                              (merge (or prev {})
+                                     ;; Open maps: unknown/future fields in
+                                     ;; :fields are preserved, never silently
+                                     ;; dropped by a field whitelist.
+                                     fields
+                                     {:item-id item-id
+                                      :kind (if (contains? fields :kind)
+                                              (normalize-kind (:kind fields))
+                                              (or (:kind prev) :gap))
+                                      :title (str (if (contains? fields :title)
+                                                    (:title fields)
+                                                    (or (:title prev) item-id)))
+                                      :state norm-st
+                                      :priority (if (contains? fields :priority)
+                                                  (normalize-priority (:priority fields))
+                                                  (or (:priority prev) :p2))
+                                      :owner (if (contains? fields :owner)
+                                               (normalize-owner (:owner fields))
+                                               (or (:owner prev) :unowned))
+                                      :simon-go? (if (contains? fields :simon-go?)
+                                                   (boolean (:simon-go? fields))
+                                                   (boolean (:simon-go? prev)))
+                                      :bip-cid (if (contains? fields :bip-cid)
+                                                 (:bip-cid fields)
+                                                 (:bip-cid prev))
+                                      :blocked-by (if (contains? fields :blocked-by)
+                                                    (normalize-blocked-by (:blocked-by fields))
+                                                    (or (:blocked-by prev) #{}))
+                                      :blocking-gates merged-gates
+                                      :evidence merged-ev
+                                      :next-action (if (contains? fields :next-action)
+                                                     (:next-action fields)
+                                                     (:next-action prev))
+                                      :waiting-on (if (contains? fields :waiting-on)
+                                                    (normalize-waiting-on (:waiting-on fields))
+                                                    (or (:waiting-on prev) #{}))
+                                      :stage-ts (merge (or (:stage-ts prev) {})
+                                                       (normalize-stage-ts (:stage-ts fields)))
+                                      :group (if (contains? fields :group)
+                                               (normalize-group (:group fields))
+                                               (:group prev))
+                                      :parent-bip (if (contains? fields :parent-bip)
+                                                    (normalize-parent-bip (:parent-bip fields))
+                                                    (:parent-bip prev))
+                                      :ech-cost (merge (normalize-ech-cost (:ech-cost prev))
+                                                       (normalize-ech-cost (:ech-cost fields)))
+                                      :last-event-id (str (:event-id ev))
+                                      :last-actor actor
+                                      :last-ts-ms (long (or (:ts-ms ev) 0))})]
+                          (cond-> (assoc-in acc [:items item-id] merged-item)
+                            (not (contains? known-states norm-st))
+                            (update :diagnostics conj
+                                    {:effect :diagnose
+                                     :type :diagnose
+                                     :severity :warning
+                                     :reason :unknown-tracker-state
                                      :state norm-st
-                                     :priority (if (contains? fields :priority)
-                                                 (normalize-priority (:priority fields))
-                                                 (or (:priority prev) :p2))
-                                     :owner (if (contains? fields :owner)
-                                              (normalize-owner (:owner fields))
-                                              (or (:owner prev) :unowned))
-                                     :simon-go? (if (contains? fields :simon-go?)
-                                                  (boolean (:simon-go? fields))
-                                                  (boolean (:simon-go? prev)))
-                                     :bip-cid (if (contains? fields :bip-cid)
-                                                (:bip-cid fields)
-                                                (:bip-cid prev))
-                                     :blocked-by (if (contains? fields :blocked-by)
-                                                   (normalize-blocked-by (:blocked-by fields))
-                                                   (or (:blocked-by prev) #{}))
-                                     :blocking-gates merged-gates
-                                     :evidence merged-ev
-                                     :next-action (if (contains? fields :next-action)
-                                                    (:next-action fields)
-                                                    (:next-action prev))
-                                     :waiting-on (if (contains? fields :waiting-on)
-                                                   (normalize-waiting-on (:waiting-on fields))
-                                                   (or (:waiting-on prev) #{}))
-                                     :stage-ts (merge (or (:stage-ts prev) {})
-                                                      (normalize-stage-ts (:stage-ts fields)))
-                                     :group (if (contains? fields :group)
-                                              (normalize-group (:group fields))
-                                              (:group prev))
-                                     :parent-bip (if (contains? fields :parent-bip)
-                                                   (normalize-parent-bip (:parent-bip fields))
-                                                   (:parent-bip prev))
-                                     :ech-cost (merge (normalize-ech-cost (:ech-cost prev))
-                                                      (normalize-ech-cost (:ech-cost fields)))
-                                     :last-event-id (str (:event-id ev))
-                                     :last-actor actor
-                                     :last-ts-ms (long (or (:ts-ms ev) 0))})]
-                         (cond-> (assoc-in acc [:items item-id] merged-item)
-                           (not (contains? known-states norm-st))
-                           (update :diagnostics conj
-                                   {:effect :diagnose
-                                    :type :diagnose
-                                    :severity :warning
-                                    :reason :unknown-tracker-state
-                                    :state norm-st
-                                    :item-id item-id
-                                    :event-id (:event-id ev)
-                                    :actor actor})
-                           (and (contains? fields :kind)
-                                (some? (kw-or-nil (:kind fields)))
-                                (not (contains? known-kinds (kw-or-nil (:kind fields)))))
-                           (update :diagnostics conj
-                                   {:effect :diagnose
-                                    :type :diagnose
-                                    :severity :warning
-                                    :reason :unknown-tracker-kind
-                                    :kind (kw-or-nil (:kind fields))
-                                    :item-id item-id
-                                    :event-id (:event-id ev)
-                                    :actor actor}))))))))))
-         {:items {} :diagnostics []}
-         tagged-events)
-        sorted-items (vec (sort-by :item-id (vals items)))
-        graph-diags (validate-blocked-by-graph sorted-items)
-        by-state (frequencies (map :state sorted-items))
-        by-kind (frequencies (map :kind sorted-items))
-        actors (vec (sort (into #{} (keep #(some-> (:actor %) normalize-owner)) (or actor-logs []))))]
-    {:snapshot {:schema "bitecho/tracker-snapshot-v1"
-                :items sorted-items
-                :counts {:total (count sorted-items)
-                         :by-state by-state
-                         :by-kind by-kind}
-                :actors actors
-                :event-count (count tagged-events)}
-     :diagnostics (into diagnostics graph-diags)}))
+                                     :item-id item-id
+                                     :event-id (:event-id ev)
+                                     :actor actor})
+                            (and (contains? fields :kind)
+                                 (some? (kw-or-nil (:kind fields)))
+                                 (not (contains? known-kinds (kw-or-nil (:kind fields)))))
+                            (update :diagnostics conj
+                                    {:effect :diagnose
+                                     :type :diagnose
+                                     :severity :warning
+                                     :reason :unknown-tracker-kind
+                                     :kind (kw-or-nil (:kind fields))
+                                     :item-id item-id
+                                     :event-id (:event-id ev)
+                                     :actor actor}))))))))))
+          {:items {} :diagnostics []}
+          tagged-events)
+         sorted-items (vec (sort-by :item-id (vals items)))
+         graph-diags (validate-blocked-by-graph sorted-items)
+         by-state (frequencies (map :state sorted-items))
+         by-kind (frequencies (map :kind sorted-items))
+         actors (vec (sort (into #{} (keep #(some-> (:actor %) normalize-owner)) (or actor-logs []))))]
+     {:snapshot {:schema "bitecho/tracker-snapshot-v1"
+                 :items sorted-items
+                 :counts {:total (count sorted-items)
+                          :by-state by-state
+                          :by-kind by-kind}
+                 :actors actors
+                 :event-count (count tagged-events)}
+      :diagnostics (-> marker-diags
+                       (into mixed-era-diags)
+                       (into diagnostics)
+                       (into graph-diags))})))
 
 ;; =============================================================================
 ;; 3. Ephemeral `clj-datalog` Derived Read Index & Queries (BIP-034 Pattern)
@@ -928,7 +1220,11 @@
    Returns `{:snapshot ... :markdown ... :open-bips-result ... :diagnostics [...]}`."
   ([actor-logs actor-cids] (build-steward-snapshot actor-logs actor-cids {}))
   ([actor-logs actor-cids opts]
-   (let [{:keys [snapshot diagnostics]} (fold-actor-logs actor-logs)
+   (let [{:keys [snapshot diagnostics]} (fold-actor-logs
+                                         actor-logs
+                                         (select-keys opts [:pinned-pubkeys :finalized-epoch
+                                                            :max-chain-epoch :max-chain-epoch-skew
+                                                            :prev-marker-epochs :allow-unpinned-test-markers?]))
          q (actionable-queue snapshot)
          ob-res (open-bips-result snapshot)
          steward (normalize-owner (or (:steward opts) :axiom))

@@ -45,7 +45,11 @@
           b2 (fressian/utf8->bytes "snap-two")
           c1 (crypto/sha256-hex b1)
           c2 (crypto/sha256-hex b2)
-          s0 (kernel/init-kernel-state)
+          s0 (kernel/seed-subnet-policies
+              (kernel/init-kernel-state)
+              {"bitecho.org/obs" {:path-acl [{:pattern "telemetry/*"
+                                              :principal {:type :pubkey :pubkey pk}}]
+                                  :retention-policy :retention/archive}})
           [s1 fx1] (kernel/step-one s0 {:op :storage/put
                                         :genesis-cid sample-genesis
                                         :subnet-uri "bitecho.org/obs"

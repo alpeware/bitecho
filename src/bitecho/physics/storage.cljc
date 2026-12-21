@@ -1,12 +1,14 @@
 (ns bitecho.physics.storage
-  "BIP-049 §3.2: Unified CAS Chunk, Pointer & Opt-In Archival Retention Engine (`SC-1`, `SC-5`).
+  "BIP-049 §3.2 + BIP-059 S3-internal: Unified CAS Chunk, Pointer & Opt-In Archival Retention Engine.
    - 0 atoms, 0 I/O, 0 wall-clock, 0 unseeded randomness.
    - Enforces uniform `1 <= len <= 196,608` B (`192 KiB`) chunk bounds and `SHA-256 == :cid`.
-   - Enforces `lumen-0196` equal-`(leader-term, seq)` CID-divergence equivocation rejection
-     (`:remote-pointer-equivocation`).
-   - Replaces unconditional `:full` unpinning with explicit `:retention/latest` vs
-     `:retention/archive` policy dispatch and loud `:archive-entry-evicted` diagnostics (`Vector F-1`)."
-  (:require [bitecho.crypto :as crypto]
+   - Delegates pointer ordering, `lumen-0196` equivocation rejection, chain-atomic archival
+     retention, bounded `:chunk-manifest` chains, and BIP-017a `min-grace-epochs` pin closure
+     to `bitecho.core.record/apply-record` (single authority).
+   - Preserves thin legacy `{:effect :fx/diagnose :reason ...}` compat projection on `apply-put`
+     while `bitecho.core.record` emits strictly canonical `bitecho.fx` effects."
+  (:require [bitecho.core.record :as record]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
@@ -21,49 +23,59 @@
 
 (def default-max-archive-entries
   "Default bounded archive history entries retained per `[subnet path]` under `:retention/archive`."
-  64)
+  record/default-max-archive-entries)
 
 (def default-max-archive-bytes
   "Default bounded archive byte ceiling retained per `[subnet path]` under `:retention/archive` (`16 MiB`)."
-  (* 16 1024 1024))
+  record/default-max-archive-bytes)
 
 (defn init-storage-state
-  "Initializes pure physics storage state with explicit retention policy & quota bounds."
+  "Initializes pure physics storage state backed by `bitecho.core.record/init-record-table`."
   ([] (init-storage-state {}))
-  ([{:keys [retention-policy max-archive-entries max-archive-bytes]
+  ([{:keys [retention-policy max-archive-entries max-archive-bytes min-grace-epochs]
      :or {retention-policy :retention/latest
           max-archive-entries default-max-archive-entries
-          max-archive-bytes default-max-archive-bytes}}]
-   {:retention-policy retention-policy
-    :max-archive-entries (max 1 (long max-archive-entries))
-    :max-archive-bytes (max 1 (long max-archive-bytes))
-    :blobs {}
-    :pointers {}
-    :pointer-chains {}
-    :pointer-archives {}
-    :pinned-cids #{}
-    :diagnostics {:remote-pointer-equivocation 0
-                  :archive-entry-evicted 0
-                  :chunk-bounds-rejected 0
-                  :cid-mismatch-rejected 0}}))
+          max-archive-bytes default-max-archive-bytes
+          min-grace-epochs record/default-min-grace-epochs}}]
+   (let [rt (record/init-record-table {:retention-policy retention-policy
+                                       :max-archive-entries max-archive-entries
+                                       :max-archive-bytes max-archive-bytes
+                                       :min-grace-epochs min-grace-epochs})]
+     {:retention-policy (:retention-policy rt)
+      :max-archive-entries (:max-archive-entries rt)
+      :max-archive-bytes (:max-archive-bytes rt)
+      :min-grace-epochs (:min-grace-epochs rt)
+      :record-table rt
+      :blobs {}
+      :pointers {}
+      :pointer-chains {}
+      :pointer-archives {}
+      :pinned-cids #{}
+      :diagnostics {:remote-pointer-equivocation 0
+                    :archive-entry-evicted 0
+                    :chunk-bounds-rejected 0
+                    :cid-mismatch-rejected 0}})))
 
-(defn- recompute-pinned-cids
+(defn- inc-local-diag
+  [state k n]
+  (assoc state :diagnostics (update (or (:diagnostics state) {}) k (fnil + 0) n)))
+
+(defn- canonical-fx->compat
+  [fx]
+  (if (= :fx/diagnose (:fx/type fx))
+    (-> fx
+        (dissoc :fx/type :code)
+        (assoc :effect :fx/diagnose
+               :reason (:code fx)))
+    fx))
+
+(defn- ensure-record-table
   [state]
-  (let [head-cids (keep :cid (vals (:pointers state)))
-        chain-cids (mapcat #(map :cid %) (vals (:pointer-chains state)))
-        arch-cids (mapcat #(map :cid %) (vals (:pointer-archives state)))]
-    (into #{} (concat head-cids chain-cids arch-cids))))
-
-(defn- enforce-archive-bounds
-  [archive max-entries max-bytes]
-  (loop [entries (vec archive)
-         evicted []]
-    (let [total-bytes (reduce + 0 (map #(long (or (:size-bytes %) 0)) entries))
-          over-count? (> (count entries) max-entries)
-          over-bytes? (and (> (count entries) 1) (> total-bytes max-bytes))]
-      (if (and (seq entries) (or over-count? over-bytes?))
-        (recur (subvec entries 1) (conj evicted (first entries)))
-        {:archive entries :evicted evicted}))))
+  (or (:record-table state)
+      (record/init-record-table {:retention-policy (or (:retention-policy state) :retention/latest)
+                                 :max-archive-entries (or (:max-archive-entries state) default-max-archive-entries)
+                                 :max-archive-bytes (or (:max-archive-bytes state) default-max-archive-bytes)
+                                 :min-grace-epochs (or (:min-grace-epochs state) record/default-min-grace-epochs)})))
 
 (defn validate-chunk
   "Validates raw chunk `bs` against `[1, 196608]` byte bounds and expected lowercase SHA-256 `cid`."
@@ -84,24 +96,24 @@
 
 (def valid-storage-modes
   "Permitted `:storage/put` write modes (`Axiom 1B L3`)."
-  #{:full :delta :chunk-manifest})
+  record/valid-storage-modes)
 
 (def valid-retention-policies
   "Permitted `:storage/put` retention policies (`Axiom 1B L3`)."
-  #{:retention/latest :retention/archive})
+  record/valid-retention-policies)
 
 (defn apply-put
   "Pure reducer for `:storage/put` (`:full`, `:delta`, or `:chunk-manifest`):
-   Validates chunk bounds + SHA-256 + `lumen-0196` equivocation + mode/retention enums,
-   handles idempotent `:delta` retries without duplicating chains (`Lumen 1B L2`),
-   updates `:pointers`, `:pointer-chains`, `:pointer-archives`, `:pinned-cids`, and GCs
-   unpinned `:blobs` (`Axiom 1B L1`), returning `{:ok? bool :state new-state :effects [...] :error kw}`."
-  [state {:keys [subnet path mode leader-term cid prev-cid bytes retention-policy envelope-bytes]
-          :or {mode :full leader-term 1}
+   Validates chunk bounds + SHA-256 + mode/retention enums, delegates ordering, equivocation,
+   chain-atomic archival retention, and BIP-017a grace/external pin closure to
+   `bitecho.core.record/apply-record`, and GCs unpinned `:blobs`."
+  [state {:keys [subnet path mode leader-term cid prev-cid anchor-cid chain-depth authority
+                 bytes retention-policy envelope-bytes principal-type current-epoch
+                 external-pinned-cids strict-delta?]
+          :or {mode :full}
           :as ev}]
   (let [eff-policy (or retention-policy (:retention-policy state) :retention/latest)
         ptr-seq (:seq ev)
-        k [subnet path]
         chunk-check (validate-chunk cid bytes)]
     (cond
       (not (contains? valid-storage-modes mode))
@@ -123,7 +135,9 @@
        :state state
        :effects [{:effect :fx/diagnose :reason :invalid-pointer-key}]}
 
-      (and (some? envelope-bytes) (> (long envelope-bytes) max-envelope-bytes))
+      (and (some? envelope-bytes)
+           (or (not (schema/safe-long-int? envelope-bytes))
+               (> (long envelope-bytes) max-envelope-bytes)))
       {:ok? false
        :error :envelope-too-large
        :state state
@@ -131,7 +145,7 @@
 
       (not (:ok? chunk-check))
       (let [err (:error chunk-check)
-            st' (update-in state [:diagnostics err] (fnil inc 0))]
+            st' (inc-local-diag state err 1)]
         {:ok? false
          :error err
          :state st'
@@ -140,44 +154,42 @@
       :else
       (let [norm-cid (:cid chunk-check)
             sz (:size-bytes chunk-check)
-            cur-head (get-in state [:pointers k])
-            cur-term (long (or (:leader-term cur-head) 0))
-            cur-seq (long (or (:seq cur-head) 0))
-            new-term (long leader-term)
-            new-seq (long (or ptr-seq 0))
-            idempotent? (and cur-head
-                             (= cur-term new-term)
-                             (= cur-seq new-seq)
-                             (= (:cid cur-head) norm-cid))
-            equivocation? (and cur-head
-                               (= cur-term new-term)
-                               (= cur-seq new-seq)
-                               (not= (:cid cur-head) norm-cid))
-            stale? (and cur-head
-                        (or (< new-term cur-term)
-                            (and (= new-term cur-term) (< new-seq cur-seq))))]
+            rt0 (ensure-record-table state)
+            rec-in (cond-> {:subnet subnet
+                            :path path
+                            :target norm-cid
+                            :cid norm-cid
+                            :prev-cid prev-cid
+                            :mode mode
+                            :leader-term (if (some? leader-term) leader-term 0)
+                            :seq (if (some? ptr-seq) ptr-seq 0)
+                            :size-bytes sz}
+                     (some? anchor-cid) (assoc :anchor-cid anchor-cid)
+                     (some? chain-depth) (assoc :chain-depth chain-depth)
+                     (some? authority) (assoc :authority authority))
+            strict? (if (some? strict-delta?)
+                      (boolean strict-delta?)
+                      (boolean (or anchor-cid chain-depth)))
+            rec-res (record/apply-record
+                     rt0
+                     rec-in
+                     (cond-> {:retention-policy eff-policy
+                              :strict-delta? strict?}
+                       (some? principal-type) (assoc :principal-type principal-type)
+                       (some? current-epoch) (assoc :current-epoch current-epoch)))
+            compat-fx (mapv canonical-fx->compat (:effects rec-res))]
         (cond
-          equivocation?
-          (let [st' (update-in state [:diagnostics :remote-pointer-equivocation] (fnil inc 0))]
+          (not (:ok? rec-res))
+          (let [err (:error rec-res)
+                st' (if (= :remote-pointer-equivocation err)
+                      (inc-local-diag state :remote-pointer-equivocation 1)
+                      state)]
             {:ok? false
-             :error :remote-pointer-equivocation
+             :error err
              :state st'
-             :effects [{:effect :fx/diagnose
-                        :reason :remote-pointer-equivocation
-                        :subnet subnet
-                        :path path
-                        :leader-term new-term
-                        :seq new-seq
-                        :existing-cid (:cid cur-head)
-                        :incoming-cid norm-cid}]})
+             :effects compat-fx})
 
-          stale?
-          {:ok? false
-           :error :stale-pointer-seq
-           :state state
-           :effects [{:effect :fx/diagnose :reason :stale-pointer-seq :subnet subnet :path path :seq new-seq}]}
-
-          idempotent?
+          (:idempotent? rec-res)
           {:ok? true
            :cid norm-cid
            :idempotent? true
@@ -185,44 +197,28 @@
            :effects []}
 
           :else
-          (let [entry {:cid norm-cid
-                       :prev-cid prev-cid
-                       :mode mode
-                       :leader-term new-term
-                       :seq new-seq
-                       :size-bytes sz}
-                prev-chain (vec (get-in state [:pointer-chains k] []))
-                prev-archive (vec (get-in state [:pointer-archives k] []))
-                new-chain (if (= :full mode) [entry] (conj prev-chain entry))
-                {:keys [archive evicted]}
-                (if (and (= :full mode) (= :retention/archive eff-policy) (seq prev-chain))
-                  (enforce-archive-bounds (into prev-archive prev-chain)
-                                          (:max-archive-entries state)
-                                          (:max-archive-bytes state))
-                  {:archive (if (= :retention/archive eff-policy) prev-archive [])
-                   :evicted []})
-                evict-count (count evicted)
+          (let [rt1 (:table rec-res)
+                flat-archives (into {}
+                                    (map (fn [[ak units]]
+                                           [ak (vec (mapcat :entries units))]))
+                                    (:archives rt1))
+                evict-count (count (filter #(= :archive-entry-evicted (:reason %)) compat-fx))
+                pinned (record/pinned-cids rt1 {:external-pinned-cids external-pinned-cids
+                                                :current-epoch current-epoch})
                 st1 (-> state
+                        (assoc :record-table rt1
+                               :pointers (:records rt1)
+                               :pointer-chains (:chains rt1)
+                               :pointer-archives flat-archives
+                               :pinned-cids pinned)
                         (assoc-in [:blobs norm-cid] {:cid norm-cid :bytes bytes :size-bytes sz})
-                        (assoc-in [:pointers k] entry)
-                        (assoc-in [:pointer-chains k] new-chain)
-                        (assoc-in [:pointer-archives k] archive)
-                        (cond-> (pos? evict-count)
-                          (update-in [:diagnostics :archive-entry-evicted] (fnil + 0) evict-count)))
-                pinned (recompute-pinned-cids st1)
-                st2 (-> st1
-                        (assoc :pinned-cids pinned)
                         (update :blobs select-keys pinned))
-                evict-fx (mapv (fn [e]
-                                 {:effect :fx/diagnose
-                                  :reason :archive-entry-evicted
-                                  :subnet subnet
-                                  :path path
-                                  :evicted-cid (:cid e)})
-                               evicted)
+                st2 (if (pos? evict-count)
+                      (inc-local-diag st1 :archive-entry-evicted evict-count)
+                      st1)
                 base-fx [{:effect :fx/cas :op :put :cid norm-cid :size-bytes sz}
                          {:effect :fx/persist :op :pointer-put :subnet subnet :path path :cid norm-cid}]]
             {:ok? true
              :cid norm-cid
              :state st2
-             :effects (into base-fx evict-fx)}))))))
+             :effects (into base-fx compat-fx)}))))))
