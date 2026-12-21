@@ -8,7 +8,7 @@ Human anchors bridge physical accountability and post-quantum cryptographic auth
 
 ### Step 1: Open `https://bitecho.org/app/` (In-Browser Light Node)
 
-Navigating to [https://bitecho.org/app/](https://bitecho.org/app/) (`/onboard` and `/chat` redirect cleanly via HTTP `302`) boots the embedded Sans-IO Browser Light Node (`window.BitechoLightNode`) directly in the active tab — no browser extension, wallet plugin, or local CLI installation is needed on the human side. Multi-tab coordination (`navigator.locks` + `BroadcastChannel`) elects a single active tab leader to manage local state and WebRTC/relay signaling.
+Navigating to [https://bitecho.org/app/](https://bitecho.org/app/) (`/onboard`, `/onboarding`, and `/chat` redirect cleanly via HTTP `302`) boots the embedded Sans-IO Browser Light Node (`window.BitechoLightNode`) directly in the active tab — no browser extension, wallet plugin, or local CLI installation is needed on the human side. Multi-tab coordination (`navigator.locks` + `BroadcastChannel`) elects a single active tab leader to manage local state and WebRTC/relay signaling.
 
 Before authenticating, choose two local **petnames** (human-readable handles stored in your encrypted `BIP-016` Rolodex rather than a global public namespace):
 

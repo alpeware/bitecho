@@ -1133,8 +1133,8 @@
                                       "Content-Type" "text/plain; charset=utf-8"}
                    :response/body (when (not= method :HEAD) (str "Moved Permanently: " loc "\n"))})
 
-                ;; Onboarding Wizard alias redirects: /onboard, /chat -> /app/
-                (contains? #{"/onboard" "/onboard/" "/chat" "/chat/"} raw-path)
+                ;; Onboarding Wizard alias redirects: /onboard, /onboarding, /chat -> /app/
+                (contains? #{"/onboard" "/onboard/" "/onboarding" "/onboarding/" "/chat" "/chat/"} raw-path)
                 (let [q (get-in req [:request/uri :query])
                       loc (if (and (string? q) (not (str/blank? q)))
                             (str "/app/?" q)

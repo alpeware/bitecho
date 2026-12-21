@@ -4777,8 +4777,8 @@
                                                    "Content-Length" (.-length (.from js/Buffer body "utf8"))})))
               (if (= method "HEAD") (.end res) (.end res body)))
 
-            ;; Onboarding Wizard alias redirects: /onboard, /chat -> /app/
-            (contains? #{"/onboard" "/onboard/" "/chat" "/chat/"} raw-path)
+            ;; Onboarding Wizard alias redirects: /onboard, /onboarding, /chat -> /app/
+            (contains? #{"/onboard" "/onboard/" "/onboarding" "/onboarding/" "/chat" "/chat/"} raw-path)
             (let [loc (if (and (string? query-str) (not (str/blank? query-str)))
                         (str "/app/?" query-str)
                         "/app/")

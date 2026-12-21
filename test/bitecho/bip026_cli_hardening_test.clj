@@ -646,9 +646,10 @@
                (str/includes? full-node-src "\"/app/\""))
           "S6.4: full_node_main.cljs MUST implement HTTP 301 redirect for GET /app -> /app/")
       (is (and (str/includes? full-node-src "\"/onboard\"")
+               (str/includes? full-node-src "\"/onboarding\"")
                (str/includes? full-node-src "\"/chat\"")
                (str/includes? full-node-src "302"))
-          "Onboarding Wizard aliases: full_node_main.cljs MUST redirect /onboard and /chat -> /app/"))
+          "Onboarding Wizard aliases: full_node_main.cljs MUST redirect /onboard, /onboarding, and /chat -> /app/"))
     (let [sd (temp-dir "bip026-s64-app-")
           rt (infra/start-subnet-runtime!
               {:state-dir (.getAbsolutePath sd)
@@ -675,6 +676,16 @@
                                                        :request/uri {:path "/onboard" :query "ref=wizard"}
                                                        :request/headers {}}
                                                       now-ms)
+              resp-onboarding (http/serve-subnet-request {} shell-atom rt
+                                                         {:request/method :GET
+                                                          :request/uri {:path "/onboarding" :query "ref=doc"}
+                                                          :request/headers {}}
+                                                         now-ms)
+              resp-onboarding-slash (http/serve-subnet-request {} shell-atom rt
+                                                               {:request/method :HEAD
+                                                                :request/uri {:path "/onboarding/"}
+                                                                :request/headers {}}
+                                                               now-ms)
               resp-chat (http/serve-subnet-request {} shell-atom rt
                                                    {:request/method :GET
                                                     :request/uri {:path "/chat/"}
@@ -690,6 +701,11 @@
               "S6.4: GET /app?query MUST preserve query string in Location header")
           (is (= 302 (:response/status resp-onboard)))
           (is (= "/app/?ref=wizard" (get-in resp-onboard [:response/headers "Location"])))
+          (is (= 302 (:response/status resp-onboarding)))
+          (is (= "/app/?ref=doc" (get-in resp-onboarding [:response/headers "Location"])))
+          (is (= 302 (:response/status resp-onboarding-slash)))
+          (is (= "/app/" (get-in resp-onboarding-slash [:response/headers "Location"])))
+          (is (nil? (:response/body resp-onboarding-slash)))
           (is (= 302 (:response/status resp-chat)))
           (is (= "/app/" (get-in resp-chat [:response/headers "Location"]))))
         (finally
