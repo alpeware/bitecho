@@ -7781,7 +7781,8 @@
    `service-gw/replay-wal-lines` (boot-expiring stale `:active-reserves`, trimming torn tail,
    and halting paid admission fail-closed on interior corruption)."
   [state-dir provider-pk provider-sk]
-  (let [init-opts {:provider-principal provider-pk :provider-privkey provider-sk}
+  (let [init-opts {:provider-principal provider-pk
+                   :signing-configured? (some? provider-sk)}
         wfile (when (and (string? state-dir) (not (str/blank? state-dir)))
                 (.join ^js node-path state-dir "rpc-receipts.wal.edn"))]
     (if-not (and wfile (.existsSync ^js node-fs wfile))
@@ -7986,9 +7987,10 @@
                                                                   (assoc-in [:plugin-rpc :reply-routes] routes')
                                                                   (assoc :service-gateway gw1))
                                                           ;; Lumen H2: pack & publish :capability/rpc-service descriptor on advertise/lifecycle change
+                                                          pack-cap-fn (:service-gateway-pack-cap-fn rt1)
                                                           should-pack? (and ok-ev?
                                                                             (#{:enable-plugin :disable-plugin :rollback-plugin :remove-plugin} (:type ev'))
-                                                                            (some? (:provider-privkey gw1))
+                                                                            (fn? pack-cap-fn)
                                                                             (some? (:provider-principal gw1)))
                                                           meta-map (when should-pack?
                                                                      (service-gw/build-rpc-service-capability-metadata
@@ -8003,9 +8005,8 @@
                                                           prev-cap (get-in rt1 [:core :capabilities [cap-sub cap-path]])
                                                           pack-res (when (and should-pack?
                                                                               (or (seq (:rpc-services meta-map)) (some? prev-cap)))
-                                                                     (core-storage/pack-capability-descriptor
-                                                                      {:privkey (:provider-privkey gw1)
-                                                                       :pubkey cap-pk
+                                                                     (pack-cap-fn
+                                                                      {:pubkey cap-pk
                                                                        :subnet-id cap-sub
                                                                        :capability-id "rpc-services"
                                                                        :capability-type :capability/rpc-service
@@ -8500,15 +8501,17 @@
                                        [gw' gcfx] (if-let [lid (:lease-id rinfo)]
                                                     (service-gw/transition-gateway
                                                      (:service-gateway rt)
-                                                     {:type :complete-paid-rpc
-                                                      :lease-id lid
-                                                      :generation (:gw-generation rinfo)
-                                                      :ok? (boolean (:ok? eval-res))
-                                                      :result (:data eval-res)
-                                                      :error (:error eval-res)
-                                                      :now-ms (.now js/Date)
-                                                      :current-epoch (long (or (:finalized-epoch (:core rt)) (:epoch (:core rt)) 0))
-                                                      :claim-deadline-epoch (:claim-deadline-epoch rinfo)})
+                                                     (cond-> {:type :complete-paid-rpc
+                                                              :lease-id lid
+                                                              :generation (:gw-generation rinfo)
+                                                              :ok? (boolean (:ok? eval-res))
+                                                              :result (:data eval-res)
+                                                              :error (:error eval-res)
+                                                              :now-ms (.now js/Date)
+                                                              :current-epoch (long (or (:finalized-epoch (:core rt)) (:epoch (:core rt)) 0))
+                                                              :claim-deadline-epoch (:claim-deadline-epoch rinfo)}
+                                                       (fn? (:service-gateway-sign-fn rt))
+                                                       (assoc :provider-sign-fn (:service-gateway-sign-fn rt))))
                                                     [(:service-gateway rt) nil])]
                                    (reset! cfx-cell cfx)
                                    (reset! route-cell rinfo)
@@ -8875,6 +8878,12 @@
                                                   :procs {}}
                                       :plugin-rpc (load-plugin-pins-node! state-dir opts)
                                       :service-gateway (load-service-gateway-node! state-dir (:pubkey-hex identity) (:privkey-bytes identity))
+                                      :service-gateway-sign-fn (when-let [sk (:privkey-bytes identity)]
+                                                                 (fn [msg-bytes] (crypto/sign sk msg-bytes)))
+                                      :service-gateway-pack-cap-fn (when-let [sk (:privkey-bytes identity)]
+                                                                     (fn [cap-opts]
+                                                                       (core-storage/pack-capability-descriptor
+                                                                        (assoc cap-opts :privkey sk))))
                                       :p2p {:peers {} :ingress {} :mdns (mdns/init-mdns-table)}
                                       :control {:queue [] :processing? false :shutting-down? false
                                                 :maint-timer nil :stop-updater nil :conn-opts nil

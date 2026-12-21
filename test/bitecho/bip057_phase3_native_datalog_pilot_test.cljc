@@ -144,7 +144,8 @@
                      :fuel-used 12
                      :now-ms 1010
                      :current-epoch 500
-                     :claim-deadline-epoch 1900})
+                     :claim-deadline-epoch 1900
+                     :provider-privkey (:private prov-kp)})
           rcpt (:settlement-receipt comp-res)
           ;; Idempotent retry returns cached result + receipt with 0 extra debit
           retry-res (gw/admit-native-datalog-gateway-request
@@ -233,7 +234,8 @@
                                                          :result {:results [[1 :a :v]] :count 1}
                                                          :now-ms 1010
                                                          :current-epoch 500
-                                                         :claim-deadline-epoch 1900})]
+                                                         :claim-deadline-epoch 1900
+                                                         :provider-privkey (:private prov-kp)})]
                                                (vreset! comp-cell c)
                                                (:gateway c))))
                             {:ok? true
@@ -312,7 +314,8 @@
                                           :error (when-not ok? :datalog-query-failed)
                                           :now-ms 1010
                                           :current-epoch 500
-                                          :claim-deadline-epoch 1900})]
+                                          :claim-deadline-epoch 1900
+                                          :provider-privkey (:private prov-kp)})]
                                (if ok?
                                  (let [rcpt (:settlement-receipt comp)
                                        min-burn (if (= :escrow mode) (quot (+ (* price 2500) 9999) 10000) price)]
@@ -349,6 +352,7 @@
                        :current-epoch 500
                        :subnet-id "devnet.bitecho.org"
                        :service-gateway-atom gw-atom
+                       :service-gateway-sign-fn #(crypto/sign (:private prov-kp) %)
                        :service-gateway-wal-fn #(swap! wal-log into %)})
              q-500 (gw/dry-run-quote-service @gw-atom {:service-id "core.datalog" :op :datalog-query :current-epoch 500})
              q-exp (gw/make-quote {:service-id "core.datalog" :op :datalog-query :manifest-cid nil

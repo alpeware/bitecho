@@ -458,28 +458,39 @@
           (subs s 24)
           s)))))
 
-(defn reduce-rpc-voucher-charge
-  "BIP-038 Gate 4 + BIP-057 Pre-Gate (Twin A H6): Pure Sans-IO server-side Spend-DAC spend &
-   multi-epoch nullifier / monotonic `:seq` HWM reducer.
-   Returns `[new-ledger-state result]`:
-   - Rejects invalid/untrusted/expired/disallowed-op vouchers (`:voucher-required` + `:diagnose`).
-   - Rejects replayed `[dac-id nonce]` pairs across ALL retained epochs (`cur-ep - 16 .. cur-ep`)
-     (`:voucher-replay` + `:diagnose`), closing the 1-epoch nullifier bypass.
-   - When `:seq` (integer > 0) is present on the voucher/request, enforces strictly monotonic
-     `[:seen-seq-hwm dac-id]` (`O(1)` full-DAC-lifetime replay protection).
-   - Rejects spends exceeding `(:cap dac)` (`:voucher-cap-exceeded` + `:diagnose`).
-   - Otherwise records `[dac-id nonce]` under `[:seen-nullifiers-by-epoch cur-ep]` and increments `[:spent dac-id]`."
-  [ledger-state req {:keys [charge-amount current-epoch] :as opts}]
+(defn- evaluate-rpc-voucher-check
+  "BIP-059 S0: Single unified pure Sans-IO voucher validation helper (signature, holder binding,
+   monotonic `:seq` HWM, multi-epoch `[dac-id nonce]` nullifier window, and cap check).
+   Used identically by `reduce-rpc-voucher-charge` and `enforce-rpc-voucher-policy-pure`."
+  [ledger-state req {:keys [charge-amount current-epoch defer?] :as opts}]
   (let [st (or ledger-state (init-voucher-ledger-state))
+        op (:op req)
         voucher (:voucher req)
         dac (normalize-spend-dac-voucher voucher)
         amt (long (or charge-amount 1))
-        check-opts (assoc opts :op (:op req))]
-    (if-not (and dac (valid-rpc-voucher? voucher check-opts))
-      [(update-in st [:diagnostics :invalid-voucher] (fnil inc 0))
-       (fail-diagnose :voucher-required {:op (:op req)})]
+        check-opts (assoc opts :op op)
+        v-ok? (and dac (valid-rpc-voucher? voucher check-opts))
+        norm-sender (canonical-principal-str (:verified-sender opts))
+        norm-holder (when (map? dac) (canonical-principal-str (:holder dac)))
+        missing-sender? (and (true? (:require-verified-sender? opts)) (nil? norm-sender))
+        holder-ok? (if (true? (:require-verified-sender? opts))
+                     (and (some? norm-sender) (some? norm-holder) (= norm-sender norm-holder))
+                     (or (nil? norm-sender) (and (some? norm-holder) (= norm-sender norm-holder))))]
+    (cond
+      (not v-ok?)
+      {:ok? false :diag-key :invalid-voucher :result (fail-diagnose :voucher-required {:op op})}
+
+      missing-sender?
+      {:ok? false :diag-key :invalid-voucher
+       :result (fail-diagnose :missing-verified-sender {:op op :dac-id (:dac-id dac)})}
+
+      (not holder-ok?)
+      {:ok? false :diag-key :invalid-voucher
+       :result (fail-diagnose :voucher-holder-mismatch {:op op :dac-id (:dac-id dac)})}
+
+      :else
       (let [dac-id (str (:dac-id dac))
-            cur-ep (long current-epoch)
+            cur-ep (long (or current-epoch 0))
             cap (long (or (:cap dac) 0))
             nonce (str (or (:nonce voucher) (get voucher "nonce") (:req-id req) ""))
             seq-info (parse-voucher-seq voucher req)
@@ -494,52 +505,72 @@
             seen-in-window? (boolean (some #(contains? % nullifier) (vals pruned-buckets)))
             prior-spent (long (max (long (or (:spent dac) 0))
                                    (long (get-in st [:spent dac-id] 0))))
+            rem-bal (max 0 (- cap prior-spent))
             next-spent (+ prior-spent amt)]
         (cond
           (not (:ok? seq-info))
-          [(-> st
-               (assoc :seen-nullifiers-by-epoch pruned-buckets)
-               (update-in [:diagnostics :invalid-voucher] (fnil inc 0)))
-           (fail-diagnose :voucher-invalid-seq {:dac-id dac-id :epoch cur-ep :seq (str (:raw seq-info))})]
+          {:ok? false :diag-key :invalid-voucher :pruned-buckets pruned-buckets
+           :result (fail-diagnose :voucher-invalid-seq {:dac-id dac-id :epoch cur-ep :seq (str (:raw seq-info))})}
 
           (and (some? vseq) (<= vseq prior-hwm))
-          [(-> st
-               (assoc :seen-nullifiers-by-epoch pruned-buckets)
-               (update-in [:diagnostics :replayed] (fnil inc 0)))
-           (fail-diagnose :voucher-replay {:dac-id dac-id :epoch cur-ep :seq vseq :hwm prior-hwm})]
+          {:ok? false :diag-key :replayed :pruned-buckets pruned-buckets
+           :result (fail-diagnose :voucher-replay {:dac-id dac-id :epoch cur-ep :seq vseq :hwm prior-hwm})}
 
           seen-in-window?
-          [(-> st
-               (assoc :seen-nullifiers-by-epoch pruned-buckets)
-               (update-in [:diagnostics :replayed] (fnil inc 0)))
-           (fail-diagnose :voucher-replay {:dac-id dac-id :epoch cur-ep :nonce nonce})]
+          {:ok? false :diag-key :replayed :pruned-buckets pruned-buckets
+           :result (fail-diagnose :voucher-replay {:dac-id dac-id :epoch cur-ep :nonce nonce})}
 
-          (> next-spent cap)
-          [(-> st
-               (assoc :seen-nullifiers-by-epoch pruned-buckets)
-               (update-in [:diagnostics :cap-exceeded] (fnil inc 0)))
-           (fail-diagnose :voucher-cap-exceeded {:dac-id dac-id :spent prior-spent :charge amt :cap cap})]
+          (if defer? (not (pos? rem-bal)) (> next-spent cap))
+          {:ok? false :diag-key :cap-exceeded :pruned-buckets pruned-buckets
+           :result (fail-diagnose :voucher-cap-exceeded
+                                  (cond-> {:dac-id dac-id :spent prior-spent :cap cap}
+                                    (not defer?) (assoc :charge amt)))}
 
           :else
-          [(cond-> (-> st
-                       (assoc :seen-nullifiers-by-epoch (assoc pruned-buckets cur-ep (conj epoch-seen nullifier)))
-                       (assoc-in [:spent dac-id] next-spent)
-                       (update-in [:diagnostics :charged] (fnil inc 0)))
-             (some? vseq) (assoc-in [:seen-seq-hwm dac-id] vseq))
-           {:ok? true :dac-id dac-id :epoch cur-ep :spent next-spent :remaining (- cap next-spent)}])))))
+          {:ok? true
+           :dac-id dac-id
+           :cur-ep cur-ep
+           :vseq vseq
+           :nullifier nullifier
+           :pruned-buckets pruned-buckets
+           :epoch-seen epoch-seen
+           :next-spent next-spent
+           :remaining (- cap next-spent)
+           :rem-bal rem-bal})))))
 
-(defn enforce-rpc-voucher-policy
-  "Enforces identical Tier 2 cryptographic Spend-DAC `:voucher` verification across
-   `:wire` (UDP/DataChannel) and `:http` (`POST /relay/v1/send`). Output is transport-invariant.
-   When `:voucher-ledger-atom` is provided in `opts`, enforces server-side spend/nullifier
-   accounting via `reduce-rpc-voucher-charge` (BIP-038 Gate 4 L3).
-   When `:defer-voucher-commit? true` or `(contains? (:defer-voucher-commit-ops opts) op)`
-   (BIP-057 Pre-Gate / `b88a897 M1`), performs read-only validation of signature, holder,
-   multi-epoch nullifier / `:seq` HWM, and remaining balance without pre-debiting `1 ECH`."
-  [_transport req {:keys [paid-reads-enabled? voucher-ledger-atom defer-voucher-commit? defer-voucher-commit-ops gateway-paid-ops current-epoch] :as opts}]
-  (let [op (:op req)]
-    (if (and (true? paid-reads-enabled?)
-             (contains? paid-read-rpc-ops op))
+(defn reduce-rpc-voucher-charge
+  "BIP-038 Gate 4 + BIP-057 Pre-Gate + BIP-059 S0: Pure Sans-IO server-side Spend-DAC spend &
+   multi-epoch nullifier / monotonic `:seq` HWM reducer.
+   Returns `[new-ledger-state result]`."
+  [ledger-state req opts]
+  (let [st (or ledger-state (init-voucher-ledger-state))
+        chk (evaluate-rpc-voucher-check st req (assoc opts :defer? false))]
+    (if-not (:ok? chk)
+      [(cond-> (update-in st [:diagnostics (:diag-key chk)] (fnil inc 0))
+         (:pruned-buckets chk) (assoc :seen-nullifiers-by-epoch (:pruned-buckets chk)))
+       (:result chk)]
+      [(cond-> (-> st
+                   (assoc :seen-nullifiers-by-epoch
+                          (assoc (:pruned-buckets chk) (:cur-ep chk) (conj (:epoch-seen chk) (:nullifier chk))))
+                   (assoc-in [:spent (:dac-id chk)] (:next-spent chk))
+                   (update-in [:diagnostics :charged] (fnil inc 0)))
+         (some? (:vseq chk)) (assoc-in [:seen-seq-hwm (:dac-id chk)] (:vseq chk)))
+       {:ok? true
+        :dac-id (:dac-id chk)
+        :epoch (:cur-ep chk)
+        :spent (:next-spent chk)
+        :remaining (:remaining chk)}])))
+
+(defn enforce-rpc-voucher-policy-pure
+  "BIP-059 S0: 100% pure Sans-IO RPC voucher policy evaluator returning `[new-ledger-state result]`.
+   Zero atoms, zero `swap!`, zero `deref` (Rule 2). Shares the exact same `evaluate-rpc-voucher-check`
+   nullifier/HWM/holder/cap logic across both immediate and deferred commit modes."
+  [_transport ledger-state req {:keys [paid-reads-enabled? defer-voucher-commit? defer-voucher-commit-ops gateway-paid-ops] :as opts}]
+  (let [st (or ledger-state (init-voucher-ledger-state))
+        op (:op req)]
+    (if-not (and (true? paid-reads-enabled?)
+                 (contains? paid-read-rpc-ops op))
+      [st {:ok? true :charged? false :op op}]
       (let [gw-payment? (and (set? gateway-paid-ops)
                              (contains? gateway-paid-ops op)
                              (map? (or (:payment req) (get-in req [:payload :payment]))))
@@ -551,79 +582,62 @@
           (let [norm-sender (canonical-principal-str (:verified-sender opts))
                 missing-sender? (and (true? (:require-verified-sender? opts)) (nil? norm-sender))]
             (if missing-sender?
-              (fail-diagnose :rpc-unverified-sender {:op op})
-              {:ok? true :gateway-deferred? true}))
+              [st (fail-diagnose :rpc-unverified-sender {:op op})]
+              [st {:ok? true :gateway-deferred? true}]))
 
           defer?
-          (let [voucher (:voucher req)
-                dac (normalize-spend-dac-voucher voucher)
-                v-ok? (and dac (valid-rpc-voucher? voucher (assoc opts :op op)))
-                ledger-st (when voucher-ledger-atom @voucher-ledger-atom)
-                norm-sender (canonical-principal-str (:verified-sender opts))
-                norm-holder (when (map? dac) (canonical-principal-str (:holder dac)))
-                missing-sender? (and (true? (:require-verified-sender? opts)) (nil? norm-sender))
-                holder-ok? (if (true? (:require-verified-sender? opts))
-                             (and (some? norm-sender) (some? norm-holder) (= norm-sender norm-holder))
-                             (or (nil? norm-sender) (and (some? norm-holder) (= norm-sender norm-holder))))]
-            (cond
-              (not v-ok?)
-              (fail-diagnose :voucher-required {:op op})
-
-              missing-sender?
-              (fail-diagnose :missing-verified-sender {:op op :dac-id (:dac-id dac)})
-
-              (not holder-ok?)
-              (fail-diagnose :voucher-holder-mismatch {:op op :dac-id (:dac-id dac)})
-
-              :else
-              (let [dac-id (str (:dac-id dac))
-                    cur-ep (long (or current-epoch 0))
-                    cap (long (or (:cap dac) 0))
-                    nonce (str (or (:nonce voucher) (get voucher "nonce") (:req-id req) ""))
-                    seq-info (parse-voucher-seq voucher req)
-                    vseq (when (:ok? seq-info) (:seq seq-info))
-                    prior-hwm (long (get-in ledger-st [:seen-seq-hwm dac-id] 0))
-                    nullifier [dac-id nonce]
-                    min-keep-ep (- cur-ep nullifier-retention-epochs)
-                    active-buckets (filter (fn [[ep _]] (>= (long ep) min-keep-ep))
-                                           (or (:seen-nullifiers-by-epoch ledger-st) {}))
-                    seen-in-window? (boolean (some #(contains? (val %) nullifier) active-buckets))
-                    prior-spent (long (max (long (or (:spent dac) 0))
-                                           (long (get-in ledger-st [:spent dac-id] 0))))
-                    rem-bal (max 0 (- cap prior-spent))]
-                (cond
-                  (not (:ok? seq-info))
-                  (fail-diagnose :voucher-invalid-seq {:dac-id dac-id :epoch cur-ep :seq (str (:raw seq-info))})
-
-                  (and (some? vseq) (<= vseq prior-hwm))
-                  (fail-diagnose :voucher-replay {:dac-id dac-id :epoch cur-ep :seq vseq :hwm prior-hwm})
-
-                  seen-in-window?
-                  (fail-diagnose :voucher-replay {:dac-id dac-id :epoch cur-ep :nonce nonce})
-
-                  (not (pos? rem-bal))
-                  (fail-diagnose :voucher-cap-exceeded {:dac-id dac-id :spent prior-spent :cap cap})
-
-                  :else
-                  {:ok? true :charged? false :deferred? true :op op :dac-id dac-id :remaining rem-bal}))))
-
-          voucher-ledger-atom
-          (let [res-box (volatile! nil)]
-            (swap! voucher-ledger-atom
-                   (fn [st]
-                     (let [[st' r] (reduce-rpc-voucher-charge st req opts)]
-                       (vreset! res-box r)
-                       st')))
-            (let [r @res-box]
-              (if (:ok? r)
-                (assoc r :charged? true :op op)
-                r)))
+          (let [chk (evaluate-rpc-voucher-check st req (assoc opts :defer? true))]
+            (if-not (:ok? chk)
+              [st (:result chk)]
+              [st {:ok? true
+                   :charged? false
+                   :deferred? true
+                   :op op
+                   :dac-id (:dac-id chk)
+                   :remaining (:rem-bal chk)}]))
 
           :else
-          (if (valid-rpc-voucher? (:voucher req) (assoc opts :op op))
-            {:ok? true :charged? true :op op}
-            (fail-diagnose :voucher-required {:op op}))))
-      {:ok? true :charged? false :op op})))
+          (let [[st' r] (reduce-rpc-voucher-charge st req opts)]
+            [st' (if (:ok? r) (assoc r :charged? true :op op) r)]))))))
+
+(defn enforce-rpc-voucher-policy
+  "Enforces identical Tier 2 cryptographic Spend-DAC `:voucher` verification across
+   `:wire` (UDP/DataChannel) and `:http` (`POST /relay/v1/send`). Output is transport-invariant.
+   BIP-059 S0 (Rule 2): Contains ZERO `swap!`/atom mutations in pure `.cljc`.
+   Shells inject `:voucher-charge-fn` (`(fn [reduce-fn] -> res)`) and `:voucher-ledger-read-fn`
+   (`(fn [] ledger-st)`) or callers pass a pure `:voucher-ledger-state` map."
+  [transport req {:keys [paid-reads-enabled? voucher-charge-fn voucher-ledger-read-fn voucher-ledger-state
+                         defer-voucher-commit? defer-voucher-commit-ops gateway-paid-ops] :as opts}]
+  (let [op (:op req)]
+    (if-not (and (true? paid-reads-enabled?)
+                 (contains? paid-read-rpc-ops op))
+      {:ok? true :charged? false :op op}
+      (let [gw-payment? (and (set? gateway-paid-ops)
+                             (contains? gateway-paid-ops op)
+                             (map? (or (:payment req) (get-in req [:payload :payment]))))
+            defer? (or (true? defer-voucher-commit?)
+                       (and (set? defer-voucher-commit-ops)
+                            (contains? defer-voucher-commit-ops op)))]
+        (cond
+          gw-payment?
+          (second (enforce-rpc-voucher-policy-pure transport nil req opts))
+
+          defer?
+          (let [ledger-st (or (when (fn? voucher-ledger-read-fn) (voucher-ledger-read-fn))
+                              voucher-ledger-state)]
+            (if-not (map? ledger-st)
+              (fail-diagnose :voucher-ledger-unconfigured {:op op})
+              (second (enforce-rpc-voucher-policy-pure transport ledger-st req opts))))
+
+          (fn? voucher-charge-fn)
+          (voucher-charge-fn (fn [st] (enforce-rpc-voucher-policy-pure transport st req opts)))
+
+          (map? voucher-ledger-state)
+          (let [[st' r] (enforce-rpc-voucher-policy-pure transport voucher-ledger-state req opts)]
+            (assoc r :voucher-ledger-state st'))
+
+          :else
+          (second (enforce-rpc-voucher-policy-pure transport nil req opts)))))))
 
 (defn tier-1-legacy-http-allowed?
   "Day-1 Tier 1 core-protocol allowlist check for transitional legacy HTTP routes.

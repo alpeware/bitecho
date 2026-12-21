@@ -272,7 +272,15 @@
           opts {:paid-reads-enabled? true
                 :current-epoch 50
                 :trusted-dac-anchors #{(:pubkey-hex issuer)}
-                :voucher-ledger-atom ledger-atom
+                :voucher-ledger-read-fn #(deref ledger-atom)
+                :voucher-charge-fn (fn [reduce-fn]
+                                     (let [box (volatile! nil)]
+                                       (swap! ledger-atom
+                                              (fn [st]
+                                                (let [[st' r] (reduce-fn st)]
+                                                  (vreset! box r)
+                                                  st')))
+                                       @box))
                 :charge-amount 20}
           req-ok (rpc/make-rpc-req "m2-1" :blob-get-chunk {:cid (apply str (repeat 64 "a")) :offset 0 :length 1024} scoped-dac)
           req-wrong-op (rpc/make-rpc-req "m2-2" :datalog-query {:query []} scoped-dac)

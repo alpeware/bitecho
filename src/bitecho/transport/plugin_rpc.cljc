@@ -1126,6 +1126,12 @@
           keep-order (subvec order drop-n)]
       [(apply dissoc applied evict-ks) keep-order])))
 
+(defn canonical-plugin-payload-sha256
+  "BIP-059 S0: Computes canonical Fressian SHA-256 hex digest of a plugin RPC payload map,
+   matching `bitecho.rpc.service-gateway` (key-order invariant across JVM/Node/Browser)."
+  [payload]
+  (crypto/sha256-hex (fressian/encode-canonical (if (some? payload) payload {}))))
+
 (defn- make-plugin-audit
   [{:keys [service-id op version generation caller req-id payload-sha256 result-sha256
            ok? error steps alloc-bytes duration-ms now-ms]}]
@@ -1363,8 +1369,7 @@
               pk (norm-pk (:sender event))
               req-id (:req-id event)
               payload (or (:payload event) {})
-              payload-str (pr-str payload)
-              payload-bytes (utf8-bytes payload-str)
+              payload-bytes (fressian/encode-canonical payload)
               payload-sha (crypto/sha256-hex payload-bytes)]
           (cond
             (nil? svc)

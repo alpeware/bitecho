@@ -73,11 +73,14 @@
 
 (defn make-peer-rpc-req
   "Constructs a canonical E2EE `:peer-rpc-req` frame (op-extensible, reserving optional
-   informational `:app-id`, `:app-origin`, and `:capability-scope` metadata for Step 4)."
+   informational `:app-id`, `:app-origin`, and `:capability-scope` metadata for Step 4).
+   BIP-059 S0: populates both `:bitecho/type` (canonical wire key) and `:type` (legacy alias)
+   so frames encode/decode cleanly across N/N-1 peers."
   ([req-id op payload]
    (make-peer-rpc-req req-id op payload nil))
   ([req-id op payload {:keys [req-ts-ms app-id app-origin capability-scope]}]
-   (cond-> {:type :peer-rpc-req
+   (cond-> {:bitecho/type :peer-rpc-req
+            :type :peer-rpc-req
             :req-id (str req-id)
             :op (normalize-op op)
             :payload (if (map? payload) payload {})}
@@ -87,11 +90,12 @@
      (some? capability-scope) (assoc :capability-scope capability-scope))))
 
 (defn make-peer-rpc-res
-  "Constructs a canonical E2EE `:peer-rpc-res` frame."
+  "Constructs a canonical E2EE `:peer-rpc-res` frame (populating both `:bitecho/type` and `:type`)."
   ([req-id ok? data]
    (make-peer-rpc-res req-id ok? data nil))
   ([req-id ok? data error]
-   {:type :peer-rpc-res
+   {:bitecho/type :peer-rpc-res
+    :type :peer-rpc-res
     :req-id (str req-id)
     :ok? (boolean ok?)
     :data (if (map? data) data {})
@@ -105,12 +109,13 @@
                {:ok? false
                 :error err
                 :diagnose (merge {:effect :diagnose :type :diagnose :reason err} extra)})
+        ftype (when (map? req) (or (:bitecho/type req) (:type req)))
         norm-op (when (map? req) (normalize-op (:op req)))]
     (cond
       (not (map? req))
       (fail :invalid-peer-rpc-frame {:detail "not-a-map"})
 
-      (not= :peer-rpc-req (:type req))
+      (not= :peer-rpc-req ftype)
       (fail :invalid-peer-rpc-frame {:detail "expected-type-peer-rpc-req"})
 
       (or (not (string? (:req-id req))) (str/blank? (:req-id req)) (> (count (:req-id req)) 128))
@@ -915,274 +920,284 @@
    - `{:type :set-policy :policy ...}`"
   [state event]
   (let [st (or state (init-peer-rpc-server-state))
+        cur-gen (long (or (:generation st) 1))
+        ev-gen (:generation event)
         etype (:type event)]
-    (case etype
-      :set-policy
-      [(-> st
-           (assoc :policy (init-peer-rpc-policy (:policy event)))
-           (update :generation inc))
-       []]
+    (if (and (integer? ev-gen) (< (long ev-gen) cur-gen))
+      [(update-in st [:diagnostics :ignored-stale] (fnil inc 0))
+       [{:effect :diagnose
+         :type :diagnose
+         :reason :stale-peer-rpc-generation
+         :event-type etype
+         :event-generation (long ev-gen)
+         :current-generation cur-gen}]]
+      (case etype
+        :set-policy
+        [(-> st
+             (assoc :policy (init-peer-rpc-policy (:policy event)))
+             (update :generation inc))
+         []]
 
-      :grant-peer
-      (let [pk (normalize-pubkey (:peer event))
-            now-ms (long (or (:now-ms event) 0))
-            ttl-ms (when (integer? (:ttl-ms event))
-                     (clamp-long (:ttl-ms event) 1000 max-browser-diag-ttl-ms default-browser-diag-ttl-ms))
-            grant (cond-> {:allow (normalize-allow-set (:allow event))
-                           :sci-tier (:sci-tier event)}
-                    ttl-ms (assoc :expires-at-ms (+ now-ms ttl-ms))
-                    (integer? (:expires-epoch event)) (assoc :expires-epoch (long (:expires-epoch event)))
-                    (map? (:rate-limit event)) (assoc :rate-limit (:rate-limit event)))]
-        (if (nil? pk)
-          [st [{:effect :diagnose :type :diagnose :reason :invalid-peer-pubkey}]]
-          [(-> st
-               (assoc-in [:policy :peers pk] grant)
-               (update :generation inc))
-           [{:effect :audit :event :peer-rpc-grant-updated :peer pk :tier (:sci-tier grant)}]]))
+        :grant-peer
+        (let [pk (normalize-pubkey (:peer event))
+              now-ms (long (or (:now-ms event) 0))
+              ttl-ms (when (integer? (:ttl-ms event))
+                       (clamp-long (:ttl-ms event) 1000 max-browser-diag-ttl-ms default-browser-diag-ttl-ms))
+              grant (cond-> {:allow (normalize-allow-set (:allow event))
+                             :sci-tier (:sci-tier event)}
+                      ttl-ms (assoc :expires-at-ms (+ now-ms ttl-ms))
+                      (integer? (:expires-epoch event)) (assoc :expires-epoch (long (:expires-epoch event)))
+                      (map? (:rate-limit event)) (assoc :rate-limit (:rate-limit event)))]
+          (if (nil? pk)
+            [st [{:effect :diagnose :type :diagnose :reason :invalid-peer-pubkey}]]
+            [(-> st
+                 (assoc-in [:policy :peers pk] grant)
+                 (update :generation inc))
+             [{:effect :audit :event :peer-rpc-grant-updated :peer pk :tier (:sci-tier grant)}]]))
 
-      :revoke-peer
-      (let [pk (normalize-pubkey (:peer event))]
-        (if (nil? pk)
-          [st [{:effect :diagnose :type :diagnose :reason :invalid-peer-pubkey}]]
-          [(-> st
-               (update-in [:policy :peers] dissoc pk)
-               (update :generation inc))
-           [{:effect :audit :event :peer-rpc-grant-revoked :peer pk}]]))
+        :revoke-peer
+        (let [pk (normalize-pubkey (:peer event))]
+          (if (nil? pk)
+            [st [{:effect :diagnose :type :diagnose :reason :invalid-peer-pubkey}]]
+            [(-> st
+                 (update-in [:policy :peers] dissoc pk)
+                 (update :generation inc))
+             [{:effect :audit :event :peer-rpc-grant-revoked :peer pk}]]))
 
-      :record-devops-response
-      (let [now-ms (long (or (:now-ms event) 0))
-            sender (normalize-pubkey (or (:sender event) (:authenticated-sender event)))
-            norm-op (normalize-op (:op event))
-            idem-key (or (:idempotency-key event) (:req-id event))
-            [st' res] (record-devops-idempotency-response
-                       st idem-key norm-op (:response event) now-ms {:peer sender})]
-        (if (:ok? res)
-          [st' []]
-          [st' [{:effect :diagnose
-                 :type :diagnose
-                 :reason (:error res)
-                 :sender sender
-                 :op norm-op}]]))
+        :record-devops-response
+        (let [now-ms (long (or (:now-ms event) 0))
+              sender (normalize-pubkey (or (:sender event) (:authenticated-sender event)))
+              norm-op (normalize-op (:op event))
+              idem-key (or (:idempotency-key event) (:req-id event))
+              [st' res] (record-devops-idempotency-response
+                         st idem-key norm-op (:response event) now-ms {:peer sender})]
+          (if (:ok? res)
+            [st' []]
+            [st' [{:effect :diagnose
+                   :type :diagnose
+                   :reason (:error res)
+                   :sender sender
+                   :op norm-op}]]))
 
-      :admit-req
-      (let [now-ms (long (or (:now-ms event) 0))
-            req-id (when (and (string? (:req-id event)) (not (str/blank? (:req-id event))))
-                     (str/trim (:req-id event)))
-            sender (normalize-pubkey (:authenticated-sender event))
-            norm-op (normalize-op (:op event))
-            is-devops? (devops-op? norm-op)
-            win-ms (:replay-window-ms st default-replay-window-ms)
-            seen1 (prune-seen-req-ids (:seen-req-ids st) now-ms win-ms (:max-seen-req-ids st default-max-seen-req-ids))
-            req-ts (:req-ts-ms event)
-            delta-ms (when (integer? req-ts)
-                       (#?(:clj Math/abs :cljs js/Math.abs) (- now-ms (long req-ts))))
-            stale-ts? (boolean (when (number? delta-ms)
-                                 (> (long delta-ms) (long win-ms))))
-            dedup-key (when (and sender req-id) [sender req-id])
-            replayed? (and dedup-key (contains? seen1 dedup-key))
-            auth-res (authorize-peer-rpc (:policy st) event)]
-        (cond
-          (nil? req-id)
-          [(-> st
-               (assoc :seen-req-ids seen1)
-               (update-in [:diagnostics :denied] (fnil inc 0))
-               (assoc-in [:diagnostics :last-error] :missing-rpc-req-id))
-           [{:effect :diagnose :type :diagnose :reason :missing-rpc-req-id :sender sender}]]
-
-          (not (:ok? auth-res))
-          (let [err (:error auth-res)
-                diag-k (if (= err :peer-rpc-grant-expired) :expired :denied)]
+        :admit-req
+        (let [now-ms (long (or (:now-ms event) 0))
+              req-id (when (and (string? (:req-id event)) (not (str/blank? (:req-id event))))
+                       (str/trim (:req-id event)))
+              sender (normalize-pubkey (:authenticated-sender event))
+              norm-op (normalize-op (:op event))
+              is-devops? (devops-op? norm-op)
+              win-ms (:replay-window-ms st default-replay-window-ms)
+              seen1 (prune-seen-req-ids (:seen-req-ids st) now-ms win-ms (:max-seen-req-ids st default-max-seen-req-ids))
+              req-ts (:req-ts-ms event)
+              delta-ms (when (integer? req-ts)
+                         (#?(:clj Math/abs :cljs js/Math.abs) (- now-ms (long req-ts))))
+              stale-ts? (boolean (when (number? delta-ms)
+                                   (> (long delta-ms) (long win-ms))))
+              dedup-key (when (and sender req-id) [sender req-id])
+              replayed? (and dedup-key (contains? seen1 dedup-key))
+              auth-res (authorize-peer-rpc (:policy st) event)]
+          (cond
+            (nil? req-id)
             [(-> st
                  (assoc :seen-req-ids seen1)
-                 (update-in [:diagnostics diag-k] (fnil inc 0))
-                 (cond-> (= err :devops-admin-disabled)
-                   (update-in [:diagnostics :devops-admin-disabled] (fnil inc 0)))
-                 (assoc-in [:diagnostics :last-error] err))
-             [(:diagnose auth-res)
+                 (update-in [:diagnostics :denied] (fnil inc 0))
+                 (assoc-in [:diagnostics :last-error] :missing-rpc-req-id))
+             [{:effect :diagnose :type :diagnose :reason :missing-rpc-req-id :sender sender}]]
+
+            (not (:ok? auth-res))
+            (let [err (:error auth-res)
+                  diag-k (if (= err :peer-rpc-grant-expired) :expired :denied)]
+              [(-> st
+                   (assoc :seen-req-ids seen1)
+                   (update-in [:diagnostics diag-k] (fnil inc 0))
+                   (cond-> (= err :devops-admin-disabled)
+                     (update-in [:diagnostics :devops-admin-disabled] (fnil inc 0)))
+                   (assoc-in [:diagnostics :last-error] err))
+               [(:diagnose auth-res)
+                {:effect :audit
+                 :record (make-audit-record {:sender sender
+                                             :op (:op event)
+                                             :req-id req-id
+                                             :ok? false
+                                             :error err
+                                             :expr (:expr event)
+                                             :now-ms now-ms
+                                             :app-origin (:app-origin event)
+                                             :capability-scope (:capability-scope event)})}]])
+
+            stale-ts?
+            [(-> st
+                 (assoc :seen-req-ids seen1)
+                 (update-in [:diagnostics :replayed] (fnil inc 0))
+                 (assoc-in [:diagnostics :last-error] :peer-rpc-stale-timestamp))
+             [{:effect :diagnose :type :diagnose :reason :peer-rpc-stale-timestamp :sender sender :req-id req-id}
               {:effect :audit
                :record (make-audit-record {:sender sender
-                                           :op (:op event)
+                                           :op (:op auth-res)
+                                           :tier (:sci-tier auth-res)
                                            :req-id req-id
                                            :ok? false
-                                           :error err
+                                           :error :peer-rpc-stale-timestamp
                                            :expr (:expr event)
                                            :now-ms now-ms
                                            :app-origin (:app-origin event)
-                                           :capability-scope (:capability-scope event)})}]])
+                                           :capability-scope (:capability-scope event)})}]]
 
-          stale-ts?
-          [(-> st
-               (assoc :seen-req-ids seen1)
-               (update-in [:diagnostics :replayed] (fnil inc 0))
-               (assoc-in [:diagnostics :last-error] :peer-rpc-stale-timestamp))
-           [{:effect :diagnose :type :diagnose :reason :peer-rpc-stale-timestamp :sender sender :req-id req-id}
-            {:effect :audit
-             :record (make-audit-record {:sender sender
-                                         :op (:op auth-res)
-                                         :tier (:sci-tier auth-res)
-                                         :req-id req-id
-                                         :ok? false
-                                         :error :peer-rpc-stale-timestamp
-                                         :expr (:expr event)
-                                         :now-ms now-ms
-                                         :app-origin (:app-origin event)
-                                         :capability-scope (:capability-scope event)})}]]
-
-          is-devops?
-          (let [plan (build-structured-devops-plan
-                      norm-op
-                      (:payload event)
-                      {:enable-peer-devops-admin? (true? (or (get-in st [:policy :enable-peer-devops-admin?])
-                                                             (get-in st [:policy :enable-devops-admin?])))
-                       :req-id req-id
-                       :idempotency-key (:idempotency-key event)})]
-            (if-not (:ok? plan)
-              (let [err (:error plan)]
-                [(-> st
-                     (assoc :seen-req-ids seen1)
-                     (update-in [:diagnostics :denied] (fnil inc 0))
-                     (update-in [:diagnostics :devops-invalid] (fnil inc 0))
-                     (cond-> (= err :devops-admin-disabled)
-                       (update-in [:diagnostics :devops-admin-disabled] (fnil inc 0)))
-                     (cond-> (= err :devops-idempotency-key-required)
-                       (update-in [:diagnostics :devops-idempotency-key-required] (fnil inc 0)))
-                     (assoc-in [:diagnostics :last-error] err))
-                 [(assoc (:diagnose plan) :sender sender :req-id req-id)
-                  {:effect :audit
-                   :record (make-audit-record {:sender sender
-                                               :op norm-op
-                                               :tier (:sci-tier auth-res)
-                                               :req-id req-id
-                                               :ok? false
-                                               :error err
-                                               :now-ms now-ms
-                                               :app-origin (:app-origin event)
-                                               :capability-scope (:capability-scope event)})}]])
-              (let [idem-key (or (:idempotency-key plan) req-id)
-                    cache-key (devops-idempotency-cache-key sender norm-op idem-key)]
-                (if (contains? (:devops-admin-idempotency st) cache-key)
+            is-devops?
+            (let [plan (build-structured-devops-plan
+                        norm-op
+                        (:payload event)
+                        {:enable-peer-devops-admin? (true? (or (get-in st [:policy :enable-peer-devops-admin?])
+                                                               (get-in st [:policy :enable-devops-admin?])))
+                         :req-id req-id
+                         :idempotency-key (:idempotency-key event)})]
+              (if-not (:ok? plan)
+                (let [err (:error plan)]
+                  [(-> st
+                       (assoc :seen-req-ids seen1)
+                       (update-in [:diagnostics :denied] (fnil inc 0))
+                       (update-in [:diagnostics :devops-invalid] (fnil inc 0))
+                       (cond-> (= err :devops-admin-disabled)
+                         (update-in [:diagnostics :devops-admin-disabled] (fnil inc 0)))
+                       (cond-> (= err :devops-idempotency-key-required)
+                         (update-in [:diagnostics :devops-idempotency-key-required] (fnil inc 0)))
+                       (assoc-in [:diagnostics :last-error] err))
+                   [(assoc (:diagnose plan) :sender sender :req-id req-id)
+                    {:effect :audit
+                     :record (make-audit-record {:sender sender
+                                                 :op norm-op
+                                                 :tier (:sci-tier auth-res)
+                                                 :req-id req-id
+                                                 :ok? false
+                                                 :error err
+                                                 :now-ms now-ms
+                                                 :app-origin (:app-origin event)
+                                                 :capability-scope (:capability-scope event)})}]])
+                (let [idem-key (or (:idempotency-key plan) req-id)
+                      cache-key (devops-idempotency-cache-key sender norm-op idem-key)]
+                  (if (contains? (:devops-admin-idempotency st) cache-key)
                   ;; Live replay hit: return cached redacted response WITHOUT re-executing host op!
-                  (let [[st-dup dup-res] (check-and-record-devops-idempotency
-                                          (assoc st :seen-req-ids seen1)
-                                          idem-key norm-op now-ms {:peer sender})]
-                    [(-> st-dup
-                         (update-in [:diagnostics :replayed] (fnil inc 0)))
-                     [{:effect :diagnose
-                       :type :diagnose
-                       :reason :devops-admin-idempotency-replay
-                       :sender sender
-                       :op norm-op
-                       :req-id req-id
-                       :idempotency-key idem-key
-                       :duplicate? true}
-                      {:effect :return-cached-devops-response
-                       :req-id req-id
-                       :sender sender
-                       :op norm-op
-                       :idempotency-key idem-key
-                       :cache-key cache-key
-                       :duplicate? true
-                       :cached-response (:cached-response dup-res)}
-                      {:effect :audit
-                       :record (make-audit-record {:sender sender
-                                                   :op norm-op
-                                                   :tier (:sci-tier auth-res)
-                                                   :req-id req-id
-                                                   :ok? true
-                                                   :error :devops-admin-idempotency-replay
-                                                   :now-ms now-ms
-                                                   :app-origin (:app-origin event)
-                                                   :capability-scope (:capability-scope event)})}]])
-                  ;; Fresh devops execution: enforce rate limit BEFORE recording in idempotency ring
-                  (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
-                        peer-ts (get buckets1 sender [])
-                        max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
-                    (if (>= (count peer-ts) max-pm)
-                      [(-> st
-                           (assoc :seen-req-ids seen1 :rate-buckets buckets1)
-                           (update-in [:diagnostics :rate-limited] (fnil inc 0))
-                           (assoc-in [:diagnostics :last-error] :peer-rpc-rate-limited))
-                       [{:effect :diagnose :type :diagnose :reason :peer-rpc-rate-limited :sender sender :req-id req-id}
+                    (let [[st-dup dup-res] (check-and-record-devops-idempotency
+                                            (assoc st :seen-req-ids seen1)
+                                            idem-key norm-op now-ms {:peer sender})]
+                      [(-> st-dup
+                           (update-in [:diagnostics :replayed] (fnil inc 0)))
+                       [{:effect :diagnose
+                         :type :diagnose
+                         :reason :devops-admin-idempotency-replay
+                         :sender sender
+                         :op norm-op
+                         :req-id req-id
+                         :idempotency-key idem-key
+                         :duplicate? true}
+                        {:effect :return-cached-devops-response
+                         :req-id req-id
+                         :sender sender
+                         :op norm-op
+                         :idempotency-key idem-key
+                         :cache-key cache-key
+                         :duplicate? true
+                         :cached-response (:cached-response dup-res)}
                         {:effect :audit
                          :record (make-audit-record {:sender sender
                                                      :op norm-op
                                                      :tier (:sci-tier auth-res)
                                                      :req-id req-id
-                                                     :ok? false
-                                                     :error :peer-rpc-rate-limited
+                                                     :ok? true
+                                                     :error :devops-admin-idempotency-replay
                                                      :now-ms now-ms
                                                      :app-origin (:app-origin event)
-                                                     :capability-scope (:capability-scope event)})}]]
-                      (let [seen2 (assoc seen1 dedup-key now-ms)
-                            buckets2 (assoc buckets1 sender (conj peer-ts now-ms))
-                            [st-idem idem-res] (check-and-record-devops-idempotency
-                                                (assoc st :seen-req-ids seen2 :rate-buckets buckets2)
-                                                idem-key norm-op now-ms {:peer sender})]
-                        [(update-in st-idem [:diagnostics :allowed] (fnil inc 0))
-                         [{:effect :execute-peer-rpc
-                           :req-id req-id
-                           :sender sender
-                           :op norm-op
-                           :sci-tier (:sci-tier auth-res)
-                           :bounds (:bounds auth-res)
-                           :grant-source (:grant-source auth-res)
-                           :devops-plan plan
-                           :idempotency-key (:idempotency-key idem-res)
-                           :cache-key (:cache-key idem-res)}]])))))))
+                                                     :capability-scope (:capability-scope event)})}]])
+                  ;; Fresh devops execution: enforce rate limit BEFORE recording in idempotency ring
+                    (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
+                          peer-ts (get buckets1 sender [])
+                          max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
+                      (if (>= (count peer-ts) max-pm)
+                        [(-> st
+                             (assoc :seen-req-ids seen1 :rate-buckets buckets1)
+                             (update-in [:diagnostics :rate-limited] (fnil inc 0))
+                             (assoc-in [:diagnostics :last-error] :peer-rpc-rate-limited))
+                         [{:effect :diagnose :type :diagnose :reason :peer-rpc-rate-limited :sender sender :req-id req-id}
+                          {:effect :audit
+                           :record (make-audit-record {:sender sender
+                                                       :op norm-op
+                                                       :tier (:sci-tier auth-res)
+                                                       :req-id req-id
+                                                       :ok? false
+                                                       :error :peer-rpc-rate-limited
+                                                       :now-ms now-ms
+                                                       :app-origin (:app-origin event)
+                                                       :capability-scope (:capability-scope event)})}]]
+                        (let [seen2 (assoc seen1 dedup-key now-ms)
+                              buckets2 (assoc buckets1 sender (conj peer-ts now-ms))
+                              [st-idem idem-res] (check-and-record-devops-idempotency
+                                                  (assoc st :seen-req-ids seen2 :rate-buckets buckets2)
+                                                  idem-key norm-op now-ms {:peer sender})]
+                          [(update-in st-idem [:diagnostics :allowed] (fnil inc 0))
+                           [{:effect :execute-peer-rpc
+                             :req-id req-id
+                             :sender sender
+                             :op norm-op
+                             :sci-tier (:sci-tier auth-res)
+                             :bounds (:bounds auth-res)
+                             :grant-source (:grant-source auth-res)
+                             :devops-plan plan
+                             :idempotency-key (:idempotency-key idem-res)
+                             :cache-key (:cache-key idem-res)}]])))))))
 
-          (and replayed? (not (plugin-op? norm-op)))
-          [(-> st
-               (assoc :seen-req-ids seen1)
-               (update-in [:diagnostics :replayed] (fnil inc 0))
-               (assoc-in [:diagnostics :last-error] :peer-rpc-replay-detected))
-           [{:effect :diagnose :type :diagnose :reason :peer-rpc-replay-detected :sender sender :req-id req-id}
-            {:effect :audit
-             :record (make-audit-record {:sender sender
-                                         :op (:op auth-res)
-                                         :tier (:sci-tier auth-res)
-                                         :req-id req-id
-                                         :ok? false
-                                         :error :peer-rpc-replay-detected
-                                         :expr (:expr event)
-                                         :now-ms now-ms
-                                         :app-origin (:app-origin event)
-                                         :capability-scope (:capability-scope event)})}]]
+            (and replayed? (not (plugin-op? norm-op)))
+            [(-> st
+                 (assoc :seen-req-ids seen1)
+                 (update-in [:diagnostics :replayed] (fnil inc 0))
+                 (assoc-in [:diagnostics :last-error] :peer-rpc-replay-detected))
+             [{:effect :diagnose :type :diagnose :reason :peer-rpc-replay-detected :sender sender :req-id req-id}
+              {:effect :audit
+               :record (make-audit-record {:sender sender
+                                           :op (:op auth-res)
+                                           :tier (:sci-tier auth-res)
+                                           :req-id req-id
+                                           :ok? false
+                                           :error :peer-rpc-replay-detected
+                                           :expr (:expr event)
+                                           :now-ms now-ms
+                                           :app-origin (:app-origin event)
+                                           :capability-scope (:capability-scope event)})}]]
 
-          :else
-          (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
-                peer-ts (get buckets1 sender [])
-                max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
-            (if (>= (count peer-ts) max-pm)
-              [(-> st
-                   (assoc :seen-req-ids seen1 :rate-buckets buckets1)
-                   (update-in [:diagnostics :rate-limited] (fnil inc 0))
-                   (assoc-in [:diagnostics :last-error] :peer-rpc-rate-limited))
-               [{:effect :diagnose :type :diagnose :reason :peer-rpc-rate-limited :sender sender :req-id req-id}
-                {:effect :audit
-                 :record (make-audit-record {:sender sender
-                                             :op (:op auth-res)
-                                             :tier (:sci-tier auth-res)
-                                             :req-id req-id
-                                             :ok? false
-                                             :error :peer-rpc-rate-limited
-                                             :expr (:expr event)
-                                             :now-ms now-ms
-                                             :app-origin (:app-origin event)
-                                             :capability-scope (:capability-scope event)})}]]
-              (let [seen2 (if (plugin-op? norm-op) seen1 (assoc seen1 dedup-key now-ms))
-                    buckets2 (assoc buckets1 sender (conj peer-ts now-ms))]
+            :else
+            (let [buckets1 (prune-rate-map (:rate-buckets st) now-ms (:max-rate-peers st default-max-rate-peers))
+                  peer-ts (get buckets1 sender [])
+                  max-pm (get-in auth-res [:rate-limit :max-per-min] default-rate-limit-per-min)]
+              (if (>= (count peer-ts) max-pm)
                 [(-> st
-                     (assoc :seen-req-ids seen2 :rate-buckets buckets2)
-                     (update-in [:diagnostics :allowed] (fnil inc 0)))
-                 [{:effect :execute-peer-rpc
-                   :req-id req-id
-                   :sender sender
-                   :op (:op auth-res)
-                   :sci-tier (:sci-tier auth-res)
-                   :bounds (:bounds auth-res)
-                   :grant-source (:grant-source auth-res)}]])))))
+                     (assoc :seen-req-ids seen1 :rate-buckets buckets1)
+                     (update-in [:diagnostics :rate-limited] (fnil inc 0))
+                     (assoc-in [:diagnostics :last-error] :peer-rpc-rate-limited))
+                 [{:effect :diagnose :type :diagnose :reason :peer-rpc-rate-limited :sender sender :req-id req-id}
+                  {:effect :audit
+                   :record (make-audit-record {:sender sender
+                                               :op (:op auth-res)
+                                               :tier (:sci-tier auth-res)
+                                               :req-id req-id
+                                               :ok? false
+                                               :error :peer-rpc-rate-limited
+                                               :expr (:expr event)
+                                               :now-ms now-ms
+                                               :app-origin (:app-origin event)
+                                               :capability-scope (:capability-scope event)})}]]
+                (let [seen2 (if (plugin-op? norm-op) seen1 (assoc seen1 dedup-key now-ms))
+                      buckets2 (assoc buckets1 sender (conj peer-ts now-ms))]
+                  [(-> st
+                       (assoc :seen-req-ids seen2 :rate-buckets buckets2)
+                       (update-in [:diagnostics :allowed] (fnil inc 0)))
+                   [{:effect :execute-peer-rpc
+                     :req-id req-id
+                     :sender sender
+                     :op (:op auth-res)
+                     :sci-tier (:sci-tier auth-res)
+                     :bounds (:bounds auth-res)
+                     :grant-source (:grant-source auth-res)}]])))))
 
-      [st [{:effect :diagnose :type :diagnose :reason :unknown-peer-rpc-event :event-type etype}]])))
+        [st [{:effect :diagnose :type :diagnose :reason :unknown-peer-rpc-event :event-type etype}]]))))
 
 ;; =============================================================================
 ;; 7. Pure E2EE Session Wire Framing (`BPR1:`)
@@ -1197,28 +1212,34 @@
 (defn encode-peer-rpc-frame
   "Encodes a `:peer-rpc-req` or `:peer-rpc-res` map into a `BPR1:` UTF-8 string
    for transmission inside an authenticated E2EE `:sealed-message`.
+   BIP-059 S0: accepts either `:bitecho/type` or `:type` and guarantees `:bitecho/type`
+   is stamped on the wire for deployed-decoder N/N-1 compatibility.
    Returns `nil` if `msg` is not a valid peer-RPC map or exceeds `max-peer-rpc-wire-chars`."
   [msg]
-  (when (and (map? msg)
-             (contains? #{:peer-rpc-req :peer-rpc-res} (:bitecho/type msg)))
-    (let [s (str peer-rpc-wire-prefix (pr-str msg))]
-      (when (<= (count s) max-peer-rpc-wire-chars)
-        s))))
+  (when (map? msg)
+    (let [ftype (or (:bitecho/type msg) (:type msg))]
+      (when (contains? #{:peer-rpc-req :peer-rpc-res} ftype)
+        (let [norm-msg (assoc msg :bitecho/type ftype)
+              s (str peer-rpc-wire-prefix (pr-str norm-msg))]
+          (when (<= (count s) max-peer-rpc-wire-chars)
+            s))))))
 
 (defn decode-peer-rpc-frame
   "Decodes a `BPR1:` wire string from an unsealed E2EE session payload.
    Returns the parsed map iff it starts with `BPR1:` and parses safely via
-   `clojure.edn/read-string` (`{:readers {}}`) to a map with `:bitecho/type` in
-   `#{:peer-rpc-req :peer-rpc-res}`, else `nil` (so normal chat messages pass through)."
+   `clojure.edn/read-string` (`{:readers {}}`) to a map with `:bitecho/type` (or legacy
+   `:type`) in `#{:peer-rpc-req :peer-rpc-res}`, normalizing both keys, else `nil`."
   [text]
   (when (and (string? text)
              (str/starts-with? text peer-rpc-wire-prefix)
              (<= (count text) max-peer-rpc-wire-chars))
     (try
-      (let [parsed (edn/read-string {:readers {}} (subs text (count peer-rpc-wire-prefix)))]
-        (when (and (map? parsed)
-                   (contains? #{:peer-rpc-req :peer-rpc-res} (:bitecho/type parsed)))
-          parsed))
+      (let [parsed (edn/read-string {:readers {}} (subs text (count peer-rpc-wire-prefix)))
+            ftype (when (map? parsed) (or (:bitecho/type parsed) (:type parsed)))]
+        (when (contains? #{:peer-rpc-req :peer-rpc-res} ftype)
+          (if (:bitecho/type parsed)
+            parsed
+            (assoc parsed :bitecho/type ftype))))
       (catch #?(:clj Exception :cljs :default) _
         nil))))
 

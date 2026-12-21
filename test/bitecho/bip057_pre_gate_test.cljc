@@ -103,7 +103,7 @@
                 :trusted-dac-anchors #{issuer-hex}
                 :revoked-dacs #{}
                 :verified-sender holder-hex
-                :voucher-ledger-atom ledger-atom}
+                :voucher-ledger-read-fn #(deref ledger-atom)}
           vp (rpc/enforce-rpc-voucher-policy :http req opts)]
       (is (true? (:ok? vp)))
       (is (false? (:charged? vp)))
@@ -188,7 +188,15 @@
                      :trusted-dac-anchors #{issuer-hex}
                      :revoked-dacs #{}
                      :verified-sender holder-hex
-                     :voucher-ledger-atom ledger-atom}
+                     :voucher-ledger-read-fn #(deref ledger-atom)
+                     :voucher-charge-fn (fn [reduce-fn]
+                                          (let [box (volatile! nil)]
+                                            (swap! ledger-atom
+                                                   (fn [st]
+                                                     (let [[st' r] (reduce-fn st)]
+                                                       (vreset! box r)
+                                                       st')))
+                                            @box))}
           req1 {:op :blob-get-chunk
                 :req-id "r1"
                 :voucher (assoc dac :nonce "fixed-nonce" :seq 1)}]
@@ -269,7 +277,7 @@
                 :trusted-dac-anchors #{issuer-hex}
                 :revoked-dacs #{}
                 :verified-sender holder-hex
-                :voucher-ledger-atom ledger-atom}]
+                :voucher-ledger-read-fn #(deref ledger-atom)}]
       (doseq [big-seq huge-seqs]
         (let [bad-v (assoc dac :nonce "big-n" :seq big-seq)
               req {:op :datalog-query :req-id "r-big" :voucher bad-v}

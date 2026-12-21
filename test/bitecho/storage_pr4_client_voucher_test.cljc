@@ -212,7 +212,15 @@
           rpc-ctx {:paid-reads-enabled? true
                    :current-epoch 100
                    :trusted-dac-anchors #{(:pubkey-hex issuer)}
-                   :voucher-ledger-atom ledger-atom
+                   :voucher-ledger-read-fn #(deref ledger-atom)
+                   :voucher-charge-fn (fn [reduce-fn]
+                                        (let [box (volatile! nil)]
+                                          (swap! ledger-atom
+                                                 (fn [st]
+                                                   (let [[st' r] (reduce-fn st)]
+                                                     (vreset! box r)
+                                                     st')))
+                                          @box))
                    :verified-sender (:pubkey-hex client)
                    :handlers
                    {:blob-get-chunk
@@ -476,7 +484,15 @@
           rpc-ctx {:paid-reads-enabled? true
                    :current-epoch 100
                    :trusted-dac-anchors #{(:pubkey-hex issuer)}
-                   :voucher-ledger-atom ledger-atom
+                   :voucher-ledger-read-fn #(deref ledger-atom)
+                   :voucher-charge-fn (fn [reduce-fn]
+                                        (let [box (volatile! nil)]
+                                          (swap! ledger-atom
+                                                 (fn [st]
+                                                   (let [[st' r] (reduce-fn st)]
+                                                     (vreset! box r)
+                                                     st')))
+                                          @box))
                    :verified-sender (:pubkey-hex client)
                    :handlers
                    {:blob-get-chunk

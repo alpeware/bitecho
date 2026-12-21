@@ -131,7 +131,8 @@
                  :fuel-used 5
                  :now-ms 1010
                  :current-epoch 500
-                 :claim-deadline-epoch 1900})
+                 :claim-deadline-epoch 1900
+                 :provider-privkey (:private prov-kp)})
           wal-lines (mapv #(pr-str (:record %))
                           (filter #(= :wal-append-fsync (:effect %))
                                   (concat (:effects admit) (:effects comp))))
@@ -203,6 +204,7 @@
                           :datalog-service-advertise? false}
                  gw-ctx (http/maybe-init-native-datalog-service-gateway! opt-cfg ident)
                  gw-atom (:service-gateway-atom gw-ctx)
+                 gw-sign-fn (:service-gateway-sign-fn gw-ctx)
                  wal-fn (:service-gateway-wal-fn gw-ctx)
                  caller-kp (crypto/generate-keypair)
                  caller-pk (fressian/bytes->hex (:public caller-kp))
@@ -246,7 +248,8 @@
                                  :fuel-used 7
                                  :now-ms 2010
                                  :current-epoch 600
-                                 :claim-deadline-epoch 2400})
+                                 :claim-deadline-epoch 2400
+                                 :provider-sign-fn gw-sign-fn})
                  _ (reset! gw-atom (:gateway comp))
                  _ (wal-fn (:effects comp))
                  wal-file (io/file tmp-dir "rpc-receipts.wal.edn")

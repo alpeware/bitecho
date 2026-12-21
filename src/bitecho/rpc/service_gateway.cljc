@@ -232,13 +232,18 @@
   (dissoc receipt :provider-sig))
 
 (defn sign-settlement-receipt
-  "Signs a `bitecho.rpc.settlement-receipt/v1` body with provider's key."
-  [provider-privkey receipt-body]
+  "Signs a `bitecho.rpc.settlement-receipt/v1` body with a transient provider signer
+   (either a 1-arg `(fn [msg-bytes] -> sig-bytes-or-hex)` or raw Ed25519 private key bytes).
+   BIP-059 S0: never reads private key material from reducer state."
+  [provider-signer-or-privkey receipt-body]
   (let [body (assoc receipt-body :schema settlement-receipt-schema)
         msg (fressian/encode-canonical ["bitecho-rpc-settlement-receipt-v1" (settlement-receipt-signing-body body)])
-        sig-hex (if provider-privkey
-                  (fressian/bytes->hex (crypto/sign provider-privkey msg))
-                  nil)]
+        sig-val (cond
+                  (fn? provider-signer-or-privkey) (provider-signer-or-privkey msg)
+                  (some? provider-signer-or-privkey) (crypto/sign provider-signer-or-privkey msg)
+                  :else nil)
+        sig-hex (when (some? sig-val)
+                  (if (string? sig-val) sig-val (fressian/bytes->hex sig-val)))]
     (assoc body :provider-sig sig-hex)))
 
 (defn verify-settlement-receipt
@@ -319,12 +324,16 @@
             {:ok? true :receipt-id (:receipt-id receipt)}))))))
 
 (defn init-gateway-state
-  "Initializes single-authority pure Sans-IO gateway state (`Rule 4`, 0 atoms)."
-  [{:keys [provider-principal provider-privkey committed-ring-cap active-reserve-cap]}]
+  "Initializes single-authority pure Sans-IO gateway state (`Rule 4`, 0 atoms).
+   BIP-059 S0: NEVER stores `:provider-privkey` in reducer state — only stores the boolean
+   `:signing-configured?` flag; receipt signing receives a transient `:provider-sign-fn` or
+   `:provider-privkey` on `:complete-paid-rpc`."
+  [{:keys [provider-principal provider-privkey provider-sign-fn signing-configured?
+           committed-ring-cap active-reserve-cap]}]
   {:generation 1
    :paid-admission-halted? false
    :provider-principal (when provider-principal (rpc/canonical-principal-str provider-principal))
-   :provider-privkey provider-privkey
+   :signing-configured? (boolean (or signing-configured? (some? provider-privkey) (fn? provider-sign-fn)))
    :committed-ring-cap (long (or committed-ring-cap default-committed-ring-cap))
    :active-reserve-cap (long (or active-reserve-cap default-active-reserve-cap))
    :lease-seq 0
@@ -553,7 +562,9 @@
               q-exp-ep (when (map? q) (:quote-expires-epoch q))
               q-max-p (when (map? q) (:max-price-ech q))]
           (cond
-            (nil? (:provider-privkey state))
+            (not (or (true? (:signing-configured? state))
+                     (fn? (:provider-sign-fn event))
+                     (some? (:provider-privkey event))))
             (fail-ev state :rpc-missing-provider-key {:service-id sid})
 
             (not (map? payment))
@@ -765,39 +776,61 @@
                          :voucher-nonce (:voucher-nonce lease)
                          :epoch cur-ep
                          :caller-auth (:caller-auth lease)}
-              signed-rcpt (sign-settlement-receipt (:provider-privkey state) rcpt-body)
-              ch-id (:channel-id lease)
-              prior-spent (long (get-in state [:channel-hwm ch-id :spent] 0))
-              prior-seq (long (get-in state [:channel-hwm ch-id :seq] 0))
-              new-hwm {:seq (max prior-seq (long (:seq lease)))
-                       :spent (+ prior-spent actual)
-                       :expiry-epoch (:channel-expiry-epoch lease)}
-              claim-deadline (long (or (:claim-deadline-epoch event) (+ cur-ep 100)))
-              commit-entry {:receipt signed-rcpt
-                            :response (:result event)
-                            :payload-sha256 (:payload-sha256 lease)
-                            :pinned-unclaimed-escrow? (= :escrow mode)
-                            :claim-deadline-epoch claim-deadline}
-              wal-rec {:kind :commit
-                       :lease-id lease-id
-                       :idemp-key (:idemp-key lease)
-                       :channel-id ch-id
-                       :hwm new-hwm
-                       :entry commit-entry
-                       :now-ms now-ms}
-              st' (-> (release-lease state lease-id)
-                      (assoc-in [:channel-hwm ch-id] new-hwm)
-                      (record-committed-receipt (:idemp-key lease) commit-entry)
-                      (update :wal-record-count (fnil inc 0)))]
-          [st'
-           [{:effect :wal-append-fsync :record wal-rec}
-            {:effect :send-gateway-response
-             :sender (:sender lease)
-             :service-id (:service-id lease)
-             :op (:op lease)
-             :req-id (:req-id lease)
-             :result (:result event)
-             :settlement-receipt signed-rcpt}]])))
+              transient-signer (or (:provider-sign-fn event) (:provider-privkey event))]
+          (if (nil? transient-signer)
+            (let [wal-rec {:kind :release
+                           :lease-id lease-id
+                           :reason :rpc-missing-provider-key
+                           :now-ms now-ms}
+                  st' (-> (release-lease state lease-id)
+                          (update-in [:diagnostics :rpc-missing-provider-key] (fnil inc 0))
+                          (update :wal-record-count (fnil inc 0)))]
+              [st'
+               [{:effect :wal-append-fsync :record wal-rec}
+                {:effect :diagnose
+                 :type :diagnose
+                 :reason :rpc-missing-provider-key
+                 :lease-id lease-id
+                 :service-id (:service-id lease)}
+                {:effect :send-gateway-error
+                 :sender (:sender lease)
+                 :service-id (:service-id lease)
+                 :op (:op lease)
+                 :req-id (:req-id lease)
+                 :error :rpc-missing-provider-key}]])
+            (let [signed-rcpt (sign-settlement-receipt transient-signer rcpt-body)
+                  ch-id (:channel-id lease)
+                  prior-spent (long (get-in state [:channel-hwm ch-id :spent] 0))
+                  prior-seq (long (get-in state [:channel-hwm ch-id :seq] 0))
+                  new-hwm {:seq (max prior-seq (long (:seq lease)))
+                           :spent (+ prior-spent actual)
+                           :expiry-epoch (:channel-expiry-epoch lease)}
+                  claim-deadline (long (or (:claim-deadline-epoch event) (+ cur-ep 100)))
+                  commit-entry {:receipt signed-rcpt
+                                :response (:result event)
+                                :payload-sha256 (:payload-sha256 lease)
+                                :pinned-unclaimed-escrow? (= :escrow mode)
+                                :claim-deadline-epoch claim-deadline}
+                  wal-rec {:kind :commit
+                           :lease-id lease-id
+                           :idemp-key (:idemp-key lease)
+                           :channel-id ch-id
+                           :hwm new-hwm
+                           :entry commit-entry
+                           :now-ms now-ms}
+                  st' (-> (release-lease state lease-id)
+                          (assoc-in [:channel-hwm ch-id] new-hwm)
+                          (record-committed-receipt (:idemp-key lease) commit-entry)
+                          (update :wal-record-count (fnil inc 0)))]
+              [st'
+               [{:effect :wal-append-fsync :record wal-rec}
+                {:effect :send-gateway-response
+                 :sender (:sender lease)
+                 :service-id (:service-id lease)
+                 :op (:op lease)
+                 :req-id (:req-id lease)
+                 :result (:result event)
+                 :settlement-receipt signed-rcpt}]])))))
 
     :release-service-reserves
     (let [sid (norm-str (:service-id event))
@@ -1483,12 +1516,14 @@
      :advertise? (true? raw-adv)}))
 
 (defn init-native-datalog-gateway-state
-  "BIP-057 Phase 3 (`L1`–`L3`): Purely initializes a native `:datalog-query` `service-gateway`
-   state, replaying any persisted `wal-lines` via `replay-wal-lines`, preserving replay
-   `:boot-diagnostics` (Rule 5), and registering `make-native-datalog-service-spec` (`core.datalog`)."
-  [{:keys [provider-principal provider-privkey price-ech settlement-mode advertise? wal-lines now-ms]}]
+  "BIP-057 Phase 3 (`L1`–`L3`) + BIP-059 S0: Purely initializes a native `:datalog-query`
+   `service-gateway` state without storing `:provider-privkey` in reducer state, replaying any
+   persisted `wal-lines` via `replay-wal-lines`, preserving replay `:boot-diagnostics` (Rule 5),
+   and registering `make-native-datalog-service-spec` (`core.datalog`)."
+  [{:keys [provider-principal provider-privkey provider-sign-fn signing-configured?
+           price-ech settlement-mode advertise? wal-lines now-ms]}]
   (let [init-opts {:provider-principal provider-principal
-                   :provider-privkey provider-privkey}
+                   :signing-configured? (boolean (or signing-configured? (some? provider-privkey) (fn? provider-sign-fn)))}
         {:keys [state diagnostics]} (if (seq wal-lines)
                                       (replay-wal-lines init-opts wal-lines (long (or now-ms 0)))
                                       {:state (init-gateway-state init-opts) :diagnostics []})

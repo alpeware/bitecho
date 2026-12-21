@@ -4,7 +4,8 @@
      routed through `physics/storage` and `physics/stream` with strict `SC-3` diagnostic conservation.
    - `bitecho.transport.rpc`: `compute-storage-rpc-cost` and `reduce-storage-rpc-metering` cut over
      to `bitecho.physics.receipt` (`meter-padded-wire-bytes` + optional `split-rollup-charge`)."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.core.data :as data]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.kernel :as kernel]
             [bitecho.physics.receipt :as receipt]
@@ -30,7 +31,17 @@
 
 (deftest test-bip049-wave2b-kernel-storage-put-get-list
   (testing "kernel/step routes :storage/{put,get,list} through physics/storage with archival retention and equivocation rejection"
-    (let [b1 (fressian/utf8->bytes "snap-one")
+    (let [kp (crypto/generate-keypair)
+          pk (fressian/bytes->hex (:public kp))
+          sk (:private kp)
+          mk-ptr (fn [cid seq-n]
+                   (data/sign-pointer sk {:pointer/subnet "bitecho.org/obs"
+                                          :pointer/path "telemetry/ns1"
+                                          :pointer/target cid
+                                          :pointer/seq seq-n
+                                          :pointer/leader-term 1
+                                          :pointer/authority pk}))
+          b1 (fressian/utf8->bytes "snap-one")
           b2 (fressian/utf8->bytes "snap-two")
           c1 (crypto/sha256-hex b1)
           c2 (crypto/sha256-hex b2)
@@ -44,6 +55,7 @@
                                         :mode :full
                                         :leader-term 1
                                         :seq 1
+                                        :pointer (mk-ptr c1 1)
                                         :retention-policy :retention/archive})
           [s2 fx2] (kernel/step-one s1 {:op :storage/put
                                         :genesis-cid sample-genesis
@@ -54,6 +66,7 @@
                                         :mode :full
                                         :leader-term 1
                                         :seq 2
+                                        :pointer (mk-ptr c2 2)
                                         :retention-policy :retention/archive})
           [_ fx-get] (kernel/step-one s2 {:op :storage/get
                                           :genesis-cid sample-genesis
@@ -72,6 +85,7 @@
                                             :mode :full
                                             :leader-term 1
                                             :seq 2
+                                            :pointer (mk-ptr c1 2)
                                             :retention-policy :retention/archive})]
       (is (some #(= :fx/cas (:fx/type %)) fx1))
       (is (some #(= :fx/persist (:fx/type %)) fx2))

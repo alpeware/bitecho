@@ -1649,6 +1649,15 @@
      :trusted-dac-anchors trusted-anchors
      :revoked-dacs revoked-dacs
      :voucher-ledger-atom voucher-atom
+     :voucher-ledger-read-fn (fn [] @voucher-atom)
+     :voucher-charge-fn (fn [reduce-fn]
+                          (let [box (volatile! nil)]
+                            (swap! voucher-atom
+                                   (fn [st]
+                                     (let [[st' r] (reduce-fn st)]
+                                       (vreset! box r)
+                                       st')))
+                            @box))
      :handlers
      {:relay-send
       (fn [p]
@@ -2036,19 +2045,22 @@
                            (if-not (and gw-paid? (:lease-id gw-adm))
                              out-res
                              (let [comp-cell (volatile! nil)
+                                   gw-sign-fn (or (:service-gateway-sign-fn config)
+                                                  (:service-gateway-sign-fn subnet-runtime))
                                    comp-now-ms (long (or (:complete-now-ms auth-ctx) (:now-ms auth-ctx) (System/currentTimeMillis)))]
                                (swap! gw-atom
                                       (fn [g]
                                         (let [r (service-gw/complete-native-datalog-gateway-request
-                                                 g {:lease-id (:lease-id gw-adm)
-                                                    :generation (:generation gw-adm)
-                                                    :ok? (true? (:ok? out-res))
-                                                    :result (:data out-res)
-                                                    :error (:error out-res)
-                                                    :fuel-used (long (or (get-in out-res [:data :fuel-used]) 0))
-                                                    :now-ms comp-now-ms
-                                                    :current-epoch cur-ep-gw
-                                                    :claim-deadline-epoch (max cur-ep-gw (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch]) (+ cur-ep-gw 100)))))})]
+                                                 g (cond-> {:lease-id (:lease-id gw-adm)
+                                                            :generation (:generation gw-adm)
+                                                            :ok? (true? (:ok? out-res))
+                                                            :result (:data out-res)
+                                                            :error (:error out-res)
+                                                            :fuel-used (long (or (get-in out-res [:data :fuel-used]) 0))
+                                                            :now-ms comp-now-ms
+                                                            :current-epoch cur-ep-gw
+                                                            :claim-deadline-epoch (max cur-ep-gw (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch]) (+ cur-ep-gw 100)))))}
+                                                     (fn? gw-sign-fn) (assoc :provider-sign-fn gw-sign-fn)))]
                                           (vreset! comp-cell r)
                                           (:gateway r))))
                                (let [cr @comp-cell]
@@ -4443,16 +4455,18 @@
             wal-lines (load-service-gateway-wal-lines! raw-sd)
             gw-st (service-gw/init-native-datalog-gateway-state
                    {:provider-principal prov-pk
-                    :provider-privkey prov-sk
+                    :signing-configured? true
                     :price-ech (:price-ech pol)
                     :settlement-mode (:settlement-mode pol)
                     :advertise? (:advertise? pol)
                     :wal-lines wal-lines
                     :now-ms (System/currentTimeMillis)})
             gw-atom (atom gw-st)
+            gw-sign-fn (fn [msg-bytes] (crypto/sign prov-sk msg-bytes))
             wal-fn (fn [effects]
                      (append-service-gateway-wal-effects! raw-sd effects))]
         {:service-gateway-atom gw-atom
+         :service-gateway-sign-fn gw-sign-fn
          :service-gateway-wal-fn wal-fn
          :boot-diagnostics (:boot-diagnostics gw-st)
          :policy pol}))))

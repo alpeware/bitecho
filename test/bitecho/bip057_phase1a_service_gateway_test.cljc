@@ -171,7 +171,8 @@
                         :ok? true
                         :result {:sum 5}
                         :now-ms 10050
-                        :current-epoch 500})
+                        :current-epoch 500
+                        :provider-privkey (:private prov-kp)})
             send-fx (first (filter #(= :send-gateway-response (:effect %)) fx2))
             rcpt (:settlement-receipt send-fx)]
         (is (some? send-fx))
@@ -237,7 +238,8 @@
                                                          :lease-id (:lease-id disp)
                                                          :generation (:generation disp)
                                                          :ok? true :result {:ok idx}
-                                                         :now-ms (+ now-ms 50) :current-epoch 500})]
+                                                         :now-ms (+ now-ms 50) :current-epoch 500
+                                                         :provider-privkey (:private prov-kp)})]
                                            (recur st2 (rest remaining) (inc idx) (+ now-ms 100) (+ expected-spent 50)))
 
                                          :admit-fail
@@ -289,7 +291,8 @@
           [st2 fx2] (gw/transition-gateway
                      st1
                      {:type :complete-paid-rpc :lease-id (:lease-id disp1) :generation (:generation disp1)
-                      :ok? true :result {:v 1} :now-ms 1050 :current-epoch 500})
+                      :ok? true :result {:v 1} :now-ms 1050 :current-epoch 500
+                      :provider-privkey (:private prov-kp)})
           wal2 (first (filter #(= :wal-append-fsync (:effect %)) fx2))
           ;; Start a 2nd reserve that crashes mid-flight before commit
           ev2 (make-paid-admit-ev {:caller-kp caller-kp :svc svc :op :plugin.echo-calc/eval
@@ -337,7 +340,8 @@
           [_ fx2] (gw/transition-gateway
                    st1
                    {:type :complete-paid-rpc :lease-id (:lease-id disp) :generation (:generation disp)
-                    :ok? true :result {:ok true} :now-ms 1050 :current-epoch 500})
+                    :ok? true :result {:ok true} :now-ms 1050 :current-epoch 500
+                    :provider-privkey (:private prov-kp)})
           rcpt (:settlement-receipt (first (filter #(= :send-gateway-response (:effect %)) fx2)))]
       (is (= max-ech (:actual-charge-ech rcpt)))
       (is (= max-ech (+ (:burn-ech rcpt) (:provider-credit-ech rcpt))))
@@ -368,7 +372,8 @@
         (let [[st2 fx2] (gw/transition-gateway
                          st1
                          {:type :complete-paid-rpc :lease-id (:lease-id disp) :generation (:generation disp)
-                          :ok? true :result {:ok 1} :now-ms 1050 :current-epoch 500})
+                          :ok? true :result {:ok 1} :now-ms 1050 :current-epoch 500
+                          :provider-privkey (:private prov-kp)})
               wal2 (first (filter #(= :wal-append-fsync (:effect %)) fx2))
               idemp-key (get-in wal2 [:record :idemp-key])
               [st3 fx3] (gw/transition-gateway st2 {:type :mark-escrow-settled :idemp-key idemp-key})
@@ -417,7 +422,8 @@
             [_ fxb2] (gw/transition-gateway
                       stb1
                       {:type :complete-paid-rpc :lease-id (:lease-id dispb) :generation (:generation dispb)
-                       :ok? true :result {:ok 1} :now-ms 1050 :current-epoch 500})
+                       :ok? true :result {:ok 1} :now-ms 1050 :current-epoch 500
+                       :provider-privkey (:private prov-kp)})
             rcpt-b (:settlement-receipt (first (filter #(= :send-gateway-response (:effect %)) fxb2)))]
         (is (true? (:ok? (gw/verify-settlement-receipt rcpt-b {:provider-pubkey prov-hex}))))
         (is (= :provider-principal-mismatch (:error (gw/verify-settlement-receipt (assoc rcpt-b :provider-principal other-hex) {:provider-pubkey prov-hex}))))
@@ -436,7 +442,8 @@
             [ste2 _] (gw/transition-gateway
                       ste1
                       {:type :complete-paid-rpc :lease-id (:lease-id dispe) :generation (:generation dispe)
-                       :ok? true :result {:pinned true} :now-ms 1050 :current-epoch 500})
+                       :ok? true :result {:pinned true} :now-ms 1050 :current-epoch 500
+                       :provider-privkey (:private prov-kp)})
             ;; Push 20 burn commits past committed-ring-cap=8
             st-final (reduce (fn [acc i]
                                (let [ev-i (make-paid-admit-ev {:caller-kp caller-kp :svc svc-burn :op :plugin.burn-calc/eval
@@ -447,7 +454,8 @@
                                      [a2 _] (gw/transition-gateway
                                              a1
                                              {:type :complete-paid-rpc :lease-id (:lease-id d1) :generation (:generation d1)
-                                              :ok? true :result {:i i} :now-ms (+ 2005 (* i 10)) :current-epoch 500})]
+                                              :ok? true :result {:i i} :now-ms (+ 2005 (* i 10)) :current-epoch 500
+                                              :provider-privkey (:private prov-kp)})]
                                  a2))
                              ste2
                              (range 1 21))]
@@ -455,14 +463,14 @@
         (is (= 200 (get-in st-final [:channel-hwm "ch-fill" :spent])))
         (is (false? (gw/can-refund-escrow? st-final "ch-pin" 505))))
 
-      ;; L1: Duplicate in-flight :seq on :burn rejected; missing :provider-privkey rejected fail-closed
+      ;; L1: Duplicate in-flight :seq on :burn rejected; missing signing config rejected fail-closed
       (let [ev-b1 (make-paid-admit-ev {:caller-kp caller-kp :svc svc-burn :op :plugin.burn-calc/eval
                                        :req-id "dup-1" :payload {:a 1} :channel-id "ch-dup" :seq-n 7 :epoch 500 :now-ms 1000})
             ev-b2 (make-paid-admit-ev {:caller-kp caller-kp :svc svc-burn :op :plugin.burn-calc/eval
                                        :req-id "dup-2" :payload {:a 2} :channel-id "ch-dup" :seq-n 7 :epoch 500 :now-ms 1005})
             [st-dup1 _] (gw/transition-gateway st0 ev-b1)
             [_ fx-dup2] (gw/transition-gateway st-dup1 ev-b2)
-            st-nokey (assoc st0 :provider-privkey nil)
+            st-nokey (assoc st0 :signing-configured? false)
             [_ fx-nokey] (gw/transition-gateway st-nokey ev-b1)]
         (is (some #(and (= :diagnose (:effect %)) (= :rpc-voucher-replay (:reason %))) fx-dup2))
         (is (some #(and (= :diagnose (:effect %)) (= :rpc-missing-provider-key (:reason %))) fx-nokey))))))

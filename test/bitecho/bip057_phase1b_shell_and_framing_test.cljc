@@ -232,7 +232,8 @@
                          :result (:data eval-res)
                          :now-ms 2050
                          :current-epoch 500
-                         :claim-deadline-epoch 1900})
+                         :claim-deadline-epoch 1900
+                         :provider-privkey (:private prov-kp)})
           send-fx (first (filter #(= :send-gateway-response (:effect %)) gw-fx2))
           rcpt (:settlement-receipt send-fx)]
       (is (true? (:ok? eval-res)))

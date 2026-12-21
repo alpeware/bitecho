@@ -213,7 +213,7 @@
                                        (:sk alice))
             ;; Receiver clock is 999999999 (well past expires-at-ms 1001000) despite peer stamping 1000500!
             b-exp (deliver-envelopes (:state b-ttl) (:sk bob) (:net-envelopes r-exp) {:now-ms 999999999})
-            a-exp (deliver-envelopes (:state r-exp) (:sk alice) (:net-envelopes b-exp) {:now-ms 999999999})
+            a-exp (deliver-envelopes (:state r-exp) (:sk alice) (:net-envelopes b-exp) {:now-ms 1000510})
             exp-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a-exp))
             ;; Stale timestamp on a non-expiring grant
             b-no-ttl (core/handle-command (:state b-exp)
@@ -230,7 +230,7 @@
                                           "now_ms" 1000000}
                                          (:sk alice))
             b-stale (deliver-envelopes (:state b-no-ttl) (:sk bob) (:net-envelopes r-stale) {:now-ms 2000000})
-            a-stale (deliver-envelopes (:state r-stale) (:sk alice) (:net-envelopes b-stale) {:now-ms 2000000})
+            a-stale (deliver-envelopes (:state r-stale) (:sk alice) (:net-envelopes b-stale) {:now-ms 1000010})
             stale-evt (some #(when (= "peer-rpc-response" (get % "event")) %) (:stdout-events a-stale))]
         (is (false? (get exp-evt "ok")))
         (is (= "peer-rpc-grant-expired" (get exp-evt "error")))

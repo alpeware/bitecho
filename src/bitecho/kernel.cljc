@@ -6,6 +6,8 @@
    - `:dropped == (reduce + 0 (vals :causes))` holds after every `step-one` / `step` (`SC-3`)."
   (:require [bitecho.bridge.fx :as bridge-fx]
             [bitecho.bridge.htlc :as bridge-htlc]
+            [bitecho.core.data :as data]
+            [bitecho.crypto :as crypto]
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
             [bitecho.schema :as schema]
@@ -106,23 +108,65 @@
 (defmethod apply-verb :storage/put
   [state event]
   (if (and (:subnet-uri event) (:path event) (:bytes event))
-    (let [ps (or (get-in state [:durable :physics/storage])
-                 (phys-storage/init-storage-state
-                  (cond-> {}
-                    (:retention-policy event) (assoc :retention-policy (:retention-policy event)))))
-          res (phys-storage/apply-put
-               ps
-               (cond-> {:subnet (:subnet-uri event)
-                        :path (:path event)
-                        :cid (:cid event)
-                        :bytes (:bytes event)}
-                 (:mode event) (assoc :mode (:mode event))
-                 (:leader-term event) (assoc :leader-term (:leader-term event))
-                 (:seq event) (assoc :seq (:seq event))
-                 (:prev-cid event) (assoc :prev-cid (:prev-cid event))
-                 (:retention-policy event) (assoc :retention-policy (:retention-policy event))))]
-      [(assoc-in state [:durable :physics/storage] (:state res))
-       (normalize-physics-effects (:effects res))])
+    (let [sub (:subnet-uri event)
+          path (:path event)
+          bs (:bytes event)
+          ptr (:pointer event)
+          actual-cid (crypto/sha256-hex bs)
+          ;; BIP-059 S0 (Axiom M1): policy, epoch, and PQC enforcement MUST come strictly from
+          ;; durable kernel state, NEVER from the untrusted event map.
+          policy (get-in state [:durable :subnet-policies sub])
+          cur-ep (or (get-in state [:durable :current-epoch])
+                     (get-in state [:durable :consensus :finalized-epoch]))
+          req-pqc? (get-in state [:durable :require-pqc-identity?])
+          v-ctx (cond-> (if (map? policy)
+                          (assoc policy :subnet sub)
+                          {:subnet sub :replication-pin-only? true})
+                  (some? cur-ep) (assoc :current-epoch cur-ep)
+                  (some? req-pqc?) (assoc :require-pqc-identity? req-pqc?))
+          fail-put (fn [code extra]
+                     [state [(merge {:fx/type :fx/diagnose
+                                     :code code
+                                     :op :storage/put
+                                     :subnet-uri sub
+                                     :path path}
+                                    extra)]])]
+      (cond
+        (not (map? ptr))
+        (fail-put :storage-put-unsigned {})
+
+        (or (not= (:pointer/subnet ptr) sub)
+            (not= (:pointer/path ptr) path)
+            (not= (:pointer/target ptr) actual-cid)
+            (and (some? (:cid event)) (not= (:cid event) actual-cid))
+            (and (some? (:seq event)) (not= (long (:seq event)) (long (or (:pointer/seq ptr) -1))))
+            (and (some? (:leader-term event))
+                 (not= (long (:leader-term event)) (long (or (:pointer/leader-term ptr) 1)))))
+        (fail-put :storage-put-pointer-mismatch {:expected-cid actual-cid
+                                                 :pointer-target (:pointer/target ptr)})
+
+        :else
+        (let [vres (data/verify-pointer ptr v-ctx)]
+          (if-not (:ok? vres)
+            (fail-put (or (:error vres) :storage-put-invalid-signature)
+                      {:verify-error (:error vres)})
+            (let [ps (or (get-in state [:durable :physics/storage])
+                         (phys-storage/init-storage-state
+                          (cond-> {}
+                            (:retention-policy event) (assoc :retention-policy (:retention-policy event)))))
+                  res (phys-storage/apply-put
+                       ps
+                       (cond-> {:subnet sub
+                                :path path
+                                :cid actual-cid
+                                :bytes bs
+                                :seq (:pointer/seq ptr)
+                                :leader-term (long (or (:pointer/leader-term ptr) 1))}
+                         (:mode event) (assoc :mode (:mode event))
+                         (:prev-cid event) (assoc :prev-cid (:prev-cid event))
+                         (:retention-policy event) (assoc :retention-policy (:retention-policy event))))]
+              [(assoc-in state [:durable :physics/storage] (:state res))
+               (normalize-physics-effects (:effects res))])))))
     [state [{:fx/type :fx/cas
              :op :put-chunk
              :cid (:cid event)
