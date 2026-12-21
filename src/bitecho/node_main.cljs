@@ -14,6 +14,7 @@
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.protocol.stun :as stun-proto]
+            [bitecho.core.storage :as core-storage]
             [bitecho.core.transport-disco :as disco]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
@@ -311,7 +312,7 @@
   "Pinned Directory Authority public key for bitecho.org devnet."
   "302a300506032b657003210056b505baa32c3b99663d163d6ee00b5018a26e182405f5ec4d5062f12f633ce9")
 
-(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4 fetch-keybox-bundle-node! handle-ctl-plugin-node!)
+(declare dial-p2p-peer! send-routed-envelopes! resolve-proxy-url detect-lan-ipv4 fetch-keybox-bundle-node! handle-ctl-plugin-node! handle-ctl-service-node!)
 
 (defn normalize-fingerprint
   "Normalizes a SHA-256 DTLS fingerprint string to 32 uppercase colon-separated hex pairs."
@@ -6155,6 +6156,9 @@
                                          (= "plugin" cmd-name)
                                          (handle-ctl-plugin-node! cmd-map ctx done-fn)
 
+                                         (= "service" cmd-name)
+                                         (handle-ctl-service-node! cmd-map ctx done-fn)
+
                                          :else
                                          (handle-serve-line! cmd-map ctx done-fn))))))))
 
@@ -7363,6 +7367,26 @@
                                                               (service-gw/transition-gateway gw0 {:type :register-service :service spec}))
                                                             [gw0 []]))
 
+                                                        (and ok-ev? (= :enable-plugin (:type ev')))
+                                                        (let [en-entry (get-in nxt [:plugins svc])
+                                                              en-b (:active en-entry)]
+                                                          (if (map? en-b)
+                                                            (let [ov0 (if (map? (:pricing-override en-entry))
+                                                                        (:pricing-override en-entry)
+                                                                        {})
+                                                                  eff-price (long (if (some? (:price-ech ov0))
+                                                                                    (:price-ech ov0)
+                                                                                    (or (get-in en-b [:manifest :price-ech]) 0)))
+                                                                  eff-mode (or (:settlement-mode ov0) (if (pos? eff-price) :escrow :burn))
+                                                                  ov (cond-> (assoc ov0 :advertise? (boolean (:advertise? en-entry)))
+                                                                       (and (= :escrow eff-mode)
+                                                                            (:provider-principal gw0)
+                                                                            (nil? (:recipient-principal ov0)))
+                                                                       (assoc :recipient-principal (:provider-principal gw0)))
+                                                                  spec (plugin-rpc/resolve-plugin-service-spec en-b ov)]
+                                                              (service-gw/transition-gateway gw0 {:type :register-service :service spec}))
+                                                            [gw0 []]))
+
                                                         (and ok-ev? (= :rollback-plugin (:type ev')))
                                                         (let [[gw-rel fx-rel] (service-gw/transition-gateway
                                                                                gw0 {:type :release-service-reserves
@@ -7371,10 +7395,18 @@
                                                               lkg-entry (get-in nxt [:plugins svc])
                                                               lkg-b (:active lkg-entry)]
                                                           (if (map? lkg-b)
-                                                            (let [ov (merge (when (:provider-principal gw-rel)
-                                                                              {:recipient-principal (:provider-principal gw-rel)})
-                                                                            (when (map? (:pricing-override lkg-entry))
-                                                                              (:pricing-override lkg-entry)))
+                                                            (let [ov0 (if (map? (:pricing-override lkg-entry))
+                                                                        (:pricing-override lkg-entry)
+                                                                        {})
+                                                                  eff-price (long (if (some? (:price-ech ov0))
+                                                                                    (:price-ech ov0)
+                                                                                    (or (get-in lkg-b [:manifest :price-ech]) 0)))
+                                                                  eff-mode (or (:settlement-mode ov0) (if (pos? eff-price) :escrow :burn))
+                                                                  ov (cond-> (assoc ov0 :advertise? (boolean (:advertise? lkg-entry)))
+                                                                       (and (= :escrow eff-mode)
+                                                                            (:provider-principal gw-rel)
+                                                                            (nil? (:recipient-principal ov0)))
+                                                                       (assoc :recipient-principal (:provider-principal gw-rel)))
                                                                   spec (plugin-rpc/resolve-plugin-service-spec lkg-b ov)
                                                                   [gw-reg fx-reg] (service-gw/transition-gateway
                                                                                    gw-rel {:type :register-service :service spec})]
@@ -7392,23 +7424,65 @@
                                                           [gw-unreg (into fx-rel fx-unreg)])
 
                                                         (and ok-ev? (= :disable-plugin (:type ev')))
-                                                        (service-gw/transition-gateway
-                                                         gw0 {:type :release-service-reserves
-                                                              :service-id svc
-                                                              :reason :plugin-cancelled-by-lifecycle})
+                                                        (let [[gw-rel fx-rel] (service-gw/transition-gateway
+                                                                               gw0 {:type :release-service-reserves
+                                                                                    :service-id svc
+                                                                                    :reason :plugin-cancelled-by-lifecycle})
+                                                              [gw-unreg fx-unreg] (service-gw/transition-gateway
+                                                                                   gw-rel {:type :unregister-service
+                                                                                           :service-id svc})]
+                                                          [gw-unreg (into fx-rel fx-unreg)])
 
                                                         :else [gw0 []])
                                                       gw-diag? (boolean (some #(= :diagnose (:effect %)) gw-fx))]
                                                   (reset! fx-cell fx)
                                                   (reset! gw-fx-cell gw-fx)
-                                                  (if (and (= :install-plugin (:type ev')) gw-diag?)
-                                                ;; Nexus H1: fail closed atomically — do NOT install into :plugin-rpc if gateway registration failed!
+                                                  (if (and (#{:install-plugin :enable-plugin :rollback-plugin} (:type ev')) gw-diag?)
+                                                    ;; Nexus H1 / Lumen M1: fail closed atomically — do NOT mutate :plugin-rpc if gateway registration failed!
                                                     (assoc rt :service-gateway gw1)
-                                                    (-> rt
-                                                        (assoc-in [:plugin-rpc :registry] nxt)
-                                                        (assoc-in [:plugin-rpc :sources] srcs2)
-                                                        (assoc-in [:plugin-rpc :reply-routes] routes')
-                                                        (assoc :service-gateway gw1))))))
+                                                    (let [rt1 (-> rt
+                                                                  (assoc-in [:plugin-rpc :registry] nxt)
+                                                                  (assoc-in [:plugin-rpc :sources] srcs2)
+                                                                  (assoc-in [:plugin-rpc :reply-routes] routes')
+                                                                  (assoc :service-gateway gw1))
+                                                          ;; Lumen H2: pack & publish :capability/rpc-service descriptor on advertise/lifecycle change
+                                                          should-pack? (and ok-ev?
+                                                                            (#{:enable-plugin :disable-plugin :rollback-plugin :remove-plugin} (:type ev'))
+                                                                            (some? (:provider-privkey gw1))
+                                                                            (some? (:provider-principal gw1)))
+                                                          meta-map (when should-pack?
+                                                                     (service-gw/build-rpc-service-capability-metadata
+                                                                      (vals (:services gw1))))
+                                                          cap-sub (or (get cmd-map "subnet_id")
+                                                                      (get-in rt1 [:core :subnet-id])
+                                                                      "global")
+                                                          cap-pk (:provider-principal gw1)
+                                                          cap-path (if (and cap-sub (not= cap-sub "global"))
+                                                                     (str "subnet/" cap-sub "/capability/" cap-pk "/rpc-services")
+                                                                     (str "capability/" cap-pk "/rpc-services"))
+                                                          prev-cap (get-in rt1 [:core :capabilities [cap-sub cap-path]])
+                                                          pack-res (when (and should-pack?
+                                                                              (or (seq (:rpc-services meta-map)) (some? prev-cap)))
+                                                                     (core-storage/pack-capability-descriptor
+                                                                      {:privkey (:provider-privkey gw1)
+                                                                       :pubkey cap-pk
+                                                                       :subnet-id cap-sub
+                                                                       :capability-id "rpc-services"
+                                                                       :capability-type :capability/rpc-service
+                                                                       :metadata meta-map
+                                                                       :seq (inc (long (or (:pointer/seq prev-cap) 0)))}))]
+                                                      (cond
+                                                        (and pack-res (:ok? pack-res))
+                                                        (-> rt1
+                                                            (assoc-in [:core :capabilities [cap-sub (:path pack-res)]] (:pointer pack-res))
+                                                            (assoc-in [:core :capability-blobs (:cid pack-res)] (:blob pack-res))
+                                                            (assoc-in [:core :pointers [cap-sub (:path pack-res)]] (:pointer pack-res))
+                                                            (assoc-in [:core :blobs (:cid pack-res)] (:blob pack-res)))
+
+                                                        (and pack-res (not (:ok? pack-res)))
+                                                        (update-in rt1 [:service-gateway :diagnostics (or (:error pack-res) :capability-pack-failed)] (fnil inc 0))
+
+                                                        :else rt1))))))
                                   fx @fx-cell
                                   gw-fx @gw-fx-cell
                                   diag (or (first (filter #(= :diagnose (:effect %)) fx))
@@ -7514,11 +7588,97 @@
                   (done-fn {"ok" false "error" "missing-install-args"
                             "required" "either (--path --subnet-id --cid --authority) or (--local-only --file --in --cid --authority)"})))
 
-              "enable" (apply-ev! {:type :enable-plugin :service-id svc :now-ms now-ms} nil)
+              "enable" (apply-ev! (cond-> {:type :enable-plugin :service-id svc :now-ms now-ms}
+                                    (contains? cmd-map "advertise")
+                                    (assoc :advertise? (boolean (get cmd-map "advertise"))))
+                                  nil)
               "disable" (apply-ev! {:type :disable-plugin :service-id svc :now-ms now-ms} nil)
               "rollback" (apply-ev! {:type :rollback-plugin :service-id svc :now-ms now-ms} nil)
               "remove" (apply-ev! {:type :remove-plugin :service-id svc :now-ms now-ms} nil)
               (done-fn {"ok" false "error" "unknown-plugin-subcommand" "subcommand" sub}))))))))
+
+(defn- handle-ctl-service-node!
+  "BIP-057 Phase 2 (`Lumen H2`): Local & remote `ctl service <list|quote>` handler for dry-run
+   service discovery and canonical `:bitecho.rpc.quote/v1` quoting without mutating gateway balances.
+   - Hides private (`:advertise? false`) local services unless `--all` is explicitly passed.
+   - When `--peer` is provided and differs from local pubkey, resolves strictly from verified
+     remote `:capability/rpc-service` descriptors (NEVER silently quotes local `:service-gateway`)."
+  [cmd-map ctx done-fn]
+  (let [rt-atom (or (:runtime-atom ctx) (get-in ctx [:opts :runtime-atom]))
+        sub (str/lower-case (str (or (get cmd-map "subcommand") "list")))]
+    (if-not rt-atom
+      (done-fn {"ok" false "error" "service-gateway-unavailable"})
+      (let [rt @rt-atom
+            gw (:service-gateway rt)
+            core-st (:core rt)
+            self-pk (or (:provider-principal gw) (:pubkey core-st))
+            peer (get cmd-map "peer")
+            sub-filter (get cmd-map "subnet_id")
+            remote-peer? (and (string? peer)
+                              (not (str/blank? peer))
+                              (not= (str/lower-case (str/trim peer))
+                                    (str/lower-case (str/trim (str (or self-pk ""))))))
+            cur-ep (long (or (:finalized-epoch core-st) (:epoch core-st) 0))]
+        (case sub
+          "list"
+          (let [svcs (if remote-peer?
+                       (service-gw/resolve-remote-rpc-services core-st {:peer peer :subnet-id sub-filter})
+                       (service-gw/list-registered-services gw {:include-private? (boolean (get cmd-map "all"))}))]
+            (done-fn {"ok" true
+                      "count" (count svcs)
+                      "services" (mapv (fn [s]
+                                         (cond-> {"service_id" (:service-id s)
+                                                  "version" (:version s)
+                                                  "manifest_cid" (:manifest-cid s)
+                                                  "ops" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) (:ops s))
+                                                  "pricing_model" (name (or (:pricing-model s) :flat))
+                                                  "price_ech" (:price-ech s)
+                                                  "settlement_mode" (name (or (:settlement-mode s) :burn))
+                                                  "recipient_principal" (:recipient-principal s)
+                                                  "descriptor_hash" (:descriptor-hash s)
+                                                  "advertise" (boolean (:advertise? s))}
+                                           (:provider s) (assoc "provider" (:provider s))
+                                           (:subnet-id s) (assoc "subnet_id" (:subnet-id s))))
+                                       svcs)}))
+
+          "quote"
+          (let [sid (get cmd-map "service_id")
+                op (get cmd-map "op")
+                q-res (if remote-peer?
+                        (service-gw/dry-run-quote-remote-service
+                         core-st {:peer peer
+                                  :service-id sid
+                                  :op op
+                                  :subnet-id sub-filter
+                                  :current-epoch cur-ep
+                                  :ttl-epochs service-gw/max-quote-ttl-epochs})
+                        (service-gw/dry-run-quote-service
+                         gw {:service-id sid
+                             :op op
+                             :current-epoch cur-ep
+                             :ttl-epochs service-gw/max-quote-ttl-epochs}))]
+            (if (:ok? q-res)
+              (let [q (:quote q-res)]
+                (done-fn (cond-> {"ok" true
+                                  "quote_hash" (:quote-hash q-res)
+                                  "quote" {"schema" (subs (str (:schema q)) 1)
+                                           "service_id" (:service-id q)
+                                           "op" (if (keyword? (:op q)) (subs (str (:op q)) 1) (str (:op q)))
+                                           "manifest_cid" (:manifest-cid q)
+                                           "descriptor_hash" (:descriptor-hash q)
+                                           "pricing_model" (name (:pricing-model q))
+                                           "max_price_ech" (:max-price-ech q)
+                                           "settlement_mode" (name (:settlement-mode q))
+                                           "recipient_principal" (:recipient-principal q)
+                                           "quoted_epoch" (:quoted-epoch q)
+                                           "quote_expires_epoch" (:quote-expires-epoch q)}}
+                           (:peer q-res) (assoc "peer" (:peer q-res))
+                           (:subnet-id q-res) (assoc "subnet_id" (:subnet-id q-res)))))
+              (done-fn {"ok" false
+                        "error" (name (or (:error q-res) :rpc-quote-failed))
+                        "service_id" sid})))
+
+          (done-fn {"ok" false "error" "unknown-service-subcommand" "subcommand" sub}))))))
 
 (defn- handle-plugin-rpc-exec-request!
   "Opt-in Node shell executor for `:plugin.<service-id>/<op>` & `:plugin/describe`
@@ -7578,7 +7738,10 @@
               wire-payment (let [p (or (get req-evt "payment") (:payment req-evt))] (when (map? p) p))
               cur-ep (long (or (:finalized-epoch core-st) (:epoch core-st) 0))
               ;; Lumen L1 / Prism L2 / Axiom L2 / Lumen H2: derive channel cap, expiry, faucet status strictly from local verified map-keyed core-st
-              local-ch-id (when (map? wire-payment) (or (:dac-id wire-payment) (get wire-payment "dac_id")))
+              local-ch-id (when (map? wire-payment)
+                            (or (:dac-id wire-payment)
+                                (get wire-payment "dac_id")
+                                (get wire-payment "dac-id")))
               ch-meta (service-gw/resolve-local-channel-meta
                        core-st local-ch-id cur-ep
                        {:sender sender :settlement-mode (:settlement-mode gw-svc)})
@@ -7857,9 +8020,7 @@
                                                    :current-epoch cur-ep})]
                                    (reset! rcell rfx)
                                    (assoc rt :service-gateway gw1))))
-                        (doseq [rf @rcell]
-                          (when (= :wal-append-fsync (:effect rf))
-                            (append-gateway-wal-fsync! state-dir (:record rf))))))
+                        (flush-gateway-wal-effects! runtime-atom state-dir @rcell)))
                     (reply-for! sid-wire req-id op-str false nil (:reason diag-fx) nil))
 
                   :else

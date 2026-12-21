@@ -461,54 +461,120 @@
               :else
               {:ok? true :authority auth :path path})))))))
 
+(defn strip-payment-fields
+  "BIP-057 Phase 2 (`Lumen H1`, `Axiom M1`): Belt-and-suspenders removal of top-level and nested
+   `\"payment\"` / `:payment` fields on non-`:paid-mutation` calls, plus operator-only `\"all\"` / `:all`
+   on bridged `service` calls so artifact apps can NEVER enumerate private `:advertise? false` services."
+  [raw-args]
+  (if-not (map? raw-args)
+    raw-args
+    (let [top (dissoc raw-args "payment" :payment "all" :all)
+          sub-s (get top "args")
+          sub-k (get top :args)]
+      (cond-> top
+        (map? sub-s) (assoc "args" (dissoc sub-s "payment" :payment "all" :all))
+        (map? sub-k) (assoc :args (dissoc sub-k "payment" :payment "all" :all))))))
+
 (defn classify-app-rpc-scope
   "Classifies a bridged artifact-app JSON-RPC request into:
    - `:public-read`    (no user data: `ping`, `tools/list`, `bitecho_node` `status`/`peers`/`subnets`)
-   - `:sensitive-read` (user inbox/chat/artifacts/rpc-responses & read-only peer-RPC diagnostics — requires per-`(app_origin, cid)` confirm, Axiom M1)
+   - `:sensitive-read` (user inbox/chat/artifacts/rpc-responses, `ctl service list`/`quote`, & read-only peer-RPC diagnostics — requires per-`(app_origin, cid)` confirm, Axiom M1/M2)
    - `:mutation`       (mutating RPCs incl. `bitecho_ctl` `rpc` `:mealy/*` and `sci-eval`, `bitecho_send`, `bitecho_connect`)
-   - `:forbidden`      (key/export/passphrase/admin commands — always denied)."
-  [method tool-name raw-args]
-  (let [m (str (or method ""))
-        t (str (or tool-name ""))
-        args (if (map? raw-args) raw-args {})
-        op (str (or (get args "op") (get args :op) ""))
-        cmd (str (or (get args "cmd") (get args :cmd) ""))
-        nested-args (or (get args "args") (get args :args))
-        nested-op (when (map? nested-args)
-                    (str (or (get nested-args "op") (get nested-args :op) "")))]
-    (cond
-      (contains? #{"ping" "tools/list"} m)
-      :public-read
+   - `:paid-mutation`  (BIP-057 Phase 2: allowlisted paid RPC calls or ANY allowlisted `bitecho_ctl` `rpc` carrying top-level or nested `\"payment\"`/`:payment` — NEVER reuses 30-min `:mutation` session grant cache; `:plugin.*/*` remains `:forbidden` by default)
+   - `:forbidden`      (key/export/passphrase/admin/un-allowlisted plugin commands — always denied)."
+  ([method tool-name raw-args]
+   (classify-app-rpc-scope method tool-name raw-args nil))
+  ([method tool-name raw-args opts]
+   (let [m (str (or method ""))
+         t (str (or tool-name ""))
+         args (if (map? raw-args) raw-args {})
+         op (str (or (get args "op") (get args :op) ""))
+         cmd (str (or (get args "cmd") (get args :cmd) ""))
+         nested-args (or (get args "args") (get args :args))
+         nested-op (when (map? nested-args)
+                     (str (or (get nested-args "op") (get nested-args :op) "")))
+         eff-op (if (and (string? nested-op) (not (str/blank? nested-op))) nested-op op)
+         nested-sub (when (map? nested-args)
+                      (str (or (get nested-args "subcommand") (get nested-args :subcommand) "")))
+         eff-sub (if (and (string? nested-sub) (not (str/blank? nested-sub)))
+                   nested-sub
+                   (str (or (get args "subcommand") (get args :subcommand) "")))
+         ;; Lumen H1: mcp/tool-call->cmd-map merges top-level args WITH nested "args", so check BOTH!
+         has-payment? (boolean
+                       (or (some? (get args "payment"))
+                           (some? (get args :payment))
+                           (and (map? nested-args)
+                                (or (some? (get nested-args "payment"))
+                                    (some? (get nested-args :payment))))))
+         allowed-paid-plugins (set (or (:allowed-paid-plugin-ops opts) #{}))]
+     (cond
+       (contains? #{"ping" "tools/list"} m)
+       :public-read
 
-      (not= "tools/call" m)
-      :forbidden
+       (not= "tools/call" m)
+       :forbidden
 
-      (and (= t "bitecho_ctl") (contains? forbidden-app-cmds (str/lower-case cmd)))
-      :forbidden
+       (and (= t "bitecho_ctl") (contains? forbidden-app-cmds (str/lower-case cmd)))
+       :forbidden
 
-      (and (= t "bitecho_node") (contains? #{"status" "peers" "subnets"} op))
-      :public-read
+       (and (= t "bitecho_node") (contains? #{"status" "peers" "subnets"} op))
+       :public-read
 
-      (or (and (= t "bitecho_node") (= op "inbox_list"))
-          (and (= t "bitecho_chat") (contains? #{"list" "history"} op))
-          (and (= t "bitecho_storage") (contains? #{"artifact_get" "artifact_list"} op))
-          (contains? #{"bitecho_inbox" "bitecho_wait"} t)
-          (and (= t "bitecho_ctl") (contains? #{"inbox" "wait" "wait-event" "rpc-responses"} cmd))
-          (and (= t "bitecho_ctl")
-               (= cmd "rpc")
-               (contains? allowed-sci-readonly-rpc-ops nested-op)))
-      :sensitive-read
+       (and (= t "bitecho_ctl")
+            (= cmd "rpc")
+            (or (contains? allowed-paid-plugins eff-op)
+                (and has-payment?
+                     (or (contains? allowed-mealy-rpc-ops eff-op)
+                         (contains? allowed-sci-mutation-rpc-ops eff-op)
+                         (contains? allowed-sci-readonly-rpc-ops eff-op)))))
+       :paid-mutation
 
-      (or (and (= t "bitecho_ctl")
-               (= cmd "rpc")
-               (or (contains? allowed-mealy-rpc-ops nested-op)
-                   (contains? allowed-sci-mutation-rpc-ops nested-op)))
-          (contains? #{"bitecho_send" "bitecho_connect"} t)
-          (and (= t "bitecho_storage") (= op "artifact_put")))
-      :mutation
+       (or (and (= t "bitecho_node") (= op "inbox_list"))
+           (and (= t "bitecho_chat") (contains? #{"list" "history"} op))
+           (and (= t "bitecho_storage") (contains? #{"artifact_get" "artifact_list"} op))
+           (contains? #{"bitecho_inbox" "bitecho_wait"} t)
+           (and (= t "bitecho_ctl") (contains? #{"inbox" "wait" "wait-event" "rpc-responses"} cmd))
+           (and (= t "bitecho_ctl") (= cmd "service") (contains? #{"list" "quote"} (str/lower-case eff-sub)))
+           (and (= t "bitecho_ctl")
+                (= cmd "rpc")
+                (contains? allowed-sci-readonly-rpc-ops eff-op)))
+       :sensitive-read
 
-      :else
-      :forbidden)))
+       (or (and (= t "bitecho_ctl")
+                (= cmd "rpc")
+                (or (contains? allowed-mealy-rpc-ops eff-op)
+                    (contains? allowed-sci-mutation-rpc-ops eff-op)))
+           (contains? #{"bitecho_send" "bitecho_connect"} t)
+           (and (= t "bitecho_storage") (= op "artifact_put")))
+       :mutation
+
+       :else
+       :forbidden))))
+
+(defn format-paid-mutation-confirm-summary
+  "BIP-057 Phase 2: Extracts explicit payment confirmation fields (`:service-id`, `:op`,
+   `:max-price-ech`, `:recipient-principal`, `:settlement-mode`) for the `/app/browser/`
+   dedicated `:paid-mutation` confirmation modal."
+  [raw-args]
+  (let [args (if (map? raw-args) raw-args {})
+        nested (let [a (or (get args "args") (get args :args))]
+                 (if (map? a) a {}))
+        op-str (str (or (get nested "op") (get nested :op) (get args "op") (get args :op) ""))
+        pay (or (get nested "payment") (get nested :payment) (get args "payment") (get args :payment) {})
+        qb (or (get pay "quote_binding") (get pay :quote-binding) (get pay "quote-binding") {})
+        derived-svc (when (str/starts-with? op-str "plugin.")
+                      (let [rest-op (subs op-str 7)
+                            idx (str/index-of rest-op "/")]
+                        (if idx (subs rest-op 0 idx) rest-op)))
+        svc-id (or (get qb "service_id") (get qb :service-id) (get nested "service_id") (get nested :service-id) derived-svc)
+        max-p (or (get pay "max_price_ech") (get pay :max-price-ech) (get qb "max_price_ech") (get qb :max-price-ech))
+        rec (or (get qb "recipient_principal") (get qb :recipient-principal) (get pay "recipient_principal") (get pay :recipient-principal))
+        mode (or (get qb "settlement_mode") (get qb :settlement-mode) (get pay "settlement_mode") (get pay :settlement-mode))]
+    {:service-id svc-id
+     :op op-str
+     :max-price-ech max-p
+     :recipient-principal rec
+     :settlement-mode (if (keyword? mode) (name mode) mode)}))
 
 (defn verify-app-grant-identity
   "Pure Axiom M2 check: verifies that an attributed artifact app's `(app-origin, app-cid)`
@@ -656,20 +722,23 @@
     :counters {:approved 0 :denied 0 :revoked 0}}))
 
 (defn check-app-grant
-  "Purely checks whether `[app-origin cid scope]` has an unexpired grant at `now-ms`."
+  "Purely checks whether `[app-origin cid scope]` has an unexpired grant at `now-ms`.
+   BIP-057 Phase 2: `:paid-mutation` NEVER reuses any cached session grant (always requires per-call confirm)."
   [state app-origin cid scope now-ms]
-  (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))
-        k [app-origin norm-cid scope]
-        entry (get-in state [:grants k])]
-    (cond
-      (nil? entry)
-      {:granted? false :reason :no-grant}
+  (if (= :paid-mutation scope)
+    {:granted? false :reason :paid-mutation-per-call-required}
+    (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))
+          k [app-origin norm-cid scope]
+          entry (get-in state [:grants k])]
+      (cond
+        (nil? entry)
+        {:granted? false :reason :no-grant}
 
-      (and (integer? now-ms) (> now-ms (:expires-at-ms entry)))
-      {:granted? false :reason :grant-expired}
+        (and (integer? now-ms) (> now-ms (:expires-at-ms entry)))
+        {:granted? false :reason :grant-expired}
 
-      :else
-      {:granted? true :expires-at-ms (:expires-at-ms entry)})))
+        :else
+        {:granted? true :expires-at-ms (:expires-at-ms entry)}))))
 
 (defn transition-app-grants
   "Pure `(transition-app-grants state event) -> [new-state effects]` reducer for artifact-app grants (Rules 2, 4, 5)."
@@ -677,25 +746,29 @@
   (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))]
     (case type
       :grant
-      (let [k [app-origin norm-cid scope]
-            ttl (:ttl-ms state default-app-grant-ttl-ms)
-            max-g (:max-grants state default-max-app-grants)
-            ts (if (integer? now-ms) now-ms 0)
-            entry {:app-origin app-origin
-                   :cid norm-cid
-                   :scope scope
-                   :granted-at-ms ts
-                   :expires-at-ms (+ ts ttl)}
-            order0 (vec (remove #(= % k) (:order state [])))
-            order1 (conj order0 k)
-            evict-k (when (> (count order1) max-g) (first order1))
-            order2 (if evict-k (subvec order1 1) order1)
-            grants' (cond-> (assoc (:grants state {}) k entry)
-                      evict-k (dissoc evict-k))]
-        [(-> state
-             (assoc :grants grants' :order order2)
-             (update-in [:counters :approved] (fnil inc 0)))
-         [{:effect :diagnose :reason :app-grant-approved :app-origin app-origin :cid norm-cid :scope scope}]])
+      (if (= :paid-mutation scope)
+        ;; BIP-057 Phase 2: one-shot paid confirmation is NEVER cached in :grants!
+        [(update-in state [:counters :approved] (fnil inc 0))
+         [{:effect :diagnose :reason :paid-mutation-one-shot-approved :app-origin app-origin :cid norm-cid :scope :paid-mutation}]]
+        (let [k [app-origin norm-cid scope]
+              ttl (:ttl-ms state default-app-grant-ttl-ms)
+              max-g (:max-grants state default-max-app-grants)
+              ts (if (integer? now-ms) now-ms 0)
+              entry {:app-origin app-origin
+                     :cid norm-cid
+                     :scope scope
+                     :granted-at-ms ts
+                     :expires-at-ms (+ ts ttl)}
+              order0 (vec (remove #(= % k) (:order state [])))
+              order1 (conj order0 k)
+              evict-k (when (> (count order1) max-g) (first order1))
+              order2 (if evict-k (subvec order1 1) order1)
+              grants' (cond-> (assoc (:grants state {}) k entry)
+                        evict-k (dissoc evict-k))]
+          [(-> state
+               (assoc :grants grants' :order order2)
+               (update-in [:counters :approved] (fnil inc 0)))
+           [{:effect :diagnose :reason :app-grant-approved :app-origin app-origin :cid norm-cid :scope scope}]]))
 
       :deny
       [(update-in state [:counters :denied] (fnil inc 0))

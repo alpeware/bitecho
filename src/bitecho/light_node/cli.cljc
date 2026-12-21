@@ -297,7 +297,7 @@
    "--wait-open-ms" "--block" "--until-event" "--help" "--mcp" "--mcp-port" "--mcp-host"
    "--invariant-diff-edn" "--jurisdiction-map" "--human-anchor-sunset" "--bip-cid"
    "--path" "--cid" "--file" "--out" "--local-only" "--hex" "--seq" "--authority" "--prefix" "--endpoint" "--candidates"
-   "--media-type" "--enable-peer-devops-admin" "--enable-plugin-rpc" "--plugin-allow-describe" "--price-ech" "--settlement-mode" "--recipient-principal" "--enable-mealy-rpc" "--mealy-workspace-roots" "--mealy-allow-unsandboxed" "--mealy-dev-members" "--req-id"
+   "--media-type" "--enable-peer-devops-admin" "--enable-plugin-rpc" "--plugin-allow-describe" "--advertise" "--no-advertise" "--service" "--price-ech" "--settlement-mode" "--recipient-principal" "--enable-mealy-rpc" "--mealy-workspace-roots" "--mealy-allow-unsandboxed" "--mealy-dev-members" "--req-id"
    "--nickname" "--name" "--domain"
    "--pin-version" "--auto-update-pointer" "--auto-update-interval-ms" "--auto-update-force-http" "--trusted-deploy-authorities"
    "--deploy-crl-url" "--revoked-deploy-authorities" "--min-config-seq-floor" "--enforce-deploy-quorum"
@@ -2561,7 +2561,9 @@
             caps (extract-flag-value clean-tokens "--mode" nil)
             price-ech (extract-flag-value clean-tokens "--price-ech" nil)
             settle-mode (extract-flag-value clean-tokens "--settlement-mode" nil)
-            rec-principal (extract-flag-value clean-tokens "--recipient-principal" nil)]
+            rec-principal (extract-flag-value clean-tokens "--recipient-principal" nil)
+            advertise? (boolean (some #{"--advertise"} clean-tokens))
+            no-advertise? (boolean (some #{"--no-advertise"} clean-tokens))]
         (cond-> {"cmd" "plugin"
                  "canonical_cmd" "ctl"
                  "tokens" (into ["plugin"] (map str clean-tokens))}
@@ -2577,7 +2579,30 @@
           caps (assoc "grant_caps" caps)
           price-ech (assoc "price_ech" price-ech)
           settle-mode (assoc "settlement_mode" settle-mode)
-          rec-principal (assoc "recipient_principal" rec-principal)))
+          rec-principal (assoc "recipient_principal" rec-principal)
+          advertise? (assoc "advertise" true)
+          (and no-advertise? (not advertise?)) (assoc "advertise" false)))
+
+      "service"
+      (let [sub (when (and (seq clean-tokens)
+                           (not (str/starts-with? (str (first clean-tokens)) "--")))
+                  (str (first clean-tokens)))
+            peer (extract-flag-value clean-tokens "--peer" nil)
+            svc (or (extract-flag-value clean-tokens "--service" nil)
+                    (extract-flag-value clean-tokens "--name" nil))
+            op (extract-flag-value clean-tokens "--op" nil)
+            sub-id (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                       (extract-flag-value clean-tokens "--subnet" nil))
+            all? (boolean (some #{"--all"} clean-tokens))]
+        (cond-> {"cmd" "service"
+                 "canonical_cmd" "ctl"
+                 "tokens" (into ["service"] (map str clean-tokens))}
+          sub (assoc "subcommand" sub)
+          peer (assoc "peer" peer)
+          svc (assoc "service_id" svc)
+          op (assoc "op" op)
+          sub-id (assoc "subnet_id" sub-id)
+          all? (assoc "all" true)))
 
       (if-let [spec (or (get command-specs verb)
                         (get domain-command-specs verb))]

@@ -7800,12 +7800,13 @@
                :pointer-target-cid (:target-cid eff)
                :pointer-sig-ok? (true? (:sig-ok? eff))})))
          prompt-app-grant-modal!
-         (fn [{:keys [app-origin cid authority scope tool cmd op peer]}]
+         (fn [{:keys [app-origin cid authority scope tool cmd op peer paid-summary]}]
            (if-not (and (exists? js/document) (.-body js/document))
              (js/Promise.resolve false)
              (js/Promise.
               (fn [resolve _]
-                (let [overlay (.createElement js/document "div")
+                (let [paid? (= :paid-mutation scope)
+                      overlay (.createElement js/document "div")
                       card (.createElement js/document "div")
                       title (.createElement js/document "h3")
                       body (.createElement js/document "div")
@@ -7819,10 +7820,15 @@
                   (set! (.-cssText (.-style overlay))
                         "position:fixed;inset:0;z-index:999999;background:rgba(2,6,23,0.78);display:flex;align-items:center;justify-content:center;font-family:ui-sans-serif,system-ui,sans-serif;")
                   (set! (.-cssText (.-style card))
-                        "background:#0f172a;color:#e2e8f0;border:1px solid #38bdf8;border-radius:10px;padding:18px;max-width:520px;width:92%;box-shadow:0 16px 40px rgba(0,0,0,0.6);")
-                  (set! (.-cssText (.-style title)) "margin:0 0 10px;font-size:15px;color:#38bdf8;")
+                        (str "background:#0f172a;color:#e2e8f0;border:1px solid "
+                             (if paid? "#f59e0b" "#38bdf8")
+                             ";border-radius:10px;padding:18px;max-width:520px;width:92%;box-shadow:0 16px 40px rgba(0,0,0,0.6);"))
+                  (set! (.-cssText (.-style title))
+                        (str "margin:0 0 10px;font-size:15px;color:" (if paid? "#f59e0b" "#38bdf8") ";"))
                   (set! (.-textContent title)
-                        (str "BitEcho Artifact App Permission Request (" (str/upper-case (name scope)) ")"))
+                        (if paid?
+                          "BitEcho Paid RPC Confirmation (ONE-SHOT)"
+                          (str "BitEcho Artifact App Permission Request (" (str/upper-case (name scope)) ")")))
                   (set! (.-cssText (.-style body))
                         "font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all;background:#0b1220;padding:10px;border-radius:6px;border:1px solid #334155;margin-bottom:14px;")
                   (set! (.-textContent body)
@@ -7832,14 +7838,28 @@
                              "Scope: " (name scope) "\n"
                              "Tool: " tool (when (not (str/blank? (str cmd))) (str " / " cmd))
                              (when (not (str/blank? (str op))) (str " (" op ")"))
-                             (when (not (str/blank? (str peer))) (str "\nTarget Peer: " peer))))
+                             (when (not (str/blank? (str peer))) (str "\nTarget Peer: " peer))
+                             (when (and paid? (map? paid-summary))
+                               (str "\nService ID: " (or (:service-id paid-summary) "unknown")
+                                    "\nOp: " (or (:op paid-summary) op)
+                                    "\nMax Price (ECH): " (or (:max-price-ech paid-summary) "unspecified")
+                                    "\nSettlement Mode: " (or (:settlement-mode paid-summary) "unspecified")
+                                    "\nRecipient Principal: "
+                                    (or (:recipient-principal paid-summary)
+                                        (if (= "burn" (str (:settlement-mode paid-summary)))
+                                          "burn"
+                                          "UNSPECIFIED (INVALID)"))))))
                   (set! (.-cssText (.-style btn-row)) "display:flex;gap:10px;justify-content:flex-end;")
                   (set! (.-textContent deny-btn) "Deny")
                   (set! (.-cssText (.-style deny-btn))
                         "padding:8px 14px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font-weight:600;")
-                  (set! (.-textContent allow-btn) "Allow for Session (30m)")
+                  (set! (.-textContent allow-btn)
+                        (if paid? "Approve Paid Call (Once)" "Allow for Session (30m)"))
                   (set! (.-cssText (.-style allow-btn))
-                        "padding:8px 14px;border-radius:6px;border:1px solid #0284c7;background:#0284c7;color:#fff;cursor:pointer;font-weight:600;")
+                        (str "padding:8px 14px;border-radius:6px;border:1px solid "
+                             (if paid? "#d97706" "#0284c7")
+                             ";background:" (if paid? "#d97706" "#0284c7")
+                             ";color:#fff;cursor:pointer;font-weight:600;"))
                   (.addEventListener deny-btn "click" (fn [_] (finish! false)))
                   (.addEventListener allow-btn "click" (fn [_] (finish! true)))
                   (.appendChild btn-row deny-btn)
@@ -7913,7 +7933,13 @@
                        (let [params (:value stripped-res)
                              tool-name (str (or (get params "name") ""))
                              raw-args (or (get params "arguments") {})
-                             scope (artifact-browser/classify-app-rpc-scope method tool-name raw-args)
+                             allowed-paid-ops (or (:allowed-paid-plugin-ops @browser-runtime-atom) #{})
+                             scope (artifact-browser/classify-app-rpc-scope
+                                    method tool-name raw-args
+                                    {:allowed-paid-plugin-ops allowed-paid-ops})
+                             safe-params (if (and (not= :paid-mutation scope) (map? (get params "arguments")))
+                                           (assoc params "arguments" (artifact-browser/strip-payment-fields raw-args))
+                                           params)
                              cmd (str (or (get raw-args "cmd") ""))
                              nested-args (or (get raw-args "args") {})
                              op (str (or (get raw-args "op") (get nested-args "op") ""))
@@ -7925,7 +7951,7 @@
                                              (and (= tool-name "bitecho_ctl")
                                                   (contains? #{"inbox" "wait" "wait-event"} cmd)))
                              base-req (if (some? (get raw-req "params"))
-                                        (assoc raw-req "params" params)
+                                        (assoc raw-req "params" safe-params)
                                         raw-req)
                              eff-req (cond-> base-req
                                        force-peek?
@@ -7967,12 +7993,14 @@
                              :public-read
                              (run-rpc!)
 
-                             (:sensitive-read :mutation)
+                             (:sensitive-read :mutation :paid-mutation)
                              (-> (enqueue-app-grant-check! {:app-origin (:app-origin id-chk)
                                                             :cid (:cid id-chk)
                                                             :authority (:authority id-chk)
                                                             :scope scope
                                                             :tool tool-name
+                                                            :paid-summary (when (= :paid-mutation scope)
+                                                                            (artifact-browser/format-paid-mutation-confirm-summary raw-args))
                                                             :cmd cmd
                                                             :op op
                                                             :peer peer})

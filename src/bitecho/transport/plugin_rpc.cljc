@@ -816,11 +816,12 @@
   90000)
 
 (defn resolve-plugin-service-spec
-  "BIP-057 Phase 1b: Projects a validated `BIP-056` plugin bundle + local operator pricing overrides
+  "BIP-057 Phase 1b/2: Projects a validated `BIP-056` plugin bundle + local operator pricing overrides
    into a canonical `service-gateway` service registration map.
    - Operator `:price-ech` strictly overrides manifest `:price-ech` (including `0 ECH` allowlists).
-   - Clamps `:reserve-ttl-ms` to `[1000 .. 90000]` for `BIP-056` plugins (`Axiom L1`)."
-  [validated-bundle {:keys [price-ech settlement-mode recipient-principal reserve-ttl-ms split-policy]}]
+   - Clamps `:reserve-ttl-ms` to `[1000 .. 90000]` for `BIP-056` plugins (`Axiom L1`).
+   - Preserves opt-in `:advertise?` (default `false`, private)."
+  [validated-bundle {:keys [price-ech settlement-mode recipient-principal reserve-ttl-ms split-policy advertise?]}]
   (let [m (:manifest validated-bundle)
         eff-price (long (if (some? price-ech) price-ech (or (:price-ech m) 0)))
         eff-mode (or settlement-mode (if (pos? eff-price) :escrow :burn))
@@ -835,7 +836,8 @@
                       :recipient-principal recipient-principal
                       :pricing-model :flat
                       :price-ech eff-price
-                      :reserve-ttl-ms clamped-ttl}
+                      :reserve-ttl-ms clamped-ttl
+                      :advertise? (boolean advertise?)}
                split-policy (assoc :split-policy split-policy))]
     (assoc base :descriptor-hash (gw/compute-local-service-spec-hash base))))
 
@@ -1012,6 +1014,7 @@
                              :authority (get-in p [:active :authority])
                              :version (get-in p [:active :manifest :version])
                              :enabled? (boolean (:enabled? p))
+                             :advertise? (boolean (:advertise? p))
                              :operator-policy {:granted-capabilities (get-in p [:active :effective-capabilities])
                                                :bounds (get-in p [:active :effective-bounds])
                                                :caller-policy (get-in p [:active :effective-caller-policy])}}
@@ -1235,14 +1238,17 @@
                       entry (if existing
                               (-> existing
                                   (assoc :lkg (:active existing)
+                                         :lkg-pricing-override (:pricing-override existing)
                                          :active bundle
+                                         :pricing-override pricing-ov
                                          :in-flight nil
-                                         :queue [])
-                                  (cond-> pricing-ov (assoc :pricing-override pricing-ov)))
+                                         :queue []))
                               (cond-> {:service-id svc
                                        :enabled? false
+                                       :advertise? false
                                        :active bundle
                                        :lkg nil
+                                       :lkg-pricing-override nil
                                        :kv-state nil
                                        :service-seq 0
                                        :in-flight nil
@@ -1267,11 +1273,13 @@
           (if-not p
             (fail :plugin-not-found {:service-id svc})
             (let [[st-c cancel-fx] (cancel-pending-for-service st svc p)
-                  st' (-> st-c
-                          (assoc-in [:plugins svc :enabled?] true)
-                          (assoc-in [:plugins svc :in-flight] nil)
-                          (assoc-in [:plugins svc :queue] [])
-                          (update :generation inc))]
+                  st' (cond-> (-> st-c
+                                  (assoc-in [:plugins svc :enabled?] true)
+                                  (assoc-in [:plugins svc :in-flight] nil)
+                                  (assoc-in [:plugins svc :queue] [])
+                                  (update :generation inc))
+                        (contains? event :advertise?)
+                        (assoc-in [:plugins svc :advertise?] (boolean (:advertise? event))))]
               [st' (into [{:effect :persist-plugin-pins :pins (build-durable-pins (:plugins st'))}]
                          cancel-fx)])))
 
@@ -1299,7 +1307,9 @@
             (let [[st-c cancel-fx] (cancel-pending-for-service st svc p)
                   st' (-> st-c
                           (assoc-in [:plugins svc :active] (:lkg p))
+                          (assoc-in [:plugins svc :pricing-override] (:lkg-pricing-override p))
                           (assoc-in [:plugins svc :lkg] nil)
+                          (assoc-in [:plugins svc :lkg-pricing-override] nil)
                           (assoc-in [:plugins svc :in-flight] nil)
                           (assoc-in [:plugins svc :queue] [])
                           (update :generation inc))]
@@ -1589,7 +1599,10 @@
            (let [sstr (try (fressian/bytes->utf8 sbytes) (catch #?(:clj Throwable :cljs :default) _ nil))
                  [reg2 fx2] (if (true? (:enabled? pin))
                               (transition-plugin-registry
-                               reg1 {:type :enable-plugin :service-id svc :now-ms (long (or now-ms 0))})
+                               reg1 {:type :enable-plugin
+                                     :service-id svc
+                                     :advertise? (boolean (:advertise? pin))
+                                     :now-ms (long (or now-ms 0))})
                               [reg1 []])
                  diags2 (filterv #(= :diagnose (:effect %)) fx2)]
              {:registry reg2
@@ -1599,9 +1612,10 @@
      (or pins {}))))
 
 (defn register-reloaded-plugins-in-gateway
-  "BIP-057 Phase 1b (`Nexus H1`): Purely registers all reloaded plugins from `registry`
-   into `gw-state` at boot, preserving each plugin's persisted `:pricing-override` so
-   paid plugins NEVER fall back to free execution across restart.
+  "BIP-057 Phase 1b/2 (`Nexus H1`, `Lumen L1`): Purely registers all reloaded plugins from `registry`
+   into `gw-state` at boot, preserving each plugin's persisted `:pricing-override` and `:advertise?`
+   so paid plugins NEVER fall back to free execution across restart, and `:burn` plugins keep
+   `nil` `:recipient-principal` (preserving exact `:descriptor-hash`).
    Returns `{:gateway gw' :diagnostics [...]}`."
   [gw-state registry]
   (let [gw0 (or gw-state (gw/init-gateway-state {}))
@@ -1611,8 +1625,14 @@
        (let [active-b (:active entry)]
          (if-not (map? active-b)
            {:gateway gateway :diagnostics diagnostics}
-           (let [ov (merge (when prov {:recipient-principal prov})
-                           (when (map? (:pricing-override entry)) (:pricing-override entry)))
+           (let [ov0 (if (map? (:pricing-override entry)) (:pricing-override entry) {})
+                 eff-price (long (if (some? (:price-ech ov0))
+                                   (:price-ech ov0)
+                                   (or (get-in active-b [:manifest :price-ech]) 0)))
+                 eff-mode (or (:settlement-mode ov0) (if (pos? eff-price) :escrow :burn))
+                 ov (cond-> (assoc ov0 :advertise? (boolean (:advertise? entry)))
+                      (and (= :escrow eff-mode) prov (nil? (:recipient-principal ov0)))
+                      (assoc :recipient-principal prov))
                  spec (resolve-plugin-service-spec active-b ov)
                  [gw' fx] (gw/transition-gateway gateway {:type :register-service :service spec})
                  diags (filterv #(= :diagnose (:effect %)) fx)]

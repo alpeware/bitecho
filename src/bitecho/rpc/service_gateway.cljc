@@ -17,6 +17,7 @@
        `:escrow`), boot-time active reserve sweep, torn-tail truncation vs interior-corruption halt,
        and escrow refund guard (`can-refund-escrow?`)."
   (:require
+   [bitecho.core.storage :as core-storage]
    [bitecho.crypto :as crypto]
    [bitecho.fressian :as fressian]
    [bitecho.physics.receipt :as receipt]
@@ -986,19 +987,31 @@
         (map? qb) (assoc :quote-binding qb)
         (map? ca) (assoc :caller-auth ca)))))
 
+(def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
+
+(defn- canonical-principal-key
+  "Normalizes 88-hex Ed25519 SPKI and 64-hex raw Ed25519 pubkeys to a single canonical lowercase form (`Lumen L3`)."
+  [v]
+  (when-let [s (norm-str v)]
+    (let [lc (str/lower-case s)]
+      (if (and (= 88 (count lc)) (str/starts-with? lc ed25519-spki-prefix-hex))
+        (subs lc 24)
+        lc))))
+
 (defn resolve-local-channel-meta
-  "BIP-057 Phase 1b (`Axiom L2`, `Lumen H2`): Derives `:channel-cap`, `:channel-expiry-epoch`,
-   and `:faucet-dac?` strictly from local verified `core-st` maps (`:escrow-channels`,
-   `[:rollup-ledger :escrows]`, `:spend-dacs`, `:faucet-spend-dacs`).
-   - Enforces holder == sender (when `:sender` supplied) and rejects revoked DACs fail-closed (`cap 0`).
+  "BIP-057 Phase 1b/2 (`Axiom L2`, `Lumen H2/L3`, `Prism L2`): Derives `:channel-cap`,
+   `:channel-expiry-epoch`, and `:faucet-dac?` strictly from local verified `core-st` maps
+   (`:escrow-channels`, `[:rollup-ledger :escrows]`, `:spend-dacs`, `:faucet-spend-dacs`).
+   - Enforces canonical holder == sender (supporting 64/88-hex Ed25519 equivalence) and rejects
+     revoked DACs and `:refunded?` escrows fail-closed (`cap 0`).
    - Subtracts pre-existing `:spent` on the local record.
    - For `:escrow` mode, requires a real local escrow entry (NEVER falls back to an un-escrowed Spend-DAC)."
   ([core-st channel-id current-epoch]
    (resolve-local-channel-meta core-st channel-id current-epoch nil))
-  ([core-st channel-id current-epoch {:keys [sender settlement-mode]}]
+  ([core-st channel-id current-epoch {:keys [sender settlement-mode require-explicit-holder?]}]
    (let [ch-id (when (and (string? channel-id) (not (str/blank? channel-id))) channel-id)
          cur-ep (long (or current-epoch 0))
-         sender-norm (norm-str sender)
+         sender-norm (canonical-principal-key sender)
          faucet-map (:faucet-spend-dacs core-st)
          spend-map (:spend-dacs core-st)
          escrow-map (or (:escrow-channels core-st)
@@ -1017,9 +1030,14 @@
          dac-revoked? (or (true? (:revoked? dac-entry))
                           (and ch-id (contains? revoked-set ch-id)))
          holder-ok? (fn [entry]
-                      (let [h (norm-str (or (:holder entry) (:holder-pubkey entry) (:owner entry) (:payer entry)))]
-                        (or (nil? sender-norm) (nil? h) (= h sender-norm))))
-         escrow-valid? (and (map? escrow-entry) (holder-ok? escrow-entry))
+                      (let [h (canonical-principal-key (or (:holder entry) (:holder-pubkey entry) (:owner entry) (:payer entry)))]
+                        (cond
+                          (nil? sender-norm) true
+                          (nil? h) (not (true? require-explicit-holder?))
+                          :else (= h sender-norm))))
+         escrow-valid? (and (map? escrow-entry)
+                            (not (true? (:refunded? escrow-entry)))
+                            (holder-ok? escrow-entry))
          dac-valid? (and (map? dac-entry) (not dac-revoked?) (holder-ok? dac-entry))
          use-escrow? (or (= :escrow settlement-mode) (and (nil? settlement-mode) escrow-valid?))
          raw-cap (cond
@@ -1055,3 +1073,184 @@
       :channel-cap eff-cap
       :channel-expiry-epoch exp
       :faucet-dac? (boolean (and faucet-entry (not use-escrow?)))})))
+
+;; =============================================================================
+;; 7. Phase 2: Compact `:capability/rpc-service` Metadata & Dry-Run Quote
+;; =============================================================================
+
+(defn build-rpc-service-capability-metadata
+  "BIP-057 Phase 2 (`Lumen #4`): Projects opt-in advertised (`:advertise? true`) service specs
+   into a compact, non-cyclic `:capability/rpc-service` metadata map. Excludes private services
+   and omits `:descriptor-hash` (the blob's own `:blob/cid` IS the descriptor hash)."
+  [services]
+  (let [entries (->> (or services [])
+                     (filter #(and (map? %) (true? (:advertise? %))))
+                     (sort-by #(str (:service-id %)))
+                     (mapv (fn [s]
+                             (cond-> {:service-id (:service-id s)
+                                      :version (long (or (:version s) 1))
+                                      :ops (vec (or (:ops s) []))
+                                      :pricing-model (or (:pricing-model s) :flat)
+                                      :price-ech (long (or (:price-ech s) 0))
+                                      :settlement-mode (or (:settlement-mode s) :burn)
+                                      :reserve-ttl-ms (long (or (:reserve-ttl-ms s) default-reserve-ttl-ms))}
+                               (:manifest-cid s) (assoc :manifest-cid (:manifest-cid s))
+                               (:recipient-principal s) (assoc :recipient-principal (:recipient-principal s))))))]
+    {:schema :bitecho.rpc.services/v1
+     :rpc-services entries}))
+
+(def max-quote-ttl-epochs
+  "BIP-057 Phase 2 (`Axiom L2`, `Lumen L1`): Canonical upper bound for dry-run quote TTL (epochs)."
+  120)
+
+(defn list-registered-services
+  "BIP-057 Phase 2 (`Lumen H2`): Purely lists registered gateway services for `ctl service list`.
+   Defaults to advertised (`:advertise? true`) services only unless `{:include-private? true}`
+   is explicitly passed by a local operator."
+  ([state]
+   (list-registered-services state nil))
+  ([state {:keys [include-private?]}]
+   (->> (vals (or (:services state) {}))
+        (filter #(or (true? include-private?) (true? (:advertise? %))))
+        (sort-by #(str (:service-id %)))
+        (mapv (fn [s]
+                {:service-id (:service-id s)
+                 :version (long (or (:version s) 1))
+                 :manifest-cid (:manifest-cid s)
+                 :ops (vec (or (:ops s) []))
+                 :pricing-model (or (:pricing-model s) :flat)
+                 :price-ech (long (or (:price-ech s) 0))
+                 :settlement-mode (or (:settlement-mode s) :burn)
+                 :recipient-principal (:recipient-principal s)
+                 :descriptor-hash (:descriptor-hash s)
+                 :reserve-ttl-ms (long (or (:reserve-ttl-ms s) default-reserve-ttl-ms))
+                 :advertise? (boolean (:advertise? s))})))))
+
+(defn dry-run-quote-service
+  "BIP-057 Phase 2: Purely computes a canonical `:bitecho.rpc.quote/v1` dry-run quote
+   for `ctl service quote` without mutating gateway state or reserving balance."
+  [state {:keys [service-id op current-epoch ttl-epochs]}]
+  (let [sid (norm-str service-id)
+        svc (when sid (get-in state [:services sid]))
+        op-kw (norm-enum-kw op)
+        cur-ep (long (or current-epoch 0))
+        ttl (max 1 (min max-quote-ttl-epochs (long (or ttl-epochs max-quote-ttl-epochs))))]
+    (cond
+      (nil? svc)
+      {:ok? false :error :rpc-service-not-registered :service-id sid}
+
+      (not (some #(= % op-kw) (:ops svc)))
+      {:ok? false :error :rpc-op-not-registered :service-id sid :op op-kw}
+
+      :else
+      (let [q (make-quote {:service-id sid
+                           :op op-kw
+                           :manifest-cid (:manifest-cid svc)
+                           :descriptor-hash (:descriptor-hash svc)
+                           :pricing-model (or (:pricing-model svc) :flat)
+                           :max-price-ech (long (or (:price-ech svc) 0))
+                           :settlement-mode (or (:settlement-mode svc) :burn)
+                           :recipient-principal (:recipient-principal svc)
+                           :quoted-epoch cur-ep
+                           :quote-expires-epoch (+ cur-ep ttl)})]
+        {:ok? true
+         :quote q
+         :quote-hash (compute-quote-hash q)}))))
+
+(defn resolve-remote-rpc-services
+  "BIP-057 Phase 2 (`Lumen H2/H_r2_1`, `Axiom L2`): Purely resolves verified `:capability/rpc-service`
+   descriptors from `core-st` (`:capabilities` + `:capability-blobs`/`:blobs`), verifying each
+   descriptor fail-closed via `core-storage/unpack-capability-descriptor` (including `<= 192 KiB`
+   cap & 3-way authority binding).
+   - Computes `:descriptor-hash` via `(or (:descriptor-hash s) (compute-local-service-spec-hash s))`
+     so remote quotes match provider `admit-paid-rpc` verbatim, preserving `:capability-cid (:cid unp)`.
+   - Dedupes by `[canonical-provider service-id]` keeping the highest `:seq` descriptor."
+  ([core-st]
+   (resolve-remote-rpc-services core-st nil))
+  ([core-st {:keys [peer subnet-id]}]
+   (let [peer-canon (canonical-principal-key peer)
+         sub-filter (norm-str subnet-id)
+         caps-map (or (:capabilities core-st) {})
+         blobs-map (merge (or (:blobs core-st) {}) (or (:capability-blobs core-st) {}))
+         raw-entries
+         (->> caps-map
+              (keep (fn [[k ptr]]
+                      (let [ptr-map (if (and (map? ptr) (:pointer ptr)) (:pointer ptr) ptr)
+                            sub-k (if (vector? k) (first k) (:pointer/subnet ptr-map))
+                            path-k (if (vector? k) (second k) (:pointer/path ptr-map))
+                            cid (:pointer/target ptr-map)
+                            blob (when cid (get blobs-map cid))]
+                        (when (and (map? ptr-map) (map? blob)
+                                   (or (nil? sub-filter) (= sub-filter (str sub-k))))
+                          (let [unp (core-storage/unpack-capability-descriptor
+                                     {:blob blob :pointer ptr-map :expected-path path-k})]
+                            (when (and (:ok? unp)
+                                       (= :capability/rpc-service (get-in unp [:capability :capability/type])))
+                              (let [prov (:capability/provider (:capability unp))
+                                    prov-canon (canonical-principal-key prov)
+                                    seq-num (long (or (:seq unp) (:pointer/seq ptr-map) 0))]
+                                (when (or (nil? peer-canon) (= peer-canon prov-canon))
+                                  (let [svcs (get-in unp [:capability :capability/metadata :rpc-services])]
+                                    (keep (fn [s]
+                                            (when (and (map? s) (string? (:service-id s))
+                                                       (safe-ech-int? (or (:price-ech s) 0)))
+                                              (let [dhash (or (:descriptor-hash s)
+                                                              (compute-local-service-spec-hash s))]
+                                                (assoc s
+                                                       :provider prov
+                                                       :provider-canon prov-canon
+                                                       :subnet-id (str sub-k)
+                                                       :descriptor-hash dhash
+                                                       :capability-cid (:cid unp)
+                                                       :descriptor-seq seq-num
+                                                       :advertise? true))))
+                                          (or svcs [])))))))))))
+              (apply concat))
+         deduped (reduce (fn [acc item]
+                           (let [dk [(:provider-canon item) (:service-id item)]
+                                 prev (get acc dk)]
+                             (if (or (nil? prev)
+                                     (> (long (:descriptor-seq item)) (long (:descriptor-seq prev))))
+                               (assoc acc dk item)
+                               acc)))
+                         {}
+                         raw-entries)]
+     (->> (vals deduped)
+          (mapv #(dissoc % :provider-canon))
+          (sort-by #(vector (str (:provider %)) (str (:service-id %))))
+          vec))))
+
+(defn dry-run-quote-remote-service
+  "BIP-057 Phase 2 (`Lumen H2`): Purely computes a canonical `:bitecho.rpc.quote/v1` dry-run quote
+   from a peer's verified `:capability/rpc-service` descriptor in `core-st`. NEVER falls back to
+   local `:service-gateway`."
+  [core-st {:keys [peer service-id op subnet-id current-epoch ttl-epochs]}]
+  (let [sid (norm-str service-id)
+        op-kw (norm-enum-kw op)
+        cur-ep (long (or current-epoch 0))
+        ttl (max 1 (min max-quote-ttl-epochs (long (or ttl-epochs max-quote-ttl-epochs))))
+        remote-svcs (resolve-remote-rpc-services core-st {:peer peer :subnet-id subnet-id})
+        svc (first (filter #(= sid (:service-id %)) remote-svcs))]
+    (cond
+      (nil? svc)
+      {:ok? false :error :rpc-service-not-registered :service-id sid :peer peer}
+
+      (not (some #(= % op-kw) (:ops svc)))
+      {:ok? false :error :rpc-op-not-registered :service-id sid :op op-kw :peer peer}
+
+      :else
+      (let [q (make-quote {:service-id sid
+                           :op op-kw
+                           :manifest-cid (:manifest-cid svc)
+                           :descriptor-hash (:descriptor-hash svc)
+                           :pricing-model (or (:pricing-model svc) :flat)
+                           :max-price-ech (long (or (:price-ech svc) 0))
+                           :settlement-mode (or (:settlement-mode svc) :burn)
+                           :recipient-principal (:recipient-principal svc)
+                           :quoted-epoch cur-ep
+                           :quote-expires-epoch (+ cur-ep ttl)})]
+        {:ok? true
+         :peer (:provider svc)
+         :subnet-id (:subnet-id svc)
+         :quote q
+         :quote-hash (compute-quote-hash q)}))))

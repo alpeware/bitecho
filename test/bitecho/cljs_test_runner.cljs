@@ -45,6 +45,7 @@
             [bitecho.bip056-wave2-sci-plugin-and-cli-test]
             [bitecho.bip057-phase1a-service-gateway-test]
             [bitecho.bip057-phase1b-shell-and-framing-test]
+            [bitecho.bip057-phase2-capability-and-browser-test]
             [bitecho.bip057-pre-gate-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
@@ -350,6 +351,7 @@
                'bitecho.bip057-pre-gate-test
                'bitecho.bip057-phase1a-service-gateway-test
                'bitecho.bip057-phase1b-shell-and-framing-test
+               'bitecho.bip057-phase2-capability-and-browser-test
                'bitecho.fast-test-plan-test)))
 
 (set! *main-cli-fn* -main)

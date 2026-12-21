@@ -38,6 +38,7 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.observability.telemetry-archive :as tarchive]
             [bitecho.rendezvous.core :as rendezvous]
+            [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.schema :as schema]
             [bitecho.status.core :as status-core]
             [bitecho.storage.chunk-constants :as chunk-const]
@@ -13216,6 +13217,73 @@
                          "capability-publish" (exec-capability-publish state effective-map privkey-bytes sub-id-str)
                          "capability-resolve" (exec-capability-resolve state effective-map privkey-bytes sub-id-str)
                          "capability-list" (exec-capability-list state effective-map)
+                         "service"
+                         (let [sub (str/lower-case (str (or (get effective-map "subcommand") (:subcommand effective-map) "list")))
+                               peer (or (get effective-map "peer") (:peer effective-map))
+                               sid (or (get effective-map "service_id") (get effective-map "service") (:service-id effective-map))
+                               op (or (get effective-map "op") (:op effective-map))
+                               sub-filter (or (get effective-map "subnet_id") (get effective-map "subnet-id") (:subnet-id effective-map))
+                               cur-ep (long (or (:finalized-epoch state) (:epoch state) 0))]
+                           (case sub
+                             "list"
+                             (let [svcs (service-gw/resolve-remote-rpc-services
+                                         state {:peer peer :subnet-id sub-filter})]
+                               {:state state
+                                :response {"ok" true
+                                           "count" (count svcs)
+                                           "services" (mapv (fn [s]
+                                                              {"service_id" (:service-id s)
+                                                               "provider" (:provider s)
+                                                               "subnet_id" (:subnet-id s)
+                                                               "version" (:version s)
+                                                               "manifest_cid" (:manifest-cid s)
+                                                               "ops" (mapv #(if (keyword? %) (subs (str %) 1) (str %)) (:ops s))
+                                                               "pricing_model" (name (or (:pricing-model s) :flat))
+                                                               "price_ech" (:price-ech s)
+                                                               "settlement_mode" (name (or (:settlement-mode s) :burn))
+                                                               "recipient_principal" (:recipient-principal s)
+                                                               "descriptor_hash" (:descriptor-hash s)
+                                                               "advertise" true})
+                                                            svcs)}
+                                :net-envelopes []
+                                :stdout-events []})
+
+                             "quote"
+                             (let [q-res (service-gw/dry-run-quote-remote-service
+                                          state {:peer peer
+                                                 :service-id sid
+                                                 :op op
+                                                 :subnet-id sub-filter
+                                                 :current-epoch cur-ep
+                                                 :ttl-epochs service-gw/max-quote-ttl-epochs})]
+                               {:state state
+                                :response (if (:ok? q-res)
+                                            (let [q (:quote q-res)]
+                                              {"ok" true
+                                               "peer" (:peer q-res)
+                                               "subnet_id" (:subnet-id q-res)
+                                               "quote_hash" (:quote-hash q-res)
+                                               "quote" {"schema" (subs (str (:schema q)) 1)
+                                                        "service_id" (:service-id q)
+                                                        "op" (if (keyword? (:op q)) (subs (str (:op q)) 1) (str (:op q)))
+                                                        "manifest_cid" (:manifest-cid q)
+                                                        "descriptor_hash" (:descriptor-hash q)
+                                                        "pricing_model" (name (:pricing-model q))
+                                                        "max_price_ech" (:max-price-ech q)
+                                                        "settlement_mode" (name (:settlement-mode q))
+                                                        "recipient_principal" (:recipient-principal q)
+                                                        "quoted_epoch" (:quoted-epoch q)
+                                                        "quote_expires_epoch" (:quote-expires-epoch q)}})
+                                            {"ok" false
+                                             "error" (name (or (:error q-res) :rpc-quote-failed))
+                                             "service_id" sid})
+                                :net-envelopes []
+                                :stdout-events []})
+
+                             {:state state
+                              :response {"ok" false "error" "unknown-service-subcommand" "subcommand" sub}
+                              :net-envelopes []
+                              :stdout-events []}))
                          "protocols" (exec-protocols state effective-map)
                          "puzzle-hash" (exec-puzzle-hash state effective-map)
                          "puzzle-eval" (exec-puzzle-eval state effective-map)

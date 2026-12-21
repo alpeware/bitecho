@@ -564,7 +564,12 @@
     :capability/traces
     :capability/code-review
     :capability/inference
-    :capability/research})
+    :capability/research
+    :capability/rpc-service})
+
+(def max-capability-descriptor-bytes
+  "BIP-057 Phase 2 (`Lumen #4`): Hard 192 KiB cap on encoded capability descriptor blobs."
+  196608)
 
 (def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
 
@@ -634,30 +639,47 @@
                    :capability/burn-floor (long (or burn-floor 0))
                    :capability/target-cid target-cid
                    :capability/metadata (or metadata {})}
-          blob (data/make-blob (fressian/encode-canonical cap-map) "application/x-bitecho-capability")
-          ptr-template {:pointer/subnet sub-id
-                        :pointer/path cap-path
-                        :pointer/authority pubkey-str
-                        :pointer/seq seq-num
-                        :pointer/leader-term term-num
-                        :pointer/target (:blob/cid blob)
-                        :pointer/proof {:proof/type :self}}
-          pointer (data/sign-pointer privkey ptr-template)]
-      {:ok? true
-       :blob blob
-       :pointer pointer
-       :cid (:blob/cid blob)
-       :path cap-path
-       :subnet-id sub-id
-       :seq seq-num})))
+          cap-bytes (fressian/encode-canonical cap-map)]
+      (if (> (fressian/count-bytes cap-bytes) max-capability-descriptor-bytes)
+        {:ok? false
+         :error :capability-descriptor-too-large
+         :diagnose {:effect :diagnose
+                    :type :diagnose
+                    :reason :capability-descriptor-too-large
+                    :size-bytes (fressian/count-bytes cap-bytes)
+                    :max-bytes max-capability-descriptor-bytes}}
+        (let [blob (data/make-blob cap-bytes "application/x-bitecho-capability")
+              ptr-template {:pointer/subnet sub-id
+                            :pointer/path cap-path
+                            :pointer/authority pubkey-str
+                            :pointer/seq seq-num
+                            :pointer/leader-term term-num
+                            :pointer/target (:blob/cid blob)
+                            :pointer/proof {:proof/type :self}}
+              pointer (data/sign-pointer privkey ptr-template)]
+          {:ok? true
+           :blob blob
+           :pointer pointer
+           :cid (:blob/cid blob)
+           :path cap-path
+           :subnet-id sub-id
+           :seq seq-num})))))
 
 (defn unpack-capability-descriptor
-  "Verifies Blob and Pointer, checks anti-rollback, active `supported-capability-types`,
+  "Verifies Blob and Pointer, checks size cap (`<= 192 KiB`), anti-rollback, active `supported-capability-types`,
    3-way authority/path/provider binding (`expected-path`), same-seq equivocation (`hwm-entry`),
    and transport expiry + clock-skew tolerance (`120000 ms` default)."
   [{:keys [blob pointer min-expected-seq expected-path hwm-entry now-ms skew-tolerance-ms]
     :or {skew-tolerance-ms 120000}}]
   (cond
+    (and (map? blob)
+         (some? (:blob/bytes blob))
+         (> (fressian/count-bytes (:blob/bytes blob)) max-capability-descriptor-bytes))
+    {:ok? false :error :capability-descriptor-too-large
+     :diagnose {:effect :diagnose :type :diagnose :reason :capability-descriptor-too-large
+                :size-bytes (fressian/count-bytes (:blob/bytes blob))
+                :max-bytes max-capability-descriptor-bytes}}
+
     (not (data/verify-blob blob))
     {:ok? false :error :invalid-blob-cid
      :diagnose {:effect :diagnose :type :diagnose :reason :invalid-blob-cid}}
