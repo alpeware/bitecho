@@ -5770,7 +5770,7 @@
         net-uri (state-network-uri state)]
     (cond
       (and (some? event-subnet)
-           (not (contains? #{:bounty-create :bounty-settle :lock-rollup-escrow :rollup-subnet-charges} (:type event)))
+           (not (contains? #{:bounty-create :bounty-settle :lock-rollup-escrow :rollup-subnet-charges :refund-rollup-escrow} (:type event)))
            (not= (str event-subnet) "*")
            (not= (str state-subnet) "*")
            (not (config/equivalent-subnet-id? event-subnet state-subnet net-uri)))

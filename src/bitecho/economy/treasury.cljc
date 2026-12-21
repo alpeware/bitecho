@@ -135,53 +135,83 @@
                     (get-in state [:epoch-settlement-takes ep] 0)))))
            (range safe-n 0 -1)))))
 
+(defn- mul-div-floor
+  "Exact overflow-safe floor(a * b / d) for non-negative integers a, b, d > 0.
+   Bit-identical across JVM (bigint) and CLJS (js/BigInt), avoiding IEEE-754
+   floating-point drift and JS Number.MAX_SAFE_INTEGER intermediate overflow."
+  [a b d]
+  (let [na (max 0 (long a))
+        nb (max 0 (long b))
+        nd (max 1 (long d))]
+    #?(:clj (long (quot (* (bigint na) (bigint nb)) (bigint nd)))
+       :cljs (let [ba (js/BigInt (js/Math.trunc na))
+                   bb (js/BigInt (js/Math.trunc nb))
+                   bd (js/BigInt (js/Math.trunc nd))]
+               (js/Number (js* "(~{} * ~{}) / ~{}" ba bb bd))))))
+
+(defn- quantize-weight
+  "Quantizes a non-negative weight to a deterministic integer.
+   When `all-int?` is true, uses exact integer weights; otherwise scales to micro-units (1e6)."
+  [w all-int?]
+  (cond
+    (nil? w) 0
+    all-int? (max 0 (long w))
+    :else (let [dw (max 0.0 (double w))]
+            (if (<= dw 0.0)
+              0
+              #?(:clj (long (Math/round (* dw 1000000.0)))
+                 :cljs (js/Math.round (* dw 1000000.0)))))))
+
 (defn calculate-demand-gated-mint
-  "Calculates the demand-gated mint M_t = (quot (* R_trailing k-bps) 10000).
+  "Calculates the demand-gated mint M_t = floor(R_trailing * k-bps / 10000) using overflow-safe integer math.
    k-bps defaults to default-k-bps (5000) and is capped at max-k-bps (5000)."
   ([r-trailing]
    (calculate-demand-gated-mint r-trailing default-k-bps))
   ([r-trailing k-bps]
    (let [effective-k (min max-k-bps (max 0 (or k-bps default-k-bps)))
          safe-r (max 0 (or r-trailing 0))]
-     (quot (* safe-r effective-k) 10000))))
+     (mul-div-floor safe-r effective-k 10000))))
 
 (defn split-mint
   "Splits M_t into Streamlet (default 20%) and Mesh (default 80%) shares:
-     M_streamlet = (quot (* M_t streamlet-pct) 100)
+     M_streamlet = floor(M_t * streamlet-pct / 100)
      M_mesh = (- M_t M_streamlet)
-   Conserves the exact total mint (M_streamlet + M_mesh == M_t) with zero loss."
+   Conserves the exact total mint (M_streamlet + M_mesh == M_t) with zero loss and zero overflow."
   ([mint-amount]
    (split-mint mint-amount streamlet-share-pct))
   ([mint-amount streamlet-pct]
    (let [safe-m (max 0 (or mint-amount 0))
          eff-pct (min 100 (max 0 (long (or streamlet-pct streamlet-share-pct))))
-         m-streamlet (quot (* safe-m eff-pct) 100)
+         m-streamlet (mul-div-floor safe-m eff-pct 100)
          m-mesh (- safe-m m-streamlet)]
      {:streamlet m-streamlet
       :mesh m-mesh})))
 
 (defn distribute-shares
-  "Distributes an integer total-amount across recipients.
+  "Distributes an integer total-amount across recipients using deterministic canonical-key-ordered
+   integer math (zero floating-point summation drift across JVM/CLJS).
    Recipients can be a map of {node-pubkey -> weight} or a collection of node-pubkeys.
    Returns a map of {node-pubkey -> allocated-amount}."
   [total-amount recipients]
-  (let [safe-amt (max 0 (or total-amount 0))]
+  (let [safe-amt (max 0 (long (or total-amount 0)))]
     (cond
       (or (zero? safe-amt) (empty? recipients))
       {}
 
       (map? recipients)
-      (let [total-weight (reduce + 0.0 (vals recipients))]
-        (if (<= total-weight 0.0)
+      (let [sorted-entries (sort-by (comp str key) recipients)
+            all-int? (every? (fn [[_ w]] (or (nil? w) (integer? w))) sorted-entries)
+            weighted (mapv (fn [[node w]] [node (quantize-weight w all-int?)]) sorted-entries)
+            total-weight (reduce (fn [acc [_ w]] (+ acc w)) 0 weighted)]
+        (if (<= total-weight 0)
           {}
           (into {}
-                (keep (fn [[node weight]]
-                        (let [w (max 0.0 (double (or weight 0.0)))
-                              share (long #?(:clj (Math/floor (/ (* (double safe-amt) w) total-weight))
-                                             :cljs (js/Math.floor (/ (* (double safe-amt) w) total-weight))))]
-                          (when (pos? share)
-                            [node share])))
-                      recipients))))
+                (keep (fn [[node w]]
+                        (when (pos? w)
+                          (let [share (mul-div-floor safe-amt w total-weight)]
+                            (when (pos? share)
+                              [node share]))))
+                      weighted))))
 
       (coll? recipients)
       (let [n (count recipients)]
