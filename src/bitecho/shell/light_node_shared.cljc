@@ -1779,30 +1779,6 @@
                   (catch #?(:clj Throwable :cljs :default) _ nil)))
            (on-done auto-envs)))))))
 
-(defn compute-ctl-timeout-ms
-  "Pure timeout calculator for `run-ctl!` requests."
-  [subverb cmd-map]
-  (let [eff-verb (if (contains? #{"wait" "wait-event"} (or (get cmd-map "cmd") (:cmd cmd-map)))
-                   (or (get cmd-map "cmd") (:cmd cmd-map))
-                   subverb)
-        block? (boolean (or (get cmd-map "block") (get cmd-map :block)
-                            (get cmd-map "until_event") (get cmd-map "until-event")
-                            (get cmd-map :until-event)))
-        raw-timeout (or (get cmd-map "timeout_ms") (get cmd-map "timeout-ms")
-                        (:timeout_ms cmd-map) (:timeout-ms cmd-map))]
-    (cond
-      (or (contains? #{"wait" "wait-event"} subverb)
-          (contains? #{"wait" "wait-event"} eff-verb))
-      (if block?
-        (* 365 24 3600 1000)
-        (+ 5000 (max 0 (long (or raw-timeout 30000)))))
-      (contains? #{"put" "artifact-put"} subverb)
-      60000
-      (contains? #{"export-state" "import-state"} subverb)
-      30000
-      :else
-      10000)))
-
 (defn- parse-optional-timeout-ms
   [raw]
   (cond
@@ -1823,6 +1799,42 @@
                      (max 0 (long n)))))))
 
     :else nil))
+
+(defn compute-ctl-timeout-ms
+  "Pure timeout calculator for `run-ctl!` requests."
+  [subverb cmd-map]
+  (let [eff-verb (if (contains? #{"wait" "wait-event"} (or (get cmd-map "cmd") (:cmd cmd-map)))
+                   (or (get cmd-map "cmd") (:cmd cmd-map))
+                   subverb)
+        block? (boolean (or (get cmd-map "block") (get cmd-map :block)
+                            (get cmd-map "until_event") (get cmd-map "until-event")
+                            (get cmd-map :until-event)))
+        raw-timeout (or (get cmd-map "timeout_ms") (get cmd-map "timeout-ms")
+                        (:timeout_ms cmd-map) (:timeout-ms cmd-map))
+        wait? (or (contains? #{"wait" "wait-event"} subverb)
+                  (contains? #{"wait" "wait-event"} eff-verb))
+        explicit-ms (when-not wait?
+                      (parse-optional-timeout-ms raw-timeout))]
+    (cond
+      wait?
+      (if block?
+        (* 365 24 3600 1000)
+        (+ 5000 (max 0 (long (or raw-timeout 30000)))))
+
+      (contains? #{"put" "artifact-put"} subverb)
+      (if (some? explicit-ms)
+        (max 60000 (+ 1000 explicit-ms))
+        60000)
+
+      (contains? #{"export-state" "import-state"} subverb)
+      (if (some? explicit-ms)
+        (max 30000 (+ 1000 explicit-ms))
+        30000)
+
+      :else
+      (if (some? explicit-ms)
+        (+ 1000 explicit-ms)
+        10000))))
 
 (defn compute-ctl-wait-server-timeout-ms
   "Pure server-side timeout calculator for `/ctl` `wait` / `wait-event` handlers
@@ -2853,8 +2865,17 @@
         expected-cid (when (string? cid) (str/lower-case (str/trim cid)))
         slice-limit (long (or max-slices 512))
         max-b (when (some? max-bytes) (long max-bytes))]
-    (if (or (nil? expected-cid) (str/blank? expected-cid))
-      (on-done {:ok? false :error :invalid-cid})
+    (if (or (nil? expected-cid) (str/blank? expected-cid) (and max-b (neg? max-b)))
+      (if (or (nil? expected-cid) (str/blank? expected-cid))
+        (on-done {:ok? false :error :invalid-cid})
+        (let [diag {:reason :vcs-invalid-checkout-cap
+                    :cid expected-cid
+                    :max-bytes max-b}]
+          (record-diag! diag)
+          (on-done {:ok? false
+                    :error :vcs-invalid-checkout-cap
+                    :max-bytes max-b
+                    :diagnose diag})))
       (letfn [(fetch-next! [offset chunks slices-seen last-transport last-mt]
                 (if (>= slices-seen slice-limit)
                   (let [diag {:effect :diagnose

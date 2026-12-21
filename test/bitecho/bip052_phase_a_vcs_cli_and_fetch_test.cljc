@@ -601,3 +601,26 @@
            (is (= 11 (:size reg-res))))
          (finally
            (try (.rmSync fs tmp-root #js {:recursive true :force true}) (catch :default _ nil)))))))
+
+(deftest test-bip052-phase-a-storage-rpc-negative-max-bytes
+  (testing "storage-rpc-get-blob! rejects negative max-bytes pre-flight with zero RPC calls and counted diagnostic"
+    (let [st (atom {:diagnostics {}})
+          rpcs (atom 0)
+          diags (atom [])
+          res (atom nil)]
+      (ln-shared/storage-rpc-get-blob!
+       st
+       {:cid (apply str (repeat 64 "a"))
+        :subnet "bitecho.org/dev"
+        :max-bytes -1}
+       {:wire-available? false
+        :relay-url "https://relay.example/relay/v1"}
+       {:send-http-rpc! (fn [_ep _wb _req _cb] (swap! rpcs inc))
+        :emit-diagnose! #(swap! diags conj %)}
+       #(reset! res %))
+      (is (false? (:ok? @res)))
+      (is (= :vcs-invalid-checkout-cap (:error @res)))
+      (is (= -1 (:max-bytes @res)))
+      (is (= 0 @rpcs) "Pre-flight guard must fail closed before dispatching any RPC slice")
+      (is (= 1 (get-in @st [:diagnostics :vcs-invalid-checkout-cap])))
+      (is (= :vcs-invalid-checkout-cap (:reason (first @diags)))))))

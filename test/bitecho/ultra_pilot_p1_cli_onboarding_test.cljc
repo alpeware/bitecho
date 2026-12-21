@@ -433,3 +433,15 @@
              cljs-src (slurp "src/bitecho/node_main.cljs")]
          (is (str/includes? clj-src "ln-shared/compute-ctl-wait-server-timeout-ms"))
          (is (str/includes? cljs-src "ln-shared/compute-ctl-wait-server-timeout-ms"))))))
+
+(deftest ctl-non-wait-explicit-timeout-test
+  (testing "Non-wait ctl verbs honor explicit timeout_ms/timeout-ms while preserving defaults"
+    (is (= 10000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send"})))
+    (is (= 10000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout_ms" "not-a-num"})))
+    (is (= 26000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send" "timeout_ms" 25000})))
+    (is (= 46000 (ln-shared/compute-ctl-timeout-ms "get" {"cmd" "get" "timeout-ms" "45000"})))
+    (is (= 6000 (ln-shared/compute-ctl-timeout-ms "send" {"cmd" "send" :timeout_ms 5000})))
+    (is (= 60000 (ln-shared/compute-ctl-timeout-ms "put" {"cmd" "put"})))
+    (is (= 121000 (ln-shared/compute-ctl-timeout-ms "put" {"cmd" "put" "timeout_ms" 120000})))
+    (is (= 30000 (ln-shared/compute-ctl-timeout-ms "export-state" {"cmd" "export-state"})))
+    (is (= 46000 (ln-shared/compute-ctl-timeout-ms "import-state" {"cmd" "import-state" "timeout-ms" 45000})))))

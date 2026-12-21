@@ -188,12 +188,28 @@
                      :namespaces []
                      :excluded-count 0
                      :shard {:index 99 :total 99}}
+          invalid-sel {:ok? false
+                       :error :invalid-shard
+                       :fast-group-version plan/fast-group-version
+                       :namespaces []
+                       :diagnostics [{:reason :invalid-shard}]}
+          invalid-no-diag {:ok? false
+                           :error :invalid-fast-args
+                           :namespaces ['bitecho.alpha-test]}
           err-res (plan/validate-target-selection empty-sel {:list? false :fast? true})
           list-res (plan/validate-target-selection empty-sel {:list? true :fast? true})
+          invalid-list-res (plan/validate-target-selection invalid-sel {:list? true :fast? true})
+          invalid-diag-res (plan/validate-target-selection invalid-no-diag {:list? false :fast? true})
           ok-res (plan/validate-target-selection (assoc empty-sel :namespaces ['bitecho.alpha-test])
                                                  {:list? false})]
       (is (false? (:ok? err-res)))
       (is (= :empty-test-selection (:error err-res)))
       (is (= :empty-test-selection (:reason (first (:diagnostics err-res)))))
+      (is (false? (:ok? invalid-list-res)))
+      (is (= :invalid-shard (:error invalid-list-res)))
+      (is (= :invalid-shard (:reason (first (:diagnostics invalid-list-res)))))
+      (is (false? (:ok? invalid-diag-res)))
+      (is (= :invalid-fast-args (:error invalid-diag-res)))
+      (is (= :invalid-fast-args (:reason (first (:diagnostics invalid-diag-res)))))
       (is (true? (:ok? list-res)))
       (is (true? (:ok? ok-res))))))

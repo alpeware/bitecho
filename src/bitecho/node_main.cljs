@@ -977,6 +977,8 @@
                                                                 (crypto/compact-u8 (js/Buffer.concat chunks))))]
                                              (if (and max-b (number? expected-len) (> (long expected-len) max-b))
                                                (do
+                                                 (when-let [^js r @active-req] (try (.destroy r) (catch :default _ nil)))
+                                                 (try (.destroy res) (catch :default _ nil))
                                                  (done! {:ok? false
                                                          :status status-code
                                                          :aborted-mid-body? false
@@ -984,9 +986,7 @@
                                                          :total-bytes expected-len
                                                          :bytes-limit max-b
                                                          :etag etag
-                                                         :error "response-too-large"})
-                                                 (when-let [^js r @active-req] (try (.destroy r) (catch :default _ nil)))
-                                                 (try (.destroy res) (catch :default _ nil)))
+                                                         :error "response-too-large"}))
                                                (do
                                                  (.on res "data"
                                                       (fn [^js c]
@@ -994,6 +994,8 @@
                                                           (let [next-len (+ @received-len (.-length c))]
                                                             (if (and max-b (> next-len max-b))
                                                               (do
+                                                                (when-let [^js r @active-req] (try (.destroy r) (catch :default _ nil)))
+                                                                (try (.destroy res) (catch :default _ nil))
                                                                 (done! {:ok? false
                                                                         :status status-code
                                                                         :aborted-mid-body? true
@@ -1001,9 +1003,7 @@
                                                                         :total-bytes expected-len
                                                                         :bytes-limit max-b
                                                                         :etag etag
-                                                                        :error "response-too-large"})
-                                                                (when-let [^js r @active-req] (try (.destroy r) (catch :default _ nil)))
-                                                                (try (.destroy res) (catch :default _ nil)))
+                                                                        :error "response-too-large"}))
                                                               (do
                                                                 (.push chunks c)
                                                                 (reset! received-len next-len)))))))
@@ -1078,24 +1078,34 @@
                             (.end req))
                           (catch :default e
                             (done! {:ok? false :status 500 :error (str e)}))))]
-         (reset! total-timer
-                 (js/setTimeout (fn []
-                                  (done! {:ok? false :status 408 :error "total-transfer-timeout"})
-                                  (when-let [^js r @active-req]
-                                    (try (.destroy r) (catch :default _ nil))))
-                                total-deadline-ms))
-         (if eff-proxy
-           (open-https-proxy-tls-socket!
-            eff-proxy target-host target-port inactivity-ms
-            (fn [tls-sock err]
-              (if tls-sock
-                (if @settled?
-                  (try (.destroy tls-sock) (catch :default _ nil))
-                  (do
-                    (reset! active-tls-sock tls-sock)
-                    (run-get! tls-sock)))
-                (done! {:ok? false :status 502 :error (or err "proxy-connect-failed")}))))
-           (run-get! nil)))
+         (if (and max-b (neg? max-b))
+           (done! {:ok? false
+                   :status 400
+                   :aborted-mid-body? false
+                   :received-bytes 0
+                   :total-bytes nil
+                   :bytes-limit max-b
+                   :etag nil
+                   :error "invalid-max-bytes"})
+           (do
+             (reset! total-timer
+                     (js/setTimeout (fn []
+                                      (done! {:ok? false :status 408 :error "total-transfer-timeout"})
+                                      (when-let [^js r @active-req]
+                                        (try (.destroy r) (catch :default _ nil))))
+                                    total-deadline-ms))
+             (if eff-proxy
+               (open-https-proxy-tls-socket!
+                eff-proxy target-host target-port inactivity-ms
+                (fn [tls-sock err]
+                  (if tls-sock
+                    (if @settled?
+                      (try (.destroy tls-sock) (catch :default _ nil))
+                      (do
+                        (reset! active-tls-sock tls-sock)
+                        (run-get! tls-sock)))
+                    (done! {:ok? false :status 502 :error (or err "proxy-connect-failed")}))))
+               (run-get! nil)))))
        (catch :default e
          (done! {:ok? false :status 500 :error (str e)}))))))
 

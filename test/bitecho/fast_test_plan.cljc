@@ -199,13 +199,25 @@
            :diagnostics [{:reason :unknown-flag :flag tok}]})))))
 
 (defn validate-target-selection
-  "Fails closed when `selection` yields zero target namespaces unless `--list` was requested."
+  "Fails closed when `selection` itself is invalid (`:ok? false`) or yields zero target namespaces unless `--list` was requested."
   [selection {:keys [list? shard fast? explicit? include-excluded?]}]
   (let [nses (:namespaces selection)]
-    (if (or list? (seq nses))
+    (cond
+      (false? (:ok? selection))
+      (cond-> selection
+        (empty? (:diagnostics selection))
+        (assoc :diagnostics [{:reason (or (:error selection) :invalid-test-selection)
+                              :shard (or shard (:shard selection))
+                              :fast? (boolean fast?)
+                              :explicit? (boolean explicit?)
+                              :include-excluded? (boolean include-excluded?)}]))
+
+      (or list? (seq nses))
       {:ok? true
        :namespaces (vec nses)
        :diagnostics []}
+
+      :else
       {:ok? false
        :error :empty-test-selection
        :fast-group-version (:fast-group-version selection)
