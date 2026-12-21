@@ -813,3 +813,112 @@
                 :tree (assoc next-base :tree-cid next-cid)
                 :result-tree-cid next-cid
                 :blobs (:blobs applied)}))))))))
+
+(defn encode-tree-blob
+  "BIP-052 Phase A: Validates `tree` and encodes its canonical Fressian bytes
+   (`fressian/encode-canonical (canonical-tree-body tree)`), whose SHA-256 CID equals
+   `(compute-tree-cid tree)` bit-identically across JVM, Node, and Browser."
+  [tree]
+  (let [v (validate-tree tree)]
+    (if-not (:ok? v)
+      v
+      (let [body (canonical-tree-body tree)
+            cid (:tree-cid v)
+            bs (fressian/encode-canonical body)]
+        {:ok? true
+         :tree-cid cid
+         :bytes bs
+         :blob {:blob/cid cid
+                :blob/bytes bs
+                :blob/media-type "application/x-bitecho-vcs-tree"}
+         :tree (assoc body :tree-cid cid)}))))
+
+(defn collect-patch-target-paths
+  "BIP-052 Phase A: Purely validates `tree` and parses `patch-spec` (without touching blobs),
+   returning `{:ok? true :required-cids [...] :touched-paths [...] :parsed ...}` with every base
+   file CID needed by `:delete`, `:modify`, or `:rename` operations (or fail-closed error)."
+  ([tree patch-spec]
+   (collect-patch-target-paths tree patch-spec {}))
+  ([tree patch-spec opts]
+   (let [cfg (merge {:max-patch-bytes default-max-patch-bytes
+                     :max-file-bytes default-max-file-bytes
+                     :max-tree-entries default-max-tree-entries
+                     :max-tree-bytes default-max-tree-bytes}
+                    opts)
+         tv (validate-tree tree cfg)]
+     (if-not (:ok? tv)
+       tv
+       (let [spec (if (string? patch-spec)
+                    {:format :unified-diff :diff patch-spec}
+                    patch-spec)
+             fmt (or (:format spec) :unified-diff)
+             entries (:entries tree)]
+         (case fmt
+           :unified-diff
+           (let [parsed (parse-unified-diff (:diff spec) cfg)]
+             (if-not (:ok? parsed)
+               parsed
+               (let [files (:files parsed)
+                     chk (check-no-conflicting-ops files)]
+                 (if-not (:ok? chk)
+                   chk
+                   (loop [rem files
+                          cids []
+                          paths []]
+                     (if (empty? rem)
+                       {:ok? true
+                        :format fmt
+                        :parsed parsed
+                        :required-cids (vec (distinct cids))
+                        :touched-paths (vec (distinct paths))}
+                       (let [{:keys [op old-path new-path]} (first rem)]
+                         (case op
+                           :create
+                           (if (contains? entries new-path)
+                             {:ok? false :error :vcs-create-existing-path :detail {:path new-path}}
+                             (recur (rest rem) cids (conj paths new-path)))
+
+                           :delete
+                           (if-let [orig (get entries old-path)]
+                             (recur (rest rem) (conj cids (:cid orig)) (conj paths old-path))
+                             {:ok? false :error :vcs-delete-missing-path :detail {:path old-path}})
+
+                           :modify
+                           (if-let [orig (get entries old-path)]
+                             (recur (rest rem) (conj cids (:cid orig)) (conj paths old-path))
+                             {:ok? false :error :vcs-missing-base-path :detail {:path old-path}})
+
+                           :rename
+                           (cond
+                             (not (contains? entries old-path))
+                             {:ok? false :error :vcs-missing-base-path :detail {:path old-path}}
+
+                             (contains? entries new-path)
+                             {:ok? false :error :vcs-rename-target-exists :detail {:path new-path}}
+
+                             :else
+                             (recur (rest rem)
+                                    (conj cids (:cid (get entries old-path)))
+                                    (-> paths (conj old-path) (conj new-path))))
+
+                           {:ok? false :error :vcs-invalid-diff :detail {:op op}}))))))))
+
+           :edn-tree-v1
+           (let [ops (:ops spec)]
+             (if-not (sequential? ops)
+               {:ok? false :error :vcs-invalid-diff}
+               (let [paths (->> ops
+                                (keep #(or (:path %) (:old-path %)))
+                                distinct
+                                vec)
+                     cids (->> paths
+                               (keep #(get-in entries [% :cid]))
+                               distinct
+                               vec)]
+                 {:ok? true
+                  :format fmt
+                  :parsed spec
+                  :required-cids cids
+                  :touched-paths paths})))
+
+           {:ok? false :error :vcs-invalid-diff}))))))

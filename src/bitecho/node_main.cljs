@@ -48,6 +48,7 @@
             [bitecho.transport.sci-plugin :as sci-plugin]
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
+            [bitecho.vcs.patch :as vcs-patch]
             [cljs.reader :as edn]
             [clojure.string :as str]
             [datachannel.api :as api]
@@ -5285,7 +5286,9 @@
                      {:ok? false :error :vcs-mkdir-failed :detail (.-message e)})))
        :write-file! (fn [p bs mode]
                       (try
-                        (node-shell/atomic-write-file! (str p) bs (if (= mode "100755") 0755 0644))
+                        (let [posix-mode (if (= mode "100755") 0755 0644)]
+                          (node-shell/atomic-write-file! (str p) bs posix-mode)
+                          (.chmodSync ^js node-fs (str p) posix-mode))
                         {:ok? true}
                         (catch :default e
                           {:ok? false :error :vcs-write-failed :detail (.-message e)})))
@@ -5307,7 +5310,7 @@
   [verb cmd-map]
   (ln-shared/enrich-artifact-cmd-map verb cmd-map nil node-artifact-io))
 
-(defn- maybe-write-artifact-out-file!
+(defn maybe-write-artifact-out-file!
   "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
    (`node-shell/atomic-write-file!`) and returns `{:applied? true :ok? true :response <compact-receipt>}`.
    On error, fails closed with canonical `:artifact-out-write-failed` + counted Rule 5 `:diagnose`."
@@ -5957,6 +5960,218 @@
           :else
           (fail! "missing-cid-or-path" "provide --cid or --path"))))))
 
+(defn- make-node-vcs-io
+  [state-file state-atom identity]
+  (let [state-dir (when (and state-file (not (str/blank? (str state-file))))
+                    (.dirname node-path (str state-file)))
+        rpc-pk (or (:pubkey-hex identity) (:pubkey identity))
+        rpc-sk (:privkey-bytes identity)
+        has-rpc-creds? (and (string? rpc-pk) (not (str/blank? rpc-pk)) (some? rpc-sk))]
+    {:read-cache-blob!
+     (fn [cid]
+       (if state-file
+         (let [r (hydrate-cache-blob! state-file @state-atom cid {:sync? true})]
+           (if (:hit? r)
+             {:ok? true :bytes (:bytes r)}
+             {:ok? false}))
+         {:ok? false}))
+     :write-cache-blob!
+     (fn [cid bs]
+       (when state-dir
+         (write-cache-blob! state-dir cid bs)))
+     :fetch-remote-blob!
+     (fn [urls cid sub-id cb]
+       (let [norm-cid (str/lower-case (str/trim (str cid)))
+             clean-urls (vec (distinct (keep relay/normalize-relay-base-url urls)))]
+         (letfn [(try-url [rem]
+                   (if (empty? rem)
+                     (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
+                     (let [base (first rem)
+                           legacy-get!
+                           (fn []
+                             (let [bpath (str "/artifact/v1/blob/" norm-cid)
+                                   hdrs (when has-rpc-creds?
+                                          (node-read-auth-headers rpc-pk rpc-sk "GET" bpath sub-id))
+                                   q (when (and (string? sub-id) (not (str/blank? sub-id)))
+                                       (str "?subnet=" (js/encodeURIComponent sub-id)))]
+                               (http-get-bytes!
+                                (str base bpath q) nil 15000 (when hdrs {:headers hdrs})
+                                (fn [res]
+                                  (if (and (:ok? res) (:bytes res))
+                                    (let [u8 (crypto/compact-u8 (:bytes res))
+                                          actual (vcs-patch/blob-cid u8)]
+                                      (if (= actual norm-cid)
+                                        (cb {:ok? true :bytes u8})
+                                        (do
+                                          (swap! state-atom update-in [:diagnostics :remote-blob-cid-mismatch] (fnil inc 0))
+                                          (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
+                                               :detail {:cid norm-cid :actual actual}}))))
+                                    (try-url (rest rem)))))))]
+                       (if has-rpc-creds?
+                         (ln-shared/storage-rpc-get-blob!
+                          state-atom
+                          {:cid norm-cid :subnet sub-id}
+                          {:pubkey-hex rpc-pk
+                           :privkey-bytes rpc-sk
+                           :relay-url base
+                           :relay-only? true
+                           :wire-available? false
+                           :state-snapshot (select-keys @state-atom [:epoch :spend-dacs :faucet-spend-dacs])}
+                          {:send-http-rpc! node-http-rpc-sender!}
+                          (fn [rpc-res]
+                            (cond
+                              (and (:ok? rpc-res) (:bytes rpc-res))
+                              (let [u8 (crypto/compact-u8 (:bytes rpc-res))]
+                                (if (= norm-cid (vcs-patch/blob-cid u8))
+                                  (cb {:ok? true :bytes u8})
+                                  (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
+                                       :detail {:cid norm-cid :actual (vcs-patch/blob-cid u8)}})))
+
+                              (= :blob-cid-mismatch (:error rpc-res))
+                              (cb {:ok? false :error-kw :vcs-blob-hash-mismatch :detail {:cid norm-cid}})
+
+                              (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+                              (cb {:ok? false
+                                   :error-kw :vcs-missing-blob
+                                   :detail {:cid norm-cid
+                                            :status (:status rpc-res)
+                                            :rpc_error (some-> (or (:rpc-error rpc-res) (:error rpc-res)) name)}})
+
+                              :else
+                              (legacy-get!))))
+                         (legacy-get!)))))]
+           (try-url clean-urls))))
+     :put-remote-artifact!
+     (fn [rurl blob ptr sub-id id-map st-snap cb]
+       (post-artifact-to-relay!
+        rurl "artifact-put"
+        {"ok" true
+         "blob" blob
+         "pointer" ptr
+         "subnet_id" sub-id
+         :blob-auth-identity id-map
+         :storage-rpc-state-snapshot (select-keys st-snap [:epoch :spend-dacs :faucet-spend-dacs])}
+        cb))
+     :fetch-remote-pointer-seq!
+     (fn [rurl sub-id ptr-path cb]
+       (let [base (ln-shared/artifact-endpoint-base-url rurl)
+             clean-path (str/replace (str/trim (str ptr-path)) #"^/+" "")]
+         (if-not (and base (not (str/blank? clean-path)))
+           (cb 0)
+           (let [url (str base "/artifact/v1/list?subnet=" (js/encodeURIComponent (str (or sub-id config/default-network-uri)))
+                          "&prefix=" (js/encodeURIComponent clean-path))]
+             (http-get-bytes!
+              url nil 5000 nil
+              (fn [res]
+                (let [parsed (when (and (:ok? res) (:bytes res))
+                               (parse-json-safe (.toString (.from (.-Buffer js/globalThis) (:bytes res)) "utf8")))
+                      ptrs (when (map? parsed) (or (get parsed "pointers") (:pointers parsed)))
+                      matched (some (fn [p]
+                                      (when (= clean-path (or (get p "path") (:path p)))
+                                        (or (get p "seq") (:seq p))))
+                                    ptrs)]
+                  (cb (if (some? matched) (js/parseInt (str matched) 10) 0)))))))))
+     :walk-import-dir!
+     (fn [in-dir {:keys [max-checkout-bytes max-file-bytes max-tree-entries]}]
+       (try
+         (let [root-str (str in-dir)
+               root-st (when (.existsSync node-fs root-str) (.lstatSync node-fs root-str))]
+           (cond
+             (or (nil? root-st) (.isSymbolicLink root-st) (not (.isDirectory root-st)))
+             {:ok? false :error :vcs-invalid-source-dir :detail {:in-dir root-str}}
+
+             :else
+             (let [abs-root (.resolve node-path root-str)]
+               (loop [stack [abs-root]
+                      entries []
+                      total-bytes 0]
+                 (if (empty? stack)
+                   {:ok? true :entries entries}
+                   (let [cur-dir (peek stack)
+                         rem-stack (pop stack)
+                         names (vec (sort (.readdirSync node-fs cur-dir)))
+                         step-res
+                         (loop [ns names
+                                sub-dirs []
+                                acc-entries entries
+                                acc-bytes total-bytes]
+                           (if (empty? ns)
+                             {:ok? true :dirs sub-dirs :entries acc-entries :total-bytes acc-bytes}
+                             (let [nm (first ns)]
+                               (if (= ".git" nm)
+                                 (recur (rest ns) sub-dirs acc-entries acc-bytes)
+                                 (let [full (.join node-path cur-dir nm)
+                                       st (.lstatSync node-fs full)
+                                       rel (.replace (.relative node-path abs-root full)
+                                                     (js/RegExp. "\\\\" "g") "/")]
+                                   (cond
+                                     (.isSymbolicLink st)
+                                     {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
+
+                                     (.isDirectory st)
+                                     (recur (rest ns) (conj sub-dirs full) acc-entries acc-bytes)
+
+                                     (not (.isFile st))
+                                     {:ok? false :error :vcs-invalid-source-dir :detail {:path rel}}
+
+                                     (not (vcs-patch/valid-vcs-path? rel))
+                                     {:ok? false :error :vcs-invalid-path :detail {:path rel}}
+
+                                     (>= (count acc-entries) (long max-tree-entries))
+                                     {:ok? false :error :vcs-tree-too-large
+                                      :detail {:max-tree-entries max-tree-entries}}
+
+                                     :else
+                                     (let [sz (long (.-size st))
+                                           next-tot (+ acc-bytes sz)]
+                                       (cond
+                                         (> sz (long max-file-bytes))
+                                         {:ok? false :error :vcs-file-too-large
+                                          :detail {:path rel :bytes sz :max-file-bytes max-file-bytes}}
+
+                                         (> next-tot (long max-checkout-bytes))
+                                         {:ok? false :error :vcs-checkout-too-large
+                                          :detail {:total-bytes next-tot :max-checkout-bytes max-checkout-bytes}}
+
+                                         :else
+                                         (let [bs (crypto/compact-u8 (.readFileSync node-fs full))
+                                               mode (if (pos? (bit-and (.-mode st) 0111)) "100755" "100644")]
+                                           (recur (rest ns)
+                                                  sub-dirs
+                                                  (conj acc-entries {:path rel :bytes bs :mode mode})
+                                                  next-tot))))))))))]
+                     (if-not (:ok? step-res)
+                       step-res
+                       (recur (into rem-stack (rseq (:dirs step-res)))
+                              (:entries step-res)
+                              (:total-bytes step-res)))))))))
+         (catch :default e
+           {:ok? false :error :vcs-invalid-source-dir :detail {:message (or (.-message e) (str e))}})))
+     :read-patch-file!
+     (fn [patch-file max-bytes]
+       (try
+         (let [p (str patch-file)
+               st (when (.existsSync node-fs p) (.lstatSync node-fs p))]
+           (cond
+             (or (nil? st) (.isSymbolicLink st) (not (.isFile st)))
+             {:ok? false :error :vcs-patch-read-failed :detail {:patch-file p}}
+
+             (> (long (.-size st)) (long max-bytes))
+             {:ok? false :error :vcs-patch-too-large :detail {:patch-file p :bytes (long (.-size st))}}
+
+             :else
+             {:ok? true :diff (.readFileSync node-fs p "utf8")}))
+         (catch :default e
+           {:ok? false :error :vcs-patch-read-failed :detail {:message (or (.-message e) (str e))}})))}))
+
+(defn handle-node-vcs!
+  "BIP-052 Phase A Node.js light-node handler for `vcs` (`fetch`, `import`, `apply`, `checkout`, `export-git`)."
+  [cmd-map state-atom identity state-file relay-url on-done]
+  (ln-shared/execute-vcs-async!
+   cmd-map state-atom identity state-file relay-url
+   (make-node-vcs-io state-file state-atom identity)
+   on-done))
+
 (defn handle-serve-line!
   "Processes a single STDIN or `--cmd-file` JSON line in `serve` mode, invoking `(done-cb resp)` when complete.
    Delegates shared orchestration to `bitecho.shell.light-node-shared/handle-serve-line!`."
@@ -5986,6 +6201,7 @@
       :handle-statusz! handle-node-statusz!
       :handle-artifact-put-chunked! handle-node-artifact-put-chunked!
       :handle-artifact-get-chunked! handle-node-artifact-get-chunked!
+      :handle-vcs! handle-node-vcs!
       :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                  (if (and (= verb "artifact-get") (seq urls))
                                    (hydrate-artifact-get-async!
@@ -8965,6 +9181,7 @@
      :handle-statusz! handle-node-statusz!
      :handle-artifact-put-chunked! handle-node-artifact-put-chunked!
      :handle-artifact-get-chunked! handle-node-artifact-get-chunked!
+     :handle-vcs! handle-node-vcs!
      :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                 (if (and (= verb "artifact-get") (seq urls))
                                   (hydrate-artifact-get-async!

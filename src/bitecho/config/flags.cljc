@@ -202,6 +202,36 @@
     :default 67108864
     :shells #{:node-light :jvm-light}
     :security-relevant? true}
+   {:flag "--in-dir"
+    :config-key :in-dir
+    :type :path
+    :default nil
+    :shells #{:node-light :jvm-light}
+    :security-relevant? false}
+   {:flag "--base-tree-cid"
+    :config-key :base-tree-cid
+    :type :string
+    :default nil
+    :shells #{:node-light :jvm-light}
+    :security-relevant? true}
+   {:flag "--patch"
+    :config-key :patch
+    :type :string
+    :default nil
+    :shells #{:node-light :jvm-light}
+    :security-relevant? false}
+   {:flag "--patch-file"
+    :config-key :patch-file
+    :type :path
+    :default nil
+    :shells #{:node-light :jvm-light}
+    :security-relevant? false}
+   {:flag "--expected-result-tree-cid"
+    :config-key :expected-result-tree-cid
+    :type :string
+    :default nil
+    :shells #{:node-light :jvm-light}
+    :security-relevant? true}
    {:flag "--head-cid"
     :config-key :head-cid
     :type :string

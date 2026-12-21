@@ -40,6 +40,7 @@
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.transport.sci-repl]
             [bitecho.vcs.checkout :as vcs-checkout]
+            [bitecho.vcs.patch :as vcs-patch]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -4220,6 +4221,163 @@
             (catch Exception e
               {:response {"ok" false "error" "manifest-fetch-failed" "detail" (.getMessage e)}})))))))
 
+(defn- make-jvm-vcs-io
+  [state-file state-atom identity]
+  (let [state-dir (when (and state-file (not (str/blank? (str state-file))))
+                    (or (.getParent (io/file (str state-file))) "."))
+        rpc-pk (or (:pubkey-hex identity) (:pubkey identity))
+        rpc-sk (:privkey-bytes identity)
+        rpc-opts {:pubkey-hex rpc-pk :privkey-bytes rpc-sk}]
+    {:read-cache-blob!
+     (fn [cid]
+       (if state-dir
+         (let [r (hydrate-cache-blob! state-dir cid state-atom)]
+           (if (:ok? r)
+             {:ok? true :bytes (get-in r [:blob :blob/bytes])}
+             {:ok? false}))
+         {:ok? false}))
+     :write-cache-blob!
+     (fn [cid bs]
+       (when state-dir
+         (write-cache-blob! state-dir cid bs)))
+     :fetch-remote-blob!
+     (fn [urls cid sub-id cb]
+       (let [norm-cid (str/lower-case (str/trim (str cid)))
+             clean-urls (vec (distinct (keep relay/normalize-relay-base-url urls)))
+             eff-opts (assoc rpc-opts :subnet sub-id)]
+         (loop [rem clean-urls]
+           (if (empty? rem)
+             (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
+             (let [res (fetch-and-hydrate-artifact-blob! state-dir state-atom (first rem) norm-cid eff-opts)]
+               (cond
+                 (:ok? res)
+                 (cb {:ok? true :bytes (:bytes res)})
+
+                 (= "blob-cid-mismatch" (:error res))
+                 (cb {:ok? false :error-kw :vcs-blob-hash-mismatch
+                      :detail {:cid norm-cid :actual (:actual-cid res)}})
+
+                 :else
+                 (recur (rest rem))))))))
+     :put-remote-artifact!
+     (fn [rurl blob ptr sub-id id-map st-snap cb]
+       (cb (post-artifact-to-relay!
+            rurl "artifact-put"
+            {"ok" true
+             "blob" blob
+             "pointer" ptr
+             "subnet_id" sub-id
+             :blob-auth-identity id-map
+             :storage-rpc-state-snapshot (select-keys st-snap [:epoch :spend-dacs :faucet-spend-dacs])})))
+     :fetch-remote-pointer-seq!
+     (fn [rurl sub-id ptr-path cb]
+       (cb (or (fetch-relay-pointer-seq rurl ptr-path sub-id) 0)))
+     :walk-import-dir!
+     (fn [in-dir {:keys [max-checkout-bytes max-file-bytes max-tree-entries]}]
+       (try
+         (let [root-f (io/file (str in-dir))
+               root-p (.toPath root-f)
+               nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+           (if (or (not (Files/exists root-p nofollow))
+                   (Files/isSymbolicLink root-p)
+                   (not (Files/isDirectory root-p nofollow)))
+             {:ok? false :error :vcs-invalid-source-dir :detail {:in-dir (str in-dir)}}
+             (let [abs-root (.toAbsolutePath (.normalize root-p))]
+               (loop [stack [abs-root]
+                      entries []
+                      total-bytes 0]
+                 (if (empty? stack)
+                   {:ok? true :entries entries}
+                   (let [^java.nio.file.Path cur (peek stack)
+                         rem-stack (pop stack)
+                         ^java.io.File cur-f (.toFile cur)
+                         children (vec (sort-by #(.getName ^java.io.File %) (or (.listFiles cur-f) [])))
+                         step-res
+                         (loop [cs children
+                                sub-dirs []
+                                acc-entries entries
+                                acc-bytes total-bytes]
+                           (if (empty? cs)
+                             {:ok? true :dirs sub-dirs :entries acc-entries :total-bytes acc-bytes}
+                             (let [^java.io.File cf (first cs)
+                                   nm (.getName cf)]
+                               (if (= ".git" nm)
+                                 (recur (rest cs) sub-dirs acc-entries acc-bytes)
+                                 (let [cp (.normalize (.toPath cf))
+                                       rel (str/replace (str (.relativize abs-root (.toAbsolutePath cp))) "\\" "/")]
+                                   (cond
+                                     (Files/isSymbolicLink cp)
+                                     {:ok? false :error :vcs-symlink-not-supported :detail {:path rel}}
+
+                                     (Files/isDirectory cp nofollow)
+                                     (recur (rest cs) (conj sub-dirs (.toAbsolutePath cp)) acc-entries acc-bytes)
+
+                                     (not (Files/isRegularFile cp nofollow))
+                                     {:ok? false :error :vcs-invalid-source-dir :detail {:path rel}}
+
+                                     (not (vcs-patch/valid-vcs-path? rel))
+                                     {:ok? false :error :vcs-invalid-path :detail {:path rel}}
+
+                                     (>= (count acc-entries) (long max-tree-entries))
+                                     {:ok? false :error :vcs-tree-too-large
+                                      :detail {:max-tree-entries max-tree-entries}}
+
+                                     :else
+                                     (let [sz (long (Files/size cp))
+                                           next-tot (+ acc-bytes sz)]
+                                       (cond
+                                         (> sz (long max-file-bytes))
+                                         {:ok? false :error :vcs-file-too-large
+                                          :detail {:path rel :bytes sz :max-file-bytes max-file-bytes}}
+
+                                         (> next-tot (long max-checkout-bytes))
+                                         {:ok? false :error :vcs-checkout-too-large
+                                          :detail {:total-bytes next-tot :max-checkout-bytes max-checkout-bytes}}
+
+                                         :else
+                                         (let [bs (Files/readAllBytes cp)
+                                               mode (if (.canExecute cf) "100755" "100644")]
+                                           (recur (rest cs)
+                                                  sub-dirs
+                                                  (conj acc-entries {:path rel :bytes bs :mode mode})
+                                                  next-tot))))))))))]
+                     (if-not (:ok? step-res)
+                       step-res
+                       (recur (into rem-stack (rseq (:dirs step-res)))
+                              (:entries step-res)
+                              (:total-bytes step-res)))))))))
+         (catch Exception e
+           {:ok? false :error :vcs-invalid-source-dir :detail {:message (.getMessage e)}})))
+     :read-patch-file!
+     (fn [patch-file max-bytes]
+       (try
+         (let [f (io/file (str patch-file))
+               p (.toPath f)
+               nofollow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+           (cond
+             (or (not (Files/exists p nofollow))
+                 (Files/isSymbolicLink p)
+                 (not (Files/isRegularFile p nofollow)))
+             {:ok? false :error :vcs-patch-read-failed :detail {:patch-file (str patch-file)}}
+
+             (> (long (Files/size p)) (long max-bytes))
+             {:ok? false :error :vcs-patch-too-large :detail {:patch-file (str patch-file) :bytes (long (Files/size p))}}
+
+             :else
+             {:ok? true :diff (String. (Files/readAllBytes p) StandardCharsets/UTF_8)}))
+         (catch Exception e
+           {:ok? false :error :vcs-patch-read-failed :detail {:message (.getMessage e)}})))}))
+
+(defn handle-jvm-vcs!
+  "BIP-052 Phase A JVM light-node handler for `vcs` (`fetch`, `import`, `apply`, `checkout`, `export-git`)."
+  [cmd-map state-atom identity state-file relay-url]
+  (let [p (promise)]
+    (ln-shared/execute-vcs-async!
+     cmd-map state-atom identity state-file relay-url
+     (make-jvm-vcs-io state-file state-atom identity)
+     #(deliver p %))
+    @p))
+
 (defn handle-serve-line!
   "Processes a single STDIN, --cmd-file JSON line, or control-socket command map in serve mode,
    delegating shared orchestration to `bitecho.shell.light-node-shared/handle-serve-line!`."
@@ -4251,6 +4409,8 @@
                                       (on-done (handle-jvm-artifact-put-chunked! m sa id rurl)))
       :handle-artifact-get-chunked! (fn [m sa id rurl on-done]
                                       (on-done (handle-jvm-artifact-get-chunked! m sa id rurl)))
+      :handle-vcs! (fn [m sa id sf rurl on-done]
+                     (on-done (handle-jvm-vcs! m sa id sf rurl)))
       :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                  (on-done (maybe-hydrate-state-for-read! (or (.getParent (io/file sf)) ".") sa verb m urls (:identity ctx))))
       :hydrate-pointer-readthrough! (fn [sa verb m urls on-done]
@@ -5418,6 +5578,8 @@
                                      (binding [*out* *err*] (on-done (handle-jvm-artifact-put-chunked! m sa id rurl))))
      :handle-artifact-get-chunked! (fn [m sa id rurl on-done]
                                      (binding [*out* *err*] (on-done (handle-jvm-artifact-get-chunked! m sa id rurl))))
+     :handle-vcs! (fn [m sa id sf rurl on-done]
+                    (binding [*out* *err*] (on-done (handle-jvm-vcs! m sa id sf rurl))))
      :hydrate-state-for-read! (fn [sf sa verb m urls on-done]
                                 (on-done (maybe-hydrate-state-for-read!
                                           (or (.getParent (io/file sf)) ".") sa verb m urls

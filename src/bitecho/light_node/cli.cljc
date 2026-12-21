@@ -304,6 +304,7 @@
    "--deploy-channel" "--deploy-grace-until-epoch" "--max-config-seq-floor-jump"
    "--cold-root-recovery-cid" "--lkg-recovery"
    "--tree-cid" "--out-dir" "--max-checkout-bytes"
+   "--in-dir" "--base-tree-cid" "--patch" "--patch-file" "--expected-result-tree-cid"
    "--head-cid" "--reader-pubkey" "--max-snapshots"
    "--node-role" "--retention-max-entries" "--retention-max-bytes" "--rotate-every"
    "--grace-epochs" "--lkg-cid" "--walk-depth-cap" "--owner-pubkey" "--cache-incentive"
@@ -502,9 +503,13 @@
               default-val
 
               (= t flag)
-              (if (and (seq (rest toks)) (not (str/starts-with? (str (second toks)) "--")))
-                (second toks)
-                default-val)
+              (let [nxt (second toks)]
+                (if (and (seq (rest toks))
+                         (or (not (str/starts-with? (str nxt) "--"))
+                             (and (= flag "--patch")
+                                  (not (contains? ctl-allowed-flags-set (first (str/split (str nxt) #"=" 2)))))))
+                  nxt
+                  default-val))
 
               (and (string? t) (str/starts-with? t eq-prefix))
               (subs t (count eq-prefix))
@@ -2535,9 +2540,21 @@
       (let [sub (when (and (seq clean-tokens)
                            (not (str/starts-with? (str (first clean-tokens)) "--")))
                   (str (first clean-tokens)))
-            tcid (extract-flag-value clean-tokens "--tree-cid" nil)
+            tcid (or (extract-flag-value clean-tokens "--tree-cid" nil)
+                     (when (= sub "fetch")
+                       (extract-flag-value clean-tokens "--cid" nil)))
+            btcid (extract-flag-value clean-tokens "--base-tree-cid" nil)
+            exp-cid (extract-flag-value clean-tokens "--expected-result-tree-cid" nil)
             odir (extract-flag-value clean-tokens "--out-dir" nil)
+            idir (extract-flag-value clean-tokens "--in-dir" nil)
             ofile (extract-flag-value clean-tokens "--out" nil)
+            pstr (extract-flag-value clean-tokens "--patch" nil)
+            pfile (extract-flag-value clean-tokens "--patch-file" nil)
+            ptr-path (extract-flag-value clean-tokens "--path" nil)
+            seq-val (extract-flag-value clean-tokens "--seq" nil)
+            burn-val (extract-flag-value clean-tokens "--burn" nil)
+            local-only? (boolean (explicit-bool-flag clean-tokens "--local-only"))
+            sync? (boolean (explicit-bool-flag clean-tokens "--sync"))
             mcap (extract-flag-value clean-tokens "--max-checkout-bytes" nil)
             sub-id (or (extract-flag-value clean-tokens "--subnet-id" nil)
                        (extract-flag-value clean-tokens "--subnet" nil))]
@@ -2546,8 +2563,18 @@
                  "tokens" (into ["vcs"] (map str clean-tokens))}
           sub (assoc "subcommand" sub)
           tcid (assoc "tree_cid" tcid)
+          btcid (assoc "base_tree_cid" btcid)
+          exp-cid (assoc "expected_result_tree_cid" exp-cid)
           odir (assoc "out_dir" odir)
+          idir (assoc "in_dir" idir)
           ofile (assoc "out" ofile)
+          pstr (assoc "patch" pstr)
+          pfile (assoc "patch_file" pfile)
+          ptr-path (assoc "path" ptr-path)
+          (some? seq-val) (assoc "seq" seq-val)
+          (some? burn-val) (assoc "burn" burn-val)
+          local-only? (assoc "local_only" true)
+          sync? (assoc "sync" true)
           mcap (assoc "max_checkout_bytes" mcap)
           sub-id (assoc "subnet_id" sub-id)))
 
@@ -2935,11 +2962,11 @@
     "canonical_verb" "get"
     "example" "bitecho-light-node ctl --state-dir /tmp/ln telemetry-reconstruct --subnet-id bitecho.org/observability --head-cid <cid> --max-snapshots 32"}
    "vcs"
-   {"summary" "Materialize a verified BIP-052 `:edn-tree-v1` checkout or export a deterministic Git fast-import stream (`checkout`, `export-git`)."
-    "usage" "bitecho-light-node ctl --state-dir <dir> vcs <checkout|export-git> --tree-cid <cid> (--out-dir <dir> | --out <file>) [--max-checkout-bytes <n>]"
-    "key_flags" ["--state-dir" "--tree-cid" "--out-dir" "--out" "--max-checkout-bytes"]
+   {"summary" "Fetch, import, patch-apply, checkout, or export verified BIP-052 `:vcs/tree` repositories (`fetch`, `import`, `apply`, `checkout`, `export-git`)."
+    "usage" "bitecho-light-node ctl --state-dir <dir> vcs <checkout|export-git|fetch|import|apply> [--tree-cid <cid>] [--in-dir <dir>] [--base-tree-cid <cid> (--patch <str> | --patch-file <file>)] [--out-dir <dir> | --out <file>] [--subnet-id <s>] [--path <p>] [--max-checkout-bytes <n>]"
+    "key_flags" ["--state-dir" "--tree-cid" "--out-dir" "--out" "--in-dir" "--base-tree-cid" "--patch" "--patch-file" "--expected-result-tree-cid" "--max-checkout-bytes" "--subnet-id" "--path" "--local-only"]
     "canonical_verb" "get"
-    "example" "bitecho-light-node ctl --state-dir /tmp/ln vcs checkout --tree-cid <cid> --out-dir /tmp/repo"}
+    "example" "bitecho-light-node ctl --state-dir /tmp/ln vcs fetch --tree-cid <cid> --subnet-id bitecho.org/dev"}
    "plugin"
    {"summary" "Manage operator-pinned BIP-056 live-loaded SCI RPC plugins (`install`, `enable`, `disable`, `rollback`, `remove`, `list`, `status`)."
     "usage" "bitecho-light-node ctl --state-dir <dir> plugin <install|enable|disable|rollback|remove|list|status> [--name <service-id>] [--file <manifest>] [--in <source>] [--cid <cid>] [--authority <pk>] [--subnet-id <subnet>] [--mode <caps-csv>]"

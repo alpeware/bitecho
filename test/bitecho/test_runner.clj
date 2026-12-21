@@ -30,6 +30,7 @@
             [bitecho.bip047-phase3c-test]
             [bitecho.bip047-pqc-crypto-agility-test]
             [bitecho.bip048-wave1-schema-kernel-test]
+            [bitecho.bip052-phase-a-vcs-cli-and-fetch-test]
             [bitecho.bip053-m1-devops-idempotency-and-host-ops-test]
             [bitecho.bip053-pr1-peer-rpc-policy-and-sci-test]
             [bitecho.bip053-pr2-e2ee-peer-rpc-and-shells-test]

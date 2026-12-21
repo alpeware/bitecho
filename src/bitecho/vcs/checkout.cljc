@@ -7,6 +7,8 @@
             [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
             [bitecho.vcs.patch :as vcs-patch]
+            #?(:clj [clojure.edn :as edn]
+               :cljs [cljs.reader :as edn])
             [clojure.string :as str]))
 
 (def max-safe-integer
@@ -260,10 +262,181 @@
                        (when (and (js/Number.isSafeInteger v) (pos? v)) v)))]
       (when (safe-pos-int? n) n))))
 
+(defn- parse-safe-nat-long-str
+  [s]
+  (when (and (string? s) (re-matches #"[0-9]{1,16}" s))
+    (let [n #?(:clj (try (Long/parseLong s) (catch Exception _ nil))
+               :cljs (let [v (js/Number s)]
+                       (when (and (js/Number.isSafeInteger v) (>= v 0)) v)))]
+      (when (safe-nat-int? n) n))))
+
+(defn- normalize-vcs-opt-path
+  [raw-path]
+  (when (some? raw-path)
+    (let [trimmed (str/trim (str raw-path))
+          stripped (str/replace trimmed #"^/+" "")]
+      (cond
+        (or (str/blank? stripped)
+            (str/includes? trimmed "..")
+            (str/includes? trimmed "\u0000")
+            (str/includes? trimmed "\\"))
+        {:ok? false :error :vcs-invalid-path :detail {:path raw-path}}
+
+        :else
+        {:ok? true :path stripped}))))
+
+(defn decode-and-validate-vcs-tree
+  "BIP-052 Phase A: Purely decodes EDN or canonical Fressian `:vcs/tree` bytes and
+   validates closed schema, path hygiene, string modes, CIDs, and optional tree-cid."
+  ([raw-bytes]
+   (decode-and-validate-vcs-tree raw-bytes {}))
+  ([raw-bytes opts]
+   (if-not raw-bytes
+     {:ok? false :error :vcs-invalid-tree-blob}
+     (let [tree (or (try
+                      (let [m (edn/read-string (fressian/bytes->utf8 raw-bytes))]
+                        (when (map? m) m))
+                      (catch #?(:clj Exception :cljs :default) _ nil))
+                    (try
+                      (let [m (fressian/decode-wire raw-bytes)]
+                        (when (map? m) m))
+                      (catch #?(:clj Exception :cljs :default) _ nil)))]
+       (if-not (map? tree)
+         {:ok? false :error :vcs-invalid-tree-blob}
+         (let [v (vcs-patch/validate-tree tree (or opts {}))]
+           (if-not (:ok? v)
+             v
+             {:ok? true
+              :tree tree
+              :tree-cid (:tree-cid v)})))))))
+
+(defn build-vcs-tree-from-files
+  "BIP-052 Phase A: Purely validates scanned `{:path :bytes :mode}` entries, enforces
+   per-file and aggregate size/count caps fail-closed, builds canonical `:vcs/tree`,
+   and encodes deterministic Fressian tree blob bytes whose CID equals `:tree-cid`."
+  ([file-entries]
+   (build-vcs-tree-from-files file-entries {}))
+  ([file-entries {:keys [max-file-bytes max-tree-entries max-checkout-bytes]
+                  :or {max-file-bytes vcs-patch/default-max-file-bytes
+                       max-tree-entries vcs-patch/default-max-tree-entries
+                       max-checkout-bytes default-max-checkout-bytes}}]
+   (cond
+     (not (safe-pos-int? max-file-bytes))
+     {:ok? false :error :vcs-invalid-checkout-cap :detail {:max-file-bytes max-file-bytes}}
+
+     (not (safe-pos-int? max-checkout-bytes))
+     {:ok? false :error :vcs-invalid-checkout-cap :detail {:max-checkout-bytes max-checkout-bytes}}
+
+     (not (sequential? file-entries))
+     {:ok? false :error :vcs-invalid-source-dir}
+
+     (> (count file-entries) (long max-tree-entries))
+     {:ok? false :error :vcs-tree-too-large
+      :detail {:entries (count file-entries) :max-tree-entries max-tree-entries}}
+
+     :else
+     (let [sorted-entries (sort-by #(str (:path %)) file-entries)
+           file-cap (long max-file-bytes)
+           total-cap (long max-checkout-bytes)]
+       (loop [rem sorted-entries
+              entries (sorted-map)
+              file-blobs {}
+              total-bytes 0]
+         (if (empty? rem)
+           (let [base-tree {:schema vcs-patch/tree-schema
+                            :entries entries}
+                 enc (vcs-patch/encode-tree-blob base-tree)]
+             (if-not (:ok? enc)
+               enc
+               {:ok? true
+                :tree (:tree enc)
+                :tree-cid (:tree-cid enc)
+                :tree-blob (:blob enc)
+                :file-blobs file-blobs
+                :files-count (count entries)
+                :total-bytes total-bytes}))
+           (let [{:keys [path bytes mode]} (first rem)
+                 eff-mode (or mode "100644")]
+             (cond
+               (not (vcs-patch/valid-vcs-path? path))
+               {:ok? false :error :vcs-invalid-path :detail {:path path}}
+
+               (contains? entries path)
+               {:ok? false :error :vcs-duplicate-import-path :detail {:path path}}
+
+               (not (contains? vcs-patch/valid-modes eff-mode))
+               {:ok? false :error :vcs-invalid-mode :detail {:path path :mode eff-mode}}
+
+               (not (fressian/bytes? bytes))
+               {:ok? false :error :vcs-invalid-file-bytes :detail {:path path}}
+
+               :else
+               (let [sz (fressian/count-bytes bytes)
+                     next-total (+ total-bytes sz)]
+                 (cond
+                   (> sz file-cap)
+                   {:ok? false :error :vcs-file-too-large
+                    :detail {:path path :bytes sz :max-file-bytes file-cap}}
+
+                   (> next-total total-cap)
+                   {:ok? false :error :vcs-checkout-too-large
+                    :detail {:total-bytes next-total :max-checkout-bytes total-cap}}
+
+                   :else
+                   (let [cid (vcs-patch/blob-cid bytes)
+                         blob-map {:blob/cid cid
+                                   :blob/bytes bytes
+                                   :blob/media-type "application/octet-stream"}]
+                     (recur (rest rem)
+                            (assoc entries path {:cid cid :mode eff-mode})
+                            (assoc file-blobs cid blob-map)
+                            next-total))))))))))))
+
+(defn- split-vcs-tokens-opts-and-pos
+  [rest-toks]
+  (loop [xs rest-toks
+         opts {}
+         pos []
+         after-double-dash? false]
+    (if (empty? xs)
+      {:opts opts :pos pos}
+      (let [t (first xs)]
+        (cond
+          after-double-dash?
+          (recur (subvec xs 1) opts (conj pos t) true)
+
+          (= t "--")
+          (recur (subvec xs 1) opts pos true)
+
+          (and (str/starts-with? t "--") (str/includes? t "="))
+          (let [[k v] (str/split t #"=" 2)]
+            (recur (subvec xs 1) (assoc opts k v) pos false))
+
+          (str/starts-with? t "--")
+          (let [val-flag? (contains? schema/value-taking-cli-flags t)
+                nxt (second xs)
+                takes-next? (and (seq (rest xs))
+                                 (or (not (str/starts-with? nxt "--"))
+                                     (and val-flag?
+                                          (= t "--patch")
+                                          (not (contains? cli/ctl-allowed-flags-set (first (str/split nxt #"=" 2)))))))]
+            (cond
+              (and val-flag? takes-next?)
+              (recur (subvec xs 2) (assoc opts t nxt) pos false)
+
+              val-flag?
+              {:error {:ok? false :error :vcs-missing-flag-value :detail {:flag t}}}
+
+              :else
+              (recur (subvec xs 1) (assoc opts t true) pos false)))
+
+          :else
+          (recur (subvec xs 1) opts (conj pos t) false))))))
+
 (defn parse-vcs-ctl-command
-  "Purely parses `ctl vcs checkout` and `ctl vcs export-git` token vectors, validating
-   flags against `bitecho.light-node.cli/validate-ctl-flags`, 64-hex `--tree-cid`,
-   destination path, and `--max-checkout-bytes`."
+  "Purely parses `ctl vcs` subcommands (`checkout`, `export-git`, `fetch`, `import`, `apply`),
+   validating flags against `bitecho.light-node.cli/validate-ctl-flags`, 64-hex CIDs, paths,
+   byte caps, burn, and seq fail-closed."
   [tokens]
   (let [toks (vec (map str tokens))]
     (cond
@@ -276,52 +449,133 @@
             flag-chk (cli/validate-ctl-flags "ctl" rest-toks)]
         (if-not (:ok? flag-chk)
           {:ok? false :error :vcs-unknown-cli-flag :detail flag-chk}
-          (let [{:keys [opts pos]}
-                (loop [xs rest-toks
-                       opts {}
-                       pos []]
-                  (if (empty? xs)
-                    {:opts opts :pos pos}
-                    (let [t (first xs)]
-                      (if (str/starts-with? t "--")
-                        (if (and (seq (rest xs)) (not (str/starts-with? (second xs) "--")))
-                          (recur (subvec xs 2) (assoc opts t (second xs)) pos)
-                          (recur (subvec xs 1) (assoc opts t true) pos))
-                        (recur (subvec xs 1) opts (conj pos t))))))
-                raw-cid (or (get opts "--tree-cid") (first pos))
-                raw-cap (get opts "--max-checkout-bytes")
-                eff-cap (if (some? raw-cap)
-                          (parse-safe-pos-long-str (str raw-cap))
-                          default-max-checkout-bytes)]
-            (cond
-              (not (schema/valid-cid64? raw-cid))
-              {:ok? false :error :vcs-invalid-cid :detail {:tree-cid raw-cid}}
+          (let [split-res (split-vcs-tokens-opts-and-pos rest-toks)]
+            (if-let [split-err (:error split-res)]
+              split-err
+              (let [{:keys [opts pos]} split-res
+                    raw-cap (get opts "--max-checkout-bytes")
+                    eff-cap (if (some? raw-cap)
+                              (parse-safe-pos-long-str (str raw-cap))
+                              default-max-checkout-bytes)
+                    raw-sub (or (get opts "--subnet-id") (get opts "--subnet"))
+                    subnet-id (when (and (some? raw-sub) (not (str/blank? (str raw-sub))))
+                                (str/trim (str raw-sub)))
+                    local-only? (boolean (or (true? (get opts "--local-only"))
+                                             (= "true" (some-> (get opts "--local-only") str str/trim str/lower-case))))
+                    sync? (boolean (or (true? (get opts "--sync"))
+                                       (= "true" (some-> (get opts "--sync") str str/trim str/lower-case))))
+                    raw-seq (get opts "--seq")
+                    parsed-seq (when (some? raw-seq) (parse-safe-pos-long-str (str raw-seq)))
+                    raw-burn (get opts "--burn")
+                    parsed-burn (when (some? raw-burn) (parse-safe-nat-long-str (str raw-burn)))
+                    path-chk (normalize-vcs-opt-path (get opts "--path"))]
+                (cond
+                  (nil? eff-cap)
+                  {:ok? false :error :vcs-invalid-checkout-cap :detail {:max-checkout-bytes raw-cap}}
 
-              (nil? eff-cap)
-              {:ok? false :error :vcs-invalid-checkout-cap :detail {:max-checkout-bytes raw-cap}}
+                  (and (some? raw-seq) (nil? parsed-seq))
+                  {:ok? false :error :vcs-invalid-seq :detail {:seq raw-seq}}
 
-              (= sub "checkout")
-              (let [out-dir (or (get opts "--out-dir") (second pos))]
-                (if (or (not (string? out-dir)) (str/blank? out-dir) (str/includes? out-dir "\u0000"))
-                  {:ok? false :error :vcs-invalid-dest-dir :detail {:out-dir out-dir}}
-                  {:ok? true
-                   :op :vcs/checkout
-                   :tree-cid (str/lower-case raw-cid)
-                   :out-dir out-dir
-                   :max-checkout-bytes eff-cap}))
+                  (and (some? raw-burn) (nil? parsed-burn))
+                  {:ok? false :error :vcs-invalid-burn :detail {:burn raw-burn}}
 
-              (= sub "export-git")
-              (let [out-file (or (get opts "--out") (second pos))]
-                (if (or (not (string? out-file)) (str/blank? out-file) (str/includes? out-file "\u0000"))
-                  {:ok? false :error :vcs-invalid-dest-dir :detail {:out out-file}}
-                  {:ok? true
-                   :op :vcs/export-git
-                   :tree-cid (str/lower-case raw-cid)
-                   :out out-file
-                   :max-checkout-bytes eff-cap}))
+                  (and path-chk (false? (:ok? path-chk)))
+                  path-chk
 
-              :else
-              {:ok? false :error :vcs-unknown-subcommand :detail {:subcommand sub}})))))))
+                  (or (= sub "checkout") (= sub "export-git") (= sub "fetch"))
+                  (let [raw-cid (or (get opts "--tree-cid")
+                                    (when (= sub "fetch") (get opts "--cid"))
+                                    (first pos))]
+                    (cond
+                      (not (schema/valid-cid64? raw-cid))
+                      {:ok? false :error :vcs-invalid-cid :detail {:tree-cid raw-cid}}
+
+                      (= sub "fetch")
+                      (cond-> {:ok? true
+                               :op :vcs/fetch
+                               :tree-cid (str/lower-case raw-cid)
+                               :max-checkout-bytes eff-cap
+                               :local-only? local-only?
+                               :sync? sync?}
+                        subnet-id (assoc :subnet-id subnet-id))
+
+                      (= sub "checkout")
+                      (let [out-dir (or (get opts "--out-dir") (second pos))]
+                        (if (or (not (string? out-dir)) (str/blank? out-dir) (str/includes? out-dir "\u0000"))
+                          {:ok? false :error :vcs-invalid-dest-dir :detail {:out-dir out-dir}}
+                          (cond-> {:ok? true
+                                   :op :vcs/checkout
+                                   :tree-cid (str/lower-case raw-cid)
+                                   :out-dir out-dir
+                                   :max-checkout-bytes eff-cap
+                                   :local-only? local-only?
+                                   :sync? sync?}
+                            subnet-id (assoc :subnet-id subnet-id))))
+
+                      (= sub "export-git")
+                      (let [out-file (or (get opts "--out") (second pos))]
+                        (if (or (not (string? out-file)) (str/blank? out-file) (str/includes? out-file "\u0000"))
+                          {:ok? false :error :vcs-invalid-dest-dir :detail {:out out-file}}
+                          (cond-> {:ok? true
+                                   :op :vcs/export-git
+                                   :tree-cid (str/lower-case raw-cid)
+                                   :out out-file
+                                   :max-checkout-bytes eff-cap
+                                   :local-only? local-only?
+                                   :sync? sync?}
+                            subnet-id (assoc :subnet-id subnet-id))))))
+
+                  (= sub "import")
+                  (let [in-dir (or (get opts "--in-dir") (first pos))]
+                    (if (or (not (string? in-dir)) (str/blank? in-dir) (str/includes? in-dir "\u0000"))
+                      {:ok? false :error :vcs-invalid-source-dir :detail {:in-dir in-dir}}
+                      (cond-> {:ok? true
+                               :op :vcs/import
+                               :in-dir in-dir
+                               :max-checkout-bytes eff-cap
+                               :local-only? local-only?}
+                        subnet-id (assoc :subnet-id subnet-id)
+                        path-chk (assoc :path (:path path-chk))
+                        (some? parsed-seq) (assoc :seq parsed-seq)
+                        (some? parsed-burn) (assoc :burn parsed-burn))))
+
+                  (= sub "apply")
+                  (let [raw-base (or (get opts "--base-tree-cid") (get opts "--tree-cid") (first pos))
+                        raw-exp (get opts "--expected-result-tree-cid")
+                        patch-str (get opts "--patch")
+                        patch-file (get opts "--patch-file")
+                        has-patch-str? (and (string? patch-str) (not (str/blank? patch-str)))
+                        has-patch-file? (and (string? patch-file)
+                                             (not (str/blank? patch-file))
+                                             (not (str/includes? patch-file "\u0000")))]
+                    (cond
+                      (not (schema/valid-cid64? raw-base))
+                      {:ok? false :error :vcs-invalid-cid :detail {:base-tree-cid raw-base}}
+
+                      (and (some? raw-exp) (not (schema/valid-cid64? raw-exp)))
+                      {:ok? false :error :vcs-invalid-cid :detail {:expected-result-tree-cid raw-exp}}
+
+                      (= has-patch-str? has-patch-file?)
+                      {:ok? false :error :vcs-invalid-patch-source
+                       :detail {:has-patch has-patch-str? :has-patch-file has-patch-file?}}
+
+                      :else
+                      (cond-> {:ok? true
+                               :op :vcs/apply
+                               :base-tree-cid (str/lower-case raw-base)
+                               :max-checkout-bytes eff-cap
+                               :local-only? local-only?
+                               :sync? sync?}
+                        has-patch-str? (assoc :patch patch-str)
+                        has-patch-file? (assoc :patch-file patch-file)
+                        (some? raw-exp) (assoc :expected-result-tree-cid (str/lower-case raw-exp))
+                        subnet-id (assoc :subnet-id subnet-id)
+                        path-chk (assoc :path (:path path-chk))
+                        (some? parsed-seq) (assoc :seq parsed-seq)
+                        (some? parsed-burn) (assoc :burn parsed-burn))))
+
+                  :else
+                  {:ok? false :error :vcs-unknown-subcommand :detail {:subcommand sub}})))))))))
 
 ;; =============================================================================
 ;; Pure Datalog Lifecycle Entity Projection (BIP-052 §2.3.1)

@@ -444,6 +444,8 @@
     "--max-events-log-bytes" "--state-save-warn-ms" "--ctl-warn-ms"
     "--event-loop-lag-warn-ms" "--snapshot-encode-warn-ms"
     "--head-cid" "--reader-pubkey" "--max-snapshots"
+    "--tree-cid" "--out-dir" "--max-checkout-bytes"
+    "--in-dir" "--base-tree-cid" "--patch" "--patch-file" "--expected-result-tree-cid"
     "--expr" "--allow" "--tier" "--payload" "--req-id" "--ttl-ms"
     "--media-type" "--mealy-workspace-roots" "--mealy-dev-members"})
 

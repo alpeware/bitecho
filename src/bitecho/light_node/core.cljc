@@ -44,6 +44,7 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.transport.peer-rpc :as peer-rpc]
             [bitecho.vcs.checkout :as vcs-checkout]
+            [bitecho.vcs.patch :as vcs-patch]
             [clojure.edn :as edn]
             [clojure.string :as str]
             [datachannel.mdns :as mdns]
@@ -12375,109 +12376,405 @@
                  :net-envelopes []
                  :stdout-events []}))))))))
 
-(defn- vcs-blob-bytes
+(defn vcs-blob-bytes
+  "Purely extracts raw blob bytes for `cid` from hot `:artifact-blobs`, `:blobs`, or `:storage-blobs`."
   [state cid]
-  (let [raw (or (get-in state [:artifact-blobs cid])
-                (get-in state [:blobs cid])
-                (get-in state [:storage-blobs cid]))]
+  (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))
+        raw (when norm-cid
+              (or (get-in state [:artifact-blobs norm-cid])
+                  (get-in state [:blobs norm-cid])
+                  (get-in state [:storage-blobs norm-cid])))]
     (cond
       (nil? raw) nil
       (map? raw) (or (:blob/bytes raw) (:bytes raw))
       :else raw)))
 
-(defn- decode-vcs-tree-blob
-  [raw-bytes]
-  (when raw-bytes
-    (or (try
-          (let [m (edn/read-string (fressian/bytes->utf8 raw-bytes))]
-            (when (map? m) m))
-          (catch #?(:clj Exception :cljs :default) _ nil))
-        (try
-          (let [m (fressian/decode-wire raw-bytes)]
-            (when (map? m) m))
-          (catch #?(:clj Exception :cljs :default) _ nil)))))
+(defn vcs-cmd-tokens
+  "Purely normalizes a `vcs` command map into the canonical token vector expected by
+   `bitecho.vcs.checkout/parse-vcs-ctl-command`."
+  [cmd-map]
+  (or (when-let [t (or (get cmd-map "tokens") (:tokens cmd-map))]
+        (when (sequential? t) (vec (map str t))))
+      (let [sub (or (get cmd-map "subcommand") (:subcommand cmd-map))
+            tcid (or (get cmd-map "tree_cid") (:tree-cid cmd-map))
+            btcid (or (get cmd-map "base_tree_cid") (:base-tree-cid cmd-map))
+            exp-cid (or (get cmd-map "expected_result_tree_cid") (:expected-result-tree-cid cmd-map))
+            odir (or (get cmd-map "out_dir") (:out-dir cmd-map))
+            idir (or (get cmd-map "in_dir") (:in-dir cmd-map))
+            ofile (or (get cmd-map "out") (:out cmd-map))
+            pstr (or (get cmd-map "patch") (:patch cmd-map))
+            pfile (or (get cmd-map "patch_file") (:patch-file cmd-map))
+            ptr-path (or (get cmd-map "path") (:path cmd-map))
+            seq-v (or (get cmd-map "seq") (:seq cmd-map))
+            burn-v (or (get cmd-map "burn") (:burn cmd-map))
+            local-only? (boolean (or (true? (get cmd-map "local_only"))
+                                     (true? (get cmd-map "local-only"))
+                                     (true? (:local-only cmd-map))))
+            sync? (boolean (or (true? (get cmd-map "sync"))
+                               (true? (:sync cmd-map))
+                               (true? (:sync? cmd-map))))
+            mcap (or (get cmd-map "max_checkout_bytes") (:max-checkout-bytes cmd-map))
+            sub-id (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map))]
+        (cond-> ["vcs"]
+          sub (conj (str sub))
+          tcid (into ["--tree-cid" (str tcid)])
+          btcid (into ["--base-tree-cid" (str btcid)])
+          exp-cid (into ["--expected-result-tree-cid" (str exp-cid)])
+          odir (into ["--out-dir" (str odir)])
+          idir (into ["--in-dir" (str idir)])
+          ofile (into ["--out" (str ofile)])
+          (some? pstr) (into ["--patch" (str pstr)])
+          pfile (into ["--patch-file" (str pfile)])
+          ptr-path (into ["--path" (str ptr-path)])
+          (some? seq-v) (into ["--seq" (str seq-v)])
+          (some? burn-v) (into ["--burn" (str burn-v)])
+          local-only? (conj "--local-only")
+          sync? (conj "--sync")
+          mcap (into ["--max-checkout-bytes" (str mcap)])
+          sub-id (into ["--subnet-id" (str sub-id)])))))
+
+(defn vcs-fail-response
+  "Pure Rule-5 failure helper incrementing `[:diagnostics err-k]` and emitting `:diagnose`."
+  [state err-k & [detail op-name]]
+  {:ok? false
+   :state (update-in state [:diagnostics err-k] (fnil inc 0))
+   :response (cond-> {"ok" false
+                      "cmd" "vcs"
+                      "error" (name err-k)}
+               op-name (assoc "op" op-name)
+               detail (assoc "detail" (datalog-val->json detail)))
+   :effects [{:effect :diagnose
+              :type :diagnose
+              :reason err-k
+              :detail detail}]
+   :net-envelopes []
+   :stdout-events []})
+
+(defn prepare-vcs-write
+  "BIP-052 Phase A (Pure Sans-IO): Phase 1 of fail-closed `vcs import` / `vcs apply`.
+   Validates burn, monotonic `--path` pointer sequence, signs pointer when `--path` is set,
+   and orders unique blobs so referenced file blobs always upload BEFORE the tree blob."
+  [state {:keys [op parsed tree tree-cid tree-blob file-blobs base-tree-cid
+                 files-count total-bytes min-remote-seq]}
+   privkey-bytes default-sub]
+  (let [op-name (case op :vcs/import "import" :vcs/apply "apply" (name op))
+        burn-amt (long (max 0 (long (or (:burn parsed) 0))))
+        burn-chk (check-and-deduct-burn state burn-amt)]
+    (if-not (:ok? burn-chk)
+      (vcs-fail-response state (or (:error burn-chk) :insufficient-spendable-balance)
+                         {:burn burn-amt} op-name)
+      (let [subnet (str (or (:subnet-id parsed) default-sub (:subnet-id state) config/default-network-uri))
+            ptr-path (:path parsed)
+            local-only? (boolean (:local-only? parsed))
+            file-blob-vec (->> (sort-by key (or file-blobs {}))
+                               (mapv (fn [[c b]]
+                                       (if (map? b)
+                                         b
+                                         {:blob/cid c
+                                          :blob/bytes b
+                                          :blob/media-type "application/octet-stream"}))))
+            ordered-blobs (cond-> file-blob-vec
+                            (map? tree-blob) (conj tree-blob))]
+        (if-not (and (string? ptr-path) (not (str/blank? ptr-path)))
+          {:ok? true
+           :state state
+           :write-intent {:op op
+                          :op-name op-name
+                          :subnet subnet
+                          :tree tree
+                          :tree-cid tree-cid
+                          :tree-blob tree-blob
+                          :file-blobs file-blobs
+                          :upload-blobs ordered-blobs
+                          :base-tree-cid base-tree-cid
+                          :files-count (long (or files-count (count (:entries tree))))
+                          :total-bytes (long (or total-bytes 0))
+                          :burn burn-amt
+                          :local-only? local-only?
+                          :net-envelopes []}}
+          (let [local-prev-seq (long (or (get-in state [:artifact-min-seqs [subnet ptr-path]])
+                                         (when-let [p (get-in state [:artifact-pointers [subnet ptr-path]])]
+                                           (:pointer/seq p))
+                                         (when-let [t (get-in state [:artifact-tombstones [subnet ptr-path]])]
+                                           (:pointer/seq t))
+                                         0))
+                prev-seq (max local-prev-seq (long (or min-remote-seq 0)))
+                seq-num (long (if (some? (:seq parsed)) (:seq parsed) (inc prev-seq)))]
+            (if (<= seq-num prev-seq)
+              (vcs-fail-response state :stale-pointer-seq
+                                 {:seq seq-num :current-seq prev-seq :path ptr-path} op-name)
+              (let [my-pub (normalize-pubkey-hex (:pubkey state))
+                    fallback-kp (when-not privkey-bytes
+                                  (crypto/generate-keypair (str "artifact-authority-" my-pub)))
+                    eff-priv (or privkey-bytes (:private fallback-kp))
+                    eff-pub (if privkey-bytes my-pub (basalt/bytes->hex (:public fallback-kp)))
+                    ts (now-utc-ms)
+                    replicas (when (sequential? (:artifact-replicas state))
+                               (vec (map str (:artifact-replicas state))))
+                    unsigned-ptr (cond-> {:pointer/subnet subnet
+                                          :pointer/path ptr-path
+                                          :pointer/authority eff-pub
+                                          :pointer/seq seq-num
+                                          :pointer/leader-term 1
+                                          :pointer/target tree-cid
+                                          :pointer/proof (artifact-put-pointer-proof state ptr-path)
+                                          :pointer/timestamp ts}
+                                   (seq replicas) (assoc :pointer/replicas replicas))
+                    ptr (cond-> (assoc (data/sign-pointer eff-priv unsigned-ptr) :pointer/timestamp ts)
+                          (seq replicas) (assoc :pointer/replicas replicas))
+                    rep-payload {:protocol-version current-wire-version
+                                 :type :artifact-replicate
+                                 :subnet-id subnet
+                                 :blob tree-blob
+                                 :pointer ptr}
+                    gossip-env (when-not local-only?
+                                 (build-gossip-envelope eff-pub eff-priv (freeze-payload rep-payload) burn-amt subnet))
+                    committed-burn (if gossip-env burn-amt 0)]
+                {:ok? true
+                 :state state
+                 :write-intent {:op op
+                                :op-name op-name
+                                :subnet subnet
+                                :path ptr-path
+                                :seq seq-num
+                                :pointer ptr
+                                :tree tree
+                                :tree-cid tree-cid
+                                :tree-blob tree-blob
+                                :file-blobs file-blobs
+                                :upload-blobs ordered-blobs
+                                :base-tree-cid base-tree-cid
+                                :files-count (long (or files-count (count (:entries tree))))
+                                :total-bytes (long (or total-bytes 0))
+                                :burn committed-burn
+                                :local-only? local-only?
+                                :net-envelopes (if gossip-env [gossip-env] [])}}))))))))
+
+(defn commit-vcs-write-outcome
+  "BIP-052 Phase A (Pure Sans-IO): Phase 2 of fail-closed `vcs import` / `vcs apply`.
+   Commits pointer/min-seq/burn and cache effects ONLY when all remote uploads succeed (or
+   explicit `--local-only`), failing closed with zero pointer advance & counted `:diagnose` on error."
+  [state write-intent outcome]
+  (let [{:keys [op-name subnet path pointer tree-cid tree-blob file-blobs upload-blobs
+                base-tree-cid files-count total-bytes burn local-only? net-envelopes]
+         ptr-seq :seq} write-intent
+        ok? (true? (:ok? outcome))]
+    (if-not ok?
+      (let [err-k (or (:error-kw outcome) :vcs-upload-failed)
+            detail (cond-> {:tree-cid tree-cid}
+                     (:stage outcome) (assoc :stage (:stage outcome))
+                     (:status outcome) (assoc :status (:status outcome))
+                     (:detail outcome) (assoc :detail (:detail outcome)))]
+        (cond-> (vcs-fail-response state err-k detail op-name)
+          (:error outcome) (assoc-in [:response "error"] (str (:error outcome)))
+          (:status outcome) (assoc-in [:response "status"] (:status outcome))))
+      (let [all-blobs (if (seq upload-blobs)
+                        upload-blobs
+                        (cond-> (vec (for [[c b] (sort-by key (or file-blobs {}))]
+                                       (if (map? b) b {:blob/cid c :blob/bytes b :blob/media-type "application/octet-stream"})))
+                          (map? tree-blob) (conj tree-blob)))
+            next-state (reduce (fn [st b]
+                                 (let [c (:blob/cid b)]
+                                   (cond-> st
+                                     (and c b)
+                                     (-> (assoc-in [:artifact-blobs c] b)
+                                         (assoc-in [:blobs c] b)))))
+                               state
+                               all-blobs)
+            commit-ptr? (and (map? pointer) (string? path) (not (str/blank? path)) (not local-only?))
+            next-state (cond-> next-state
+                         commit-ptr?
+                         (-> (assoc-in [:artifact-pointers [subnet path]] pointer)
+                             (assoc-in [:artifact-min-seqs [subnet path]] ptr-seq))
+                         (and commit-ptr? (pos? (long (or burn 0))))
+                         (update-in [:local-accounting :burned-ech] (fnil + 0) (long burn))
+                         (and commit-ptr? (pos? (long (or burn 0))) (some? (get-in next-state [:account :spendable])))
+                         (update-in [:account :spendable] #(max 0 (- (long %) (long burn)))))
+            cache-effs (mapv (fn [b]
+                               {:effect :put-cache-blob
+                                :cid (:blob/cid b)
+                                :bytes (:blob/bytes b)})
+                             all-blobs)
+            uploaded-count (long (or (:uploaded-count outcome) (if local-only? 0 (count all-blobs))))
+            resp (cond-> {"ok" true
+                          "cmd" "vcs"
+                          "op" op-name
+                          "tree_cid" tree-cid
+                          "subnet_id" subnet
+                          "files_count" files-count
+                          "total_bytes" total-bytes
+                          "uploaded_blobs" uploaded-count
+                          "local_only" (boolean local-only?)}
+                   (= op-name "apply")
+                   (assoc "base_tree_cid" base-tree-cid
+                          "candidate_tree_cid" tree-cid
+                          "new_blobs_count" (count (or file-blobs {})))
+                   (and path (or commit-ptr? local-only?))
+                   (assoc "path" path)
+                   commit-ptr?
+                   (assoc "seq" ptr-seq
+                          "burn" (long (or burn 0))))]
+        {:ok? true
+         :state next-state
+         :response resp
+         :effects cache-effs
+         :cache-effects cache-effs
+         :net-envelopes (if commit-ptr? net-envelopes [])
+         :stdout-events []}))))
 
 (defn- exec-vcs
-  "BIP-052 Wave 2/Step 2: Pure Sans-IO `vcs checkout` and `vcs export-git` command handler.
-   Validates arguments via `vcs-checkout/parse-vcs-ctl-command`, resolves verified local blobs,
-   plans checkout / Git fast-import stream, and emits explicit shell effects (`:vcs-materialize-checkout`
-   or `:vcs-export-git`), failing closed with counted `:diagnose` effects (Rule 5)."
-  [state cmd-map]
-  (let [tokens (or (when-let [t (or (get cmd-map "tokens") (:tokens cmd-map))]
-                     (when (sequential? t) (vec (map str t))))
-                   (let [sub (or (get cmd-map "subcommand") (:subcommand cmd-map))
-                         tcid (or (get cmd-map "tree_cid") (:tree-cid cmd-map))
-                         odir (or (get cmd-map "out_dir") (:out-dir cmd-map))
-                         ofile (or (get cmd-map "out") (:out cmd-map))
-                         mcap (or (get cmd-map "max_checkout_bytes") (:max-checkout-bytes cmd-map))]
-                     (cond-> ["vcs"]
-                       sub (conj (str sub))
-                       tcid (into ["--tree-cid" (str tcid)])
-                       odir (into ["--out-dir" (str odir)])
-                       ofile (into ["--out" (str ofile)])
-                       mcap (into ["--max-checkout-bytes" (str mcap)]))))
-        fail! (fn [err-k detail]
-                {:state (update-in state [:diagnostics err-k] (fnil inc 0))
-                 :response (cond-> {"ok" false
-                                    "cmd" "vcs"
-                                    "error" (name err-k)}
-                             detail (assoc "detail" (datalog-val->json detail)))
-                 :effects [{:effect :diagnose
-                            :type :diagnose
-                            :reason err-k
-                            :detail detail}]
-                 :net-envelopes []
-                 :stdout-events []})
-        parsed (vcs-checkout/parse-vcs-ctl-command tokens)]
-    (if-not (:ok? parsed)
-      (fail! (or (:error parsed) :vcs-invalid-ctl-command) (:detail parsed))
-      (let [{:keys [op tree-cid out-dir out max-checkout-bytes]} parsed
-            tree-bytes (vcs-blob-bytes state tree-cid)]
-        (if-not tree-bytes
-          (fail! :vcs-missing-tree-blob {:tree-cid tree-cid})
-          (let [tree (decode-vcs-tree-blob tree-bytes)]
-            (if-not (map? tree)
-              (fail! :vcs-invalid-tree-blob {:tree-cid tree-cid})
-              (let [blob-lookup (fn [cid] (vcs-blob-bytes state cid))]
-                (case op
-                  :vcs/checkout
-                  (let [plan (vcs-checkout/plan-checkout tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
-                    (if-not (:ok? plan)
-                      (fail! (or (:error plan) :vcs-checkout-failed) (:detail plan))
-                      {:state state
-                       :response {"ok" true
-                                  "cmd" "vcs"
-                                  "op" "checkout"
-                                  "tree_cid" (:tree-cid plan)
-                                  "out_dir" out-dir
-                                  "files_count" (count (:files plan))
-                                  "total_bytes" (:total-bytes plan)
-                                  "_vcs_plan" plan}
-                       :effects [{:effect :vcs-materialize-checkout
-                                  :plan plan
-                                  :dest-dir out-dir}]
-                       :net-envelopes []
-                       :stdout-events []}))
+  "BIP-052 Wave 2 + Phase A: Pure Sans-IO `vcs` handler (`checkout`, `export-git`, `fetch`,
+   and local in-memory `apply`). Failing closed with counted `:diagnose` effects (Rule 5)."
+  ([state cmd-map]
+   (exec-vcs state cmd-map nil nil))
+  ([state cmd-map privkey-bytes default-sub]
+   (let [tokens (vcs-cmd-tokens cmd-map)
+         fail! (fn [err-k detail]
+                 (dissoc (vcs-fail-response state err-k detail) :ok?))
+         parsed (vcs-checkout/parse-vcs-ctl-command tokens)]
+     (if-not (:ok? parsed)
+       (fail! (or (:error parsed) :vcs-invalid-ctl-command) (:detail parsed))
+       (let [op (:op parsed)]
+         (case op
+           (:vcs/checkout :vcs/export-git :vcs/fetch)
+           (let [{:keys [tree-cid out-dir out max-checkout-bytes]} parsed
+                 tree-bytes (vcs-blob-bytes state tree-cid)]
+             (if-not tree-bytes
+               (fail! :vcs-missing-tree-blob {:tree-cid tree-cid})
+               (let [tree-res (vcs-checkout/decode-and-validate-vcs-tree
+                               tree-bytes {:max-checkout-bytes max-checkout-bytes})]
+                 (if-not (:ok? tree-res)
+                   (fail! (or (:error tree-res) :vcs-invalid-tree-blob)
+                          (merge {:tree-cid tree-cid} (:detail tree-res)))
+                   (let [tree (:tree tree-res)
+                         blob-lookup (fn [cid] (vcs-blob-bytes state cid))]
+                     (case op
+                       :vcs/checkout
+                       (let [plan (vcs-checkout/plan-checkout tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
+                         (if-not (:ok? plan)
+                           (fail! (or (:error plan) :vcs-checkout-failed) (:detail plan))
+                           {:state state
+                            :response {"ok" true
+                                       "cmd" "vcs"
+                                       "op" "checkout"
+                                       "tree_cid" (:tree-cid plan)
+                                       "out_dir" out-dir
+                                       "files_count" (count (:files plan))
+                                       "total_bytes" (:total-bytes plan)
+                                       "_vcs_plan" plan}
+                            :effects [{:effect :vcs-materialize-checkout
+                                       :plan plan
+                                       :dest-dir out-dir}]
+                            :net-envelopes []
+                            :stdout-events []}))
 
-                  :vcs/export-git
-                  (let [exp (vcs-checkout/plan-export-git tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
-                    (if-not (:ok? exp)
-                      (fail! (or (:error exp) :vcs-export-git-failed) (:detail exp))
-                      {:state state
-                       :response {"ok" true
-                                  "cmd" "vcs"
-                                  "op" "export-git"
-                                  "tree_cid" (:tree-cid exp)
-                                  "out" out
-                                  "total_bytes" (:total-bytes exp)
-                                  "stream" (:stream exp)}
-                       :effects [{:effect :vcs-export-git
-                                  :out out
-                                  :stream (:stream exp)}]
-                       :net-envelopes []
-                       :stdout-events []}))
+                       :vcs/export-git
+                       (let [exp (vcs-checkout/plan-export-git tree blob-lookup {:max-checkout-bytes max-checkout-bytes})]
+                         (if-not (:ok? exp)
+                           (fail! (or (:error exp) :vcs-export-git-failed) (:detail exp))
+                           {:state state
+                            :response {"ok" true
+                                       "cmd" "vcs"
+                                       "op" "export-git"
+                                       "tree_cid" (:tree-cid exp)
+                                       "out" out
+                                       "total_bytes" (:total-bytes exp)
+                                       "stream" (:stream exp)}
+                            :effects [{:effect :vcs-export-git
+                                       :out out
+                                       :stream (:stream exp)}]
+                            :net-envelopes []
+                            :stdout-events []}))
 
-                  (fail! :vcs-unknown-subcommand {:op op}))))))))))
+                       :vcs/fetch
+                       (let [entries (:entries tree)
+                             chk (loop [rem (sort-by key entries)
+                                        seen #{}
+                                        total 0]
+                                   (if (empty? rem)
+                                     {:ok? true :total-bytes total}
+                                     (let [[path {:keys [cid]}] (first rem)]
+                                       (if (contains? seen cid)
+                                         (recur (rest rem) seen total)
+                                         (let [bs (blob-lookup cid)]
+                                           (cond
+                                             (nil? bs)
+                                             {:ok? false :error :vcs-missing-blob :detail {:path path :cid cid}}
+
+                                             (not= cid (vcs-patch/blob-cid bs))
+                                             {:ok? false :error :vcs-blob-hash-mismatch
+                                              :detail {:path path :expected cid :actual (vcs-patch/blob-cid bs)}}
+
+                                             :else
+                                             (recur (rest rem)
+                                                    (conj seen cid)
+                                                    (+ total (fressian/count-bytes bs)))))))))]
+                         (if-not (:ok? chk)
+                           (fail! (:error chk) (:detail chk))
+                           {:state state
+                            :response {"ok" true
+                                       "cmd" "vcs"
+                                       "op" "fetch"
+                                       "tree_cid" (:tree-cid tree-res)
+                                       "requested_tree_cid" tree-cid
+                                       "files_count" (count entries)
+                                       "total_bytes" (:total-bytes chk)}
+                            :effects []
+                            :net-envelopes []
+                            :stdout-events []}))))))))
+
+           :vcs/apply
+           (let [{:keys [base-tree-cid patch expected-result-tree-cid]} parsed
+                 tree-bytes (vcs-blob-bytes state base-tree-cid)]
+             (cond
+               (nil? patch)
+               (fail! :vcs-shell-io-required {:op "apply" :reason "patch-file-requires-shell"})
+
+               (nil? tree-bytes)
+               (fail! :vcs-missing-tree-blob {:tree-cid base-tree-cid})
+
+               :else
+               (let [tree-res (vcs-checkout/decode-and-validate-vcs-tree tree-bytes)]
+                 (if-not (:ok? tree-res)
+                   (fail! (or (:error tree-res) :vcs-invalid-tree-blob)
+                          (merge {:tree-cid base-tree-cid} (:detail tree-res)))
+                   (let [blob-lookup (fn [cid] (vcs-blob-bytes state cid))
+                         applied (vcs-patch/apply-patch
+                                  (:tree tree-res)
+                                  blob-lookup
+                                  {:format :unified-diff
+                                   :diff patch
+                                   :expected-result-tree-cid expected-result-tree-cid})]
+                     (if-not (:ok? applied)
+                       (fail! (or (:error applied) :vcs-patch-failed) (:detail applied))
+                       (let [enc (vcs-patch/encode-tree-blob (:tree applied))]
+                         (if-not (:ok? enc)
+                           (fail! (or (:error enc) :vcs-invalid-tree-schema) (:detail enc))
+                           (let [prep (prepare-vcs-write
+                                       state
+                                       {:op :vcs/apply
+                                        :parsed (assoc parsed :local-only? true)
+                                        :tree (:tree enc)
+                                        :tree-cid (:tree-cid enc)
+                                        :tree-blob (:blob enc)
+                                        :file-blobs (:blobs applied)
+                                        :base-tree-cid base-tree-cid
+                                        :files-count (count (get-in enc [:tree :entries]))
+                                        :total-bytes (reduce + 0 (map fressian/count-bytes (vals (:blobs applied))))}
+                                       privkey-bytes
+                                       default-sub)]
+                             (if-not (:ok? prep)
+                               (dissoc prep :ok?)
+                               (dissoc (commit-vcs-write-outcome
+                                        state
+                                        (:write-intent prep)
+                                        {:ok? true :uploaded-count 0})
+                                       :ok?)))))))))))
+
+           :vcs/import
+           (fail! :vcs-shell-io-required {:op "import"})
+
+           (fail! :vcs-unknown-subcommand {:op op})))))))
 
 ;; =============================================================================
 ;; BIP-053 PR 2: Pure Sans-IO E2EE Session Peer-RPC & Sandboxed SCI REPL Wiring
@@ -13326,7 +13623,7 @@
                          "status" (exec-status state)
                          "datalog-query" (exec-datalog-query state effective-map)
                          "telemetry-reconstruct" (exec-telemetry-reconstruct state effective-map)
-                         "vcs" (exec-vcs state effective-map)
+                         "vcs" (exec-vcs state effective-map privkey-bytes sub-id-str)
                          "unsupported-cli-flag"
                          {:state (update-in state [:diagnostics :unsupported-cli-flag] (fnil inc 0))
                           :response {"ok" false

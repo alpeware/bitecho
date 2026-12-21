@@ -120,7 +120,7 @@ Every flag in `bitecho.light-node.cli/known-command-flags` is automatically veri
 | **TURN & P2P Signaling** | `--turn-server`, `--turn-username`, `--turn-password`, `--turn-realm`, `--turn-force-relay`, `--endpoint`, `--candidates`, `--wait-open-ms` |
 | **Auto-Sync & `P-UPD-1` Auto-Update (`D40.2.1` / `BIP-022 D.1`)** | `--autonomous`, `--auto-sync`, `--sync-interval-ms`, `--auto-register-home-set`, `--no-auto-register-home-set`, `--sync`, `--poll`, `--no-poll`, `--auto-update-pointer`, `--auto-update-interval-ms`, `--auto-update-force-http`, `--trusted-deploy-authorities`, `--pin-version` |
 | **Window 2 PQC, Deploy Policy & CRL** | `--deploy-crl-url`, `--revoked-deploy-authorities`, `--min-config-seq-floor`, `--enforce-deploy-quorum`, `--deploy-channel`, `--deploy-grace-until-epoch`, `--max-config-seq-floor-jump`, `--lkg-recovery`, `--principal-id`, `--sig-alg`, `--require-pqc-identity`, `--require-pqc`, `--require-pqc-validator-qc`, `--keystore-passphrase-file`, `--passphrase-file`, `--passphrase`, `--kem-seq`, `--rotate` |
-| **VCS Checkout & Export (`BIP-052`)** | `--tree-cid`, `--out-dir`, `--max-checkout-bytes` |
+| **VCS Checkout & Export (`BIP-052`)** | `--tree-cid`, `--out-dir`, `--max-checkout-bytes`, `--in-dir`, `--base-tree-cid`, `--patch`, `--patch-file`, `--expected-result-tree-cid` |
 | **Addressing, Sessions & Messaging** | `--to`, `--from`, `--callee`, `--peer`, `--receiver`, `--recipient`, `--session-id`, `--session`, `--text`, `--message`, `--payload-hex`, `--peek` |
 | **Cursors, Waiting & Ordering** | `--timeout-ms`, `--min-seq`, `--min-broadcast-seq`, `--cursor`, `--after-ts`, `--block`, `--until-event`, `--seq`, `--non-destructive` |
 | **Economy & Escrows** | `--amount`, `--burn`, `--min-balance`, `--price`, `--price-max`, `--faucet-url`, `--invite-code` |
@@ -129,7 +129,7 @@ Every flag in `bitecho.light-node.cli/known-command-flags` is automatically veri
 | **BIP-017a Chunked Large-Artifact Storage (`artifact-put-chunked`, `artifact-get-chunked`, `artifact-manifest-verify`)** | `--chunk-size`, `--concurrency`, `--resume-dir`, `--grace-epochs`, `--max-bytes`, `--seq` |
 | **BIP-017b Atomic `web/app/release` Resolver (`web-release-publish`, `web-release-rollback`, `web-release-verify`)** | `--release-cid`, `--genesis-anchor-cid`, `--lkg-release-cid`, `--headers-config-cid` |
 | **BIP-050 Wave 2 Archival Telemetry (`telemetry-reconstruct`)** | `--subnet-id`, `--head-cid`, `--reader-pubkey`, `--max-snapshots` |
-| **BIP-052 VCS Checkout & Git Export (`vcs checkout`, `vcs export-git`)** | `--tree-cid`, `--out-dir`, `--out`, `--max-checkout-bytes` |
+| **BIP-052 VCS Dev Workflow (`vcs checkout|export-git|fetch|import|apply`)** | `--tree-cid`, `--out-dir`, `--out`, `--max-checkout-bytes`, `--in-dir`, `--base-tree-cid`, `--patch`, `--patch-file`, `--expected-result-tree-cid` |
 | **BIP-053 E2EE Peer-to-Peer RPC & Sandboxed SCI REPL (`rpc`, `repl`, `rpc-policy`, `rpc-respond`)** | `--peer`, `--session-id`, `--op`, `--expr`, `--payload`, `--req-id`, `--allow`, `--tier`, `--ttl-ms`, `--revoke`, `--enable-peer-devops-admin` |
 | **BIP-056/057 Pluggable Live-Loaded Paid SCI RPC (`plugin`, `service`)** | `--enable-plugin-rpc`, `--plugin-allow-describe`, `--advertise`, `--no-advertise`, `--service`, `--name`, `--file`, `--in`, `--cid`, `--authority`, `--path`, `--local-only`, `--subnet-id`, `--mode`, `--price-ech`, `--settlement-mode`, `--recipient-principal` |
 

@@ -7,6 +7,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.cache.core :as cache]
             [bitecho.cap.datalog :as cap-dl]
+            [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.data :as data]
             [bitecho.core.mesh :as core-mesh]
@@ -24,6 +25,8 @@
             [bitecho.storage.chunk-constants :as chunk-const]
             [bitecho.sync.core :as sync-core]
             [bitecho.transport.rpc :as rpc]
+            [bitecho.vcs.checkout :as vcs-checkout]
+            [bitecho.vcs.patch :as vcs-patch]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
             [clojure.string :as str]))
@@ -752,6 +755,9 @@
                             (and (:chunked-artifact-get-verb? cls2) (:handle-artifact-get-chunked! io))
                             ((:handle-artifact-get-chunked! io) effective-map-with-now state-atom identity relay-url after-cmd!)
 
+                            (and (:vcs-verb? cls2) (:handle-vcs! io))
+                            ((:handle-vcs! io) effective-map-with-now state-atom identity state-file relay-url after-cmd!)
+
                             (:storage-put-net? cls2)
                             (let [st0 @state-atom
                                   art-relay (light-rt/extract-cmd-relay-url effective-map-with-now relay-url)
@@ -1156,6 +1162,13 @@
                                 (if-let [h (:handle-artifact-get-chunked! io)]
                                   (h cmd-map state-atom identity effective-relay-url done-one!)
                                   (done-one! {:response {"ok" false "error" "unsupported-in-runtime" "verb" (str verb)}}))
+
+                                (:vcs-verb? cls)
+                                (if-let [h (:handle-vcs! io)]
+                                  (h cmd-map state-atom identity state-file effective-relay-url done-one!)
+                                  (done-one! (light-core/handle-command
+                                              @state-atom cmd-map (:privkey-bytes identity)
+                                              (identity->pqc-cmd-opts identity))))
 
                                 (:storage-put-net? cls)
                                 (if-let [post-fn (:post-artifact! io)]
@@ -3840,6 +3853,333 @@
          (assoc m3 "min_remote_seq" r-seq)
          m3)
        m3))))
+
+(defn execute-vcs-async!
+  "BIP-052 Phase A (Shared .cljc Shell Orchestrator): Executes `vcs` (`fetch`, `import`,
+   `apply`, `checkout`, `export-git`) with recursive missing-blob remote fetch (`SHA-256 == CID`),
+   canonical Fressian `:vcs/tree` encoding, atomic blob-before-tree upload over Storage RPC / HTTP,
+   optional monotonic signed `--path` pointer publishing, thin `state.fressian` disk cache
+   persistence, and fail-closed counted Rule 5 diagnostics."
+  [cmd-map state-atom identity state-file relay-url vcs-io on-done]
+  (let [tokens (light-core/vcs-cmd-tokens cmd-map)
+        parsed (vcs-checkout/parse-vcs-ctl-command tokens)
+        finish-fail! (fn [err-k detail & [op-name extra-resp]]
+                       (let [res (light-core/vcs-fail-response @state-atom err-k detail op-name)]
+                         (reset! state-atom (:state res))
+                         (on-done (cond-> (dissoc res :ok?)
+                                    (seq extra-resp) (update :response merge extra-resp)))))
+        prune-if-disk (fn [st]
+                        (if state-file
+                          (cache/prune-inline-hot-blobs st 0)
+                          st))]
+    (if-not (:ok? parsed)
+      (finish-fail! (or (:error parsed) :vcs-invalid-ctl-command) (:detail parsed))
+      (let [op (:op parsed)
+            op-name (case op
+                      :vcs/fetch "fetch"
+                      :vcs/import "import"
+                      :vcs/apply "apply"
+                      :vcs/checkout "checkout"
+                      :vcs/export-git "export-git"
+                      (name op))
+            local-only? (boolean (:local-only? parsed))
+            sub-id (str (or (:subnet-id parsed)
+                            (get cmd-map "subnet_id")
+                            (:subnet-id @state-atom)
+                            config/default-network-uri))
+            art-relay (light-rt/extract-cmd-relay-url cmd-map relay-url)
+            art-relay-urls (vec (remove str/blank? (concat (light-rt/extract-cmd-relay-urls cmd-map relay-url)
+                                                           (when art-relay [art-relay]))))
+            read-local-blob!
+            (fn [blobs-map norm-cid]
+              (let [hot (or (get blobs-map norm-cid)
+                            (light-core/vcs-blob-bytes @state-atom norm-cid))]
+                (cond
+                  (and hot (= norm-cid (vcs-patch/blob-cid hot)))
+                  {:ok? true :bytes hot :source :cached}
+
+                  (and state-file (fn? (:read-cache-blob! vcs-io)))
+                  (let [dres ((:read-cache-blob! vcs-io) norm-cid)
+                        bs (or (:bytes dres) (get-in dres [:blob :blob/bytes]))]
+                    (if (and (:ok? dres) bs (= norm-cid (vcs-patch/blob-cid bs)))
+                      {:ok? true :bytes bs :source :cached}
+                      {:ok? false}))
+
+                  :else {:ok? false})))
+            ensure-blob!
+            (fn [blobs-map cid allow-remote? cb]
+              (let [norm-cid (when (string? cid) (str/lower-case (str/trim cid)))]
+                (if-not (and norm-cid (= 64 (count norm-cid)))
+                  (cb {:ok? false :error-kw :vcs-invalid-cid :detail {:cid cid}})
+                  (let [loc (read-local-blob! blobs-map norm-cid)]
+                    (if (:ok? loc)
+                      (cb {:ok? true
+                           :bytes (:bytes loc)
+                           :source :cached
+                           :blobs (assoc blobs-map norm-cid (:bytes loc))})
+                      (if-not (and allow-remote?
+                                   (not local-only?)
+                                   (seq art-relay-urls)
+                                   (fn? (:fetch-remote-blob! vcs-io)))
+                        (cb {:ok? false :error-kw :vcs-missing-blob :detail {:cid norm-cid}})
+                        ((:fetch-remote-blob! vcs-io)
+                         art-relay-urls norm-cid sub-id
+                         (fn [fres]
+                           (let [bs (:bytes fres)]
+                             (cond
+                               (not (:ok? fres))
+                               (cb {:ok? false
+                                    :error-kw (or (:error-kw fres) :vcs-missing-blob)
+                                    :detail (merge {:cid norm-cid} (:detail fres))})
+
+                               (not= norm-cid (vcs-patch/blob-cid bs))
+                               (cb {:ok? false
+                                    :error-kw :vcs-blob-hash-mismatch
+                                    :detail {:cid norm-cid :actual (vcs-patch/blob-cid bs)}})
+
+                               :else
+                               (do
+                                 (when (and state-file (fn? (:write-cache-blob! vcs-io)))
+                                   (try ((:write-cache-blob! vcs-io) norm-cid bs)
+                                        (catch #?(:clj Throwable :cljs :default) _ nil)))
+                                 (cb {:ok? true
+                                      :bytes bs
+                                      :source :fetched
+                                      :blobs (assoc blobs-map norm-cid bs)}))))))))))))
+            ensure-cids!
+            (fn [init-blobs cids allow-remote? cb]
+              (letfn [(step [rem blobs-map fetched-n cached-n]
+                        (if (empty? rem)
+                          (cb {:ok? true
+                               :blobs blobs-map
+                               :fetched-blobs fetched-n
+                               :cached-blobs cached-n})
+                          (let [c (first rem)]
+                            (ensure-blob!
+                             blobs-map c allow-remote?
+                             (fn [r]
+                               (if-not (:ok? r)
+                                 (cb (assoc r :failed-cid c))
+                                 (step (rest rem)
+                                       (:blobs r)
+                                       (if (= :fetched (:source r)) (inc fetched-n) fetched-n)
+                                       (if (= :cached (:source r)) (inc cached-n) cached-n))))))))]
+                (step (vec (distinct cids)) init-blobs 0 0)))
+            persist-blobs-to-disk!
+            (fn [blobs]
+              (when (and state-file (fn? (:write-cache-blob! vcs-io)))
+                (doseq [b blobs]
+                  (when (and (:blob/cid b) (:blob/bytes b))
+                    (try ((:write-cache-blob! vcs-io) (:blob/cid b) (:blob/bytes b))
+                         (catch #?(:clj Throwable :cljs :default) _ nil))))))
+            run-write-flow!
+            (fn [write-spec]
+              (let [st0 @state-atom
+                    ptr-path (:path parsed)
+                    proceed-prep!
+                    (fn [min-remote-seq]
+                      (let [prep (light-core/prepare-vcs-write
+                                  st0
+                                  (assoc write-spec
+                                         :parsed parsed
+                                         :min-remote-seq min-remote-seq)
+                                  (:privkey-bytes identity)
+                                  sub-id)]
+                        (if-not (:ok? prep)
+                          (do
+                            (reset! state-atom (:state prep))
+                            (on-done (dissoc prep :ok?)))
+                          (let [wi (:write-intent prep)
+                                ordered (:upload-blobs wi)
+                                finish-commit!
+                                (fn [outcome]
+                                  (let [committed (light-core/commit-vcs-write-outcome @state-atom wi outcome)]
+                                    (if-not (:ok? committed)
+                                      (do
+                                        (reset! state-atom (:state committed))
+                                        (on-done (dissoc committed :ok?)))
+                                      (do
+                                        (persist-blobs-to-disk! ordered)
+                                        (let [st-final (prune-if-disk (:state committed))]
+                                          (reset! state-atom st-final)
+                                          (on-done (assoc (dissoc committed :ok?)
+                                                          :state st-final)))))))]
+                            (if local-only?
+                              (finish-commit! {:ok? true :local-only? true :uploaded-count 0})
+                              (if (str/blank? (str art-relay))
+                                (finish-commit! {:ok? false
+                                                 :error-kw :vcs-no-relay-configured
+                                                 :error "no-relay-configured"})
+                                (if-not (fn? (:put-remote-artifact! vcs-io))
+                                  (finish-commit! {:ok? false
+                                                   :error-kw :vcs-shell-io-required
+                                                   :error "vcs-put-unsupported"})
+                                  (let [ptr (:pointer wi)
+                                        eff-sub (:subnet wi)
+                                        tot (count ordered)]
+                                    (letfn [(upload-step [idx rem]
+                                              (if (empty? rem)
+                                                (finish-commit! {:ok? true :uploaded-count tot})
+                                                (let [blob (first rem)
+                                                      last? (empty? (rest rem))
+                                                      step-ptr (when last? ptr)]
+                                                  ((:put-remote-artifact! vcs-io)
+                                                   art-relay blob step-ptr eff-sub identity @state-atom
+                                                   (fn [up-res]
+                                                     (if (:ok? up-res)
+                                                       (upload-step (inc idx) (rest rem))
+                                                       (finish-commit!
+                                                        {:ok? false
+                                                         :error-kw (if step-ptr :vcs-pointer-upload-failed :vcs-upload-failed)
+                                                         :error (or (:error up-res) "vcs-upload-failed")
+                                                         :status (:status up-res)
+                                                         :detail (merge {:cid (:blob/cid blob) :index idx}
+                                                                        (when (map? (:detail up-res)) (:detail up-res)))
+                                                         :stage (if step-ptr :tree-or-pointer :file-blob)})))))))]
+                                      (upload-step 0 ordered))))))))))]
+                (if (and ptr-path (nil? (:seq parsed)) (not local-only?)
+                         (not (str/blank? (str art-relay)))
+                         (fn? (:fetch-remote-pointer-seq! vcs-io)))
+                  ((:fetch-remote-pointer-seq! vcs-io) art-relay sub-id ptr-path
+                                                       (fn [rseq] (proceed-prep! (or rseq 0))))
+                  (proceed-prep! (get cmd-map "min_remote_seq")))))]
+        (case op
+          (:vcs/fetch :vcs/checkout :vcs/export-git)
+          (let [tcid (:tree-cid parsed)]
+            (ensure-blob!
+             {} tcid true
+             (fn [t-res]
+               (if-not (:ok? t-res)
+                 (finish-fail! (if (= :vcs-blob-hash-mismatch (:error-kw t-res))
+                                 :vcs-blob-hash-mismatch
+                                 :vcs-missing-tree-blob)
+                               (merge {:tree-cid tcid} (:detail t-res))
+                               op-name)
+                 (let [tree-res (vcs-checkout/decode-and-validate-vcs-tree
+                                 (:bytes t-res) {:max-checkout-bytes (:max-checkout-bytes parsed)})]
+                   (if-not (:ok? tree-res)
+                     (finish-fail! (or (:error tree-res) :vcs-invalid-tree-blob)
+                                   (merge {:tree-cid tcid} (:detail tree-res))
+                                   op-name)
+                     (let [tree (:tree tree-res)
+                           entry-cids (mapv (comp :cid val) (sort-by key (:entries tree)))
+                           tree-fetched (if (= :fetched (:source t-res)) 1 0)
+                           tree-cached (if (= :cached (:source t-res)) 1 0)]
+                       (ensure-cids!
+                        (:blobs t-res) entry-cids true
+                        (fn [e-res]
+                          (if-not (:ok? e-res)
+                            (finish-fail! (or (:error-kw e-res) :vcs-missing-blob)
+                                          (merge {:tree-cid tcid} (:detail e-res))
+                                          op-name)
+                            (let [st0 @state-atom
+                                  hyd-st (reduce-kv (fn [st c bs] (cache/inject-hydrated-blob st c bs))
+                                                    st0
+                                                    (:blobs e-res))
+                                  cmd-res (light-core/handle-command
+                                           hyd-st cmd-map (:privkey-bytes identity)
+                                           (identity->pqc-cmd-opts identity))
+                                  resp0 (:response cmd-res)
+                                  resp1 (if (= op :vcs/fetch)
+                                          (assoc resp0
+                                                 "fetched_blobs" (+ tree-fetched (long (:fetched-blobs e-res)))
+                                                 "cached_blobs" (+ tree-cached (long (:cached-blobs e-res)))
+                                                 "unique_blobs" (+ 1 (count (distinct entry-cids))))
+                                          resp0)
+                                  next-diags (get-in cmd-res [:state :diagnostics])
+                                  clean-st (prune-if-disk (cond-> st0
+                                                            next-diags (assoc :diagnostics next-diags)))]
+                              (reset! state-atom clean-st)
+                              (on-done (assoc cmd-res
+                                              :state clean-st
+                                              :response resp1)))))))))))))
+
+          :vcs/import
+          (if-not (fn? (:walk-import-dir! vcs-io))
+            (finish-fail! :vcs-shell-io-required {:op "import"} "import")
+            (let [walk-res ((:walk-import-dir! vcs-io)
+                            (:in-dir parsed)
+                            {:max-checkout-bytes (:max-checkout-bytes parsed)
+                             :max-file-bytes vcs-patch/default-max-file-bytes
+                             :max-tree-entries vcs-patch/default-max-tree-entries})]
+              (if-not (:ok? walk-res)
+                (finish-fail! (or (:error walk-res) :vcs-invalid-source-dir) (:detail walk-res) "import")
+                (let [built (vcs-checkout/build-vcs-tree-from-files
+                             (:entries walk-res)
+                             {:max-checkout-bytes (:max-checkout-bytes parsed)})]
+                  (if-not (:ok? built)
+                    (finish-fail! (or (:error built) :vcs-import-failed) (:detail built) "import")
+                    (run-write-flow!
+                     {:op :vcs/import
+                      :tree (:tree built)
+                      :tree-cid (:tree-cid built)
+                      :tree-blob (:tree-blob built)
+                      :file-blobs (:file-blobs built)
+                      :files-count (:files-count built)
+                      :total-bytes (:total-bytes built)}))))))
+
+          :vcs/apply
+          (let [btcid (:base-tree-cid parsed)
+                patch-res (cond
+                            (some? (:patch parsed))
+                            {:ok? true :diff (:patch parsed)}
+
+                            (and (:patch-file parsed) (fn? (:read-patch-file! vcs-io)))
+                            ((:read-patch-file! vcs-io) (:patch-file parsed) vcs-patch/default-max-patch-bytes)
+
+                            :else
+                            {:ok? false :error :vcs-shell-io-required :detail {:op "apply"}})]
+            (if-not (:ok? patch-res)
+              (finish-fail! (or (:error patch-res) :vcs-patch-read-failed) (:detail patch-res) "apply")
+              (let [diff-str (:diff patch-res)]
+                (ensure-blob!
+                 {} btcid true
+                 (fn [bt-res]
+                   (if-not (:ok? bt-res)
+                     (finish-fail! (if (= :vcs-blob-hash-mismatch (:error-kw bt-res))
+                                     :vcs-blob-hash-mismatch
+                                     :vcs-missing-tree-blob)
+                                   (merge {:base-tree-cid btcid} (:detail bt-res))
+                                   "apply")
+                     (let [tree-res (vcs-checkout/decode-and-validate-vcs-tree (:bytes bt-res))]
+                       (if-not (:ok? tree-res)
+                         (finish-fail! (or (:error tree-res) :vcs-invalid-tree-blob)
+                                       (merge {:base-tree-cid btcid} (:detail tree-res))
+                                       "apply")
+                         (let [base-tree (:tree tree-res)
+                               plan (vcs-patch/collect-patch-target-paths base-tree diff-str)]
+                           (if-not (:ok? plan)
+                             (finish-fail! (or (:error plan) :vcs-invalid-diff) (:detail plan) "apply")
+                             (ensure-cids!
+                              (:blobs bt-res) (:required-cids plan) true
+                              (fn [b-res]
+                                (if-not (:ok? b-res)
+                                  (finish-fail! (or (:error-kw b-res) :vcs-missing-base-blob)
+                                                (merge {:base-tree-cid btcid} (:detail b-res))
+                                                "apply")
+                                  (let [blobs-map (:blobs b-res)
+                                        applied (vcs-patch/apply-patch
+                                                 base-tree
+                                                 #(get blobs-map %)
+                                                 {:format :unified-diff
+                                                  :diff diff-str
+                                                  :expected-result-tree-cid (:expected-result-tree-cid parsed)})]
+                                    (if-not (:ok? applied)
+                                      (finish-fail! (or (:error applied) :vcs-patch-failed) (:detail applied) "apply")
+                                      (let [enc (vcs-patch/encode-tree-blob (:tree applied))]
+                                        (if-not (:ok? enc)
+                                          (finish-fail! (or (:error enc) :vcs-invalid-tree-schema) (:detail enc) "apply")
+                                          (run-write-flow!
+                                           {:op :vcs/apply
+                                            :tree (:tree enc)
+                                            :tree-cid (:tree-cid enc)
+                                            :tree-blob (:blob enc)
+                                            :file-blobs (:blobs applied)
+                                            :base-tree-cid btcid
+                                            :files-count (count (get-in enc [:tree :entries]))
+                                            :total-bytes (reduce + 0 (map fressian/count-bytes (vals (:blobs applied))))}))))))))))))))))))
+
+          (finish-fail! :vcs-unknown-subcommand {:op op}))))))
 
 (defn maybe-write-artifact-out-file!
   "When `artifact-get` has `out_file` (`--out <file>`), writes verified raw bytes atomically
