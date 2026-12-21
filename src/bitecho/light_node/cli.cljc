@@ -25,6 +25,8 @@
    "bip-submit"
    "bounties"
    "bounty-create"
+   "bounty-list"
+   "bounty-publish"
    "bounty-settle"
    "broadcast"
    "capability-list"
@@ -128,6 +130,8 @@
    "bip-submit"           {:canonical "put"      :domain-cmd "bip-submit"}
    "bounties"             {:canonical "list"     :domain-cmd "bounties"}
    "bounty-create"        {:canonical "lock"     :domain-cmd "bounty-create"}
+   "bounty-list"          {:canonical "list"     :domain-cmd "bounty-list"}
+   "bounty-publish"       {:canonical "lock"     :domain-cmd "bounty-publish"}
    "bounty-settle"        {:canonical "spend"    :domain-cmd "bounty-settle"}
    "broadcast"            {:canonical "send"     :domain-cmd "broadcast"}
    "capability-list"      {:canonical "list"     :domain-cmd "capability-list"}
@@ -323,6 +327,7 @@
    "--passphrase-file" "--passphrase" "--kem-seq" "--rotate"
    "--claimant" "--claimant-pubkey" "--required-keys" "--min-traces" "--generalized"
    "--deliverable" "--deliverable-file" "--traces" "--traces-file" "--predicate-source"
+   "--scope" "--cross-subnet" "--caller-subnet"
    "--keep-alive-eof" "--foreground" "--no-stdio"])
 
 (def ctl-allowed-flags-set
@@ -764,7 +769,7 @@
                 [v {:cmd v :parser :build-cmd-map}])
               ["accept" "account" "ack" "anchor-subnet" "artifact-get" "artifact-list"
                "artifact-put" "artifact-revoke" "bip-consent" "bip-object" "bip-status"
-               "bip-submit" "bounties" "bounty-create" "bounty-settle" "broadcast"
+               "bip-submit" "bounties" "bounty-create" "bounty-list" "bounty-publish" "bounty-settle" "broadcast"
                "capability-list" "capability-resolve" "close" "dac-attach" "dac-revoke"
                "directory-lookup" "directory-verify" "discover" "epoch-tick" "escrows"
                "export-ack" "export-offer" "export-poll" "export-send" "help" "identity"
@@ -948,45 +953,69 @@
       (some? amt) (assoc "amount" amt))))
 
 (defn- build-bounty-create-cmd-map
-  [clean-tokens]
+  ([clean-tokens]
+   (build-bounty-create-cmd-map clean-tokens "bounty-create"))
+  ([clean-tokens cmd-name]
+   (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
+                 (extract-flag-value clean-tokens "--subnet" nil))
+         bounty-id (extract-flag-value clean-tokens "--bounty-id" nil)
+         target-cid (or (extract-flag-value clean-tokens "--bip-cid" nil)
+                        (extract-flag-value clean-tokens "--target-bip-cid" nil)
+                        (extract-flag-value clean-tokens "--bip-id" nil))
+         gross (or (extract-long-flag clean-tokens "--gross-amount" nil)
+                   (extract-long-flag clean-tokens "--amount" nil))
+         m-pub (extract-flag-value clean-tokens "--maintainer-pubkey" nil)
+         claimant (or (extract-flag-value clean-tokens "--claimant" nil)
+                      (extract-flag-value clean-tokens "--claimant-pubkey" nil)
+                      (extract-flag-value clean-tokens "--receiver" nil)
+                      (extract-flag-value clean-tokens "--recipient" nil))
+         req-keys (extract-flag-value clean-tokens "--required-keys" nil)
+         min-traces (extract-long-flag clean-tokens "--min-traces" nil)
+         expires-ep (or (extract-long-flag clean-tokens "--expires-epoch" nil)
+                        (extract-long-flag clean-tokens "--timeout-epoch" nil))
+         gen-flag (explicit-bool-flag clean-tokens "--generalized")
+         scope (extract-flag-value clean-tokens "--scope" nil)
+         cap-type (extract-flag-value clean-tokens "--capability-type" nil)
+         take-bps (extract-long-flag clean-tokens "--take-bps" nil)
+         builder-bps (extract-long-flag clean-tokens "--builder-bps" nil)
+         auditor-bps (extract-long-flag clean-tokens "--auditor-bps" nil)
+         b (extract-long-flag clean-tokens "--burn" nil)
+         m {"cmd" cmd-name}]
+     (cond-> m
+       sub (assoc "subnet_id" sub)
+       bounty-id (assoc "bounty_id" bounty-id)
+       target-cid (assoc "target_bip_cid" target-cid "bip_id" target-cid "bip-cid" target-cid "bip_cid" target-cid)
+       (some? gross) (assoc "gross_amount" gross "amount" gross)
+       m-pub (assoc "maintainer_pubkey" m-pub)
+       claimant (assoc "claimant" claimant)
+       req-keys (assoc "required_keys" req-keys)
+       (some? min-traces) (assoc "min_traces" min-traces)
+       (some? expires-ep) (assoc "expires_epoch" expires-ep)
+       (some? gen-flag) (assoc "generalized" gen-flag)
+       scope (assoc "scope" scope)
+       cap-type (assoc "capability_type" cap-type)
+       (some? take-bps) (assoc "take_bps" take-bps)
+       (some? builder-bps) (assoc "builder_bps" builder-bps)
+       (some? auditor-bps) (assoc "auditor_bps" auditor-bps)
+       (some? b) (assoc "burn" b)))))
+
+(defn- build-bounty-list-cmd-map
+  [clean-tokens cmd-name]
   (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
                 (extract-flag-value clean-tokens "--subnet" nil))
-        bounty-id (extract-flag-value clean-tokens "--bounty-id" nil)
-        target-cid (or (extract-flag-value clean-tokens "--bip-cid" nil)
-                       (extract-flag-value clean-tokens "--target-bip-cid" nil)
-                       (extract-flag-value clean-tokens "--bip-id" nil))
-        gross (or (extract-long-flag clean-tokens "--gross-amount" nil)
-                  (extract-long-flag clean-tokens "--amount" nil))
-        m-pub (extract-flag-value clean-tokens "--maintainer-pubkey" nil)
-        claimant (or (extract-flag-value clean-tokens "--claimant" nil)
-                     (extract-flag-value clean-tokens "--claimant-pubkey" nil)
-                     (extract-flag-value clean-tokens "--receiver" nil)
-                     (extract-flag-value clean-tokens "--recipient" nil))
-        req-keys (extract-flag-value clean-tokens "--required-keys" nil)
-        min-traces (extract-long-flag clean-tokens "--min-traces" nil)
-        expires-ep (or (extract-long-flag clean-tokens "--expires-epoch" nil)
-                       (extract-long-flag clean-tokens "--timeout-epoch" nil))
-        gen-flag (explicit-bool-flag clean-tokens "--generalized")
-        take-bps (extract-long-flag clean-tokens "--take-bps" nil)
-        builder-bps (extract-long-flag clean-tokens "--builder-bps" nil)
-        auditor-bps (extract-long-flag clean-tokens "--auditor-bps" nil)
-        b (extract-long-flag clean-tokens "--burn" nil)
-        m {"cmd" "bounty-create"}]
+        st (extract-flag-value clean-tokens "--status" nil)
+        scope (extract-flag-value clean-tokens "--scope" nil)
+        cap-type (extract-flag-value clean-tokens "--capability-type" nil)
+        caller-sub (extract-flag-value clean-tokens "--caller-subnet" nil)
+        cross-sub (explicit-bool-flag clean-tokens "--cross-subnet")
+        m {"cmd" cmd-name}]
     (cond-> m
-      sub (assoc "subnet_id" sub)
-      bounty-id (assoc "bounty_id" bounty-id)
-      target-cid (assoc "target_bip_cid" target-cid "bip_id" target-cid "bip-cid" target-cid "bip_cid" target-cid)
-      (some? gross) (assoc "gross_amount" gross "amount" gross)
-      m-pub (assoc "maintainer_pubkey" m-pub)
-      claimant (assoc "claimant" claimant)
-      req-keys (assoc "required_keys" req-keys)
-      (some? min-traces) (assoc "min_traces" min-traces)
-      (some? expires-ep) (assoc "expires_epoch" expires-ep)
-      (some? gen-flag) (assoc "generalized" gen-flag)
-      (some? take-bps) (assoc "take_bps" take-bps)
-      (some? builder-bps) (assoc "builder_bps" builder-bps)
-      (some? auditor-bps) (assoc "auditor_bps" auditor-bps)
-      (some? b) (assoc "burn" b))))
+      sub (assoc "subnet_id" sub "subnet-id" sub)
+      st (assoc "status" st)
+      scope (assoc "scope" scope)
+      cap-type (assoc "capability_type" cap-type)
+      caller-sub (assoc "caller_subnet" caller-sub)
+      (some? cross-sub) (assoc "cross_subnet" cross-sub))))
 
 (defn- build-bounty-settle-cmd-map
   [clean-tokens]
@@ -2017,16 +2046,16 @@
           (some? sync-v) (assoc "sync" sync-v)))
 
       "bounties"
-      (let [sub (or (extract-flag-value clean-tokens "--subnet-id" nil)
-                    (extract-flag-value clean-tokens "--subnet" nil))
-            st (extract-flag-value clean-tokens "--status" nil)
-            m {"cmd" "bounties"}]
-        (cond-> m
-          sub (assoc "subnet_id" sub "subnet-id" sub)
-          st (assoc "status" st)))
+      (build-bounty-list-cmd-map clean-tokens "bounties")
+
+      "bounty-list"
+      (build-bounty-list-cmd-map clean-tokens "bounty-list")
 
       "bounty-create"
-      (build-bounty-create-cmd-map clean-tokens)
+      (build-bounty-create-cmd-map clean-tokens "bounty-create")
+
+      "bounty-publish"
+      (build-bounty-create-cmd-map clean-tokens "bounty-publish")
 
       "bounty-settle"
       (build-bounty-settle-cmd-map clean-tokens)

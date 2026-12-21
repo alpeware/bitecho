@@ -195,6 +195,16 @@
                                              "description" "Settlement protocol take in basis points (default 50, max 200)."}
                                  "generalized" {"type" "boolean"
                                                 "description" "Explicitly select generalized SCI bounty predicate mode."}
+                                 "scope" {"type" "string"
+                                          "description" "Bounty discovery scope: subnet-only (default) or global."}
+                                 "capability_type" {"type" "string"
+                                                    "description" "Optional capability-type tag for bounty matching (e.g. compute/inference)."}
+                                 "cross_subnet" {"type" "boolean"
+                                                 "description" "Enable cross-subnet privacy-enforced bounty discovery on bounty_list."}
+                                 "caller_subnet" {"type" "string"
+                                                  "description" "Caller subnet ID for cross-subnet bounty discovery."}
+                                 "status" {"type" "string"
+                                           "description" "Optional bounty status filter (open, locked, settled)."}
                                  "deliverable" {"type" "string"
                                                 "description" "EDN/JSON deliverable map for generalized bounty_settle."}
                                  "traces" {"type" "string"
@@ -524,9 +534,12 @@
                                  "solution" (get args "solution")
                                  "amount" (get args "amount"))
 
-                  ("bounty_create" "bounty-create")
-                  (let [ep (or (get args "expires_epoch") (get args "timeout_epoch") (get args "expiry_epoch"))]
-                    (assoc-if-some {"cmd" "bounty-create"}
+                  ("bounty_create" "bounty-create" "bounty_publish" "bounty-publish")
+                  (let [ep (or (get args "expires_epoch") (get args "timeout_epoch") (get args "expiry_epoch"))
+                        cmd-name (if (or (= op "bounty_publish") (= op "bounty-publish"))
+                                   "bounty-publish"
+                                   "bounty-create")]
+                    (assoc-if-some {"cmd" cmd-name}
                                    "bounty_id" (get args "bounty_id")
                                    "bip_cid" (get args "bip_cid")
                                    "bip_id" (get args "bip_id")
@@ -536,6 +549,8 @@
                                    "expires_epoch" ep
                                    "take_bps" (get args "take_bps")
                                    "generalized" (get args "generalized")
+                                   "scope" (get args "scope")
+                                   "capability_type" (get args "capability_type")
                                    "amount" (get args "amount")
                                    "subnet_id" (get args "subnet_id")
                                    "burn" (get args "burn")))
@@ -556,9 +571,17 @@
                                  "subnet_id" (get args "subnet_id")
                                  "burn" (get args "burn"))
 
-                  "bounties"
-                  (assoc-if-some {"cmd" "bounties"}
-                                 "subnet_id" (get args "subnet_id"))
+                  ("bounties" "bounty_list" "bounty-list")
+                  (let [cmd-name (if (or (= op "bounty_list") (= op "bounty-list"))
+                                   "bounty-list"
+                                   "bounties")]
+                    (assoc-if-some {"cmd" cmd-name}
+                                   "subnet_id" (get args "subnet_id")
+                                   "scope" (get args "scope")
+                                   "capability_type" (get args "capability_type")
+                                   "status" (get args "status")
+                                   "caller_subnet" (get args "caller_subnet")
+                                   "cross_subnet" (get args "cross_subnet")))
 
                   "spend"
                   (assoc-if-some {"cmd" "spend-dac-spend"}

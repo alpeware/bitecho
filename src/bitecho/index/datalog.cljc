@@ -327,7 +327,10 @@
         (assoc :db db1)
         (update :capability-meta dissoc [sub-s path-s]))))
 
-(declare project-cross-subnet-capability)
+(declare project-cross-subnet-capability
+         normalize-bounty-scope
+         normalize-bounty-cap-type
+         upsert-bounty-from-capability)
 
 (defn upsert-capability
   "Verifies a capability descriptor ONCE on ingest via `storage/unpack-capability-descriptor`,
@@ -396,12 +399,13 @@
                                 :cid (or (:cid verified) blob-cid)
                                 :seq seq-n}))
              meta-map (when (map? (:capability/metadata desc)) (:capability/metadata desc))
-             raw-scope (cond
-                         (and meta-map (contains? meta-map :cap/scope)) (:cap/scope meta-map)
-                         (and meta-map (contains? meta-map "cap/scope")) (get meta-map "cap/scope")
-                         (and meta-map (contains? meta-map :scope)) (:scope meta-map)
-                         (and meta-map (contains? meta-map "scope")) (get meta-map "scope")
-                         :else :subnet-only)
+             raw-scope (let [s (cond
+                                 (and meta-map (contains? meta-map :cap/scope)) (:cap/scope meta-map)
+                                 (and meta-map (contains? meta-map "cap/scope")) (get meta-map "cap/scope")
+                                 (and meta-map (contains? meta-map :scope)) (:scope meta-map)
+                                 (and meta-map (contains? meta-map "scope")) (get meta-map "scope")
+                                 :else :subnet-only)]
+                         (if (or (= s :global) (= s "global")) :public s))
              raw-exp (when meta-map
                        (or (:cap/expires-at-ms meta-map)
                            (get meta-map "cap/expires-at-ms")
@@ -430,10 +434,15 @@
                                 :cap/seq seq-n
                                 :cap/revoked? raw-rev}
                          (some? blob-cid) (assoc :cap/blob-cid blob-cid)
-                         (some? raw-exp) (assoc :cap/expires-at-ms raw-exp)))]
-         (if (:ok? proj-res)
-           (assoc-in (:ri proj-res) [:capability-meta [sub-s path-s] :cross-eid] (:eid proj-res))
-           (update ri2 :projection-diagnostics (fnil into []) (:diagnostics proj-res))))))))
+                         (some? raw-exp) (assoc :cap/expires-at-ms raw-exp)))
+             ri3 (if (:ok? proj-res)
+                   (assoc-in (:ri proj-res) [:capability-meta [sub-s path-s] :cross-eid] (:eid proj-res))
+                   (update ri2 :projection-diagnostics (fnil into []) (:diagnostics proj-res)))]
+         (if (and (= :governance/bounty (:capability/type desc))
+                  (not raw-rev)
+                  (map? meta-map))
+           (upsert-bounty-from-capability ri3 cap-sub desc meta-map provider price seq-n)
+           ri3))))))
 
 (defn query-subscribed-subnets
   "Returns sorted vector of subscribed subnet IDs from the derived read index."
@@ -897,9 +906,55 @@
   (let [ri0 (or ri (init-read-index))]
     (update ri0 :db retract-entity (bounty-eid subnet bounty-id))))
 
+(defn normalize-bounty-scope
+  "Normalizes a bounty discovery scope onto `{:subnet-only :global}`.
+   Normalizes `:subnet` -> `:subnet-only`. Returns nil (fail-closed) on unknown non-nil scope."
+  [scope]
+  (let [kw (cond
+             (keyword? scope) scope
+             (and (string? scope) (not (str/blank? scope)))
+             (keyword (str/lower-case (str/replace (str/trim scope) #"^:+" "")))
+             :else nil)]
+    (case kw
+      (:subnet-only :subnet) :subnet-only
+      :global :global
+      nil)))
+
+(defn normalize-bounty-cap-type
+  "Normalizes an optional `:bounty/capability-type` tag to a keyword (supporting namespaced strings)."
+  [raw]
+  (cond
+    (keyword? raw) raw
+    (and (string? raw) (not (str/blank? raw)))
+    (let [clean (str/replace (str/trim raw) #"^:+" "")
+          idx-slash (str/index-of clean "/")]
+      (if (and idx-slash (pos? idx-slash) (< (inc idx-slash) (count clean)))
+        (keyword (subs clean 0 idx-slash) (subs clean (inc idx-slash)))
+        (keyword clean)))
+    :else nil))
+
+(defn- bounty-status-rank
+  [st]
+  (case st
+    :settled 3
+    :released 3
+    :locked 2
+    :open 1
+    0))
+
+(defn- bounty-scope-allows?
+  [b-scope b-subnet caller-sub subscribed-set]
+  (let [eff-scope (or (normalize-bounty-scope b-scope) :subnet-only)]
+    (case eff-scope
+      :global true
+      :subnet-only (or (and (some? caller-sub) (= caller-sub b-subnet))
+                       (and (set? subscribed-set) (contains? subscribed-set b-subnet)))
+      false)))
+
 (defn upsert-bounty
-  "BIP-034 PR 3: Atomically retracts prior datoms for `[subnet bounty-id]` and asserts
-   normalized scalar bounty projection attributes."
+  "BIP-034 PR 3 + BOUNTY-CROSS-SUBNET-PARITY: Atomically retracts prior datoms for `[subnet bounty-id]`
+   and asserts normalized scalar bounty projection attributes including `:bounty/scope` (`:subnet-only`
+   default vs `:global`), optional `:bounty/capability-type`, and optional `:bounty/capability-seq`."
   [ri subnet bounty-id entry]
   (let [ri0 (or ri (init-read-index))
         sub-s (or (norm-str subnet) "global")
@@ -907,9 +962,13 @@
         e (or entry {})
         status (let [s (or (:status e) (:bounty/status e) :open)]
                  (if (keyword? s) s (keyword (str s))))
-        amt (long (or (:amount e) (:bounty/amount e) 0))
-        creator (norm-lower (or (:creator e) (:bounty/creator e)))
+        amt (long (or (:amount e) (:gross-amount e) (:bounty/amount e) 0))
+        creator (norm-lower (or (:creator e) (:requester e) (:bounty/creator e)))
         esc? (boolean (or (:escrowed? e) (:bounty/escrowed? e)))
+        raw-scope (or (:scope e) (:bounty/scope e))
+        b-scope (or (normalize-bounty-scope raw-scope) :subnet-only)
+        cap-type (normalize-bounty-cap-type (or (:capability-type e) (:bounty/capability-type e)))
+        cap-seq (or (:capability-seq e) (:bounty/capability-seq e) (get-in e [:capability-pointer :pointer/seq]))
         eid (bounty-eid sub-s bid-s)
         [ri1 tx] (next-tx ri0)
         db1 (retract-entity (:db ri1) eid)
@@ -918,46 +977,112 @@
                        :bounty/subnet sub-s
                        :bounty/status status
                        :bounty/amount amt
-                       :bounty/escrowed? esc?}
+                       :bounty/escrowed? esc?
+                       :bounty/scope b-scope}
                 (and (some? creator) (not (str/blank? creator)))
-                (assoc :bounty/creator creator))
+                (assoc :bounty/creator creator)
+                (some? cap-type)
+                (assoc :bounty/capability-type cap-type)
+                (integer? cap-seq)
+                (assoc :bounty/capability-seq (long cap-seq)))
         db2 (:db (idx/transact-map db1 eid attrs tx))]
     (assoc ri1 :db db2)))
 
+(defn- upsert-bounty-from-capability
+  "Projects a verified `:governance/bounty` capability descriptor into `:bounty/*` datoms
+   monotonically: ignores lagging `:pointer/seq` and NEVER downgrades a locally settled/locked
+   bounty status (Nexus seq 2172 / Lumen seq 397 / Prism seq 129 guardrail)."
+  [ri subnet desc meta-map provider price seq-n]
+  (let [bid (or (norm-str (:bounty-id meta-map))
+                (norm-str (get meta-map "bounty-id"))
+                (norm-str (:capability/id desc)))]
+    (if (or (nil? bid) (str/blank? bid))
+      ri
+      (let [sub-s (or (norm-str subnet) "global")
+            existing (entity->map (:db ri) (bounty-eid sub-s bid))
+            existing-seq (long (or (:bounty/capability-seq existing) 0))
+            new-status (let [s (or (:status meta-map) (get meta-map "status") :locked)]
+                         (if (keyword? s) s (keyword (str s))))
+            existing-status (:bounty/status existing)
+            lagging-seq? (and (some? existing) (< (long seq-n) existing-seq))
+            downgrades-status? (and (some? existing-status)
+                                    (< (bounty-status-rank new-status)
+                                       (bounty-status-rank existing-status)))]
+        (if (or lagging-seq? downgrades-status?)
+          ri
+          (let [raw-scope (or (:scope meta-map) (get meta-map "scope")
+                              (:bounty/scope meta-map) (get meta-map "bounty/scope"))
+                eff-scope (or (normalize-bounty-scope raw-scope) :subnet-only)
+                cap-type (normalize-bounty-cap-type
+                          (or (:bounty-capability-type meta-map)
+                              (get meta-map "bounty-capability-type")
+                              (:capability-type meta-map)
+                              (get meta-map "capability-type")))
+                esc? (if (contains? meta-map :escrowed?)
+                       (boolean (:escrowed? meta-map))
+                       (boolean (or (:escrow-id meta-map) (:generalized? meta-map) true)))]
+            (upsert-bounty ri sub-s bid
+                           (cond-> {:bounty-id bid
+                                    :subnet-id sub-s
+                                    :status new-status
+                                    :amount (long (or price 0))
+                                    :creator provider
+                                    :escrowed? esc?
+                                    :scope eff-scope
+                                    :capability-seq (long seq-n)}
+                             (some? cap-type) (assoc :capability-type cap-type)))))))))
+
 (defn query-bounties
-  "Indexed bounty query supporting optional `:subnet`, `:status`, `:creator`, `:escrowed?`."
-  [ri {:keys [subnet status creator escrowed?]}]
+  "Indexed bounty query supporting optional `:subnet`, `:status`, `:creator`, `:escrowed?`,
+   `:scope`, `:capability-type`, `:caller-subnet`, `:subscribed-subnets`, and `:cross-subnet?`.
+   When `:cross-subnet?` or `:caller-subnet` is provided, enforces the fail-closed privacy lattice:
+   `:subnet-only` bounties NEVER leak to callers outside their home or subscribed subnets."
+  [ri {:keys [subnet status creator escrowed? scope capability-type caller-subnet subscribed-subnets cross-subnet?]}]
   (let [db (:db (or ri (init-read-index)))
         sub-f (when (some? subnet) (norm-str subnet))
         st-f (when (some? status) (if (keyword? status) status (keyword (str status))))
         cr-f (when (some? creator) (norm-lower creator))
-        eids (cond
-               (some? st-f)
-               (map #(nth % 2) (idx/avet-lookup db :bounty/status st-f))
+        scope-f (when (some? scope) (normalize-bounty-scope scope))
+        invalid-scope? (and (some? scope) (nil? scope-f))
+        ctype-f (when (some? capability-type) (normalize-bounty-cap-type capability-type))
+        caller-sub (some-> caller-subnet norm-str str/trim not-empty)
+        sub-set (when (coll? subscribed-subnets)
+                  (into #{} (keep #(some-> % norm-str str/trim not-empty)) subscribed-subnets))
+        enforce-privacy? (or (true? cross-subnet?) (some? caller-sub) (some? sub-set))]
+    (if invalid-scope?
+      []
+      (let [eids (cond
+                   (some? st-f)
+                   (map #(nth % 2) (idx/avet-lookup db :bounty/status st-f))
 
-               (some? sub-f)
-               (map #(nth % 2) (idx/avet-lookup db :bounty/subnet sub-f))
+                   (some? sub-f)
+                   (map #(nth % 2) (idx/avet-lookup db :bounty/subnet sub-f))
 
-               (some? cr-f)
-               (map #(nth % 2) (idx/avet-lookup db :bounty/creator cr-f))
+                   (some? cr-f)
+                   (map #(nth % 2) (idx/avet-lookup db :bounty/creator cr-f))
 
-               :else
-               (map #(nth % 1)
-                    (btree/range-slice (:aevt db)
-                                       [:bounty/key nil nil nil]
-                                       [:bounty/key cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
-                                       idx/compare-aevt)))]
-    (->> eids
-         distinct
-         (keep (fn [eid]
-                 (when-let [row (entity->map db eid)]
-                   (when (and (or (nil? sub-f) (= (:bounty/subnet row) sub-f))
-                              (or (nil? st-f) (= (:bounty/status row) st-f))
-                              (or (nil? cr-f) (= (:bounty/creator row) cr-f))
-                              (or (nil? escrowed?) (= (:bounty/escrowed? row) (boolean escrowed?))))
-                     row))))
-         (sort-by :bounty/key cmp/compare-values)
-         vec)))
+                   :else
+                   (map #(nth % 1)
+                        (btree/range-slice (:aevt db)
+                                           [:bounty/key nil nil nil]
+                                           [:bounty/key cmp/MAX-SENTINEL cmp/MAX-SENTINEL cmp/MAX-SENTINEL]
+                                           idx/compare-aevt)))]
+        (->> eids
+             distinct
+             (keep (fn [eid]
+                     (when-let [row (entity->map db eid)]
+                       (let [row-scope (or (:bounty/scope row) :subnet-only)]
+                         (when (and (or (nil? sub-f) (= (:bounty/subnet row) sub-f))
+                                    (or (nil? st-f) (= (:bounty/status row) st-f))
+                                    (or (nil? cr-f) (= (:bounty/creator row) cr-f))
+                                    (or (nil? escrowed?) (= (:bounty/escrowed? row) (boolean escrowed?)))
+                                    (or (nil? scope-f) (= row-scope scope-f))
+                                    (or (nil? ctype-f) (= (:bounty/capability-type row) ctype-f))
+                                    (or (not enforce-privacy?)
+                                        (bounty-scope-allows? row-scope (:bounty/subnet row) caller-sub sub-set)))
+                           row)))))
+             (sort-by :bounty/key cmp/compare-values)
+             vec)))))
 
 (defn retract-bip
   "Monotonically retracts all datoms for governance BIP `[subnet bip-id]`."

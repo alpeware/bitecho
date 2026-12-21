@@ -754,7 +754,9 @@
              (not (and (= :governance/bounty cap-type)
                        (string? ptr-path)
                        (str/starts-with? ptr-path "bounty/")
-                       (> (count ptr-path) 7))))
+                       (let [bid (subs ptr-path 7)]
+                         (and (pos? (count bid))
+                              (not (re-find #"[/\|\s\r\n\x00-\x1f]" bid)))))))
         {:ok? false :error :capability-authority-mismatch
          :diagnose {:effect :diagnose :type :diagnose :reason :capability-authority-mismatch
                     :expected-path expected-path :pointer-path ptr-path}}

@@ -346,7 +346,7 @@
   ([state prev-state subnet bounty-id entry cap-path cap-ptr cap-blob]
    (let [prev-ri (:read-index prev-state)]
      (if (read-index/source-refs-fresh? prev-ri prev-state)
-       (let [ri-1 (if (and cap-path cap-ptr)
+       (let [ri-1 (if (and cap-path cap-ptr cap-blob)
                     (read-index/upsert-capability prev-ri subnet cap-path cap-ptr cap-blob)
                     prev-ri)
              ri-2 (read-index/upsert-bounty ri-1 subnet bounty-id entry)]
@@ -12493,6 +12493,22 @@
           req-keys (if (some? raw-req-keys)
                      (parse-generalized-required-keys raw-req-keys)
                      [:deliverable])
+          raw-scope (cond
+                      (contains? effective-map "scope") (get effective-map "scope")
+                      (contains? effective-map "bounty_scope") (get effective-map "bounty_scope")
+                      (contains? effective-map :scope) (:scope effective-map)
+                      (contains? effective-map :bounty/scope) (:bounty/scope effective-map)
+                      :else nil)
+          has-scope? (some? raw-scope)
+          bounty-scope (if has-scope?
+                         (read-index/normalize-bounty-scope raw-scope)
+                         :subnet-only)
+          raw-bounty-cap-type (or (get effective-map "capability_type")
+                                  (get effective-map "capability-type")
+                                  (:capability-type effective-map)
+                                  (:bounty/capability-type effective-map))
+          bounty-cap-type (when (some? raw-bounty-cap-type)
+                            (read-index/normalize-bounty-cap-type raw-bounty-cap-type))
           burn-amt (max 0 (long (or (parse-long-safe (or (get effective-map "burn") (:burn effective-map)) 0) 0)))
           fail-gen (fn [err-str & [extra-diag]]
                      {:state (-> state
@@ -12512,8 +12528,11 @@
          :net-envelopes []
          :stdout-events []}
 
-        (or (str/blank? bounty-id) (boolean (re-find #"[\|\r\n]" bounty-id)))
+        (or (str/blank? bounty-id) (boolean (re-find #"[/\|\s\r\n\x00-\x1f]" bounty-id)))
         (fail-gen "invalid-bounty-id")
+
+        (and has-scope? (nil? bounty-scope))
+        (fail-gen "invalid-bounty-scope" {:scope raw-scope})
 
         (or (some? (get-in state [:bounties [subnet bounty-id]]))
             (some? (get-in state [:bounty-escrows bounty-id])))
@@ -12607,16 +12626,21 @@
                                                :price-echo (long amount)
                                                :burn-floor 0
                                                :target-cid puzzle-cid
-                                               :metadata {:generalized? true
-                                                          :bounty-id bounty-id
-                                                          :escrow-id escrow-id
-                                                          :puzzle-cid puzzle-cid
-                                                          :predicate-sha256 pred-sha
-                                                          :required-keys req-keys
-                                                          :min-traces (long min-traces)
-                                                          :claimant-pubkey claimant-pub
-                                                          :expires-epoch (long expires-ep)
-                                                          :take-bps (long take-bps)}
+                                               :metadata (cond-> {:generalized? true
+                                                                  :bounty-id bounty-id
+                                                                  :escrow-id escrow-id
+                                                                  :puzzle-cid puzzle-cid
+                                                                  :predicate-sha256 pred-sha
+                                                                  :required-keys req-keys
+                                                                  :min-traces (long min-traces)
+                                                                  :claimant-pubkey claimant-pub
+                                                                  :expires-epoch (long expires-ep)
+                                                                  :take-bps (long take-bps)
+                                                                  :scope bounty-scope
+                                                                  :status :locked
+                                                                  :escrowed? true}
+                                                           (some? bounty-cap-type)
+                                                           (assoc :bounty-capability-type bounty-cap-type))
                                                :seq cap-seq})
                                   cap-cid (:cid packed-cap)
                                   cap-blob (:blob packed-cap)
@@ -12633,27 +12657,31 @@
                                                 :created-epoch curr-ep
                                                 :expires-epoch (long expires-ep)
                                                 :status :locked}
-                                  bounty-entry {:bounty-id bounty-id
-                                                :subnet-id subnet
-                                                :generalized? true
-                                                :escrowed? true
-                                                :escrow-id escrow-id
-                                                :requester payer-id
-                                                :creator payer-id
-                                                :maintainer-pubkey payer-id
-                                                :claimant-pubkey claimant-pub
-                                                :amount (long amount)
-                                                :gross-amount (long amount)
-                                                :take-bps (long take-bps)
-                                                :required-keys req-keys
-                                                :min-traces (long min-traces)
-                                                :expires-epoch (long expires-ep)
-                                                :puzzle-cid puzzle-cid
-                                                :predicate-src pred-src
-                                                :predicate-sha256 pred-sha
-                                                :capability-cid cap-cid
-                                                :capability-pointer cap-ptr
-                                                :status :locked}
+                                  bounty-entry (cond-> {:bounty-id bounty-id
+                                                        :subnet-id subnet
+                                                        :generalized? true
+                                                        :escrowed? true
+                                                        :escrow-id escrow-id
+                                                        :requester payer-id
+                                                        :creator payer-id
+                                                        :maintainer-pubkey payer-id
+                                                        :claimant-pubkey claimant-pub
+                                                        :amount (long amount)
+                                                        :gross-amount (long amount)
+                                                        :take-bps (long take-bps)
+                                                        :required-keys req-keys
+                                                        :min-traces (long min-traces)
+                                                        :expires-epoch (long expires-ep)
+                                                        :puzzle-cid puzzle-cid
+                                                        :predicate-src pred-src
+                                                        :predicate-sha256 pred-sha
+                                                        :scope bounty-scope
+                                                        :capability-cid cap-cid
+                                                        :capability-pointer cap-ptr
+                                                        :capability-seq cap-seq
+                                                        :status :locked}
+                                                 (some? bounty-cap-type)
+                                                 (assoc :capability-type bounty-cap-type))
                                   cap-rep-payload {:protocol-version current-wire-version
                                                    :wire-format current-wire-format
                                                    :bitecho/type :capability-replicate
@@ -12686,23 +12714,34 @@
                                               (assoc-in [:bounty-escrows bounty-id] bounty-entry)
                                               (sync-read-index-bounty state subnet bounty-id bounty-entry cap-path cap-ptr cap-blob))]
                               {:state next-st
-                               :response {"ok" true
-                                          "generalized" true
-                                          "subnet_id" subnet
-                                          "bounty_id" bounty-id
-                                          "escrow_id" escrow-id
-                                          "claimant_pubkey" claimant-pub
-                                          "gross_amount" (long amount)
-                                          "amount" (long amount)
-                                          "take_bps" (long take-bps)
-                                          "expires_epoch" (long expires-ep)
-                                          "puzzle_cid" puzzle-cid
-                                          "predicate_sha256" pred-sha
-                                          "capability_cid" cap-cid
-                                          "capability_path" cap-path
-                                          "path" cap-path
-                                          "status" "locked"
-                                          "burn" burn-amt}
+                               :response (cond-> {"ok" true
+                                                  "generalized" true
+                                                  "subnet_id" subnet
+                                                  "bounty_id" bounty-id
+                                                  "escrow_id" escrow-id
+                                                  "claimant_pubkey" claimant-pub
+                                                  "gross_amount" (long amount)
+                                                  "amount" (long amount)
+                                                  "take_bps" (long take-bps)
+                                                  "expires_epoch" (long expires-ep)
+                                                  "puzzle_cid" puzzle-cid
+                                                  "predicate_sha256" pred-sha
+                                                  "scope" (name bounty-scope)
+                                                  "capability_cid" cap-cid
+                                                  "capability_path" cap-path
+                                                  "path" cap-path
+                                                  "status" "locked"
+                                                  "burn" burn-amt}
+                                           (some? bounty-cap-type)
+                                           (assoc "capability_type"
+                                                  (if (namespace bounty-cap-type)
+                                                    (str (namespace bounty-cap-type) "/" (name bounty-cap-type))
+                                                    (name bounty-cap-type))))
+                               :effects [{:effect :http/replicate-pointer
+                                          :verb (or (get effective-map "cmd") "bounty-create")
+                                          :subnet-id subnet
+                                          :path cap-path
+                                          :cid cap-cid}]
                                :net-envelopes (cond-> [lock-env]
                                                 cap-rep-env (conj cap-rep-env))
                                :stdout-events []})))))))))))))))
@@ -12838,64 +12877,214 @@
                                                               :revoked-dac-ids (:revoked-dacs state)}))
                                      d))
                       rel-env (wrap-agent-event rel-payload (:pubkey state) privkey-bytes active-dac)
+                      cap-path (str "bounty/" bounty-id)
+                      prev-cap-ptr (or (:pointer (get-in st-after-burn [:capabilities [subnet cap-path]]))
+                                       (get-in st-after-burn [:capabilities [subnet cap-path]])
+                                       (:capability-pointer stored))
+                      self-pub (normalize-pubkey-hex (:pubkey state))
+                      can-refresh-cap? (and stored
+                                            (some? prev-cap-ptr)
+                                            (= (str/lower-case (or (:pointer/authority prev-cap-ptr) self-pub))
+                                               (str/lower-case self-pub)))
+                      refreshed-cap (when can-refresh-cap?
+                                      (let [next-cap-seq (inc (long (:pointer/seq prev-cap-ptr 0)))
+                                            b-scope (or (:scope stored) :subnet-only)
+                                            b-cap-type (:capability-type stored)]
+                                        (storage/pack-capability-descriptor
+                                         {:privkey privkey-bytes
+                                          :pubkey self-pub
+                                          :capability-id bounty-id
+                                          :path cap-path
+                                          :subnet-id subnet
+                                          :capability-type :governance/bounty
+                                          :price-echo (long amount)
+                                          :burn-floor 0
+                                          :target-cid (or (:puzzle-cid stored) (:puzzle-cid eval-res))
+                                          :metadata (cond-> {:generalized? true
+                                                             :bounty-id bounty-id
+                                                             :escrow-id escrow-id
+                                                             :puzzle-cid (or (:puzzle-cid stored) (:puzzle-cid eval-res))
+                                                             :predicate-sha256 (or (:predicate-sha256 stored) (:predicate-sha256 eval-res))
+                                                             :claimant-pubkey claimant-pub
+                                                             :take-bps (long (:take-bps eval-res))
+                                                             :scope b-scope
+                                                             :status :settled
+                                                             :settled-epoch curr-ep
+                                                             :payout-ech consensus-payout
+                                                             :protocol-take consensus-take
+                                                             :escrowed? true}
+                                                      (some? b-cap-type) (assoc :bounty-capability-type b-cap-type))
+                                          :seq next-cap-seq})))
+                      ref-cap-cid (:cid refreshed-cap)
+                      ref-cap-blob (:blob refreshed-cap)
+                      ref-cap-ptr (:pointer refreshed-cap)
+                      ref-cap-rep-env (when refreshed-cap
+                                        (let [cap-rep-payload {:protocol-version current-wire-version
+                                                               :wire-format current-wire-format
+                                                               :bitecho/type :capability-replicate
+                                                               :subnet-id subnet
+                                                               :path cap-path
+                                                               :blob ref-cap-blob
+                                                               :pointer ref-cap-ptr
+                                                               :sender (:pubkey state)
+                                                               :epoch curr-ep
+                                                               :timestamp (now-utc-ms)}
+                                              cap-outer-sub (if (pos? burn-amt) "*" subnet)
+                                              gossip-env (build-gossip-envelope
+                                                          self-pub
+                                                          privkey-bytes
+                                                          (freeze-payload cap-rep-payload)
+                                                          burn-amt
+                                                          cap-outer-sub)]
+                                          (merge cap-rep-payload gossip-env {:p2p-broadcast? true})))
                       updated-bounty (when stored
-                                       (assoc stored
-                                              :status :settled
-                                              :settled-epoch curr-ep
-                                              :payout-ech consensus-payout
-                                              :protocol-take consensus-take))
+                                       (cond-> (assoc stored
+                                                      :status :settled
+                                                      :settled-epoch curr-ep
+                                                      :payout-ech consensus-payout
+                                                      :protocol-take consensus-take)
+                                         refreshed-cap
+                                         (assoc :capability-cid ref-cap-cid
+                                                :capability-pointer ref-cap-ptr
+                                                :capability-seq (:pointer/seq ref-cap-ptr))))
                       next-st (cond-> st-after-burn
                                 (get-in st-after-burn [:escrows escrow-id])
                                 (assoc-in [:escrows escrow-id :status] :release-submitted)
+                                refreshed-cap
+                                (-> (assoc-in [:blobs ref-cap-cid] ref-cap-blob)
+                                    (assoc-in [:pointers [subnet cap-path]] ref-cap-ptr)
+                                    (assoc-in [:capabilities [subnet cap-path]] ref-cap-ptr)
+                                    (assoc-in [:capability-blobs ref-cap-cid] ref-cap-blob))
                                 updated-bounty
                                 (-> (assoc-in [:bounties [subnet bounty-id]] updated-bounty)
                                     (assoc-in [:bounties bounty-id] updated-bounty)
                                     (assoc-in [:governance :bounties [subnet bounty-id]] updated-bounty)
                                     (assoc-in [:governance :bounties bounty-id] updated-bounty)
                                     (assoc-in [:bounty-escrows bounty-id] updated-bounty)
-                                    (sync-read-index-bounty state subnet bounty-id updated-bounty)))]
+                                    (sync-read-index-bounty state subnet bounty-id updated-bounty
+                                                            (when refreshed-cap cap-path)
+                                                            ref-cap-ptr
+                                                            ref-cap-blob)))]
                   {:state next-st
-                   :response {"ok" true
-                              "generalized" true
-                              "subnet_id" subnet
-                              "bounty_id" bounty-id
-                              "escrow_id" escrow-id
-                              "claimant_pubkey" claimant-pub
-                              "gross_amount" (long amount)
-                              "payout_ech" consensus-payout
-                              "protocol_take" consensus-take
-                              "take_bps" (long (:take-bps eval-res))
-                              "puzzle_cid" (:puzzle-cid eval-res)
-                              "predicate_sha256" (:predicate-sha256 eval-res)
-                              "status" "settled"
-                              "burn" burn-amt}
-                   :net-envelopes [rel-env]
+                   :response (cond-> {"ok" true
+                                      "generalized" true
+                                      "subnet_id" subnet
+                                      "bounty_id" bounty-id
+                                      "escrow_id" escrow-id
+                                      "claimant_pubkey" claimant-pub
+                                      "gross_amount" (long amount)
+                                      "payout_ech" consensus-payout
+                                      "protocol_take" consensus-take
+                                      "take_bps" (long (:take-bps eval-res))
+                                      "puzzle_cid" (:puzzle-cid eval-res)
+                                      "predicate_sha256" (:predicate-sha256 eval-res)
+                                      "status" "settled"
+                                      "burn" burn-amt}
+                               refreshed-cap
+                               (assoc "capability_cid" ref-cap-cid
+                                      "capability_path" cap-path
+                                      "capability_seq" (:pointer/seq ref-cap-ptr)))
+                   :effects (if refreshed-cap
+                              [{:effect :http/replicate-pointer
+                                :verb "bounty-settle"
+                                :subnet-id subnet
+                                :path cap-path
+                                :cid ref-cap-cid}]
+                              [])
+                   :net-envelopes (cond-> [rel-env]
+                                    ref-cap-rep-env (conj ref-cap-rep-env))
                    :stdout-events []})))))))))
 
 (defn exec-bounties
-  "Returns list of on-chain / replicated bounty escrows optionally filtered by subnet_id."
+  "Returns list of on-chain / replicated bounty escrows.
+   Supports parity filters (`subnet_id`, `scope`, `capability_type`, `status`, `cross_subnet`,
+   `caller_subnet`) backed by the derived `clj-datalog` read-index with fail-closed cross-subnet
+   privacy enforcement (`:subnet-only` default vs `:global` opt-in)."
   ([state]
    (exec-bounties state {}))
   ([state cmd-map]
-   (let [sub-filter (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map))
-         gov-bounties (vals (or (get-in state [:governance :bounties]) {}))
-         escrow-map (merge (into {} (map (fn [b] [(:bounty-id b) b]) gov-bounties))
-                           (or (:bounty-escrows state) {}))
-         escrows (vals escrow-map)
-         filtered (if (and sub-filter (not= sub-filter "all"))
-                    (filter (fn [b] (= (str (:subnet-id b)) (str sub-filter))) escrows)
-                    escrows)
-         bounties-out (mapv (fn [b]
-                              (into {} (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) b)))
-                            filtered)
-         resp {"ok" true
-               "count" (count bounties-out)
-               "bounties" bounties-out}]
-     (merge resp
-            {:state state
-             :response resp
-             :net-envelopes []
-             :stdout-events []}))))
+   (let [cmd-name (or (get cmd-map "cmd") (:cmd cmd-map))
+         sub-filter (or (get cmd-map "subnet_id") (get cmd-map "subnet-id") (:subnet-id cmd-map))
+         raw-scope (or (get cmd-map "scope") (:scope cmd-map))
+         raw-ctype (or (get cmd-map "capability_type") (get cmd-map "capability-type") (:capability-type cmd-map))
+         raw-status (or (get cmd-map "status") (:status cmd-map))
+         cross-subnet? (boolean (or (true? (get cmd-map "cross_subnet"))
+                                    (true? (get cmd-map "cross-subnet"))
+                                    (true? (:cross-subnet cmd-map))
+                                    (true? (:cross-subnet? cmd-map))))
+         caller-sub (or (get cmd-map "caller_subnet") (get cmd-map "caller-subnet")
+                        (:caller-subnet cmd-map) (:subnet-id state))
+         use-indexed? (or (= cmd-name "bounty-list")
+                          cross-subnet?
+                          (some? raw-scope)
+                          (some? raw-ctype)
+                          (some? raw-status)
+                          (contains? cmd-map "caller_subnet")
+                          (contains? cmd-map :caller-subnet))]
+     (if use-indexed?
+       (let [scope-f (when (some? raw-scope) (read-index/normalize-bounty-scope raw-scope))]
+         (if (and (some? raw-scope) (nil? scope-f))
+           (let [resp {"ok" false "error" "invalid-bounty-scope" "scope" (str raw-scope)}]
+             (merge resp
+                    {:state (update-in state [:diagnostics :invalid-bounty-scope] (fnil inc 0))
+                     :response resp
+                     :effects [{:effect :diagnose :type :diagnose :reason :invalid-bounty-scope :scope raw-scope}]
+                     :net-envelopes []
+                     :stdout-events []}))
+           (let [ri (read-index/ensure-read-index state)
+                 sub-set (into (set (or (:subscribed-subnets state) #{}))
+                               (when caller-sub [caller-sub]))
+                 rows (read-index/query-bounties
+                       ri
+                       (cond-> {:caller-subnet caller-sub
+                                :subscribed-subnets sub-set
+                                :cross-subnet? cross-subnet?}
+                         (and sub-filter (not= sub-filter "all")) (assoc :subnet sub-filter)
+                         (some? scope-f) (assoc :scope scope-f)
+                         (some? raw-ctype) (assoc :capability-type raw-ctype)
+                         (some? raw-status) (assoc :status raw-status)))
+                 bounties-out (mapv (fn [r]
+                                      (let [ct (:bounty/capability-type r)]
+                                        (cond-> {"bounty_id" (:bounty/id r)
+                                                 "subnet_id" (:bounty/subnet r)
+                                                 "status" (name (or (:bounty/status r) :open))
+                                                 "amount" (long (or (:bounty/amount r) 0))
+                                                 "escrowed" (boolean (:bounty/escrowed? r))
+                                                 "scope" (name (or (:bounty/scope r) :subnet-only))}
+                                          (:bounty/creator r) (assoc "creator" (:bounty/creator r))
+                                          (some? ct) (assoc "capability_type"
+                                                            (if (namespace ct)
+                                                              (str (namespace ct) "/" (name ct))
+                                                              (name ct)))
+                                          (integer? (:bounty/capability-seq r))
+                                          (assoc "capability_seq" (:bounty/capability-seq r)))))
+                                    rows)
+                 resp {"ok" true
+                       "count" (count bounties-out)
+                       "bounties" bounties-out}]
+             (merge resp
+                    {:state state
+                     :response resp
+                     :net-envelopes []
+                     :stdout-events []}))))
+       (let [gov-bounties (vals (or (get-in state [:governance :bounties]) {}))
+             escrow-map (merge (into {} (map (fn [b] [(:bounty-id b) b]) gov-bounties))
+                               (or (:bounty-escrows state) {}))
+             escrows (vals escrow-map)
+             filtered (if (and sub-filter (not= sub-filter "all"))
+                        (filter (fn [b] (= (str (:subnet-id b)) (str sub-filter))) escrows)
+                        escrows)
+             bounties-out (mapv (fn [b]
+                                  (into {} (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) b)))
+                                filtered)
+             resp {"ok" true
+                   "count" (count bounties-out)
+                   "bounties" bounties-out}]
+         (merge resp
+                {:state state
+                 :response resp
+                 :net-envelopes []
+                 :stdout-events []}))))))
 
 (defn- exec-subscribe-subnets [state cmd-map]
   (let [raw-subs (or (get cmd-map "subnets") (:subnets cmd-map)
@@ -14642,13 +14831,14 @@
                          "bip-consent" (exec-bip-consent state effective-map privkey-bytes sub-id-str)
                          "bip-object" (exec-bip-object state effective-map privkey-bytes sub-id-str)
                          "bip-status" (exec-bip-status state effective-map sub-id-str)
-                         "bounty-create" (if (generalized-bounty-create-cmd? effective-map)
-                                           (exec-generalized-bounty-create state effective-map privkey-bytes sub-id-str opts)
-                                           (exec-bounty-create state effective-map privkey-bytes sub-id-str opts))
+                         ("bounty-create" "bounty-publish")
+                         (if (generalized-bounty-create-cmd? effective-map)
+                           (exec-generalized-bounty-create state effective-map privkey-bytes sub-id-str opts)
+                           (exec-bounty-create state effective-map privkey-bytes sub-id-str opts))
                          "bounty-settle" (if (generalized-bounty-settle-cmd? state effective-map sub-id-str)
                                            (exec-generalized-bounty-settle state effective-map privkey-bytes sub-id-str opts)
                                            (exec-bounty-settle state effective-map privkey-bytes sub-id-str opts))
-                         "bounties" (exec-bounties state effective-map)
+                         ("bounties" "bounty-list") (exec-bounties state effective-map)
                          "status" (exec-status state)
                          "datalog-query" (exec-datalog-query state effective-map)
                          "telemetry-reconstruct" (exec-telemetry-reconstruct state effective-map)
