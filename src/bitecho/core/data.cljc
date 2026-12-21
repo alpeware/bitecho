@@ -12,6 +12,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bech32m :as bech32m]
             [bitecho.core.delta :as delta]
+            [bitecho.core.grant :as grant]
             [bitecho.core.protocol.acme :as acme]
             [bitecho.core.record :as record]
             [bitecho.crypto :as crypto]
@@ -480,7 +481,7 @@
 ;; 2. Pointer Schema, Path-Prefix ACL, Proofs, Fencing & Tombstones
 ;; =============================================================================
 
-(def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
+(def ^:private ed25519-spki-prefix-hex principal/ed25519-spki-prefix-hex)
 
 (defn- normalize-hex
   [s]
@@ -490,11 +491,8 @@
 (defn- normalize-pubkey-hex
   "Normalizes 88-char X.509 SPKI-DER Ed25519 hex and 64-char raw Ed25519 hex identically."
   [s]
-  (when-let [h (normalize-hex s)]
-    (if (and (= 88 (count h))
-             (str/starts-with? h ed25519-spki-prefix-hex))
-      (subs h 24)
-      h)))
+  (or (principal/canonical-raw32-hex s)
+      (normalize-hex s)))
 
 (defn canonical-pointer-map
   "Produces the canonical Pointer map (without `:pointer/sig`) used for deterministic Fressian signing.
@@ -591,12 +589,7 @@
 (defn- normalize-spki-hex
   "Canonicalizes checksum-verified v1 `echp1...` Principal IDs, 64-char raw, or 88-char SPKI DER Ed25519 hex."
   [s]
-  (when-let [h (normalize-hex s)]
-    (cond
-      (str/starts-with? h "echp1") (when (valid-principal-or-spki? h) h)
-      (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) h
-      (= 64 (count h)) (str ed25519-spki-prefix-hex h)
-      :else h)))
+  (principal/canonical-principal-id s {:allow-v0? true}))
 
 (defn create-directory-entity-proof
   "Constructs a BIP-024 `:directory-entity` quorum proof (`threshold >= 1`, supporting 1-of-1
@@ -645,59 +638,9 @@
      :signatures sigs}))
 
 (defn match-path-pattern
-  "Matches a Pointer `:pointer/path` against a policy ACL `:pattern`:
-   - Exact string match (e.g. `\"bootstrap\"`, `\"subnet/policy\"`)
-   - Prefix wildcard `\"prefix/*\"` (e.g. `\"dns/*\"`, `\"acme/challenge/*\"`)
-   - Owner-bound pattern `\"homeset/<pubkey>\"` or `\"head/<pubkey>/*\"`, extracting `{:matched? true :owner <pubkey>}`."
+  "Matches a Pointer `:pointer/path` against a policy ACL `:pattern` (delegates to `bitecho.core.grant/match-path-pattern`)."
   [pattern path]
-  (let [pat (str pattern)
-        p (str path)]
-    (cond
-      (= pat p)
-      {:matched? true}
-
-      (and (str/ends-with? pat "/<pubkey>/*")
-           (str/includes? pat "/*/"))
-      (let [star-idx (str/index-of pat "/*/")
-            pre (subs pat 0 (inc star-idx))
-            after-star (subs pat (+ star-idx 2))
-            mid (subs after-star 0 (- (count after-star) (count "<pubkey>/*")))]
-        (if (str/starts-with? p pre)
-          (let [mid-idx (str/index-of p mid (count pre))]
-            (if (and mid-idx (> mid-idx (count pre)))
-              (let [rest-p (subs p (+ mid-idx (count mid)))
-                    slash-idx (str/index-of rest-p "/")]
-                (if (and slash-idx (pos? slash-idx) (< (inc slash-idx) (count rest-p)))
-                  {:matched? true :owner (normalize-hex (subs rest-p 0 slash-idx))}
-                  {:matched? false}))
-              {:matched? false}))
-          {:matched? false}))
-
-      (str/ends-with? pat "/<pubkey>/*")
-      (let [prefix (subs pat 0 (- (count pat) (count "<pubkey>/*")))]
-        (if (str/starts-with? p prefix)
-          (let [rest-p (subs p (count prefix))
-                slash-idx (str/index-of rest-p "/")]
-            (if (and slash-idx (pos? slash-idx) (< (inc slash-idx) (count rest-p)))
-              {:matched? true :owner (normalize-hex (subs rest-p 0 slash-idx))}
-              {:matched? false}))
-          {:matched? false}))
-
-      (str/ends-with? pat "/<pubkey>")
-      (let [prefix (subs pat 0 (- (count pat) (count "<pubkey>")))]
-        (if (str/starts-with? p prefix)
-          (let [owner (subs p (count prefix))]
-            (if (and (seq owner) (nil? (str/index-of owner "/")))
-              {:matched? true :owner (normalize-hex owner)}
-              {:matched? false}))
-          {:matched? false}))
-
-      (str/ends-with? pat "/*")
-      (let [prefix (subs pat 0 (dec (count pat)))]
-        {:matched? (str/starts-with? p prefix)})
-
-      :else
-      {:matched? false})))
+  (grant/match-path-pattern pattern path))
 
 (defn canonical-dac-string
   "Canonical signing string for a `bitecho-dac-v1` delegation/anchor DAC:
@@ -1199,36 +1142,21 @@
         :quorum
         (let [sigs (:signatures proof)
               allow-v0? (not (boolean (:require-pqc-identity? ctx)))
-              norm-signer (fn [pk]
-                            (cond
-                              (and (string? pk) (str/starts-with? (str/lower-case (str/trim pk)) "echp1"))
-                              (let [r (principal/normalize-id pk {:allow-v0? false})]
-                                (when (:ok? r) (:principal-id r)))
-                              :else (normalize-spki-hex pk)))
-              allowed (set (keep norm-signer (or (:signers acl-res) #{})))
               threshold (long (or (:threshold acl-res) 2))
               tuple ["bitecho-pointer-quorum-v1"
                      (str (:pointer/subnet pointer))
                      (str (:pointer/path pointer))
                      (long (:pointer/seq pointer 0))
                      (or target "tombstone")]
-              valid-signers (keep (fn [[pk sig]]
-                                    (let [sid (norm-signer pk)
-                                          ok? (when (and sid (contains? allowed sid))
-                                                (cond
-                                                  (map? sig)
-                                                  (let [ver (principal/verify-principal-proof
-                                                             sid (crypto/canonical-signing-bytes tuple) sig
-                                                             (pqc/default-mldsa65-provider)
-                                                             {:context :pointer :allow-v0? allow-v0?})]
-                                                    (and (true? (:ok? ver))
-                                                         (or allow-v0? (principal/pqc-signer-alg? (:signer-alg ver)))))
-                                                  (and allow-v0? (string? sig) (not (str/starts-with? sid "echp1")))
-                                                  (boolean (crypto/verify-canonical sid tuple sig))
-                                                  :else false))]
-                                      (when ok? sid)))
-                                  sigs)]
-          (if (>= (count (distinct valid-signers)) threshold)
+              msg-bytes (crypto/canonical-signing-bytes tuple)
+              res (principal/verify-threshold
+                   (:signers acl-res) msg-bytes sigs threshold
+                   {:context :pointer
+                    :allow-v0? allow-v0?
+                    :pqc-only? (not allow-v0?)
+                    :dsa-provider (pqc/default-mldsa65-provider)
+                    :skip-context-wrap? true})]
+          (if (:ok? res)
             {:ok? true}
             {:ok? false :error :insufficient-quorum-signatures}))
 
@@ -1305,12 +1233,12 @@
           {:ok? false :error :invalid-zone-proof})
 
         :dac
-        (let [agent-pub (normalize-hex (:agent-pubkey proof))
+        (let [agent-pub (normalize-spki-hex (:agent-pubkey proof))
               caps (:capabilities proof)
               path (str (:pointer/path pointer))
               path-owner (when (str/starts-with? path "dac/")
                            (let [s (subs path 4)]
-                             (when (>= (count s) 64) (normalize-hex s))))
+                             (when (>= (count s) 64) (normalize-spki-hex s))))
               norm-cap (fn [c] (str/lower-case (str/trim (if (keyword? c) (name c) (str c)))))
               proof-caps (when (and (sequential? caps) (seq caps))
                            (set (map norm-cap caps)))
@@ -1325,13 +1253,22 @@
               blob-scopes (when (and (map? decoded) (seq (:scopes decoded)))
                             (set (map norm-cap (:scopes decoded))))
               blob-agent (when (and (map? decoded) (string? (:agent-pubkey decoded)))
-                           (normalize-hex (:agent-pubkey decoded)))]
+                           (normalize-spki-hex (:agent-pubkey decoded)))
+              full-dac? (and (map? decoded) (or (contains? decoded :dac-id) (contains? decoded :signature)))
+              dac-ver (when full-dac?
+                        (verify-dac decoded {:expected-agent-pubkey agent-pub
+                                             :trust-anchors #{(:pointer/authority pointer)}
+                                             :current-epoch (:current-epoch ctx)
+                                             :revoked-dac-ids (:revoked-dac-ids ctx)}))]
           (cond
             (or (nil? agent-pub)
                 (nil? proof-caps)
-                (and path-owner (not= path-owner agent-pub))
-                (and blob-agent (not= blob-agent agent-pub)))
+                (and path-owner (not (principal/principal-equal? path-owner agent-pub)))
+                (and blob-agent (not (principal/principal-equal? blob-agent agent-pub))))
             {:ok? false :error :invalid-dac-proof}
+
+            (and full-dac? (not (:ok? dac-ver)))
+            {:ok? false :error :invalid-dac-proof :detail (:error dac-ver)}
 
             (or (and ctx-allowed (not (every? ctx-allowed proof-caps)))
                 (and blob-scopes (not (every? blob-scopes proof-caps))))

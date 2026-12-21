@@ -14,6 +14,7 @@
             [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.subnet-broadcast :as sb]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
@@ -27,18 +28,17 @@
   [s]
   (when (and (string? s) (not (str/blank? s)))
     (let [t (str/lower-case (str/trim s))]
-      (when (re-matches #"(?:302a300506032b6570032100)?[0-9a-f]{64}" t)
+      (when (or (re-matches #"[0-9a-f]{64}" t)
+                (and (= 88 (count t))
+                     (str/starts-with? t principal/ed25519-spki-prefix-hex)
+                     (re-matches #"[0-9a-f]{88}" t)))
         t))))
 
 (defn canonical-raw32-pubkey-hex
   "Canonicalizes a valid Ed25519 pubkey hex string (64-char raw or 88-char SPKI)
    to its lowercase 64-char raw key hex for format-agnostic allowlist comparison."
   [s]
-  (when-let [norm (normalize-pubkey-hex s)]
-    (if (and (= 88 (count norm))
-             (str/starts-with? norm "302a300506032b6570032100"))
-      (subs norm 24)
-      norm)))
+  (principal/canonical-raw32-hex s))
 
 (defn normalize-chain-state-pubkey
   "Returns canonical lowercase trimmed pubkey string (64/88 hex chars or checksum-verified `echp1...` principal), else nil."
@@ -317,7 +317,8 @@
   [state subnet-id sender-pubkey dac current-epoch]
   (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
                    (str/lower-case (str/trim subnet-id)))
-        norm-sender (normalize-pubkey-hex sender-pubkey)
+        norm-sender (or (principal/canonical-principal-id sender-pubkey {:allow-v0? true})
+                        (normalize-pubkey-hex sender-pubkey))
         policies (get state :subnet-policies {})
         explicit-policy (when norm-sub
                           (or (get policies subnet-id)
@@ -336,12 +337,11 @@
       {:admitted? true :policy :public}
 
       (:allowlist :dac)
-      (let [allowlist (into #{} (keep canonical-raw32-pubkey-hex) (or (:allowlist eff-policy) #{}))
+      (let [allowlist (into #{} (keep #(principal/canonical-principal-id % {:allow-v0? true})) (or (:allowlist eff-policy) #{}))
             trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
-            norm-sender-raw (canonical-raw32-pubkey-hex norm-sender)
-            allowlisted? (boolean (and norm-sender-raw (contains? allowlist norm-sender-raw)))
+            allowlisted? (boolean (and norm-sender (some #(principal/principal-equal? norm-sender %) allowlist)))
             dac-ok? (boolean
                      (and (not allowlisted?)
                           norm-sender
@@ -594,7 +594,8 @@
   [state subnet-id reader-pubkey dac current-epoch]
   (let [norm-sub (when (and (string? subnet-id) (not (str/blank? subnet-id)))
                    (str/lower-case (str/trim subnet-id)))
-        norm-reader (normalize-pubkey-hex reader-pubkey)
+        norm-reader (or (principal/canonical-principal-id reader-pubkey {:allow-v0? true})
+                        (normalize-pubkey-hex reader-pubkey))
         policies (get state :subnet-policies {})
         explicit-policy (when norm-sub
                           (or (get policies subnet-id)
@@ -617,14 +618,13 @@
 
       (:allowlist :dac)
       (let [allowlist (into #{}
-                            (keep canonical-raw32-pubkey-hex)
+                            (keep #(principal/canonical-principal-id % {:allow-v0? true}))
                             (concat (or (:read-allowlist eff-policy) #{})
                                     (or (:allowlist eff-policy) #{})))
             trust-anchors (into #{} (keep normalize-pubkey-hex) (or (:trust-anchors eff-policy) #{}))
             eff-epoch (long (or current-epoch (:current-epoch state) 0))
             revoked (or (:revoked-dac-ids state) #{})
-            norm-reader-raw (canonical-raw32-pubkey-hex norm-reader)
-            allowlisted? (boolean (and norm-reader-raw (contains? allowlist norm-reader-raw)))
+            allowlisted? (boolean (and norm-reader (some #(principal/principal-equal? norm-reader %) allowlist)))
             dac-ok? (boolean
                      (and (not allowlisted?)
                           norm-reader

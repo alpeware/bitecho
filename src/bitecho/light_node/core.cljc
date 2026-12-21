@@ -1135,13 +1135,13 @@
 
 (defn normalize-pubkey-hex
   "Returns canonical lowercase v1 `echp1...` Principal ID or lower-case 88-char DER SPKI pubkey hex string
-   when valid-pubkey-hex?, normalizing 64-char raw hex keys by prepending \"302a300506032b6570032100\", else nil."
+   when valid-pubkey-hex?, normalizing 64-char raw hex keys via `principal/ed25519-spki-prefix-hex`, else nil."
   [s]
   (when (valid-pubkey-hex? s)
     (let [t (str/lower-case (str/trim s))]
       (cond
         (str/starts-with? t "echp1") t
-        (= (count t) 64) (str "302a300506032b6570032100" t)
+        (= (count t) 64) (str principal/ed25519-spki-prefix-hex t)
         :else t))))
 
 (defn valid-petname?
@@ -7106,8 +7106,11 @@
       (not (pos? cap))
       {:state state :response {"ok" false "error" "invalid-cap"} :net-envelopes [] :stdout-events []}
 
+      (and (some? allowed-ops) (empty? allowed-ops))
+      {:state state :response {"ok" false "error" "empty-allowed-ops"} :net-envelopes [] :stdout-events []}
+
       :else
-      (let [eff-allowed-ops (if (seq allowed-ops)
+      (let [eff-allowed-ops (if (some? allowed-ops)
                               allowed-ops
                               spend-dac/default-faucet-allowed-ops)
             rec (spend-dac/issue-spend-dac
@@ -7453,17 +7456,35 @@
 
 (defn- exec-dac-revoke [state cmd-map]
   (let [raw-input (or (get cmd-map "revocation") (:revocation cmd-map) cmd-map)
-        raw-rev (or (parse-dac-payload-map raw-input) raw-input)]
-    (if-not (and (map? raw-rev) (verify-dac-revocation raw-rev))
+        raw-rev (or (parse-dac-payload-map raw-input) raw-input)
+        rev-map (when (map? raw-rev) (normalize-wire-map raw-rev))
+        rev-anchor (or (:anchor-pubkey rev-map) (get rev-map "anchor_pubkey") (get rev-map "anchor-pubkey"))
+        attached-dac (:dac state)
+        attached-id (or (:dac-id attached-dac) (get attached-dac "dac_id") (get attached-dac "dac-id"))
+        attached-anchor (or (:anchor-pubkey attached-dac) (get attached-dac "anchor_pubkey") (get attached-dac "anchor-pubkey"))
+        trusted-anchors (:trusted-dac-anchors state)
+        dac-id (:dac-id rev-map)
+        anchor-matches-attached? (or (nil? attached-dac)
+                                     (not= attached-id dac-id)
+                                     (nil? attached-anchor)
+                                     (principal/principal-equal? rev-anchor attached-anchor))
+        anchor-trusted? (or (empty? trusted-anchors)
+                            (boolean (some #(principal/principal-equal? rev-anchor %) trusted-anchors)))]
+    (cond
+      (not (and (map? raw-rev) (verify-dac-revocation raw-rev)))
       {:state state
        :response {"ok" false "error" "invalid-dac-revocation"}
        :net-envelopes []
        :stdout-events []}
-      (let [rev-map (normalize-wire-map raw-rev)
-            dac-id (:dac-id rev-map)
-            new-revoked (conj (set (or (:revoked-dacs state) #{})) dac-id)
-            attached-dac (:dac state)
-            attached-id (or (:dac-id attached-dac) (get attached-dac "dac_id") (get attached-dac "dac-id"))
+
+      (not (and anchor-matches-attached? anchor-trusted?))
+      {:state state
+       :response {"ok" false "error" "unauthorized-dac-revocation"}
+       :net-envelopes []
+       :stdout-events []}
+
+      :else
+      (let [new-revoked (conj (set (or (:revoked-dacs state) #{})) dac-id)
             cleared-dac? (= attached-id dac-id)
             new-state (cond-> (assoc state :revoked-dacs new-revoked)
                         cleared-dac? (assoc :dac nil))]

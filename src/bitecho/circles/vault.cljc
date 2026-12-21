@@ -6,6 +6,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.circle :as circle]
+            [bitecho.core.grant :as grant]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -235,16 +236,16 @@
   ([sigs allowed-pubkeys tuple twin-set]
    (count-valid-multisig-sigs sigs allowed-pubkeys tuple twin-set false))
   ([sigs allowed-pubkeys tuple twin-set allow-v0?]
-   (let [allowed-set (set (circle/dedup-spki-pubkeys allowed-pubkeys))
-         valid (keep (fn [[pk sig]]
-                       (let [spki (circle/normalize-spki-pubkey pk)]
-                         (when (and spki
-                                    (contains? allowed-set spki)
-                                    (not (circle/advisory-twin? twin-set spki))
-                                    (verify-vault-sig spki tuple sig allow-v0?))
-                           spki)))
-                     (or sigs {}))]
-     (count (distinct valid)))))
+   (let [res (principal/verify-threshold
+              allowed-pubkeys
+              tuple
+              sigs
+              1
+              {:allow-v0? (boolean allow-v0?)
+               :advisory-twins twin-set
+               :legacy-verify-fn (fn [sid sig]
+                                   (verify-vault-sig sid tuple sig allow-v0?))})]
+     (long (or (:verified-count res) 0)))))
 
 (defn- vault-authority-multisig
   "Resolves the authorizing `:owner-multisig` for a vault (vault-level, entity-descriptor, or root-owner-multisig)."
@@ -736,6 +737,8 @@
     (cond
       (nil? v) (diag-fail state :vault-not-found {:vault-id vault-id})
       (not= :active (:status v)) (diag-fail state :vault-not-active {:vault-id vault-id})
+      (some? (get-in state [:vault-spend-dacs dac-id]))
+      (diag-fail state :vault-dac-already-exists {:dac-id dac-id :vault-id vault-id})
       (nil? norm-holder) (diag-fail state :invalid-dac-holder-pubkey)
       (circle/advisory-twin? twin-set norm-holder) (diag-fail state :advisory-twin-signing-forbidden {:pubkey norm-holder})
       (or (<= bps 0) (> bps 10000)) (diag-fail state :invalid-dac-bps)
@@ -817,7 +820,7 @@
       :else
       (let [already-spent (long (get-in dac [:epoch-spent ep] 0))
             epoch-start-bal (+ (long (:balance v)) already-spent)
-            epoch-cap (quot (* epoch-start-bal (long (:max-per-epoch-bps dac))) 10000)]
+            epoch-cap (grant/safe-mul-quot-10000 epoch-start-bal (long (:max-per-epoch-bps dac)))]
         (cond
           (> (+ already-spent amt) epoch-cap)
           (diag-fail state :vault-dac-epoch-cap-exceeded {:spent (+ already-spent amt) :cap epoch-cap})

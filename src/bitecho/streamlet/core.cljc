@@ -959,7 +959,7 @@
 
 (def spki-ed25519-prefix
   "ASN.1 DER SubjectPublicKeyInfo hex prefix for Ed25519 public keys (12 bytes = 24 hex chars)."
-  "302a300506032b6570032100")
+  principal/ed25519-spki-prefix-hex)
 
 (defn normalize-validator-hex
   "Normalizes a validator public key hex string for canonical committee matching (BIP-026 §1.2 P2.1, B4):

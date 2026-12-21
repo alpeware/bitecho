@@ -10,6 +10,7 @@
    - `S-BIP051-R4`: `:bridge-preimages` excluded from `state.root/forbidden-persistence-keys` AND
      `shell.browser/allowed-persistence-key?` (`Lumen L2`), plus single-reducer exact generation fence."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bech32m :as bech32m]
             [bitecho.bridge.fx :as fx]
             [bitecho.bridge.htlc :as htlc]
             [bitecho.crypto :as crypto]
@@ -21,9 +22,12 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(def ^:private p-alice "echp1alice0000000000000000000000000000000000000000000000000000")
-(def ^:private p-bob "echp1bob000000000000000000000000000000000000000000000000000000")
-(def ^:private p-treasury "echp1treas0000000000000000000000000000000000000000000000000000")
+(defn- sample-pid [hex-digit]
+  (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 hex-digit)))))
+
+(def ^:private p-alice (sample-pid "1"))
+(def ^:private p-bob (sample-pid "2"))
+(def ^:private p-treasury (sample-pid "3"))
 (def ^:private tok-a [(apply str (repeat 64 "a")) :TOKEN])
 (def ^:private default-split {:burn-bps 2500 :operator-bps 5000 :subnet-bps 2500 :treasury-principal p-treasury})
 

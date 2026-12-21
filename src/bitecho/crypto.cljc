@@ -679,8 +679,8 @@
                            (recur (inc i)))
                          true))))))))))
 
-     (def ^:private ed25519-spki-prefix (fressian/hex->bytes "302a300506032b6570032100"))
-     (def ^:private ed25519-pkcs8-prefix (fressian/hex->bytes "302e020100300506032b657004220420"))
+     (def ^:private ed25519-spki-prefix (fressian/hex->bytes pqc/ed25519-spki-prefix-hex))
+     (def ^:private ed25519-pkcs8-prefix (fressian/hex->bytes pqc/ed25519-pkcs8-prefix-hex))
 
      (defn- cljs-ed-sha512 [b]
        (ed-sha512 b))

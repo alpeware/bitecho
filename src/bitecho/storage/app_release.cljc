@@ -179,10 +179,15 @@
                 sigs)
           (fail-result :release-sig-invalid "malformed-signature-entry")
 
-          (not= (count sigs) (count (distinct (map :owner-pubkey sigs))))
+          (not= (count sigs)
+                (count (distinct (map #(or (some-> (:owner-pubkey %) principal/identity-alias-set sort first)
+                                           (:owner-pubkey %))
+                                      sigs))))
           (fail-result :release-sig-invalid "duplicate-signer-pubkey")
 
-          (some #(not (contains? trusted (:owner-pubkey %))) sigs)
+          (some (fn [{:keys [owner-pubkey]}]
+                  (not (some #(principal/principal-equal? owner-pubkey %) trusted)))
+                sigs)
           (fail-result :release-sig-invalid "unknown-signer-pubkey")
 
           (< (count sigs) thresh)

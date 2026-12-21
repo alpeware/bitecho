@@ -104,6 +104,8 @@
                      "src/bitecho/circles/vault.cljc"
                      "src/bitecho/state_machine.cljc"
                      "src/bitecho/light_node/core.cljc"
+                     "src/bitecho/crypto/principal.cljc"
+                     "src/bitecho/core/grant.cljc"
                      "src/bitecho/cap/datalog.cljc"
                      "src/bitecho/cap/witness.cljc"
                      "src/bitecho/core/record.cljc"

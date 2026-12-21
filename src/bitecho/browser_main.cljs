@@ -1136,20 +1136,18 @@
              (some? prf-secret))
     (make-browser-webcrypto-key-provider pub-bytes crypto-priv-key prf-secret :webauthn-prf-non-extractable)))
 
-(def ^:private ed25519-spki-hex-prefix "302a300506032b6570032100")
-
 (defn normalize-ed25519-spki-hex
   "Normalizes an Ed25519 public key hex string to canonical lowercase 88-hex SPKI DER format.
-   Raw 32-byte (64-hex) WebCrypto public keys are wrapped with the Ed25519 SPKI prefix
-   (`302a300506032b6570032100`) so they compare identically against light-node SPKI `:pubkey`."
+   Raw 32-byte (64-hex) WebCrypto public keys are wrapped with `principal/ed25519-spki-prefix-hex`
+   so they compare identically against light-node SPKI `:pubkey`."
   [pk]
   (when (and (string? pk) (not (str/blank? pk)))
     (let [s (str/lower-case (str/trim pk))]
       (cond
         (and (= 64 (count s)) (re-matches #"[0-9a-f]{64}" s))
-        (str ed25519-spki-hex-prefix s)
+        (str principal/ed25519-spki-prefix-hex s)
 
-        (and (= 88 (count s)) (str/starts-with? s ed25519-spki-hex-prefix)
+        (and (= 88 (count s)) (str/starts-with? s principal/ed25519-spki-prefix-hex)
              (re-matches #"[0-9a-f]{88}" s))
         s
 

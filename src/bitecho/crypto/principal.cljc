@@ -21,10 +21,22 @@
   rotation-domain-prefix "bitecho-pid-rotate-v1|")
 
 (def ^{:doc "12-byte X.509 SPKI ASN.1 DER prefix for Ed25519."}
-  ed25519-spki-prefix-hex "302a300506032b6570032100")
+  ed25519-spki-prefix-hex pqc/ed25519-spki-prefix-hex)
+
+(def ^{:doc "16-byte PKCS#8 ASN.1 DER prefix for Ed25519."}
+  ed25519-pkcs8-prefix-hex pqc/ed25519-pkcs8-prefix-hex)
 
 (def ^{:doc "22-byte X.509 SPKI ASN.1 DER prefix for FIPS 204 ML-DSA-65 (OID 2.16.840.1.101.3.4.3.18)."}
-  mldsa65-spki-prefix-hex "308207b2300b0609608648016503040312038207a100")
+  mldsa65-spki-prefix-hex pqc/mldsa65-spki-prefix-hex)
+
+(def ^{:doc "22-byte X.509 SPKI ASN.1 DER prefix for FIPS 203 ML-KEM-768."}
+  mlkem768-spki-prefix-hex pqc/mlkem768-spki-prefix-hex)
+
+(def ^{:doc "12-byte X.509 SPKI ASN.1 DER prefix for X25519."}
+  x25519-spki-prefix-hex pqc/x25519-spki-prefix-hex)
+
+(def ^{:doc "27-byte X.509 SPKI ASN.1 DER prefix for uncompressed EC P-256."}
+  ec2-p256-spki-prefix-hex pqc/ec2-p256-spki-prefix-hex)
 
 (def ^{:doc "Algorithm tag bytes for v1 Principal ID derivation."}
   alg-tags
@@ -47,7 +59,7 @@
 
 (def ^{:doc "Permitted proof signing/verification contexts for cross-context replay prevention."}
   valid-proof-contexts
-  #{:tx :pointer :dac :vote :rotate})
+  #{:tx :pointer :dac :vote :rotate :grant})
 
 (def ^{:doc "Domain-separation prefix for context-bound proofs."}
   context-domain-prefix "bitecho-ctx-v1|")
@@ -377,19 +389,33 @@
 
 (defn wrap-context-bytes
   "Applies optional domain separation `\"bitecho-ctx-v1|\" || context || \"|\" || msg-bytes`
-   for `context` in `valid-proof-contexts` (`:tx`, `:pointer`, `:dac`, `:vote`, `:rotate`)."
-  [context msg-bytes]
-  (cond
-    (nil? context)
-    {:ok? true :bytes msg-bytes}
+   for `context` in `valid-proof-contexts` (`:tx`, `:pointer`, `:dac`, `:vote`, `:rotate`, `:grant`)."
+  ([context msg-bytes]
+   (wrap-context-bytes context msg-bytes {}))
+  ([context msg-bytes {:keys [require-context?] :or {require-context? false}}]
+   (cond
+     (nil? context)
+     (if require-context?
+       (fail-diag :missing-proof-context {:allowed valid-proof-contexts})
+       {:ok? true :bytes msg-bytes})
 
-    (not (contains? valid-proof-contexts context))
-    (fail-diag :invalid-proof-context {:context context :allowed valid-proof-contexts})
+     (not (contains? valid-proof-contexts context))
+     (fail-diag :invalid-proof-context {:context context :allowed valid-proof-contexts})
 
-    :else
+     :else
+     {:ok? true
+      :bytes (concat-bytes [(fressian/utf8->bytes (str context-domain-prefix (name context) "|"))
+                            msg-bytes])})))
+
+(defn signing-bytes
+  "Canonical P2 domain-separated Fressian encoding of `[domain-tag net-uri value]`.
+   Fails closed with `:invalid-signing-domain` whenever `domain-tag` or `net-uri` is nil/blank."
+  [domain-tag net-uri value]
+  (if (or (not (string? domain-tag)) (str/blank? domain-tag)
+          (not (string? net-uri)) (str/blank? net-uri))
+    (fail-diag :invalid-signing-domain {:domain-tag domain-tag :net-uri net-uri})
     {:ok? true
-     :bytes (concat-bytes [(fressian/utf8->bytes (str context-domain-prefix (name context) "|"))
-                           msg-bytes])}))
+     :bytes (crypto/canonical-signing-bytes [domain-tag net-uri value])}))
 
 (defn sign-principal-proof
   "Produces a self-certifying proof map `{:principal-id :signer-alg :signer-pk :sig}`
@@ -454,15 +480,24 @@
    (verify-principal-proof expected-principal-id msg-bytes proof (pqc/default-mldsa65-provider) {}))
   ([expected-principal-id msg-bytes proof dsa-provider]
    (verify-principal-proof expected-principal-id msg-bytes proof dsa-provider {}))
-  ([expected-principal-id msg-bytes proof dsa-provider {:keys [context allow-v0?] :or {allow-v0? false}}]
+  ([expected-principal-id msg-bytes proof dsa-provider
+    {:keys [context allow-v0? revoked-ids advisory-twins] :or {allow-v0? false}}]
    (let [ctx-res (wrap-context-bytes context msg-bytes)
-         norm-exp (when (:ok? ctx-res) (normalize-id expected-principal-id {:allow-v0? allow-v0?}))]
+         norm-exp (when (:ok? ctx-res) (normalize-id expected-principal-id {:allow-v0? allow-v0?}))
+         rev-set (when (seq revoked-ids) (into #{} (keep #(some-> % str str/trim str/lower-case)) revoked-ids))
+         twin-set (when (seq advisory-twins) (into #{} (keep #(some-> % str str/trim str/lower-case)) advisory-twins))]
      (cond
        (not (:ok? ctx-res))
        ctx-res
 
        (not (:ok? norm-exp))
        norm-exp
+
+       (and twin-set (contains? twin-set (:principal-id norm-exp)))
+       (fail-diag :advisory-twin-signing-forbidden {:principal-id (:principal-id norm-exp)})
+
+       (and rev-set (contains? rev-set (:principal-id norm-exp)))
+       (fail-diag :revoked-principal-signer {:principal-id (:principal-id norm-exp)})
 
        (not (map? proof))
        (fail-diag :invalid-principal-proof)
@@ -525,12 +560,20 @@
                        (fail-diag :insufficient-multisig-quorum {:required threshold
                                                                  :verified (count verified-members)}))
                      (let [mp (first rem-proofs)
-                           mp-id (:principal-id mp)]
+                           mp-id (when (and (map? mp) (string? (:principal-id mp)))
+                                   (str/lower-case (str/trim (:principal-id mp))))]
                        (cond
                          (or (not (map? mp))
-                             (not= :mldsa65 (:signer-alg mp)))
+                             (not= :mldsa65 (:signer-alg mp))
+                             (nil? mp-id))
                          (fail-diag :non-pqc-multisig-member {:member mp-id
                                                               :signer-alg (when (map? mp) (:signer-alg mp))})
+
+                         (and twin-set (contains? twin-set mp-id))
+                         (fail-diag :advisory-twin-signing-forbidden {:member mp-id})
+
+                         (and rev-set (contains? rev-set mp-id))
+                         (fail-diag :revoked-principal-signer {:member mp-id})
 
                          (not (contains? allowed-members mp-id))
                          (fail-diag :unauthorized-multisig-signer {:member mp-id})
@@ -540,7 +583,10 @@
 
                          :else
                          (let [vres (verify-principal-proof mp-id msg-bytes mp dsa-provider
-                                                            {:context context :allow-v0? false})]
+                                                            {:context context
+                                                             :allow-v0? false
+                                                             :revoked-ids revoked-ids
+                                                             :advisory-twins advisory-twins})]
                            (if-not (:ok? vres)
                              vres
                              (recur (rest rem-proofs) (conj verified-members mp-id)))))))))))
@@ -730,31 +776,79 @@
                           (assoc-in [:prev->new prev-id] {:v1-id new-id :epoch epoch})
                           (assoc-in [:new->prev new-id] {:prev-id prev-id :epoch epoch}))}))))))
 
+(defn normalize-principal
+  "Canonical S2 P2 principal normalizer across v1 `echp1...`, v0 `ech1...`, `88-hex` SPKI Ed25519,
+   bare `64-hex` raw Ed25519 (promoted to `88-hex` SPKI when `:allow-v0? true`), and raw 32/44 bytes.
+   Never falls back to unvalidated input strings (fail-closed `:invalid-principal-id`)."
+  ([id]
+   (normalize-principal id {:allow-v0? true}))
+  ([id {:keys [allow-v0?] :or {allow-v0? true}}]
+   (let [s (cond
+             (string? id) (str/lower-case (str/trim id))
+             (fressian/bytes? id) (str/lower-case (fressian/bytes->hex id))
+             :else nil)]
+     (cond
+       (or (nil? s) (str/blank? s))
+       (fail-diag :invalid-principal-id {:input (type id)})
+
+       (and (= 64 (count s)) (re-matches #"[0-9a-f]{64}" s))
+       (if-not allow-v0?
+         (fail-diag :legacy-v0-identity-rejected {:format :raw-64-hex})
+         (let [spki (str ed25519-spki-prefix-hex s)
+               res (normalize-id spki {:allow-v0? true})]
+           (if (:ok? res)
+             (assoc res :raw64-hex s :format :raw-64-hex)
+             res)))
+
+       :else
+       (let [res (normalize-id s {:allow-v0? allow-v0?})]
+         (if (and (:ok? res) (= :v0 (:version res)) (:spki-hex res))
+           (assoc res :raw64-hex (subs (:spki-hex res) 24))
+           res))))))
+
+(defn canonical-principal-id
+  "Returns canonical principal identifier string (`echp1...` for v1, lowercase `88-hex` SPKI for v0
+   when `:allow-v0? true`), or `nil` when invalid."
+  ([id]
+   (canonical-principal-id id {:allow-v0? true}))
+  ([id opts]
+   (let [res (normalize-principal id opts)]
+     (when (:ok? res) (:principal-id res)))))
+
+(defn canonical-raw32-hex
+  "Compat adapter returning lowercase 64-char raw Ed25519 hex for v0 identities, else `nil`."
+  [id]
+  (let [res (normalize-principal id {:allow-v0? true})]
+    (when (and (:ok? res) (= :v0 (:version res)))
+      (:raw64-hex res))))
+
 (defn resolve-authoritative-id
   "Resolves any rotated v0/prior ID to its sole authoritative v1 Principal ID (read-only alias).
-   Follows chains up to a bounded depth of 16 hops."
+   Detects cycles and FAILS CLOSED (`nil`) if cycles exist or depth exceeds 16 hops."
   [registry id-str]
-  (let [norm (normalize-id id-str {:allow-v0? true})
-        start-id (if (:ok? norm) (:principal-id norm) id-str)]
-    (loop [cur start-id
-           hops 0]
-      (if (>= hops 16)
-        cur
-        (if-let [next-id (get-in registry [:prev->new cur :v1-id])]
-          (recur next-id (inc hops))
-          cur)))))
-
-(defn check-dual-identity-write
-  "Enforces the single-authoritative-account write invariant: rejects any write targeting
-   a retired/rotated ID with counted `:diagnose` `{:reason :dual-identity-conflict}`."
-  [registry id-str]
-  (let [norm (normalize-id id-str {:allow-v0? true})
-        canon-id (if (:ok? norm) (:principal-id norm) id-str)]
-    (if-let [binding (get-in registry [:prev->new canon-id])]
-      (fail-diag :dual-identity-conflict {:retired-id canon-id
-                                          :authoritative-id (:v1-id binding)
-                                          :epoch (:epoch binding)})
-      {:ok? true :authoritative-id canon-id})))
+  (let [norm (normalize-principal id-str {:allow-v0? true})
+        start-id (when (:ok? norm) (:principal-id norm))]
+    (if-not start-id
+      (when (and (string? id-str) (get-in registry [:prev->new id-str]))
+        ;; Legacy non-key string ID directly registered in test fixture map
+        (loop [cur id-str
+               visited #{}
+               hops 0]
+          (cond
+            (>= hops 16) nil
+            (contains? visited cur) nil
+            :else (if-let [next-id (get-in registry [:prev->new cur :v1-id])]
+                    (recur next-id (conj visited cur) (inc hops))
+                    cur))))
+      (loop [cur start-id
+             visited #{}
+             hops 0]
+        (cond
+          (>= hops 16) nil
+          (contains? visited cur) nil
+          :else (if-let [next-id (get-in registry [:prev->new cur :v1-id])]
+                  (recur next-id (conj visited cur) (inc hops))
+                  cur))))))
 
 (defn identity-alias-set
   "Returns the set of canonical alias identifiers for `id` across:
@@ -762,46 +856,346 @@
    - forward (`:prev->new`) and reverse (`:new->prev`) rotation-registry bindings (depth <= 16)
    - deterministic `:ed25519`-derived `echp1...` Principal ID whenever any alias in the closure is an Ed25519 SPKI key
      (and its rotation resolution target).
-   Returns `nil` when `id` is blank or fails `normalize-id {:allow-v0? true}`."
+   Returns `nil` when `id` is blank or fails `normalize-principal {:allow-v0? true}`."
   ([id]
    (identity-alias-set id nil))
   ([id registry]
-   (let [raw (when (string? id) (str/trim id))]
-     (when (and (string? raw) (not (str/blank? raw)))
-       (let [norm-in (if (re-matches #"[0-9a-fA-F]{64}" raw)
-                       (str ed25519-spki-prefix-hex (str/lower-case raw))
-                       raw)
-             res (normalize-id norm-in {:allow-v0? true})]
-         (when (:ok? res)
-           (let [pid (:principal-id res)
-                 fwd (if (seq (:prev->new registry))
-                       (resolve-authoritative-id registry pid)
-                       pid)
-                 rev-chain (loop [cur fwd
-                                  hops 0
-                                  acc (hash-set pid fwd)]
-                             (if (>= hops 16)
-                               acc
-                               (if-let [prev-id (get-in registry [:new->prev cur :prev-id])]
-                                 (recur prev-id (inc hops) (conj acc prev-id))
-                                 acc)))]
-             (reduce
-              (fn [s x]
-                (let [nx (normalize-id x {:allow-v0? true})]
-                  (if (and (:ok? nx) (= :v0 (:version nx)))
-                    (let [d (derive-principal-id :ed25519 (:principal-id nx))]
-                      (if (:ok? d)
-                        (let [dp (:principal-id d)
-                              d-res (if (seq (:prev->new registry))
-                                      (resolve-authoritative-id registry dp)
-                                      dp)]
-                          (-> s (conj dp) (conj d-res)))
-                        s))
-                    s)))
-              rev-chain
-              rev-chain))))))))
+   (let [res (normalize-principal id {:allow-v0? true})]
+     (when (:ok? res)
+       (let [pid (:principal-id res)
+             fwd (if (seq (:prev->new registry))
+                   (or (resolve-authoritative-id registry pid) pid)
+                   pid)
+             rev-chain (loop [cur fwd
+                              visited #{}
+                              hops 0
+                              acc (hash-set pid fwd)]
+                         (if (or (>= hops 16) (contains? visited cur))
+                           acc
+                           (if-let [prev-id (get-in registry [:new->prev cur :prev-id])]
+                             (recur prev-id (conj visited cur) (inc hops) (conj acc prev-id))
+                             acc)))]
+         (reduce
+          (fn [s x]
+            (let [nx (normalize-id x {:allow-v0? true})]
+              (if (and (:ok? nx) (= :v0 (:version nx)))
+                (let [d (derive-principal-id :ed25519 (:principal-id nx))]
+                  (if (:ok? d)
+                    (let [dp (:principal-id d)
+                          d-res (if (seq (:prev->new registry))
+                                  (or (resolve-authoritative-id registry dp) dp)
+                                  dp)]
+                      (-> s (conj dp) (conj d-res)))
+                    s))
+                s)))
+          rev-chain
+          rev-chain))))))
+
+(defn check-dual-identity-write
+  "Enforces the single-authoritative-account write invariant: rejects any malformed ID OR write
+   targeting a retired/rotated ID (including bare `64-hex` Ed25519, `88-hex`, `ech1`, or derived `echp1`)
+   with counted `:diagnose` `{:reason :dual-identity-conflict}`."
+  [registry id-str]
+  (let [norm (normalize-principal id-str {:allow-v0? true})]
+    (if-not (:ok? norm)
+      (fail-diag :invalid-principal-id {:input id-str})
+      (let [canon-id (:principal-id norm)
+            aliases (or (identity-alias-set canon-id nil) #{canon-id})
+            retired-hit (some (fn [cand]
+                                (when-let [b (get-in registry [:prev->new cand])]
+                                  {:retired cand :binding b}))
+                              aliases)]
+        (if retired-hit
+          (fail-diag :dual-identity-conflict {:retired-id (:retired retired-hit)
+                                              :authoritative-id (get-in retired-hit [:binding :v1-id])
+                                              :epoch (get-in retired-hit [:binding :epoch])})
+          {:ok? true :authoritative-id canon-id})))))
 
 (defn identity-aliases-disjoint?
   "Returns true iff alias sets `a-set` and `b-set` are both non-empty and share no common identifier."
   [a-set b-set]
   (boolean (and (seq a-set) (seq b-set) (not-any? a-set b-set))))
+
+(defn principal-equal?
+  "Returns true iff `a` and `b` denote the same logical principal (across `64-hex`, `88-hex`, `ech1`,
+   derived `0x01 echp1`, and optional `rotation-registry`)."
+  ([a b] (principal-equal? a b nil))
+  ([a b registry]
+   (let [sa (identity-alias-set a registry)
+         sb (identity-alias-set b registry)]
+     (boolean (and (seq sa) (seq sb) (some sa sb))))))
+
+;; =============================================================================
+;; 7. Canonical P2 `principal-spec`, `prove`, `verify`, `verify-threshold`
+;; =============================================================================
+
+(defn coerce-principal-spec
+  "Normalizes and fail-closes a P2 `principal-spec` (`pubkey`, `:threshold`, `:leader`,
+   `:self-path-owner`, `:any-of`)."
+  [spec]
+  (cond
+    (string? spec)
+    (let [c (canonical-principal-id spec {:allow-v0? true})]
+      (if c
+        {:ok? true :spec {:kind :pubkey :id c}}
+        (fail-diag :invalid-principal-spec {:spec spec})))
+
+    (not (map? spec))
+    (fail-diag :invalid-principal-spec {:spec spec})
+
+    (= :pubkey (:kind spec))
+    (if-let [c (canonical-principal-id (or (:id spec) (:pubkey spec)) {:allow-v0? true})]
+      {:ok? true :spec {:kind :pubkey :id c}}
+      (fail-diag :invalid-principal-spec {:spec spec}))
+
+    (= :threshold (:kind spec))
+    (let [th (:threshold spec)
+          members (:members spec)]
+      (if (and (integer? th) (pos? (long th))
+               (sequential? members) (seq members) (<= (count members) max-multisig-members)
+               (<= (long th) (count members))
+               (every? #(some? (canonical-principal-id % {:allow-v0? true})) members))
+        {:ok? true :spec {:kind :threshold
+                          :threshold (long th)
+                          :members (mapv #(canonical-principal-id % {:allow-v0? true}) members)}}
+        (fail-diag :invalid-principal-spec {:spec spec})))
+
+    (= :leader (:kind spec))
+    (if (and (string? (:subnet spec)) (not (str/blank? (:subnet spec))))
+      {:ok? true :spec (assoc spec :min-term (long (or (:min-term spec) 0)))}
+      (fail-diag :invalid-principal-spec {:spec spec}))
+
+    (= :self-path-owner (:kind spec))
+    {:ok? true :spec {:kind :self-path-owner}}
+
+    (= :any-of (:kind spec))
+    (let [subs (:specs spec)]
+      (if (and (sequential? subs) (seq subs) (<= (count subs) max-multisig-members))
+        (let [coerced (mapv coerce-principal-spec subs)]
+          (if (every? :ok? coerced)
+            {:ok? true :spec {:kind :any-of :specs (mapv :spec coerced)}}
+            (first (remove :ok? coerced))))
+        (fail-diag :invalid-principal-spec {:spec spec})))
+
+    :else
+    (fail-diag :invalid-principal-spec {:kind (:kind spec)})))
+
+(defn prove
+  "Canonical P2 proof producer supporting `:signer-alg` maps (including `:context`) and Ed25519 keys."
+  ([signer payload-bytes]
+   (prove signer payload-bytes {}))
+  ([signer payload-bytes {:keys [context dsa-provider]}]
+   (if (map? signer)
+     (sign-principal-proof (cond-> signer context (assoc :context context))
+                           payload-bytes
+                           (or dsa-provider (pqc/default-mldsa65-provider)))
+     (let [ctx-res (wrap-context-bytes context payload-bytes)]
+       (if-not (:ok? ctx-res)
+         ctx-res
+         {:ok? true
+          :sig (str/lower-case (fressian/bytes->hex (crypto/sign signer (:bytes ctx-res))))})))))
+
+(defn- alias-hits-set?
+  [id target-set registry]
+  (when (and (seq target-set) id)
+    (let [als (or (identity-alias-set id registry)
+                  (when-let [c (canonical-principal-id id {:allow-v0? true})] #{c}))]
+      (boolean (some target-set als)))))
+
+(defn- normalize-alias-target-set
+  [xs registry]
+  (when (seq xs)
+    (into #{}
+          (mapcat (fn [x]
+                    (or (identity-alias-set x registry)
+                        (when-let [c (canonical-principal-id x {:allow-v0? true})] #{c})
+                        (when (string? x) #{(str/lower-case (str/trim x))}))))
+          xs)))
+
+(defn verify
+  "Canonical P2 single-signer or structured proof verifier enforcing context, PQC policy, CRL, and twin rejection."
+  ([expected-id payload-bytes proof]
+   (verify expected-id payload-bytes proof {}))
+  ([expected-id payload-bytes proof
+    {:keys [context allow-v0? pqc-only? revoked-ids advisory-twins rotation-registry dsa-provider skip-context-wrap?]
+     :or {allow-v0? true pqc-only? false}}]
+   (let [rev-set (normalize-alias-target-set revoked-ids rotation-registry)
+         twin-set (normalize-alias-target-set advisory-twins rotation-registry)
+         eff-allow-v0? (and allow-v0? (not pqc-only?))
+         dsa-prov (or dsa-provider (pqc/default-mldsa65-provider))
+         expected-aliases (identity-alias-set expected-id rotation-registry)
+         resolved-id (or (when (seq (:prev->new rotation-registry))
+                           (resolve-authoritative-id rotation-registry expected-id))
+                         (canonical-principal-id expected-id {:allow-v0? true}))
+         exp-canon (canonical-principal-id (or resolved-id expected-id) {:allow-v0? eff-allow-v0?})]
+     (cond
+       (empty? expected-aliases)
+       (fail-diag :invalid-principal-id {:principal-id expected-id})
+
+       (alias-hits-set? expected-id twin-set rotation-registry)
+       (fail-diag :advisory-twin-signing-forbidden {:principal-id expected-id})
+
+       (alias-hits-set? expected-id rev-set rotation-registry)
+       (fail-diag :revoked-principal-signer {:principal-id expected-id})
+
+       (map? proof)
+       (let [has-proof-pid? (some? (:principal-id proof))
+             proof-pid (when has-proof-pid?
+                         (canonical-principal-id (:principal-id proof) {:allow-v0? eff-allow-v0?}))
+             proof-pid-mismatch? (and has-proof-pid?
+                                      (or (nil? proof-pid)
+                                          (not (contains? expected-aliases proof-pid))))
+             target-id (cond
+                         proof-pid-mismatch? nil
+                         proof-pid proof-pid
+                         (and (false? eff-allow-v0?)
+                              (some-> exp-canon (str/starts-with? "echp1") not)) nil
+                         :else exp-canon)]
+         (cond
+           proof-pid-mismatch?
+           (fail-diag :principal-id-binding-mismatch {:expected expected-id
+                                                      :actual (:principal-id proof)})
+
+           (nil? target-id)
+           (fail-diag :legacy-v0-identity-rejected {:principal-id expected-id})
+
+           :else
+           (let [ver (verify-principal-proof
+                      target-id
+                      payload-bytes
+                      proof
+                      dsa-prov
+                      {:context context
+                       :allow-v0? eff-allow-v0?
+                       :revoked-ids rev-set
+                       :advisory-twins twin-set})]
+             (if (and (:ok? ver) pqc-only? (not (pqc-signer-alg? (:signer-alg ver))))
+               (fail-diag :pqc-signer-required {:signer-alg (:signer-alg ver)})
+               ver))))
+
+       (and eff-allow-v0?
+            (string? exp-canon)
+            (not (str/starts-with? exp-canon "echp1")))
+       (let [ctx-res (if skip-context-wrap?
+                       {:ok? true :bytes payload-bytes}
+                       (wrap-context-bytes context payload-bytes))
+             sig-bytes (coerce-sig-bytes proof)]
+         (if (and (:ok? ctx-res)
+                  sig-bytes
+                  (crypto/verify (fressian/hex->bytes exp-canon) (:bytes ctx-res) sig-bytes))
+           {:ok? true :principal-id exp-canon :version :v0 :signer-alg :ed25519}
+           (fail-diag :ed25519-signature-invalid {:principal-id exp-canon})))
+
+       :else
+       (fail-diag :invalid-principal-proof {:principal-id expected-id})))))
+
+(defn verify-threshold
+  "Single canonical P2 k-of-n threshold signature verifier.
+   - Deduplicates BOTH allowed members and presented signers across `64-hex`, `88-hex`, `ech1`,
+     derived `0x01 echp1`, and `rotation-registry` aliases (1 physical identity = at most 1 vote).
+   - Rejects CRL-revoked (`revoked-ids`) and `:advisory-twin-pubkeys` identities everywhere (including `0x04` inner proofs).
+   - Enforces `pqc-only?` when requested and supports optional `legacy-verify-fn` (`(fn [canon-id sig-or-proof] bool)`)."
+  ([allowed-members payload-bytes sigs-or-proofs threshold]
+   (verify-threshold allowed-members payload-bytes sigs-or-proofs threshold {}))
+  ([allowed-members payload-bytes sigs-or-proofs threshold
+    {:keys [context allow-v0? pqc-only? revoked-ids advisory-twins rotation-registry dsa-provider skip-context-wrap? legacy-verify-fn]
+     :or {allow-v0? true pqc-only? false}}]
+   (let [th (long (or threshold 1))
+         rev-set (normalize-alias-target-set revoked-ids rotation-registry)
+         twin-set (normalize-alias-target-set advisory-twins rotation-registry)
+         alias->allowed (reduce (fn [m pk]
+                                  (if-let [als (identity-alias-set pk rotation-registry)]
+                                    (let [eqk (first (sort als))
+                                          cid (canonical-principal-id pk {:allow-v0? true})]
+                                      (reduce #(assoc %1 %2 {:eqk eqk :canon-id cid}) m als))
+                                    m))
+                                {}
+                                (or allowed-members []))
+         entries (cond
+                   (map? sigs-or-proofs)
+                   (map (fn [[k v]] {:signer k :sig-or-proof v}) sigs-or-proofs)
+
+                   (sequential? sigs-or-proofs)
+                   (keep (fn [e]
+                           (cond
+                             (map? e)
+                             {:signer (or (:owner-pubkey e) (:signer e) (:signer-pubkey e) (:principal-id e) (:pubkey e) (:signer-pk e))
+                              :sig-or-proof (or (:sig-or-proof e)
+                                                (:principal-proof e)
+                                                (when-not (contains? e :signer-alg)
+                                                  (or (:sig e) (:signature e)))
+                                                e)}
+
+                             (sequential? e)
+                             {:signer (first e) :sig-or-proof (second e)}
+
+                             :else nil))
+                         sigs-or-proofs)
+
+                   :else [])]
+     (cond
+       (< th 1)
+       (fail-diag :invalid-threshold {:threshold th})
+
+       (empty? alias->allowed)
+       (fail-diag :empty-allowed-members)
+
+       :else
+       (let [verified-eqs
+             (reduce
+              (fn [acc {:keys [signer sig-or-proof]}]
+                (let [signer-als (or (identity-alias-set signer rotation-registry)
+                                     (when-let [c (canonical-principal-id signer {:allow-v0? true})] #{c}))
+                      matched (when (seq signer-als) (some alias->allowed signer-als))]
+                  (cond
+                    (not matched) acc
+                    (contains? acc (:eqk matched)) acc
+                    (alias-hits-set? signer twin-set rotation-registry) acc
+                    (alias-hits-set? signer rev-set rotation-registry) acc
+                    :else
+                    (let [allowed-id (:canon-id matched)
+                          canon-id (canonical-principal-id signer {:allow-v0? true})
+                          verify-id (if (and (string? sig-or-proof)
+                                             (not pqc-only?)
+                                             allow-v0?
+                                             (string? allowed-id)
+                                             (not (str/starts-with? allowed-id "echp1")))
+                                      allowed-id
+                                      canon-id)
+                          ok? (cond
+                                legacy-verify-fn
+                                (boolean (legacy-verify-fn verify-id sig-or-proof))
+
+                                :else
+                                (true? (:ok? (verify verify-id
+                                                     payload-bytes
+                                                     sig-or-proof
+                                                     {:context context
+                                                      :allow-v0? allow-v0?
+                                                      :pqc-only? pqc-only?
+                                                      :revoked-ids revoked-ids
+                                                      :advisory-twins advisory-twins
+                                                      :rotation-registry rotation-registry
+                                                      :dsa-provider dsa-provider
+                                                      :skip-context-wrap? skip-context-wrap?}))))]
+                      (if ok?
+                        (assoc acc (:eqk matched) (or verify-id canon-id))
+                        acc)))))
+              {}
+              entries)
+             cnt (count verified-eqs)]
+         (if (>= cnt th)
+           {:ok? true
+            :verified-count cnt
+            :verified-signers (vec (vals verified-eqs))
+            :threshold th}
+           {:ok? false
+            :error :insufficient-quorum
+            :verified-count cnt
+            :threshold th
+            :effects [{:fx/type :fx/diagnose
+                       :code :insufficient-quorum
+                       :reason :insufficient-quorum
+                       :severity :error
+                       :verified cnt
+                       :required th}]}))))))

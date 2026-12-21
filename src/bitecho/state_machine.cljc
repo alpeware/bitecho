@@ -378,7 +378,7 @@
               :else nil)]
     (when (and (string? raw) (not (string/blank? raw)))
       (let [norm-in (if (re-matches #"[0-9a-fA-F]{64}" raw)
-                      (str "302a300506032b6570032100" (string/lower-case raw))
+                      (str principal/ed25519-spki-prefix-hex (string/lower-case raw))
                       raw)
             norm (principal/normalize-id norm-in {:allow-v0? true})
             canon (when (:ok? norm) (:principal-id norm))]
@@ -2411,36 +2411,18 @@
                                         (= :multisig-mldsa65 (:signer-alg ver))
                                         (>= ms-thresh min-root-th))))
                  sigs-ok? (when (map? root-sigs)
-                            (let [allowed (set (circle/dedup-spki-pubkeys (:pubkeys root-ms)))
-                                  th (long (or (:threshold root-ms) 2))
-                                  valid-signers
-                                  (when (and (seq allowed) (>= th 1))
-                                    (keep (fn [[pk s]]
-                                            (let [spki (circle/normalize-spki-pubkey pk)]
-                                              (when (and spki
-                                                         (contains? allowed spki)
-                                                         (not (circle/advisory-twin? twins spki))
-                                                         (cond
-                                                           (map? s)
-                                                           (let [ver (principal/verify-principal-proof
-                                                                      spki msg-bytes s
-                                                                      (pqc/default-mldsa65-provider)
-                                                                      {:context :tx :allow-v0? allow-v0?})]
-                                                             (and (true? (:ok? ver))
-                                                                  (or allow-v0?
-                                                                      (principal/pqc-signer-alg? (:signer-alg ver)))))
-
-                                                           (and allow-v0?
-                                                                (string? s)
-                                                                (not (string/starts-with? spki "echp1")))
-                                                           (try
-                                                             (crypto/verify spki msg-bytes (fressian/hex->bytes s))
-                                                             (catch #?(:clj Exception :cljs :default) _ false))
-
-                                                           :else false))
-                                                spki)))
-                                          root-sigs))]
-                              (and (seq allowed) (>= (count (distinct valid-signers)) th))))]
+                            (let [th (long (or (:threshold root-ms) 2))]
+                              (:ok? (principal/verify-threshold
+                                     (:pubkeys root-ms)
+                                     msg-bytes
+                                     root-sigs
+                                     th
+                                     {:context :tx
+                                      :allow-v0? allow-v0?
+                                      :pqc-only? (not allow-v0?)
+                                      :advisory-twins twins
+                                      :dsa-provider (pqc/default-mldsa65-provider)
+                                      :skip-context-wrap? true}))))]
              (or pproof-ok? (boolean sigs-ok?)))
            (let [t-pid (when (and (string? t-pub)
                                   (string/starts-with? (string/lower-case (string/trim t-pub)) "echp1"))
@@ -5288,7 +5270,7 @@
                     (let [v-hex (:validator att)
                           sig (:signature att)
                           kdesc (let [low (when (string? v-hex) (string/lower-case (string/trim v-hex)))
-                                      spki-prefix "302a300506032b6570032100"
+                                      spki-prefix principal/ed25519-spki-prefix-hex
                                       alt (cond
                                             (and (string? low) (= 88 (count low)) (string/starts-with? low spki-prefix)) (subs low 24)
                                             (and (string? low) (= 64 (count low))) (str spki-prefix low)
@@ -6117,7 +6099,8 @@
                            :commands [{:type :diagnose :effect :diagnose :reason :vault-create-epoch-skew-rejected :cur-ep cur-ep :signed-ep signed-ep}]}
                           (let [rcpt (-> (select-keys event [:type :receipt-id :vault-id :entity-uri :custody-bucket
                                                              :puzzle-hash :balance :created-epoch :payer :signature
-                                                             :funding-source :root-signatures :signatures :owner-signatures])
+                                                             :funding-source :root-signatures :signatures :owner-signatures
+                                                             :principal-proof :nonce])
                                          (assoc :created-epoch signed-ep))
                                 chk (vault/create-vault (with-state-network-uri state) rcpt)]
                             (if-not (:ok? chk)
@@ -6137,7 +6120,8 @@
                                    (let [rcpt (-> (select-keys event [:type :receipt-id :dac-id :vault-id :holder-pubkey
                                                                       :max-per-epoch-bps :issued-epoch :expires-epoch
                                                                       :signer-pubkey :issuer-pubkey :revoker-pubkey
-                                                                      :signature :signatures :owner-signatures :root-signatures])
+                                                                      :signature :signatures :owner-signatures :root-signatures
+                                                                      :principal-proof :nonce])
                                                   (assoc :issued-epoch signed-ep))
                                          chk (vault/issue-vault-spend-dac (with-state-network-uri state) rcpt)]
                                      (if-not (:ok? chk)
@@ -6160,7 +6144,8 @@
                                      {:state (update-in state [:diagnostics reason] (fnil inc 0))
                                       :commands [{:type :diagnose :effect :diagnose :reason reason :cur-ep cur-ep :signed-ep signed-ep}]})
                                    (let [rcpt (-> (select-keys event [:type :receipt-id :dac-id :vault-id :receiver
-                                                                      :amount :epoch :signature :holder-signature])
+                                                                      :amount :epoch :signature :holder-signature
+                                                                      :principal-proof :nonce])
                                                   (assoc :epoch signed-ep))
                                          chk (vault/spend-via-vault-dac (with-state-network-uri state) rcpt)]
                                      (if-not (:ok? chk)
@@ -6174,7 +6159,8 @@
                                          {:state (:state chk) :commands []})))))
         :vault-spend-dac-revoke (let [rcpt (select-keys event [:type :receipt-id :dac-id :vault-id
                                                                :signer-pubkey :issuer-pubkey :revoker-pubkey
-                                                               :signature :signatures :owner-signatures :root-signatures])
+                                                               :signature :signatures :owner-signatures :root-signatures
+                                                               :principal-proof :nonce])
                                       chk (vault/revoke-vault-spend-dac (with-state-network-uri state) rcpt)]
                                   (if-not (:ok? chk)
                                     {:state (:state chk) :commands (vec (or (:effects chk) []))}

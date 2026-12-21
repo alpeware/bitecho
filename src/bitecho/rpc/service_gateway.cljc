@@ -19,6 +19,7 @@
   (:require
    [bitecho.core.storage :as core-storage]
    [bitecho.crypto :as crypto]
+   [bitecho.crypto.principal :as principal]
    [bitecho.fressian :as fressian]
    [bitecho.physics.receipt :as receipt]
    [bitecho.transport.rpc :as rpc]
@@ -1024,16 +1025,13 @@
         (map? qb) (assoc :quote-binding qb)
         (map? ca) (assoc :caller-auth ca)))))
 
-(def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
-
 (defn- canonical-principal-key
-  "Normalizes 88-hex Ed25519 SPKI and 64-hex raw Ed25519 pubkeys to a single canonical lowercase form (`Lumen L3`)."
+  "Normalizes 88-hex Ed25519 SPKI, 64-hex raw Ed25519, ech1, and echp1 principals to a canonical lowercase form."
   [v]
   (when-let [s (norm-str v)]
-    (let [lc (str/lower-case s)]
-      (if (and (= 88 (count lc)) (str/starts-with? lc ed25519-spki-prefix-hex))
-        (subs lc 24)
-        lc))))
+    (or (principal/canonical-raw32-hex s)
+        (principal/canonical-principal-id s {:allow-v0? true})
+        (str/lower-case s))))
 
 (defn resolve-local-channel-meta
   "BIP-057 Phase 1b/2 (`Axiom L2`, `Lumen H2/L3`, `Prism L2`): Derives `:channel-cap`,

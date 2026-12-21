@@ -59,9 +59,9 @@
 (def ^:private small-bucket-step 256)
 (def ^:private large-bucket-step 1024)
 
-(def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
-(def ^:private x25519-spki-prefix-bytes (fressian/hex->bytes "302a300506032b656e032100"))
-(def ^:private mlkem768-spki-prefix-bytes (fressian/hex->bytes "308204b2300b0609608648016503040402038204a100"))
+(def ^:private ed25519-spki-prefix-hex principal/ed25519-spki-prefix-hex)
+(def ^:private x25519-spki-prefix-bytes (fressian/hex->bytes pqc/x25519-spki-prefix-hex))
+(def ^:private mlkem768-spki-prefix-bytes (fressian/hex->bytes pqc/mlkem768-spki-prefix-hex))
 
 (def ^:private allowed-keybox-bundle-keys
   "Exact top-level key allowlist for `:subnet/epoch-key-bundle` manifests (`M1`)."

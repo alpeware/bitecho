@@ -14,6 +14,7 @@
             [bitecho.core.data :as core-data]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.fressian :as fressian]
             [bitecho.physics.receipt :as phys-receipt]
@@ -381,26 +382,25 @@
       (let [cap (long (or (:cap dac) 0))
             spent (long (or (:spent dac) 0))
             expiry (long (or (:expiry-epoch dac) 0))
-            issuer-lc (when (string? (:issuer dac)) (str/lower-case (:issuer dac)))
-            trusted-set (when (seq trusted-dac-anchors)
-                          (set (map #(str/lower-case (str %)) trusted-dac-anchors)))
+            issuer-canon (principal/canonical-principal-id (:issuer dac) {:allow-v0? true})
+            trusted-raw (when (seq trusted-dac-anchors) trusted-dac-anchors)
             revoked-set (or revoked-dacs #{})
             raw-ops (:allowed-ops dac)
-            allowed-ops-set (when (seq raw-ops)
+            allowed-ops-set (when (some? raw-ops)
                               (set (map #(if (keyword? %) % (keyword (str %))) raw-ops)))
             op-allowed? (or (nil? op)
                             (nil? allowed-ops-set)
                             (contains? allowed-ops-set (if (keyword? op) op (keyword (str op)))))]
         (and (= :spend-dac (:type dac))
              (integer? current-epoch)
-             (seq trusted-set)
+             (seq trusted-raw)
              (pos? cap)
              (< spent cap)
              (not (:revoked? dac))
              (not (contains? revoked-set (:dac-id dac)))
              (<= (long current-epoch) expiry)
-             issuer-lc
-             (contains? trusted-set issuer-lc)
+             issuer-canon
+             (some #(principal/principal-equal? issuer-canon %) trusted-raw)
              op-allowed?
              (spend-dac/verify-spend-dac-signature dac)))))))
 
@@ -442,24 +442,19 @@
           {:present? true :ok? true :seq (long raw-seq)}
           {:present? true :ok? false :raw raw-seq})))))
 
-(def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
-
 (defn canonical-principal-str
-  "BIP-057 Pre-Gate (Twin A L1): Canonicalizes principal / pubkey strings across
-   88-hex Ed25519 SPKI (`302a300506032b6570032100<64-hex>` -> `<64-hex>`), raw 64-hex
-   Ed25519, and ML-DSA-65 `echp1...` principals. Returns `nil` on blank/non-string."
+  "BIP-057 Pre-Gate (Twin A L1) + BIP-059 S2: Canonicalizes principal / pubkey strings across
+   88-hex Ed25519 SPKI, raw 64-hex Ed25519, ech1, and ML-DSA-65 `echp1...` principals."
   [v]
   (when (some? v)
     (let [s (str/lower-case (str/trim (str v)))]
       (when-not (str/blank? s)
-        (if (and (= 88 (count s))
-                 (str/starts-with? s ed25519-spki-prefix-hex)
-                 (re-matches #"[0-9a-f]{88}" s))
-          (subs s 24)
-          s)))))
+        (or (principal/canonical-raw32-hex s)
+            (principal/canonical-principal-id s {:allow-v0? true})
+            s)))))
 
 (defn- evaluate-rpc-voucher-check
-  "BIP-059 S0: Single unified pure Sans-IO voucher validation helper (signature, holder binding,
+  "BIP-059 S0/S2: Single unified pure Sans-IO voucher validation helper (signature, holder binding,
    monotonic `:seq` HWM, multi-epoch `[dac-id nonce]` nullifier window, and cap check).
    Used identically by `reduce-rpc-voucher-charge` and `enforce-rpc-voucher-policy-pure`."
   [ledger-state req {:keys [charge-amount current-epoch defer?] :as opts}]
@@ -467,16 +462,25 @@
         op (:op req)
         voucher (:voucher req)
         dac (normalize-spend-dac-voucher voucher)
-        amt (long (or charge-amount 1))
+        invalid-charge? (and (some? charge-amount)
+                             (or (not (integer? charge-amount))
+                                 (neg? (long charge-amount))))
+        amt (if invalid-charge? 0 (long (or charge-amount 1)))
         check-opts (assoc opts :op op)
-        v-ok? (and dac (valid-rpc-voucher? voucher check-opts))
+        v-ok? (and (not invalid-charge?) dac (valid-rpc-voucher? voucher check-opts))
         norm-sender (canonical-principal-str (:verified-sender opts))
         norm-holder (when (map? dac) (canonical-principal-str (:holder dac)))
         missing-sender? (and (true? (:require-verified-sender? opts)) (nil? norm-sender))
         holder-ok? (if (true? (:require-verified-sender? opts))
-                     (and (some? norm-sender) (some? norm-holder) (= norm-sender norm-holder))
-                     (or (nil? norm-sender) (and (some? norm-holder) (= norm-sender norm-holder))))]
+                     (and (some? norm-sender) (some? norm-holder)
+                          (principal/principal-equal? norm-sender norm-holder))
+                     (or (nil? norm-sender)
+                         (and (some? norm-holder)
+                              (principal/principal-equal? norm-sender norm-holder))))]
     (cond
+      invalid-charge?
+      {:ok? false :diag-key :invalid-voucher :result (fail-diagnose :invalid-charge-amount {:op op :charge-amount charge-amount})}
+
       (not v-ok?)
       {:ok? false :diag-key :invalid-voucher :result (fail-diagnose :voucher-required {:op op})}
 
@@ -953,8 +957,9 @@
 
 (defn- norm-identity-str
   [s]
-  (when (and (string? s) (not (str/blank? s)))
-    (str/lower-case (str/trim s))))
+  (or (principal/canonical-principal-id s {:allow-v0? true})
+      (when (and (string? s) (not (str/blank? s)))
+        (str/lower-case (str/trim s)))))
 
 (defn extract-quorum-signers-for-pointer
   "BIP-UNIFIED-STORAGE-RPC-PHASE2 (Axiom A + L1/L2): Purely extracts the union of

@@ -1,32 +1,38 @@
 (ns bitecho.bip049-wave1a-receipt-rollup-test
   "BIP-049 Wave 1A Strict-TDD Generative & Scenario Tests (`S-BIP049-R4`, `S-BIP049-R5`, `S-BIP049-R6`).
    Runs identically on JVM (`clojure -M:fast`) and Node.js CLJS (`clojure -M:test-cljs-fast`)."
-  (:require [bitecho.economy.rollup :as rollup]
+  (:require [bitecho.bech32m :as bech32m]
+            [bitecho.economy.rollup :as rollup]
             [bitecho.physics.receipt :as receipt]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
+(defn- sample-pid [hex-digit]
+  (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 hex-digit)))))
+
 (def ^:private sample-genesis-cid
   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 (def ^:private sample-payer
-  "echp1payer0000000000000000000000000000000000000000000000000000")
+  (sample-pid "1"))
 
 (def ^:private sample-operator
-  "echp1oper00000000000000000000000000000000000000000000000000000")
+  (sample-pid "2"))
 
 (def ^:private sample-other-operator
-  "echp1other0000000000000000000000000000000000000000000000000000")
+  (sample-pid "3"))
 
 (def ^:private sample-treasury
-  "echp1treasury0000000000000000000000000000000000000000000000000")
+  (sample-pid "4"))
+
+(def ^:private w4-s1 (sample-pid "5"))
+(def ^:private w4-s2 (sample-pid "6"))
+(def ^:private w4-s3 (sample-pid "7"))
 
 (def ^:private w4-ms-members
-  #{"echp1steward1000000000000000000000000000000000000000000000000"
-    "echp1steward2000000000000000000000000000000000000000000000000"
-    "echp1steward3000000000000000000000000000000000000000000000000"})
+  #{w4-s1 w4-s2 w4-s3})
 
 (def ^:private gen-safe-delta
   (gen/one-of
@@ -130,7 +136,7 @@
                              p0 {:type :arm-enforce
                                  :activation-epoch 100
                                  :current-epoch 90
-                                 :verified-signers #{"echp1steward1000000000000000000000000000000000000000000000000"}}
+                                 :verified-signers #{w4-s1}}
                              ctx)]
         (is (= p0 p-unauth))
         (is (= :unauthorized-policy-ratchet (:reason (first effs)))))
@@ -140,8 +146,7 @@
                         p0 {:type :arm-enforce
                             :activation-epoch 100
                             :current-epoch 90
-                            :verified-signers #{"echp1steward1000000000000000000000000000000000000000000000000"
-                                                "echp1steward2000000000000000000000000000000000000000000000000"}}
+                            :verified-signers #{w4-s1 w4-s2}}
                         ctx)]
         (is (= :enforce (:mode p1)))
         (is (= 100 (:activation-epoch p1)))
@@ -174,8 +179,7 @@
         (let [[p-down effs-down] (receipt/transition-physics-receipt-policy
                                   p1 {:type :set-shadow
                                       :current-epoch 105
-                                      :verified-signers #{"echp1steward1000000000000000000000000000000000000000000000000"
-                                                          "echp1steward2000000000000000000000000000000000000000000000000"}}
+                                      :verified-signers #{w4-s1 w4-s2}}
                                   ctx)]
           (is (= p1 p-down))
           (is (= :policy-downgrade-rejected (:reason (first effs-down)))))
@@ -184,8 +188,7 @@
         (let [[p-late effs-late] (receipt/transition-physics-receipt-policy
                                   p1 {:type :emergency-freeze
                                       :current-epoch 165
-                                      :verified-signers #{"echp1steward1000000000000000000000000000000000000000000000000"
-                                                          "echp1steward2000000000000000000000000000000000000000000000000"}}
+                                      :verified-signers #{w4-s1 w4-s2}}
                                   ctx)]
           (is (= p1 p-late))
           (is (= :emergency-freeze-window-expired (:reason (first effs-late)))))
@@ -194,8 +197,7 @@
         (let [[p-frz effs-frz] (receipt/transition-physics-receipt-policy
                                 p1 {:type :emergency-freeze
                                     :current-epoch 110
-                                    :verified-signers #{"echp1steward1000000000000000000000000000000000000000000000000"
-                                                        "echp1steward3000000000000000000000000000000000000000000000000"}}
+                                    :verified-signers #{w4-s1 w4-s3}}
                                 ctx)]
           (is (= :frozen-rollback (:mode p-frz)))
           (is (= 142 (:rearm-earliest-epoch p-frz)))
@@ -213,8 +215,7 @@
                                       p-frz {:type :arm-enforce
                                              :activation-epoch 150
                                              :current-epoch 141
-                                             :verified-signers #{"echp1steward1000000000000000000000000000000000000000000000000"
-                                                                 "echp1steward2000000000000000000000000000000000000000000000000"}}
+                                             :verified-signers #{w4-s1 w4-s2}}
                                       ctx)]
             (is (= p-frz p-early))
             (is (= :rearm-cooldown-active (:reason (first effs-early)))))
@@ -224,8 +225,7 @@
                              p-frz {:type :arm-enforce
                                     :activation-epoch 150
                                     :current-epoch 142
-                                    :verified-signers #{"echp1steward1000000000000000000000000000000000000000000000000"
-                                                        "echp1steward2000000000000000000000000000000000000000000000000"}}
+                                    :verified-signers #{w4-s1 w4-s2}}
                              ctx)]
             (is (= :enforce (:mode p-rearm)))
             (is (= 150 (:activation-epoch p-rearm)))))))))

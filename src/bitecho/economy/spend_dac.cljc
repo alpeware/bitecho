@@ -11,6 +11,7 @@
      on-chain at its remaining cap attested by co-signed receipts."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [clojure.string :as str]))
@@ -80,12 +81,7 @@
 
 (defn- normalize-pubkey-hex
   [pk]
-  (when (and (string? pk) (not (str/blank? pk)))
-    (let [clean (str/lower-case (str/trim pk))]
-      (cond
-        (= 88 (count clean)) clean
-        (= 64 (count clean)) (str "302a300506032b6570032100" clean)
-        :else clean))))
+  (principal/canonical-principal-id pk {:allow-v0? true}))
 
 (defn- normalize-allowed-ops
   "Normalizes `:allowed-ops` to a set of keywords when present (preserving `nil` for legacy
@@ -221,23 +217,26 @@
   "Revokes an existing `:spend-dac` on-chain attributable to `issuer-pubkey`, freezing further spends immediately."
   [ledger-state issuer-pubkey issuer-privkey dac-id epoch]
   (let [allowance (get-in ledger-state [:spend-dacs dac-id])
-        norm-issuer (normalize-pubkey-hex issuer-pubkey)]
+        norm-issuer (normalize-pubkey-hex issuer-pubkey)
+        fail-rev (fn [reason fx-map]
+                   {:ok? false
+                    :error reason
+                    :state (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))
+                    :effects [(assoc fx-map :effect :diagnose :type :diagnose :reason reason :dac-id dac-id)]})]
     (cond
       (nil? allowance)
-      (let [diag {:effect :diagnose :type :diagnose :reason :allowance-not-found :dac-id dac-id}
-            st' (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))]
-        {:ok? false :error :allowance-not-found :state st' :effects [diag]})
+      (fail-rev :allowance-not-found {})
 
       (not= norm-issuer (normalize-pubkey-hex (:issuer allowance)))
-      (let [diag {:effect :diagnose :type :diagnose :reason :unauthorized-spend-dac-revocation :dac-id dac-id}
-            st' (update-in ledger-state [:diagnostics :spend-dac-rejected] (fnil inc 0))]
-        {:ok? false :error :unauthorized-spend-dac-revocation :state st' :effects [diag]})
+      (fail-rev :unauthorized-spend-dac-revocation {})
+
+      (nil? issuer-privkey)
+      (fail-rev :missing-revocation-signature {:fx/type :fx/diagnose :code :missing-revocation-signature :severity :error})
 
       :else
       (let [rev-payload ["bitecho-spend-dac-revoke-v1" (str dac-id) norm-issuer (long (or epoch 0))]
-            rev-sig (when issuer-privkey
-                      (let [s (crypto/sign-canonical issuer-privkey rev-payload)]
-                        (str/lower-case (if (string? s) s (basalt/bytes->hex s)))))
+            s (crypto/sign-canonical issuer-privkey rev-payload)
+            rev-sig (str/lower-case (if (string? s) s (basalt/bytes->hex s)))
             updated (assoc allowance
                            :revoked? true
                            :revoked-epoch (long (or epoch (:epoch ledger-state) 0))

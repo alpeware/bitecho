@@ -12,7 +12,6 @@
    100% pure `.cljc` portable across Clojure (JVM) and ClojureScript (Node/Browser)."
   (:refer-clojure :exclude [bytes?])
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.bech32m :as bech32m]
             [bitecho.cap.witness :as witness]
             [bitecho.config :as config]
             [bitecho.core.data :as data]
@@ -30,8 +29,6 @@
 
 (def ^:private bytes? fressian/bytes?)
 
-(def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
-
 (defn- normalize-hex
   [s]
   (when (and (string? s) (not (str/blank? s)))
@@ -41,11 +38,10 @@
   "Normalizes checksum-verified v1 `echp1...` Principal IDs (failing closed to nil on bad checksum),
    88-char X.509 SPKI-DER Ed25519 hex, and 64-char raw Ed25519 hex."
   [s]
-  (when-let [h (normalize-hex s)]
-    (cond
-      (str/starts-with? h "echp1") (when (:ok? (bech32m/bech32m->principal h)) h)
-      (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) (subs h 24)
-      :else h)))
+  (when-let [c (principal/canonical-principal-id s {:allow-v0? true})]
+    (if (str/starts-with? c "echp1")
+      c
+      (or (principal/canonical-raw32-hex c) c))))
 
 (defn- normalize-pubkey-hex
   [s]
@@ -1300,8 +1296,8 @@
   (when-let [h (normalize-hex s)]
     (cond
       (str/starts-with? h "echp1") (normalize-principal-or-pubkey h)
-      (and (= 88 (count h)) (str/starts-with? h ed25519-spki-prefix-hex)) h
-      (= 64 (count h)) (str ed25519-spki-prefix-hex h)
+      (and (= 88 (count h)) (str/starts-with? h principal/ed25519-spki-prefix-hex)) h
+      (= 64 (count h)) (str principal/ed25519-spki-prefix-hex h)
       :else h)))
 
 (defn sign-directory-pointer
@@ -1487,6 +1483,9 @@
    (let [norm-anchor (normalize-hex expected-anchor-pubkey)
          put-res (data/put-blob (data/init-blob-store) blob)
          ctx {:subnet (:pointer/subnet pointer)
+              :blobs (:store put-res)
+              :current-epoch current-epoch
+              :revoked-dac-ids revoked-dac-ids
               :path-acl [{:pattern "dac/*" :principal {:type :pubkey :pubkey norm-anchor}}]}]
      (cond
        (not (:ok? put-res))

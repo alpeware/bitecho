@@ -8,6 +8,7 @@
    Conforms strictly to AGENTS.md Rules 1, 2, 4, and 5."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.schema :as schema]
             #?(:clj [bitecho.state.root-manifest :as rm])
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
@@ -662,13 +663,6 @@
    :fsync-parent-dir? true
    :consume-once? true})
 
-(defn- valid-spki-or-principal?
-  [s]
-  (boolean
-   (and (string? s)
-        (or (re-matches #"^302a300506032b6570032100[0-9a-fA-F]{64}$" s)
-            (str/starts-with? s "echp1")))))
-
 (defn- valid-genesis-committee?
   [gc]
   (let [members (when (map? gc) (:members gc))
@@ -681,7 +675,7 @@
          (integer? threshold)
          (>= (long threshold) 1)
          (<= (long threshold) (count members))
-         (every? valid-spki-or-principal? members)
+         (every? schema/valid-principal? members)
          (= (count members) (count (distinct (map str/lower-case members)))))))
 
 (defn trusted-root-manifest-digest
@@ -713,7 +707,7 @@
                         (contains? (:disjoint-from-commercial-operators m) :relay)
                         (contains? (:disjoint-from-commercial-operators m) :carrier)
                         (not (contains? comm-set (:witness/operator-id m)))
-                        (valid-spki-or-principal? (:pubkey m))))
+                        (schema/valid-principal? (:pubkey m))))
                  members)
          (let [op-ids (mapv :witness/operator-id members)
                pks (mapv #(str/lower-case (:pubkey %)) members)]

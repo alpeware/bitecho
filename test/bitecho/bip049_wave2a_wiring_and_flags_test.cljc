@@ -10,7 +10,8 @@
         `:refund-rollup-escrow`, `:transition-physics-receipt-policy`.
       - `core/subnet/apply-subnet-event`: activation-gated `:physics-receipt-policy` (`:legacy-receipt-shimmed` vs
         `:missing-physics-receipt` vs `:physics-receipt-admitted`)."
-  (:require [bitecho.config :as config]
+  (:require [bitecho.bech32m :as bech32m]
+            [bitecho.config :as config]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.rollup :as rollup]
@@ -25,12 +26,15 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
-(def ^:private p-payer "echp1payer0000000000000000000000000000000000000000000000000000")
-(def ^:private p-op "echp1oper00000000000000000000000000000000000000000000000000000")
-(def ^:private p-treasury "echp1treas0000000000000000000000000000000000000000000000000000")
-(def ^:private p-s1 "echp1steward10000000000000000000000000000000000000000000000000")
-(def ^:private p-s2 "echp1steward20000000000000000000000000000000000000000000000000")
-(def ^:private p-s3 "echp1steward30000000000000000000000000000000000000000000000000")
+(defn- sample-pid [hex-digit]
+  (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 hex-digit)))))
+
+(def ^:private p-payer (sample-pid "1"))
+(def ^:private p-op (sample-pid "2"))
+(def ^:private p-treasury (sample-pid "3"))
+(def ^:private p-s1 (sample-pid "4"))
+(def ^:private p-s2 (sample-pid "5"))
+(def ^:private p-s3 (sample-pid "6"))
 (def ^:private cid-a (apply str (repeat 64 "a")))
 (def ^:private cid-A (apply str (repeat 64 "A")))
 (def ^:private w4-ctx {:w4-ms-members [p-s1 p-s2 p-s3] :threshold 2})
@@ -207,7 +211,7 @@
 
 (deftest wave2a-state-machine-rollup-and-policy-wiring-test
   (testing "state_machine/handle-event executes :lock-rollup-escrow, :rollup-subnet-charges (feeding B_t burn), :refund-rollup-escrow, and :transition-physics-receipt-policy"
-    (let [attacker-t "echp1attkt0000000000000000000000000000000000000000000000000000"
+    (let [attacker-t (sample-pid "7")
           st0 (sm/init-state []
                              "n1"
                              (merge config/default-config
@@ -254,8 +258,8 @@
       (is (= 800 (get-in st3 [:ledger p-payer :balance])) "200 unspent escrow refunded to payer")
       (is (= :enforce (get-in (:state r-arm) [:physics-receipt-policy :mode])))
       ;; Axiom 2A H1: event-supplied :w4-ms-members / :threshold MUST be ignored
-      (let [attacker-a "echp1attka0000000000000000000000000000000000000000000000000000"
-            attacker-b "echp1attkb0000000000000000000000000000000000000000000000000000"
+      (let [attacker-a (sample-pid "8")
+            attacker-b (sample-pid "9")
             r-spoof (sm/handle-event st3 {:type :transition-physics-receipt-policy
                                           :w4-ms-members [attacker-a attacker-b]
                                           :threshold 2

@@ -470,28 +470,24 @@
       (map? principal-proofs)
       (let [revoked-present? (some (fn [[k _]] (contains? revoked (normalize-hex k))) principal-proofs)
             nested-multisig? (some (fn [[_ pf]] (multisig-proof-shape? pf)) principal-proofs)
-            valid-signers (keep (fn [[pk pf]]
-                                  (let [npk (normalize-hex pk)]
-                                    (when (and npk
-                                               (contains? trusted npk)
-                                               (not (contains? revoked npk))
-                                               (map? pf)
-                                               (not (multisig-proof-shape? pf)))
-                                      (let [ver (principal/verify-principal-proof
-                                                 npk payload-bytes pf dsa-prov
-                                                 {:context :pointer :allow-v0? (boolean allow-v0?)})]
-                                        (when (and (true? (:ok? ver))
-                                                   (not= :multisig-mldsa65 (:signer-alg ver))
-                                                   (or (not pqc-only?)
-                                                       (contains? single-signer-pqc-algs (:signer-alg ver))))
-                                          npk)))))
-                                principal-proofs)
-            cnt (count (distinct valid-signers))]
+            ver (principal/verify-threshold
+                 trusted payload-bytes principal-proofs required-thresh
+                 {:revoked-ids revoked
+                  :legacy-verify-fn
+                  (fn [npk pf]
+                    (when (and (map? pf) (not (multisig-proof-shape? pf)))
+                      (let [v (principal/verify-principal-proof
+                               npk payload-bytes pf dsa-prov
+                               {:context :pointer :allow-v0? (boolean allow-v0?)})]
+                        (and (true? (:ok? v))
+                             (not= :multisig-mldsa65 (:signer-alg v))
+                             (or (not pqc-only?)
+                                 (contains? single-signer-pqc-algs (:signer-alg v)))))))})]
         (cond
           revoked-present? {:ok? false :error :revoked-deploy-authority}
           nested-multisig? {:ok? false :error :nested-multisig-not-allowed}
-          (< cnt required-thresh) {:ok? false :error :insufficient-deploy-quorum}
-          :else {:ok? true :signers (vec (distinct valid-signers))}))
+          (not (:ok? ver)) {:ok? false :error :insufficient-deploy-quorum}
+          :else {:ok? true :signers (:verified-signers ver)}))
 
       (map? principal-proof)
       (let [raw-ms-thresh (get-in principal-proof [:multisig-descriptor :threshold])]

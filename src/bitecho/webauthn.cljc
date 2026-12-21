@@ -720,20 +720,20 @@
     (let [clean (str/lower-case (str/trim pub))]
       (cond
         (= (count clean) 88) clean
-        (= (count clean) 64) (str "302a300506032b6570032100" clean)
+        (= (count clean) 64) (str principal/ed25519-spki-prefix-hex clean)
         :else nil))
 
     #?(:clj (bytes? pub) :cljs (instance? js/Uint8Array pub))
     (let [bs (to-byte-seq pub)]
       (cond
         (= (count bs) 44) (bytes->hex-str bs)
-        (= (count bs) 32) (str "302a300506032b6570032100" (bytes->hex-str bs))
+        (= (count bs) 32) (str principal/ed25519-spki-prefix-hex (bytes->hex-str bs))
         :else nil))
 
     (sequential? pub)
     (cond
       (= (count pub) 44) (bytes->hex-str pub)
-      (= (count pub) 32) (str "302a300506032b6570032100" (bytes->hex-str pub))
+      (= (count pub) 32) (str principal/ed25519-spki-prefix-hex (bytes->hex-str pub))
       :else nil)
 
     :else nil))

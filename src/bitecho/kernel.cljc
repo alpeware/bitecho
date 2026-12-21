@@ -8,6 +8,7 @@
             [bitecho.bridge.htlc :as bridge-htlc]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.fx :as fx]
             [bitecho.physics.storage :as phys-storage]
             [bitecho.physics.stream :as phys-stream]
@@ -325,9 +326,6 @@
            :req-id (:req-id event)
            :error (:error event)}]])
 
-(defn- norm-principal-hex [p]
-  (when (string? p) (str/lower-case (str/trim p))))
-
 (defn- bridge-principal-authorized?
   "Enforces authenticated principal binding (`Axiom M1`) whenever `:authenticated-principal`
    is stamped on the event or `[:durable :bridge/config :require-authenticated-principal?]` is true."
@@ -336,7 +334,10 @@
         require-auth? (boolean (:require-authenticated-principal? cfg))
         auth-pk (:authenticated-principal event)]
     (cond
-      (some? auth-pk) (= (norm-principal-hex auth-pk) (norm-principal-hex expected-principal))
+      (some? auth-pk)
+      (or (principal/principal-equal? auth-pk expected-principal)
+          (= (some-> auth-pk str/trim str/lower-case)
+             (some-> expected-principal str/trim str/lower-case)))
       require-auth? false
       :else true)))
 

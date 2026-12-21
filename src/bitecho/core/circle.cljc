@@ -19,7 +19,7 @@
 
 (def spki-ed25519-prefix
   "X.509 SPKI DER hex prefix for raw 32-byte Ed25519 public keys."
-  "302a300506032b6570032100")
+  principal/ed25519-spki-prefix-hex)
 
 (defn normalize-spki-pubkey
   "Canonicalizes an Ed25519 public key (64-char raw hex or 88-char SPKI DER hex,
@@ -273,16 +273,16 @@
   ([sigs allowed-pubkeys tuple twin-set]
    (count-valid-multisig-signatures sigs allowed-pubkeys tuple twin-set {:allow-v0? false}))
   ([sigs allowed-pubkeys tuple twin-set opts]
-   (let [allowed-set (set (dedup-spki-pubkeys allowed-pubkeys))
-         valid (keep (fn [[pk sig]]
-                       (let [spki (normalize-spki-pubkey pk)]
-                         (when (and spki
-                                    (contains? allowed-set spki)
-                                    (not (advisory-twin? twin-set spki))
-                                    (verify-circle-sig spki tuple sig opts))
-                           spki)))
-                     (or sigs {}))]
-     (count (distinct valid)))))
+   (let [res (principal/verify-threshold
+              allowed-pubkeys
+              tuple
+              sigs
+              1
+              {:allow-v0? true
+               :advisory-twins twin-set
+               :legacy-verify-fn (fn [sid sig]
+                                   (verify-circle-sig sid tuple sig opts))})]
+     (long (or (:verified-count res) 0)))))
 
 (defn- valid-hierarchy-and-containment?
   [desc]
@@ -1314,25 +1314,18 @@
 
 (defn- verify-distinct-crypto-signers
   [signatures payload allowed-signers revoked-signers twin-pubkeys]
-  (let [allowed (set (dedup-spki-pubkeys allowed-signers))
-        pairs (cond
-                (map? signatures) (seq signatures)
-                (sequential? signatures) (keep (fn [entry]
-                                                 (when (map? entry)
-                                                   [(:signer-pk entry) (:sig entry)]))
-                                               signatures)
-                :else nil)]
-    (->> pairs
-         (keep (fn [[pk sig]]
-                 (let [spki (normalize-spki-pubkey pk)]
-                   (when (and spki
-                              (contains? allowed spki)
-                              (not (contains? revoked-signers spki))
-                              (not (contains? twin-pubkeys spki))
-                              (crypto/verify-canonical spki payload sig))
-                     spki))))
-         distinct
-         vec)))
+  (let [sigs (if (map? signatures)
+               signatures
+               (keep (fn [e] (when (map? e) [(:signer-pk e) (:sig e)])) signatures))]
+    (vec (or (:verified-signers
+              (principal/verify-threshold
+               allowed-signers payload sigs 1
+               {:allow-v0? true
+                :revoked-ids revoked-signers
+                :advisory-twins twin-pubkeys
+                :skip-context-wrap? true
+                :legacy-verify-fn (fn [spki sig] (crypto/verify-canonical spki payload sig))}))
+             []))))
 
 (defn- merge-lkg-targets
   [ratified-targets lkg-targets]

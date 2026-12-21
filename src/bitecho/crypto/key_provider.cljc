@@ -11,8 +11,8 @@
   #?(:clj (:import [javax.crypto SecretKeyFactory]
                    [javax.crypto.spec PBEKeySpec])))
 
-(def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
-(def ^:private ed25519-pkcs8-prefix-hex "302e020100300506032b657004220420")
+(def ^:private ed25519-spki-prefix-hex principal/ed25519-spki-prefix-hex)
+(def ^:private ed25519-pkcs8-prefix-hex principal/ed25519-pkcs8-prefix-hex)
 
 #?(:cljs
    (def ^:private node-crypto

@@ -27,20 +27,15 @@
 ;; 2. C1a — Policy-as-Pointer Monotonic Anti-Rollback Floor & Fail-Closed Boot
 ;; =============================================================================
 
-(defn- norm-hex
-  [s]
-  (when (and (string? s) (not (str/blank? s)))
-    (str/lower-case (str/trim s))))
-
 (defn apply-policy-update
   "Pure Sans-IO monotonic `:pointer/seq` anti-rollback & equivocation guard for `subnet/policy`.
    Delegates ordering & equivocation classification (including `nil` vs live divergence) to
    `bitecho.core.record/compare-record-order`. Returns `[new-floor-state effects]`."
   [floor-state incoming-ptr]
   (let [cur-seq (long (or (:policy-seq-floor floor-state) 0))
-        cur-cid (norm-hex (:policy-cid floor-state))
+        cur-cid (some-> (:policy-cid floor-state) str/trim str/lower-case not-empty)
         inc-seq (long (or (:pointer/seq incoming-ptr) -1))
-        inc-cid (norm-hex (:pointer/target incoming-ptr))
+        inc-cid (some-> (:pointer/target incoming-ptr) str/trim str/lower-case not-empty)
         existing (when (pos? cur-seq)
                    {:seq cur-seq :leader-term 0 :target cur-cid})
         incoming {:seq inc-seq :leader-term 0 :target inc-cid}
@@ -109,7 +104,7 @@
            :mode :persisted-policy
            :policy persisted-policy
            :policy-seq-floor p-seq
-           :policy-cid (norm-hex (:pointer/target persisted-policy))
+           :policy-cid (some-> (:pointer/target persisted-policy) str/trim str/lower-case not-empty)
            :diagnose nil}))
 
       (and (map? seed-genesis-policy) (integer? (:pointer/seq seed-genesis-policy)))
@@ -117,7 +112,7 @@
        :mode :genesis-seeded
        :policy seed-genesis-policy
        :policy-seq-floor (long (:pointer/seq seed-genesis-policy))
-       :policy-cid (norm-hex (:pointer/target seed-genesis-policy))
+       :policy-cid (some-> (:pointer/target seed-genesis-policy) str/trim str/lower-case not-empty)
        :diagnose {:effect :diagnose
                   :type :diagnose
                   :reason :genesis-policy-seeded
@@ -287,7 +282,7 @@
   "Computes the exact canonical Fressian signing bytes for a `:quorum` pointer proof,
    matching `bitecho.core.data/create-quorum-proof` (`L600`) byte-for-byte across JVM, Node, and Browser."
   [subnet path seq-num target-cid]
-  (let [norm-target (norm-hex target-cid)
+  (let [norm-target (some-> target-cid str/trim str/lower-case not-empty)
         tuple ["bitecho-pointer-quorum-v1"
                (str subnet)
                (str path)

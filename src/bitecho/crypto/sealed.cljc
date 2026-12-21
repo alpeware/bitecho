@@ -187,9 +187,9 @@
                (pure-curve25519 s u9))))))
 
 #?(:cljs
-   (def ^:private spki-header (fressian/hex->bytes "302a300506032b656e032100")))
+   (def ^:private spki-header (fressian/hex->bytes pqc/x25519-spki-prefix-hex)))
 #?(:cljs
-   (def ^:private pkcs8-header (fressian/hex->bytes "302e020100300506032b656e04220420")))
+   (def ^:private pkcs8-header (fressian/hex->bytes pqc/x25519-pkcs8-prefix-hex)))
 
 #?(:cljs
    (defn pure-x25519-keypair

@@ -18,9 +18,9 @@
 ;; 1. Constants, Defaults & SCI Bond Slash Puzzle (`0` State Machine Edits)
 ;; =============================================================================
 
-(def ^:const ed25519-spki-prefix-hex
+(def ed25519-spki-prefix-hex
   "X.509 SPKI DER hex prefix for raw 32-byte Ed25519 public keys."
-  "302a300506032b6570032100")
+  principal/ed25519-spki-prefix-hex)
 
 (def canonical-witness-slash-sink
   "Canonical non-spending slash destination SPKI pubkey for forfeited witness bonds."

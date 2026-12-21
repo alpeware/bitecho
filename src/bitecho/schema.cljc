@@ -6,7 +6,9 @@
      (returning `:missing`, `:invalid`, `:excess`, and self-correcting `:valid-flags` hints).
    - Open-world `:excess` preservation on versioned `:wire` envelopes (`N / N-1`).
    - Closed secret-key rejection on `:fx/persist` payloads (`:secret-persist-rejected`)."
-  (:require [clojure.string :as str]))
+  (:require [bitecho.bech32m :as bech32m]
+            [bitecho.crypto.pqc :as pqc]
+            [clojure.string :as str]))
 
 (defn valid-cid64?
   "Returns true iff `x` is a 64-char lowercase/uppercase hex SHA-256 CID string."
@@ -14,12 +16,18 @@
   (boolean (and (string? x) (re-matches #"^[0-9a-fA-F]{64}$" x))))
 
 (defn valid-principal?
-  "Returns true iff `x` is a non-blank `echp1...` principal or 64/88-hex pubkey."
+  "Returns true iff `x` is a checksum-verified `echp1...`/`ech1...` principal or valid 64/88-hex Ed25519 key."
   [x]
   (boolean
-   (and (string? x)
-        (or (str/starts-with? x "echp1")
-            (re-matches #"^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{88})$" x)))))
+   (when (and (string? x) (not (str/blank? x)))
+     (let [sl (str/lower-case (str/trim x))]
+       (cond
+         (str/starts-with? sl "echp1") (:ok? (bech32m/bech32m->principal sl))
+         (str/starts-with? sl "ech1") (:ok? (bech32m/bech32m->pubkey-strict sl))
+         (= 88 (count sl)) (and (str/starts-with? sl pqc/ed25519-spki-prefix-hex)
+                                (re-matches #"[0-9a-f]{88}" sl))
+         (= 64 (count sl)) (re-matches #"[0-9a-f]{64}" sl)
+         :else false)))))
 
 (defn non-blank-string?
   "Returns true iff `x` is a non-blank string."

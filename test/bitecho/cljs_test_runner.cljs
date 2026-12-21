@@ -52,6 +52,7 @@
             [bitecho.bip057-pre-gate-test]
             [bitecho.bip059-s0-safety-and-metrics-test]
             [bitecho.bip059-s1-step-effect-algebra-test]
+            [bitecho.bip059-s2-trust-grant-test]
             [bitecho.bip059-s3-record-internal-test]
             [bitecho.browser-bundle-sci-split-test]
             [bitecho.browser-cli-and-webrtc-diagnostics-test]
@@ -363,6 +364,7 @@
                'bitecho.bip057-phase3-native-datalog-pilot-test
                'bitecho.bip059-s0-safety-and-metrics-test
                'bitecho.bip059-s1-step-effect-algebra-test
+               'bitecho.bip059-s2-trust-grant-test
                'bitecho.bip059-s3-record-internal-test
                'bitecho.fast-test-plan-test)))
 

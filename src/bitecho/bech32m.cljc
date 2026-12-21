@@ -1,7 +1,8 @@
 (ns bitecho.bech32m
   "BIP-0350 Bech32m checksummed human-readable encoding for Bitecho keys and addresses.
    Specification: https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki"
-  (:require [clojure.string :as str]))
+  (:require [bitecho.crypto.pqc :as pqc]
+            [clojure.string :as str]))
 
 (def ^:const ^{:doc "Bech32 charset string."} charset "qpzry9x8gf2tvdw0s3jn54khce6mua7l")
 (def ^:const ^{:doc "Bech32m polymod XOR constant per BIP-0350."} m 0x2bc830a3)
@@ -175,7 +176,7 @@
    (cond
      (string? pubkey)
      (let [hex (str/lower-case (str/trim pubkey))
-           raw-hex (if (and (= (count hex) 88) (str/starts-with? hex "302a300506032b6570032100"))
+           raw-hex (if (and (= (count hex) 88) (str/starts-with? hex pqc/ed25519-spki-prefix-hex))
                      (subs hex 24)
                      hex)]
        (encode-address hrp (hex-str->byte-seq raw-hex)))
@@ -214,7 +215,7 @@
         :else
         (assoc dec
                :ok? true
-               :spki-hex (str "302a300506032b6570032100" (:hex dec)))))))
+               :spki-hex (str pqc/ed25519-spki-prefix-hex (:hex dec)))))))
 
 (defn bech32m->pubkey
   "Decodes a legacy v0 Bech32m Ed25519 address (`ech1...`, 32-byte payload) into public key hex and bytes.

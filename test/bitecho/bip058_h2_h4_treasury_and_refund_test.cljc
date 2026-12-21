@@ -1,5 +1,6 @@
 (ns bitecho.bip058-h2-h4-treasury-and-refund-test
-  (:require [bitecho.config :as config]
+  (:require [bitecho.bech32m :as bech32m]
+            [bitecho.config :as config]
             [bitecho.economy.treasury :as treasury]
             [bitecho.state-machine :as sm]
             [clojure.test :refer [deftest is testing]]
@@ -69,8 +70,8 @@
 
 (deftest h4-refund-rollup-escrow-cross-subnet-exemption-test
   (testing "Child-subnet :refund-rollup-escrow is NOT dropped by :subnet-mismatch-dropped and refunds payer"
-    (let [payer "echp1payer0000000000000000000000000000000000000000000000000000"
-          op "echp1op0000000000000000000000000000000000000000000000000000000"
+    (let [payer (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 "1"))))
+          op (:principal-id (bech32m/principal->bech32m (apply str (repeat 64 "2"))))
           dac-id "dac-child-refund-001"
           cid-a (apply str (repeat 64 "a"))
           child-subnet "bitecho.org/dev"

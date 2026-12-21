@@ -60,15 +60,36 @@
 (def ^{:doc "HKDF-SHA256 domain separation info string for BIP-047 Phase 1A/1B hybrid combiner."}
   hybrid-v2-hkdf-info "bitecho-hybrid-x25519-mlkem768-v2")
 
+(def ^{:doc "12-byte X.509 SPKI ASN.1 DER hex prefix for Ed25519 public keys."}
+  ed25519-spki-prefix-hex "302a300506032b6570032100")
+
+(def ^{:doc "16-byte PKCS#8 ASN.1 DER hex prefix for Ed25519 private seeds."}
+  ed25519-pkcs8-prefix-hex "302e020100300506032b657004220420")
+
+(def ^{:doc "22-byte X.509 SPKI ASN.1 DER hex prefix for FIPS 204 ML-DSA-65 (OID 2.16.840.1.101.3.4.3.18)."}
+  mldsa65-spki-prefix-hex "308207b2300b0609608648016503040312038207a100")
+
+(def ^{:doc "22-byte X.509 SPKI ASN.1 DER hex prefix for FIPS 203 ML-KEM-768 (OID 2.16.840.1.101.3.4.4.2)."}
+  mlkem768-spki-prefix-hex "308204b2300b0609608648016503040402038204a100")
+
+(def ^{:doc "12-byte X.509 SPKI ASN.1 DER hex prefix for X25519 public keys."}
+  x25519-spki-prefix-hex "302a300506032b656e032100")
+
+(def ^{:doc "16-byte PKCS#8 ASN.1 DER hex prefix for X25519 private keys."}
+  x25519-pkcs8-prefix-hex "302e020100300506032b656e04220420")
+
+(def ^{:doc "27-byte X.509 SPKI ASN.1 DER hex prefix for uncompressed EC P-256 public keys."}
+  ec2-p256-spki-prefix-hex "3059301306072a8648ce3d020106082a8648ce3d03010703420004")
+
 #?(:clj
    (def ^:private mlkem768-spki-header
      "Standard 22-byte X.509 SubjectPublicKeyInfo ASN.1 DER prefix for OID 2.16.840.1.101.3.4.4.2 (id-alg-ml-kem-768)."
-     (fressian/hex->bytes "308204b2300b0609608648016503040402038204a100")))
+     (fressian/hex->bytes mlkem768-spki-prefix-hex)))
 
 #?(:clj
    (def ^:private mldsa65-spki-header
      "Standard 22-byte X.509 SubjectPublicKeyInfo ASN.1 DER prefix for OID 2.16.840.1.101.3.4.3.18 (id-ml-dsa-65)."
-     (fressian/hex->bytes "308207b2300b0609608648016503040312038207a100")))
+     (fressian/hex->bytes mldsa65-spki-prefix-hex)))
 
 ;; =============================================================================
 ;; 2. Cross-Runtime PQC Protocols (BIP-047 §3)
@@ -1363,7 +1384,7 @@
       (cond
         (= n mldsa65-pk-bytes) dsa-pk
         (= n mldsa65-spki-pk-bytes)
-        (let [hdr (fressian/hex->bytes "308207b2300b0609608648016503040312038207a100")
+        (let [hdr (fressian/hex->bytes mldsa65-spki-prefix-hex)
               ok? (every? true? (for [i (range 22)]
                                   (= #?(:clj (aget ^bytes dsa-pk i) :cljs (aget ^js dsa-pk i))
                                      #?(:clj (aget ^bytes hdr i) :cljs (aget ^js hdr i)))))]

@@ -106,8 +106,8 @@
 ;; 1. Real CBOR WebAuthn `attestationObject`, `authData` & COSE Key Parser (F1 / F1-R)
 ;; =============================================================================
 
-(def ^:private ed25519-spki-prefix-hex "302a300506032b6570032100")
-(def ^:private ec2-p256-spki-prefix-hex "3059301306072a8648ce3d020106082a8648ce3d03010703420004")
+(def ^:private ed25519-spki-prefix-hex principal/ed25519-spki-prefix-hex)
+(def ^:private ec2-p256-spki-prefix-hex principal/ec2-p256-spki-prefix-hex)
 
 (defn compute-expected-client-data-hash
   "Derives the server-expected 32-byte WebAuthn `clientDataHash` bound to

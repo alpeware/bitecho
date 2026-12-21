@@ -363,7 +363,7 @@
   (when (and (string? id) (not (str/blank? id)))
     (let [t (str/trim id)
           n (if (re-matches #"[0-9a-fA-F]{64}" t)
-              (str "302a300506032b6570032100" (str/lower-case t))
+              (str principal/ed25519-spki-prefix-hex (str/lower-case t))
               t)
           r (principal/normalize-id n {:allow-v0? true})]
       (if (:ok? r)
