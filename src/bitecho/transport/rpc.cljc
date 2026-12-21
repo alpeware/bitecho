@@ -267,6 +267,7 @@
            "data" (normalize-json-value (or (:data res) {}))
            "error" (when-let [e (:error res)]
                      (if (keyword? e) (name e) (str e)))}
+    (:settlement-receipt res) (assoc "settlement_receipt" (normalize-json-value (:settlement-receipt res)))
     (:diagnose res) (assoc "diagnose" (normalize-json-value (:diagnose res)))))
 
 (defn- json-key->kw
@@ -302,12 +303,14 @@
           raw-payload (or (get-any :payload "payload") {})
           payload (if (map? raw-payload) (keywordize-json-keys raw-payload) raw-payload)
           raw-voucher (get-any :voucher "voucher")
-          voucher (if (map? raw-voucher) (keywordize-json-keys raw-voucher) raw-voucher)]
+          voucher (if (map? raw-voucher) (keywordize-json-keys raw-voucher) raw-voucher)
+          raw-payment (get-any :payment "payment")]
       (cond-> {:type :rpc-req
                :req-id (if (some? req-id) (str req-id) "")
                :op op-kw
                :payload payload}
-        (some? voucher) (assoc :voucher voucher)))))
+        (some? voucher) (assoc :voucher voucher)
+        (map? raw-payment) (assoc :payment raw-payment)))))
 
 (defn json-map->rpc-res
   "Normalizes a JSON-decoded map (string or keyword keys) into a canonical `:rpc-res` frame,
@@ -533,14 +536,24 @@
    When `:defer-voucher-commit? true` or `(contains? (:defer-voucher-commit-ops opts) op)`
    (BIP-057 Pre-Gate / `b88a897 M1`), performs read-only validation of signature, holder,
    multi-epoch nullifier / `:seq` HWM, and remaining balance without pre-debiting `1 ECH`."
-  [_transport req {:keys [paid-reads-enabled? voucher-ledger-atom defer-voucher-commit? defer-voucher-commit-ops current-epoch] :as opts}]
+  [_transport req {:keys [paid-reads-enabled? voucher-ledger-atom defer-voucher-commit? defer-voucher-commit-ops gateway-paid-ops current-epoch] :as opts}]
   (let [op (:op req)]
     (if (and (true? paid-reads-enabled?)
              (contains? paid-read-rpc-ops op))
-      (let [defer? (or (true? defer-voucher-commit?)
+      (let [gw-payment? (and (set? gateway-paid-ops)
+                             (contains? gateway-paid-ops op)
+                             (map? (or (:payment req) (get-in req [:payload :payment]))))
+            defer? (or (true? defer-voucher-commit?)
                        (and (set? defer-voucher-commit-ops)
                             (contains? defer-voucher-commit-ops op)))]
         (cond
+          gw-payment?
+          (let [norm-sender (canonical-principal-str (:verified-sender opts))
+                missing-sender? (and (true? (:require-verified-sender? opts)) (nil? norm-sender))]
+            (if missing-sender?
+              (fail-diagnose :rpc-unverified-sender {:op op})
+              {:ok? true :gateway-deferred? true}))
+
           defer?
           (let [voucher (:voucher req)
                 dac (normalize-spend-dac-voucher voucher)
@@ -1743,8 +1756,11 @@
                       :transport transport
                       :req-id (:req-id req)
                       :voucher (:voucher req)
+                      :payment (:payment req)
                       :now-ms (or (get-in ctx [:auth-ctx :now-ms])
-                                  (:now-ms ctx))}]
+                                  (:now-ms ctx))
+                      :complete-now-ms (or (get-in ctx [:auth-ctx :complete-now-ms])
+                                           (:complete-now-ms ctx))}]
         (if (and require-sender?
                  (contains? mutating-storage-rpc-ops op)
                  (nil? verified-sender))
@@ -1764,7 +1780,8 @@
                                     :op op})
                   (let [hres (invoke-rpc-handler handler (:payload req) auth-ctx)]
                     (if (:ok? hres)
-                      (make-rpc-res (:req-id req) true (:data hres) nil)
+                      (cond-> (make-rpc-res (:req-id req) true (:data hres) nil)
+                        (:settlement-receipt hres) (assoc :settlement-receipt (:settlement-receipt hres)))
                       (cond-> (make-rpc-res (:req-id req) false (or (:data hres) {}) (or (:error hres) :rpc-handler-failed))
                         (:diagnose hres) (assoc :diagnose (:diagnose hres))))))))))))))
 
@@ -1818,7 +1835,9 @@
              async-mode? (boolean (or async? (:async? inner)))
              status (cond
                       (:ok? rpc-res) 200
-                      (contains? #{:voucher-required :storage-voucher-insufficient :datalog-fuel-exceeded} (:error rpc-res)) 402
+                      (contains? #{:voucher-required :storage-voucher-insufficient :datalog-fuel-exceeded
+                                   :rpc-payment-required :rpc-price-exceeded :rpc-insufficient-balance
+                                   :rpc-quote-expired :rpc-late-commit-dropped} (:error rpc-res)) 402
                       (contains? #{:rpc-unverified-sender :validator-forbidden-capability :unauthorized-pointer-sender
                                    :forbidden-witness-descriptor-publish :unauthorized-chain-state-cosign} (:error rpc-res)) 403
                       (contains? #{:rate-limited :datalog-session-cap-exceeded :datalog-principal-session-limit

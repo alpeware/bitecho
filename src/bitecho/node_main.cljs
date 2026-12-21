@@ -7656,7 +7656,8 @@
                          gw {:service-id sid
                              :op op
                              :current-epoch cur-ep
-                             :ttl-epochs service-gw/max-quote-ttl-epochs}))]
+                             :ttl-epochs service-gw/max-quote-ttl-epochs
+                             :include-private? (boolean (get cmd-map "all"))}))]
             (if (:ok? q-res)
               (let [q (:quote q-res)]
                 (done-fn (cond-> {"ok" true

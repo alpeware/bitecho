@@ -1127,16 +1127,19 @@
                  :advertise? (boolean (:advertise? s))})))))
 
 (defn dry-run-quote-service
-  "BIP-057 Phase 2: Purely computes a canonical `:bitecho.rpc.quote/v1` dry-run quote
-   for `ctl service quote` without mutating gateway state or reserving balance."
-  [state {:keys [service-id op current-epoch ttl-epochs]}]
+  "BIP-057 Phase 2/3 (`Axiom M1`, `Lumen L1`): Purely computes a canonical `:bitecho.rpc.quote/v1`
+   dry-run quote for `ctl service quote` without mutating gateway state or reserving balance.
+   Refuses `:advertise? false` private services unless `{:include-private? true}` is explicitly passed."
+  [state {:keys [service-id op current-epoch ttl-epochs include-private?]}]
   (let [sid (norm-str service-id)
         svc (when sid (get-in state [:services sid]))
         op-kw (norm-enum-kw op)
         cur-ep (long (or current-epoch 0))
         ttl (max 1 (min max-quote-ttl-epochs (long (or ttl-epochs max-quote-ttl-epochs))))]
     (cond
-      (nil? svc)
+      (or (nil? svc)
+          (and (not (true? include-private?))
+               (not (true? (:advertise? svc)))))
       {:ok? false :error :rpc-service-not-registered :service-id sid}
 
       (not (some #(= % op-kw) (:ops svc)))
@@ -1192,18 +1195,34 @@
                                 (when (or (nil? peer-canon) (= peer-canon prov-canon))
                                   (let [svcs (get-in unp [:capability :capability/metadata :rpc-services])]
                                     (keep (fn [s]
-                                            (when (and (map? s) (string? (:service-id s))
-                                                       (safe-ech-int? (or (:price-ech s) 0)))
-                                              (let [dhash (or (:descriptor-hash s)
-                                                              (compute-local-service-spec-hash s))]
-                                                (assoc s
-                                                       :provider prov
-                                                       :provider-canon prov-canon
-                                                       :subnet-id (str sub-k)
-                                                       :descriptor-hash dhash
-                                                       :capability-cid (:cid unp)
-                                                       :descriptor-seq seq-num
-                                                       :advertise? true))))
+                                            (let [ops-raw (:ops s)
+                                                  ops-norm (when (and (sequential? ops-raw) (seq ops-raw))
+                                                             (let [ks (mapv norm-enum-kw ops-raw)]
+                                                               (when (every? keyword? ks) ks)))
+                                                  ver (:version s)
+                                                  ver-ok? (and (integer? ver) (pos? (long ver)))
+                                                  raw-dh (:descriptor-hash s)
+                                                  dh-ok? (or (nil? raw-dh)
+                                                             (and (string? raw-dh)
+                                                                  (boolean (re-matches #"[0-9a-fA-F]{64}" raw-dh))))]
+                                              (when (and (map? s)
+                                                         (string? (:service-id s))
+                                                         (not (str/blank? (:service-id s)))
+                                                         ver-ok?
+                                                         ops-norm
+                                                         dh-ok?
+                                                         (safe-ech-int? (or (:price-ech s) 0)))
+                                                (let [s-norm (assoc s :ops ops-norm :version (long ver))
+                                                      dhash (or raw-dh
+                                                                (compute-local-service-spec-hash s-norm))]
+                                                  (assoc s-norm
+                                                         :provider prov
+                                                         :provider-canon prov-canon
+                                                         :subnet-id (str sub-k)
+                                                         :descriptor-hash dhash
+                                                         :capability-cid (:cid unp)
+                                                         :descriptor-seq seq-num
+                                                         :advertise? true)))))
                                           (or svcs [])))))))))))
               (apply concat))
          deduped (reduce (fn [acc item]
@@ -1254,3 +1273,98 @@
          :subnet-id (:subnet-id svc)
          :quote q
          :quote-hash (compute-quote-hash q)}))))
+
+;; =============================================================================
+;; 8. Phase 3 Pilot: Native `:datalog-query` Mode B (`100 ECH`/read) Convergence
+;; =============================================================================
+
+(def native-datalog-service-id
+  "Canonical service-id for native Mode B `:datalog-query` in `service-gateway` (`BIP-057` Phase 3)."
+  "core.datalog")
+
+(def native-datalog-default-price-ech
+  "Bit-exact Mode B `:datalog-query` read price (`100 ECH`/read, `S-BIP057-R6`)."
+  100)
+
+(defn make-native-datalog-service-spec
+  "BIP-057 Phase 3 (`S-BIP057-R6`): Builds a canonical `service-gateway` registration spec
+   for native Mode B `:datalog-query` (`100 ECH`/read default, zero wire op-name changes)."
+  ([] (make-native-datalog-service-spec nil))
+  ([{:keys [price-ech settlement-mode recipient-principal reserve-ttl-ms split-policy advertise?]}]
+   (let [eff-price (long (if (some? price-ech) price-ech native-datalog-default-price-ech))
+         eff-mode (or settlement-mode :burn)
+         ttl (max 1000 (min 90000 (long (or reserve-ttl-ms 30000))))
+         base (cond-> {:service-id native-datalog-service-id
+                       :version 1
+                       :manifest-cid nil
+                       :ops [:datalog-query]
+                       :settlement-mode eff-mode
+                       :recipient-principal recipient-principal
+                       :pricing-model :flat
+                       :price-ech eff-price
+                       :reserve-ttl-ms ttl
+                       :advertise? (boolean advertise?)}
+                split-policy (assoc :split-policy split-policy))]
+     (assoc base :descriptor-hash (compute-local-service-spec-hash base)))))
+
+(defn admit-native-datalog-gateway-request
+  "BIP-057 Phase 3 (`S-BIP057-R6`): Pure admission adapter for native `:datalog-query`
+   requests carrying a `BIP-057` `:payment` map. Preserves two-phase reserve, HWM replay
+   protection, and idempotent receipt caching without altering `:datalog-query` wire op-name."
+  [gw-state req]
+  (let [[gw' fx] (transition-gateway
+                  gw-state
+                  (assoc req
+                         :type :admit-paid-rpc
+                         :service-id native-datalog-service-id
+                         :op :datalog-query))
+        cached (first (filter #(= :return-cached-gateway-response (:effect %)) fx))
+        disp (first (filter #(= :dispatch-gateway-service (:effect %)) fx))
+        diag-fx (first (filter #(= :diagnose (:effect %)) fx))]
+    (cond
+      cached
+      {:ok? true
+       :cached? true
+       :gateway gw'
+       :result (:result cached)
+       :settlement-receipt (:settlement-receipt cached)
+       :effects fx}
+
+      disp
+      {:ok? true
+       :cached? false
+       :free? (boolean (:free? disp))
+       :gateway gw'
+       :lease-id (:lease-id disp)
+       :generation (:generation disp)
+       :effects fx}
+
+      :else
+      {:ok? false
+       :gateway gw'
+       :error (or (:reason diag-fx) :rpc-payment-rejected)
+       :diagnose diag-fx
+       :effects fx})))
+
+(defn complete-native-datalog-gateway-request
+  "BIP-057 Phase 3 (`S-BIP057-R6`): Pure completion/release adapter for native `:datalog-query`
+   gateway execution, emitting dual-signed `:settlement-receipt` on success or releasing the
+   reserve cleanly on failure."
+  [gw-state req]
+  (let [[gw' fx] (transition-gateway
+                  gw-state
+                  (assoc req :type :complete-paid-rpc))
+        res-fx (first (filter #(= :send-gateway-response (:effect %)) fx))
+        err-fx (first (filter #(= :send-gateway-error (:effect %)) fx))
+        diag-fx (first (filter #(= :diagnose (:effect %)) fx))]
+    (if res-fx
+      {:ok? true
+       :gateway gw'
+       :result (:result res-fx)
+       :settlement-receipt (:settlement-receipt res-fx)
+       :effects fx}
+      {:ok? false
+       :gateway gw'
+       :error (or (:error err-fx) (:reason diag-fx) :datalog-query-failed)
+       :diagnose diag-fx
+       :effects fx})))

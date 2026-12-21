@@ -27,6 +27,7 @@
             [bitecho.index.artifact-browser :as artifact-browser]
             [bitecho.index.datalog :as read-index]
             [bitecho.light-node.core :as light-core]
+            [bitecho.rpc.service-gateway :as service-gw]
             [bitecho.shell.infra :as infra]
             [bitecho.shell.light-node :as light-node]
             [bitecho.shell.mesh :as mesh]
@@ -1629,6 +1630,8 @@
     {:paid-reads-enabled? (boolean (:paid-reads-enabled? config))
      :require-verified-sender? (boolean (:paid-reads-enabled? config))
      :defer-voucher-commit-ops #{:datalog-query :blob-get-chunk}
+     :gateway-paid-ops (when (or (:service-gateway-atom config) (:service-gateway-atom subnet-runtime))
+                         #{:datalog-query})
      :current-epoch cur-ep
      :trusted-dac-anchors trusted-anchors
      :revoked-dacs revoked-dacs
@@ -1975,16 +1978,94 @@
               def-atom (or (:defense-atom config) (:defense-atom subnet-runtime) relay-atom)
               dl-atom (or (:datalog-conn-atom config) relay-atom)
               now-ms (long (or (:now-ms auth-ctx) (System/currentTimeMillis)))
-              vchk (check-voucher :datalog-query auth-ctx)
+              gw-payment (let [pm (or (:payment p) (get p "payment") (:payment auth-ctx))]
+                           (when (map? pm) pm))
+              gw-atom (or (:service-gateway-atom config) (:service-gateway-atom subnet-runtime))
+              gw-wal-fn (or (:service-gateway-wal-fn config) (:service-gateway-wal-fn subnet-runtime))
+              cur-ep-gw (max (long (or cur-ep 0))
+                             (long (or (:epoch subnet-st) (:finalized-epoch subnet-st) 0)))
+              gw-adm (when (and gw-payment gw-atom)
+                       (let [norm-pm (service-gw/normalize-wire-payment gw-payment)
+                             ch-id (or (:dac-id norm-pm) (:channel-id auth-ctx))
+                             svc-mode (get-in @gw-atom [:services service-gw/native-datalog-service-id :settlement-mode])
+                             ch-meta (service-gw/resolve-local-channel-meta
+                                      subnet-st ch-id cur-ep-gw
+                                      {:sender (:sender auth-ctx)
+                                       :settlement-mode svc-mode
+                                       :require-explicit-holder? true})
+                             prior-spent (long (or (get-in @gw-atom [:channel-hwm ch-id :spent]) 0))
+                             rem-bal (max 0 (- (long (or (:channel-cap ch-meta) 0)) prior-spent))
+                             res-cell (volatile! nil)]
+                         (swap! gw-atom
+                                (fn [g]
+                                  (let [r (service-gw/admit-native-datalog-gateway-request
+                                           g {:sender (:sender auth-ctx)
+                                              :req-id (or (:req-id auth-ctx) (str "dl-" now-ms))
+                                              :payload (dissoc p :payment "payment")
+                                              :current-epoch cur-ep-gw
+                                              :now-ms now-ms
+                                              :channel-id ch-id
+                                              :channel-cap (:channel-cap ch-meta)
+                                              :channel-expiry-epoch (:channel-expiry-epoch ch-meta)
+                                              :faucet-dac? (:faucet-dac? ch-meta)
+                                              :payment norm-pm})]
+                                    (vreset! res-cell (assoc r :channel-meta ch-meta :remaining-balance rem-bal))
+                                    (:gateway r))))
+                         (let [ar @res-cell]
+                           (when (and (fn? gw-wal-fn) (seq (:effects ar)))
+                             (gw-wal-fn (:effects ar)))
+                           ar)))
+              gw-paid? (boolean (and gw-adm (:ok? gw-adm) (not (:cached? gw-adm))))
+              vchk (if gw-adm {:ok? gw-paid? :present? gw-paid? :balance (long (or (:remaining-balance gw-adm) 0))}
+                       (check-voucher :datalog-query auth-ctx))
               paid? (boolean (and (:ok? vchk) (:present? vchk) (pos? (long (or (:balance vchk) 0)))))
+              finish-gw! (fn [out-res]
+                           (if-not (and gw-paid? (:lease-id gw-adm))
+                             out-res
+                             (let [comp-cell (volatile! nil)
+                                   comp-now-ms (long (or (:complete-now-ms auth-ctx) (:now-ms auth-ctx) (System/currentTimeMillis)))]
+                               (swap! gw-atom
+                                      (fn [g]
+                                        (let [r (service-gw/complete-native-datalog-gateway-request
+                                                 g {:lease-id (:lease-id gw-adm)
+                                                    :generation (:generation gw-adm)
+                                                    :ok? (true? (:ok? out-res))
+                                                    :result (:data out-res)
+                                                    :error (:error out-res)
+                                                    :fuel-used (long (or (get-in out-res [:data :fuel-used]) 0))
+                                                    :now-ms comp-now-ms
+                                                    :current-epoch cur-ep-gw
+                                                    :claim-deadline-epoch (max cur-ep-gw (dec (long (or (get-in gw-adm [:channel-meta :channel-expiry-epoch]) (+ cur-ep-gw 100)))))})]
+                                          (vreset! comp-cell r)
+                                          (:gateway r))))
+                               (let [cr @comp-cell]
+                                 (when (and (fn? gw-wal-fn) (seq (:effects cr)))
+                                   (gw-wal-fn (:effects cr)))
+                                 (if (:ok? out-res)
+                                   (if (:ok? cr)
+                                     (assoc out-res :settlement-receipt (:settlement-receipt cr))
+                                     ;; Nexus M1 / Lumen H1: fail closed on settlement failure (NEVER return unbilled data)
+                                     (cond-> {:ok? false :error (or (:error cr) :rpc-settlement-failed)}
+                                       (:diagnose cr) (assoc :diagnose (:diagnose cr))))
+                                   out-res)))))
               trusted-ip (or (:trusted-socket-addr auth-ctx) (:trusted-socket-addr config))
               hmac-salt (or (:hmac-salt config)
                             (:datalog-hmac-salt @relay-atom)
                             (let [fresh (basalt/bytes->hex (crypto/random-bytes 16))]
                               (swap! relay-atom update :datalog-hmac-salt #(or % fresh))
                               (:datalog-hmac-salt @relay-atom)))]
-          (if-not (:ok? parsed)
-            {:ok? false :error (:error parsed)}
+          (cond
+            (and gw-adm (:cached? gw-adm))
+            {:ok? true :data (:result gw-adm) :settlement-receipt (:settlement-receipt gw-adm)}
+
+            (and gw-adm (not (:ok? gw-adm)))
+            (cond-> {:ok? false :error (or (:error gw-adm) :rpc-payment-rejected)}
+              (:diagnose gw-adm) (assoc :diagnose (:diagnose gw-adm)))
+
+            (not (:ok? parsed))
+            (finish-gw! {:ok? false :error (:error parsed)})
+
+            :else
             (let [q (:q parsed)
                   map-q? (map? q)
                   ri-src (when-not map-q?
@@ -2039,8 +2120,8 @@
                               (swap! def-atom assoc :defense-state (:defense-state res))
                               res))]
               (if-not (:ok? run-res)
-                {:ok? false :error (or (:error run-res) :datalog-query-failed) :data (select-keys run-res [:fuel-used :scanned])}
-                (let [cres (when (and paid? (pos? (long (or (:charged-ech run-res) 0))))
+                (finish-gw! {:ok? false :error (or (:error run-res) :datalog-query-failed) :data (select-keys run-res [:fuel-used :scanned])})
+                (let [cres (when (and paid? (not gw-paid?) (pos? (long (or (:charged-ech run-res) 0))))
                              (let [mev {:op :datalog-query
                                         :sender (or (:sender auth-ctx) "anon")
                                         :cid (str "datalog:" (or (:req-id auth-ctx) now-ms))
@@ -2068,7 +2149,7 @@
                                                     :truncated? trunc?))
                                    (contains? d0 :results) (assoc :results capped)
                                    (contains? d0 :tuples) (assoc :tuples capped))]
-                          {:ok? true :data d1})
+                          (finish-gw! {:ok? true :data d1}))
                         (let [qres (try
                                      (dq/q (:db ri) q {:allow-partial? true :allow-full-scan? paid?})
                                      (catch Exception _
@@ -2078,14 +2159,14 @@
                                   trunc? (> (count all-rows) max-res)
                                   rows (if trunc? (subvec all-rows 0 max-res) all-rows)
                                   out-basis (assoc (or (:basis qres) {}) :subnet-id srv-sub)]
-                              {:ok? true :data {:results rows
-                                                :count (count rows)
-                                                :total-count (count all-rows)
-                                                :truncated? trunc?
-                                                :basis out-basis
-                                                :fuel-used (:fuel-used run-res)
-                                                :scanned (:scanned run-res)}})
-                            {:ok? false :error (or (:error qres) :datalog-query-failed)})))))))))))
+                              (finish-gw! {:ok? true :data {:results rows
+                                                            :count (count rows)
+                                                            :total-count (count all-rows)
+                                                            :truncated? trunc?
+                                                            :basis out-basis
+                                                            :fuel-used (:fuel-used run-res)
+                                                            :scanned (:scanned run-res)}}))
+                            (finish-gw! {:ok? false :error (or (:error qres) :datalog-query-failed)}))))))))))))
 
       :capability-invoke
       (fn [_]
