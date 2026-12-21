@@ -19,6 +19,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.storage.chunk-constants :as chunk-const]
             [clojure.string :as str]))
 
 (def ^:private bytes? fressian/bytes?)
@@ -2035,6 +2036,25 @@
           (normalize-hex (:code-target-cid pointer-map))
           (normalize-hex (:target-cid pointer-map))))))
 
+(defn resolve-bundle-manifest-cid
+  "Selects the optional role-specific BIP-017a chunk manifest CID (`:light-node-manifest-cid`,
+   `:full-node-manifest-cid`, `:jvm-jar-manifest-cid`, `:browser-manifest-cid`) from a signed
+   pointer map, falling back to `:chunk-manifest-cid` / `:manifest-cid`.
+   Returns a normalized 64-hex string or `nil`; never overrides the signed final `:target-cid`."
+  [pointer-map artifact-role]
+  (when (map? pointer-map)
+    (let [role-key (case (keyword (or artifact-role :light-node))
+                     :light-node :light-node-manifest-cid
+                     :full-node :full-node-manifest-cid
+                     :jvm-jar :jvm-jar-manifest-cid
+                     :browser :browser-manifest-cid
+                     :chunk-manifest-cid)
+          cand (or (normalize-hex (get pointer-map role-key))
+                   (normalize-hex (:chunk-manifest-cid pointer-map))
+                   (normalize-hex (:manifest-cid pointer-map)))]
+      (when (valid-cid-64? cand)
+        cand))))
+
 (def default-update-relay-origins
   "Default ordered multi-relay origins for BIP-022 Stage D.1 HTTP fallback failover."
   ["https://bitecho.org"
@@ -2455,17 +2475,152 @@
            :generation next-gen}
           obs-eff]]))
 
+(def max-manifest-update-chunks
+  "Hard ceiling on number of BIP-017a chunks accepted during P-UPD-1 auto-update manifest reassembly."
+  512)
+
+(defn- parse-and-validate-update-chunk-manifest
+  "Pure detector and fail-closed validator for a BIP-017a v1 chunk manifest received during
+   P-UPD-1 auto-update. Returns `nil` when `bs` is not a chunk manifest, or a map with
+   `:manifest? true :ok? true/false` verifying `total_sha256 == expected-total-cid`,
+   chunk-count/size bounds, valid 64-hex chunk CIDs, and exact total-bytes sum."
+  [bs expected-total-cid]
+  (when (and bs (bytes? bs))
+    (when-let [parsed (chunk-const/try-parse-chunk-manifest-bytes bs)]
+      (let [m (:manifest parsed)
+            total-sha (normalize-hex (or (get m "total_sha256") (:total-sha256 m)))
+            total-bytes (long (or (get m "total_bytes") (:total-bytes m) 0))
+            raw-chunks (vec (or (get m "chunks") (:chunks m) []))
+            norm-chunks (mapv (fn [c]
+                                {:index (long (or (get c "index") (:index c) -1))
+                                 :size (long (or (get c "size") (:size c) 0))
+                                 :cid (normalize-hex (or (get c "cid") (:cid c)))})
+                              raw-chunks)
+            chunk-sum (reduce + 0 (map :size norm-chunks))
+            chunks-ok? (and (pos? (count norm-chunks))
+                            (<= (count norm-chunks) max-manifest-update-chunks)
+                            (every? (fn [[idx c]]
+                                      (and (= idx (:index c))
+                                           (valid-cid-64? (:cid c))
+                                           (pos? (:size c))
+                                           (<= (:size c) chunk-const/max-chunk-bytes)))
+                                    (map-indexed vector norm-chunks)))]
+        (cond
+          (not= total-sha (normalize-hex expected-total-cid))
+          {:manifest? true :ok? false :error :manifest-total-sha256-mismatch
+           :expected-cid expected-total-cid :manifest-total-sha256 total-sha}
+
+          (or (not (pos? total-bytes)) (> total-bytes max-mesh-bundle-bytes))
+          {:manifest? true :ok? false :error :manifest-total-bytes-out-of-bounds
+           :total-bytes total-bytes :max-bytes max-mesh-bundle-bytes}
+
+          (not chunks-ok?)
+          {:manifest? true :ok? false :error :manifest-chunks-invalid
+           :chunks-count (count norm-chunks)}
+
+          (not= chunk-sum total-bytes)
+          {:manifest? true :ok? false :error :manifest-size-sum-mismatch
+           :total-bytes total-bytes :chunks-sum chunk-sum}
+
+          :else
+          {:manifest? true
+           :ok? true
+           :manifest-cid (sha256-hex bs)
+           :expected-total-cid (normalize-hex expected-total-cid)
+           :total-bytes total-bytes
+           :chunks norm-chunks})))))
+
+(defn- active-http-fetch-cid
+  "Returns the CID currently being fetched over HTTP for `state` (current chunk CID in
+   `:fetching-manifest-chunks`, manifest CID when `:fetching-manifest-blob?` is set,
+   otherwise `:target-cid`)."
+  [state]
+  (let [pending (:pending-update state)]
+    (cond
+      (= :fetching-manifest-chunks (:phase state))
+      (let [asm (:manifest-assembly state)
+            idx (long (:next-index asm 0))]
+        (:cid (nth (:chunks asm) idx nil)))
+
+      (true? (:fetching-manifest-blob? pending))
+      (:manifest-cid pending)
+
+      :else
+      (:target-cid pending))))
+
+(defn- begin-manifest-chunk-fetch
+  "Transitions `state` into `:fetching-manifest-chunks` for a validated BIP-017a chunk
+   manifest and emits a counted `:light-update-chunk-manifest-detected` diagnostic plus
+   the initial `:fetch-bundle-blob` effect for chunk 0."
+  [state cur-gen pending validated-manifest]
+  (let [chunks (:chunks validated-manifest)
+        chunk0 (first chunks)
+        chunk0-cid (:cid chunk0)
+        urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) chunk0-cid)
+        fb0 (assoc (reset-http-fallback state urls) :attempt 1)
+        asm {:manifest-cid (:manifest-cid validated-manifest)
+             :expected-total-cid (:expected-total-cid validated-manifest)
+             :total-bytes (:total-bytes validated-manifest)
+             :chunks chunks
+             :next-index 0
+             :received-chunks []
+             :received-bytes 0}
+        diag {:effect :diagnose
+              :type :diagnose
+              :reason :light-update-chunk-manifest-detected
+              :manifest-cid (:manifest-cid validated-manifest)
+              :expected-cid (:expected-total-cid validated-manifest)
+              :chunks-count (count chunks)
+              :total-bytes (:total-bytes validated-manifest)
+              :generation cur-gen}
+        st1 (-> state
+                (assoc :phase :fetching-manifest-chunks
+                       :http-fallback fb0
+                       :pending-update (dissoc pending :fetching-manifest-blob?)
+                       :manifest-assembly asm
+                       :last-error nil)
+                (record-light-diag :light-update-chunk-manifest-detected))
+        fetch-eff {:effect :fetch-bundle-blob
+                   :cid chunk0-cid
+                   :url (first urls)
+                   :attempt 1
+                   :range nil
+                   :target-version (:target-version pending)
+                   :proxy-url (:proxy-url state)
+                   :generation cur-gen}]
+    [st1 [diag fetch-eff]]))
+
+(defn- reject-invalid-update-manifest
+  [state ep cur-gen detail]
+  (let [diag (merge {:effect :diagnose
+                     :type :diagnose
+                     :reason :light-update-manifest-invalid
+                     :generation cur-gen}
+                    detail)
+        st1 (-> state
+                (assoc :phase :watching
+                       :pending-update nil
+                       :manifest-assembly nil
+                       :http-fallback (reset-http-fallback state [])
+                       :last-error :light-update-manifest-invalid)
+                (update :generation inc)
+                (record-light-diag :light-update-manifest-invalid))
+        [st2 obs-eff] (light-update-obs-record st1 ep :refused (assoc detail :reason :light-update-manifest-invalid))]
+    [st2 [diag obs-eff]]))
+
 (defn- failover-or-exhaust-http
   "Fails over to the next relay origin in `urls` (preserving `range-offset`/`received-chunks`
-   unless `reset-range?` is true), or cleanly returns to `:watching` with
+   unless `reset-range?` is true), triggers optional `:manifest-cid` fallback once when an
+   unchunked bundle target exhausts relays, or cleanly returns to `:watching` with
    `:light-update-blob-fetch-failed` when all relays are exhausted."
   [state ep cur-gen cause extra-diags {:keys [reset-range?]}]
   (let [pending (:pending-update state)
         target-cid (:target-cid pending)
+        active-cid (or (active-http-fetch-cid state) target-cid)
         target-ver (:target-version pending)
         fb (:http-fallback state)
         urls (vec (or (seq (:urls fb))
-                      (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) target-cid)))
+                      (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) active-cid)))
         relay-idx (long (:relay-index fb 0))
         cur-url (nth urls relay-idx (first urls))
         next-idx (inc relay-idx)]
@@ -2492,7 +2647,7 @@
                            :last-error cause)
                     (record-light-diag :light-update-relay-failover))
             fetch-eff {:effect :fetch-bundle-blob
-                       :cid target-cid
+                       :cid active-cid
                        :url next-url
                        :attempt 1
                        :range (when range-mode? (next-range-window fb'))
@@ -2500,21 +2655,56 @@
                        :proxy-url (:proxy-url state)
                        :generation cur-gen}]
         [st1 (conj (vec extra-diags) diag-fo fetch-eff)])
-      (let [diag-fail {:effect :diagnose
-                       :type :diagnose
-                       :reason :light-update-blob-fetch-failed
-                       :cause :all-relays-exhausted
-                       :detail cause
-                       :generation (inc cur-gen)}
-            st1 (-> state
-                    (assoc :phase :watching
-                           :pending-update nil
-                           :http-fallback (reset-http-fallback state [])
-                           :last-error cause)
-                    (update :generation inc)
-                    (record-light-diag :light-update-blob-fetch-failed))
-            [st2 obs-eff] (light-update-obs-record st1 ep :refused {:reason :blob-fetch-failed :cause cause})]
-        [st2 (conj (vec extra-diags) diag-fail obs-eff)]))))
+      (let [man-cid (:manifest-cid pending)]
+        (if (and (contains? #{:fetching-https :fetching-https-range} (:phase state))
+                 (not (:fetching-manifest-blob? pending))
+                 (not (:manifest-fallback-attempted? pending))
+                 (valid-cid-64? man-cid))
+          (let [next-gen (inc cur-gen)
+                man-urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) man-cid)
+                fb-man (assoc (reset-http-fallback state man-urls) :attempt 1)
+                diag-man {:effect :diagnose
+                          :type :diagnose
+                          :reason :light-update-manifest-fallback
+                          :manifest-cid man-cid
+                          :target-cid target-cid
+                          :cause cause
+                          :generation next-gen}
+                st1 (-> state
+                        (assoc :phase :fetching-https
+                               :generation next-gen
+                               :http-fallback fb-man
+                               :pending-update (assoc pending
+                                                      :manifest-fallback-attempted? true
+                                                      :fetching-manifest-blob? true)
+                               :manifest-assembly nil
+                               :last-error cause)
+                        (record-light-diag :light-update-manifest-fallback))
+                fetch-eff {:effect :fetch-bundle-blob
+                           :cid man-cid
+                           :url (first man-urls)
+                           :attempt 1
+                           :range nil
+                           :target-version target-ver
+                           :proxy-url (:proxy-url state)
+                           :generation next-gen}]
+            [st1 (conj (vec extra-diags) diag-man fetch-eff)])
+          (let [diag-fail {:effect :diagnose
+                           :type :diagnose
+                           :reason :light-update-blob-fetch-failed
+                           :cause :all-relays-exhausted
+                           :detail cause
+                           :generation (inc cur-gen)}
+                st1 (-> state
+                        (assoc :phase :watching
+                               :pending-update nil
+                               :manifest-assembly nil
+                               :http-fallback (reset-http-fallback state [])
+                               :last-error cause)
+                        (update :generation inc)
+                        (record-light-diag :light-update-blob-fetch-failed))
+                [st2 obs-eff] (light-update-obs-record st1 ep :refused {:reason :blob-fetch-failed :cause cause})]
+            [st2 (conj (vec extra-diags) diag-fail obs-eff)]))))))
 
 (defn reduce-light-update-tick
   "Pure P-UPD-1 / BIP-021 §2.6.2 / BIP-022 Stage D.1 pointer auto-update state machine (`Rule 2`, `Rule 4`, `Rule 5`):
@@ -2663,6 +2853,7 @@
                         trigger-fetch (fn [effective-seq]
                                         (let [next-gen (inc cur-gen)
                                               ptr-url (or (:pointer-url event) (:pointer-url state))
+                                              manifest-cid (resolve-bundle-manifest-cid ptr (:artifact-role state))
                                               urls (build-blob-fetch-urls ptr-url (:relay-origins state) target-cid)
                                               fb0 (cond-> (reset-http-fallback state urls)
                                                     (not mesh-connected?) (assoc :attempt 1))
@@ -2670,11 +2861,13 @@
                                                          :phase next-phase
                                                          :generation next-gen
                                                          :http-fallback fb0
+                                                         :manifest-assembly nil
                                                          :pending-update (cond-> {:pointer ptr
                                                                                   :target-version target-ver
                                                                                   :target-cid target-cid
                                                                                   :size-bytes size-bytes}
-                                                                           (some? effective-seq) (assoc :pointer-seq effective-seq)))
+                                                                           (some? effective-seq) (assoc :pointer-seq effective-seq)
+                                                                           (some? manifest-cid) (assoc :manifest-cid manifest-cid)))
                                               [st2 obs-eff] (light-update-obs-record
                                                              st1 ep :seen
                                                              (cond-> {:target-version target-ver
@@ -2827,15 +3020,15 @@
                   obs-eff]]))
 
         :blob-fetch-failed
-        (if-not (contains? #{:fetching-https :fetching-https-range} (:phase state))
+        (if-not (contains? #{:fetching-https :fetching-https-range :fetching-manifest-chunks} (:phase state))
           (wrong-phase-result state :blob-fetch-failed cur-gen)
           (let [pending (:pending-update state)
-                target-cid (:target-cid pending)
+                active-cid (or (active-http-fetch-cid state) (:target-cid pending))
                 cause (or (:reason event) (:error event) :blob-fetch-failed)
                 status (:status event)
                 fb (:http-fallback state)
                 urls (vec (or (seq (:urls fb))
-                              (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) target-cid)))
+                              (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) active-cid)))
                 relay-idx (long (:relay-index fb 0))
                 cur-url (nth urls relay-idx (first urls))
                 attempt (long (:attempt fb 0))
@@ -2852,8 +3045,11 @@
                              (:retryable? event)
                              (not (contains? #{400 401 403 404 405 410 416} status)))]
             (cond
-              ;; Immediate switch to :fetching-https-range on mid-body abort during :fetching-https
-              (and (= :fetching-https (:phase state)) retryable? aborted-mid-body?)
+              ;; Immediate switch to :fetching-https-range on mid-body abort during :fetching-https (unchunked bundle only)
+              (and (= :fetching-https (:phase state))
+                   (not (:fetching-manifest-blob? pending))
+                   retryable?
+                   aborted-mid-body?)
               (let [partial-bs (:partial-bytes event)
                     valid-partial? (and partial-bs
                                         (bytes? partial-bs)
@@ -2927,19 +3123,19 @@
               (failover-or-exhaust-http state ep cur-gen cause [] {:reset-range? (= 416 status)}))))
 
         :http-retry-timer-fired
-        (if-not (contains? #{:fetching-https :fetching-https-range} (:phase state))
+        (if-not (contains? #{:fetching-https :fetching-https-range :fetching-manifest-chunks} (:phase state))
           (wrong-phase-result state :http-retry-timer-fired cur-gen)
           (let [pending (:pending-update state)
-                target-cid (:target-cid pending)
+                active-cid (or (active-http-fetch-cid state) (:target-cid pending))
                 target-ver (:target-version pending)
                 fb (:http-fallback state)
                 urls (vec (or (seq (:urls fb))
-                              (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) target-cid)))
+                              (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) active-cid)))
                 relay-idx (long (:relay-index fb 0))
                 cur-url (nth urls relay-idx (first urls))
                 range-mode? (= :fetching-https-range (:phase state))]
             [state [{:effect :fetch-bundle-blob
-                     :cid target-cid
+                     :cid active-cid
                      :url cur-url
                      :attempt (max 1 (long (:attempt fb 1)))
                      :range (when range-mode? (next-range-window fb))
@@ -3054,30 +3250,146 @@
                 (failover-or-exhaust-http st1 ep cur-gen :unexpected-range-status [diag] {:reset-range? false})))))
 
         :blob-fetched
-        (if-not (contains? #{:fetching-mesh :fetching-https :fetching-https-range} (:phase state))
+        (if-not (contains? #{:fetching-mesh :fetching-https :fetching-https-range :fetching-manifest-chunks} (:phase state))
           (wrong-phase-result state :blob-fetched cur-gen)
           (let [pending (:pending-update state)
                 expected-cid (or (:target-cid pending) (normalize-hex (:cid event)))
                 bs (:bytes event)
                 actual-cid (when (and bs (bytes? bs)) (sha256-hex bs))]
-            (if (and expected-cid actual-cid (= expected-cid actual-cid))
+            (cond
+              ;; Phase 1: Reassembling individual verified chunks of a BIP-017a chunk manifest
+              (= :fetching-manifest-chunks (:phase state))
+              (let [asm (:manifest-assembly state)
+                    idx (long (:next-index asm 0))
+                    chunks (:chunks asm)
+                    cur-chunk (nth chunks idx nil)
+                    exp-chunk-cid (:cid cur-chunk)
+                    exp-chunk-size (long (or (:size cur-chunk) 0))
+                    actual-size (long (if (and bs (bytes? bs)) (fressian/count-bytes bs) -1))]
+                (if (and cur-chunk
+                         actual-cid
+                         (= actual-cid exp-chunk-cid)
+                         (= actual-size exp-chunk-size))
+                  (let [next-received (conj (vec (:received-chunks asm)) bs)
+                        next-bytes (+ (long (:received-bytes asm 0)) actual-size)
+                        next-idx (inc idx)
+                        total-bytes (long (:total-bytes asm 0))]
+                    (if (< next-idx (count chunks))
+                      (let [next-chunk (nth chunks next-idx)
+                            next-cid (:cid next-chunk)
+                            fb (:http-fallback state)
+                            next-urls (build-blob-fetch-urls (:pointer-url state) (:relay-origins state) next-cid)
+                            cur-relay-idx (long (min (max 0 (long (:relay-index fb 0)))
+                                                     (max 0 (dec (count next-urls)))))
+                            rotated-urls (if (pos? cur-relay-idx)
+                                           (vec (concat (subvec next-urls cur-relay-idx)
+                                                        (subvec next-urls 0 cur-relay-idx)))
+                                           next-urls)
+                            fb' (assoc fb
+                                       :urls rotated-urls
+                                       :relay-index 0
+                                       :attempt 1)
+                            asm' (assoc asm
+                                        :next-index next-idx
+                                        :received-chunks next-received
+                                        :received-bytes next-bytes)
+                            st1 (assoc state
+                                       :manifest-assembly asm'
+                                       :http-fallback fb'
+                                       :last-error nil)]
+                        [st1 [{:effect :fetch-bundle-blob
+                               :cid next-cid
+                               :url (first rotated-urls)
+                               :attempt 1
+                               :range nil
+                               :target-version (:target-version pending)
+                               :proxy-url (:proxy-url state)
+                               :generation cur-gen}]])
+                      ;; All chunks received: reassemble and verify SHA-256 against signed :target-cid
+                      (let [size-ok? (= next-bytes total-bytes)
+                            full-bytes (when size-ok? (concat-byte-chunks next-received total-bytes))
+                            final-cid (when full-bytes (sha256-hex full-bytes))
+                            exp-final (:expected-total-cid asm)]
+                        (if (and size-ok? final-cid (= final-cid exp-final))
+                          (stage-verified-blob (assoc state :manifest-assembly nil) ep cur-gen pending final-cid full-bytes)
+                          (let [diag {:effect :diagnose
+                                      :type :diagnose
+                                      :reason :light-update-hash-mismatch
+                                      :expected-cid exp-final
+                                      :actual-cid final-cid
+                                      :expected-bytes total-bytes
+                                      :actual-bytes next-bytes
+                                      :generation cur-gen}
+                                st1 (-> state
+                                        (assoc :phase :watching
+                                               :pending-update nil
+                                               :manifest-assembly nil
+                                               :http-fallback (reset-http-fallback state [])
+                                               :last-error :light-update-hash-mismatch)
+                                        (update :generation inc)
+                                        (record-light-diag :light-update-hash-mismatch))
+                                [st2 obs-eff] (light-update-obs-record st1 ep :refused {:reason :light-update-hash-mismatch
+                                                                                        :expected-cid exp-final
+                                                                                        :actual-cid final-cid})]
+                            [st2 [diag obs-eff]])))))
+                  (let [diag {:effect :diagnose
+                              :type :diagnose
+                              :reason :light-update-manifest-chunk-mismatch
+                              :chunk-index idx
+                              :expected-cid exp-chunk-cid
+                              :actual-cid actual-cid
+                              :expected-size exp-chunk-size
+                              :actual-size actual-size
+                              :generation cur-gen}
+                        st1 (-> state
+                                (assoc :last-error :light-update-manifest-chunk-mismatch)
+                                (record-light-diag :light-update-manifest-chunk-mismatch))]
+                    (failover-or-exhaust-http st1 ep cur-gen :manifest-chunk-mismatch [diag] {:reset-range? false}))))
+
+              ;; Phase 2: Explicitly fetched manifest blob via :manifest-cid 404 fallback
+              (true? (:fetching-manifest-blob? pending))
+              (let [exp-man-cid (:manifest-cid pending)
+                    man-res (when (and actual-cid (= actual-cid exp-man-cid))
+                              (parse-and-validate-update-chunk-manifest bs expected-cid))]
+                (if (and (:manifest? man-res) (:ok? man-res))
+                  (begin-manifest-chunk-fetch state cur-gen pending man-res)
+                  (reject-invalid-update-manifest
+                   state ep cur-gen
+                   {:cause (cond
+                             (not= actual-cid exp-man-cid) :manifest-cid-mismatch
+                             (nil? man-res) :not-a-chunk-manifest
+                             :else (:error man-res))
+                    :expected-manifest-cid exp-man-cid
+                    :actual-cid actual-cid
+                    :expected-target-cid expected-cid})))
+
+              ;; Phase 3: Normal direct bundle match (fast path)
+              (and expected-cid actual-cid (= expected-cid actual-cid))
               (stage-verified-blob state ep cur-gen pending actual-cid bs)
-              (let [diag {:effect :diagnose
-                          :type :diagnose
-                          :reason :light-update-hash-mismatch
-                          :expected-cid expected-cid
-                          :actual-cid actual-cid}
-                    st1 (-> state
-                            (assoc :phase :watching
-                                   :pending-update nil
-                                   :http-fallback (reset-http-fallback state [])
-                                   :last-error :light-update-hash-mismatch)
-                            (update :generation inc)
-                            (record-light-diag :light-update-hash-mismatch))
-                    [st2 obs-eff] (light-update-obs-record st1 ep :refused {:reason :light-update-hash-mismatch
-                                                                            :expected-cid expected-cid
-                                                                            :actual-cid actual-cid})]
-                [st2 [diag obs-eff]]))))
+
+              ;; Phase 4: Direct response is a BIP-017a chunk manifest JSON blob
+              :else
+              (if-let [man-res (parse-and-validate-update-chunk-manifest bs expected-cid)]
+                (if (:ok? man-res)
+                  (begin-manifest-chunk-fetch state cur-gen pending man-res)
+                  (reject-invalid-update-manifest state ep cur-gen (dissoc man-res :manifest? :ok?)))
+                (let [diag {:effect :diagnose
+                            :type :diagnose
+                            :reason :light-update-hash-mismatch
+                            :expected-cid expected-cid
+                            :actual-cid actual-cid}
+                      st1 (-> state
+                              (assoc :phase :watching
+                                     :pending-update nil
+                                     :manifest-assembly nil
+                                     :http-fallback (reset-http-fallback state [])
+                                     :last-error :light-update-hash-mismatch)
+                              (update :generation inc)
+                              (record-light-diag :light-update-hash-mismatch))
+                      [st2 obs-eff] (light-update-obs-record st1 ep :refused {:reason :light-update-hash-mismatch
+                                                                              :expected-cid expected-cid
+                                                                              :actual-cid actual-cid})]
+                  [st2 [diag obs-eff]])))))
 
         :health-check-result
         (if (not= :health-checking (:phase state))
