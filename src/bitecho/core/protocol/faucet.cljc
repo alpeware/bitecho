@@ -579,20 +579,145 @@
    WebAuthn challenges before oldest-expiring deterministic eviction."
   4096)
 
+(def bip058-faucet-min-claim-ech
+  "BIP-058 §5: Minimum resized Bootstrap faucet claim amount (10,000 ECH)."
+  10000)
+
+(def bip058-faucet-default-claim-ech
+  "BIP-058 §5 / §8: Default resized Bootstrap faucet claim amount (25,000 ECH)."
+  25000)
+
+(def bip058-faucet-max-claim-ech
+  "BIP-058 §5: Maximum resized Bootstrap faucet claim amount (50,000 ECH)."
+  50000)
+
+(def bip058-faucet-default-daily-cap-ech
+  "BIP-058 §5 / §8: Default daily Bootstrap faucet issuance cap (2,500,000 ECH/day = 100 claims/day @ 25k -> 4.6y runway on 4.2B custody)."
+  2500000)
+
+(def bip058-faucet-default-epochs-per-day
+  "BIP-058 §5 / §8: Default 1-hour epochs per day for deterministic daily issuance bucket rollover (24 epochs/day)."
+  24)
+
+(def bip058-faucet-daily-window-ms
+  "Canonical 24-hour window in milliseconds (86,400,000 ms) used when `:epoch` is absent."
+  86400000)
+
+(def bip058-faucet-bootstrap-custody-ech
+  "BIP-058 §1 / §5: Total Bootstrap custody allocation (10% of 42B = 4,200,000,000 ECH)."
+  4200000000)
+
+(def default-max-daily-bucket-history
+  "Maximum retained daily issuance buckets in faucet state so bucket history maps never grow unbounded."
+  32)
+
+(defn compute-faucet-day-bucket
+  "Pure Sans-IO deterministic daily issuance bucket index (BIP-058 §5).
+   Uses `(quot (long eff-epoch) epochs-per-day)` when `eff-epoch` is an integer,
+   or `(quot (long now-ms) 86400000)` when `eff-epoch` is absent (`nil`).
+   ZERO wall-clock calls inside pure core."
+  [eff-epoch now-ms epochs-per-day]
+  (let [epd (max 1 (long (or epochs-per-day bip058-faucet-default-epochs-per-day)))]
+    (if (integer? eff-epoch)
+      (quot (max 0 (long eff-epoch)) epd)
+      (quot (max 0 (long (or now-ms 0))) bip058-faucet-daily-window-ms))))
+
+(defn- record-bounded-bucket
+  "Increments `bucket-key` by `amount` in `bucket-map` and deterministically prunes
+   the oldest bucket keys whenever `(count updated) > max-buckets`."
+  [bucket-map bucket-key amount max-buckets]
+  (let [limit (max 1 (long (or max-buckets default-max-daily-bucket-history)))
+        updated (update (or bucket-map {}) bucket-key (fnil + 0) (long amount))]
+    (if (<= (count updated) limit)
+      updated
+      (let [keep-keys (set (take-last limit (sort (keys updated))))]
+        (into {} (filter (fn [[k _]] (contains? keep-keys k))) updated)))))
+
+(defn validate-bip058-faucet-policy
+  "Pure Sans-IO fail-closed validator for BIP-058 §5 resized Bootstrap faucet policy bounds:
+   - Claim size (`:drip-amount-ech`, and optional `:spend-dac-max-cap-ech`) in `[10000..50000]` ECH.
+   - Daily issuance cap (`:daily-drip-cap-ech`, and optional `:daily-spend-dac-cap-ech`)
+     in `[claim-size..4200000000]` ECH.
+   - `:epochs-per-day` strictly positive integer.
+   Emits a `:diagnose` effect on any out-of-bounds policy."
+  [policy]
+  (let [fail! (fn [detail]
+                {:ok? false
+                 :error :faucet-bip058-policy-out-of-bounds
+                 :reason detail
+                 :effects [{:effect :diagnose
+                            :type :diagnose
+                            :reason :faucet-bip058-policy-out-of-bounds
+                            :detail detail}]})]
+    (if-not (map? policy)
+      (fail! "policy-must-be-map")
+      (let [drip (if (contains? policy :drip-amount-ech)
+                   (:drip-amount-ech policy)
+                   bip058-faucet-default-claim-ech)
+            sd-cap (if (contains? policy :spend-dac-max-cap-ech)
+                     (:spend-dac-max-cap-ech policy)
+                     drip)
+            daily-drip (if (contains? policy :daily-drip-cap-ech)
+                         (:daily-drip-cap-ech policy)
+                         bip058-faucet-default-daily-cap-ech)
+            daily-sd (if (contains? policy :daily-spend-dac-cap-ech)
+                       (:daily-spend-dac-cap-ech policy)
+                       daily-drip)
+            epd (if (contains? policy :epochs-per-day)
+                  (:epochs-per-day policy)
+                  bip058-faucet-default-epochs-per-day)]
+        (cond
+          (not (and (integer? drip)
+                    (<= bip058-faucet-min-claim-ech (long drip) bip058-faucet-max-claim-ech)))
+          (fail! "drip-amount-out-of-bip058-bounds")
+
+          (not (and (integer? sd-cap)
+                    (<= bip058-faucet-min-claim-ech (long sd-cap) bip058-faucet-max-claim-ech)))
+          (fail! "spend-dac-max-cap-out-of-bip058-bounds")
+
+          (not (and (integer? daily-drip)
+                    (>= (long daily-drip) (long drip))
+                    (<= (long daily-drip) bip058-faucet-bootstrap-custody-ech)))
+          (fail! "daily-drip-cap-out-of-bip058-bounds")
+
+          (not (and (integer? daily-sd)
+                    (>= (long daily-sd) (long sd-cap))
+                    (<= (long daily-sd) bip058-faucet-bootstrap-custody-ech)))
+          (fail! "daily-spend-dac-cap-out-of-bip058-bounds")
+
+          (not (and (integer? epd) (pos? (long epd))))
+          (fail! "epochs-per-day-must-be-positive-integer")
+
+          :else
+          {:ok? true
+           :policy {:drip-amount-ech (long drip)
+                    :spend-dac-max-cap-ech (long sd-cap)
+                    :daily-drip-cap-ech (long daily-drip)
+                    :daily-spend-dac-cap-ech (long daily-sd)
+                    :epochs-per-day (long epd)}
+           :effects []})))))
+
 (defn init-faucet-state
-  "Initializes pure Sans-IO Faucet protocol state (including earmarked blinded-voucher balance, F10)."
+  "Initializes pure Sans-IO Faucet protocol state (including earmarked blinded-voucher balance, F10,
+   and BIP-058 §5 resized Bootstrap defaults + deterministic daily issuance cap accounting)."
   ([] (init-faucet-state {}))
   ([opts]
    {:network-uri               (or (:network-uri opts) "devnet.bitecho.org")
     :network-genesis-cid       (or (:network-genesis-cid opts) "")
     :treasury-privkey          (:treasury-privkey opts)
     :treasury-pubkey           (:treasury-pubkey opts)
-    :drip-amount-ech           (long (or (:drip-amount-ech opts) 1000000))
+    :drip-amount-ech           (long (or (:drip-amount-ech opts) bip058-faucet-default-claim-ech))
     :faucet-balance            (long (or (:faucet-balance opts) 100000000))
     :earmarked-voucher-balance (long (or (:earmarked-voucher-balance opts) 0))
     :ledger                    (or (:ledger opts) {})
     :epoch-drip-cap-ech        (long (or (:epoch-drip-cap-ech opts) 100000000))
     :epoch-dripped             (or (:epoch-dripped opts) {})
+    :daily-drip-cap-ech        (long (or (:daily-drip-cap-ech opts) bip058-faucet-default-daily-cap-ech))
+    :daily-dripped             (or (:daily-dripped opts) {})
+    :epochs-per-day            (max 1 (long (or (:epochs-per-day opts) bip058-faucet-default-epochs-per-day)))
+    :max-daily-bucket-history  (max 1 (long (or (:max-daily-bucket-history opts) default-max-daily-bucket-history)))
+    :total-issued-ech          (long (or (:total-issued-ech opts) 0))
+    :enforce-bip058-bounds?    (boolean (:enforce-bip058-bounds? opts))
     :challenge-ttl-ms          (min default-max-challenge-ttl-ms (long (or (:challenge-ttl-ms opts) 60000)))
     :max-pending-challenges    (max 1 (long (or (:max-pending-challenges opts) default-max-pending-challenges)))
     :allowed-ops               (if (contains? opts :allowed-ops)
@@ -614,11 +739,13 @@
     ;; BIP-038 §3.5 (Lock 3): Holder-bound Spend-DAC HTTP faucet endpoint (DISABLED by default)
     :spend-dac-endpoint-enabled? (boolean (:spend-dac-endpoint-enabled? opts))
     :faucet-vault-id             (:faucet-vault-id opts)
-    :spend-dac-max-cap-ech       (long (or (:spend-dac-max-cap-ech opts) 1000000))
+    :spend-dac-max-cap-ech       (long (or (:spend-dac-max-cap-ech opts) bip058-faucet-default-claim-ech))
     :spend-dac-max-per-epoch-bps (long (or (:spend-dac-max-per-epoch-bps opts) 500))
     :spend-dac-max-ttl-epochs    (long (or (:spend-dac-max-ttl-epochs opts) 720))
     :epoch-spend-dac-cap-ech     (long (or (:epoch-spend-dac-cap-ech opts) 100000000))
     :epoch-spend-dac-issued      (or (:epoch-spend-dac-issued opts) {})
+    :daily-spend-dac-cap-ech     (long (or (:daily-spend-dac-cap-ech opts) bip058-faucet-default-daily-cap-ech))
+    :daily-spend-dac-issued      (or (:daily-spend-dac-issued opts) {})
     :invites                     (or (:invites opts) {})
     :issued-spend-dacs           (or (:issued-spend-dacs opts) {})
     :spend-dac-seq               (long (or (:spend-dac-seq opts) 0))}))
@@ -684,6 +811,24 @@
 
       (and (number? (:epoch-drip-cap-ech pointer-cfg)) (pos? (:epoch-drip-cap-ech pointer-cfg)))
       (assoc :epoch-drip-cap-ech (long (:epoch-drip-cap-ech pointer-cfg)))
+
+      (and (number? (:daily-drip-cap-ech pointer-cfg)) (pos? (:daily-drip-cap-ech pointer-cfg)))
+      (assoc :daily-drip-cap-ech (long (:daily-drip-cap-ech pointer-cfg)))
+
+      (and (number? (:spend-dac-max-cap-ech pointer-cfg)) (pos? (:spend-dac-max-cap-ech pointer-cfg)))
+      (assoc :spend-dac-max-cap-ech (long (:spend-dac-max-cap-ech pointer-cfg)))
+
+      (and (number? (:daily-spend-dac-cap-ech pointer-cfg)) (pos? (:daily-spend-dac-cap-ech pointer-cfg)))
+      (assoc :daily-spend-dac-cap-ech (long (:daily-spend-dac-cap-ech pointer-cfg)))
+
+      (and (integer? (:epochs-per-day pointer-cfg)) (pos? (:epochs-per-day pointer-cfg)))
+      (assoc :epochs-per-day (long (:epochs-per-day pointer-cfg)))
+
+      (and (integer? (:max-daily-bucket-history pointer-cfg)) (pos? (:max-daily-bucket-history pointer-cfg)))
+      (assoc :max-daily-bucket-history (long (:max-daily-bucket-history pointer-cfg)))
+
+      (contains? pointer-cfg :enforce-bip058-bounds?)
+      (assoc :enforce-bip058-bounds? (boolean (:enforce-bip058-bounds? pointer-cfg)))
 
       (and (number? (:challenge-ttl-ms pointer-cfg)) (pos? (:challenge-ttl-ms pointer-cfg)))
       (assoc :challenge-ttl-ms (min default-max-challenge-ttl-ms (long (:challenge-ttl-ms pointer-cfg))))
@@ -973,16 +1118,21 @@
          blinded? (some? voucher-comm)
          claimant-pk (when-not blinded?
                        (circle/normalize-spki-pubkey (:claimant-pubkey claim-req)))
-         epoch (long (or (:epoch claim-req) 0))
-         drip-amount (long (or (:drip-amount-ech state) 1000000))
+         raw-epoch (:epoch claim-req)
+         epoch (long (or raw-epoch 0))
+         drip-amount (long (or (:drip-amount-ech state) bip058-faucet-default-claim-ech))
          epoch-cap (long (or (:epoch-drip-cap-ech state) 100000000))
          epoch-used (long (get-in state [:epoch-dripped epoch] 0))
+         day-bucket (compute-faucet-day-bucket raw-epoch now-ms (:epochs-per-day state))
+         daily-cap (long (or (:daily-drip-cap-ech state) bip058-faucet-default-daily-cap-ech))
+         daily-used (long (get-in state [:daily-dripped day-bucket] 0))
+         max-hist (max 1 (long (or (:max-daily-bucket-history state) default-max-daily-bucket-history)))
          fail! (fn [st err reason]
                  {:ok? false
                   :error err
                   :reason reason
                   :state (update-in st [:diagnostics err] (fnil inc 0))
-                  :effects [{:effect :diagnose :reason err :detail reason}]})]
+                  :effects [{:effect :diagnose :type :diagnose :reason err :detail reason}]})]
      (cond
        (or (nil? challenge)
            (and claim-net-uri
@@ -996,6 +1146,11 @@
        (and (not blinded?) (not (valid-claimant-pubkey? claimant-pk)))
        (fail! (update state :challenges dissoc nonce) :faucet-claim-rejected "invalid-claim-parameters")
 
+       (and (:enforce-bip058-bounds? state)
+            (or (< drip-amount bip058-faucet-min-claim-ech)
+                (> drip-amount bip058-faucet-max-claim-ech)))
+       (fail! (update state :challenges dissoc nonce) :faucet-bip058-claim-out-of-bounds "drip-amount-out-of-bip058-bounds")
+
        (and supplied-cred-hash
             (or (contains? (:claimed-credentials state) supplied-cred-hash)
                 (contains? (:receipts state) supplied-cred-hash)))
@@ -1003,6 +1158,9 @@
 
        (> (+ epoch-used drip-amount) epoch-cap)
        (fail! (update state :challenges dissoc nonce) :faucet-epoch-cap-exceeded "epoch-drip-cap-exceeded")
+
+       (> (+ daily-used drip-amount) daily-cap)
+       (fail! (update state :challenges dissoc nonce) :faucet-daily-cap-exceeded "daily-drip-cap-exceeded")
 
        :else
        (let [net-uri (or claim-net-uri (:network-uri challenge) (:network-uri state) "devnet.bitecho.org")
@@ -1067,6 +1225,8 @@
                                  (update :claimed-credentials (fnil conj #{}) cred-hash)
                                  (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
                                  (update-in [:epoch-dripped epoch] (fnil + 0) drip-amount)
+                                 (update :daily-dripped record-bounded-bucket day-bucket drip-amount max-hist)
+                                 (update :total-issued-ech (fnil + 0) drip-amount)
                                  (assoc-in [:blobs nullifier-cid] nullifier-blob)
                                  (cond-> nullifier-ptr
                                    (assoc-in [:pointers [net-uri nullifier-path]] nullifier-ptr)))]
@@ -1137,6 +1297,8 @@
                                                   (update :claimed-credentials (fnil conj #{}) cred-hash)
                                                   (update :claimed-hw-nullifiers (fnil conj #{}) hw-nullifier)
                                                   (update-in [:epoch-dripped epoch] (fnil + 0) drip-amount)
+                                                  (update :daily-dripped record-bounded-bucket day-bucket drip-amount max-hist)
+                                                  (update :total-issued-ech (fnil + 0) drip-amount)
                                                   (assoc-in [:receipts cred-hash] receipt)
                                                   (assoc-in [:blobs receipt-cid] receipt-blob)
                                                   (assoc-in [:blobs nullifier-cid] nullifier-blob)
@@ -1501,7 +1663,7 @@
                   :error err
                   :reason reason
                   :state (update-in st [:diagnostics err] (fnil inc 0))
-                  :effects [{:effect :diagnose :reason err :detail reason}]})
+                  :effects [{:effect :diagnose :type :diagnose :reason err :detail reason}]})
          nonce (:nonce req)
          challenge (get-in state [:challenges nonce])
          net-uri (or (:network-uri req) (:network-uri state) "devnet.bitecho.org")
@@ -1511,7 +1673,8 @@
          treasury-sk (:treasury-privkey state)
          holder-pk (circle/normalize-spki-pubkey (:holder-pubkey req))
          pop-sig (:holder-pop-sig req)
-         cur-ep (long (or (:epoch req) 0))
+         raw-ep (:epoch req)
+         cur-ep (long (or raw-ep 0))
          invite-code (:invite-code req)
          attestation (:attestation req)
          supplied-cred-hash (when (and (string? (:credential-id-hash req))
@@ -1599,7 +1762,7 @@
                {:ok? false :error :missing-faucet-authorization :reason "invite-or-hardware-attestation-required"})]
          (if-not (:ok? auth-res)
            (fail! st-consumed (:error auth-res) (:reason auth-res))
-           (let [policy-max-cap (long (or (:spend-dac-max-cap-ech st-consumed) 1000000))
+           (let [policy-max-cap (long (or (:spend-dac-max-cap-ech st-consumed) bip058-faucet-default-claim-ech))
                  eff-max-cap (if-let [ic (get-in auth-res [:invite :max-cap-ech])]
                                (min policy-max-cap (long ic))
                                policy-max-cap)
@@ -1618,9 +1781,21 @@
                  bps (when bps-valid-type? (if (some? req-bps) (long req-bps) eff-max-bps))
                  ttl (when ttl-valid-type? (if (some? req-ttl) (long req-ttl) max-ttl))
                  epoch-cap (long (or (:epoch-spend-dac-cap-ech st-consumed) 100000000))
-                 epoch-used (long (get-in st-consumed [:epoch-spend-dac-issued cur-ep] 0))]
+                 epoch-used (long (get-in st-consumed [:epoch-spend-dac-issued cur-ep] 0))
+                 day-bucket (compute-faucet-day-bucket raw-ep now-ms (:epochs-per-day st-consumed))
+                 daily-cap (long (or (:daily-spend-dac-cap-ech st-consumed) bip058-faucet-default-daily-cap-ech))
+                 daily-used (long (get-in st-consumed [:daily-spend-dac-issued day-bucket] 0))
+                 max-hist (max 1 (long (or (:max-daily-bucket-history st-consumed) default-max-daily-bucket-history)))]
              (cond
-               (or (not cap-valid-type?) (<= cap 0) (> cap eff-max-cap))
+               (or (not cap-valid-type?) (<= cap 0))
+               (fail! st-consumed :invalid-spend-dac-cap "cap-out-of-policy-bounds")
+
+               (and (:enforce-bip058-bounds? st-consumed)
+                    (or (< cap bip058-faucet-min-claim-ech)
+                        (> cap bip058-faucet-max-claim-ech)))
+               (fail! st-consumed :faucet-bip058-claim-out-of-bounds "spend-dac-cap-out-of-bip058-bounds")
+
+               (> cap eff-max-cap)
                (fail! st-consumed :invalid-spend-dac-cap "cap-out-of-policy-bounds")
 
                (or (not bps-valid-type?) (<= bps 0) (> bps eff-max-bps) (> bps 10000))
@@ -1631,6 +1806,9 @@
 
                (> (+ epoch-used cap) epoch-cap)
                (fail! st-consumed :faucet-epoch-cap-exceeded "epoch-spend-dac-cap-exceeded")
+
+               (> (+ daily-used cap) daily-cap)
+               (fail! st-consumed :faucet-daily-cap-exceeded "daily-spend-dac-cap-exceeded")
 
                :else
                (let [next-seq (inc (long (or (:spend-dac-seq st-consumed) 0)))
@@ -1708,6 +1886,8 @@
                      st' (cond-> (-> st-consumed
                                      (assoc :spend-dac-seq next-seq)
                                      (update-in [:epoch-spend-dac-issued cur-ep] (fnil + 0) cap)
+                                     (update :daily-spend-dac-issued record-bounded-bucket day-bucket cap max-hist)
+                                     (update :total-issued-ech (fnil + 0) cap)
                                      (assoc-in [:issued-spend-dacs dac-id] issued-meta))
                            (= :invite (:auth-mode auth-res))
                            (assoc-in [:invites (:invite-hash auth-res) :claimed?] true)

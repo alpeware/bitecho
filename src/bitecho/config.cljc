@@ -364,6 +364,63 @@
           :burn-floor               50}))
 
 ;; ---------------------------------------------------------------------------
+;; BIP-058 Tokenomics v3 — Ratified Testnet Genesis Defaults (Strictly Additive)
+;; ---------------------------------------------------------------------------
+
+(def bip058-testnet-genesis-defaults
+  "Normative ratified BIP-058 (Tokenomics v3 — Burn-and-Recycle Equilibrium) §2–§8
+   testnet genesis defaults (strictly additive/opt-in; existing devnet presets unchanged).
+   - §2 Cap & divisibility: 42B ECH @ 10^5 sub-units = 4.2e15 atomic (2 * 4.2e15 < 2^53 - 1).
+   - §3 Emission ramp: k(S_circ) integer-bps ramp 5000..9900 across 6B -> 3B ECH safety floor,
+     168-epoch trailing burn window, Association custody + locked escrow excluded from S_circ.
+   - §3 EIP-1559 fee controller: 500 bps/yr target, +/-1250 bps max step, +/-1000 bps deadband.
+   - §4 Active-duty only: pure integer `isqrt` anti-concentration, `s_max = 3300 bps`,
+     Paid-RPC `25/0` split (`2500 bps` burn / `0 bps` validator / `<=7500 bps` operator).
+   - §5 Resized Bootstrap faucet: 25,000 ECH/claim (`[10000..50000]`), 2,500,000 ECH/day cap
+     (24 epochs/day, 4.6y runway on 4.2B Bootstrap custody)."
+  {:bip                              "BIP-058"
+   :tokenomics-version               :v3
+   :network                          :testnet
+   :network-uri                      "testnet.bitecho.org"
+   ;; §1–§2 Cap, divisibility & genesis custody
+   :hard-cap-ech                     42000000000
+   :sub-units-per-ech                100000
+   :hard-cap-atomic                  4200000000000000
+   :max-safe-integer                 9007199254740991
+   :genesis-custody-ech              18900000000
+   :genesis-bootstrap-ech            4200000000
+   :genesis-team-ech                 6300000000
+   :genesis-partners-ech             4200000000
+   :genesis-ecosystem-ech            4200000000
+   :conditional-reserve-genesis-ech  23100000000
+   ;; §3 & §8 Burn-and-recycle ramp & trailing burn window
+   :k-base-bps                       5000
+   :k-max-bps                        9900
+   :supply-floor-ech                 3000000000
+   :supply-ramp-upper-ech            6000000000
+   :treasury-trailing-epochs         168
+   :exclude-custody-from-s-circ?     true
+   ;; §3 & §8 EIP-1559 fee scale controller
+   :fee-controller-target-annual-bps 500
+   :fee-controller-max-step-bps      1250
+   :fee-controller-deadband-bps      1000
+   ;; §4 & §8 Active-duty minting & Paid-RPC 25/0 split
+   :active-duty-only?                true
+   :active-duty-weight-fn            :isqrt
+   :validator-stake-saturation-bps   3300
+   :paid-rpc-split                   {:burn-bps 2500
+                                      :validator-bps 0
+                                      :operator-bps 7500
+                                      :subnet-bps 0}
+   ;; §5 & §8 Resized Bootstrap faucet
+   :faucet-custody-ech               4200000000
+   :faucet-min-claim-ech             10000
+   :faucet-default-claim-ech         25000
+   :faucet-max-claim-ech             50000
+   :faucet-daily-cap-ech             2500000
+   :faucet-epochs-per-day            24})
+
+;; ---------------------------------------------------------------------------
 ;; Constructor
 ;; ---------------------------------------------------------------------------
 

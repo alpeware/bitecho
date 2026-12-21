@@ -458,6 +458,10 @@
         (and (pos? (long price)) (= :escrow mode) (nil? (rpc/canonical-principal-str (:recipient-principal svc))))
         (fail-ev state :rpc-missing-recipient-principal {:service-id sid})
 
+        (= :paid-rpc-validator-diversion-forbidden (:error sp-res))
+        (fail-ev state :paid-rpc-validator-diversion-forbidden
+                 {:service-id sid :validator-bps (:validator-bps sp)})
+
         (not (:ok? sp-res))
         (fail-ev state :rpc-invalid-split-policy {:service-id sid :detail (:error sp-res)})
 
