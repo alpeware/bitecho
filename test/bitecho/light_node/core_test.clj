@@ -119,21 +119,21 @@
                        msg1-delivered?
                        msg2-delivered?))))
 
-(defspec ^{:doc "Property: 15-epoch skew tolerance and replay-protection enforcement in wire payload processing for non-open sessions"}
-  prop-epoch-skew-and-replay-protection 25
-  (prop/for-all [skew (gen/choose -25 25)
+(defspec ^{:doc "Property: 120-epoch DM offer skew tolerance (BUG-DM-EPOCH-SKEW) and replay-protection enforcement in wire payload processing for non-open sessions"}
+  prop-epoch-skew-and-replay-protection 40
+  (prop/for-all [skew (gen/choose -180 180)
                  duplicate? gen/boolean]
                 (let [alice (test-identity)
                       bob (test-identity)
                       callee (:pubkey-hex bob)
                       cmd {"cmd" "offer" "callee" callee "price" 10 "burn" 500}
-                      msg-epoch (+ 50 skew)
+                      msg-epoch (+ 200 skew)
                       st-alice (light-core/init-light-state (:identity alice) {:epoch msg-epoch})
                       res-offer (light-core/handle-command st-alice cmd (:privkey-bytes alice))
                       offer-env (first (filter gossip-env? (:net-envelopes res-offer)))
-                      st-bob (light-core/init-light-state (:identity bob) {:epoch 50})
+                      st-bob (light-core/init-light-state (:identity bob) {:epoch 200})
                       res-bob (light-core/handle-wire-payload st-bob offer-env (:privkey-bytes bob))
-                      within-tolerance? (<= (Math/abs skew) 15)]
+                      within-tolerance? (<= (Math/abs (long skew)) light-core/default-max-offer-epoch-skew)]
                   (if within-tolerance?
                     (let [accepted? (= 1 (count (:pending-offers (:state res-bob))))
                           res-replay (light-core/handle-wire-payload (:state res-bob) offer-env (:privkey-bytes bob))
@@ -192,7 +192,7 @@
                       raw-msg (try (light-core/thaw-payload (get-in offer-env [:event :message :payload])) (catch Exception _ nil))
                       tampered-msg (case tamper-field
                                      :price (assoc raw-msg :price (inc price))
-                                     :epoch (assoc raw-msg :epoch (+ epoch 20))
+                                     :epoch (assoc raw-msg :epoch (+ epoch 150))
                                      :session-id (assoc raw-msg :session-id "sess-forged")
                                      :offer-hash (assoc raw-msg :offer-hash "hash-forged")
                                      :none raw-msg)
@@ -232,7 +232,7 @@
                        (= (get-in steps [:state :last-transfer-hash]) (get (last txs) "transfer_hash"))))))
 
 (deftest test-non-vacuous-epoch-skew-and-adoption
-  (testing "Light node adopts first epoch when uninitialized and rejects skew > 15 on non-open session even from epoch 0"
+  (testing "Light node adopts first epoch when uninitialized and rejects DM offer skew > 120 on non-open session even from epoch 0"
     (let [alice (test-identity)
           bob (test-identity)
           callee (:pubkey-hex bob)
@@ -244,10 +244,10 @@
           ;; 1. First offer arrives with epoch 0 -> node adopts epoch 0
           res1 (light-core/handle-wire-payload st0 (make-offer 0) (:privkey-bytes bob))
           st1 (:state res1)
-          ;; 2. Offer arrives with epoch 16 (> 15 skew from 0) -> dropped!
-          res2 (light-core/handle-wire-payload st1 (make-offer 16) (:privkey-bytes bob))
-          ;; 3. Offer arrives with epoch 15 (<= 15 skew from 0) -> accepted!
-          res3 (light-core/handle-wire-payload st1 (make-offer 15) (:privkey-bytes bob))]
+          ;; 2. Offer arrives with epoch 121 (> 120 skew from 0) -> dropped!
+          res2 (light-core/handle-wire-payload st1 (make-offer 121) (:privkey-bytes bob))
+          ;; 3. Offer arrives with epoch 120 (<= 120 skew from 0) -> accepted!
+          res3 (light-core/handle-wire-payload st1 (make-offer 120) (:privkey-bytes bob))]
       (is (false? (:epoch-initialized? st0)))
       (is (= 0 (:epoch st1)))
       (is (true? (:epoch-initialized? st1)))
@@ -3169,22 +3169,30 @@
       (is (true? (:epoch-initialized? st1))))))
 
 (deftest test-epoch-skew-diagnostic-event-f-bb-8
-  (testing "Incoming offer with epoch skew > 15 emits diagnostic event and counts in diagnostics"
+  (testing "Incoming offer with epoch skew > default-max-offer-epoch-skew (120) emits diagnostic event and counts in diagnostics; skew 50 is accepted (BUG-DM-EPOCH-SKEW)"
     (let [alice (test-identity)
           bob (test-identity)
-          st-bob (light-core/init-light-state (:identity bob) {:epoch 100})
-          ;; Alice creates offer at epoch 50 (|50 - 100| = 50 > 15)
+          st-bob (light-core/init-light-state (:identity bob) {:epoch 200})
+          ;; Alice creates offer at epoch 150 (|150 - 200| = 50 <= 120 -> accepted!)
+          ok-offer-res (light-core/handle-command (light-core/init-light-state (:identity alice) {:epoch 150})
+                                                  {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10 "burn" 500}
+                                                  (:privkey-bytes alice))
+          ok-recv (light-core/handle-wire-payload st-bob (first (filter gossip-env? (:net-envelopes ok-offer-res))) (:privkey-bytes bob))
+          ;; Alice creates stale offer at epoch 50 (|50 - 200| = 150 > 120 -> dropped!)
           offer-res (light-core/handle-command (light-core/init-light-state (:identity alice) {:epoch 50})
                                                {"cmd" "offer" "callee" (:pubkey-hex bob) "price" 10 "burn" 500}
                                                (:privkey-bytes alice))
-          offer-env (first (:net-envelopes offer-res))
+          offer-env (first (filter gossip-env? (:net-envelopes offer-res)))
           bob-recv (light-core/handle-wire-payload st-bob offer-env (:privkey-bytes bob))]
+      (is (= 1 (count (:pending-offers (:state ok-recv))))
+          "BUG-DM-EPOCH-SKEW: 50-epoch skew DM offer must be accepted into :pending-offers")
+      (is (zero? (get-in (:state ok-recv) [:diagnostics :epoch-skew-dropped] 0)))
       (is (= 1 (get-in (:state bob-recv) [:diagnostics :epoch-skew-dropped])))
       (let [diag (first (filter #(= "diagnostic" (get % "event")) (:stdout-events bob-recv)))]
         (is (some? diag))
         (is (= "epoch-skew-dropped" (get diag "reason")))
         (is (= 50 (get diag "offer_epoch")))
-        (is (= 100 (get diag "local_epoch")))
+        (is (= 200 (get diag "local_epoch")))
         (is (= (:pubkey-hex alice) (get diag "from")))))))
 
 (deftest test-multi-session-resolution-and-export-send

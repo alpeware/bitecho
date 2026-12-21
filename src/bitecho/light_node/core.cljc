@@ -740,6 +740,29 @@
   "Default set of subscribed subnets for light node instances (F-D25-8, F-D29-21)."
   #{})
 
+(def default-max-offer-epoch-skew
+  "Default epoch-skew tolerance for inbound DM offers and early session messages
+   (BUG-DM-EPOCH-SKEW). Wide enough (~2-4 min) to absorb browser tab sleep,
+   YubiKey unlock, and 15s auto-sync lag while still rejecting stale replays.
+   Validator quorum sync retains tight `:max-epoch-skew` (default 15)."
+  120)
+
+(defn effective-wire-epoch-skew-limit
+  "Pure epoch-skew window selector for `handle-wire-payload`.
+   - Closed sessions retain tight `:max-epoch-skew` (default 15).
+   - Inbound DM offers (`:channel-offer`, `:rendezvous-offer-header`, `:p2p-offer`)
+     and early non-closed `:sealed-message` use `:max-offer-epoch-skew` (default 120).
+   - All other non-exempt wire types use `:max-epoch-skew` (default 15)."
+  [state msg-type target-sid]
+  (let [base-skew (max 1 (long (or (:max-epoch-skew state) 15)))
+        closed-sess? (and (some? target-sid)
+                          (= "closed" (get-in state [:sessions target-sid :state])))]
+    (if (and (not closed-sess?)
+             (contains? #{:channel-offer :rendezvous-offer-header :p2p-offer :sealed-message} msg-type))
+      (max 1 (long (or (:max-offer-epoch-skew state)
+                       (max default-max-offer-epoch-skew base-skew))))
+      base-skew)))
+
 (defn init-light-state
   "Initializes a pure light node state map from an identity public map and options.
    Private keys are never stored in the returned state map."
@@ -16698,7 +16721,7 @@
                                            (and (integer? (:epoch state)) (pos? (long (:epoch state)))))
                                      (:epoch state)
                                      (or sess-epoch msg-epoch))
-                         max-skew (max 1 (long (or (:max-epoch-skew state) 15)))
+                         max-skew (effective-wire-epoch-skew-limit state msg-type target-sid)
                          skew-exceeded? (and (not open-session?)
                                              (not pending-offer-reply?)
                                              (not (contains? #{:chain-state-snapshot
