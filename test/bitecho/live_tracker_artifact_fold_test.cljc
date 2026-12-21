@@ -382,3 +382,123 @@
          (is (true? (:ok? v-ptr)) (pr-str v-ptr))
          (is (true? (:ok? v-blob)) (pr-str v-blob))
          (is (nil? (build-hdrs nil "bitecho.org/dev" ptr-url now-ms)))))))
+
+#?(:clj
+   (deftest tracker-fold-storage-rpc-fetch-path-and-fail-closed-test
+     (let [sha256-hex (fn [^bytes bs]
+                        (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+                          (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md bs)))))
+           log-edn {:schema "bitecho/tracker-actor-log-v1"
+                    :actor :axiom
+                    :seq 42
+                    :events []}
+           log-bytes (.getBytes (pr-str log-edn) "UTF-8")
+           log-cid (sha256-hex log-bytes)
+           snap-edn {:actor-log-cids {:axiom log-cid}}
+           snap-bytes (.getBytes (pr-str snap-edn) "UTF-8")
+           snap-cid (sha256-hex snap-bytes)
+           extract-flag (fn [args flag]
+                          (let [idx (.indexOf ^java.util.List (vec args) flag)]
+                            (when (and (>= idx 0) (< (inc idx) (count args)))
+                              (nth args (inc idx)))))]
+       (testing "FIX-TRACKER-FOLD-STORAGE-RPC: routes pointer+blob fetch through signed ctl artifact-get --out, verifies SHA-256 == CID"
+         (let [invoked-cmds (atom [])
+               mock-sh (fn [& cmd]
+                         (swap! invoked-cmds conj (vec cmd))
+                         (let [out-path (extract-flag cmd "--out")
+                               art-path (extract-flag cmd "--path")
+                               [bs cid seq-n] (if (= art-path tracker/canonical-snapshot-edn-path)
+                                                [snap-bytes snap-cid 10]
+                                                [log-bytes log-cid 42])]
+                           (java.nio.file.Files/write (.toPath (java.io.File. ^String out-path)) ^bytes bs (into-array java.nio.file.OpenOption []))
+                           {:exit 0
+                            :out (str "{\"ok\":true,\"cid\":\"" cid "\",\"seq\":" seq-n ",\"out\":\"" out-path "\"}")
+                            :err ""}))
+               fetch-fn (tracker-fold/make-storage-rpc-fetch-fn
+                         {:bundle "dist/bitecho-light-node.cjs"
+                          :state-dir "/tmp/fake-state"
+                          :subnet "bitecho.org/dev"
+                          :relay-url "https://ns1.bitecho.org"
+                          :sh-fn mock-sh})
+               prior (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" {:fetch-artifact-fn fetch-fn})
+               actor-res (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :axiom "plans/tracker/actors/axiom.edn"
+                                                        {:fetch-artifact-fn fetch-fn
+                                                         :prior-cids prior
+                                                         :now-ms 1797350000100})]
+           (is (= {:axiom log-cid} prior))
+           (is (= :axiom (:actor actor-res)))
+           (is (= log-cid (:cid actor-res)))
+           (is (= 42 (:seq actor-res)))
+           (is (= log-edn (:log actor-res)))
+           (is (= 2 (count @invoked-cmds)))
+           (let [cmd0 (first @invoked-cmds)]
+             (is (= "node" (first cmd0)))
+             (is (= "dist/bitecho-light-node.cjs" (second cmd0)))
+             (is (some #(= "--state-dir" %) cmd0))
+             (is (some #(= "--subnet-id" %) cmd0))
+             (is (some #(= "--relay-url" %) cmd0))
+             (is (some #(= "--out" %) cmd0)))))
+
+       (testing "FIX-TRACKER-FOLD-STORAGE-RPC: 404 / missing-artifact / pointer-not-found preserves optional-actor-tolerated? and fetch-prior-actor-cids -> {}"
+         (doseq [receipt ["{\"ok\":false,\"error\":\"pointer-not-found\"}"
+                          "{\"ok\":false,\"error\":\"missing-artifact\",\"diagnose\":{\"reason\":\"artifact-missing-on-replicas\"}}"]]
+           (let [not-found-sh (fn [& _cmd] {:exit 1 :out receipt :err ""})
+                 fetch-fn (tracker-fold/make-storage-rpc-fetch-fn
+                           {:bundle "dist/bitecho-light-node.cjs"
+                            :state-dir "/tmp/fake-state"
+                            :subnet "bitecho.org/dev"
+                            :relay-url "https://ns1.bitecho.org"
+                            :sh-fn not-found-sh})]
+             (is (= {} (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" {:fetch-artifact-fn fetch-fn})))
+             (is (= {:actor :prism :optional-absent? true}
+                    (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :prism "plans/tracker/actors/prism.edn"
+                                                   {:fetch-artifact-fn fetch-fn :now-ms 1797350000100})))
+             (is (thrown? java.io.FileNotFoundException
+                          (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :axiom "plans/tracker/actors/axiom.edn"
+                                                         {:fetch-artifact-fn fetch-fn :now-ms 1797350000100}))))))
+
+       (testing "Lumen H2: HTTP 402/403 and payment/auth errors stay fail-closed (never masked as 404 even for optional actors)"
+         (doseq [receipt ["{\"ok\":false,\"status\":402,\"error\":\"payment-required\"}"
+                          "{\"ok\":false,\"status\":403,\"error\":\"forbidden\"}"]]
+           (let [err-sh (fn [& _cmd] {:exit 1 :out receipt :err ""})
+                 fetch-fn (tracker-fold/make-storage-rpc-fetch-fn
+                           {:bundle "dist/bitecho-light-node.cjs"
+                            :state-dir "/tmp/fake-state"
+                            :subnet "bitecho.org/dev"
+                            :relay-url "https://ns1.bitecho.org"
+                            :sh-fn err-sh})]
+             (is (thrown? clojure.lang.ExceptionInfo
+                          (tracker-fold/fetch-prior-actor-cids "https://ns1.bitecho.org" "bitecho.org/dev" {:fetch-artifact-fn fetch-fn})))
+             (is (thrown? clojure.lang.ExceptionInfo
+                          (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :prism "plans/tracker/actors/prism.edn"
+                                                         {:fetch-artifact-fn fetch-fn :now-ms 1797350000100}))))))
+
+       (testing "Axiom M2: bounded subprocess timeout fails closed loudly instead of hanging indefinitely"
+         (let [hang-sh (fn [& _cmd] (Thread/sleep 2000) {:exit 0 :out "{}" :err ""})
+               fetch-fn (tracker-fold/make-storage-rpc-fetch-fn
+                         {:bundle "dist/bitecho-light-node.cjs"
+                          :state-dir "/tmp/fake-state"
+                          :subnet "bitecho.org/dev"
+                          :timeout-ms 50
+                          :sh-fn hang-sh})]
+           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"timed out"
+                                 (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :axiom "plans/tracker/actors/axiom.edn"
+                                                                {:fetch-artifact-fn fetch-fn :now-ms 1797350000100})))))
+
+       (testing "FIX-TRACKER-FOLD-STORAGE-RPC: SHA-256 mismatch fails closed with ExceptionInfo"
+         (let [corrupt-sh (fn [& cmd]
+                            (let [out-path (extract-flag cmd "--out")]
+                              (java.nio.file.Files/write (.toPath (java.io.File. ^String out-path))
+                                                         (.getBytes "tampered-bytes" "UTF-8")
+                                                         (into-array java.nio.file.OpenOption []))
+                              {:exit 0
+                               :out (str "{\"ok\":true,\"cid\":\"" log-cid "\",\"seq\":42}")
+                               :err ""}))
+               fetch-fn (tracker-fold/make-storage-rpc-fetch-fn
+                         {:bundle "dist/bitecho-light-node.cjs"
+                          :state-dir "/tmp/fake-state"
+                          :subnet "bitecho.org/dev"
+                          :sh-fn corrupt-sh})]
+           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"SHA-256 mismatch"
+                                 (tracker-fold/fetch-actor-log! "https://ns1.bitecho.org" "bitecho.org/dev" :axiom "plans/tracker/actors/axiom.edn"
+                                                                {:fetch-artifact-fn fetch-fn :now-ms 1797350000100}))))))))

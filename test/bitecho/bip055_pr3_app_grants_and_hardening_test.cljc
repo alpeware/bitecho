@@ -210,5 +210,97 @@
          (is (true? (:ok? asset-res)) (str "Asset validation errors: " (:errors asset-res)))
          (is (str/includes? js "ALLOWED_SCI_RPC_OPS"))
          (is (str/includes? js "\"sci-eval\""))
+         (is (str/includes? js "\"datalog-query\""))
+         (is (str/includes? js "\":datalog-query\""))
          (is (str/includes? html "SCI REPL Studio"))
          (is (str/includes? html "plans/sci-repl-studio.html"))))))
+
+(deftest test-datalog-query-browser-rpc-scope-classification
+  (testing "FIX-BROWSER-DATALOG-QUERY-ALLOWLIST: unpaid datalog-query -> :sensitive-read, paid -> :paid-mutation, unknown/plugin -> :forbidden"
+    (let [peer "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          payment {"max_price_ech" 25 "settlement_mode" "escrow"}]
+      (doseq [op ["datalog-query" ":datalog-query" :datalog-query]]
+        (is (= :sensitive-read
+               (ab/classify-app-rpc-scope
+                "tools/call" "bitecho_ctl"
+                {"cmd" "rpc" "args" {"peer" peer "op" op}}))
+            (str "Expected unpaid " op " to classify as :sensitive-read"))
+        (is (= :paid-mutation
+               (ab/classify-app-rpc-scope
+                "tools/call" "bitecho_ctl"
+                {"cmd" "rpc" "args" {"peer" peer "op" op "payment" payment}}))
+            (str "Expected nested-payment " op " to classify as :paid-mutation"))
+        (is (= :paid-mutation
+               (ab/classify-app-rpc-scope
+                "tools/call" "bitecho_ctl"
+                {"cmd" "rpc" "payment" payment "args" {"peer" peer "op" op}}))
+            (str "Expected top-level-payment " op " to classify as :paid-mutation"))
+        (is (= :paid-mutation
+               (ab/classify-app-rpc-scope
+                "tools/call" "bitecho_ctl"
+                {"cmd" "rpc" "args" {"peer" peer "op" op "payload" {"query" "[:find ?e]" "payment" payment}}}))
+            (str "Lumen M1: Expected args.payload.payment " op " to classify as :paid-mutation"))
+        (is (= :paid-mutation
+               (ab/classify-app-rpc-scope
+                "tools/call" "bitecho_ctl"
+                {"cmd" "rpc" "payload" {:payment payment} "args" {"peer" peer "op" op}}))
+            (str "Lumen M1: Expected top-level payload.:payment " op " to classify as :paid-mutation")))
+      ;; Lumen M1: strip-payment-fields strips payment inside payload (top-level & under args)
+      (let [stripped (ab/strip-payment-fields
+                      {"cmd" "rpc"
+                       "payload" {"query" "[:find ?e]" "payment" payment :payment payment}
+                       "args" {"op" "datalog-query"
+                               "payload" {"query" "[:find ?e]" "payment" payment :payment payment}}})]
+        (is (nil? (get-in stripped ["payload" "payment"])))
+        (is (nil? (get-in stripped ["payload" :payment])))
+        (is (nil? (get-in stripped ["args" "payload" "payment"])))
+        (is (nil? (get-in stripped ["args" "payload" :payment])))
+        (is (= "[:find ?e]" (get-in stripped ["args" "payload" "query"]))))
+      (doseq [op ["plugin.echo-calc/eval" ":plugin.echo-calc/eval" "plugin.foo/bar" "unknown-op" "admin/wipe"]]
+        (is (= :forbidden
+               (ab/classify-app-rpc-scope
+                "tools/call" "bitecho_ctl"
+                {"cmd" "rpc" "args" {"peer" peer "op" op}}))
+            (str "Expected unpaid " op " to remain :forbidden"))
+        (is (= :forbidden
+               (ab/classify-app-rpc-scope
+                "tools/call" "bitecho_ctl"
+                {"cmd" "rpc" "args" {"peer" peer "op" op "payment" payment}}))
+            (str "Expected paid " op " to remain :forbidden")))
+      ;; Paid datalog-query NEVER reuses cached 30-min :mutation or :sensitive-read grant
+      (let [origin "bitecho-app://302a300506032b6570032100abcd/plans/datalog-demo.html"
+            cid (apply str (repeat 64 "d"))
+            [st1 _] (ab/transition-app-grants (ab/init-app-grant-state)
+                                              {:type :grant :app-origin origin :cid cid :scope :mutation :now-ms 1000})
+            [st2 _] (ab/transition-app-grants st1
+                                              {:type :grant :app-origin origin :cid cid :scope :sensitive-read :now-ms 1001})]
+        (is (true? (:granted? (ab/check-app-grant st2 origin cid :sensitive-read 2000))))
+        (is (false? (:granted? (ab/check-app-grant st2 origin cid :paid-mutation 2000))))
+        (is (= :paid-mutation-per-call-required (:reason (ab/check-app-grant st2 origin cid :paid-mutation 2000)))))))
+
+  (testing "Generative check: datalog-query scope depends strictly on payment presence (incl. payload); unknown/plugin ops stay :forbidden"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [dl-op (gen/elements ["datalog-query" ":datalog-query" :datalog-query])
+                              bad-op (gen/elements ["plugin.calc/run" ":plugin.calc/run" "plugin.x/y" "evil-op" "exec"])
+                              pay-loc (gen/elements [:none :top :nested-args :top-payload :nested-payload])
+                              price (gen/choose 1 1000)]
+                             (let [pay {"max_price_ech" price}
+                                   has-pay? (not= :none pay-loc)
+                                   dl-args (case pay-loc
+                                             :none {"cmd" "rpc" "args" {"op" dl-op}}
+                                             :top {"cmd" "rpc" "payment" pay "args" {"op" dl-op}}
+                                             :nested-args {"cmd" "rpc" "args" {"op" dl-op "payment" pay}}
+                                             :top-payload {"cmd" "rpc" "payload" {"payment" pay} "args" {"op" dl-op}}
+                                             :nested-payload {"cmd" "rpc" "args" {"op" dl-op "payload" {"payment" pay}}})
+                                   stripped (ab/strip-payment-fields dl-args)
+                                   bad-args (if has-pay?
+                                              {"cmd" "rpc" "args" {"op" bad-op "payment" pay}}
+                                              {"cmd" "rpc" "args" {"op" bad-op}})]
+                               (and (= (if has-pay? :paid-mutation :sensitive-read)
+                                       (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" dl-args))
+                                    (= :sensitive-read
+                                       (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" stripped))
+                                    (= :forbidden
+                                       (ab/classify-app-rpc-scope "tools/call" "bitecho_ctl" bad-args))))))]
+      (is (true? (:result res)) (pr-str res)))))

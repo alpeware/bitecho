@@ -161,6 +161,75 @@
                   (= 403 (:status @cb-arg)))
              "F2 (CLJS): replicate-published-pointer-async! must pass {:ok? false :status 403} to callback instead of swallowing 403 with 0-arg (cb)")))))
 
+#?(:cljs
+   (deftest fix-capability-publish-storage-rpc-put-test
+     (testing "FIX-CAPABILITY-PUBLISH-STORAGE-RPC: capability-publish uses signed storage-rpc-put-artifact! instead of raw HTTP /artifact/v1/blob"
+       (let [{:keys [state pubkey privkey]} (make-test-node "cap-pub-storage-rpc")
+             pub-res (-> (light-core/handle-command state
+                                                    {"cmd" "capability-publish"
+                                                     "subnet_id" "bitecho.org/lab-01"
+                                                     "capability_id" "cap-rpc-test"
+                                                     "capability_type" "storage/blob-pinning"
+                                                     "price_echo" 10
+                                                     "burn_floor" 1
+                                                     "seq" 1}
+                                                    privkey)
+                         (assoc :blob-auth-identity {:pubkey-hex pubkey :privkey-bytes privkey}))
+             st-atom (atom (:state pub-res))
+             rpc-calls (atom [])
+             raw-http-calls (atom 0)
+             cb-arg (atom ::not-called)]
+         (with-redefs [ln-shared/storage-rpc-put-artifact!
+                       (fn [_sa payload opts _io on-done]
+                         (swap! rpc-calls conj {:payload payload :opts opts})
+                         (on-done {:ok? true :storage-rpc? true :transport :http}))
+                       node-main/http-post-bytes-detailed!
+                       (fn [& _]
+                         (swap! raw-http-calls inc))]
+           (node-main/replicate-published-pointer-async!
+            st-atom "capability-publish" pub-res "https://ns1.bitecho.org"
+            (fn [outcome] (reset! cb-arg outcome))))
+         (is (= 1 (count @rpc-calls)) "must invoke storage-rpc-put-artifact! once")
+         (is (= 0 @raw-http-calls) "must NOT hit raw legacy HTTP /artifact/v1/blob on Storage RPC success")
+         (is (true? (:ok? @cb-arg)))
+         (is (true? (:storage-rpc? @cb-arg)))
+         (is (= :http (:transport @cb-arg)))
+         (let [committed (light-core/commit-pointer-replication-outcome @st-atom pub-res @cb-arg)
+               resp (:response committed)]
+           (is (true? (get resp "ok")))
+           (is (true? (get resp "replicated")))
+           (is (= (get-in pub-res [:response "cid"]) (get resp "cid")))
+           (is (= 1 (get resp "seq"))))))
+
+     (testing "FIX-CAPABILITY-PUBLISH-STORAGE-RPC: HTTP 402 enforcement error fails closed loudly without legacy HTTP fallback"
+       (let [{:keys [state pubkey privkey]} (make-test-node "cap-pub-storage-rpc-402")
+             pub-res (-> (light-core/handle-command state
+                                                    {"cmd" "capability-publish"
+                                                     "subnet_id" "bitecho.org/lab-01"
+                                                     "capability_id" "cap-rpc-402"
+                                                     "capability_type" "storage/blob-pinning"
+                                                     "price_echo" 10
+                                                     "burn_floor" 1
+                                                     "seq" 1}
+                                                    privkey)
+                         (assoc :blob-auth-identity {:pubkey-hex pubkey :privkey-bytes privkey}))
+             st-atom (atom (:state pub-res))
+             raw-http-calls (atom 0)
+             cb-arg (atom ::not-called)]
+         (with-redefs [ln-shared/storage-rpc-put-artifact!
+                       (fn [_sa _payload _opts _io on-done]
+                         (on-done {:ok? false :status 402 :error :http-rpc-non-2xx :rpc-error :payment-required}))
+                       node-main/http-post-bytes-detailed!
+                       (fn [& _]
+                         (swap! raw-http-calls inc))]
+           (node-main/replicate-published-pointer-async!
+            st-atom "capability-publish" pub-res "https://ns1.bitecho.org"
+            (fn [outcome] (reset! cb-arg outcome))))
+         (is (= 0 @raw-http-calls) "must NOT fall back to legacy HTTP on HTTP 402 enforcement error")
+         (is (false? (:ok? @cb-arg)))
+         (is (= 402 (:status @cb-arg)))
+         (is (= 1 (get-in @st-atom [:diagnostics :remote-pointer-publish-failed])))))))
+
 ;; =============================================================================
 ;; Rule 1 Generative Invariants (F1 Monotonic Pending Seq, Wave 2 #1/#8 Outcomes, F2 ACL)
 ;; =============================================================================

@@ -38,7 +38,9 @@
     "peers",
     "diagnostics",
     "epoch",
-    "subnets"
+    "subnets",
+    "datalog-query",
+    ":datalog-query"
   ]);
   const FORBIDDEN_CALLER_KEYS = new Set([
     "app_origin",

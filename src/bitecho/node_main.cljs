@@ -1143,7 +1143,7 @@
        (catch :default _
          (done! nil))))))
 
-(defn- http-post-bytes-detailed!
+(defn ^:no-doc http-post-bytes-detailed!
   "Posts raw `Buffer`/`Uint8Array` or UTF-8 string `body` to `url-str` over HTTP/HTTPS,
    invoking `(cb {:status int-or-nil :body str-or-nil :error str-or-nil})`."
   [url-str body headers timeout-ms cb]
@@ -2708,57 +2708,108 @@
                (fetch-pointer-path! primary-path true)))))))))
 
 (defn replicate-published-pointer-async!
-  "D2 / BIP-037 Wave 2 #1 (Node.js): Replicates a locally published `anchor-subnet` or
-   `capability-publish` signed pointer + blob to `POST /artifact/v1/blob` and
-   `POST /artifact/v1/pointer` on `relay-url`. Always invokes `(cb outcome-map)` with
-   explicit `{:ok? bool :status int :stage kw :body str}` — never silently swallows non-2xx."
+  "D2 / BIP-037 Wave 2 #1 + FIX-CAPABILITY-PUBLISH-STORAGE-RPC (Node.js):
+   Replicates a locally published `anchor-subnet` or `capability-publish` signed
+   pointer + blob via signed Storage RPC (`ln-shared/storage-rpc-put-artifact!`)
+   when signing credentials are available, falling back to legacy HTTP only on
+   non-enforcement/non-semantic transport errors (or when signing credentials
+   are absent). Always invokes `(cb outcome-map)` with explicit
+   `{:ok? bool :status int :stage kw :body str}` — never silently swallows errors."
   [state-atom eff-verb res relay-url cb]
   (let [pub-art (light-core/extract-publishable-pointer-artifact @state-atom eff-verb res)
         base (relay/normalize-relay-base-url relay-url)]
     (if-not (and pub-art base)
       (cb {:ok? true :skipped? true})
-      (let [blob-url (str base "/artifact/v1/blob")
-            ptr-url (str base "/artifact/v1/pointer")
-            ptr-edn (pr-str (:pointer pub-art))
-            id-map (:blob-auth-identity res)
+      (let [id-map (:blob-auth-identity res)
             blob-cid (or (:cid pub-art) (get-in pub-art [:pointer :pointer/target]))
             blob-signer (or (:privkey-bytes id-map)
                             (when-let [kprov (:key-provider id-map)]
                               #(kp/sign kprov %)))
             blob-pk (or (:pubkey-hex id-map)
+                        (:pubkey id-map)
                         (when-let [kprov (:key-provider id-map)]
                           (kp/public-key kprov)))
-            auth-hdrs (when (and blob-signer blob-pk blob-cid)
-                        (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (.now js/Date)))]
-        (http-post-bytes-detailed!
-         blob-url (:blob-bytes pub-art)
-         (merge {"Content-Type" (or (:media-type pub-art) "application/octet-stream")}
-                (when blob-cid {"X-Bitecho-Blob-Cid" blob-cid})
-                auth-hdrs)
-         15000
-         (fn [b-res]
-           (if-not (and (:status b-res) (<= 200 (:status b-res) 299))
-             (do
-               (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
-               (cb {:ok? false
-                    :status (:status b-res)
-                    :stage :put-blob
-                    :body (:body b-res)}))
-             (http-post-bytes-detailed!
-              ptr-url ptr-edn
-              {"Content-Type" "application/edn"}
-              15000
-              (fn [p-res]
-                (if-not (and (:status p-res) (<= 200 (:status p-res) 299))
-                  (do
-                    (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
-                    (cb {:ok? false
-                         :status (:status p-res)
-                         :stage :publish-pointer
-                         :body (:body p-res)}))
-                  (cb {:ok? true
-                       :status (:status p-res)
-                       :stage :publish-pointer})))))))))))
+            rpc-sk (:privkey-bytes id-map)
+            can-rpc? (and (string? blob-pk)
+                          (not (str/blank? blob-pk))
+                          (some? rpc-sk))
+            legacy-replicate!
+            (fn []
+              (let [blob-url (str base "/artifact/v1/blob")
+                    ptr-url (str base "/artifact/v1/pointer")
+                    ptr-edn (pr-str (:pointer pub-art))
+                    auth-hdrs (when (and blob-signer blob-pk blob-cid)
+                                (core-infra/sign-http-blob-auth blob-signer blob-pk blob-cid (.now js/Date)))]
+                (http-post-bytes-detailed!
+                 blob-url (:blob-bytes pub-art)
+                 (merge {"Content-Type" (or (:media-type pub-art) "application/octet-stream")}
+                        (when blob-cid {"X-Bitecho-Blob-Cid" blob-cid})
+                        auth-hdrs)
+                 15000
+                 (fn [b-res]
+                   (if-not (and (:status b-res) (<= 200 (:status b-res) 299))
+                     (do
+                       (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                       (cb {:ok? false
+                            :status (:status b-res)
+                            :stage :put-blob
+                            :body (:body b-res)}))
+                     (http-post-bytes-detailed!
+                      ptr-url ptr-edn
+                      {"Content-Type" "application/edn"}
+                      15000
+                      (fn [p-res]
+                        (if-not (and (:status p-res) (<= 200 (:status p-res) 299))
+                          (do
+                            (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                            (cb {:ok? false
+                                 :status (:status p-res)
+                                 :stage :publish-pointer
+                                 :body (:body p-res)}))
+                          (cb {:ok? true
+                               :status (:status p-res)
+                               :stage :publish-pointer})))))))))]
+        (if can-rpc?
+          (let [st @state-atom
+                blob-map {:blob/cid blob-cid
+                          :blob/bytes (:blob-bytes pub-art)
+                          :blob/media-type (or (:media-type pub-art) "application/octet-stream")}
+                resp (:response res)]
+            (ln-shared/storage-rpc-put-artifact!
+             state-atom
+             {:blob blob-map
+              :pointer (:pointer pub-art)
+              :subnet (or (:subnet pub-art) (get-in pub-art [:pointer :pointer/subnet]))
+              :voucher (or (:voucher resp) (get resp "voucher"))
+              :spend-dac-id (or (:spend-dac-id resp) (get resp "spend_dac_id"))}
+             {:pubkey-hex blob-pk
+              :privkey-bytes rpc-sk
+              :relay-url base
+              :relay-only? true
+              :wire-available? false
+              :state-snapshot (select-keys st [:epoch :spend-dacs :faucet-spend-dacs])}
+             {:send-http-rpc! node-http-rpc-sender!}
+             (fn [rpc-res]
+               (cond
+                 (:ok? rpc-res)
+                 (cb {:ok? true
+                      :status 200
+                      :stage :publish-pointer
+                      :transport (:transport rpc-res)
+                      :storage-rpc? true})
+
+                 (ln-shared/storage-rpc-payment-or-enforce-error? rpc-res)
+                 (let [eff-rpc-err (or (:rpc-error rpc-res) (:error rpc-res) :payment-required)]
+                   (swap! state-atom update-in [:diagnostics :remote-pointer-publish-failed] (fnil inc 0))
+                   (cb {:ok? false
+                        :status (or (:status rpc-res) 402)
+                        :stage (or (:stage rpc-res) :storage-rpc)
+                        :error (name eff-rpc-err)
+                        :body (or (:detail rpc-res) (name eff-rpc-err))}))
+
+                 :else
+                 (legacy-replicate!)))))
+          (legacy-replicate!))))))
 
 (defn handle-node-faucet-claim!
   "BIP-038 onboarding DX (Node.js): Executes native `faucet-claim` (`POST /faucet/v1/challenge` ->

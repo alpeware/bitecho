@@ -426,7 +426,7 @@
   #{"mealy/launch" "mealy/chat" "mealy/traces" "mealy/list" "mealy/stop"})
 
 (def ^:private allowed-sci-readonly-rpc-ops
-  #{"status" "peers" "diagnostics" "epoch" "subnets"})
+  #{"status" "peers" "diagnostics" "epoch" "subnets" "datalog-query" ":datalog-query"})
 
 (def ^:private allowed-sci-mutation-rpc-ops
   #{"sci-eval"})
@@ -461,19 +461,43 @@
               :else
               {:ok? true :authority auth :path path})))))))
 
+(defn- strip-payment-from-payload
+  [m]
+  (let [p-s (get m "payload")
+        p-k (get m :payload)]
+    (cond-> m
+      (map? p-s) (assoc "payload" (dissoc p-s "payment" :payment))
+      (map? p-k) (assoc :payload (dissoc p-k "payment" :payment)))))
+
+(defn- map-has-payment?
+  [m]
+  (when (map? m)
+    (let [p-s (get m "payload")
+          p-k (get m :payload)]
+      (boolean
+       (or (some? (get m "payment"))
+           (some? (get m :payment))
+           (and (map? p-s) (or (some? (get p-s "payment")) (some? (get p-s :payment))))
+           (and (map? p-k) (or (some? (get p-k "payment")) (some? (get p-k :payment)))))))))
+
 (defn strip-payment-fields
-  "BIP-057 Phase 2 (`Lumen H1`, `Axiom M1`): Belt-and-suspenders removal of top-level and nested
-   `\"payment\"` / `:payment` fields on non-`:paid-mutation` calls, plus operator-only `\"all\"` / `:all`
-   on bridged `service` calls so artifact apps can NEVER enumerate private `:advertise? false` services."
+  "BIP-057 Phase 2 (`Lumen H1`, `Axiom M1`) + `Lumen M1` (`r2`): Belt-and-suspenders removal of
+   top-level, nested `args`, and nested `payload` `\"payment\"` / `:payment` fields on
+   non-`:paid-mutation` calls, plus operator-only `\"all\"` / `:all` on bridged `service` calls
+   so artifact apps can NEVER enumerate private `:advertise? false` services or smuggle payment
+   inside `payload`."
   [raw-args]
   (if-not (map? raw-args)
     raw-args
-    (let [top (dissoc raw-args "payment" :payment "all" :all)
+    (let [top (-> (dissoc raw-args "payment" :payment "all" :all)
+                  strip-payment-from-payload)
           sub-s (get top "args")
           sub-k (get top :args)]
       (cond-> top
-        (map? sub-s) (assoc "args" (dissoc sub-s "payment" :payment "all" :all))
-        (map? sub-k) (assoc :args (dissoc sub-k "payment" :payment "all" :all))))))
+        (map? sub-s) (assoc "args" (-> (dissoc sub-s "payment" :payment "all" :all)
+                                       strip-payment-from-payload))
+        (map? sub-k) (assoc :args (-> (dissoc sub-k "payment" :payment "all" :all)
+                                      strip-payment-from-payload))))))
 
 (defn classify-app-rpc-scope
   "Classifies a bridged artifact-app JSON-RPC request into:
@@ -499,13 +523,11 @@
          eff-sub (if (and (string? nested-sub) (not (str/blank? nested-sub)))
                    nested-sub
                    (str (or (get args "subcommand") (get args :subcommand) "")))
-         ;; Lumen H1: mcp/tool-call->cmd-map merges top-level args WITH nested "args", so check BOTH!
+         ;; Lumen H1 + M1 (r2): mcp/tool-call->cmd-map merges top-level args WITH nested "args"
+         ;; and forwards "payload"; check payment in top-level, nested args, AND nested payload!
          has-payment? (boolean
-                       (or (some? (get args "payment"))
-                           (some? (get args :payment))
-                           (and (map? nested-args)
-                                (or (some? (get nested-args "payment"))
-                                    (some? (get nested-args :payment))))))
+                       (or (map-has-payment? args)
+                           (map-has-payment? nested-args)))
          allowed-paid-plugins (set (or (:allowed-paid-plugin-ops opts) #{}))]
      (cond
        (contains? #{"ping" "tools/list"} m)

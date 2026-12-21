@@ -14,13 +14,17 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.index.tracker :as tracker]
             [bitecho.storage.chunk-constants :as chunk-const]
+            [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.pprint :as pprint]
             [clojure.string :as str])
-  (:import [java.net URL URLEncoder]
-           [java.security MessageDigest]))
+  (:import [java.io File]
+           [java.net URL URLEncoder]
+           [java.nio.file Files]
+           [java.security MessageDigest]
+           [java.util.concurrent TimeUnit]))
 
 (defn- sha256-hex
   [^bytes bs]
@@ -131,31 +135,170 @@
               out))))
       bs)))
 
+(def default-light-node-bundle
+  "Default Node.js light-node bundle path used for signed Storage RPC fetches."
+  "dist/bitecho-light-node.cjs")
+
+(def default-storage-rpc-timeout-ms
+  "Bounded subprocess timeout (ms) for `ctl artifact-get` Storage RPC fetches (Axiom M2)."
+  60000)
+
+(defn resolve-storage-rpc-bundle
+  "Returns the bundle path to use for signed Storage RPC fetches when `--state-dir`
+   is provided and either `--bundle`, `default-light-node-bundle`, or
+   `~/.local/share/bitecho/bitecho-light-node.cjs` exists; otherwise returns `nil`."
+  [{:keys [state-dir bundle]}]
+  (when (and (string? state-dir) (not (str/blank? state-dir)))
+    (let [home (System/getProperty "user.home")
+          home-bundle (when (and (string? home) (not (str/blank? home)))
+                        (.getPath (io/file home ".local" "share" "bitecho" "bitecho-light-node.cjs")))
+          candidates (if (and (string? bundle) (not (str/blank? bundle)))
+                       [bundle]
+                       (cond-> [default-light-node-bundle]
+                         home-bundle (conj home-bundle)))]
+      (first (filter #(.exists (io/file %)) candidates)))))
+
+(defn- not-found-storage-rpc-receipt?
+  [parsed out err]
+  (let [err-code (when (map? parsed)
+                   (str/lower-case (str (or (get parsed "error") (get parsed "reason") ""))))
+        diag-reason (when (map? parsed)
+                      (str/lower-case (str (or (get-in parsed ["diagnose" "reason"]) ""))))
+        status (when (map? parsed)
+                 (or (get parsed "status") (get parsed "http_status")))
+        combined (str/lower-case (str out " " err))]
+    (and (not (contains? #{401 402 403} status))
+         (not (contains? #{"payment-required" "unauthorized" "forbidden" "spend-dac-denied"} err-code))
+         (or (= 404 status)
+             (true? (when (map? parsed) (get parsed "not_found")))
+             (contains? #{"missing-artifact" "pointer-not-found" "artifact-not-found"
+                          "not-found" "not_found" "blob-not-found"}
+                        err-code)
+             (= "artifact-missing-on-replicas" diag-reason)
+             (str/includes? combined "pointer-not-found")
+             (str/includes? combined "artifact-not-found")
+             (str/includes? combined "http 404")))))
+
+(defn- exec-process-with-timeout!
+  "Executes `cmd` via `ProcessBuilder` with a bounded `timeout-ms`, draining stdout and
+   stderr concurrently and forcibly destroying the child process on timeout (Axiom M2)."
+  [cmd timeout-ms path label]
+  (let [pb (ProcessBuilder. ^java.util.List (mapv str cmd))
+        proc (.start pb)
+        out-fut (future (slurp (.getInputStream proc)))
+        err-fut (future (slurp (.getErrorStream proc)))]
+    (if (.waitFor proc (long timeout-ms) TimeUnit/MILLISECONDS)
+      {:exit (.exitValue proc)
+       :out @out-fut
+       :err @err-fut}
+      (do
+        (.destroyForcibly proc)
+        (future-cancel out-fut)
+        (future-cancel err-fut)
+        (throw (ex-info (str "Storage RPC artifact-get timed out after " timeout-ms " ms for " label " at " path)
+                        {:label label :path path :timeout-ms timeout-ms :reason :storage-rpc-timeout}))))))
+
+(defn make-storage-rpc-fetch-fn
+  "FIX-TRACKER-FOLD-STORAGE-RPC: Builds a `(fn [path label] -> {:cid :seq :bytes})`
+   fetcher backed by signed Storage RPC (`node <bundle> ctl artifact-get --state-dir ...
+   --subnet-id ... --path ... --out <tmpfile> --sync [--relay-url ...]`).
+   - Enforces a bounded subprocess timeout (`:timeout-ms`, default 60,000 ms, Axiom M2).
+   - Verifies `SHA-256 == CID` fail-closed on the fetched bytes.
+   - Throws `java.io.FileNotFoundException` on 404 / `missing-artifact` / `pointer-not-found`
+     so callers preserve `optional-actor-tolerated?` and `fetch-prior-actor-cids` semantics cleanly.
+   - Never masks HTTP 401/402/403 or payment/auth errors as 404 (fail-closed).
+   - Accepts optional `:sh-fn` and `:timeout-ms` for unit tests."
+  [{:keys [bundle state-dir keystore-passphrase-file subnet relay-url sh-fn timeout-ms]}]
+  (let [eff-timeout (long (or timeout-ms default-storage-rpc-timeout-ms))]
+    (fn [path label]
+      (let [^File tmp (File/createTempFile "tracker-fold-rpc-" ".bin")]
+        (try
+          (let [cmd (cond-> ["node" bundle "ctl" "artifact-get"
+                             "--state-dir" state-dir
+                             "--subnet-id" (str subnet)
+                             "--path" (str path)
+                             "--out" (.getAbsolutePath tmp)
+                             "--sync"]
+                      (and (string? keystore-passphrase-file) (not (str/blank? keystore-passphrase-file)))
+                      (into ["--keystore-passphrase-file" keystore-passphrase-file])
+                      (and (string? relay-url) (not (str/blank? relay-url)))
+                      (into ["--relay-url" relay-url]))
+                res (if sh-fn
+                      (let [fut (future (apply sh-fn cmd))
+                            v (deref fut eff-timeout ::timeout)]
+                        (if (= v ::timeout)
+                          (do
+                            (future-cancel fut)
+                            (throw (ex-info (str "Storage RPC artifact-get timed out after " eff-timeout " ms for " label " at " path)
+                                            {:label label :path path :timeout-ms eff-timeout :reason :storage-rpc-timeout})))
+                          v))
+                      (exec-process-with-timeout! cmd eff-timeout path label))
+                out-str (str/trim (str (:out res)))
+                err-str (str/trim (str (:err res)))
+                parsed (when-not (str/blank? out-str)
+                         (try (json/read-str out-str) (catch Exception _ nil)))]
+            (when (not-found-storage-rpc-receipt? parsed out-str err-str)
+              (throw (java.io.FileNotFoundException.
+                      (str "Artifact not found via Storage RPC for " label " at " path))))
+            (when (or (not (zero? (long (or (:exit res) -1))))
+                      (not (map? parsed))
+                      (not (true? (get parsed "ok"))))
+              (throw (ex-info (str "Storage RPC artifact-get failed for " label " at " path ": "
+                                   (if (str/blank? err-str) out-str err-str))
+                              {:label label :path path :exit (:exit res) :response parsed})))
+            (let [raw-cid (or (get parsed "total_sha256") (get parsed "cid"))
+                  expected-cid (when (string? raw-cid) (str/lower-case (str/trim raw-cid)))]
+              (when-not (and (string? expected-cid) (= 64 (count expected-cid)))
+                (throw (ex-info (str "Missing or invalid CID in Storage RPC receipt for " label " at " path)
+                                {:label label :path path :response parsed})))
+              (let [^bytes bs (Files/readAllBytes (.toPath tmp))
+                    actual-cid (sha256-hex bs)]
+                (when (not= actual-cid expected-cid)
+                  (throw (ex-info (str "SHA-256 mismatch for " label ": expected " expected-cid ", got " actual-cid)
+                                  {:label label :path path :expected expected-cid :actual actual-cid})))
+                {:cid expected-cid
+                 :seq (get parsed "seq")
+                 :bytes bs})))
+          (finally
+            (.delete tmp)))))))
+
 (defn fetch-prior-actor-cids
   "Fetches `:actor-log-cids` from the published canonical snapshot
    (`plans/tracker.edn`). Returns `{}` only when the snapshot pointer returns
    HTTP 404 (`FileNotFoundException`, never published yet); network errors,
-   corrupt pointers/EDN, or SHA-256 mismatches fail closed."
+   corrupt pointers/EDN, or SHA-256 mismatches fail closed.
+   Accepts either a custom `get-bytes-fn` or an opts map `{:fetch-artifact-fn ... :get-bytes-fn ...}`."
   ([relay-url subnet]
    (fetch-prior-actor-cids relay-url subnet http-get-bytes!))
-  ([relay-url subnet get-bytes-fn]
-   (let [base (str/replace (str relay-url) #"/+$" "")
-         ptr-url (str base "/artifact/v1/pointer?subnet="
-                      (URLEncoder/encode (str subnet) "UTF-8")
-                      "&path="
-                      (URLEncoder/encode tracker/canonical-snapshot-edn-path "UTF-8"))
-         ptr-bytes (try
-                     (get-bytes-fn ptr-url)
-                     (catch java.io.FileNotFoundException _ nil))]
-     (if-not ptr-bytes
-       {}
-       (let [ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
-             cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
-         (when-not (and (string? cid) (= 64 (count cid)))
-           (throw (ex-info "Missing or invalid pointer CID for canonical tracker snapshot"
-                           {:path tracker/canonical-snapshot-edn-path :pointer-response ptr-edn})))
-         (let [^bytes bs (fetch-blob-bytes-verified! base subnet cid get-bytes-fn "canonical tracker snapshot")]
-           (or (:actor-log-cids (edn/read-string (String. ^bytes bs "UTF-8"))) {})))))))
+  ([relay-url subnet get-bytes-or-opts]
+   (let [opts (if (map? get-bytes-or-opts)
+                get-bytes-or-opts
+                (if (ifn? get-bytes-or-opts) {:get-bytes-fn get-bytes-or-opts} {}))]
+     (if-let [fetch-artifact-fn (:fetch-artifact-fn opts)]
+       (let [art (try
+                   (fetch-artifact-fn tracker/canonical-snapshot-edn-path "canonical tracker snapshot")
+                   (catch java.io.FileNotFoundException _ nil))]
+         (if-not art
+           {}
+           (or (:actor-log-cids (edn/read-string (String. ^bytes (:bytes art) "UTF-8"))) {})))
+       (let [get-bytes-fn (or (:get-bytes-fn opts) http-get-bytes!)
+             base (str/replace (str relay-url) #"/+$" "")
+             ptr-url (str base "/artifact/v1/pointer?subnet="
+                          (URLEncoder/encode (str subnet) "UTF-8")
+                          "&path="
+                          (URLEncoder/encode tracker/canonical-snapshot-edn-path "UTF-8"))
+             ptr-bytes (try
+                         (get-bytes-fn ptr-url)
+                         (catch java.io.FileNotFoundException _ nil))]
+         (if-not ptr-bytes
+           {}
+           (let [ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
+                 cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
+             (when-not (and (string? cid) (= 64 (count cid)))
+               (throw (ex-info "Missing or invalid pointer CID for canonical tracker snapshot"
+                               {:path tracker/canonical-snapshot-edn-path :pointer-response ptr-edn})))
+             (let [^bytes bs (fetch-blob-bytes-verified! base subnet cid get-bytes-fn "canonical tracker snapshot")]
+               (or (:actor-log-cids (edn/read-string (String. ^bytes bs "UTF-8"))) {})))))))))
 
 (defn fetch-actor-log!
   "Fetches the latest pointer & blob for `actor` from `relay-url`, verifying `SHA-256 == CID`.
@@ -171,36 +314,49 @@
    (let [opts (if (map? opts-or-fn)
                 opts-or-fn
                 (if (ifn? opts-or-fn) {:get-bytes-fn opts-or-fn} {}))
-         get-bytes-fn (or (:get-bytes-fn opts) http-get-bytes!)
          prior-cids (or (:prior-cids opts) {})
          now-ms (:now-ms opts)
          actor-str (name actor)
          prior-seen? (boolean (or (get prior-cids (keyword actor-str))
                                   (get prior-cids actor-str)))
-         tolerated? (tracker/optional-actor-tolerated? actor-str now-ms prior-seen?)
-         base (str/replace (str relay-url) #"/+$" "")
-         ptr-url (str base "/artifact/v1/pointer?subnet="
-                      (URLEncoder/encode (str subnet) "UTF-8")
-                      "&path="
-                      (URLEncoder/encode (str path) "UTF-8"))
-         ptr-bytes (try
-                     (get-bytes-fn ptr-url)
-                     (catch java.io.FileNotFoundException e
-                       (if tolerated?
-                         nil
-                         (throw e))))]
-     (if-not ptr-bytes
-       {:actor (keyword actor-str) :optional-absent? true}
-       (let [ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
-             cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
-         (when-not (and (string? cid) (= 64 (count cid)))
-           (throw (ex-info (str "Missing or invalid pointer CID for actor " actor " at " path)
-                           {:actor actor :path path :pointer-response ptr-edn})))
-         (let [^bytes bs (fetch-blob-bytes-verified! base subnet cid get-bytes-fn (str "actor " actor))]
+         tolerated? (tracker/optional-actor-tolerated? actor-str now-ms prior-seen?)]
+     (if-let [fetch-artifact-fn (:fetch-artifact-fn opts)]
+       (let [art (try
+                   (fetch-artifact-fn path (str "actor " actor))
+                   (catch java.io.FileNotFoundException e
+                     (if tolerated?
+                       nil
+                       (throw e))))]
+         (if-not art
+           {:actor (keyword actor-str) :optional-absent? true}
            {:actor (keyword actor-str)
-            :cid cid
-            :seq (or (:seq ptr-edn) (get-in ptr-edn [:pointer :pointer/seq]))
-            :log (edn/read-string (String. ^bytes bs "UTF-8"))}))))))
+            :cid (:cid art)
+            :seq (:seq art)
+            :log (edn/read-string (String. ^bytes (:bytes art) "UTF-8"))}))
+       (let [get-bytes-fn (or (:get-bytes-fn opts) http-get-bytes!)
+             base (str/replace (str relay-url) #"/+$" "")
+             ptr-url (str base "/artifact/v1/pointer?subnet="
+                          (URLEncoder/encode (str subnet) "UTF-8")
+                          "&path="
+                          (URLEncoder/encode (str path) "UTF-8"))
+             ptr-bytes (try
+                         (get-bytes-fn ptr-url)
+                         (catch java.io.FileNotFoundException e
+                           (if tolerated?
+                             nil
+                             (throw e))))]
+         (if-not ptr-bytes
+           {:actor (keyword actor-str) :optional-absent? true}
+           (let [ptr-edn (edn/read-string (String. ^bytes ptr-bytes "UTF-8"))
+                 cid (or (:cid ptr-edn) (get-in ptr-edn [:pointer :pointer/target]))]
+             (when-not (and (string? cid) (= 64 (count cid)))
+               (throw (ex-info (str "Missing or invalid pointer CID for actor " actor " at " path)
+                               {:actor actor :path path :pointer-response ptr-edn})))
+             (let [^bytes bs (fetch-blob-bytes-verified! base subnet cid get-bytes-fn (str "actor " actor))]
+               {:actor (keyword actor-str)
+                :cid cid
+                :seq (or (:seq ptr-edn) (get-in ptr-edn [:pointer :pointer/seq]))
+                :log (edn/read-string (String. ^bytes bs "UTF-8"))}))))))))
 
 (defn- parse-args
   [args]
@@ -253,17 +409,25 @@
   [& args]
   (let [opts (parse-args args)
         now-ms (System/currentTimeMillis)
-        read-auth-id (load-read-auth-identity-readonly! (:state-dir opts) (:keystore-passphrase-file opts))
-        get-bytes-fn (make-http-get-bytes-fn (:subnet opts) read-auth-id)
-        prior-cids (fetch-prior-actor-cids (:relay-url opts) (:subnet opts) get-bytes-fn)
+        rpc-bundle (resolve-storage-rpc-bundle opts)
+        _ (when (and (string? (:state-dir opts))
+                     (not (str/blank? (:state-dir opts)))
+                     (nil? rpc-bundle))
+            (binding [*out* *err*]
+              (println "WARN tracker-fold: --state-dir provided but no light-node bundle found (checked --bundle, dist/bitecho-light-node.cjs, ~/.local/share/bitecho/bitecho-light-node.cjs); falling back to raw HTTP read-auth")))
+        fetch-opts (if rpc-bundle
+                     {:fetch-artifact-fn (make-storage-rpc-fetch-fn (assoc opts :bundle rpc-bundle))}
+                     (let [read-auth-id (load-read-auth-identity-readonly! (:state-dir opts) (:keystore-passphrase-file opts))]
+                       {:get-bytes-fn (make-http-get-bytes-fn (:subnet opts) read-auth-id)}))
+        prior-cids (fetch-prior-actor-cids (:relay-url opts) (:subnet opts) fetch-opts)
         fetched (mapv (fn [[actor path]]
                         (fetch-actor-log! (:relay-url opts)
                                           (:subnet opts)
                                           actor
                                           path
-                                          {:prior-cids prior-cids
-                                           :now-ms now-ms
-                                           :get-bytes-fn get-bytes-fn}))
+                                          (assoc fetch-opts
+                                                 :prior-cids prior-cids
+                                                 :now-ms now-ms)))
                       (sort-by key tracker/canonical-actor-paths))
         absent-actors (set (keep #(when (:optional-absent? %) (:actor %)) fetched))
         present (vec (remove :optional-absent? fetched))
